@@ -207,5 +207,6 @@
 - `Test-Regression.ps1`：8 成功、2 跳过；新增“跳过文件非空 ResolutionClass”“至少一个 LargerThanSource”“CSV BOM”“清单 encoderParamHash/audioPolicyVersion”断言全部通过；`[5b/8]` 仍通过。
 - `Test-Audio-Subtitles-Rotation.ps1`：通过；新清单哈希不影响断点匹配。
 - `Benchmark-Profile.ps1` 冒烟：8 秒 720p 样片、默认 `-Start` 自动改 0 秒、`-MaxHeight 360` 输出 640×360、三 profile CSV 均有 BOM、样片默认删除；显式 `-Start 00:10:00` 对 6 秒样片给出明确错误。
+- 专项日志验证：中文名损坏源 `中文素材.mp4` 的 ffprobe 错误行完整写入日志，无替换字符；双视频轨 + 附件的 MKV 触发 `将丢弃未映射流：额外视频 1、附件 1`，随后正常 SUCCESS。
 - 未覆盖：真实 AMD 设备上的 AMF 编码、真实 HDR/VFR、中文系统 stderr 的实际乱码复现（已从机制上统一 UTF-8）。
 
