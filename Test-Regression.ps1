@@ -1,4 +1,6 @@
-﻿[CmdletBinding()]
+﻿#Requires -Version 7.0
+
+[CmdletBinding()]
 param(
     [string]$WorkDirectory = (Join-Path $env:TEMP ("ffmpeg-batch-regression-" + (Get-Date -Format "yyyyMMdd-HHmmss-fff"))),
     [switch]$KeepWorkDirectory,
@@ -105,6 +107,25 @@ try {
     if ([int]$resumeSummary.success -ne 0 -or [int]$resumeSummary.verifiedFileCount -ne 8) { throw "重复运行汇总计数错误：success=$($resumeSummary.success), verifiedFileCount=$($resumeSummary.verifiedFileCount)" }
     if ([double]$resumeSummary.verifiedOutputBytes -le 0) { throw "重复运行汇总未统计已验证的既有输出字节数" }
     if ([double]$resumeSummary.outputTotalBytes -ne 0) { throw "重复运行不应将未重新编码的文件计入本次新编码输出" }
+    Write-Host "[5b/8] 验证 FFmpeg 版本变化与输入目录移动不会使已验证输出失效……"
+    foreach ($manifestFile in @(Get-ChildItem -LiteralPath $outputDir -Recurse -Filter "*.ffmpeg-batch.json" -File)) {
+        $manifestObject = Get-Content -LiteralPath $manifestFile.FullName -Raw | ConvertFrom-Json
+        $manifestObject.ffmpegVersion = "ffmpeg version 0.0 (simulated upgrade)"
+        $manifestObject | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestFile.FullName -Encoding UTF8
+    }
+    $movedSourceDir = Join-Path $WorkDirectory "source-moved"
+    New-Item -ItemType Directory -Force -Path $movedSourceDir | Out-Null
+    foreach ($sourceFile in @(Get-ChildItem -LiteralPath $sourceDir -File)) {
+        $copy = Copy-Item -LiteralPath $sourceFile.FullName -Destination $movedSourceDir -PassThru
+        $copy.LastWriteTimeUtc = $sourceFile.LastWriteTimeUtc
+    }
+    $global:FFmpegBatchExitCode = 0
+    & $compress -InputPath $movedSourceDir -OutputPath $outputDir -Profile movie -MaxHeight 1080 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress
+    if ($global:FFmpegBatchExitCode -ne 0) { throw "FFmpeg 版本/目录变化后的续跑返回非零退出码：$global:FFmpegBatchExitCode" }
+    $driftReport = Get-ChildItem -LiteralPath (Join-Path $outputDir "_logs") -Filter "report-*.csv" -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    $driftSkips = @(Import-Csv -LiteralPath $driftReport.FullName | Where-Object Status -eq "SKIPPED_EXISTS").Count
+    if ($driftSkips -ne 8) { throw "FFmpeg 版本变化 + 输入目录移动后应仍识别 8 个有效输出，实际 $driftSkips" }
+
     Write-Host "[6/8] 验证默认模式保留 1440p / 4K 源分辨率……"
     $nativeOutputDir = Join-Path $WorkDirectory "output-native"
     New-Item -ItemType Directory -Force -Path $nativeOutputDir | Out-Null

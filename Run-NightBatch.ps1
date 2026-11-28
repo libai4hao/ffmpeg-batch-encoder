@@ -1,4 +1,6 @@
-﻿[CmdletBinding()]
+﻿#Requires -Version 7.0
+
+[CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$LiveInput,
     [Parameter(Mandatory=$true)][string]$MovieInput,
@@ -11,6 +13,9 @@ param(
     [switch]$Overwrite,
     [switch]$KeepFailedTemp,
     [ValidateRange(0,2160)][int]$MaxHeight = 0,
+    [ValidateRange(0,51)][int]$CRF = 0,
+    [ValidateSet("ultrafast","superfast","veryfast","faster","fast","medium","slow","slower","veryslow")][string]$Preset = "slow",
+    [switch]$SkipExistingHEVC,
     [ValidateRange(1,32)][int]$X265Pools = 8,
     [ValidateRange(1,16)][int]$X265FrameThreads = 2,
     [ValidateSet("x265","amf-hevc")][string]$Encoder = "x265",
@@ -28,6 +33,7 @@ $jobs = @(
     @{ Name="MMD"; Input=$MmdInput; Profile="mmd" }
 )
 $failedBatches = 0
+$emptyBatches = 0
 $missingInputs = 0
 foreach ($job in $jobs) {
     if (-not (Test-Path -LiteralPath $job.Input)) {
@@ -36,13 +42,15 @@ foreach ($job in $jobs) {
         continue
     }
     $out = Join-Path $OutputRoot $job.Name
-    Write-Host "`n===== $($job.Name) / $($job.Profile) | Encoder=$Encoder | MaxHeight=$MaxHeight | pools=$X265Pools frameThreads=$X265FrameThreads ====="
+    Write-Host "`n===== $($job.Name) / $($job.Profile) | Encoder=$Encoder | CRF=$(if ($CRF -gt 0) { $CRF } else { 'profile-default' }) | Preset=$Preset | MaxHeight=$MaxHeight | pools=$X265Pools frameThreads=$X265FrameThreads ====="
     $params = @{
         InputPath = $job.Input
         OutputPath = $out
         Profile = $job.Profile
         Encoder = $Encoder
         MaxHeight = $MaxHeight
+        Preset = $Preset
+        CRF = $CRF
         X265Pools = $X265Pools
         X265FrameThreads = $X265FrameThreads
     }
@@ -52,19 +60,26 @@ foreach ($job in $jobs) {
     if ($VerifyExistingDecode) { $params.VerifyExistingDecode = $true }
     if ($Overwrite) { $params.Overwrite = $true }
     if ($KeepFailedTemp) { $params.KeepFailedTemp = $true }
+    if ($SkipExistingHEVC) { $params.SkipExistingHEVC = $true }
     $params.ProgressRefreshSeconds = $ProgressRefreshSeconds
     $global:FFmpegBatchExitCode = 0
     try {
         & $main @params
-        if ($global:FFmpegBatchExitCode -ne 0) { $failedBatches++ }
+        if ($global:FFmpegBatchExitCode -eq 2) {
+            Write-Warning "批次未发现视频文件，不计为失败：$($job.Name)（$($job.Input)）"
+            $emptyBatches++
+        } elseif ($global:FFmpegBatchExitCode -ne 0) {
+            $failedBatches++
+        }
     } catch {
         Write-Warning "批次执行异常：$($job.Name) | $($_.Exception.Message)"
         $failedBatches++
     }
 }
 if ($failedBatches -gt 0 -or $missingInputs -gt 0) {
-    Write-Warning "批次失败=$failedBatches，缺失输入=$missingInputs。请检查各输出目录的 _logs。"
+    Write-Warning "批次失败=$failedBatches，缺失输入=$missingInputs，空批次=$emptyBatches。请检查各输出目录的 _logs。"
     exit 1
 }
+if ($emptyBatches -gt 0) { Write-Warning "有 $emptyBatches 个批次目录里没有可处理的视频文件；不计为失败。" }
 Write-Host "所有已配置批次执行完毕。"
 exit 0

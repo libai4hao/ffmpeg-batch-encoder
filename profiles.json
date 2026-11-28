@@ -1,5 +1,7 @@
 {
   "kit_version": "3.8",
+  "runtime_config": false,
+  "note": "Documentation-only parameter inventory. Scripts do not read this file; edit Compress-Video.ps1/Benchmark-Profile.ps1 to change encoding behavior.",
   "hardware": {
     "cpu": "Intel Core i5-13400F (6P+4E, 16 threads)",
     "gpu": "AMD Radeon RX 6650 XT (VCN HEVC encode)",
@@ -59,7 +61,7 @@
   "protected_skip": [
     "PQ/HLG HDR transfer functions, Dolby Vision, or explicit HDR mastering/content-light side data",
     "4:2:2/4:4:4/12-bit+ or unknown pix_fmt",
-    "interlaced sources",
+    "interlaced sources with field_order tt/bb/tb/bt (field_order unknown is treated as progressive with a log warning)",
     "AMF 10-bit sources in this kit",
     "BT.2020 primaries with missing/unknown/unsupported transfer function (SKIPPED_AMBIGUOUS_BT2020)"
   ],
@@ -93,7 +95,7 @@
         "mmd": "5-10"
       }
     },
-    "note": "估算用于容量规划；帧率、源 codec、颗粒噪点、复杂度、滤镜、散热与功耗会显著影响实际速度。用 Benchmark-Profile.ps1 在实际样片上测量。"
+    "note": "估算用于容量规划；帧率、源 codec、颗粒噪点、复杂度、滤镜、散热与功耗会显著影响实际速度。用 Benchmark-Profile.ps1 在实际样片上测量；该脚本默认 pools=8:frame-threads=2，与主脚本一致，因此可用于估算本工程夜间批次。"
   },
   "audio_policy": {
     "copy_when_supported": [
@@ -107,7 +109,14 @@
       "FLAC",
       "PCM signed integer common depths"
     ],
-    "fallback": "其他格式转换 AAC；MP4 文本字幕转 mov_text；ASS 样式可能丢失；位图字幕不保留"
+    "fallback": "其他格式转换 AAC；MP4 文本字幕转 mov_text；ASS 样式可能丢失；位图字幕不保留",
+    "fallback_bitrate_by_channels": {
+      "mono": "128k",
+      "stereo": "192k",
+      "3-4_channels": "256k",
+      "5.1": "320k",
+      "7.1": "448k"
+    }
   },
   "logs": {
     "main_log": "batch-<runId>.log",
@@ -142,12 +151,13 @@
   "color_policy": {
     "bt2020_primaries_alone_is_not_hdr": true,
     "bt2020_sdr": "Allow when transfer is explicitly SDR; preserve known primaries/transfer/matrix through an x265 VUI whitelist",
-    "automatic_detection_limit": "Missing or incorrect HDR metadata cannot be fully detected by FFprobe metadata alone"
+    "automatic_detection_limit": "Missing or incorrect HDR metadata cannot be fully detected by FFprobe metadata alone",
+    "transfer_whitelist_note": "gamma22/gamma28 are accepted by ffprobe as SDR transfers but rejected by libx265; those tags are dropped (output transfer=unknown) with a warning instead of failing the file"
   },
   "resume_manifest": {
     "sidecar_suffix": ".ffmpeg-batch.json",
     "compared_fields": [
-      "source path",
+      "source file name (folder-independent)",
       "source bytes",
       "source last-write UTC ticks",
       "profile",
@@ -157,19 +167,33 @@
       "MaxHeight",
       "x265 pools",
       "x265 frame threads",
-      "FFmpeg version",
       "output bytes",
       "existing output codec",
       "existing output width and height",
       "existing output pixel format",
       "existing output duration"
     ],
-    "note": "Metadata fingerprint, not a cryptographic source-content hash"
+    "note": "Metadata fingerprint, not a cryptographic source-content hash. The manifest's FFmpeg version and absolute source path are provenance only and are NOT compared: FFmpeg upgrades and moved/renamed input folders must not invalidate verified outputs. Source identity uses file name + bytes + last-write UTC ticks; the sidecar's own location already encodes the relative source path."
   },
-  "parallel_output_protection": "Windows named Mutex per output path",
+  "parallel_output_protection": "machine-wide Global\\ named Mutex per output path, falling back to Local\\ when the account lacks SeCreateGlobalPrivilege (logged as a warning)",
   "code_review": {
-    "version": "3.8.2",
+    "version": "3.8.3",
     "changes": [
+      "require PowerShell 7 (#Requires) after proving 5.1 breaks on native stderr redirection",
+      "resume manifest ignores FFmpeg version and absolute source folder (name + bytes + mtime only)",
+      "batch ETA driven by measured encode throughput over remaining source bytes instead of per-file average",
+      "machine-wide Global mutex with Local fallback for cross-session output protection",
+      "safe optional-property access everywhere, so probe failures report the real cause",
+      "AAC fallback bitrate graded by channel count (128/192/256/320/448k)",
+      "gamma22/gamma28 transfer tags dropped with warning instead of failing x265 and color validation",
+      "field_order unknown treated as progressive with a warning",
+      "Benchmark-Profile gains -X265Pools/-X265FrameThreads defaulting to 8/2",
+      "environment smoke test covers -fps_mode and -stats_period",
+      "Run-NightBatch passes Preset/CRF/SkipExistingHEVC and treats empty input folders as warnings",
+      "new Test-Audio-Subtitles-Rotation.ps1 covering audio copy/ALAC/AAC fallback/mov_text/rotation"
+    ],
+    "windows_runtime_test_required": false,
+    "v3_8_2": [
       "dual-edge resolution classification",
       "full-range guard for yuvj420p",
       "ambiguous BT.2020 transfer skip",
@@ -178,9 +202,8 @@
       "optional process exit code",
       "batch ETA estimate",
       "safe regression test work-directory cleanup",
-      "V3.8 uses safe optional-property access for old provenance manifests and unique benchmark sample names."
+      "safe optional-property access for old provenance manifests and unique benchmark sample names"
     ],
-    "windows_runtime_test_required": true,
     "v3_6": [
       "FFprobe output profile normalization: Main / Main 10",
       "VFR timestamp passthrough and frame-count FPS measurement",
@@ -188,6 +211,6 @@
       "output color metadata and profile validation",
       "root-aware paths and native 1440p/4K regression"
     ],
-    "latest_finding": "V3.8.2 aligns code and docs: Search-Logs gains a working ResolutionClass filter, keeps the caller's search root, accepts all current SKIPPED_* statuses and matches the main script's failures-only semantics; Benchmark documentation now states its actual SDR 8-bit-only behavior."
+    "latest_finding": "V3.8.3 closes the externally reported issues that could invalidate a night batch (version/path-sensitive resume, non-comparable benchmarks, 5.1 stderr termination, stale-sidecar ETA, session-scoped mutex, hidden property errors). Known limits kept: blocking progress read without a watchdog, no deep interlaced probing, and profiles.json remaining documentation-only."
   }
 }

@@ -1,4 +1,6 @@
-﻿[CmdletBinding()]
+﻿#Requires -Version 7.0
+
+[CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$InputFile,
     [ValidateSet("live","movie","mmd","all")][string]$Profile = "all",
@@ -7,6 +9,8 @@ param(
     [ValidateRange(1,86400)][int]$SampleSeconds = 180,
     [string]$Start = "00:05:00",
     [string]$OutputDirectory = ".\benchmark-results",
+    [ValidateRange(1,32)][int]$X265Pools = 8,
+    [ValidateRange(1,16)][int]$X265FrameThreads = 2,
     [switch]$NoProgress,
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1
 )
@@ -34,6 +38,13 @@ function Write-BenchLog([string]$Message, [string]$Level = "INFO", [string]$Even
     $record = [ordered]@{ timestamp=$now.ToString("o"); runId=$runId; level=$Level; event=$Event; message=$Message; input=$InputFile; encoder=$Encoder }
     if ($Data) { foreach ($key in $Data.Keys) { $record[$key] = $Data[$key] } }
     Add-Content -LiteralPath $eventsFile -Value ($record | ConvertTo-Json -Compress -Depth 8) -Encoding UTF8
+}
+
+function Get-Field($Object, [string]$Name, $Default = $null) {
+    if ($null -eq $Object) { return $Default }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -ne $property) { return $property.Value }
+    return $Default
 }
 
 function Save-BenchmarkReport {
@@ -65,21 +76,22 @@ function Format-Clock([double]$Seconds) {
     return ("{0:D2}:{1:D2}:{2:D2}" -f [int][math]::Floor($ts.TotalHours),$ts.Minutes,$ts.Seconds)
 }
 
-Write-BenchLog "基准测试开始 | $InputFile | Profile=$Profile | Encoder=$Encoder | Preset=$Preset | Sample=$SampleSeconds sec | Start=$Start" "INFO" "benchmark-start" @{ outputDirectory=$OutputDirectory; ffmpeg=$ffmpeg; ffprobe=$ffprobe; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds }
+Write-BenchLog "基准测试开始 | $InputFile | Profile=$Profile | Encoder=$Encoder | Preset=$Preset | x265 pools=$X265Pools frameThreads=$X265FrameThreads | Sample=$SampleSeconds sec | Start=$Start" "INFO" "benchmark-start" @{ outputDirectory=$OutputDirectory; ffmpeg=$ffmpeg; ffprobe=$ffprobe; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds }
 $raw = & $ffprobe -v error -show_streams -show_format -of json $InputFile 2>> $logFile | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0 -or -not $raw) { throw "FFprobe 无法读取输入样片。详见 $logFile" }
-$v = @($raw.streams | Where-Object { $_.codec_type -eq "video" -and (-not $_.disposition -or $_.disposition.attached_pic -ne 1) } | Select-Object -First 1)
+$v = @((Get-Field $raw "streams" @()) | Where-Object { [string](Get-Field $_ "codec_type" "") -eq "video" -and [int](Get-Field (Get-Field $_ "disposition") "attached_pic" 0) -ne 1 } | Select-Object -First 1)
 if ($v.Count -eq 0) { throw "样片没有可用的视频流" }
-$pix = [string]$v[0].pix_fmt
-$transfer = [string]$v[0].color_transfer
-$primaries = [string]$v[0].color_primaries
+$pix = [string](Get-Field $v[0] "pix_fmt" "")
+$transfer = [string](Get-Field $v[0] "color_transfer" "")
+$primaries = [string](Get-Field $v[0] "color_primaries" "")
 $sourceBitrateMbps = 0.0
 $sourceBitrateBasis = "unavailable"
-if ($v[0].bit_rate) {
-    $sourceBitrateMbps = [math]::Round(([double]$v[0].bit_rate/1000000),3)
+$videoBitrateText = [string](Get-Field $v[0] "bit_rate" "")
+if (-not [string]::IsNullOrWhiteSpace($videoBitrateText)) {
+    $sourceBitrateMbps = [math]::Round(([double]$videoBitrateText/1000000),3)
     $sourceBitrateBasis = "video_stream"
-} elseif ($raw.format.bit_rate) {
-    $sourceBitrateMbps = [math]::Round(([double]$raw.format.bit_rate/1000000),3)
+} elseif (-not [string]::IsNullOrWhiteSpace([string](Get-Field (Get-Field $raw "format") "bit_rate" ""))) {
+    $sourceBitrateMbps = [math]::Round(([double](Get-Field (Get-Field $raw "format") "bit_rate")/1000000),3)
     $sourceBitrateBasis = "container_total_fallback"
 }
 if (($pix -match '(10|12|14|16)(le|be)?$') -or ($transfer -in @("smpte2084","arib-std-b67")) -or ($primaries -eq "bt2020")) {
@@ -99,9 +111,9 @@ foreach ($name in $testProfiles) {
     $out = Join-Path $OutputDirectory ("bench-{0}-{1}-{2}.mp4" -f $name,$Encoder,$suffix)
     $stderrLog = Join-Path $OutputDirectory ("bench-{0}-{1}-{2}.ffmpeg.log" -f $name,$Encoder,$suffix)
     $ffArgs = New-Object System.Collections.Generic.List[string]
-    foreach ($a in @("-hide_banner","-nostdin","-y","-ss",$Start,"-i",$InputFile,"-t",[string]$SampleSeconds,"-map","0:$($v[0].index)","-an","-sn","-dn")) { $ffArgs.Add([string]$a) }
+    foreach ($a in @("-hide_banner","-nostdin","-y","-ss",$Start,"-i",$InputFile,"-t",[string]$SampleSeconds,"-map","0:$([int](Get-Field $v[0] "index" 0))","-an","-sn","-dn")) { $ffArgs.Add([string]$a) }
     if ($Encoder -eq "x265") {
-        foreach ($a in @("-c:v","libx265","-preset",$Preset,"-crf",[string]$crf,"-pix_fmt","yuv420p","-profile:v","main","-tag:v","hvc1","-x265-params",[string]$profiles[$name].X265)) { $ffArgs.Add([string]$a) }
+        foreach ($a in @("-c:v","libx265","-preset",$Preset,"-crf",[string]$crf,"-pix_fmt","yuv420p","-profile:v","main","-tag:v","hvc1","-x265-params",("pools=${X265Pools}:frame-threads=${X265FrameThreads}:" + [string]$profiles[$name].X265))) { $ffArgs.Add([string]$a) }
     } else {
         foreach ($a in @("-c:v","hevc_amf","-usage","transcoding","-quality","quality","-rc","cqp","-qp_i",[string]$crf,"-qp_p",[string]($crf+2),"-qp_b",[string]($crf+4),"-pix_fmt","nv12","-profile:v","main","-tag:v","hvc1")) { $ffArgs.Add([string]$a) }
     }
@@ -152,15 +164,19 @@ foreach ($name in $testProfiles) {
 
     $outProbe = & $ffprobe -v error -show_streams -show_format -of json $out 2>> $logFile | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or -not $outProbe) { throw "无法读取基准输出：$out" }
-    $outStream = @($outProbe.streams | Where-Object { $_.codec_type -eq "video" } | Select-Object -First 1)[0]
-    $outDur = [double]::Parse([string]$outProbe.format.duration,[Globalization.CultureInfo]::InvariantCulture)
-    $rate = Convert-Fraction ([string]$outStream.avg_frame_rate)
+    $outStream = @((Get-Field $outProbe "streams" @()) | Where-Object { [string](Get-Field $_ "codec_type" "") -eq "video" } | Select-Object -First 1)
+    if ($outStream.Count -eq 0) { throw "基准输出没有可识别的视频流：$out" }
+    $outVideoStream = $outStream[0]
+    $outDurText = [string](Get-Field (Get-Field $outProbe "format") "duration" "")
+    $outDur = if ([string]::IsNullOrWhiteSpace($outDurText)) { 0.0 } else { [double]::Parse($outDurText,[Globalization.CultureInfo]::InvariantCulture) }
+    $rate = Convert-Fraction ([string](Get-Field $outVideoStream "avg_frame_rate" ""))
     $fps = if ($sw.Elapsed.TotalSeconds -gt 0) { [math]::Round(($outDur*$rate)/$sw.Elapsed.TotalSeconds,2) } else { 0 }
     $factor = if ($sw.Elapsed.TotalSeconds -gt 0) { [math]::Round($outDur/$sw.Elapsed.TotalSeconds,3) } else { 0 }
     $outBytes = (Get-Item -LiteralPath $out).Length
     $sizeMB = [math]::Round($outBytes/1MB,2)
     $totalBitrate = if ($outDur -gt 0) { [math]::Round((($outBytes*8/$outDur)/1000000),3) } else { 0 }
-    $videoBitrate = if ($outStream.bit_rate) { [math]::Round(([double]$outStream.bit_rate/1000000),3) } else { 0 }
+    $outVideoBitrateText = [string](Get-Field $outVideoStream "bit_rate" "")
+    $videoBitrate = if ([string]::IsNullOrWhiteSpace($outVideoBitrateText)) { 0 } else { [math]::Round(([double]$outVideoBitrateText/1000000),3) }
     $minsPerHour = if ($factor -gt 0) { [math]::Round(60/$factor,1) } else { 0 }
     $ratioBasis = if ($videoBitrate -gt 0) { "output_video_stream" } else { "output_container_total" }
     $ratioOutputBitrate = if ($videoBitrate -gt 0) { $videoBitrate } else { $totalBitrate }
@@ -168,7 +184,7 @@ foreach ($name in $testProfiles) {
     $reductionPercent = if ($compressionRatio -gt 0) { [math]::Round((1-(1/$compressionRatio))*100,2) } else { 0 }
 
     $row = [pscustomobject]@{
-        CompletedAt=(Get-Date).ToString("o"); Profile=$name; Encoder=$Encoder; CRF=$crf; Preset=$Preset; InputFile=$InputFile; SampleSeconds=$outDur
+        CompletedAt=(Get-Date).ToString("o"); Profile=$name; Encoder=$Encoder; CRF=$crf; Preset=$Preset; X265Pools=$X265Pools; X265FrameThreads=$X265FrameThreads; InputFile=$InputFile; SampleSeconds=$outDur
         EncodeSeconds=[math]::Round($sw.Elapsed.TotalSeconds,2); EncodeFPS=$fps; RealTimeFactor=$factor
         ProjectedMinutesPerSourceHour=$minsPerHour; SourceBitrateMbps=$sourceBitrateMbps; SourceBitrateBasis=$sourceBitrateBasis
         OutputMB=$sizeMB; OutputVideoBitrateMbps=$videoBitrate; OutputTotalBitrateMbps=$totalBitrate

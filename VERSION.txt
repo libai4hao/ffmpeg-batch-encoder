@@ -1,5 +1,8 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.8.2
-Sidecar manifest kitVersion: 3.8 (unchanged; compatible with existing verified V3.8 outputs)
-Consistency (V3.8.2): Search-Logs -ResolutionClass filter, root-preserving recursive log search, current SKIPPED_* status whitelist, FailuresOnly parity with the main script; Benchmark documentation corrected to its actual SDR 8-bit-only behavior. Encoding parameters unchanged.
+Package version: 3.8.3
+Runtime requirement: PowerShell 7.0+ (pwsh; Windows PowerShell 5.1 is NOT supported and fails at #Requires)
+Sidecar manifest kitVersion: 3.8 (unchanged; existing verified V3.8 outputs stay valid across FFmpeg upgrades and input-folder moves)
+Consistency (V3.8.3): third-party review follow-up — resume manifest no longer compares FFmpeg version or absolute source path, throughput-based batch ETA, Global mutex with Local fallback, strict-mode-safe property access, channel-graded AAC fallback, gamma22/gamma28 transfer downgraded to warning, field_order unknown warning, benchmark pools/frame-threads aligned with the encoder, environment smoke test covers -fps_mode/-stats_period, Run-NightBatch passthrough and empty-batch warnings, new audio/subtitle/rotation regression. Encoding parameters and output structure unchanged.
+Known limits (V3.8.3): blocking progress read has no per-file watchdog; field_order unknown is not deep-probed for interlacing; profiles.json is documentation-only, not a runtime config.
+Hotfix (V3.8.2): Search-Logs -ResolutionClass filter, root-preserving recursive log search, current SKIPPED_* status whitelist, FailuresOnly parity with the main script; Benchmark documentation corrected to its actual SDR 8-bit-only behavior.
 Hotfix (V3.8.1): empty-collection summary aggregation, resumed-output metrics, adaptive byte units, anamorphic display dimensions, BT.2020 SDR environment warning.

@@ -1,5 +1,23 @@
 ﻿# Changelog
 
+## V3.8.3 — 第三方审查复核与夜间批次稳健性
+
+- **要求 PowerShell 7**：所有核心脚本加 `#Requires -Version 7.0`。本机实测 Windows PowerShell 5.1 在 `$ErrorActionPreference='Stop'` 下把 FFmpeg/FFprobe 的任意 stderr 行转成终止性 `RemoteException`，且 `2>>` 目标日志为 0 字节，会中断 FFprobe、解码校验和基准脚本；README 明示 5.1 不受支持。
+- **断点清单不再因 FFmpeg 升级或搬家作废**：`ffmpegVersion` 与源文件绝对路径改为“只记录不比较”，源身份用文件名 + 字节数 + 最后修改时间；sidecar 自身位置已编码源相对路径。版本漂移每批只记一次 INFO。升级 FFmpeg、改输入目录名/盘符后不再产生整批 `SKIPPED_STALE_EXISTING`。
+- **批次 ETA 重写**：不再按“已完成文件均值 × 剩余文件数”（跳过的 0 秒文件会把 ETA 压到几分钟）。改用剩余源字节 / 实测编码吞吐 + 当前文件剩余时间；首个文件完成前显示未知。实测断点续跑场景不再出现“马上完成”。
+- **输出互斥改为机器级**：`Global\` 命名 Mutex，任务计划程序与交互会话互斥；无 `SeCreateGlobalPrivilege` 时回退 `Local\` 并告警。实测两个 pwsh 实例并发压同一目标：一个成功，另一个 `SKIPPED_LOCKED`。
+- **StrictMode 不再掩盖真实失败原因**：主脚本/基准脚本全量改用 `Get-ObjectField` 安全取属性（含 `$v.index`、字幕流 index、输出 codec/profile/pix_fmt）。截断 MP4 实测：以前报 `property 'pix_fmt' cannot be found`，现在报真实探测失败原因。
+- **AAC 回退码率按声道分级**：≤1ch 128k、2ch 192k、3–4ch 256k、5.1 320k、7.1 448k；直拷路径不变。实测单声道 126k、立体声 177k、AC3 直拷 384k、ALAC 164k。
+- **gamma22/gamma28 不再让文件失败**：libx265 实测拒绝这两个 transfer（输出 VUI 变 unknown，主脚本色彩校验会判 FAILED）。现从 x265 白名单移除，丢弃该标记并 WARN，色彩校验允许 unknown；`bt470m`/`bt470bg` 实测被 x265 接受，保留。
+- **隔行 unknown 告警**：`field_order` 为空/unknown 时按逐行处理并记 `file-field-order-unknown` WARN；tt/bb/tb/bt 仍跳过。不做 idet 深度探测（已知限制）。
+- **Benchmark 与主脚本线程一致**：新增 `-X265Pools`/`-X265FrameThreads`，默认 8/2，写入 `-x265-params`、日志和 CSV；此前基准用 x265 默认全线程，会系统性高估夜间速度。
+- **环境烟测补参数**：`Test-Environment.ps1` 验证主脚本真正依赖的 `-fps_mode`（FFmpeg 5.1+）和 `-stats_period`，避免旧版 FFmpeg 整晚秒失败。
+- **Run-NightBatch 透传与空批次**：新增 `-Preset`/`-CRF`/`-SkipExistingHEVC`；输入目录无视频只记空批次警告，不再让整晚返回失败。实测透传生效、exit 0。
+- **新增 `Test-Audio-Subtitles-Rotation.ps1`**：覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声/单声道码率区间）、SRT→mov_text、旋转 90° 输出 240×320 且不残留 rotation side data；自带回归此前全是 `-an`，音频/字幕/旋转零覆盖。
+- **回归补“版本升级 + 目录搬家”步骤**：`Test-Regression.ps1` 新增 `[5b/8]`，改写 manifest 版本并把源复制到新目录后重跑，断言 8 个 `SKIPPED_EXISTS`、0 新编码、exit 0。
+- 文档回写：README 的隔行表、ETA、断点清单、音频码率、Mutex、Benchmark 线程、已知限制；`profiles.json` 标注 `runtime_config: false` 并补音频/清单/Mutex 说明。
+- 保持 sidecar `kitVersion = "3.8"`，不改变编码输出参数，已验证的 V3.8 输出无需重压。
+
 ## V3.8.2 — 代码与文档一致性校正
 
 - Search-Logs 新增 `-ResolutionClass`（SD/HD/FHD/QHD/UHD 五档）过滤：Report 读 CSV 的 `ResolutionClass` 列，Event 读 JSONL 的 `resolutionClass`。

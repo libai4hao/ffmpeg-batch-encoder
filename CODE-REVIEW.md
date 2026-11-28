@@ -1,10 +1,10 @@
-﻿# Code Review — FFmpeg Multi-Resolution Batch Kit V3.8.1
+﻿# Code Review — FFmpeg Multi-Resolution Batch Kit V3.8.3
 
 ## 审查范围与结论
 
 本轮审查覆盖 `Compress-Video.ps1`、`Benchmark-Profile.ps1`、`Search-Logs.ps1`、`Run-NightBatch.ps1`、`Test-Environment.ps1`、`Test-Regression.ps1`、FFmpeg/FFprobe 参数拼装、分辨率/SAR/旋转、位深和色彩元数据、音轨/字幕映射、覆盖与断点恢复、日志/进度和任务退出码。
 
-**结论：** V3.8 已由用户在 Windows PowerShell 7.6.10 上执行环境检查和混合分辨率回归首轮；首轮 8 个成功、2 个预期跳过，文件级断点识别也工作，但第二次全跳过批次在汇总阶段暴露空集合 `Sum` 缺陷，导致该次回归未完成。V3.8.1 已修复该问题并新增回归断言，仍需用户在原 Windows 环境重新执行以确认补丁。
+**结论：** V3.8.3 已在 Windows 11 + PowerShell 7.6.4 + FFmpeg `2026-11-11` 实机跑完全部三套测试（环境检查、字典回归、音轨/字幕/旋转回归），13 条第三方审查发现中 10 条确认并修复，3 条作为已知限制或文档声明处理；未发现数据破坏性缺陷。Windows PowerShell 5.1 经实测确认不可用，改为一律要求 PowerShell 7。详见末章。
 
 ## 本轮发现并修复的问题
 
@@ -22,7 +22,7 @@
 | High | 递归目录中同名文件可能覆盖；输出目录设为输入父目录可能将输出重新扫描 | 保留输入相对目录结构；规范化路径并限制输出目录边界；拒绝输出目录作为输入父目录 |
 | High | 源文件扫描后消失、子目录不可写时，路径/源文件信息在 try 外读取可能中断整个批次 | 每个文件的快照、目录创建、编码和验证都在独立 try/catch/finally 中；失败仍写 CSV 行 |
 | High | BT.2020 primaries 单独不等同 HDR；简单按 BT.2020 跳过会误伤 SDR，忽略未知 transfer 又可能误压 HDR | PQ/HLG、Dolby Vision、HDR mastering/content-light side data 保护性跳过；BT.2020 + 明确 SDR transfer 允许通过；未知/缺失 transfer 记为 `SKIPPED_AMBIGUOUS_BT2020` |
-| High | 旧输出仅因 FFprobe 可读取就被当成成功，不能证明源文件/参数/输出结构匹配 | 旁置 JSON 清单校验源路径、大小、修改时间、编码设置、FFmpeg 版本、输出 codec/Profile、分辨率、pix_fmt、时长、音轨/字幕数和输出字节数；不匹配不会自动覆盖 |
+| High | 旧输出仅因 FFprobe 可读取就被当成成功，不能证明源文件/参数/输出结构匹配 | 旁置 JSON 清单校验源文件名、大小、修改时间、编码设置、输出 codec/Profile、分辨率、pix_fmt、时长、音轨/字幕数和输出字节数；FFmpeg 版本与绝对路径只记录不比较（V3.8.3 放宽，见末章）；不匹配不会自动覆盖 |
 | High | `yuvj420p` full-range 输入可能被错误当作 limited range | 在 FFprobe 未给 `color_range` 时按 full range 处理；编码后核对 full-range 标记 |
 | Medium | 搜索根目录存在根级 `_logs` 时，旧检索逻辑会缩窄到该目录，漏掉 `Live/Movies/MMD` 的嵌套日志 | V3.8.2 已实装：保留调用方根目录，递归检索所有下级 `_logs` |
 | Medium | 空目录配合 `-ExitWithCode` 可能在设置全局状态后仍以进程码 0 返回 | 空批次显式 `exit 2` |
@@ -39,7 +39,7 @@
 - `-MaxHeight 720|1080|1440|2160` 只下采样超过上限的素材；`0` 代表原分辨率。
 - 8-bit SDR 4:2:0 使用 HEVC Main；10-bit SDR 4:2:0 使用 HEVC Main10。
 - PQ/HLG、Dolby Vision 和明确 HDR mastering/content-light side data 保护性跳过；BT.2020 的判断遵循上面的 transfer 规则。
-- 4:2:2、4:4:4、12-bit+、未知 pixel format 和隔行素材保护性跳过，不做隐式色度/位深转换或去隔行。
+- 4:2:2、4:4:4、12-bit+、未知 pixel format 保护性跳过，不做隐式色度/位深转换。`field_order` 为 tt/bb/tb/bt 的隔行素材保护性跳过；`field_order` 为 unknown/缺失时按逐行处理并告警（V3.8.3）。
 - AAC/MP3/AC3/E-AC3/ALAC 尝试直拷；FLAC/常见整数 PCM 转 ALAC；其他音频转 AAC。部分音频即使可封装进 MP4，也不保证所有手机都支持。
 - MP4 文本字幕转 `mov_text`；位图字幕、MKV 附件、字体附件以及 ASS/SSA 的完整样式/特效不能完整保留。
 - 只处理第一条非封面视频流。源文件不会被删除或覆盖。
@@ -47,15 +47,17 @@
 
 ## 尚存风险 / 不应夸大的能力
 
-1. **Windows PowerShell 5.1 尚未实机执行。** 用户已在 PowerShell 7.6.10 上完成环境检查和首轮回归（见下方 V3.8.1 章节）；5.1 分支目前只有 UTF-8 BOM 与 AST/静态检查，仍需在 5.1 上跑一次 `Test-Environment.ps1` 和 `Test-Regression.ps1`。
+1. **Windows PowerShell 5.1 明确不支持（V3.8.3 实测定性）。** 在本机 5.1 上以 `$ErrorActionPreference='Stop'` 重定向原生命令 stderr，任意一行 stderr（如 ffprobe 的 `Invalid data found...`）都会变成终止性 `RemoteException`，且 `2>>` 目标日志为 0 字节；`>>` 还会写 UTF-16。因此核心脚本统一加 `#Requires -Version 7.0`，不再声称兼容 5.1。若必须回到 5.1，需把所有原生命令改走 `ProcessStartInfo` 捕获。
 2. **RX 6650 XT AMF 尚未实机验证。** 当前 FFmpeg 环境有 `libx265`，没有 `hevc_amf`；AMF 输出 pix_fmt 适配只是防御性处理，实际仍依赖用户的 FFmpeg build、AMD 驱动和 AMF runtime。
-3. **源文件断点指纹不是 SHA-256。** 当前比较路径、文件大小和最后修改时间；若文件内容变化但路径、大小和时间戳完全相同，变更可能无法识别。内容哈希可增强可靠性，但会额外读取整份大文件。
+3. **源文件断点指纹不是 SHA-256。** 当前比较文件名、文件大小和最后修改时间；若文件内容变化但三者完全相同，变更可能无法识别。内容哈希可增强可靠性，但会额外读取整份大文件。
 4. **HDR 检测依赖元数据。** 若 HDR transfer/primaries/side data 被全部剥除或错误标记，FFprobe 无法百分之百推断真实 HDR；未知来源需要人工核对。
-5. **Local Mutex 只跨同一 Windows 登录会话。** 不同账号/会话不要同时写相同输出目录。
+5. **跨会话互斥依赖 `Global\`；受限账号会回退 `Local\`。** V3.8.3 改为机器级 Mutex，正常交互/任务计划程序可互斥；无 `SeCreateGlobalPrivilege` 时退回会话级并告警，此时不要跨会话并发写同一目标。
 6. **FFmpeg stderr 在进程结束后落盘。** JSONL 进度事件会边编码边保存；突然断电/强杀进程时，尚未读取完的 stderr 诊断日志可能不完整。
 7. **MP4/HEVC 不等于所有设备绝对兼容。** 部分 Windows 安装可能需要 HEVC 扩展，部分旧设备不支持 Main10 或个别复制的音频编码；应在目标设备抽样播放。
-8. **批次总进度按文件数量计权。** 当前文件进度按时间；总百分比与 ETA 在文件时长/分辨率差异很大时只作估算。
+8. **批次总进度按文件数量计权；ETA 按源字节吞吐估算。** V3.8.3 改为“剩余源字节 / 实测编码吞吐 + 当前文件剩余”，不再是按文件数平均；首个文件完成前无吞吐样本，ETA 未知。文件大小差异极大时仍属估算。
 9. **内容类型不能靠 FFprobe 自动判断。** 实拍、电影、MMD 需要通过目录或 `-Profile` 指定。
+10. **进度读取无看门狗（已知限制）。** 进度用阻塞 `ReadLine()`；FFmpeg 若卡死（典型是网络盘/坏盘），批次会一直停住，没有单文件超时或自动放弃。
+11. **隔行深探测未做（已知限制）。** 仅按 `field_order` 判断；标错场序的真实素材仍可能被当逐行压出梳状条纹，需要人工 `idet` 复核。
 
 ## 当前环境完成的验证
 
@@ -144,4 +146,37 @@
 - README 日志结构示例补上 runId 的 `-{8位GUID}` 后缀。
 - README 补默认输出目录：省略 `-OutputPath` 时为输入路径上一级的 `encoded`。
 - `profiles.json` 的 `code_review.version` 对齐到 `3.8.2`（`kit_version` 仍为 sidecar 版本 `3.8`）。
+
+## V3.8.3 — 第三方审查报告复核（Windows 实机）
+
+### 复核方法与环境
+
+- 环境：Windows 11 + PowerShell **7.6.4**（`pwsh`）与 Windows PowerShell 5.1（仅用于验证 5.1 行为）；FFmpeg/FFprobe `2026-11-11-git-23c4540053-full_build-www.gyan.dev`（`libx265` 可用，`hevc_amf` 不可用）。
+- 先跑基线 `Test-Regression.ps1`：8 成功、2 预期跳过、13.1 秒，确认测试环境可用；再逐条对照代码并做针对性实测。审查报告在 Linux pwsh 7.4.6 + FFmpeg 6.1.1 上完成，未覆盖 Windows/5.1。
+- 报告称“未发现会破坏数据的 bug”，复核同意：原子发布、互斥、源变更拒绝发布、SAR/旋转、sidecar 设计没有数据破坏性缺陷。13 条问题中 10 条确认成立并修复，3 条确认为已知限制或文档问题。
+
+### 逐条结论
+
+| # | 报告问题 | 复核结论 | 处理 |
+|---|---|---|---|
+| 1 | 清单比较 FFmpeg 版本与源绝对路径，升级/搬家后整批 `SKIPPED_STALE_EXISTING` | **成立**。原代码比较 `ffmpegVersion` 与 `source` 绝对路径；`cp -rp` 换目录后 5 个文件全部 STALE | 版本与绝对路径改为只记录不比较；源身份改文件名 + 字节数 + mtime；版本漂移每批记一次 INFO。回归 `[5b/8]` 实测 8 个 `SKIPPED_EXISTS`、0 新编码、exit 0 |
+| 2 | Benchmark 没有 pools/frame-threads | **成立**。脚本里确实没有这两个词 | 新增 `-X265Pools`/`-X265FrameThreads`（默认 8/2），拼进 `-x265-params`、日志、CSV。报告说“README 明确说两者不可比”属误读：README 指与不限线程的公开跑分不可比；已补“基准默认与主脚本一致” |
+| 3 | 原生命令 stderr 重定向在 5.1 有风险 | **成立且更严重**。5.1 实测 `Stop` 下任意 stderr 行变成终止性 `RemoteException`，日志 0 字节，`>>` 写 UTF-16 | 不重构重定向；所有核心脚本加 `#Requires -Version 7.0`，README 明示 5.1 不支持并给出证据 |
+| 4 | 环境烟测没探测 `-fps_mode`/`-stats_period` | **成立** | 烟测命令补 `-fps_mode passthrough -stats_period 1`（及 `-x265-params pools=2:frame-threads=1`），实测通过 |
+| 5 | 批次 ETA 把跳过文件算进均值、按文件数而非时长加权 | **成立**。续跑时跳过文件≈0 秒会把 ETA 压到几分钟 | 重写为“剩余源字节 / 实测编码吞吐 + 当前文件剩余”；仅成功且 encodeSeconds>0 计入吞吐；首个文件前未知。实测 3 文件场景 ETA 从 0 恢复为 166s/115s 递减 |
+| 6 | Mutex 是 `Local\`，跨会话不互斥 | **成立** | 改 `Global\FFmpegBatch_<sha256>`，无权限回退 `Local\` 并告警。实测两个 pwsh 并发：一个 SUCCESS，一个 `SKIPPED_LOCKED` |
+| 7 | `ReadLine()` 阻塞，无单文件超时/卡死检测 | **成立** | **本次不修**，保留为已知限制：需把进度读取改 `ReadLineAsync`+超时或加看门狗，改动面与回归成本大于收益；文档明示 |
+| 8 | 直接访问 `$v.pix_fmt` 等绕过 `Get-ObjectField`，截断 MP4 报错误原因 | **成立**。StrictMode 下抛 `The property 'pix_fmt' cannot be found` | 主脚本/基准全量改为安全取属性（含 `$v.index`、字幕 index、输出 codec/profile/pix_fmt），新增局部变量承接。截断 MP4 现在报真实探测错误 |
+| 9 | `bt470m`/`bt470bg` 不出现；gamma22/gamma28 不被 x265 接受 | **前半不成立，后半成立且更严重**。实测 x265 接受 `bt470m`/`bt470bg`，ffprobe 也能输出；`gamma22`/`gamma28` 报 `Invalid value for transfer` 且完全不写 VUI，ffprobe 读回 `unknown`，会触发色彩校验 FAILED（报告猜“影响很小”） | gamma22/28 移出 x265 白名单，改为丢弃标记 + WARN + 校验允许 unknown；`bt470m`/`bt470bg` 保留。ffmpeg 无法生成 gamma22 源样片（libx264 也拒绝该名称），该分支为代码审查 + 机制验证 |
+| 10 | CRF/x265 参数在 3 处重复，`profiles.json` 无人读取 | **成立** | **不做结构性合并**；`profiles.json` 标注 `runtime_config: false` 与 note，README 明示它是文档清单，避免误改 JSON 期待生效 |
+| 11 | Run-NightBatch 不能透传参数；空目录算失败 | **成立** | 新增 `-Preset`/`-CRF`/`-SkipExistingHEVC`；空批次改为警告不计失败。实测日志 `CRF=30 Preset=ultrafast`、两个空批次警告、exit 0 |
+| 12 | AAC 回退单/立体声都 256k，7.1 只 320k | **成立** | 新增 `Get-FallbackAudioBitrate`：≤1ch 128k、2ch 192k、3–4ch 256k、5.1 320k、7.1 448k。实测输出 126k/177k |
+| 13 | 隔行只看 `field_order`，unknown 静默当逐行 | **成立** | 加 `field-order-unknown` WARN，仍按逐行；tt/bb/tb/bt 仍跳过。**不做 idet 深探测**，列为已知限制 |
+
+### 复核中新增的覆盖与验证
+
+- 自带回归样片全部 `-an`，音频/字幕/旋转零覆盖。新增 `Test-Audio-Subtitles-Rotation.ps1`：多音轨 mkv（AAC 2ch、AC3 5.1、FLAC、float PCM 2ch/1ch）+ SRT，以及 `-display_rotation 90` 旋转样片。断言音轨编码序列、声道数、码率区间、`mov_text`、输出 240×320 且无 rotation side data；实测通过。
+- `-metadata rotate=90` 在 FFmpeg 8 不写 side data，测试改用 `-display_rotation 90 -i in -c copy`。
+- 最终验证：`Test-Environment.ps1`、`Test-Regression.ps1`、`Test-Audio-Subtitles-Rotation.ps1` 全部通过；所有 `.ps1` 为 UTF-8 BOM。
+- 未覆盖：AMF 硬件路径、真实 HDR 素材、VFR、Windows 5.1（已改为不支持）。
 

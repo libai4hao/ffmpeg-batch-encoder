@@ -1,4 +1,6 @@
-﻿[CmdletBinding()]
+﻿#Requires -Version 7.0
+
+[CmdletBinding()]
 param([string]$Sample = "")
 $ErrorActionPreference = "Stop"
 
@@ -20,11 +22,11 @@ if ($encoderText -match '(?m)\bhevc_amf\b') { Write-Host "[OK] hevc_amf 可用�
 else { Write-Warning "未发现 hevc_amf；AMF 加速模式不可用，但不影响 x265 软件编码。" }
 
 # Smoke-test FFmpeg's machine-readable progress protocol used by Compress-Video.ps1.
-$progressProbe = & $ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:r=1" -frames:v 1 -c:v libx265 -preset ultrafast -progress pipe:1 -nostats -f null NUL 2>$null
+$progressProbe = & $ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:r=1" -frames:v 1 -c:v libx265 -preset ultrafast -x265-params "pools=2:frame-threads=1" -fps_mode passthrough -max_muxing_queue_size 2048 -stats_period 1 -progress pipe:1 -nostats -f null NUL 2>$null
 if ($LASTEXITCODE -eq 0 -and ($progressProbe -contains "progress=end")) {
     Write-Host "[OK] FFmpeg -progress pipe:1 可用" -ForegroundColor Green
 } else {
-    throw "FFmpeg 进度协议烟测失败；请检查 FFmpeg 构建和 libx265。"
+    throw "FFmpeg 烟测失败：需要 libx265、-progress pipe:1、-fps_mode（FFmpeg 5.1+）和 -stats_period；请升级 FFmpeg 构建。"
 }
 
 if ($Sample) {

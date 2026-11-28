@@ -1,13 +1,14 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.8.2
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.8.3
 
-要求 Windows PowerShell 5.1 或 PowerShell 7；脚本均使用 UTF-8 BOM，避免 Windows PowerShell 5.1 中文乱码。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
+要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。文本文件均使用 UTF-8 BOM。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
 
 ## 目录
 
 - `Compress-Video.ps1`：批量编码、保护性跳过、验证、CSV 统计
 - `Benchmark-Profile.ps1`：用你的真实素材测出实际 FPS、实时倍速和每小时源视频耗时
-- `Test-Environment.ps1`：检查 FFmpeg、FFprobe、libx265、AMF 和进度协议
-- `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR 样片，回归检查缩放、色彩识别、Main10、解码和断点恢复
+- `Test-Environment.ps1`：检查 FFmpeg、FFprobe、libx265、AMF、`-progress pipe:1`、`-fps_mode` 和 `-stats_period`
+- `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR 样片，回归检查缩放、色彩识别、Main10、解码、断点恢复，以及 FFmpeg 版本/输入目录变化后仍能复用已验证输出
+- `Test-Audio-Subtitles-Rotation.ps1`：回归检查音轨直拷/FLAC→ALAC/float PCM→AAC 的码率、SRT→mov_text、旋转 90° 的输出尺寸
 - `Run-NightBatch.ps1`：按实拍、电影、MMD 顺序运行整夜批次
 - `START-NIGHT-BATCH.example.ps1`：夜间批次启动脚本模板
 - `Search-Logs.ps1`：按文件名、关键词、级别、状态、预设、时间范围检索日志和 CSV
@@ -38,7 +39,8 @@
 | BT.2020 + 明确 SDR transfer（例如 bt709） | 按源位深 Main/Main10 | 允许编码，保留 BT.2020 primaries / matrix / transfer VUI |
 | BT.2020 + transfer 缺失/未知 | — | `SKIPPED_AMBIGUOUS_BT2020`，保护性跳过 |
 | 4:2:2、4:4:4、12-bit 或未知像素格式 | — | 保护性跳过，避免隐式色度/位深损失 |
-| 隔行视频 | — | 保护性跳过，需单独制定去隔行策略 |
+| 隔行视频（field_order 为 tt/bb/tb/bt） | — | 保护性跳过，需单独制定去隔行策略 |
+| field_order 为 unknown/缺失 | — | 按逐行处理并在日志里告警；疑似隔行需先人工去隔行 |
 
 ### 多分辨率预估
 
@@ -55,7 +57,7 @@ CRF 是恒定质量目标，不是固定码率或固定压缩比。输出体积�
 
 ## 2. 速度估计与校准
 
-速度表仅用于夜间任务容量规划，尤其 4K 与 60fps 素材误差会很大；当前工程默认限制 x265 线程池为 8 个工作线程，与不限制线程的公开跑分不能直接比较。实际速度取决于 preset、分辨率、帧率、源编码解码成本、片源复杂度、温度、功耗和内存。必须用 `Benchmark-Profile.ps1` 在目标机器、目标素材上实测后再估算批次时间。
+速度表仅用于夜间任务容量规划，尤其 4K 与 60fps 素材误差会很大；当前工程默认限制 x265 线程池为 8 个工作线程、frame-threads 为 2，与不限制线程的公开跑分不能直接比较。`Benchmark-Profile.ps1` 默认使用与主脚本相同的 `pools=8:frame-threads=2`，因此它的结果可用于估算本工程夜间批次的实际速度。实际速度取决于 preset、分辨率、帧率、源编码解码成本、片源复杂度、温度、功耗和内存。必须用 `Benchmark-Profile.ps1` 在目标机器、目标素材上实测后再估算批次时间。
 
 用自己的素材校准（建议每类取典型样片，选有代表性的片段；默认从 5 分钟处截取 180 秒）：
 
@@ -71,7 +73,7 @@ CRF 是恒定质量目标，不是固定码率或固定压缩比。输出体积�
 .\Benchmark-Profile.ps1 -InputFile "D:\Videos\sample.mp4" -Profile all -Encoder x265 -Start "00:05:00" -SampleSeconds 180
 ```
 
-如果样片不足 8 分钟，把 `-Start` 改为 `00:00:00`。基准报告记录样片路径、Profile/CRF/Preset/Encoder、EncodeFPS、RealTimeFactor、每小时源视频预计耗时、测试片段体积、总码率和压缩比。**基准脚本目前只接受 SDR 8-bit 4:2:0 样片**：10-bit SDR、PQ/HLG、BT.2020 primaries 或带 HDR side data 的样片会被直接拒绝；10-bit SDR 的实际速度请用主脚本 `Compress-Video.ps1` 的 Main10 路径实测。若 FFprobe 未提供源视频流码率，则不会伪造压缩比。用同一片段比较，才能比较不同 profile 的耗时。
+如果样片不足 8 分钟，把 `-Start` 改为 `00:00:00`。基准报告记录样片路径、Profile/CRF/Preset/Encoder、`X265Pools`/`X265FrameThreads`、EncodeFPS、RealTimeFactor、每小时源视频预计耗时、测试片段体积、总码率和压缩比。基准默认 `pools=8:frame-threads=2`，与主脚本一致；可用 `-X265Pools`、`-X265FrameThreads` 覆盖，报告与日志都会记录实际值。**基准脚本目前只接受 SDR 8-bit 4:2:0 样片**：10-bit SDR、PQ/HLG、BT.2020 primaries 或带 HDR side data 的样片会被直接拒绝；10-bit SDR 的实际速度请用主脚本 `Compress-Video.ps1` 的 Main10 路径实测。若 FFprobe 未提供源视频流码率，则不会伪造压缩比。用同一片段比较，才能比较不同 profile 的耗时。
 
 AMF 快速模式基准：
 
@@ -99,7 +101,7 @@ ffmpeg -hide_banner -encoders | findstr /i "libx265 hevc_amf"
 .\Test-Environment.ps1 -Sample "D:\Videos\sample.mp4"
 ```
 
-必须有 `libx265`。环境检查还会运行一段 64×64 的超短测试，验证 `-progress pipe:1` 进度协议；`hevc_amf` 是可选项。建议首次使用先运行 `Test-Regression.ps1`，它会在 TEMP 创建唯一测试目录，成功后自动清理；失败时保留现场。若传入自定义 `-WorkDirectory`，必须是空目录，默认不会自动删除；只有额外指定 `-CleanupWorkDirectory` 才会在成功后清理。`profiles.json` 是便于查看/版本管理的参数清单，目前不是运行时配置文件，修改 JSON 不会自动改变 PowerShell 脚本内的编码参数。AMF 具体参数以当前 FFmpeg 编码器帮助为准：
+必须有 `libx265`。环境检查会运行一段 64×64 的超短测试，验证 `-progress pipe:1`、`-fps_mode`（FFmpeg 5.1+）和 `-stats_period` 这些主脚本实际使用的参数；`hevc_amf` 是可选项。建议首次使用先运行 `Test-Regression.ps1`，它会在 TEMP 创建唯一测试目录，成功后自动清理；失败时保留现场。若传入自定义 `-WorkDirectory`，必须是空目录，默认不会自动删除；只有额外指定 `-CleanupWorkDirectory` 才会在成功后清理。`profiles.json` 是便于查看/版本管理的参数清单，目前不是运行时配置文件，修改 JSON 不会自动改变 PowerShell 脚本内的编码参数。AMF 具体参数以当前 FFmpeg 编码器帮助为准：
 
 ```powershell
 ffmpeg -hide_banner -h encoder=hevc_amf
@@ -113,7 +115,12 @@ ffmpeg -hide_banner -h encoder=hevc_amf
 .\Test-Regression.ps1 -KeepWorkDirectory
 ```
 
-测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、完整解码和第二次运行清单匹配。测试只验证当前 Windows/FFmpeg 环境，不代表 RX 6650 XT AMF 实机已经通过。
+```powershell
+# 音轨直拷/转码、字幕 mov_text、旋转输出尺寸：
+.\Test-Audio-Subtitles-Rotation.ps1
+```
+
+测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、完整解码、第二次运行清单匹配，以及“FFmpeg 版本变化 + 输入目录移动”后仍识别 8 个已验证输出。`Test-Audio-Subtitles-Rotation.ps1` 另外覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声约 192k、单声道约 128k）、SRT→mov_text、旋转 90° 输出 240×320。测试只验证当前 Windows/FFmpeg 环境，不代表 RX 6650 XT AMF 实机已经通过。
 
 ## 4. 批量压制
 
@@ -179,7 +186,7 @@ ffmpeg -hide_banner -h encoder=hevc_amf
 .\Run-NightBatch.ps1 -LiveInput "D:\Videos\Live" -MovieInput "D:\Videos\Movies" -MmdInput "D:\Videos\MMD" -OutputRoot "D:\Encoded" -Recursive -NoProgress
 ```
 
-该脚本按实拍、电影、MMD 顺序串行处理，不会同时启动三个 x265 任务争抢 CPU；任一批次失败会在最后返回非零退出码。
+该脚本按实拍、电影、MMD 顺序串行处理，不会同时启动三个 x265 任务争抢 CPU；任一批次失败会在最后返回非零退出码。`-Preset`、`-CRF`、`-SkipExistingHEVC` 会透传给三个子批次（例如 `-Preset medium -CRF 23 -SkipExistingHEVC`）；某个输入目录里没有视频文件时只记为空批次警告，不计为失败。计划任务必须调用 `pwsh.exe`（PowerShell 7），不要用 `powershell.exe`。
 
 ### 自定义 CRF / preset
 
@@ -189,7 +196,7 @@ ffmpeg -hide_banner -h encoder=hevc_amf
 
 ### 进度显示控制
 
-默认显示两级进度：批次文件进度、当前文件编码进度。当前文件面板展示百分比、已编码时长/总时长、FFmpeg FPS、实时倍速、码率、已耗时和预计剩余时间；编码后还会切换到容器/音轨/字幕校验和完整解码验证阶段；批次面板展示文件序号以及成功/失败/跳过数。批次百分比按文件数量加权，不等于按视频总时长加权；ETA 是当前文件 ETA。
+默认显示两级进度：批次文件进度、当前文件编码进度。当前文件面板展示百分比、已编码时长/总时长、FFmpeg FPS、实时倍速、码率、已耗时和预计剩余时间；编码后还会切换到容器/音轨/字幕校验和完整解码验证阶段；批次面板展示文件序号以及成功/失败/跳过数。批次百分比按文件数量加权；批次 ETA 按“当前文件剩余时间 + 剩余源字节 / 已实测编码吞吐”估算，跳过的文件不再计入平均值，因此断点续跑不会显示成“马上完成”。首个文件完成前没有吞吐样本，批次 ETA 显示为未知。
 
 ```powershell
 # 默认每秒刷新一次 FFmpeg 进度
@@ -224,7 +231,7 @@ ffmpeg -hide_banner -h encoder=hevc_amf
 .\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -Profile live -Overwrite -Recursive
 ```
 
-默认已有目标必须同时满足 FFprobe 可读、旁置来源清单匹配、输出字节数/尺寸/位深/时长结构一致才会标记 `SKIPPED_EXISTS`。V3.7 及更旧版本的清单会标记为过期，需要显式 `-Overwrite` 重新建立 V3.8 清单；没有清单的旧版输出会标记 `SKIPPED_UNTRACKED_EXISTING`；源/参数不匹配会标记 `SKIPPED_STALE_EXISTING`；损坏或结构与 V3.8 清单不一致会标记 `SKIPPED_INVALID_EXISTING`。这些需处理状态会使批次返回非零；使用 `-Overwrite` 明确重新压制。覆盖前先验证新临时文件，并在发布新输出前删除旧清单，避免中断后旧清单错误绑定新文件。
+默认已有目标必须同时满足 FFprobe 可读、旁置来源清单匹配、输出字节数/尺寸/位深/时长结构一致才会标记 `SKIPPED_EXISTS`。清单中的 FFmpeg 版本与源文件绝对路径只作为来源记录、不参与匹配：升级 FFmpeg、移动输入目录或改盘符/目录名都不会作废已验证输出（版本不一致会在批次日志里记录一次）；源文件用文件名、字节数和最后修改时间识别（改名源文件会被判为 stale）。V3.7 及更旧版本的清单会标记为过期，需要显式 `-Overwrite` 重新建立 V3.8 清单；没有清单的旧版输出会标记 `SKIPPED_UNTRACKED_EXISTING`；源/参数不匹配会标记 `SKIPPED_STALE_EXISTING`；损坏或结构与 V3.8 清单不一致会标记 `SKIPPED_INVALID_EXISTING`。这些需处理状态会使批次返回非零；使用 `-Overwrite` 明确重新压制。覆盖前先验证新临时文件，并在发布新输出前删除旧清单，避免中断后旧清单错误绑定新文件。
 
 ## 5. 自动检测、分辨率策略与保护措施
 
@@ -239,7 +246,7 @@ ffmpeg -hide_banner -h encoder=hevc_amf
 | `-MaxHeight 1440` | 所有显示高度超过 1440 的源按比例降到最高 1440p；低于 1440p 不变 |
 | `-MaxHeight 2160` | 只限制源高度高于 2160 的视频，不做任何放大 |
 
-当前可自动处理 SDR 8-bit 4:2:0 和 SDR 10-bit 4:2:0。PQ、HLG、Dolby Vision 或有明确 HDR mastering/content-light side data 的素材保护性跳过；BT.2020 primaries 单独出现不再直接判 HDR，若 transfer 明确为 bt709 等 SDR 值则允许压制，并将已知 primaries/transfer/matrix 通过白名单写入 x265 VUI。若 HDR 元数据缺失或素材标签本身不可信，仅凭 FFprobe 无法百分之百识别 HDR；疑似 HDR 素材应人工核验。4:2:2、4:4:4、12-bit/更高或未知像素格式保护性跳过；隔行素材保护性跳过。HDR 流程需要进一步保留/验证 Mastering Display、Content Light Level 和 Dolby Vision RPU，不能套用 SDR 参数。
+当前可自动处理 SDR 8-bit 4:2:0 和 SDR 10-bit 4:2:0。PQ、HLG、Dolby Vision 或有明确 HDR mastering/content-light side data 的素材保护性跳过；BT.2020 primaries 单独出现不再直接判 HDR，若 transfer 明确为 bt709 等 SDR 值则允许压制，并将已知 primaries/transfer/matrix 通过白名单写入 x265 VUI。若 HDR 元数据缺失或素材标签本身不可信，仅凭 FFprobe 无法百分之百识别 HDR；疑似 HDR 素材应人工核验。4:2:2、4:4:4、12-bit/更高或未知像素格式保护性跳过；`field_order` 为 tt/bb/tb/bt 的隔行素材保护性跳过，`field_order` 为 unknown/缺失时按逐行处理并在日志里告警（容器没有声明场序的隔行素材需要人工确认）。gamma22/gamma28 的 SDR transfer 无法写入 HEVC VUI，会继续压制但输出 transfer 标记为 unknown 并记录警告。HDR 流程需要进一步保留/验证 Mastering Display、Content Light Level 和 Dolby Vision RPU，不能套用 SDR 参数。
 
 默认 x265 线程池为 8、frame-threads 为 2（参数可配置），目的是降低长时间满线程的概率，不是严格的 CPU 百分比限制。请监控温度、功耗和实际速度，不建议并行启动多个 x265 批次。
 
@@ -249,7 +256,7 @@ ffmpeg -hide_banner -h encoder=hevc_amf
 
 - AAC、MP3、AC3、E-AC3、ALAC 音轨：尝试直接复制，避免无意义的二次有损编码。
 - FLAC 和常见 PCM 音轨：转成 ALAC，保持解码后的 PCM 无损；体积可能变大。
-- 其他音频格式：转 AAC，立体声 256k、多声道 320k，保证 MP4/手机兼容性优先。
+- 其他音频格式：转 AAC。回退码率按声道数：单声道 128k、立体声 192k、3–4 声道 256k、5.1 320k、7.1 448k；MP4/手机兼容性优先。
 - MP4 文本字幕：转换为 `mov_text`。ASS/SSA 的字体、特效和复杂排版可能丢失；PGS/DVD 位图字幕不会写入 MP4。
 - 不保留 MKV 附件、字体附件和封面图；只处理第一条非封面视频流。
 
@@ -333,9 +340,9 @@ D:\Encoded\Movies\
 ### 失败恢复
 
 - 先写 `.partial.mp4`，结构检查及完整解码检查通过才发布正式文件。
-- 中断后，已经完成的输出会保留；重新运行时只有“输出可读且来源清单与源文件路径/大小/最后修改时间、压制参数、FFmpeg 版本和输出字节数一致”的文件才会自动跳过。来源清单为旁置 `*.ffmpeg-batch.json` 文件；这是元数据指纹，不是源文件内容哈希。
+- 中断后，已经完成的输出会保留；重新运行时只有“输出可读且来源清单与源文件文件名/大小/最后修改时间、压制参数和输出字节数一致”的文件才会自动跳过。来源清单为旁置 `*.ffmpeg-batch.json` 文件；这是元数据指纹，不是源文件内容哈希。清单里的 FFmpeg 版本和绝对路径只记录不比对，升级 FFmpeg 或移动输入目录不会让已验证输出失效；但重命名源文件会被判为 stale。
 - 旧版输出没有来源清单时会记为 `SKIPPED_UNTRACKED_EXISTING`，参数或源文件发生变化时记为 `SKIPPED_STALE_EXISTING`；损坏/结构不匹配记为 `SKIPPED_INVALID_EXISTING`。这些状态会让批次返回非零，避免把旧输出误认为本次任务成功。确认需要重压时使用 `-Overwrite`。恢复粒度是文件级：未完成的当前文件会从头重压，不支持从某一帧继续编码。
-- 同一输出目标使用当前 Windows 登录会话内命名 Mutex 防止多个 PowerShell 实例同时写相同临时文件；被另一实例占用的文件会记为 `SKIPPED_LOCKED`。跨 Windows 登录会话或不同账号时不共享 Local Mutex，建议不要同时对同一输出目录运行多个任务。
+- 同一输出目标使用机器级（`Global\`）命名 Mutex 防止多个 PowerShell 实例同时写相同临时文件，任务计划程序与交互会话都能互斥；被另一实例占用的文件会记为 `SKIPPED_LOCKED`。没有 `SeCreateGlobalPrivilege` 的受限账号会退回登录会话级 `Local\` 并记录警告，此时跨会话仍不互斥，建议不要同时运行多个任务。
 - 失败时默认删除临时文件；`-KeepFailedTemp` 可保留排错现场。
 - 源文件不会删除或覆盖。
 - `-NoDecodeVerify` 可跳过新输出的完整解码验证，但不建议用于重要收藏素材。`-VerifyExistingDecode` 可在断点重跑时对已匹配的既有输出再做一次完整解码检查；它会额外读取所有跳过文件，耗时可能很长。
@@ -371,3 +378,11 @@ D:\Encoded\Movies\
 ```
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
+
+## 已知限制（V3.8.3）
+
+- **Windows PowerShell 5.1 不支持**：已实测 `2>`/`2>>` 在 `Stop` 下会把 FFmpeg/FFprobe 的 stderr 变成终止性异常并留下空日志，因此所有核心脚本加 `#Requires -Version 7.0`。如确实需要 5.1，必须先把所有原生命令改成 `ProcessStartInfo` 捕获（见 CODE-REVIEW）。
+- **没有单文件看门狗**：进度读取是阻塞 `ReadLine()`；FFmpeg 若卡在坏盘/网络盘上，整晚批次会一起停住，只能人工发现。建议分批、不要直接对网络盘压制。
+- **隔行检测只看 `field_order`**：tt/bb/tb/bt 直接跳过；unknown 按逐行处理并告警，不做 idet 深度探测，标错场序的素材仍可能压出梳状条纹。
+- **gamma22/gamma28 的 transfer 会丢失**：libx265 不接受这两个名称，输出 VUI 标记为 unknown（日志告警），其余像素/色域参数照常保留。
+- AMF 路径、真实 HDR 素材、VFR 素材仍缺少实机验证；`profiles.json` 只是文档化参数清单，不是运行时配置。
