@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.8.4
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.8.5
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
 
@@ -9,6 +9,7 @@
 - `Test-Environment.ps1`：检查 FFmpeg、FFprobe、libx265、AMF、`-progress pipe:1`、`-fps_mode` 和 `-stats_period`
 - `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR 样片，回归检查缩放、色彩识别、Main10、解码、断点恢复、被跳过文件的分辨率分类、CSV BOM、清单参数哈希，以及 FFmpeg 版本/输入目录变化后仍能复用已验证输出
 - `Test-Audio-Subtitles-Rotation.ps1`：回归检查音轨直拷/FLAC→ALAC/float PCM→AAC 的码率、SRT→mov_text、旋转 90° 的输出尺寸
+- `Test-Filename-Punctuation.ps1`：回归检查中文标点/全角扩展名分隔符的文件能被扫描、正常输出且不产生 `..mp4`
 - `Run-NightBatch.ps1`：按实拍、电影、MMD 顺序运行整夜批次
 - `START-NIGHT-BATCH.example.ps1`：夜间批次启动脚本模板
 - `Search-Logs.ps1`：按文件名、关键词、级别、状态、预设、时间范围检索日志和 CSV
@@ -122,7 +123,12 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 .\Test-Audio-Subtitles-Rotation.ps1
 ```
 
-测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、被跳过文件仍有 ResolutionClass、CSV UTF-8 BOM、新清单的 encoderParamHash/audioPolicyVersion、完整解码、第二次运行清单匹配，以及“FFmpeg 版本变化 + 输入目录移动”后仍识别 8 个已验证输出。`Test-Audio-Subtitles-Rotation.ps1` 另外覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声约 192k、单声道约 128k）、SRT→mov_text、旋转 90° 输出 240×320。测试只验证当前 Windows/FFmpeg 环境，不代表 RX 6650 XT AMF 实机已经通过。
+```powershell
+# 中文标点/全角扩展名文件名：
+.\Test-Filename-Punctuation.ps1
+```
+
+测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、被跳过文件仍有 ResolutionClass、CSV UTF-8 BOM、新清单的 encoderParamHash/audioPolicyVersion、完整解码、第二次运行清单匹配，以及“FFmpeg 版本变化 + 输入目录移动”后仍识别 8 个已验证输出。`Test-Audio-Subtitles-Rotation.ps1` 另外覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声约 192k、单声道约 128k）、SRT→mov_text、旋转 90° 输出 240×320。`Test-Filename-Punctuation.ps1` 覆盖 `。mp4`/`．mp4`/中文标点 + 正常 `.mp4`/ASCII 方括号共 6 个名字。测试只验证当前 Windows/FFmpeg 环境，不代表 RX 6650 XT AMF 实机已经通过。
 
 ## 4. 批量压制
 
@@ -252,7 +258,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 默认 x265 线程池为 8、frame-threads 为 2（参数可配置），目的是降低长时间满线程的概率，不是严格的 CPU 百分比限制。请监控温度、功耗和实际速度，不建议并行启动多个 x265 批次。
 
-输出路径保留输入相对目录结构，减少递归批处理同名文件冲突。文件命名：非 MP4 输入为 `原名.源扩展名.mp4`；MP4 输入为 `原名.hevc.mp4`。
+输出路径保留输入相对目录结构，减少递归批处理同名文件冲突。文件命名：非 MP4 输入为 `原名.源扩展名.mp4`；MP4 输入为 `原名.hevc.mp4`。中文输入法把扩展名分隔符打成全角标点时（如 `视频。mp4`、`视频．mp4`），按 MP4 处理并输出 `原名.hevc.mp4`，不会生成 `原名.mp4..mp4`。
 
 ## 6. 音频、字幕与兼容性
 

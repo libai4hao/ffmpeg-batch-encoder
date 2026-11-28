@@ -1,10 +1,10 @@
-﻿# Code Review — FFmpeg Multi-Resolution Batch Kit V3.8.4
+﻿# Code Review — FFmpeg Multi-Resolution Batch Kit V3.8.5
 
 ## 审查范围与结论
 
 本轮审查覆盖 `Compress-Video.ps1`、`Benchmark-Profile.ps1`、`Search-Logs.ps1`、`Run-NightBatch.ps1`、`Test-Environment.ps1`、`Test-Regression.ps1`、FFmpeg/FFprobe 参数拼装、分辨率/SAR/旋转、位深和色彩元数据、音轨/字幕映射、覆盖与断点恢复、日志/进度和任务退出码。
 
-**结论：** V3.8.4 在 Windows 11 + PowerShell 7.6.4 + FFmpeg `2026-11-11` 上复核了第二轮只读代码审查，并跑完环境检查、字典回归（含新增断言）、音轨/字幕/旋转回归和基准冒烟。12 条发现中 10 条确认并修复，1 条（ETA 启动阶段保守）保留并写入已知限制，1 条（profile psy-rd）待确认；AMF 的 `-qp_b` 是确认的阻断性缺陷。Windows PowerShell 5.1 仍然不支持。详见末章。
+**结论：** V3.8.4 在 Windows 11 + PowerShell 7.6.4 + FFmpeg `2026-11-11` 上复核了第二轮只读代码审查，并跑完环境检查、字典回归（含新增断言）、音轨/字幕/旋转回归和基准冒烟。12 条发现中 10 条确认并修复，1 条（ETA 启动阶段保守）保留并写入已知限制，1 条（profile psy-rd）待确认；AMF 的 `-qp_b` 是确认的阻断性缺陷。Windows PowerShell 5.1 仍然不支持。V3.8.5 追加修复中文全角标点作为扩展名分隔符时的扫描漏检和输出双扩展名，详见末章。
 
 ## 本轮发现并修复的问题
 
@@ -209,4 +209,29 @@
 - `Benchmark-Profile.ps1` 冒烟：8 秒 720p 样片、默认 `-Start` 自动改 0 秒、`-MaxHeight 360` 输出 640×360、三 profile CSV 均有 BOM、样片默认删除；显式 `-Start 00:10:00` 对 6 秒样片给出明确错误。
 - 专项日志验证：中文名损坏源 `中文素材.mp4` 的 ffprobe 错误行完整写入日志，无替换字符；双视频轨 + 附件的 MKV 触发 `将丢弃未映射流：额外视频 1、附件 1`，随后正常 SUCCESS。
 - 未覆盖：真实 AMD 设备上的 AMF 编码、真实 HDR/VFR、中文系统 stderr 的实际乱码复现（已从机制上统一 UTF-8）。
+
+## V3.8.5 — 中文标点文件名扫描修复
+
+用户实测反馈：文件名带中文标点的视频“能正常发现”，进入处理时又提示找不到文件并失败退出。复现确认根因不在 FFprobe/参数传递（15 个带正常 `.mp4` 的中文标点名直接执行 `ffprobe` 全部退出码 0），而在**扫描阶段的扩展名判定**。
+
+### 根因
+
+- Windows/.NET 只把 ASCII `.` 当扩展名分隔符。`测试，视频。mp4` 在“视频”和 `mp4` 之间只有全角句号 `。`，`[IO.Path]::GetExtension()` / `FileInfo.Extension` 返回空。
+- 旧版 `Get-VideoFiles` 用 `$_.Extension.ToLowerInvariant()` 与白名单比较，于是把这类文件当“无扩展名”直接过滤；目录批次变成“没有找到支持的视频文件”，若显式传入单文件则继续处理，但 `$base` 退化为带 `.mp4` 的整名，输出名成为 `测试，视频。mp4..mp4`。
+- 复现中 5 个首批名字只有 `测试，视频。mp4` 漏扫，其余（`测试【片段】！.mp4`、`测试：片段；二.mp4`、`测试（一）、二.mp4`、`测试？问号.mp4`）均成功；后续 15 个带正常 `.mp4` 的弯引号/省略号/间隔号/破折号/全角标点/`&%#+$`/反引号/方括号/空格/`~` 也全部扫描并 SUCCESS。这说明用户描述的是“扩展名分隔符被中文输入法打成全角”这一类名字。
+- 另一个本轮实测暴露的回归：把输出子目录创建从 `New-Item -Path` 改成 `-LiteralPath` 时发现 `New-Item` 在 PowerShell 7 不支持 `-LiteralPath`，34 个文件全部报 `A parameter cannot be found that matches parameter name 'LiteralPath'`；最终改用 `[IO.Directory]::CreateDirectory()`，同时避免 `-Path` 对 `[ ]` 的通配符解释。
+
+### 修复
+
+- 新增 `Get-VideoNameInfo(Name)`：先匹配正常 ASCII 点号后缀（`.m2ts`/`.webm`/`.mp4`/`.mkv`/...），再匹配“已知后缀紧跟在任意非 ASCII 标点/符号之后”（如 `。mp4`、`．mp4`、`，mp4`、`！mp4`）。返回 `Base` 与 `Extension`；`Get-VideoFiles`、`Invoke-One` 的基名和源扩展名统一使用它。
+- `测试，视频。mp4` 现在输出 `测试，视频.hevc.mp4`；无扩展名的显式单文件回退为 `原名.video.mp4`，不再出现空扩展名或双点。
+- 每个文件的输出子目录改用 `[IO.Directory]::CreateDirectory($destDir)`。
+- 新增 `Test-Filename-Punctuation.ps1`：6 个文件覆盖普通名、全角句号、全角点、中文冒号/分号/感叹号/顿号/圆括号/方头括号、ASCII 方括号；断言扫描 6/6、CSV 6 条且全部 SUCCESS、输出名精确匹配且无 `..mp4`。
+
+### 实测
+
+- `Test-Filename-Punctuation.ps1`：6/6 成功；`测试，视频。mp4` 与 `测试，片段．mp4` 均进入处理，输出分别为 `测试，视频.hevc.mp4`、`测试，片段.hevc.mp4`。
+- 34 个中文标点/全角符号名字的混合目录：扫描 34、成功 34、失败 0，无 `..mp4`。
+- `Test-Regression.ps1`：8 成功、2 跳过，`[5b/8]` 通过，原有断言不受影响。
+- 未覆盖：文件名含真实 ASCII 通配符 `*`/`?`（Windows 不允许）；含全角斜杠/反斜杠等极端符号已单独直探 FFprobe 通过，但未纳入自动回归。
 

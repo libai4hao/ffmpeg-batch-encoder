@@ -1,5 +1,12 @@
 ﻿# Changelog
 
+## V3.8.5 — 中文标点文件名扫描修复
+
+- **全角标点被当作扩展名分隔符**：Windows/.NET 只把 ASCII `.` 当扩展名分隔符。中文输入法常用全角 `。`/`．`/`，` 等直接接 `mp4`（例如 `测试，视频。mp4`），`FileInfo.Extension` 为空，旧版 `Get-VideoFiles` 会直接过滤掉；单独指定该文件时又会生成 `原名.mp4..mp4` 的怪异输出名。现在统一用 `Get-VideoNameInfo` 识别“已知视频后缀 + 任意非 ASCII 标点/符号”结尾，扫描、基名、源扩展名三处共用同一结果。
+- **输出基名规范化**：`测试，视频。mp4` 输出 `测试，视频.hevc.mp4`，不再把原 `.mp4` 留在基名里；`Test-Filename-Punctuation.ps1` 覆盖全角句号、全角点、中文冒号/分号/顿号/括号/方括号共 6 个文件，断言全部进入 CSV、全部 SUCCESS、无 `..mp4`。
+- **目录创建去掉通配符路径风险**：每个文件的输出子目录改用 `[IO.Directory]::CreateDirectory($destDir)`（幂等、按字面路径创建），不再用 `New-Item -Path`（会按 PowerShell 通配符解释 `[ ]`）；这也是本轮实测中新暴露的回归点。
+- 不改变编码参数、输出流结构和 sidecar `kitVersion`（仍为 3.8），已验证输出无需重压。
+
 ## V3.8.4 — 第二轮代码审查复核（AMF/报表/恢复体验）
 
 - **AMF 参数修正**：`hevc_amf` 没有 `-qp_b`（当前编码器帮助与上游 `amfenc_hevc.c` 均只有 `qp_i`/`qp_p`），主脚本和基准脚本都删除 `-qp_b` 与 `CRF+4`；否则 `-Encoder amf-hevc` 每个文件都会失败。环境检查改为实际初始化一次 AMF，区分“编码器存在”和“设备可用”。

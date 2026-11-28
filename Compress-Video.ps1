@@ -385,11 +385,39 @@ function Is-UnderPath([string]$Path, [string]$Parent) {
         $p.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
 }
 
+function Get-VideoNameInfo([string]$Name) {
+    # Windows treats only ASCII "." as the extension separator. Chinese IME commonly produces
+    # full-width punctuation instead (for example "视频。mp4"), which leaves FileInfo.Extension
+    # empty even though the file is a normal MP4. Recognise the same video suffixes when they
+    # follow any non-ASCII punctuation/symbol, and strip that separator from the output base.
+    $extensions = @(".m2ts",".webm",".mp4",".mkv",".mov",".avi",".wmv",".m4v",".ts",".flv")
+    foreach ($ext in $extensions) {
+        if ($Name.EndsWith($ext, [StringComparison]::OrdinalIgnoreCase)) {
+            return [pscustomobject]@{
+                Base = $Name.Substring(0, $Name.Length - $ext.Length)
+                Extension = $ext.Substring(1).ToLowerInvariant()
+            }
+        }
+    }
+    foreach ($ext in $extensions) {
+        $token = $ext.Substring(1)
+        if (-not $Name.EndsWith($token, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $prefix = $Name.Substring(0, $Name.Length - $token.Length)
+        if ($prefix.Length -lt 2) { continue }
+        $separator = $prefix[$prefix.Length - 1]
+        if ([int][char]$separator -lt 128 -or [char]::IsLetterOrDigit($separator)) { continue }
+        return [pscustomobject]@{
+            Base = $prefix.Substring(0, $prefix.Length - 1)
+            Extension = $token.ToLowerInvariant()
+        }
+    }
+    return $null
+}
+
 function Get-VideoFiles([string]$Path, [bool]$Recurse, [bool]$IsDirectory) {
-    $extensions = @(".mp4",".mkv",".mov",".avi",".wmv",".m4v",".ts",".m2ts",".webm",".flv")
     if (-not $IsDirectory) { return ,(Get-Item -LiteralPath $Path) }
     $items = Get-ChildItem -LiteralPath $Path -File -Recurse:$Recurse |
-        Where-Object { $extensions -contains $_.Extension.ToLowerInvariant() } |
+        Where-Object { $null -ne (Get-VideoNameInfo $_.Name) } |
         Where-Object { -not (Is-UnderPath $_.FullName $script:OutputRoot) }
     return $items
 }
@@ -410,7 +438,8 @@ function Get-SizeMB([string]$Path) {
 function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $encodeTimer = $null
-    $base = [IO.Path]::GetFileNameWithoutExtension($File.Name)
+    $nameInfo = Get-VideoNameInfo $File.Name
+    $base = if ($null -ne $nameInfo) { $nameInfo.Base } else { [IO.Path]::GetFileNameWithoutExtension($File.Name) }
     $dest = ""; $temp = ""; $fileLogPath = ""; $manifestPath = ""
     $outputMutex = $null; $ownsOutputMutex = $false
     $status = "FAILED"
@@ -450,12 +479,13 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $relative = Get-RelativeFilePath $File
         $relativeDir = Split-Path -Parent $relative
         $destDir = if ([string]::IsNullOrWhiteSpace($relativeDir)) { $script:OutputRoot } else { Join-Path $script:OutputRoot $relativeDir }
-        New-Item -ItemType Directory -Force -Path $destDir | Out-Null
-        $sourceExt = $File.Extension.TrimStart('.').ToLowerInvariant()
+        [void][IO.Directory]::CreateDirectory($destDir)
+        $sourceExt = if ($null -ne $nameInfo) { $nameInfo.Extension } else { $File.Extension.TrimStart('.').ToLowerInvariant() }
+        if ([string]::IsNullOrWhiteSpace($sourceExt)) { $sourceExt = "video" }
         $outputBase = if ($sourceExt -eq "mp4") { $base + ".hevc" } else { $base + "." + $sourceExt }
         $dest = Join-Path $destDir ($outputBase + ".mp4")
         $temp = Join-Path $destDir ($outputBase + ".partial.mp4")
-        $fileLogName = ("{0:D5}_{1}.ffmpeg.log" -f $Index, ([IO.Path]::GetFileNameWithoutExtension($File.Name) -replace '[^\w\.-]','_'))
+        $fileLogName = ("{0:D5}_{1}.ffmpeg.log" -f $Index, ($base -replace '[^\w\.-]','_'))
         $fileLogPath = Join-Path $script:FfmpegLogDir $fileLogName
         $manifestPath = $dest + ".ffmpeg-batch.json"
 
