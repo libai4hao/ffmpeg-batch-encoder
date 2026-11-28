@@ -32,6 +32,7 @@
       "x265_params": "aq-mode=3:aq-strength=1.0:psy-rd=1.5:psy-rdoq=1.0"
     }
   },
+  "profile_note": "Review flagged that live omits psy-rd (x265 default 2.0) while movie uses 1.0, so live has the strongest psychovisual sharpening. This is not changed in V3.8.4; it may be intentional for noisy live footage. Re-tune only after A/B confirmation.",
   "resolution_classes": {
     "SD_BELOW_720P": "display long edge <1280 AND short edge <720",
     "HD_720P_CLASS": "display long edge >=1280 OR short edge >=720, but below FHD",
@@ -95,7 +96,7 @@
         "mmd": "5-10"
       }
     },
-    "note": "估算用于容量规划；帧率、源 codec、颗粒噪点、复杂度、滤镜、散热与功耗会显著影响实际速度。用 Benchmark-Profile.ps1 在实际样片上测量；该脚本默认 pools=8:frame-threads=2，与主脚本一致，因此可用于估算本工程夜间批次。"
+    "note": "估算用于容量规划；帧率、源 codec、颗粒噪点、复杂度、滤镜、散热与功耗会显著影响实际速度。用 Benchmark-Profile.ps1 在实际样片上测量；该脚本默认 pools=8:frame-threads=2，与主脚本一致，并可用 -MaxHeight 复现主脚本的限高缩放，因此可用于估算本工程夜间批次。"
   },
   "audio_policy": {
     "copy_when_supported": [
@@ -110,13 +111,15 @@
       "PCM signed integer common depths"
     ],
     "fallback": "其他格式转换 AAC；MP4 文本字幕转 mov_text；ASS 样式可能丢失；位图字幕不保留",
+    "policy_version": "v2-channel-graded (stored in each new sidecar as audioPolicyVersion)",
     "fallback_bitrate_by_channels": {
       "mono": "128k",
       "stereo": "192k",
       "3-4_channels": "256k",
       "5.1": "320k",
       "7.1": "448k"
-    }
+    },
+    "note": "V3.8.3 changed the fallback bitrates without bumping kitVersion; that was intentional (kitVersion describes output structure). New sidecars record audioPolicyVersion so a future policy change invalidates only outputs built under the old policy."
   },
   "logs": {
     "main_log": "batch-<runId>.log",
@@ -167,18 +170,33 @@
       "MaxHeight",
       "x265 pools",
       "x265 frame threads",
+      "encoder parameter hash (x265 params or AMF QP combination)",
+      "audio policy version",
       "output bytes",
       "existing output codec",
       "existing output width and height",
       "existing output pixel format",
       "existing output duration"
     ],
-    "note": "Metadata fingerprint, not a cryptographic source-content hash. The manifest's FFmpeg version and absolute source path are provenance only and are NOT compared: FFmpeg upgrades and moved/renamed input folders must not invalidate verified outputs. Source identity uses file name + bytes + last-write UTC ticks; the sidecar's own location already encodes the relative source path."
+    "note": "Metadata fingerprint, not a cryptographic source-content hash. The manifest's FFmpeg version and absolute source path are provenance only and are NOT compared: FFmpeg upgrades and moved/renamed input folders must not invalidate verified outputs. Source identity uses file name + bytes + last-write UTC ticks; the sidecar's own location already encodes the relative source path. Manifests written before V3.8.4 lack encoderParamHash/audioPolicyVersion and are accepted as 'not recorded'; new manifests compare both when present."
   },
   "parallel_output_protection": "machine-wide Global\\ named Mutex per output path, falling back to Local\\ when the account lacks SeCreateGlobalPrivilege (logged as a warning)",
   "code_review": {
-    "version": "3.8.3",
+    "version": "3.8.4",
     "changes": [
+      "AMF: drop nonexistent -qp_b; hevc_amf only exposes qp_i/qp_p",
+      "environment check actually initializes hevc_amf instead of trusting the encoder list",
+      "warn when CRF re-encode grows the file; CSV LargerThanSource and summary largerOutputCount",
+      "untracked output hint suggests deleting that one file instead of -Overwrite for the whole batch",
+      "ResolutionClass computed before HDR/BT.2020/format/interlace/HEVC skips",
+      "manifest stores encoderParamHash and audioPolicyVersion; legacy manifests without them remain valid",
+      "CSV reports use UTF-8 BOM; native stderr decoded as UTF-8",
+      "runtime INFO when extra video/bitmap subtitles/data/attachments are dropped",
+      "Benchmark: auto start for short samples, BT.2020 SDR allowed, -MaxHeight scaling, sample cleanup, BOM",
+      "Search-Logs requires PowerShell 7"
+    ],
+    "windows_runtime_test_required": false,
+    "v3_8_3": [
       "require PowerShell 7 (#Requires) after proving 5.1 breaks on native stderr redirection",
       "resume manifest ignores FFmpeg version and absolute source folder (name + bytes + mtime only)",
       "batch ETA driven by measured encode throughput over remaining source bytes instead of per-file average",
@@ -211,6 +229,6 @@
       "output color metadata and profile validation",
       "root-aware paths and native 1440p/4K regression"
     ],
-    "latest_finding": "V3.8.3 closes the externally reported issues that could invalidate a night batch (version/path-sensitive resume, non-comparable benchmarks, 5.1 stderr termination, stale-sidecar ETA, session-scoped mutex, hidden property errors). Known limits kept: blocking progress read without a watchdog, no deep interlaced probing, and profiles.json remaining documentation-only."
+    "latest_finding": "V3.8.4 fixes the second review's high-impact items: the AMF path no longer sends qp_b (which hevc_amf does not expose), output growth is flagged, untracked-output guidance no longer pushes whole-batch overwrite, skipped files keep their resolution class, and new manifests pin encoder-parameter/audio-policy hashes. CSV now opens cleanly in Excel. Known limits kept: startup ETA is conservative, profile psy-rd differences await confirmation, blocking progress read has no watchdog, and no deep interlaced probing."
   }
 }

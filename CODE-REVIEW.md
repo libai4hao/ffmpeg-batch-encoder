@@ -1,10 +1,10 @@
-﻿# Code Review — FFmpeg Multi-Resolution Batch Kit V3.8.3
+﻿# Code Review — FFmpeg Multi-Resolution Batch Kit V3.8.4
 
 ## 审查范围与结论
 
 本轮审查覆盖 `Compress-Video.ps1`、`Benchmark-Profile.ps1`、`Search-Logs.ps1`、`Run-NightBatch.ps1`、`Test-Environment.ps1`、`Test-Regression.ps1`、FFmpeg/FFprobe 参数拼装、分辨率/SAR/旋转、位深和色彩元数据、音轨/字幕映射、覆盖与断点恢复、日志/进度和任务退出码。
 
-**结论：** V3.8.3 已在 Windows 11 + PowerShell 7.6.4 + FFmpeg `2026-11-11` 实机跑完全部三套测试（环境检查、字典回归、音轨/字幕/旋转回归），13 条第三方审查发现中 10 条确认并修复，3 条作为已知限制或文档声明处理；未发现数据破坏性缺陷。Windows PowerShell 5.1 经实测确认不可用，改为一律要求 PowerShell 7。详见末章。
+**结论：** V3.8.4 在 Windows 11 + PowerShell 7.6.4 + FFmpeg `2026-11-11` 上复核了第二轮只读代码审查，并跑完环境检查、字典回归（含新增断言）、音轨/字幕/旋转回归和基准冒烟。12 条发现中 10 条确认并修复，1 条（ETA 启动阶段保守）保留并写入已知限制，1 条（profile psy-rd）待确认；AMF 的 `-qp_b` 是确认的阻断性缺陷。Windows PowerShell 5.1 仍然不支持。详见末章。
 
 ## 本轮发现并修复的问题
 
@@ -48,13 +48,13 @@
 ## 尚存风险 / 不应夸大的能力
 
 1. **Windows PowerShell 5.1 明确不支持（V3.8.3 实测定性）。** 在本机 5.1 上以 `$ErrorActionPreference='Stop'` 重定向原生命令 stderr，任意一行 stderr（如 ffprobe 的 `Invalid data found...`）都会变成终止性 `RemoteException`，且 `2>>` 目标日志为 0 字节；`>>` 还会写 UTF-16。因此核心脚本统一加 `#Requires -Version 7.0`，不再声称兼容 5.1。若必须回到 5.1，需把所有原生命令改走 `ProcessStartInfo` 捕获。
-2. **RX 6650 XT AMF 尚未实机验证。** 当前 FFmpeg 环境有 `libx265`，没有 `hevc_amf`；AMF 输出 pix_fmt 适配只是防御性处理，实际仍依赖用户的 FFmpeg build、AMD 驱动和 AMF runtime。
+2. **RX 6650 XT AMF 仍缺硬件实测。** 当前 FFmpeg build 编译了 `hevc_amf`，但本机没有 AMD 设备/驱动可初始化（`Test-Environment` 会实际初始化并告警）。V3.8.4 已按 `ffmpeg -h encoder=hevc_amf` 和上游 `amfenc_hevc.c` 删掉不存在的 `-qp_b`；真实编码仍需在 RX 6650 XT 上验一次。
 3. **源文件断点指纹不是 SHA-256。** 当前比较文件名、文件大小和最后修改时间；若文件内容变化但三者完全相同，变更可能无法识别。内容哈希可增强可靠性，但会额外读取整份大文件。
 4. **HDR 检测依赖元数据。** 若 HDR transfer/primaries/side data 被全部剥除或错误标记，FFprobe 无法百分之百推断真实 HDR；未知来源需要人工核对。
 5. **跨会话互斥依赖 `Global\`；受限账号会回退 `Local\`。** V3.8.3 改为机器级 Mutex，正常交互/任务计划程序可互斥；无 `SeCreateGlobalPrivilege` 时退回会话级并告警，此时不要跨会话并发写同一目标。
 6. **FFmpeg stderr 在进程结束后落盘。** JSONL 进度事件会边编码边保存；突然断电/强杀进程时，尚未读取完的 stderr 诊断日志可能不完整。
 7. **MP4/HEVC 不等于所有设备绝对兼容。** 部分 Windows 安装可能需要 HEVC 扩展，部分旧设备不支持 Main10 或个别复制的音频编码；应在目标设备抽样播放。
-8. **批次总进度按文件数量计权；ETA 按源字节吞吐估算。** V3.8.3 改为“剩余源字节 / 实测编码吞吐 + 当前文件剩余”，不再是按文件数平均；首个文件完成前无吞吐样本，ETA 未知。文件大小差异极大时仍属估算。
+8. **批次总进度按文件数量计权；ETA 按源字节吞吐估算。** V3.8.3 改为“剩余源字节 / 实测编码吞吐 + 当前文件剩余”，不再是按文件数平均；首个文件完成前无吞吐样本，ETA 未知。V3.8.4 保留启动阶段保守估算：未访问的待跳过文件仍先计入 pending，访问后扣除，所以续跑开头 ETA 偏高、随后收敛。文件大小差异极大时仍属估算。
 9. **内容类型不能靠 FFprobe 自动判断。** 实拍、电影、MMD 需要通过目录或 `-Profile` 指定。
 10. **进度读取无看门狗（已知限制）。** 进度用阻塞 `ReadLine()`；FFmpeg 若卡死（典型是网络盘/坏盘），批次会一直停住，没有单文件超时或自动放弃。
 11. **隔行深探测未做（已知限制）。** 仅按 `field_order` 判断；标错场序的真实素材仍可能被当逐行压出梳状条纹，需要人工 `idet` 复核。
@@ -89,7 +89,7 @@
 
 ### 用户提供的实机环境与测试证据（2026-11-28）
 
-环境检查实际通过：PowerShell 7.6.10；FFmpeg/FFprobe `2026-11-11-git-23c4540053-full_build-www.gyan.dev`；`libx265`、`hevc_amf` 和 `-progress pipe:1` 均可用。
+环境检查实际通过：PowerShell 7.6.10；FFmpeg/FFprobe `2026-11-11-git-23c4540053-full_build-www.gyan.dev`；`libx265` 与 `-progress pipe:1` 可用；`hevc_amf` 编码器存在，但本机无 AMD 设备可初始化（V3.8.4 的环境检查会明确告警）。
 
 首次混合分辨率回归批次：发现 10 个样片，8 个编码及完整解码成功，2 个按设计保护性跳过（BT.2020 transfer 未知、HDR10）。日志还支持以下行为已在用户机器执行成功：720p/1080p 原尺寸保留；1440p/4K 限高 1080p；BT.2020 SDR 通过；SDR Main10 输出；full-range 输入输出；第二次运行识别了 8 个有匹配清单的现有产物。
 
@@ -179,4 +179,33 @@
 - `-metadata rotate=90` 在 FFmpeg 8 不写 side data，测试改用 `-display_rotation 90 -i in -c copy`。
 - 最终验证：`Test-Environment.ps1`、`Test-Regression.ps1`、`Test-Audio-Subtitles-Rotation.ps1` 全部通过；所有 `.ps1` 为 UTF-8 BOM。
 - 未覆盖：AMF 硬件路径、真实 HDR 素材、VFR、Windows 5.1（已改为不支持）。
+
+## V3.8.4 — 第二轮只读代码审查复核
+
+审查方环境没有 pwsh 且不是 Windows，结论全部来自读代码；本轮在 Windows 11 + pwsh 7.6.4 + 同一 FFmpeg build 上逐条实测。
+
+### 逐条结论
+
+| # | 发现 | 复核结论 | 处理 |
+|---|---|---|---|
+| 1 | `-qp_b` 不存在，AMF 路径必失败 | **成立且阻断**。`ffmpeg -h encoder=hevc_amf` 只有 `qp_i`/`qp_p`；上游 `amfenc_hevc.c` 同样没有 `qp_b`（该选项只在 `amfenc_h264.c`） | 主脚本和基准删除 `-qp_b` 与 `CRF+4`；环境检查实际初始化 AMF，区分“编译进来”和“设备可用” |
+| 2 | 输出可能比源文件大，仍标 SUCCESS | **成立**。回归样片 10 个里 7 个输出更大，缩减率为负；真实低码率/动画素材同样会发生 | 保持 SUCCESS（输出有效），新增 `output-larger-than-source` WARN、CSV `LargerThanSource`、summary `largerOutputCount` |
+| 3 | 无清单时提示 `-Overwrite` 会导致整批重压 | **成立**。`SKIPPED_UNTRACKED_EXISTING` 的恢复成本被高估 | 提示改为“只删除该输出后重跑”；不自动 `-AdoptUntracked`，因为无清单无法证明 CRF/参数/源未变，静默采纳会把未知输出当已验证 |
+| 4 | 跳过文件的 ResolutionClass 为空 | **成立**。分类原来在 HDR/BT.2020/格式/隔行/HEVC 跳过之后 | 把 SAR/显示尺寸/分类前移到所有保护性跳过之前；回归新增断言，HDR 与 ambiguous BT.2020 行均有分类 |
+| 5 | 清单没记录实际 x265 参数/滤镜/音频策略 | **成立**（部分）。标量参数已记录，但 aq-mode/psy-rd 等参数串和音频策略不在清单 | 新增 `encoderParamHash`（参数串 SHA-256）和 `audioPolicyVersion`；旧清单缺字段按“未记录”兼容，不作废既有输出 |
+| 6 | CSV 无 BOM，Excel 中文乱码 | **成立**。PowerShell 7 的 `UTF8` 不带 BOM | 主报告和基准报告改 `utf8BOM`；回归断言前 3 字节为 BOM，重复追加未在中间插入 BOM |
+| 7 | 中文路径的 stderr 日志可能乱码 | **机制成立，未在中文 5.1 复现**（5.1 已不支持）。PS7 原生命令输出按 `[Console]::OutputEncoding` 解码 | 两个跑 FFmpeg 的脚本设置 UTF-8 输出编码；不改变文件内容编码 |
+| 8 | 续跑 ETA 把待跳过文件算进 pending | **成立但影响短暂**。未访问文件先计入，访问后立即扣除 | 保留保守行为，README/已知限制写明“启动阶段偏高、随后收敛”；不引入预扫描，避免重复路径逻辑和 stale 误判 |
+| 9 | 丢弃流没有运行时提示 | **成立**。额外视频、位图字幕、data、附件只写在文档 | 新增 `streams-dropped` INFO，统计四类丢弃数；封面图单独计数 |
+| 10 | Benchmark 默认 5 分钟起点、拒绝 BT.2020 SDR、样片不清理、不缩放 | **全部成立** | 短样片未显式 `-Start` 时自动改 0 秒；显式越界报错；BT.2020+SDR transfer 放行；新增 `-MaxHeight` 与主脚本同逻辑缩放；默认删样片，`-KeepSamples` 保留 |
+| 11 | Search-Logs 缺 `#Requires` | **成立** | 补 `#Requires -Version 7.0` |
+| 12 | live 未写 psy-rd（默认 2.0），movie=1.0，实拍反而最强 | **成立，属调参而非 bug** | 本次不改；`profiles.json` 记录待 A/B 确认，避免未经确认改变画质基线 |
+
+### 实测记录
+
+- `Test-Environment.ps1`：通过；`hevc_amf` 编码器存在但设备初始化失败，正确告警而非误报可用。
+- `Test-Regression.ps1`：8 成功、2 跳过；新增“跳过文件非空 ResolutionClass”“至少一个 LargerThanSource”“CSV BOM”“清单 encoderParamHash/audioPolicyVersion”断言全部通过；`[5b/8]` 仍通过。
+- `Test-Audio-Subtitles-Rotation.ps1`：通过；新清单哈希不影响断点匹配。
+- `Benchmark-Profile.ps1` 冒烟：8 秒 720p 样片、默认 `-Start` 自动改 0 秒、`-MaxHeight 360` 输出 640×360、三 profile CSV 均有 BOM、样片默认删除；显式 `-Start 00:10:00` 对 6 秒样片给出明确错误。
+- 未覆盖：真实 AMD 设备上的 AMF 编码、真实 HDR/VFR、中文系统 stderr 的实际乱码复现（已从机制上统一 UTF-8）。
 

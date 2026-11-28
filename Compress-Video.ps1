@@ -28,6 +28,9 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+# Native FFmpeg/FFprobe diagnostics are UTF-8; decode them as UTF-8 so Chinese paths and
+# encoder messages are not garbled in redirected stderr/log files on Chinese Windows.
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
 
 $script:FFmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 $script:FFprobe = (Get-Command ffprobe -ErrorAction Stop).Source
@@ -36,6 +39,9 @@ $script:Profiles = @{
     movie = @{ CRF = 21; Description = "电影"; X265 = "aq-mode=3:aq-strength=1.0:psy-rd=1.0" }
     mmd   = @{ CRF = 20; Description = "MMD"; X265 = "aq-mode=3:aq-strength=1.0:psy-rd=1.5:psy-rdoq=1.0" }
 }
+# Bump when audio mapping/fallback decisions change; stored in the sidecar so future policy
+# changes invalidate only outputs built under the older policy.
+$script:AudioPolicyVersion = "v2-channel-graded"
 if ($CRF -le 0) { $CRF = [int]$script:Profiles[$Profile].CRF }
 if ($MaxHeight -notin @(0,720,1080,1440,2160)) { throw "MaxHeight 仅允许 0、720、1080、1440、2160。" }
 
@@ -120,9 +126,9 @@ function Save-Report {
             $pending.Add($script:Rows[$rowIndex])
         }
         if (Test-Path -LiteralPath $script:CsvFile) {
-            $pending | Export-Csv -LiteralPath $script:CsvFile -NoTypeInformation -Encoding UTF8 -Append
+            $pending | Export-Csv -LiteralPath $script:CsvFile -NoTypeInformation -Encoding utf8BOM -Append
         } else {
-            $pending | Export-Csv -LiteralPath $script:CsvFile -NoTypeInformation -Encoding UTF8
+            $pending | Export-Csv -LiteralPath $script:CsvFile -NoTypeInformation -Encoding utf8BOM
         }
         $script:SavedRowCount = $script:Rows.Count
     }
@@ -283,6 +289,22 @@ function Get-ObjectField($Object, [string]$Name, $Default = $null) {
     return $Default
 }
 
+function Get-StringSha256([string]$Text) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)))).Replace("-","")
+    } finally { $sha.Dispose() }
+}
+
+function Get-EncoderParamSignature([string]$EncoderName, [int]$Pools, [int]$FrameThreads, [int]$Crf, [string]$ProfileName) {
+    # Fingerprint the actual encoder options that are not already stored as scalar manifest fields.
+    # Old manifests without this hash keep working; new ones become stale if aq-mode/psy-rd changes.
+    if ($EncoderName -eq "x265") {
+        return ("x265|pools=$Pools|frame-threads=$FrameThreads|" + [string]$script:Profiles[$ProfileName].X265)
+    }
+    return "amf-hevc|cqp|qp_i=$([math]::Min(51,$Crf))|qp_p=$([math]::Min(51,($Crf+2)))"
+}
+
 function Get-SafeSum {
     param(
         [AllowNull()]
@@ -408,6 +430,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
     $bitDepth = 0; $chromaSubsampling = ""; $outputPixelFormat = ""; $outputProfile = ""
     $transfer = ""; $primaries = ""; $colorSpace = ""; $codecTag = ""; $rawBits = 0
     $transferTagDropped = $false
+    $largerThanSource = $false
+    $currentEncoderParamHash = Get-StringSha256 (Get-EncoderParamSignature $Encoder $X265Pools $X265FrameThreads $CRF $Profile)
     $scaleFilter = ""; $needScale = $false; $sourceColorRange = ""
 
     try {
@@ -473,7 +497,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 } elseif (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
                     $skipReason = "EXISTING_OUTPUT_HAS_NO_PROVENANCE_SIDECAR"
                     $status = "SKIPPED_UNTRACKED_EXISTING"
-                    Write-Log "目标文件可播放但缺少本工程来源清单，无法确认源文件/CRF/分辨率设置是否一致；使用 -Overwrite 可重新压制：$dest" "WARN" "file-skip-untracked" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
+                    Write-Log "目标文件可播放但缺少本工程来源清单，无法确认源文件/CRF/分辨率设置是否一致；确认要重新压制时，可只删除这一个输出文件后重跑（无需 -Overwrite 整批重压），或用 -Overwrite：$dest" "WARN" "file-skip-untracked" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
                 } else {
                     $existingManifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
                     $sourceTicks = [long]$File.LastWriteTimeUtc.Ticks
@@ -502,6 +526,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                         ($existingSubtitleCount -eq $manifestSubtitleCount) -and
                         ([math]::Abs($existingDuration - $manifestDuration) -le $durationTolerance) -and
                         ([long](Get-ObjectField $existingManifest "outputBytes" 0) -eq [long]$expectedBytes)
+                    $manifestParamHash = [string](Get-ObjectField $existingManifest "encoderParamHash" "")
+                    $manifestAudioPolicy = [string](Get-ObjectField $existingManifest "audioPolicyVersion" "")
                     $manifestMatches =
                         $outputStructureMatches -and
                         ([string](Get-ObjectField $existingManifest "kitVersion" "") -eq "3.8") -and
@@ -515,6 +541,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                         ([int](Get-ObjectField $existingManifest "maxHeight" -1) -eq [int]$MaxHeight) -and
                         ([int](Get-ObjectField $existingManifest "x265Pools" -1) -eq [int]$X265Pools) -and
                         ([int](Get-ObjectField $existingManifest "x265FrameThreads" -1) -eq [int]$X265FrameThreads) -and
+                        ($manifestParamHash -eq "" -or $manifestParamHash -eq $currentEncoderParamHash) -and
+                        ($manifestAudioPolicy -eq "" -or $manifestAudioPolicy -eq [string]$script:AudioPolicyVersion) -and
                         ([long](Get-ObjectField $existingManifest "outputBytes" -1) -eq [long]$expectedBytes)
                     # FFmpeg version and the absolute source folder are provenance only, not resume keys:
                     # upgrading FFmpeg or moving/renaming the input folder must not invalidate verified outputs.
@@ -550,6 +578,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                             if ($sourceBytes -gt 0 -and $outBytes -gt 0) {
                                 $ratio = [math]::Round($sourceBytes / $outBytes, 3)
                                 $reduction = [math]::Round((1 - ($outBytes / $sourceBytes)) * 100, 2)
+                                $largerThanSource = $outBytes -gt $sourceBytes
                             }
                             $duration = $existingDuration
                             $width = [int](Get-ObjectField $existingManifest "sourceWidth" 0)
@@ -613,6 +642,18 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $textSubtitleCodecs = @("subrip","srt","ass","ssa","webvtt","mov_text","text")
         $subStreams = @($probeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "subtitle" -and $textSubtitleCodecs -contains [string](Get-ObjectField $_ "codec_name" "") })
         $subtitleCount = $subStreams.Count
+        # MP4 cannot carry every source stream. Count what is intentionally left behind so the
+        # drop is visible at runtime instead of only in the README.
+        $allVideoStreams = @($probeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "video" })
+        $coverStreamCount = @($allVideoStreams | Where-Object { [int](Get-ObjectField (Get-ObjectField $_ "disposition") "attached_pic" 0) -eq 1 }).Count
+        $extraVideoCount = [math]::Max(0, $allVideoStreams.Count - $coverStreamCount - 1)
+        $allSubtitleCount = @($probeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "subtitle" }).Count
+        $bitmapSubtitleCount = [math]::Max(0, $allSubtitleCount - $subtitleCount)
+        $dataStreamCount = @($probeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "data" }).Count
+        $attachmentCount = @($probeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "attachment" }).Count
+        if (($extraVideoCount + $bitmapSubtitleCount + $dataStreamCount + $attachmentCount) -gt 0) {
+            Write-Log ("将丢弃未映射流：额外视频 {0}、位图/非文本字幕 {1}、data {2}、附件 {3} | {4}" -f $extraVideoCount,$bitmapSubtitleCount,$dataStreamCount,$attachmentCount,$File.FullName) "INFO" "streams-dropped" @{ source=$File.FullName; extraVideoStreams=$extraVideoCount; bitmapSubtitles=$bitmapSubtitleCount; dataStreams=$dataStreamCount; attachments=$attachmentCount; coverStreams=$coverStreamCount }
+        }
 
         $streamBitrate = Convert-ToInvariantDouble (Get-ObjectField $v "bit_rate")
         $containerBitrate = Convert-ToInvariantDouble (Get-ObjectField (Get-ObjectField $probe "format") "bit_rate")
@@ -649,6 +690,20 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         }
         # Resolution class is finalized after SAR is applied, so anamorphic 1440x1080
         # with SAR 4:3 is reported as a 1920x1080 display frame, not 1440x1080.
+        # Do this before HDR/format/interlace/HEVC skips: skipped rows must still carry a
+        # ResolutionClass for CSV, summary.resolutionBreakdown and Search-Logs -ResolutionClass.
+        $sar = 1.0
+        $sampleAspectRatio = [string](Get-ObjectField $v "sample_aspect_ratio" "1:1")
+        if ($sampleAspectRatio -match '^(\d+):(\d+)$') {
+            $sarNum = [double]$Matches[1]; $sarDen = [double]$Matches[2]
+            if ($sarDen -gt 0) { $sar = $sarNum / $sarDen }
+        }
+        $displaySar = if ($displaySar -lt 0) { if ($sar -gt 0) { 1.0 / $sar } else { 1.0 } } else { $sar }
+        $displayAspect = if ($displayHeight -gt 0) { ($displayWidth * $displaySar) / $displayHeight } else { 1.0 }
+        if ($displayHeight -gt 0 -and $displayAspect -gt 0) {
+            $displayWidth = [int][math]::Round($displayHeight * $displayAspect, [MidpointRounding]::AwayFromZero)
+        }
+        $resolutionClass = Get-ResolutionClass $displayWidth $displayHeight
 
         $transfer = [string](Get-ObjectField $v "color_transfer" "")
         $primaries = [string](Get-ObjectField $v "color_primaries" "")
@@ -721,18 +776,6 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             return
         }
         if ($width -le 0 -or $height -le 0 -or $duration -le 0) { throw "源视频参数不完整" }
-        $sar = 1.0
-        $sampleAspectRatio = [string](Get-ObjectField $v "sample_aspect_ratio" "1:1")
-        if ($sampleAspectRatio -match '^(\d+):(\d+)$') {
-            $sarNum = [double]$Matches[1]; $sarDen = [double]$Matches[2]
-            if ($sarDen -gt 0) { $sar = $sarNum / $sarDen }
-        }
-        $displaySar = if ($displaySar -lt 0) { if ($sar -gt 0) { 1.0 / $sar } else { 1.0 } } else { $sar }
-        $displayAspect = if ($displayHeight -gt 0) { ($displayWidth * $displaySar) / $displayHeight } else { 1.0 }
-        if ($displayHeight -gt 0 -and $displayAspect -gt 0) {
-            $displayWidth = [int][math]::Round($displayHeight * $displayAspect, [MidpointRounding]::AwayFromZero)
-        }
-        $resolutionClass = Get-ResolutionClass $displayWidth $displayHeight
         $outputWidth = $displayWidth
         $outputHeight = $displayHeight
         $needScale = $false
@@ -809,7 +852,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             foreach ($a in @("-c:v","libx265","-preset",$Preset,"-crf",[string]$CRF,"-pix_fmt",$outputPixelFormat,"-profile:v",$outputProfile,"-tag:v","hvc1","-x265-params",$x265Params)) { $ffArgs.Add([string]$a) }
         } else {
             # AMF CQP is a speed-oriented fallback; its QP values are not numerically equivalent to x265 CRF.
-            foreach ($a in @("-c:v","hevc_amf","-usage","transcoding","-quality","quality","-rc","cqp","-qp_i",[string]$CRF,"-qp_p",[string]($CRF+2),"-qp_b",[string]($CRF+4),"-pix_fmt","nv12","-profile:v","main","-tag:v","hvc1")) { $ffArgs.Add([string]$a) }
+            foreach ($a in @("-c:v","hevc_amf","-usage","transcoding","-quality","quality","-rc","cqp","-qp_i",[string][math]::Min(51,$CRF),"-qp_p",[string][math]::Min(51,($CRF+2)),"-pix_fmt","nv12","-profile:v","main","-tag:v","hvc1")) { $ffArgs.Add([string]$a) }
         }
         $sourceColorRange = [string](Get-ObjectField $v "color_range" "")
         if ($sourceColorRange -in @("tv","pc")) {
@@ -929,6 +972,12 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         if ($outBytes -gt 0 -and $sourceBytes -gt 0) {
             $ratio = [math]::Round($sourceBytes / $outBytes, 3)
             $reduction = [math]::Round((1 - ($outBytes / $sourceBytes)) * 100, 2)
+            $largerThanSource = $outBytes -gt $sourceBytes
+        }
+        if ($largerThanSource) {
+            # CRF is a quality target, not a size guarantee: already-efficient sources (low-bitrate
+            # H.264, animation) can grow. Keep SUCCESS (the output is valid) but make it visible.
+            Write-Log ("输出比源文件大：{0} | {1:N2} MB -> {2:N2} MB（{3:N2}%）；该文件白压，考虑跳过此内容或换更高 CRF" -f $dest,$srcMB,$outMB,$reduction) "WARN" "output-larger-than-source" @{ source=$File.FullName; output=$dest; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction }
         }
         if ($encodeResult.LastProgress -and $encodeResult.LastProgress.ContainsKey("frame")) {
             [void][long]::TryParse([string]$encodeResult.LastProgress["frame"], [ref]$encodedFrameCount)
@@ -957,6 +1006,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             outputSubtitleCount = [int]$outSubtitleCount
             x265Pools = $X265Pools
             x265FrameThreads = $X265FrameThreads
+            encoderParamHash = $currentEncoderParamHash
+            audioPolicyVersion = [string]$script:AudioPolicyVersion
             sourceWidth = $width
             sourceHeight = $height
             outputWidth = $outputWidth
@@ -1006,6 +1057,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             SourceBytes = $sourceBytes; OutputBytes = $outBytes
             SourceMB = $srcMB; OutputMB = $outMB; OutputVideoBitrateMbps = $outVideoBitrateMbps
             OutputTotalBitrateMbps = $outBitrateMbps; ReductionPercent = $reduction; CompressionRatio = $ratio
+            LargerThanSource = [bool]$largerThanSource
             FramesEncoded = $encodedFrameCount; EncodeFPS = $encodeFPS; RealTimeFactor = $realTimeFactor
             EncodeSeconds = $encodeSeconds; TotalElapsedSeconds = [math]::Round($timer.Elapsed.TotalSeconds,1)
             ProjectedMinutesPerSourceHour = if ($realTimeFactor -gt 0) { [math]::Round(60 / $realTimeFactor,1) } else { 0 }
@@ -1106,6 +1158,7 @@ $summary = [ordered]@{
     verifiedSourceMB = [math]::Round($verifiedSourceBytes / 1MB,2)
     verifiedOutputMB = [math]::Round($verifiedOutputBytes / 1MB,2)
     verifiedReductionPercent = $verifiedReductionPercent
+    largerOutputCount = @($successfulRows | Where-Object { $_.LargerThanSource }).Count
     resolutionBreakdown = $resolutionSummary
     sourceTotalMB = [math]::Round($sourceBytesAll / 1MB,2)
     successfulSourceMB = [math]::Round($successfulSourceBytes / 1MB,2)

@@ -9,14 +9,17 @@ param(
     [ValidateRange(1,86400)][int]$SampleSeconds = 180,
     [string]$Start = "00:05:00",
     [string]$OutputDirectory = ".\benchmark-results",
+    [ValidateRange(0,2160)][int]$MaxHeight = 0,
     [ValidateRange(1,32)][int]$X265Pools = 8,
     [ValidateRange(1,16)][int]$X265FrameThreads = 2,
+    [switch]$KeepSamples,
     [switch]$NoProgress,
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
 $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 $ffprobe = (Get-Command ffprobe -ErrorAction Stop).Source
 if (-not (Test-Path -LiteralPath $InputFile -PathType Leaf)) { throw "样片不存在：$InputFile" }
@@ -47,14 +50,21 @@ function Get-Field($Object, [string]$Name, $Default = $null) {
     return $Default
 }
 
+function Convert-ToInvariantDouble($Value, [double]$Default = 0.0) {
+    if ($null -eq $Value) { return $Default }
+    $parsed = 0.0
+    [void][double]::TryParse([string]$Value,[Globalization.NumberStyles]::Any,[Globalization.CultureInfo]::InvariantCulture,[ref]$parsed)
+    return $parsed
+}
+
 function Save-BenchmarkReport {
     if ($rows.Count -gt $savedRows) {
         $pending = New-Object System.Collections.Generic.List[object]
         for ($j=$savedRows; $j -lt $rows.Count; $j++) { $pending.Add($rows[$j]) }
         if (Test-Path -LiteralPath $csvFile) {
-            $pending | Export-Csv -LiteralPath $csvFile -NoTypeInformation -Encoding UTF8 -Append
+            $pending | Export-Csv -LiteralPath $csvFile -NoTypeInformation -Encoding utf8BOM -Append
         } else {
-            $pending | Export-Csv -LiteralPath $csvFile -NoTypeInformation -Encoding UTF8
+            $pending | Export-Csv -LiteralPath $csvFile -NoTypeInformation -Encoding utf8BOM
         }
         $script:savedRows = $rows.Count
     }
@@ -94,8 +104,43 @@ if (-not [string]::IsNullOrWhiteSpace($videoBitrateText)) {
     $sourceBitrateMbps = [math]::Round(([double](Get-Field (Get-Field $raw "format") "bit_rate")/1000000),3)
     $sourceBitrateBasis = "container_total_fallback"
 }
-if (($pix -match '(10|12|14|16)(le|be)?$') -or ($transfer -in @("smpte2084","arib-std-b67")) -or ($primaries -eq "bt2020")) {
-    throw "样片疑似 HDR/高位深。该基准脚本不做 HDR 处理，请换 SDR 8-bit 样片。"
+if (($pix -match '(10|12|14|16)(le|be)?$') -or ($transfer -in @("smpte2084","arib-std-b67")) -or ($primaries -eq "bt2020" -and $transfer -notin @("bt709","smpte170m","bt470m","bt470bg"))) {
+    throw "样片疑似 HDR/高位深。该基准脚本不做 HDR 处理，请换 SDR 8-bit 样片（BT.2020 primaries + SDR transfer 可以接受）。"
+}
+
+$duration = [double](Convert-ToInvariantDouble (Get-Field (Get-Field $raw "format") "duration" ""))
+$startExplicit = $PSBoundParameters.ContainsKey("Start")
+$startSeconds = 0.0
+try { $startSeconds = [TimeSpan]::Parse($Start,[Globalization.CultureInfo]::InvariantCulture).TotalSeconds } catch { throw "Start 时间格式无效：$Start（应类似 00:05:00）" }
+if ($duration -gt 0) {
+    if (-not $startExplicit -and ($startSeconds + $SampleSeconds) -gt $duration) {
+        # Default 00:05:00 would produce an empty sample for short clips; fall back to the start.
+        $Start = "00:00:00"; $startSeconds = 0.0
+        Write-BenchLog "样片时长不足，自动把 -Start 改为 00:00:00（原默认 00:05:00 会截不到画面）" "INFO" "benchmark-start-adjusted" @{ durationSeconds=$duration; sampleSeconds=$SampleSeconds }
+    } elseif ($startExplicit -and $startSeconds -ge $duration) {
+        throw "Start=$Start 超出样片时长（$([math]::Round($duration,1)) 秒）；请改用 00:00:00 或更小的起点。"
+    }
+}
+
+# Match Compress-Video's display-geometry logic (SAR + MaxHeight cap), so benchmark timing
+# reflects the same scaled frame size as the night batch.
+$srcWidth = [int](Convert-ToInvariantDouble (Get-Field $v[0] "width" 0))
+$srcHeight = [int](Convert-ToInvariantDouble (Get-Field $v[0] "height" 0))
+$sar = 1.0
+$sampleAspectRatio = [string](Get-Field $v[0] "sample_aspect_ratio" "1:1")
+if ($sampleAspectRatio -match '^(\d+):(\d+)$' -and [double]$Matches[2] -gt 0) { $sar = [double]$Matches[1] / [double]$Matches[2] }
+$displayAspect = if ($srcHeight -gt 0) { ($srcWidth * $sar) / $srcHeight } else { 1.0 }
+$displayHeight = $srcHeight
+$displayWidth = if ($displayHeight -gt 0) { [int][math]::Round($displayHeight * $displayAspect, [MidpointRounding]::AwayFromZero) } else { $srcWidth }
+$scaleFilter = ""
+if ($MaxHeight -gt 0 -and $displayHeight -gt $MaxHeight) {
+    $displayHeight = $MaxHeight
+    $displayWidth = [int]([math]::Floor((($displayHeight * $displayAspect) / 2.0)) * 2)
+    $scaleFilter = "scale=w=${displayWidth}:h=${displayHeight}:flags=lanczos,setsar=1"
+} elseif (($displayWidth % 2) -ne 0 -or ($displayHeight % 2) -ne 0 -or [math]::Abs($sar - 1.0) -gt 0.0001) {
+    $displayHeight = [int]([math]::Floor($displayHeight / 2.0) * 2)
+    $displayWidth = [int]([math]::Floor((($displayHeight * $displayAspect) / 2.0)) * 2)
+    $scaleFilter = "scale=w=${displayWidth}:h=${displayHeight}:flags=lanczos,setsar=1"
 }
 
 $profiles = @{
@@ -115,11 +160,12 @@ foreach ($name in $testProfiles) {
     if ($Encoder -eq "x265") {
         foreach ($a in @("-c:v","libx265","-preset",$Preset,"-crf",[string]$crf,"-pix_fmt","yuv420p","-profile:v","main","-tag:v","hvc1","-x265-params",("pools=${X265Pools}:frame-threads=${X265FrameThreads}:" + [string]$profiles[$name].X265))) { $ffArgs.Add([string]$a) }
     } else {
-        foreach ($a in @("-c:v","hevc_amf","-usage","transcoding","-quality","quality","-rc","cqp","-qp_i",[string]$crf,"-qp_p",[string]($crf+2),"-qp_b",[string]($crf+4),"-pix_fmt","nv12","-profile:v","main","-tag:v","hvc1")) { $ffArgs.Add([string]$a) }
+        foreach ($a in @("-c:v","hevc_amf","-usage","transcoding","-quality","quality","-rc","cqp","-qp_i",[string][math]::Min(51,$crf),"-qp_p",[string][math]::Min(51,($crf+2)),"-pix_fmt","nv12","-profile:v","main","-tag:v","hvc1")) { $ffArgs.Add([string]$a) }
     }
+    if ($scaleFilter) { $ffArgs.Add("-vf"); $ffArgs.Add($scaleFilter) }
     foreach ($a in @("-movflags","+faststart","-stats_period",[string]$ProgressRefreshSeconds,"-progress","pipe:1","-nostats",$out)) { $ffArgs.Add([string]$a) }
 
-    Write-BenchLog "开始基准编码：$name | CRF=$crf | 输出=$out" "INFO" "benchmark-profile-start" @{ profile=$name; crf=$crf; preset=$Preset; output=$out; stderrLog=$stderrLog }
+    Write-BenchLog "开始基准编码：$name | CRF=$crf | 输出=${displayWidth}x${displayHeight} | MaxHeight=$MaxHeight | 输出=$out" "INFO" "benchmark-profile-start" @{ profile=$name; crf=$crf; preset=$Preset; maxHeight=$MaxHeight; scaleFilter=$scaleFilter; output=$out; stderrLog=$stderrLog }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $lastState = @{}
     $lastLog = [Diagnostics.Stopwatch]::StartNew()
@@ -184,15 +230,17 @@ foreach ($name in $testProfiles) {
     $reductionPercent = if ($compressionRatio -gt 0) { [math]::Round((1-(1/$compressionRatio))*100,2) } else { 0 }
 
     $row = [pscustomobject]@{
-        CompletedAt=(Get-Date).ToString("o"); Profile=$name; Encoder=$Encoder; CRF=$crf; Preset=$Preset; X265Pools=$X265Pools; X265FrameThreads=$X265FrameThreads; InputFile=$InputFile; SampleSeconds=$outDur
+        CompletedAt=(Get-Date).ToString("o"); Profile=$name; Encoder=$Encoder; CRF=$crf; Preset=$Preset; MaxHeight=$MaxHeight; X265Pools=$X265Pools; X265FrameThreads=$X265FrameThreads; InputFile=$InputFile; SampleSeconds=$outDur
+        SourceWidth=$srcWidth; SourceHeight=$srcHeight; OutputWidth=$displayWidth; OutputHeight=$displayHeight; ScaleFilter=$scaleFilter
         EncodeSeconds=[math]::Round($sw.Elapsed.TotalSeconds,2); EncodeFPS=$fps; RealTimeFactor=$factor
         ProjectedMinutesPerSourceHour=$minsPerHour; SourceBitrateMbps=$sourceBitrateMbps; SourceBitrateBasis=$sourceBitrateBasis
         OutputMB=$sizeMB; OutputVideoBitrateMbps=$videoBitrate; OutputTotalBitrateMbps=$totalBitrate
         CompressionRatio=$compressionRatio; BitrateReductionPercent=$reductionPercent; RatioBasis=$ratioBasis
-        File=$out; FFmpegLog=$stderrLog
+        File=$out; SampleDeleted=(-not $KeepSamples); FFmpegLog=$stderrLog
     }
     $rows.Add($row)
     Save-BenchmarkReport
+    if (-not $KeepSamples) { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }
     Write-BenchLog ("完成：{0} | {1:N2} FPS | {2:N2}x realtime | {3:N1} min/source-hour | {4:N2} MB | output {5:N3} Mbps | ratio {6}:1" -f $name,$fps,$factor,$minsPerHour,$sizeMB,$totalBitrate,$compressionRatio) "INFO" "benchmark-profile-success" @{ profile=$name; crf=$crf; encodeFPS=$fps; realTimeFactor=$factor; outputMB=$sizeMB; outputBitrateMbps=$totalBitrate; compressionRatio=$compressionRatio; stderrLog=$stderrLog }
 }
 

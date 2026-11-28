@@ -1,4 +1,6 @@
-﻿[CmdletBinding()]
+﻿#Requires -Version 7.0
+
+[CmdletBinding()]
 param(
     [string]$Root = ".\_logs",
     [string]$Keyword = "",
@@ -227,6 +229,6 @@ if ($sorted.Count -eq 0) {
 if ($ExportCsv) {
     $exportParent = Split-Path -Parent $ExportCsv
     if ($exportParent -and -not (Test-Path -LiteralPath $exportParent)) { New-Item -ItemType Directory -Force -Path $exportParent | Out-Null }
-    $sorted | Export-Csv -LiteralPath $ExportCsv -NoTypeInformation -Encoding UTF8
+    $sorted | Export-Csv -LiteralPath $ExportCsv -NoTypeInformation -Encoding utf8BOM
     Write-Host "已导出：$ExportCsv"
 }

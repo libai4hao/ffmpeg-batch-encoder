@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.8.3
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.8.4
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
 
@@ -7,7 +7,7 @@
 - `Compress-Video.ps1`：批量编码、保护性跳过、验证、CSV 统计
 - `Benchmark-Profile.ps1`：用你的真实素材测出实际 FPS、实时倍速和每小时源视频耗时
 - `Test-Environment.ps1`：检查 FFmpeg、FFprobe、libx265、AMF、`-progress pipe:1`、`-fps_mode` 和 `-stats_period`
-- `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR 样片，回归检查缩放、色彩识别、Main10、解码、断点恢复，以及 FFmpeg 版本/输入目录变化后仍能复用已验证输出
+- `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR 样片，回归检查缩放、色彩识别、Main10、解码、断点恢复、被跳过文件的分辨率分类、CSV BOM、清单参数哈希，以及 FFmpeg 版本/输入目录变化后仍能复用已验证输出
 - `Test-Audio-Subtitles-Rotation.ps1`：回归检查音轨直拷/FLAC→ALAC/float PCM→AAC 的码率、SRT→mov_text、旋转 90° 的输出尺寸
 - `Run-NightBatch.ps1`：按实拍、电影、MMD 顺序运行整夜批次
 - `START-NIGHT-BATCH.example.ps1`：夜间批次启动脚本模板
@@ -53,7 +53,7 @@
 | 1440p | 12–27 FPS | 10–22 FPS | 11–24 FPS |
 | 4K/2160p | 5–12 FPS | 4–9 FPS | 5–10 FPS |
 
-CRF 是恒定质量目标，不是固定码率或固定压缩比。输出体积和压缩比例要以真实样片及 CSV 报告为准；颗粒电影、低照度噪点和复杂 MMD 可能明显超过估算。
+CRF 是恒定质量目标，不是固定码率或固定压缩比。输出体积和压缩比例要以真实样片及 CSV 报告为准；颗粒电影、低照度噪点和复杂 MMD 可能明显超过估算。对已经很省的源（低码率 H.264、动画），重压后输出可能反而变大：此时状态仍是 SUCCESS（文件有效），但日志会写 `output-larger-than-source` WARN，CSV 标记 `LargerThanSource=True`，汇总里计入 `largerOutputCount`；这些文件等于白压，应提高 CRF 或直接跳过。
 
 ## 2. 速度估计与校准
 
@@ -73,7 +73,7 @@ CRF 是恒定质量目标，不是固定码率或固定压缩比。输出体积�
 .\Benchmark-Profile.ps1 -InputFile "D:\Videos\sample.mp4" -Profile all -Encoder x265 -Start "00:05:00" -SampleSeconds 180
 ```
 
-如果样片不足 8 分钟，把 `-Start` 改为 `00:00:00`。基准报告记录样片路径、Profile/CRF/Preset/Encoder、`X265Pools`/`X265FrameThreads`、EncodeFPS、RealTimeFactor、每小时源视频预计耗时、测试片段体积、总码率和压缩比。基准默认 `pools=8:frame-threads=2`，与主脚本一致；可用 `-X265Pools`、`-X265FrameThreads` 覆盖，报告与日志都会记录实际值。**基准脚本目前只接受 SDR 8-bit 4:2:0 样片**：10-bit SDR、PQ/HLG、BT.2020 primaries 或带 HDR side data 的样片会被直接拒绝；10-bit SDR 的实际速度请用主脚本 `Compress-Video.ps1` 的 Main10 路径实测。若 FFprobe 未提供源视频流码率，则不会伪造压缩比。用同一片段比较，才能比较不同 profile 的耗时。
+如果样片不足 8 分钟，脚本会在未显式给 `-Start` 时自动把起点改为 `00:00:00`；显式给一个超出时长的起点会报错。用 `-MaxHeight 1080` 可让基准与主脚本的限高缩放一致；`-KeepSamples` 保留测试片段（默认删除，只留日志和 CSV）。基准报告记录样片路径、Profile/CRF/Preset/Encoder、`X265Pools`/`X265FrameThreads`、`MaxHeight`、输出尺寸、EncodeFPS、RealTimeFactor、每小时源视频预计耗时、测试片段体积、总码率和压缩比。基准默认 `pools=8:frame-threads=2`，与主脚本一致；可用 `-X265Pools`、`-X265FrameThreads` 覆盖，报告与日志都会记录实际值。**基准脚本只接受 SDR 8-bit 4:2:0 样片**：10-bit SDR、PQ/HLG 或带 HDR side data 的样片会被拒绝；BT.2020 primaries + SDR transfer 可以接受。10-bit SDR 的实际速度请用主脚本 `Compress-Video.ps1` 的 Main10 路径实测。若 FFprobe 未提供源视频流码率，则不会伪造压缩比。用同一片段比较，才能比较不同 profile 的耗时。
 
 AMF 快速模式基准：
 
@@ -107,6 +107,8 @@ ffmpeg -hide_banner -encoders | findstr /i "libx265 hevc_amf"
 ffmpeg -hide_banner -h encoder=hevc_amf
 ```
 
+V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这个选项，旧版会让每个文件在参数解析/初始化阶段失败）；环境检查会实际初始化一次 `hevc_amf`，能区分“编码器存在”和“设备可用”。
+
 首次部署建议执行自动回归：
 
 ```powershell
@@ -120,7 +122,7 @@ ffmpeg -hide_banner -h encoder=hevc_amf
 .\Test-Audio-Subtitles-Rotation.ps1
 ```
 
-测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、完整解码、第二次运行清单匹配，以及“FFmpeg 版本变化 + 输入目录移动”后仍识别 8 个已验证输出。`Test-Audio-Subtitles-Rotation.ps1` 另外覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声约 192k、单声道约 128k）、SRT→mov_text、旋转 90° 输出 240×320。测试只验证当前 Windows/FFmpeg 环境，不代表 RX 6650 XT AMF 实机已经通过。
+测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、被跳过文件仍有 ResolutionClass、CSV UTF-8 BOM、新清单的 encoderParamHash/audioPolicyVersion、完整解码、第二次运行清单匹配，以及“FFmpeg 版本变化 + 输入目录移动”后仍识别 8 个已验证输出。`Test-Audio-Subtitles-Rotation.ps1` 另外覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声约 192k、单声道约 128k）、SRT→mov_text、旋转 90° 输出 240×320。测试只验证当前 Windows/FFmpeg 环境，不代表 RX 6650 XT AMF 实机已经通过。
 
 ## 4. 批量压制
 
@@ -231,7 +233,7 @@ ffmpeg -hide_banner -h encoder=hevc_amf
 .\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -Profile live -Overwrite -Recursive
 ```
 
-默认已有目标必须同时满足 FFprobe 可读、旁置来源清单匹配、输出字节数/尺寸/位深/时长结构一致才会标记 `SKIPPED_EXISTS`。清单中的 FFmpeg 版本与源文件绝对路径只作为来源记录、不参与匹配：升级 FFmpeg、移动输入目录或改盘符/目录名都不会作废已验证输出（版本不一致会在批次日志里记录一次）；源文件用文件名、字节数和最后修改时间识别（改名源文件会被判为 stale）。V3.7 及更旧版本的清单会标记为过期，需要显式 `-Overwrite` 重新建立 V3.8 清单；没有清单的旧版输出会标记 `SKIPPED_UNTRACKED_EXISTING`；源/参数不匹配会标记 `SKIPPED_STALE_EXISTING`；损坏或结构与 V3.8 清单不一致会标记 `SKIPPED_INVALID_EXISTING`。这些需处理状态会使批次返回非零；使用 `-Overwrite` 明确重新压制。覆盖前先验证新临时文件，并在发布新输出前删除旧清单，避免中断后旧清单错误绑定新文件。
+默认已有目标必须同时满足 FFprobe 可读、旁置来源清单匹配、输出字节数/尺寸/位深/时长结构一致才会标记 `SKIPPED_EXISTS`。清单中的 FFmpeg 版本与源文件绝对路径只作为来源记录、不参与匹配：升级 FFmpeg、移动输入目录或改盘符/目录名都不会作废已验证输出（版本不一致会在批次日志里记录一次）；源文件用文件名、字节数和最后修改时间识别（改名源文件会被判为 stale）。新清单还会记录 `encoderParamHash`（x265 参数串或 AMF QP 组合的 SHA-256）和 `audioPolicyVersion`：以后修改 aq-mode/psy-rd 或音频回退策略会让旧输出变成 `SKIPPED_STALE_EXISTING`；V3.8.3 及更旧的清单没有这两个字段时按“未记录”兼容，不会被作废。V3.7 及更旧版本的清单会标记为过期，需要显式 `-Overwrite` 重新建立 V3.8 清单；没有清单的旧版输出会标记 `SKIPPED_UNTRACKED_EXISTING`；源/参数不匹配会标记 `SKIPPED_STALE_EXISTING`；损坏或结构与 V3.8 清单不一致会标记 `SKIPPED_INVALID_EXISTING`。这些需处理状态会使批次返回非零；使用 `-Overwrite` 明确重新压制。对单个无清单输出，也可以只删除该文件后重跑，避免整批重压。覆盖前先验证新临时文件，并在发布新输出前删除旧清单，避免中断后旧清单错误绑定新文件。
 
 ## 5. 自动检测、分辨率策略与保护措施
 
@@ -284,8 +286,8 @@ D:\Encoded\Movies\
 
 - 主日志：批次开始、文件扫描、源媒体参数、跳过原因、错误、编码结果、批次汇总。
 - JSONL 事件日志：每行一个 JSON 事件，含时间、级别、事件类型、源文件、输出文件、预设、CRF、状态；编码期间每 30 秒记录一次进度快照。
-- CSV 报告：逐文件完成时间、源/输出精确字节数、MB、缩减百分比、压缩比、源报告码率及依据、输出视频/总码率、分辨率、帧率、源编码/像素格式、音轨/字幕数、EncodeFPS、实时倍速、每小时源视频预计耗时、编码耗时、总耗时、状态和独立 FFmpeg 日志路径。每处理完一个文件就写入一次，异常中断也能保留已完成记录；`-Since` / `-Until` 对 CSV 记录按逐文件完成时间筛选。
-- 批次 JSON 汇总：扫描文件数、成功/失败/跳过数、输入/输出总量、成功文件的整体缩减率、总编码时间。
+- CSV 报告：逐文件完成时间、源/输出精确字节数、MB、缩减百分比、压缩比、`LargerThanSource`、源报告码率及依据、输出视频/总码率、分辨率、帧率、源编码/像素格式、音轨/字幕数、EncodeFPS、实时倍速、每小时源视频预计耗时、编码耗时、总耗时、状态和独立 FFmpeg 日志路径。CSV 使用 UTF-8 BOM，中文 Windows 的 Excel 可直接打开中文路径。每处理完一个文件就写入一次，异常中断也能保留已完成记录；`-Since` / `-Until` 对 CSV 记录按逐文件完成时间筛选。
+- 批次 JSON 汇总：扫描文件数、成功/失败/跳过数、输入/输出总量、成功文件的整体缩减率、输出比源大的文件数、总编码时间。
 - 独立 FFmpeg 日志：保存该文件的 stderr 诊断输出；失败时主日志会附上最后 25 行摘要。
 
 ### 日志检索
@@ -385,4 +387,6 @@ D:\Encoded\Movies\
 - **没有单文件看门狗**：进度读取是阻塞 `ReadLine()`；FFmpeg 若卡在坏盘/网络盘上，整晚批次会一起停住，只能人工发现。建议分批、不要直接对网络盘压制。
 - **隔行检测只看 `field_order`**：tt/bb/tb/bt 直接跳过；unknown 按逐行处理并告警，不做 idet 深度探测，标错场序的素材仍可能压出梳状条纹。
 - **gamma22/gamma28 的 transfer 会丢失**：libx265 不接受这两个名称，输出 VUI 标记为 unknown（日志告警），其余像素/色域参数照常保留。
+- **续跑 ETA 启动阶段偏保守**：批次开始时所有未访问文件都计入待处理字节，其中包含马上会被跳过的已验证输出；随着文件被访问会快速扣除，因此第一个文件阶段的 ETA 偏高，随后收敛。首个成功编码完成前仍显示未知。
+- **AMF 路径只在参数层校验**：本机 FFmpeg 编译了 `hevc_amf`，但无 AMD 设备可初始化，`-qp_i`/`-qp_p` 组合按当前编码器帮助核对，真实编码仍需 RX 6650 XT 实机验证。
 - AMF 路径、真实 HDR 素材、VFR 素材仍缺少实机验证；`profiles.json` 只是文档化参数清单，不是运行时配置。

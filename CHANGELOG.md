@@ -1,5 +1,20 @@
 ﻿# Changelog
 
+## V3.8.4 — 第二轮代码审查复核（AMF/报表/恢复体验）
+
+- **AMF 参数修正**：`hevc_amf` 没有 `-qp_b`（当前编码器帮助与上游 `amfenc_hevc.c` 均只有 `qp_i`/`qp_p`），主脚本和基准脚本都删除 `-qp_b` 与 `CRF+4`；否则 `-Encoder amf-hevc` 每个文件都会失败。环境检查改为实际初始化一次 AMF，区分“编码器存在”和“设备可用”。
+- **输出大于源文件可见**：对低码率 H.264/动画等 CRF 重压反而变大的文件，保持 SUCCESS（文件本身有效），但写 `output-larger-than-source` WARN，CSV 增加 `LargerThanSource`，summary 增加 `largerOutputCount`。
+- **无清单输出提示修正**：`SKIPPED_UNTRACKED_EXISTING` 现在提示“只删除这一个输出后重跑”，不再默认建议 `-Overwrite` 重压整批；不自动采纳无清单输出，避免把未知参数的文件当已验证。
+- **跳过文件补 ResolutionClass**：分辨率分类提前到 HDR/BT.2020/格式/隔行/已是 HEVC 跳过之前，CSV 和 `resolutionBreakdown.found` 不再漏计这些文件，`Search-Logs -ResolutionClass` 也能搜到。
+- **清单记录参数指纹**：新增 `encoderParamHash`（x265 参数串/AMF QP 组合的 SHA-256）和 `audioPolicyVersion`；修改 aq-mode/psy-rd 或音频回退策略会让新输出变 stale。旧清单缺字段时按未记录兼容，不作废。
+- **CSV 加 UTF-8 BOM**：主报告和基准报告改用 `utf8BOM`，中文路径在 Excel 中不再乱码；重复追加不会在中间插入 BOM。
+- **原生命令输出按 UTF-8 解码**：两个跑 FFmpeg 的脚本设置 `[Console]::OutputEncoding`，降低中文系统上 stderr 日志乱码风险。
+- **未映射流有运行时提示**：额外视频流、位图/非文本字幕、data 流、附件被丢弃时写 `streams-dropped` INFO，不再只写在 README。
+- **Benchmark 可用性**：短样片在未显式指定 `-Start` 时自动改用 0 秒起点；显式起点越界给出明确错误；BT.2020 + SDR transfer 不再被误拒；新增 `-MaxHeight` 与主脚本同样的限高缩放；默认删除测试 mp4（`-KeepSamples` 保留）；CSV 加 BOM。
+- **Search-Logs 统一要求 PowerShell 7**：补 `#Requires -Version 7.0`。
+- 回归新增断言：被跳过文件非空 ResolutionClass、`LargerThanSource` 标记、CSV BOM、清单参数哈希字段。
+- 未改：批次 ETA 启动阶段仍偏保守（未访问的待跳过文件先计入，访问后扣除）；profile 的 psy-rd 差异未调整，等待确认是否有意。
+
 ## V3.8.3 — 第三方审查复核与夜间批次稳健性
 
 - **要求 PowerShell 7**：所有核心脚本加 `#Requires -Version 7.0`。本机实测 Windows PowerShell 5.1 在 `$ErrorActionPreference='Stop'` 下把 FFmpeg/FFprobe 的任意 stderr 行转成终止性 `RemoteException`，且 `2>>` 目标日志为 0 字节，会中断 FFprobe、解码校验和基准脚本；README 明示 5.1 不受支持。

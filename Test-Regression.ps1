@@ -80,6 +80,15 @@ try {
     if ($rBt2020Sdr.Status -ne "SUCCESS") { throw "BT.2020 SDR 不应仅因色域标签而被误判 HDR；实际状态=$($rBt2020Sdr.Status)" }
     if ($rBt2020Unknown.Status -ne "SKIPPED_AMBIGUOUS_BT2020") { throw "BT.2020 未知 transfer 应保护性跳过；实际状态=$($rBt2020Unknown.Status)" }
     if ($rHdr.Status -ne "SKIPPED_HDR") { throw "HDR 保护性跳过测试失败；实际状态=$($rHdr.Status)" }
+    foreach ($skippedRow in @($rBt2020Unknown,$rHdr)) {
+        if ([string]::IsNullOrWhiteSpace([string]$skippedRow.ResolutionClass)) { throw "被跳过文件的 ResolutionClass 不应为空：$($skippedRow.Source)" }
+    }
+    if (@($rows | Where-Object { $_.LargerThanSource -eq "True" }).Count -eq 0) { throw "测试样片应至少有一个输出大于源文件，用于验证 larger-than-source 标记" }
+    $csvHead = [byte[]](Get-Content -LiteralPath $reports[0].FullName -AsByteStream -TotalCount 3)
+    if (($csvHead -join ',') -ne '239,187,191') { throw "CSV 报告缺少 UTF-8 BOM，Excel 打开中文路径可能乱码" }
+    $manifestSample = Get-ChildItem -LiteralPath $outputDir -Recurse -Filter "*.ffmpeg-batch.json" -File | Select-Object -First 1
+    $manifestObject = Get-Content -LiteralPath $manifestSample.FullName -Raw | ConvertFrom-Json
+    if ([string]::IsNullOrWhiteSpace([string]$manifestObject.encoderParamHash) -or [string]::IsNullOrWhiteSpace([string]$manifestObject.audioPolicyVersion)) { throw "新清单缺少 encoderParamHash/audioPolicyVersion" }
 
     Write-Host "[4/8] 验证输出 Main/Main10 与完整解码……"
     foreach ($row in @($r720,$r1080,$r1440,$r4k,$rSar,$rFullRange,$r10,$rBt2020Sdr)) {

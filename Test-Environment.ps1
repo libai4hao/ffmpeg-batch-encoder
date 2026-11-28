@@ -18,8 +18,13 @@ Write-Host "FFprobe: $ffprobe"
 $encoderText = & $ffmpeg -hide_banner -encoders 2>&1 | Out-String
 if ($encoderText -match '(?m)\blibx265\b') { Write-Host "[OK] libx265 可用" -ForegroundColor Green }
 else { throw "当前 FFmpeg 没有 libx265，无法运行默认压制工程。" }
-if ($encoderText -match '(?m)\bhevc_amf\b') { Write-Host "[OK] hevc_amf 可用（可选）" -ForegroundColor Green }
-else { Write-Warning "未发现 hevc_amf；AMF 加速模式不可用，但不影响 x265 软件编码。" }
+if ($encoderText -match '(?m)\bhevc_amf\b') {
+    # The encoder can be compiled in without a usable AMD device/runtime. Actually open it:
+    # this catches missing drivers and invalid option sets before a night batch.
+    & $ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:r=1" -frames:v 1 -c:v hevc_amf -usage transcoding -quality quality -rc cqp -qp_i 22 -qp_p 24 -pix_fmt nv12 -profile:v main -f null NUL 2>$null
+    if ($LASTEXITCODE -eq 0) { Write-Host "[OK] hevc_amf 可用（可选）" -ForegroundColor Green }
+    else { Write-Warning "hevc_amf 编码器存在，但当前设备无法初始化（通常是 AMD GPU/驱动/AMF runtime 缺失）；AMF 模式不可用，不影响 x265。" }
+} else { Write-Warning "未发现 hevc_amf；AMF 加速模式不可用，但不影响 x265 软件编码。" }
 
 # Smoke-test FFmpeg's machine-readable progress protocol used by Compress-Video.ps1.
 $progressProbe = & $ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:r=1" -frames:v 1 -c:v libx265 -preset ultrafast -x265-params "pools=2:frame-threads=1" -fps_mode passthrough -max_muxing_queue_size 2048 -stats_period 1 -progress pipe:1 -nostats -f null NUL 2>$null
