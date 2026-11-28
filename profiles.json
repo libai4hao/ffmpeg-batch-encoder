@@ -1,0 +1,171 @@
+{
+  "kit_version": "3.8",
+  "hardware": {
+    "cpu": "Intel Core i5-13400F (6P+4E, 16 threads)",
+    "gpu": "AMD Radeon RX 6650 XT (VCN HEVC encode)",
+    "target_devices": "现代 Windows PC 与手机"
+  },
+  "default": {
+    "encoder": "libx265",
+    "preset": "slow",
+    "container": "MP4",
+    "x265_pools": 8,
+    "x265_frame_threads": 2,
+    "resolution_policy": "保留源显示分辨率；MaxHeight 默认为 0，不放大；帧率不转换"
+  },
+  "profiles": {
+    "live": {
+      "description": "实拍",
+      "crf": 22,
+      "x265_params": "aq-mode=3:aq-strength=1.0"
+    },
+    "movie": {
+      "description": "电影",
+      "crf": 21,
+      "x265_params": "aq-mode=3:aq-strength=1.0:psy-rd=1.0"
+    },
+    "mmd": {
+      "description": "MMD",
+      "crf": 20,
+      "x265_params": "aq-mode=3:aq-strength=1.0:psy-rd=1.5:psy-rdoq=1.0"
+    }
+  },
+  "resolution_classes": {
+    "SD_BELOW_720P": "display long edge <1280 AND short edge <720",
+    "HD_720P_CLASS": "display long edge >=1280 OR short edge >=720, but below FHD",
+    "FHD_1080P_CLASS": "display long edge >=1920 OR short edge >=1080, but below QHD",
+    "QHD_1440P_CLASS": "display long edge >=2560 OR short edge >=1440, but below UHD",
+    "UHD_4K_PLUS_CLASS": "display long edge >=3840 OR short edge >=2160"
+  },
+  "supported_inputs": {
+    "sdr_8bit_420": {
+      "pix_fmt": [
+        "yuv420p",
+        "yuvj420p",
+        "nv12"
+      ],
+      "output": "HEVC Main yuv420p"
+    },
+    "sdr_10bit_420": {
+      "pix_fmt": [
+        "yuv420p10le",
+        "yuv420p10be",
+        "p010le",
+        "p010be"
+      ],
+      "output": "HEVC Main10 yuv420p10le"
+    }
+  },
+  "protected_skip": [
+    "PQ/HLG HDR transfer functions, Dolby Vision, or explicit HDR mastering/content-light side data",
+    "4:2:2/4:4:4/12-bit+ or unknown pix_fmt",
+    "interlaced sources",
+    "AMF 10-bit sources in this kit",
+    "BT.2020 primaries with missing/unknown/unsupported transfer function (SKIPPED_AMBIGUOUS_BT2020)"
+  ],
+  "max_height_choices": [
+    0,
+    720,
+    1080,
+    1440,
+    2160
+  ],
+  "performance_estimates_not_benchmarks": {
+    "x265_slow_pools8_frame_threads2_fps": {
+      "720p": {
+        "live": "35-70",
+        "movie": "30-60",
+        "mmd": "32-65"
+      },
+      "1080p": {
+        "live": "22-45",
+        "movie": "18-36",
+        "mmd": "20-40"
+      },
+      "1440p": {
+        "live": "12-27",
+        "movie": "10-22",
+        "mmd": "11-24"
+      },
+      "4k": {
+        "live": "5-12",
+        "movie": "4-9",
+        "mmd": "5-10"
+      }
+    },
+    "note": "估算用于容量规划；帧率、源 codec、颗粒噪点、复杂度、滤镜、散热与功耗会显著影响实际速度。用 Benchmark-Profile.ps1 在实际样片上测量。"
+  },
+  "audio_policy": {
+    "copy_when_supported": [
+      "AAC",
+      "MP3",
+      "AC3",
+      "E-AC3",
+      "ALAC"
+    ],
+    "lossless_remux_to_ALAC": [
+      "FLAC",
+      "PCM signed integer common depths"
+    ],
+    "fallback": "其他格式转换 AAC；MP4 文本字幕转 mov_text；ASS 样式可能丢失；位图字幕不保留"
+  },
+  "logs": {
+    "main_log": "batch-<runId>.log",
+    "events": "events-<runId>.jsonl",
+    "report": "report-<runId>.csv",
+    "summary": "summary-<runId>.json",
+    "ffmpeg_diagnostics": "ffmpeg-<runId>/*.ffmpeg.log",
+    "search_script": "Search-Logs.ps1"
+  },
+  "color_policy": {
+    "bt2020_primaries_alone_is_not_hdr": true,
+    "bt2020_sdr": "Allow when transfer is explicitly SDR; preserve known primaries/transfer/matrix through an x265 VUI whitelist",
+    "automatic_detection_limit": "Missing or incorrect HDR metadata cannot be fully detected by FFprobe metadata alone"
+  },
+  "resume_manifest": {
+    "sidecar_suffix": ".ffmpeg-batch.json",
+    "compared_fields": [
+      "source path",
+      "source bytes",
+      "source last-write UTC ticks",
+      "profile",
+      "encoder",
+      "CRF",
+      "preset",
+      "MaxHeight",
+      "x265 pools",
+      "x265 frame threads",
+      "FFmpeg version",
+      "output bytes",
+      "existing output codec",
+      "existing output width and height",
+      "existing output pixel format",
+      "existing output duration"
+    ],
+    "note": "Metadata fingerprint, not a cryptographic source-content hash"
+  },
+  "parallel_output_protection": "Windows named Mutex per output path",
+  "code_review": {
+    "version": "3.8",
+    "changes": [
+      "dual-edge resolution classification",
+      "full-range guard for yuvj420p",
+      "ambiguous BT.2020 transfer skip",
+      "existing output structural manifest validation",
+      "remove stale sidecar before publishing overwrite",
+      "optional process exit code",
+      "batch ETA estimate",
+      "safe regression test work-directory cleanup",
+      "V3.8 uses safe optional-property access for old provenance manifests and unique benchmark sample names."
+    ],
+    "windows_runtime_test_required": true,
+    "v3_6": [
+      "FFprobe output profile normalization: Main / Main 10",
+      "VFR timestamp passthrough and frame-count FPS measurement",
+      "source mutation/deletion and output path error capture",
+      "output color metadata and profile validation",
+      "root-aware paths and native 1440p/4K regression"
+    ],
+    "latest_finding": "V3.8 hardens old-manifest reads and prevents concurrent benchmark sample filename collisions; V3.7 fixes anamorphic SAR downscale geometry."
+  }
+}

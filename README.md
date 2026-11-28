@@ -1,0 +1,364 @@
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.8.1
+
+要求 Windows PowerShell 5.1 或 PowerShell 7；脚本均使用 UTF-8 BOM，避免 Windows PowerShell 5.1 中文乱码。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
+
+## 目录
+
+- `Compress-Video.ps1`：批量编码、保护性跳过、验证、CSV 统计
+- `Benchmark-Profile.ps1`：用你的真实素材测出实际 FPS、实时倍速和每小时源视频耗时
+- `Test-Environment.ps1`：检查 FFmpeg、FFprobe、libx265、AMF 和进度协议
+- `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR 样片，回归检查缩放、色彩识别、Main10、解码和断点恢复
+- `Run-NightBatch.ps1`：按实拍、电影、MMD 顺序运行整夜批次
+- `START-NIGHT-BATCH.example.ps1`：夜间批次启动脚本模板
+- `Search-Logs.ps1`：按文件名、关键词、级别、状态、预设、时间范围检索日志和 CSV
+- `profiles.json`：多分辨率配置、速度和体积估算
+- `Performance-Estimates.md`：720p/1080p/1440p/4K 速度与体积估算模型、换算公式和校准方法
+- `Resolution-Guide.md`：分辨率自适应策略及下采样指南
+- `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
+- `CHANGELOG.md`：版本变更记录
+- `CODE-REVIEW.md`：本轮代码审查、修复项、已知限制和实机验证清单
+
+## 1. 自动分辨率识别与默认编码标准
+
+脚本通过 FFprobe 自动识别宽、高、帧率、像素格式、位深和色彩元数据，并结合旋转后的显示尺寸长边与短边，将 SD、720p、1080p、1440p、4K 归入五档（如 1920x800 电影裁切仍归入 1080p 档，1440x1080 非方形像素也不会误归为 720p）。**默认保留源分辨率**，不把 720p 放大、不自动把 4K 降为 1080p。各内容类型 CRF 维持一致，不因分辨率机械改变 CRF；分辨率越高，编码速度通常越慢、输出体积通常越大。
+
+| 类型 | CRF | Preset | x265 参数 | 输出位深 |
+|---|---:|---|---|---|
+| 实拍 | 22 | slow | aq-mode=3 | 保留 SDR 源 8/10-bit |
+| 电影 | 21 | slow | aq-mode=3 + psy-rd=1 | 保留 SDR 源 8/10-bit |
+| MMD | 20 | slow | aq-mode=3 + psy-rd=1.5 + psy-rdoq=1 | 保留 SDR 源 8/10-bit |
+
+线程默认 `pools=8:frame-threads=2`，减少 i5-13400F 长时间全线程满载的概率。线程池不是严格的 CPU 百分比限制，运行时仍应监控温度、功耗和频率。
+
+| 输入格式 | 输出格式 | 行为 |
+|---|---|---|
+| SDR 8-bit 4:2:0 | HEVC Main / yuv420p | 正常编码 |
+| SDR 10-bit 4:2:0 | HEVC Main10 / yuv420p10le | 保留 10bit 编码，不会强制降成 8bit |
+| PQ / HLG / Dolby Vision / 明确 HDR mastering 或 content-light side data | — | 保护性跳过，需独立 HDR 流程 |
+| BT.2020 + 明确 SDR transfer（例如 bt709） | 按源位深 Main/Main10 | 允许编码，保留 BT.2020 primaries / matrix / transfer VUI |
+| BT.2020 + transfer 缺失/未知 | — | `SKIPPED_AMBIGUOUS_BT2020`，保护性跳过 |
+| 4:2:2、4:4:4、12-bit 或未知像素格式 | — | 保护性跳过，避免隐式色度/位深损失 |
+| 隔行视频 | — | 保护性跳过，需单独制定去隔行策略 |
+
+### 多分辨率预估
+
+以下 FPS 是单任务 x265 Slow、默认线程池 8 的容量规划估算，不是实机实测承诺。竖屏与电影裁切素材按画面长边分类。具体区间、码率和每小时体积预算见 [Performance-Estimates.md](./Performance-Estimates.md)。
+
+| 源分辨率 | 实拍 CRF22 | 电影 CRF21 | MMD CRF20 |
+|---|---:|---:|---:|
+| 720p | 35–70 FPS | 30–60 FPS | 32–65 FPS |
+| 1080p | 22–45 FPS | 18–36 FPS | 20–40 FPS |
+| 1440p | 12–27 FPS | 10–22 FPS | 11–24 FPS |
+| 4K/2160p | 5–12 FPS | 4–9 FPS | 5–10 FPS |
+
+CRF 是恒定质量目标，不是固定码率或固定压缩比。输出体积和压缩比例要以真实样片及 CSV 报告为准；颗粒电影、低照度噪点和复杂 MMD 可能明显超过估算。
+
+## 2. 速度估计与校准
+
+速度表仅用于夜间任务容量规划，尤其 4K 与 60fps 素材误差会很大；当前工程默认限制 x265 线程池为 8 个工作线程，与不限制线程的公开跑分不能直接比较。实际速度取决于 preset、分辨率、帧率、源编码解码成本、片源复杂度、温度、功耗和内存。必须用 `Benchmark-Profile.ps1` 在目标机器、目标素材上实测后再估算批次时间。
+
+用自己的素材校准（建议每类取典型样片，选有代表性的片段；默认从 5 分钟处截取 180 秒）：
+
+```powershell
+.\Benchmark-Profile.ps1 -InputFile "D:\Videos\Live\sample.mp4" -Profile live -Encoder x265
+.\Benchmark-Profile.ps1 -InputFile "D:\Videos\Movies\sample.mkv" -Profile movie -Encoder x265
+.\Benchmark-Profile.ps1 -InputFile "D:\Videos\MMD\sample.mp4" -Profile mmd -Encoder x265
+```
+
+一次对比三组 CRF/配置：
+
+```powershell
+.\Benchmark-Profile.ps1 -InputFile "D:\Videos\sample.mp4" -Profile all -Encoder x265 -Start "00:05:00" -SampleSeconds 180
+```
+
+如果样片不足 8 分钟，把 `-Start` 改为 `00:00:00`。基准报告记录源分辨率类别、位深、EncodeFPS、RealTimeFactor、每小时源视频预计耗时、测试片段体积和码率；支持 SDR 8-bit/10-bit 4:2:0，HDR 仍跳过。若 FFprobe 未提供源视频流码率，则不会伪造压缩比。用同一片段比较，才能比较不同 profile 的耗时。
+
+AMF 快速模式基准：
+
+```powershell
+.\Benchmark-Profile.ps1 -InputFile "D:\Videos\sample.mp4" -Profile all -Encoder amf-hevc
+```
+
+AMF 估算速度约 60–150 FPS 仅作为试跑容量规划，实际依赖驱动、FFmpeg AMF 支持、解码瓶颈和质量参数。AMF 的 QP 数字不等于 x265 CRF，不能用相同数字判断同质量或同体积。
+
+## 3. 获取代码、安装和环境检查
+
+```powershell
+git clone https://github.com/libai4hao/ffmpeg-batch-encoder.git
+cd ffmpeg-batch-encoder
+```
+
+安装包含 `ffmpeg.exe`、`ffprobe.exe`、`libx265` 的 Windows FFmpeg 构建，将 `bin` 目录加入 PATH，重新打开 PowerShell。
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+ffmpeg -version
+ffprobe -version
+ffmpeg -hide_banner -encoders | findstr /i "libx265 hevc_amf"
+.\Test-Environment.ps1
+.\Test-Environment.ps1 -Sample "D:\Videos\sample.mp4"
+```
+
+必须有 `libx265`。环境检查还会运行一段 64×64 的超短测试，验证 `-progress pipe:1` 进度协议；`hevc_amf` 是可选项。建议首次使用先运行 `Test-Regression.ps1`，它会在 TEMP 创建唯一测试目录，成功后自动清理；失败时保留现场。若传入自定义 `-WorkDirectory`，必须是空目录，默认不会自动删除；只有额外指定 `-CleanupWorkDirectory` 才会在成功后清理。`profiles.json` 是便于查看/版本管理的参数清单，目前不是运行时配置文件，修改 JSON 不会自动改变 PowerShell 脚本内的编码参数。AMF 具体参数以当前 FFmpeg 编码器帮助为准：
+
+```powershell
+ffmpeg -hide_banner -h encoder=hevc_amf
+```
+
+首次部署建议执行自动回归：
+
+```powershell
+.\Test-Regression.ps1
+# 保留失败/成功测试现场，便于检查：
+.\Test-Regression.ps1 -KeepWorkDirectory
+```
+
+测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、完整解码和第二次运行清单匹配。测试只验证当前 Windows/FFmpeg 环境，不代表 RX 6650 XT AMF 实机已经通过。
+
+## 4. 批量压制
+
+### 实拍
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos\Live" -OutputPath "D:\Encoded\Live" -Profile live -Recursive
+```
+
+### 电影
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos\Movies" -OutputPath "D:\Encoded\Movies" -Profile movie -Recursive
+```
+
+### MMD
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos\MMD" -OutputPath "D:\Encoded\MMD" -Profile mmd -Recursive
+```
+
+### 混合分辨率目录（默认保留源尺寸）
+
+一个目录里同时有 720p、1080p、1440p、4K 视频时，无需拆分目录：
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos\Mixed" -OutputPath "D:\Encoded\Mixed" -Profile live -Recursive
+```
+
+### 可选：统一最高限制为 1080p
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos\Mixed" -OutputPath "D:\Encoded\Mixed-1080p" -Profile movie -MaxHeight 1080 -Recursive
+```
+
+720p 不会放大；1080p 保持；1440p 和 4K 会按比例缩小到最高 1080p。若你需要保留 4K 母版，不要设置 `-MaxHeight`。
+
+### 可选：调整 x265 线程池
+
+```powershell
+# 默认 8 个 pool threads，适合先跑长任务
+-X265Pools 8 -X265FrameThreads 2
+
+# 如果温度、功耗余量充足，再测 10/12
+-X265Pools 10 -X265FrameThreads 2
+```
+
+### 一键夜间顺序批次
+
+把 `START-NIGHT-BATCH.example.ps1` 复制为 `START-NIGHT-BATCH.ps1`，修改三个输入目录和输出目录，再运行：
+
+```powershell
+.\START-NIGHT-BATCH.ps1
+```
+
+也可以直接运行（计划任务可加 `-NoProgress`）：
+
+```powershell
+.\Run-NightBatch.ps1 -LiveInput "D:\Videos\Live" -MovieInput "D:\Videos\Movies" -MmdInput "D:\Videos\MMD" -OutputRoot "D:\Encoded" -Recursive
+
+.\Run-NightBatch.ps1 -LiveInput "D:\Videos\Live" -MovieInput "D:\Videos\Movies" -MmdInput "D:\Videos\MMD" -OutputRoot "D:\Encoded" -Recursive -NoProgress
+```
+
+该脚本按实拍、电影、MMD 顺序串行处理，不会同时启动三个 x265 任务争抢 CPU；任一批次失败会在最后返回非零退出码。
+
+### 自定义 CRF / preset
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -Profile movie -CRF 22 -Preset medium -Recursive
+```
+
+### 进度显示控制
+
+默认显示两级进度：批次文件进度、当前文件编码进度。当前文件面板展示百分比、已编码时长/总时长、FFmpeg FPS、实时倍速、码率、已耗时和预计剩余时间；编码后还会切换到容器/音轨/字幕校验和完整解码验证阶段；批次面板展示文件序号以及成功/失败/跳过数。批次百分比按文件数量加权，不等于按视频总时长加权；ETA 是当前文件 ETA。
+
+```powershell
+# 默认每秒刷新一次 FFmpeg 进度
+.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -Profile live -Recursive
+
+# 两秒刷新一次
+.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -Profile live -Recursive -ProgressRefreshSeconds 2
+
+# 在计划任务/日志重定向环境关闭交互式进度条；结构化日志仍会每 30 秒记录进度
+.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -Profile live -Recursive -NoProgress
+```
+
+`Write-Progress` 需要正常的 PowerShell 控制台宿主；如果在计划任务或重定向输出中运行，建议使用 `-NoProgress`，然后通过 JSONL 事件检索进度。
+
+### AMD AMF 快速编码
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded-AMF" -Profile live -Encoder amf-hevc -Recursive
+```
+
+### 跳过已经是 HEVC 的源
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -Profile live -SkipExistingHEVC -Recursive
+```
+
+默认不启用 `-SkipExistingHEVC`，因为高码率 HEVC 有时仍有体积优化空间；但对低码率 HEVC 建议先试压，不要盲目二次编码。
+
+### 重新压制已有目标
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -Profile live -Overwrite -Recursive
+```
+
+默认已有目标必须同时满足 FFprobe 可读、旁置来源清单匹配、输出字节数/尺寸/位深/时长结构一致才会标记 `SKIPPED_EXISTS`。V3.7 及更旧版本的清单会标记为过期，需要显式 `-Overwrite` 重新建立 V3.8 清单；没有清单的旧版输出会标记 `SKIPPED_UNTRACKED_EXISTING`；源/参数不匹配会标记 `SKIPPED_STALE_EXISTING`；损坏或结构与 V3.8 清单不一致会标记 `SKIPPED_INVALID_EXISTING`。这些需处理状态会使批次返回非零；使用 `-Overwrite` 明确重新压制。覆盖前先验证新临时文件，并在发布新输出前删除旧清单，避免中断后旧清单错误绑定新文件。
+
+## 5. 自动检测、分辨率策略与保护措施
+
+脚本用 FFprobe 读取源编码、宽高、分辨率类别、帧率、时长、像素格式、位深、色彩元数据、交错标志、源码率、音轨和文本字幕数量。实拍/电影/MMD 属于内容语义分类，不能仅凭 FFprobe 元数据可靠判断，因此通过各自输入目录或 `-Profile` 明确选择。
+
+默认不缩放，按源分辨率输出；不改变帧率/时间戳。可通过 `-MaxHeight` 设置最高输出高度，只有高于限制的源才会下采样，不会放大低分辨率源。缩放使用 Lanczos 并按源显示宽高比计算偶数宽度。
+
+| 参数 | 行为 |
+|---|---|
+| 默认 `-MaxHeight 0` | 720p、1080p、1440p、4K 均保留原始宽高 |
+| `-MaxHeight 1080` | 4K/1440p 降到最高 1080p；720p 保持 720p |
+| `-MaxHeight 1440` | 所有显示高度超过 1440 的源按比例降到最高 1440p；低于 1440p 不变 |
+| `-MaxHeight 2160` | 只限制源高度高于 2160 的视频，不做任何放大 |
+
+当前可自动处理 SDR 8-bit 4:2:0 和 SDR 10-bit 4:2:0。PQ、HLG、Dolby Vision 或有明确 HDR mastering/content-light side data 的素材保护性跳过；BT.2020 primaries 单独出现不再直接判 HDR，若 transfer 明确为 bt709 等 SDR 值则允许压制，并将已知 primaries/transfer/matrix 通过白名单写入 x265 VUI。若 HDR 元数据缺失或素材标签本身不可信，仅凭 FFprobe 无法百分之百识别 HDR；疑似 HDR 素材应人工核验。4:2:2、4:4:4、12-bit/更高或未知像素格式保护性跳过；隔行素材保护性跳过。HDR 流程需要进一步保留/验证 Mastering Display、Content Light Level 和 Dolby Vision RPU，不能套用 SDR 参数。
+
+默认 x265 线程池为 8、frame-threads 为 2（参数可配置），目的是降低长时间满线程的概率，不是严格的 CPU 百分比限制。请监控温度、功耗和实际速度，不建议并行启动多个 x265 批次。
+
+输出路径保留输入相对目录结构，减少递归批处理同名文件冲突。文件命名：非 MP4 输入为 `原名.源扩展名.mp4`；MP4 输入为 `原名.hevc.mp4`。
+
+## 6. 音频、字幕与兼容性
+
+- AAC、MP3、AC3、E-AC3、ALAC 音轨：尝试直接复制，避免无意义的二次有损编码。
+- FLAC 和常见 PCM 音轨：转成 ALAC，保持解码后的 PCM 无损；体积可能变大。
+- 其他音频格式：转 AAC，立体声 256k、多声道 320k，保证 MP4/手机兼容性优先。
+- MP4 文本字幕：转换为 `mov_text`。ASS/SSA 的字体、特效和复杂排版可能丢失；PGS/DVD 位图字幕不会写入 MP4。
+- 不保留 MKV 附件、字体附件和封面图；只处理第一条非封面视频流。
+
+HEVC Main 8-bit 兼顾现代 Windows/手机，但部分 Windows 设备可能仍需 HEVC 扩展；不能保证每一台旧设备都支持。若兼容范围扩展到老电视/老手机，另做 H.264 版本。
+
+## 7. 日志、进度、检索与恢复
+
+输出结构示例：
+
+```text
+D:\Encoded\Movies\
+├── title.mkv.mp4
+├── title.mkv.mp4.ffmpeg-batch.json   # 输出来源/设置清单，用于安全断点跳过
+└── _logs\
+    ├── batch-YYYYMMDD-HHMMSS-fff.log          # 人类可读主日志
+    ├── events-YYYYMMDD-HHMMSS-fff.jsonl       # 结构化事件/进度日志
+    ├── report-YYYYMMDD-HHMMSS-fff.csv         # 每个文件完成后立即检查点保存
+    ├── summary-YYYYMMDD-HHMMSS-fff.json       # 批次总览
+    └── ffmpeg-YYYYMMDD-HHMMSS-fff\           # 每个输入文件独立 stderr 日志
+        ├── 00001_title.ffmpeg.log
+        └── 00002_clip.ffmpeg.log
+```
+
+### 日志内容
+
+- 主日志：批次开始、文件扫描、源媒体参数、跳过原因、错误、编码结果、批次汇总。
+- JSONL 事件日志：每行一个 JSON 事件，含时间、级别、事件类型、源文件、输出文件、预设、CRF、状态；编码期间每 30 秒记录一次进度快照。
+- CSV 报告：逐文件完成时间、源/输出精确字节数、MB、缩减百分比、压缩比、源报告码率及依据、输出视频/总码率、分辨率、帧率、源编码/像素格式、音轨/字幕数、EncodeFPS、实时倍速、每小时源视频预计耗时、编码耗时、总耗时、状态和独立 FFmpeg 日志路径。每处理完一个文件就写入一次，异常中断也能保留已完成记录；`-Since` / `-Until` 对 CSV 记录按逐文件完成时间筛选。
+- 批次 JSON 汇总：扫描文件数、成功/失败/跳过数、输入/输出总量、成功文件的整体缩减率、总编码时间。
+- 独立 FFmpeg 日志：保存该文件的 stderr 诊断输出；失败时主日志会附上最后 25 行摘要。
+
+### 日志检索
+
+```powershell
+# 检索 D:\Encoded 下所有批次的最近 100 条事件和文件报告
+.\Search-Logs.ps1 -Root "D:\Encoded"
+
+# 只看逐文件失败结果，避免阶段事件重复
+.\Search-Logs.ps1 -Root "D:\Encoded" -FailuresOnly -RecordType Report
+
+# 检索电影配置成功记录
+.\Search-Logs.ps1 -Root "D:\Encoded" -Status SUCCESS -Profile movie -Last 50
+
+# 只看 4K/更高分辨率压制结果
+.\Search-Logs.ps1 -Root "D:\Encoded" -ResolutionClass UHD_4K_PLUS_CLASS -RecordType Report -Last 0
+
+# 只看 720p 类别源文件的失败记录
+.\Search-Logs.ps1 -Root "D:\Encoded" -ResolutionClass HD_720P_CLASS -FailuresOnly -RecordType Report -Last 0
+
+# 按源文件名或路径片段检索
+.\Search-Logs.ps1 -Root "D:\Encoded" -Source "movie01"
+
+# 检索每 30 秒写入的编码进度快照
+.\Search-Logs.ps1 -Root "D:\Encoded" -Keyword "编码进度" -Level DEBUG -RecordType Event
+
+# 搜索错误关键词，并进一步扫描 FFmpeg stderr 日志
+.\Search-Logs.ps1 -Root "D:\Encoded" -Keyword "invalid data" -IncludeFFmpegLogs
+
+# 检索最近一天的事件，0 表示不限制条数
+.\Search-Logs.ps1 -Root "D:\Encoded" -Since (Get-Date).AddDays(-1) -Last 0
+
+# 检索 Benchmark 的 MMD 测速结果（事件和 CSV 报告）
+.\Search-Logs.ps1 -Root "D:\Encoded\benchmark-results" -Profile mmd -RecordType Report -Last 20
+
+# 按 Benchmark 输入样片路径检索
+.\Search-Logs.ps1 -Root "D:\Encoded\benchmark-results" -Source "sample_movie.mkv" -Last 0
+
+# 导出检索结果
+.\Search-Logs.ps1 -Root "D:\Encoded" -FailuresOnly -ExportCsv "D:\Encoded\failed-items.csv"
+```
+
+检索根目录会递归扫描其所有下级 `_logs`，例如 `D:\Encoded` 同时包含 `Live\_logs`、`Movies\_logs` 和 `MMD\_logs` 时不会漏掉任何一类。支持 `-Keyword`、`-Source`、`-Level INFO/WARN/ERROR/DEBUG`、`-Status`、`-Profile`、`-ResolutionClass`（SD_BELOW_720P/HD_720P_CLASS/FHD_1080P_CLASS/QHD_1440P_CLASS/UHD_4K_PLUS_CLASS）、`-RecordType`、`-Since`、`-Until`、`-Last`、`-FailuresOnly`、`-IncludeFFmpegLogs` 和 `-ExportCsv`。JSONL 事件和 CSV 文件报告会以不同 `RecordType` 展示；旧版本没有 JSONL 的批次会回退检索旧 `.log`。
+
+### 失败恢复
+
+- 先写 `.partial.mp4`，结构检查及完整解码检查通过才发布正式文件。
+- 中断后，已经完成的输出会保留；重新运行时只有“输出可读且来源清单与源文件路径/大小/最后修改时间、压制参数、FFmpeg 版本和输出字节数一致”的文件才会自动跳过。来源清单为旁置 `*.ffmpeg-batch.json` 文件；这是元数据指纹，不是源文件内容哈希。
+- 旧版输出没有来源清单时会记为 `SKIPPED_UNTRACKED_EXISTING`，参数或源文件发生变化时记为 `SKIPPED_STALE_EXISTING`；损坏/结构不匹配记为 `SKIPPED_INVALID_EXISTING`。这些状态会让批次返回非零，避免把旧输出误认为本次任务成功。确认需要重压时使用 `-Overwrite`。恢复粒度是文件级：未完成的当前文件会从头重压，不支持从某一帧继续编码。
+- 同一输出目标使用当前 Windows 登录会话内命名 Mutex 防止多个 PowerShell 实例同时写相同临时文件；被另一实例占用的文件会记为 `SKIPPED_LOCKED`。跨 Windows 登录会话或不同账号时不共享 Local Mutex，建议不要同时对同一输出目录运行多个任务。
+- 失败时默认删除临时文件；`-KeepFailedTemp` 可保留排错现场。
+- 源文件不会删除或覆盖。
+- `-NoDecodeVerify` 可跳过新输出的完整解码验证，但不建议用于重要收藏素材。`-VerifyExistingDecode` 可在断点重跑时对已匹配的既有输出再做一次完整解码检查；它会额外读取所有跳过文件，耗时可能很长。
+
+对已压制成果做完整复核：
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos\Movies" -OutputPath "D:\Encoded\Movies" -Profile movie -Recursive -VerifyExistingDecode
+```
+
+## 8. 回归验收
+
+每类素材至少一段样片，确认：
+
+- [ ] 输出宽高与源文件一致；帧率/时间戳未强制改写
+- [ ] 时长误差不超过 max(2 秒, 1%)
+- [ ] 音轨数量一致，完整解码通过
+- [ ] MP4 在 VLC/MPC-BE 和目标手机播放正常
+- [ ] 实拍检查运动、头发、暗部噪点；电影检查颗粒、暗部、渐变；MMD 检查轮廓、头发、粒子、透明效果和色带
+- [ ] CSV 的 FPS、实时倍速、体积缩减和耗时合理
+- [ ] 再次运行能根据旁置来源清单跳过已完成文件；变更源文件或参数能提示 stale/untracked
+- [ ] 多个批处理进程不会同时写同一个输出目标；失败临时文件不会成为正式输出
+
+建议 CRF 试压：实拍 21/22/23，电影 20/21/22，MMD 19/20/21。选肉眼不能稳定区分源片的最高 CRF，而不是机械追求最大的压缩比。
+
+
+## 退出码与计划任务
+
+单独运行 `Compress-Video.ps1` 时，默认把批次退出状态保存在 `$global:FFmpegBatchExitCode`，便于 `Run-NightBatch.ps1` 在同一 PowerShell 会话中汇总。若要让单文件批处理直接向调用进程返回真实退出码（0 成功、1 有失败/需处理输出、2 没有找到输入视频），增加 `-ExitWithCode`：
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos\Movies" -OutputPath "D:\Encoded\Movies" -Profile movie -Recursive -ExitWithCode
+```
+
+`Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。

@@ -1,0 +1,16 @@
+# 压制产物与运行日志：不进仓库
+*.mp4
+*.mkv
+*.partial.mp4
+*.ffmpeg-batch.json
+_logs/
+benchmark-results/
+
+# 由模板复制的本机启动脚本（含本机盘符路径）
+START-NIGHT-BATCH.ps1
+
+# 编辑器 / 系统杂项
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

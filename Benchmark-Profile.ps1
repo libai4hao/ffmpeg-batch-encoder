@@ -1,0 +1,187 @@
+﻿[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true)][string]$InputFile,
+    [ValidateSet("live","movie","mmd","all")][string]$Profile = "all",
+    [ValidateSet("x265","amf-hevc")][string]$Encoder = "x265",
+    [ValidateSet("ultrafast","superfast","veryfast","faster","fast","medium","slow","slower","veryslow")][string]$Preset = "slow",
+    [ValidateRange(1,86400)][int]$SampleSeconds = 180,
+    [string]$Start = "00:05:00",
+    [string]$OutputDirectory = ".\benchmark-results",
+    [switch]$NoProgress,
+    [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+$ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
+$ffprobe = (Get-Command ffprobe -ErrorAction Stop).Source
+if (-not (Test-Path -LiteralPath $InputFile -PathType Leaf)) { throw "样片不存在：$InputFile" }
+New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+$OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).Path
+$InputFile = (Resolve-Path -LiteralPath $InputFile).Path
+$runId = Get-Date -Format "yyyyMMdd-HHmmss-fff"
+$logFile = Join-Path $OutputDirectory "benchmark-$runId.log"
+$eventsFile = Join-Path $OutputDirectory "benchmark-events-$runId.jsonl"
+$csvFile = Join-Path $OutputDirectory "benchmark-report-$runId.csv"
+$rows = New-Object System.Collections.Generic.List[object]
+$savedRows = 0
+
+function Write-BenchLog([string]$Message, [string]$Level = "INFO", [string]$Event = "log", [hashtable]$Data = $null) {
+    $now = Get-Date
+    $line = "{0} [{1}] {2}" -f $now.ToString("yyyy-MM-dd HH:mm:ss.fff"),$Level,$Message
+    Write-Host $line
+    Add-Content -LiteralPath $logFile -Value $line -Encoding UTF8
+    $record = [ordered]@{ timestamp=$now.ToString("o"); runId=$runId; level=$Level; event=$Event; message=$Message; input=$InputFile; encoder=$Encoder }
+    if ($Data) { foreach ($key in $Data.Keys) { $record[$key] = $Data[$key] } }
+    Add-Content -LiteralPath $eventsFile -Value ($record | ConvertTo-Json -Compress -Depth 8) -Encoding UTF8
+}
+
+function Save-BenchmarkReport {
+    if ($rows.Count -gt $savedRows) {
+        $pending = New-Object System.Collections.Generic.List[object]
+        for ($j=$savedRows; $j -lt $rows.Count; $j++) { $pending.Add($rows[$j]) }
+        if (Test-Path -LiteralPath $csvFile) {
+            $pending | Export-Csv -LiteralPath $csvFile -NoTypeInformation -Encoding UTF8 -Append
+        } else {
+            $pending | Export-Csv -LiteralPath $csvFile -NoTypeInformation -Encoding UTF8
+        }
+        $script:savedRows = $rows.Count
+    }
+}
+
+function Convert-Fraction([string]$Value) {
+    if ([string]::IsNullOrWhiteSpace($Value) -or $Value -eq "0/0") { return 0.0 }
+    if ($Value -match '^([0-9.]+)/([0-9.]+)$') {
+        $n = [double]::Parse($Matches[1],[Globalization.CultureInfo]::InvariantCulture)
+        $d = [double]::Parse($Matches[2],[Globalization.CultureInfo]::InvariantCulture)
+        if ($d -gt 0) { return $n/$d }
+    }
+    return 0.0
+}
+
+function Format-Clock([double]$Seconds) {
+    if ($Seconds -lt 0 -or [double]::IsNaN($Seconds) -or [double]::IsInfinity($Seconds)) { return "--:--:--" }
+    $ts = [TimeSpan]::FromSeconds($Seconds)
+    return ("{0:D2}:{1:D2}:{2:D2}" -f [int][math]::Floor($ts.TotalHours),$ts.Minutes,$ts.Seconds)
+}
+
+Write-BenchLog "基准测试开始 | $InputFile | Profile=$Profile | Encoder=$Encoder | Preset=$Preset | Sample=$SampleSeconds sec | Start=$Start" "INFO" "benchmark-start" @{ outputDirectory=$OutputDirectory; ffmpeg=$ffmpeg; ffprobe=$ffprobe; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds }
+$raw = & $ffprobe -v error -show_streams -show_format -of json $InputFile 2>> $logFile | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or -not $raw) { throw "FFprobe 无法读取输入样片。详见 $logFile" }
+$v = @($raw.streams | Where-Object { $_.codec_type -eq "video" -and (-not $_.disposition -or $_.disposition.attached_pic -ne 1) } | Select-Object -First 1)
+if ($v.Count -eq 0) { throw "样片没有可用的视频流" }
+$pix = [string]$v[0].pix_fmt
+$transfer = [string]$v[0].color_transfer
+$primaries = [string]$v[0].color_primaries
+$sourceBitrateMbps = 0.0
+$sourceBitrateBasis = "unavailable"
+if ($v[0].bit_rate) {
+    $sourceBitrateMbps = [math]::Round(([double]$v[0].bit_rate/1000000),3)
+    $sourceBitrateBasis = "video_stream"
+} elseif ($raw.format.bit_rate) {
+    $sourceBitrateMbps = [math]::Round(([double]$raw.format.bit_rate/1000000),3)
+    $sourceBitrateBasis = "container_total_fallback"
+}
+if (($pix -match '(10|12|14|16)(le|be)?$') -or ($transfer -in @("smpte2084","arib-std-b67")) -or ($primaries -eq "bt2020")) {
+    throw "样片疑似 HDR/高位深。该基准脚本不做 HDR 处理，请换 SDR 8-bit 样片。"
+}
+
+$profiles = @{
+    live  = @{ CRF = 22; X265 = "aq-mode=3:aq-strength=1.0" }
+    movie = @{ CRF = 21; X265 = "aq-mode=3:aq-strength=1.0:psy-rd=1.0" }
+    mmd   = @{ CRF = 20; X265 = "aq-mode=3:aq-strength=1.0:psy-rd=1.5:psy-rdoq=1.0" }
+}
+$testProfiles = if ($Profile -eq "all") { @("live","movie","mmd") } else { @($Profile) }
+
+foreach ($name in $testProfiles) {
+    $crf = [int]$profiles[$name].CRF
+    $suffix = Get-Date -Format "yyyyMMdd-HHmmss-fff"
+    $out = Join-Path $OutputDirectory ("bench-{0}-{1}-{2}.mp4" -f $name,$Encoder,$suffix)
+    $stderrLog = Join-Path $OutputDirectory ("bench-{0}-{1}-{2}.ffmpeg.log" -f $name,$Encoder,$suffix)
+    $ffArgs = New-Object System.Collections.Generic.List[string]
+    foreach ($a in @("-hide_banner","-nostdin","-y","-ss",$Start,"-i",$InputFile,"-t",[string]$SampleSeconds,"-map","0:$($v[0].index)","-an","-sn","-dn")) { $ffArgs.Add([string]$a) }
+    if ($Encoder -eq "x265") {
+        foreach ($a in @("-c:v","libx265","-preset",$Preset,"-crf",[string]$crf,"-pix_fmt","yuv420p","-profile:v","main","-tag:v","hvc1","-x265-params",[string]$profiles[$name].X265)) { $ffArgs.Add([string]$a) }
+    } else {
+        foreach ($a in @("-c:v","hevc_amf","-usage","transcoding","-quality","quality","-rc","cqp","-qp_i",[string]$crf,"-qp_p",[string]($crf+2),"-qp_b",[string]($crf+4),"-pix_fmt","nv12","-profile:v","main","-tag:v","hvc1")) { $ffArgs.Add([string]$a) }
+    }
+    foreach ($a in @("-movflags","+faststart","-stats_period",[string]$ProgressRefreshSeconds,"-progress","pipe:1","-nostats",$out)) { $ffArgs.Add([string]$a) }
+
+    Write-BenchLog "开始基准编码：$name | CRF=$crf | 输出=$out" "INFO" "benchmark-profile-start" @{ profile=$name; crf=$crf; preset=$Preset; output=$out; stderrLog=$stderrLog }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $lastState = @{}
+    $lastLog = [Diagnostics.Stopwatch]::StartNew()
+    $nativeArgs = [string[]]$ffArgs.ToArray()
+    & $ffmpeg @nativeArgs 2> $stderrLog | ForEach-Object {
+        $line = [string]$_
+        if ($line -match '^([^=]+)=(.*)$') {
+            $lastState[$Matches[1]] = $Matches[2]
+            if ($Matches[1] -eq "progress") {
+                $outTime = 0.0
+                if ($lastState.ContainsKey("out_time_us")) {
+                    $microseconds = 0.0
+                    if ([double]::TryParse([string]$lastState["out_time_us"],[Globalization.NumberStyles]::Any,[Globalization.CultureInfo]::InvariantCulture,[ref]$microseconds)) { $outTime = $microseconds/1000000.0 }
+                }
+                $percent = [math]::Min(99.9,[math]::Max(0,($outTime/[double]$SampleSeconds)*100))
+                $speed = 0.0
+                if ($lastState.ContainsKey("speed")) {
+                    $speedText = ([string]$lastState["speed"]).TrimEnd('x')
+                    [void][double]::TryParse($speedText,[Globalization.NumberStyles]::Any,[Globalization.CultureInfo]::InvariantCulture,[ref]$speed)
+                }
+                if (-not $NoProgress) {
+                    $fpsNow = if ($lastState.ContainsKey("fps")) { [string]$lastState["fps"] } else { "?" }
+                    $bitrateNow = if ($lastState.ContainsKey("bitrate")) { [string]$lastState["bitrate"] } else { "?" }
+                    $eta = if ($speed -gt 0) { [math]::Max(0,($SampleSeconds-$outTime)/$speed) } else { -1 }
+                    Write-Progress -Id 20 -Activity "FFmpeg 基准测试" -Status ("{0} | {1}% | {2}/{3} | FPS {4} | speed {5:N2}x | bitrate {6} | ETA {7}" -f $name,[math]::Round($percent,1),(Format-Clock $outTime),(Format-Clock $SampleSeconds),$fpsNow,$speed,$bitrateNow,(Format-Clock $eta)) -PercentComplete $percent
+                }
+                if ($lastLog.Elapsed.TotalSeconds -ge 30) {
+                    Write-BenchLog "基准进度：$name | $([math]::Round($percent,1))% | out=$([math]::Round($outTime,1))s | speed=$speed" "DEBUG" "benchmark-progress" @{ profile=$name; percent=[math]::Round($percent,1); outTimeSeconds=[math]::Round($outTime,2); speed=$speed }
+                    $lastLog.Restart()
+                }
+            }
+        }
+    }
+    $exitCode = $LASTEXITCODE
+    $sw.Stop()
+    if (-not $NoProgress) { Write-Progress -Id 20 -Activity "FFmpeg 基准测试" -Completed }
+    if ($exitCode -ne 0 -or -not (Test-Path -LiteralPath $out)) {
+        $tail = if (Test-Path -LiteralPath $stderrLog) { (Get-Content -LiteralPath $stderrLog -Tail 25 -ErrorAction SilentlyContinue) -join " | " } else { "无 stderr 日志" }
+        Write-BenchLog "基准编码失败：$name | exit=$exitCode | $tail" "ERROR" "benchmark-profile-failed" @{ profile=$name; exitCode=$exitCode; stderrLog=$stderrLog }
+        throw "基准编码失败：$name。详见 $stderrLog"
+    }
+
+    $outProbe = & $ffprobe -v error -show_streams -show_format -of json $out 2>> $logFile | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or -not $outProbe) { throw "无法读取基准输出：$out" }
+    $outStream = @($outProbe.streams | Where-Object { $_.codec_type -eq "video" } | Select-Object -First 1)[0]
+    $outDur = [double]::Parse([string]$outProbe.format.duration,[Globalization.CultureInfo]::InvariantCulture)
+    $rate = Convert-Fraction ([string]$outStream.avg_frame_rate)
+    $fps = if ($sw.Elapsed.TotalSeconds -gt 0) { [math]::Round(($outDur*$rate)/$sw.Elapsed.TotalSeconds,2) } else { 0 }
+    $factor = if ($sw.Elapsed.TotalSeconds -gt 0) { [math]::Round($outDur/$sw.Elapsed.TotalSeconds,3) } else { 0 }
+    $outBytes = (Get-Item -LiteralPath $out).Length
+    $sizeMB = [math]::Round($outBytes/1MB,2)
+    $totalBitrate = if ($outDur -gt 0) { [math]::Round((($outBytes*8/$outDur)/1000000),3) } else { 0 }
+    $videoBitrate = if ($outStream.bit_rate) { [math]::Round(([double]$outStream.bit_rate/1000000),3) } else { 0 }
+    $minsPerHour = if ($factor -gt 0) { [math]::Round(60/$factor,1) } else { 0 }
+    $ratioBasis = if ($videoBitrate -gt 0) { "output_video_stream" } else { "output_container_total" }
+    $ratioOutputBitrate = if ($videoBitrate -gt 0) { $videoBitrate } else { $totalBitrate }
+    $compressionRatio = if ($ratioOutputBitrate -gt 0 -and $sourceBitrateMbps -gt 0 -and $sourceBitrateBasis -eq "video_stream") { [math]::Round($sourceBitrateMbps/$ratioOutputBitrate,3) } else { 0 }
+    $reductionPercent = if ($compressionRatio -gt 0) { [math]::Round((1-(1/$compressionRatio))*100,2) } else { 0 }
+
+    $row = [pscustomobject]@{
+        CompletedAt=(Get-Date).ToString("o"); Profile=$name; Encoder=$Encoder; CRF=$crf; Preset=$Preset; InputFile=$InputFile; SampleSeconds=$outDur
+        EncodeSeconds=[math]::Round($sw.Elapsed.TotalSeconds,2); EncodeFPS=$fps; RealTimeFactor=$factor
+        ProjectedMinutesPerSourceHour=$minsPerHour; SourceBitrateMbps=$sourceBitrateMbps; SourceBitrateBasis=$sourceBitrateBasis
+        OutputMB=$sizeMB; OutputVideoBitrateMbps=$videoBitrate; OutputTotalBitrateMbps=$totalBitrate
+        CompressionRatio=$compressionRatio; BitrateReductionPercent=$reductionPercent; RatioBasis=$ratioBasis
+        File=$out; FFmpegLog=$stderrLog
+    }
+    $rows.Add($row)
+    Save-BenchmarkReport
+    Write-BenchLog ("完成：{0} | {1:N2} FPS | {2:N2}x realtime | {3:N1} min/source-hour | {4:N2} MB | output {5:N3} Mbps | ratio {6}:1" -f $name,$fps,$factor,$minsPerHour,$sizeMB,$totalBitrate,$compressionRatio) "INFO" "benchmark-profile-success" @{ profile=$name; crf=$crf; encodeFPS=$fps; realTimeFactor=$factor; outputMB=$sizeMB; outputBitrateMbps=$totalBitrate; compressionRatio=$compressionRatio; stderrLog=$stderrLog }
+}
+
+$rows | Format-Table Profile,Encoder,CRF,EncodeFPS,RealTimeFactor,ProjectedMinutesPerSourceHour,SourceBitrateMbps,OutputTotalBitrateMbps,CompressionRatio,OutputMB -AutoSize
+Write-BenchLog "基准测试结束 | 报告=$csvFile" "INFO" "benchmark-finish" @{ report=$csvFile; events=$eventsFile; log=$logFile; rows=$rows.Count }
+Write-Host "`nCSV 报告：$csvFile"
+Write-Host "运行日志：$logFile"
+Write-Host "结构化事件：$eventsFile"

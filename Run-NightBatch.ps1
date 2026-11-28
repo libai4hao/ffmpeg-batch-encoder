@@ -1,0 +1,70 @@
+﻿[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true)][string]$LiveInput,
+    [Parameter(Mandatory=$true)][string]$MovieInput,
+    [Parameter(Mandatory=$true)][string]$MmdInput,
+    [string]$OutputRoot = "D:\Encoded",
+    [switch]$Recursive,
+    [switch]$NoDecodeVerify,
+    [switch]$NoProgress,
+    [switch]$VerifyExistingDecode,
+    [switch]$Overwrite,
+    [switch]$KeepFailedTemp,
+    [ValidateRange(0,2160)][int]$MaxHeight = 0,
+    [ValidateRange(1,32)][int]$X265Pools = 8,
+    [ValidateRange(1,16)][int]$X265FrameThreads = 2,
+    [ValidateSet("x265","amf-hevc")][string]$Encoder = "x265",
+    [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1
+)
+$ErrorActionPreference = "Continue"
+if ($MaxHeight -notin @(0,720,1080,1440,2160)) { throw "MaxHeight 仅允许 0、720、1080、1440、2160。" }
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$main = Join-Path $here "Compress-Video.ps1"
+if (-not (Test-Path -LiteralPath $main)) { throw "找不到主程序：$main" }
+New-Item -ItemType Directory -Force -Path $OutputRoot | Out-Null
+$jobs = @(
+    @{ Name="Live"; Input=$LiveInput; Profile="live" },
+    @{ Name="Movies"; Input=$MovieInput; Profile="movie" },
+    @{ Name="MMD"; Input=$MmdInput; Profile="mmd" }
+)
+$failedBatches = 0
+$missingInputs = 0
+foreach ($job in $jobs) {
+    if (-not (Test-Path -LiteralPath $job.Input)) {
+        Write-Warning "输入路径不存在：$($job.Input)"
+        $missingInputs++
+        continue
+    }
+    $out = Join-Path $OutputRoot $job.Name
+    Write-Host "`n===== $($job.Name) / $($job.Profile) | Encoder=$Encoder | MaxHeight=$MaxHeight | pools=$X265Pools frameThreads=$X265FrameThreads ====="
+    $params = @{
+        InputPath = $job.Input
+        OutputPath = $out
+        Profile = $job.Profile
+        Encoder = $Encoder
+        MaxHeight = $MaxHeight
+        X265Pools = $X265Pools
+        X265FrameThreads = $X265FrameThreads
+    }
+    if ($Recursive) { $params.Recursive = $true }
+    if ($NoDecodeVerify) { $params.NoDecodeVerify = $true }
+    if ($NoProgress) { $params.NoProgress = $true }
+    if ($VerifyExistingDecode) { $params.VerifyExistingDecode = $true }
+    if ($Overwrite) { $params.Overwrite = $true }
+    if ($KeepFailedTemp) { $params.KeepFailedTemp = $true }
+    $params.ProgressRefreshSeconds = $ProgressRefreshSeconds
+    $global:FFmpegBatchExitCode = 0
+    try {
+        & $main @params
+        if ($global:FFmpegBatchExitCode -ne 0) { $failedBatches++ }
+    } catch {
+        Write-Warning "批次执行异常：$($job.Name) | $($_.Exception.Message)"
+        $failedBatches++
+    }
+}
+if ($failedBatches -gt 0 -or $missingInputs -gt 0) {
+    Write-Warning "批次失败=$failedBatches，缺失输入=$missingInputs。请检查各输出目录的 _logs。"
+    exit 1
+}
+Write-Host "所有已配置批次执行完毕。"
+exit 0

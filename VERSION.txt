@@ -1,0 +1,4 @@
+Package: FFmpeg Multi-Resolution Batch Encoding Kit
+Package version: 3.8.1
+Sidecar manifest kitVersion: 3.8 (unchanged; compatible with existing verified V3.8 outputs)
+Hotfix: empty-collection summary aggregation, resumed-output metrics, adaptive byte units, anamorphic display dimensions, BT.2020 SDR environment warning.
