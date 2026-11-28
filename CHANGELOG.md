@@ -1,10 +1,12 @@
 ﻿# Changelog
 
-## V3.8.5 — 中文标点文件名扫描修复
+## V3.8.5 — 中文标点文件名/目录名与路径兼容修复
 
 - **全角标点被当作扩展名分隔符**：Windows/.NET 只把 ASCII `.` 当扩展名分隔符。中文输入法常用全角 `。`/`．`/`，` 等直接接 `mp4`（例如 `测试，视频。mp4`），`FileInfo.Extension` 为空，旧版 `Get-VideoFiles` 会直接过滤掉；单独指定该文件时又会生成 `原名.mp4..mp4` 的怪异输出名。现在统一用 `Get-VideoNameInfo` 识别“已知视频后缀 + 任意非 ASCII 标点/符号”结尾，扫描、基名、源扩展名三处共用同一结果。
-- **输出基名规范化**：`测试，视频。mp4` 输出 `测试，视频.hevc.mp4`，不再把原 `.mp4` 留在基名里；`Test-Filename-Punctuation.ps1` 覆盖全角句号、全角点、中文冒号/分号/顿号/括号/方括号共 6 个文件，断言全部进入 CSV、全部 SUCCESS、无 `..mp4`。
-- **目录创建去掉通配符路径风险**：每个文件的输出子目录改用 `[IO.Directory]::CreateDirectory($destDir)`（幂等、按字面路径创建），不再用 `New-Item -Path`（会按 PowerShell 通配符解释 `[ ]`）；这也是本轮实测中新暴露的回归点。
+- **输出基名规范化**：`测试，视频。mp4` 输出 `测试，视频.hevc.mp4`，不再把原 `.mp4` 留在基名里。
+- **目录名带空格/中文/标点（含 `[ ]`）**：PowerShell 原生 stderr 重定向 `2>> <日志路径>` 会把目标当通配符路径；输出目录含 `[ ]` 时直接报 `wildcard path ... did not resolve to a file`，处理阶段表现为“找不到文件”。新增 `Invoke-LoggedNative`，用 `ProcessStartInfo.ArgumentList` 捕获 stdout/stderr，再以 `Add-Content -LiteralPath` 落日志；主脚本的 ffprobe、完整解码校验，以及基准脚本的输入/输出探测和编码 stderr 全部改走该路径。
+- **目录创建与覆盖发布**：输出根目录、`_logs`、FFmpeg 日志目录、`Run-NightBatch`/`Benchmark`/`Search-Logs` 导出目录统一改用 `[IO.Directory]::CreateDirectory()`，避免 `New-Item -Path` 通配符解释；`-Overwrite` 的 `[IO.File]::Replace(..., $null)` 在 PowerShell 下会把 `$null` 绑成空备份路径并报 `The path is empty`，改用 `[NullString]::Value`。
+- **回归覆盖**：`Test-Filename-Punctuation.ps1` 现在 8 个文件，包含 `源 目录，标点【一】[二]` / `输出 目录，标点【三】[四]` / 嵌套 `子[目录] 空格，中文`，覆盖全角 `。`/`．`、ASCII 空格直接接 `mp4`，并执行一次 `-Overwrite` 二次运行；断言 8/8 SUCCESS、嵌套目录输出存在、无 `..mp4`。
 - 不改变编码参数、输出流结构和 sidecar `kitVersion`（仍为 3.8），已验证输出无需重压。
 
 ## V3.8.4 — 第二轮代码审查复核（AMF/报表/恢复体验）

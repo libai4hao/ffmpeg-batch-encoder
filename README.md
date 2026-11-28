@@ -9,7 +9,7 @@
 - `Test-Environment.ps1`：检查 FFmpeg、FFprobe、libx265、AMF、`-progress pipe:1`、`-fps_mode` 和 `-stats_period`
 - `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR 样片，回归检查缩放、色彩识别、Main10、解码、断点恢复、被跳过文件的分辨率分类、CSV BOM、清单参数哈希，以及 FFmpeg 版本/输入目录变化后仍能复用已验证输出
 - `Test-Audio-Subtitles-Rotation.ps1`：回归检查音轨直拷/FLAC→ALAC/float PCM→AAC 的码率、SRT→mov_text、旋转 90° 的输出尺寸
-- `Test-Filename-Punctuation.ps1`：回归检查中文标点/全角扩展名分隔符的文件能被扫描、正常输出且不产生 `..mp4`
+- `Test-Filename-Punctuation.ps1`：回归检查中文标点/全角扩展名分隔符的文件，以及带空格/中文/标点（含 `[ ]`）的目录和嵌套目录能被扫描、正常输出、覆盖发布且不产生 `..mp4`
 - `Run-NightBatch.ps1`：按实拍、电影、MMD 顺序运行整夜批次
 - `START-NIGHT-BATCH.example.ps1`：夜间批次启动脚本模板
 - `Search-Logs.ps1`：按文件名、关键词、级别、状态、预设、时间范围检索日志和 CSV
@@ -128,7 +128,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 .\Test-Filename-Punctuation.ps1
 ```
 
-测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、被跳过文件仍有 ResolutionClass、CSV UTF-8 BOM、新清单的 encoderParamHash/audioPolicyVersion、完整解码、第二次运行清单匹配，以及“FFmpeg 版本变化 + 输入目录移动”后仍识别 8 个已验证输出。`Test-Audio-Subtitles-Rotation.ps1` 另外覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声约 192k、单声道约 128k）、SRT→mov_text、旋转 90° 输出 240×320。`Test-Filename-Punctuation.ps1` 覆盖 `。mp4`/`．mp4`/中文标点 + 正常 `.mp4`/ASCII 方括号共 6 个名字。测试只验证当前 Windows/FFmpeg 环境，不代表 RX 6650 XT AMF 实机已经通过。
+测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、被跳过文件仍有 ResolutionClass、CSV UTF-8 BOM、新清单的 encoderParamHash/audioPolicyVersion、完整解码、第二次运行清单匹配，以及“FFmpeg 版本变化 + 输入目录移动”后仍识别 8 个已验证输出。`Test-Audio-Subtitles-Rotation.ps1` 另外覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声约 192k、单声道约 128k）、SRT→mov_text、旋转 90° 输出 240×320。`Test-Filename-Punctuation.ps1` 覆盖 `。mp4`/`．mp4`/中文标点 + 正常 `.mp4`、空格直接接 `mp4`、带 `[ ]` 的输入/输出/嵌套目录，以及 `-Overwrite` 二次发布，共 8 个文件。测试只验证当前 Windows/FFmpeg 环境，不代表 RX 6650 XT AMF 实机已经通过。
 
 ## 4. 批量压制
 
@@ -258,7 +258,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 默认 x265 线程池为 8、frame-threads 为 2（参数可配置），目的是降低长时间满线程的概率，不是严格的 CPU 百分比限制。请监控温度、功耗和实际速度，不建议并行启动多个 x265 批次。
 
-输出路径保留输入相对目录结构，减少递归批处理同名文件冲突。文件命名：非 MP4 输入为 `原名.源扩展名.mp4`；MP4 输入为 `原名.hevc.mp4`。中文输入法把扩展名分隔符打成全角标点时（如 `视频。mp4`、`视频．mp4`），按 MP4 处理并输出 `原名.hevc.mp4`，不会生成 `原名.mp4..mp4`。
+输出路径保留输入相对目录结构，减少递归批处理同名文件冲突。目录名中的空格、中文和标点（包括 `[ ]`）会按原样保留；`[ ]` 不会被当成 PowerShell 通配符。文件命名：非 MP4 输入为 `原名.源扩展名.mp4`；MP4 输入为 `原名.hevc.mp4`。中文输入法把扩展名分隔符打成全角标点时（如 `视频。mp4`、`视频．mp4`），按 MP4 处理并输出 `原名.hevc.mp4`，不会生成 `原名.mp4..mp4`。
 
 ## 6. 音频、字幕与兼容性
 

@@ -228,7 +228,7 @@ if ($sorted.Count -eq 0) {
 
 if ($ExportCsv) {
     $exportParent = Split-Path -Parent $ExportCsv
-    if ($exportParent -and -not (Test-Path -LiteralPath $exportParent)) { New-Item -ItemType Directory -Force -Path $exportParent | Out-Null }
+    if ($exportParent -and -not (Test-Path -LiteralPath $exportParent)) { [void][IO.Directory]::CreateDirectory($exportParent) }
     $sorted | Export-Csv -LiteralPath $ExportCsv -NoTypeInformation -Encoding utf8BOM
     Write-Host "已导出：$ExportCsv"
 }

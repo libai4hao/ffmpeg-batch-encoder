@@ -68,7 +68,7 @@ if ([string]::IsNullOrWhiteSpace($OutputPath)) {
     }
     $OutputPath = Join-Path (Split-Path -Parent $script:InputRoot) "encoded"
 }
-New-Item -ItemType Directory -Force -Path $OutputPath | Out-Null
+[void][IO.Directory]::CreateDirectory($OutputPath)
 $script:OutputRoot = Normalize-FullPath (Resolve-Path -LiteralPath $OutputPath).Path
 if ($script:OutputRoot.Equals($script:InputRoot, [StringComparison]::OrdinalIgnoreCase)) {
     throw "输出目录不能与输入根目录相同；请指定独立输出目录。"
@@ -79,7 +79,7 @@ if ($inputPrefix.StartsWith($outputPrefix, [StringComparison]::OrdinalIgnoreCase
     throw "输出目录不能是输入目录的父目录，否则可能混淆输入与输出文件：$script:OutputRoot"
 }
 $logDir = Join-Path $script:OutputRoot "_logs"
-New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+[void][IO.Directory]::CreateDirectory($logDir)
 $runId = (Get-Date -Format "yyyyMMdd-HHmmss-fff") + "-" + ([guid]::NewGuid().ToString("N").Substring(0,8))
 $script:RunId = $runId
 $script:RunStarted = Get-Date
@@ -88,7 +88,7 @@ $script:EventsFile = Join-Path $logDir "events-$runId.jsonl"
 $script:CsvFile = Join-Path $logDir "report-$runId.csv"
 $script:SummaryFile = Join-Path $logDir "summary-$runId.json"
 $script:FfmpegLogDir = Join-Path $logDir "ffmpeg-$runId"
-New-Item -ItemType Directory -Force -Path $script:FfmpegLogDir | Out-Null
+[void][IO.Directory]::CreateDirectory($script:FfmpegLogDir)
 $script:Rows = New-Object System.Collections.Generic.List[object]
 $script:SavedRowCount = 0
 $script:CompletedFileElapsedSeconds = 0.0
@@ -276,10 +276,44 @@ function Invoke-FfmpegWithProgress {
     }
 }
 
+function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$LogPath) {
+    # PowerShell's native stderr redirection (2>>) resolves the target as a wildcard path,
+    # so an output directory containing "[" or "]" fails with "wildcard path ... did not
+    # resolve to a file". Capture both streams through ProcessStartInfo instead and append
+    # stderr with Add-Content -LiteralPath, which treats the path literally.
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $FilePath
+    foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add([string]$argument) }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch {}
+    try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch {}
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $psi
+    try {
+        if (-not $process.Start()) { throw "无法启动进程：$FilePath" }
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        $process.WaitForExit()
+        if (-not [string]::IsNullOrEmpty($stderr) -and -not [string]::IsNullOrWhiteSpace($LogPath)) {
+            Add-Content -LiteralPath $LogPath -Value $stderr -Encoding UTF8
+        }
+        return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $stdout; Error = $stderr }
+    } finally {
+        $process.Dispose()
+    }
+}
+
 function Get-Probe([string]$Path) {
-    $raw = & $script:FFprobe -v error -show_streams -show_format -of json $Path 2>> $script:LogFile
-    if ($LASTEXITCODE -ne 0 -or -not $raw) { throw "ffprobe 无法读取文件：$Path" }
-    return ($raw | ConvertFrom-Json)
+    $result = Invoke-LoggedNative $script:FFprobe @("-v","error","-show_streams","-show_format","-of","json",$Path) $script:LogFile
+    if ($result.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($result.Output)) {
+        throw "ffprobe 无法读取文件：$Path"
+    }
+    return ($result.Output | ConvertFrom-Json)
 }
 
 function Get-ObjectField($Object, [string]$Name, $Default = $null) {
@@ -387,9 +421,10 @@ function Is-UnderPath([string]$Path, [string]$Parent) {
 
 function Get-VideoNameInfo([string]$Name) {
     # Windows treats only ASCII "." as the extension separator. Chinese IME commonly produces
-    # full-width punctuation instead (for example "视频。mp4"), which leaves FileInfo.Extension
-    # empty even though the file is a normal MP4. Recognise the same video suffixes when they
-    # follow any non-ASCII punctuation/symbol, and strip that separator from the output base.
+    # full-width punctuation instead (for example "视频。mp4"), and users also type spaces or
+    # ASCII punctuation before mp4, all of which leave FileInfo.Extension empty even though
+    # the file is a normal MP4. Recognise the same video suffixes when they follow any
+    # non-alphanumeric separator, and strip that separator from the output base.
     $extensions = @(".m2ts",".webm",".mp4",".mkv",".mov",".avi",".wmv",".m4v",".ts",".flv")
     foreach ($ext in $extensions) {
         if ($Name.EndsWith($ext, [StringComparison]::OrdinalIgnoreCase)) {
@@ -405,7 +440,7 @@ function Get-VideoNameInfo([string]$Name) {
         $prefix = $Name.Substring(0, $Name.Length - $token.Length)
         if ($prefix.Length -lt 2) { continue }
         $separator = $prefix[$prefix.Length - 1]
-        if ([int][char]$separator -lt 128 -or [char]::IsLetterOrDigit($separator)) { continue }
+        if ([char]::IsLetterOrDigit($separator)) { continue }
         return [pscustomobject]@{
             Base = $prefix.Substring(0, $prefix.Length - 1)
             Extension = $token.ToLowerInvariant()
@@ -597,8 +632,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                         $existingDecodePassed = $true
                         if ($VerifyExistingDecode) {
                             Write-Log "对已存在的匹配输出执行完整解码验证：$dest" "INFO" "existing-decode-verify-start" @{ source=$File.FullName; output=$dest }
-                            & $script:FFmpeg -nostdin -v error -xerror -i $dest -map "0:v:0" -map "0:a?" -f null NUL 2>> $script:LogFile
-                            if ($LASTEXITCODE -ne 0) { $existingDecodePassed = $false }
+                            $existingDecode = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$dest,"-map","0:v:0","-map","0:a?","-f","null","NUL") $script:LogFile
+                            if ($existingDecode.ExitCode -ne 0) { $existingDecodePassed = $false }
                         }
                         if ($existingDecodePassed) {
                             # Populate output byte metrics for verified existing files. This lets
@@ -976,8 +1011,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         if (-not $NoDecodeVerify) {
             Write-Log "执行完整视频/音频解码回归检查：$base" "INFO" "decode-verify-start" @{ source=$File.FullName; temp=$temp }
             if (-not $NoProgress) { Write-Progress -Id 2 -ParentId 1 -Activity "完整解码验证" -Status "正在完整读取视频和音频流；大文件可能需要较长时间" -PercentComplete 0 }
-            & $script:FFmpeg -nostdin -v error -xerror -i $temp -map "0:v:0" -map "0:a?" -f null NUL 2>> $script:LogFile
-            if ($LASTEXITCODE -ne 0) { throw "完整解码检查失败，退出码：$LASTEXITCODE" }
+            $decodeCheck = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$temp,"-map","0:v:0","-map","0:a?","-f","null","NUL") $script:LogFile
+            if ($decodeCheck.ExitCode -ne 0) { throw "完整解码检查失败，退出码：$($decodeCheck.ExitCode)" }
             Write-Log "完整视频/音频解码回归检查通过：$base" "INFO" "decode-verify-success" @{ source=$File.FullName }
         }
 
@@ -992,7 +1027,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             Remove-Item -LiteralPath $manifestPath -Force
         }
         if (Test-Path -LiteralPath $dest) {
-            if ($Overwrite) { [IO.File]::Replace($temp, $dest, $null) }
+            if ($Overwrite) { [IO.File]::Replace($temp, $dest, [NullString]::Value) }
             else { throw "目标文件已存在：$dest" }
         } else {
             Move-Item -LiteralPath $temp -Destination $dest

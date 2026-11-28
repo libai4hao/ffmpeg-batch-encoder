@@ -23,7 +23,7 @@ try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
 $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 $ffprobe = (Get-Command ffprobe -ErrorAction Stop).Source
 if (-not (Test-Path -LiteralPath $InputFile -PathType Leaf)) { throw "样片不存在：$InputFile" }
-New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+[void][IO.Directory]::CreateDirectory($OutputDirectory)
 $OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).Path
 $InputFile = (Resolve-Path -LiteralPath $InputFile).Path
 $runId = Get-Date -Format "yyyyMMdd-HHmmss-fff"
@@ -57,6 +57,34 @@ function Convert-ToInvariantDouble($Value, [double]$Default = 0.0) {
     return $parsed
 }
 
+function Invoke-BenchCaptured([string]$FilePath, [string[]]$Arguments, [string]$LogPath) {
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $FilePath
+    foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add([string]$argument) }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch {}
+    try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch {}
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $psi
+    try {
+        if (-not $process.Start()) { throw "无法启动进程：$FilePath" }
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        $process.WaitForExit()
+        if (-not [string]::IsNullOrEmpty($stderr) -and -not [string]::IsNullOrWhiteSpace($LogPath)) {
+            Add-Content -LiteralPath $LogPath -Value $stderr -Encoding UTF8
+        }
+        return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $stdout; Error = $stderr }
+    } finally {
+        $process.Dispose()
+    }
+}
+
 function Save-BenchmarkReport {
     if ($rows.Count -gt $savedRows) {
         $pending = New-Object System.Collections.Generic.List[object]
@@ -87,8 +115,9 @@ function Format-Clock([double]$Seconds) {
 }
 
 Write-BenchLog "基准测试开始 | $InputFile | Profile=$Profile | Encoder=$Encoder | Preset=$Preset | x265 pools=$X265Pools frameThreads=$X265FrameThreads | Sample=$SampleSeconds sec | Start=$Start" "INFO" "benchmark-start" @{ outputDirectory=$OutputDirectory; ffmpeg=$ffmpeg; ffprobe=$ffprobe; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds }
-$raw = & $ffprobe -v error -show_streams -show_format -of json $InputFile 2>> $logFile | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0 -or -not $raw) { throw "FFprobe 无法读取输入样片。详见 $logFile" }
+$probeResult = Invoke-BenchCaptured $ffprobe @("-v","error","-show_streams","-show_format","-of","json",$InputFile) $logFile
+$raw = if ($probeResult.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($probeResult.Output)) { $probeResult.Output | ConvertFrom-Json } else { $null }
+if ($probeResult.ExitCode -ne 0 -or -not $raw) { throw "FFprobe 无法读取输入样片。详见 $logFile" }
 $v = @((Get-Field $raw "streams" @()) | Where-Object { [string](Get-Field $_ "codec_type" "") -eq "video" -and [int](Get-Field (Get-Field $_ "disposition") "attached_pic" 0) -ne 1 } | Select-Object -First 1)
 if ($v.Count -eq 0) { throw "样片没有可用的视频流" }
 $pix = [string](Get-Field $v[0] "pix_fmt" "")
@@ -170,8 +199,21 @@ foreach ($name in $testProfiles) {
     $lastState = @{}
     $lastLog = [Diagnostics.Stopwatch]::StartNew()
     $nativeArgs = [string[]]$ffArgs.ToArray()
-    & $ffmpeg @nativeArgs 2> $stderrLog | ForEach-Object {
-        $line = [string]$_
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $ffmpeg
+    foreach ($argument in $nativeArgs) { [void]$psi.ArgumentList.Add([string]$argument) }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch {}
+    try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch {}
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $psi
+    if (-not $process.Start()) { throw "无法启动 FFmpeg 基准进程" }
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
+        $line = [string]$line
         if ($line -match '^([^=]+)=(.*)$') {
             $lastState[$Matches[1]] = $Matches[2]
             if ($Matches[1] -eq "progress") {
@@ -199,7 +241,11 @@ foreach ($name in $testProfiles) {
             }
         }
     }
-    $exitCode = $LASTEXITCODE
+    $stderr = $stderrTask.GetAwaiter().GetResult()
+    $process.WaitForExit()
+    $exitCode = $process.ExitCode
+    if (-not [string]::IsNullOrEmpty($stderr)) { Add-Content -LiteralPath $stderrLog -Value $stderr -Encoding UTF8 }
+    $process.Dispose()
     $sw.Stop()
     if (-not $NoProgress) { Write-Progress -Id 20 -Activity "FFmpeg 基准测试" -Completed }
     if ($exitCode -ne 0 -or -not (Test-Path -LiteralPath $out)) {
@@ -208,8 +254,9 @@ foreach ($name in $testProfiles) {
         throw "基准编码失败：$name。详见 $stderrLog"
     }
 
-    $outProbe = & $ffprobe -v error -show_streams -show_format -of json $out 2>> $logFile | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0 -or -not $outProbe) { throw "无法读取基准输出：$out" }
+    $outProbeResult = Invoke-BenchCaptured $ffprobe @("-v","error","-show_streams","-show_format","-of","json",$out) $logFile
+    $outProbe = if ($outProbeResult.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($outProbeResult.Output)) { $outProbeResult.Output | ConvertFrom-Json } else { $null }
+    if ($outProbeResult.ExitCode -ne 0 -or -not $outProbe) { throw "无法读取基准输出：$out" }
     $outStream = @((Get-Field $outProbe "streams" @()) | Where-Object { [string](Get-Field $_ "codec_type" "") -eq "video" } | Select-Object -First 1)
     if ($outStream.Count -eq 0) { throw "基准输出没有可识别的视频流：$out" }
     $outVideoStream = $outStream[0]

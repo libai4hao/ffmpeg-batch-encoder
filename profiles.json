@@ -184,9 +184,12 @@
   "code_review": {
     "version": "3.8.5",
     "changes": [
-      "recognise video suffixes after full-width Chinese punctuation used as an extension separator (video。mp4 / video．mp4), where FileInfo.Extension is empty",
+      "recognise video suffixes after full-width Chinese punctuation or spaces used as an extension separator (video。mp4 / video．mp4 / video mp4), where FileInfo.Extension is empty",
       "scan, output base and source extension share Get-VideoNameInfo; output is name.hevc.mp4 instead of name.mp4..mp4",
-      "per-file output directory uses Directory.CreateDirectory (literal path) instead of New-Item -Path wildcard interpretation",
+      "preserve spaces, Chinese and punctuation (including brackets) in input/output/nested directory names",
+      "capture native stderr via ProcessStartInfo and Add-Content -LiteralPath instead of PowerShell 2>> wildcard redirection for bracketed log paths",
+      "output/log/benchmark/export directories use Directory.CreateDirectory instead of New-Item -Path wildcard interpretation",
+      "File.Replace uses NullString.Value for the no-backup overload so -Overwrite does not fail with an empty backup path",
       "AMF: drop nonexistent -qp_b; hevc_amf only exposes qp_i/qp_p",
       "environment check actually initializes hevc_amf instead of trusting the encoder list",
       "warn when CRF re-encode grows the file; CSV LargerThanSource and summary largerOutputCount",
@@ -232,6 +235,6 @@
       "output color metadata and profile validation",
       "root-aware paths and native 1440p/4K regression"
     ],
-    "latest_finding": "V3.8.5 fixes a filename compatibility bug: full-width Chinese punctuation before mp4 (for example video。mp4) leaves FileInfo.Extension empty, so the scanner skipped the file or produced a doubled .mp4..mp4 output name. V3.8.4 fixed the second review's high-impact items: the AMF path no longer sends qp_b (which hevc_amf does not expose), output growth is flagged, untracked-output guidance no longer pushes whole-batch overwrite, skipped files keep their resolution class, and new manifests pin encoder-parameter/audio-policy hashes. CSV now opens cleanly in Excel. Known limits kept: startup ETA is conservative, profile psy-rd differences await confirmation, blocking progress read has no watchdog, and no deep interlaced probing."
+    "latest_finding": "V3.8.5 fixes filename and directory path compatibility: full-width Chinese punctuation before mp4 (for example video。mp4) leaves FileInfo.Extension empty, so the scanner skipped the file or produced a doubled .mp4..mp4 output name; and PowerShell 2>> treats a bracketed log path as a wildcard, which made processing fail with Unable to find the specified file even after discovery. Scan/output naming now share Get-VideoNameInfo, native stderr is captured via ProcessStartInfo and Add-Content -LiteralPath, and all output/export directories use Directory.CreateDirectory. V3.8.4 fixed the second review's high-impact items: the AMF path no longer sends qp_b (which hevc_amf does not expose), output growth is flagged, untracked-output guidance no longer pushes whole-batch overwrite, skipped files keep their resolution class, and new manifests pin encoder-parameter/audio-policy hashes. CSV now opens cleanly in Excel. Known limits kept: startup ETA is conservative, profile psy-rd differences await confirmation, blocking progress read has no watchdog, and no deep interlaced probing."
   }
 }

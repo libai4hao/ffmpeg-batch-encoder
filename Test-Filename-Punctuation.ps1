@@ -15,12 +15,15 @@ if (Test-Path -LiteralPath $WorkDirectory) {
     $existingItems = @(Get-ChildItem -LiteralPath $WorkDirectory -Force -ErrorAction Stop)
     if ($existingItems.Count -gt 0) { throw "测试目录必须为空：$WorkDirectory" }
 } else {
-    New-Item -ItemType Directory -Force -Path $WorkDirectory | Out-Null
+    [void][IO.Directory]::CreateDirectory($WorkDirectory)
 }
 $WorkDirectory = (Resolve-Path -LiteralPath $WorkDirectory).Path
-$sourceDir = Join-Path $WorkDirectory "source"
-$outputDir = Join-Path $WorkDirectory "output"
-New-Item -ItemType Directory -Force -Path $sourceDir,$outputDir | Out-Null
+$sourceDir = Join-Path $WorkDirectory "源 目录，标点【一】[二]"
+$outputDir = Join-Path $WorkDirectory "输出 目录，标点【三】[四]"
+$nestedDir = Join-Path $sourceDir "子[目录] 空格，中文"
+[void][IO.Directory]::CreateDirectory($sourceDir)
+[void][IO.Directory]::CreateDirectory($outputDir)
+[void][IO.Directory]::CreateDirectory($nestedDir)
 $testSucceeded = $false
 
 try {
@@ -36,46 +39,57 @@ try {
         "测试，片段．mp4",
         "测试：片段；二！.mp4",
         "测试（一）、二【三】.mp4",
-        "测试[方括号].mp4"
+        "测试[方括号].mp4",
+        "测试 空格 mp4"
     )
     foreach ($name in $names) {
         Copy-Item -LiteralPath $base -Destination (Join-Path $sourceDir $name)
     }
+    $nestedName = "嵌套 视频【测试】[一].mp4"
+    Copy-Item -LiteralPath $base -Destination (Join-Path $nestedDir $nestedName)
 
-    Write-Host "[1/3] 扫描并压制中文标点/全角扩展名文件……"
+    Write-Host "[1/3] 扫描并压制中文标点/全角扩展名/带标点目录文件……"
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath $sourceDir -OutputPath $outputDir -Profile movie -Preset ultrafast -X265Pools 1 -X265FrameThreads 1 -NoProgress
+    & $compress -InputPath $sourceDir -OutputPath $outputDir -Recursive -Profile movie -Preset ultrafast -X265Pools 1 -X265FrameThreads 1 -NoProgress
     if ($global:FFmpegBatchExitCode -ne 0) { throw "批次返回非零退出码：$global:FFmpegBatchExitCode" }
+    Write-Host "二次运行 -Overwrite，验证已有输出替换不报空路径……"
+    $global:FFmpegBatchExitCode = 0
+    & $compress -InputPath $sourceDir -OutputPath $outputDir -Recursive -Overwrite -Profile movie -Preset ultrafast -X265Pools 1 -X265FrameThreads 1 -NoProgress
+    if ($global:FFmpegBatchExitCode -ne 0) { throw "覆盖批次返回非零退出码：$global:FFmpegBatchExitCode" }
 
-    Write-Host "[2/3] 检查 CSV 中 6 个文件全部进入处理……"
-    $reports = @(Get-ChildItem -LiteralPath (Join-Path $outputDir "_logs") -Filter "report-*.csv" -File)
+    Write-Host "[2/3] 检查 CSV 中 8 个文件全部进入处理……"
+    $reports = @(Get-ChildItem -LiteralPath (Join-Path $outputDir "_logs") -Filter "report-*.csv" -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
     if ($reports.Count -eq 0) { throw "未生成 CSV 报告" }
     $rows = @(Import-Csv -LiteralPath $reports[0].FullName)
-    if ($rows.Count -ne $names.Count) { throw "预期 $($names.Count) 条结果，实际 $($rows.Count) 条" }
-    foreach ($name in $names) {
+    $allNames = @($names) + $nestedName
+    if ($rows.Count -ne $allNames.Count) { throw "预期 $($allNames.Count) 条结果，实际 $($rows.Count) 条" }
+    foreach ($name in $allNames) {
         $row = $rows | Where-Object { [IO.Path]::GetFileName([string]$_.Source) -eq $name }
         if (-not $row) { throw "扫描漏掉文件：$name" }
         if ($row.Status -ne "SUCCESS") { throw "文件未成功处理：$name | 状态=$($row.Status) | 错误=$($row.Error)" }
     }
 
-    Write-Host "[3/3] 检查输出命名没有双扩展名……"
+    Write-Host "[3/3] 检查输出目录结构和命名……"
     $expectedOutputs = @(
         "普通视频.hevc.mp4",
         "测试，视频.hevc.mp4",
         "测试，片段.hevc.mp4",
         "测试：片段；二！.hevc.mp4",
         "测试（一）、二【三】.hevc.mp4",
-        "测试[方括号].hevc.mp4"
+        "测试[方括号].hevc.mp4",
+        "测试 空格.hevc.mp4"
     )
     foreach ($name in $expectedOutputs) {
         $path = Join-Path $outputDir $name
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "输出文件不存在：$name" }
     }
-    $doubleExtension = @(Get-ChildItem -LiteralPath $outputDir -File | Where-Object { $_.Name -like "*..mp4" })
+    $nestedOutput = Join-Path (Join-Path $outputDir "子[目录] 空格，中文") "嵌套 视频【测试】[一].hevc.mp4"
+    if (-not (Test-Path -LiteralPath $nestedOutput -PathType Leaf)) { throw "嵌套目录输出不存在：$nestedOutput" }
+    $doubleExtension = @(Get-ChildItem -LiteralPath $outputDir -File -Recurse | Where-Object { $_.Name -like "*..mp4" })
     if ($doubleExtension.Count -gt 0) { throw "输出名出现双扩展名：$($doubleExtension[0].Name)" }
 
     $testSucceeded = $true
-    Write-Host "中文标点文件名测试通过：$($names.Count)/$($names.Count) 成功。"
+    Write-Host "中文标点文件名/目录名测试通过：$($allNames.Count)/$($allNames.Count) 成功。"
 }
 finally {
     if (-not $testSucceeded -or -not $KeepWorkDirectory) {

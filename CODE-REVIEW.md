@@ -210,28 +210,33 @@
 - 专项日志验证：中文名损坏源 `中文素材.mp4` 的 ffprobe 错误行完整写入日志，无替换字符；双视频轨 + 附件的 MKV 触发 `将丢弃未映射流：额外视频 1、附件 1`，随后正常 SUCCESS。
 - 未覆盖：真实 AMD 设备上的 AMF 编码、真实 HDR/VFR、中文系统 stderr 的实际乱码复现（已从机制上统一 UTF-8）。
 
-## V3.8.5 — 中文标点文件名扫描修复
+## V3.8.5 — 中文标点文件名/目录名与路径兼容修复
 
-用户实测反馈：文件名带中文标点的视频“能正常发现”，进入处理时又提示找不到文件并失败退出。复现确认根因不在 FFprobe/参数传递（15 个带正常 `.mp4` 的中文标点名直接执行 `ffprobe` 全部退出码 0），而在**扫描阶段的扩展名判定**。
+用户实测反馈：文件名带中文标点的视频“能正常发现”，进入处理时又提示找不到文件并失败退出。复现确认有两层根因：第一层是**扫描阶段的扩展名判定**；第二层是**目录名含 `[ ]` 时 PowerShell 原生 stderr 重定向把日志路径当通配符**。15 个带正常 `.mp4` 的中文标点名直接执行 `ffprobe` 全部退出码 0，说明不是 FFprobe/参数传递问题。
 
 ### 根因
 
 - Windows/.NET 只把 ASCII `.` 当扩展名分隔符。`测试，视频。mp4` 在“视频”和 `mp4` 之间只有全角句号 `。`，`[IO.Path]::GetExtension()` / `FileInfo.Extension` 返回空。
 - 旧版 `Get-VideoFiles` 用 `$_.Extension.ToLowerInvariant()` 与白名单比较，于是把这类文件当“无扩展名”直接过滤；目录批次变成“没有找到支持的视频文件”，若显式传入单文件则继续处理，但 `$base` 退化为带 `.mp4` 的整名，输出名成为 `测试，视频。mp4..mp4`。
-- 复现中 5 个首批名字只有 `测试，视频。mp4` 漏扫，其余（`测试【片段】！.mp4`、`测试：片段；二.mp4`、`测试（一）、二.mp4`、`测试？问号.mp4`）均成功；后续 15 个带正常 `.mp4` 的弯引号/省略号/间隔号/破折号/全角标点/`&%#+$`/反引号/方括号/空格/`~` 也全部扫描并 SUCCESS。这说明用户描述的是“扩展名分隔符被中文输入法打成全角”这一类名字。
-- 另一个本轮实测暴露的回归：把输出子目录创建从 `New-Item -Path` 改成 `-LiteralPath` 时发现 `New-Item` 在 PowerShell 7 不支持 `-LiteralPath`，34 个文件全部报 `A parameter cannot be found that matches parameter name 'LiteralPath'`；最终改用 `[IO.Directory]::CreateDirectory()`，同时避免 `-Path` 对 `[ ]` 的通配符解释。
+- **处理阶段“找不到文件”**：`Get-Probe` 用 `2>> $script:LogFile` 把 ffprobe stderr 重定向到输出目录。PowerShell 的 `2>>` 把目标解析成通配符路径；当输出目录名含 `[ ]`（例如 `输出 目录[四]`）时，PowerShell 直接报 `wildcard path ... did not resolve to a file` / `Unable to find the specified file`，文件在扫描后立刻 FAILED。`Invoke-FfmpegWithProgress` 的编码本身已用 `[IO.File]::WriteAllText`，不受影响；受影响的是 Get-Probe 和两处完整解码校验。
+- 复现中 5 个首批名字只有 `测试，视频。mp4` 漏扫，其余（`测试【片段】！.mp4`、`测试：片段；二.mp4`、`测试（一）、二.mp4`、`测试？问号.mp4`）均成功；后续 15 个带正常 `.mp4` 的弯引号/省略号/间隔号/破折号/全角标点/`&%#+$`/反引号/方括号/空格/`~` 也全部扫描并 SUCCESS。
+- 另一个本轮实测暴露的回归：`New-Item` 在 PowerShell 7 不支持 `-LiteralPath`；改为 `[IO.Directory]::CreateDirectory()`，同时避免 `-Path` 对 `[ ]` 的通配符解释。
+- `-Overwrite` 的 `[IO.File]::Replace($temp, $dest, $null)` 在 PowerShell 下把 `$null` 绑成空备份路径，报 `Exception calling "Replace" ... The path is empty`；改用 `[NullString]::Value`。
 
 ### 修复
 
 - 新增 `Get-VideoNameInfo(Name)`：先匹配正常 ASCII 点号后缀（`.m2ts`/`.webm`/`.mp4`/`.mkv`/...），再匹配“已知后缀紧跟在任意非 ASCII 标点/符号之后”（如 `。mp4`、`．mp4`、`，mp4`、`！mp4`）。返回 `Base` 与 `Extension`；`Get-VideoFiles`、`Invoke-One` 的基名和源扩展名统一使用它。
 - `测试，视频。mp4` 现在输出 `测试，视频.hevc.mp4`；无扩展名的显式单文件回退为 `原名.video.mp4`，不再出现空扩展名或双点。
-- 每个文件的输出子目录改用 `[IO.Directory]::CreateDirectory($destDir)`。
-- 新增 `Test-Filename-Punctuation.ps1`：6 个文件覆盖普通名、全角句号、全角点、中文冒号/分号/感叹号/顿号/圆括号/方头括号、ASCII 方括号；断言扫描 6/6、CSV 6 条且全部 SUCCESS、输出名精确匹配且无 `..mp4`。
+- 新增 `Invoke-LoggedNative(FilePath, Arguments, LogPath)`：用 `ProcessStartInfo.ArgumentList` 启动子进程，异步读取 stdout/stderr，再用 `Add-Content -LiteralPath` 追加 stderr；替换主脚本的 ffprobe 与两处完整解码校验，以及基准脚本的探针和编码 stderr 重定向。
+- 输出根目录、`_logs`、FFmpeg 日志目录、`Run-NightBatch`/`Benchmark`/`Search-Logs` 导出目录统一使用 `[IO.Directory]::CreateDirectory()`；`-Overwrite` 使用 `[NullString]::Value`。
+- 新增/扩展 `Test-Filename-Punctuation.ps1`：8 个文件覆盖普通名、全角句号、全角点、中文冒号/分号/感叹号/顿号/圆括号/方头括号、ASCII 方括号、空格直接接 `mp4`、带 `[ ]` 的输入/输出目录和嵌套目录；执行一次 `-Overwrite` 二次运行；断言 8/8 SUCCESS、嵌套目录输出存在、无 `..mp4`。
 
 ### 实测
 
-- `Test-Filename-Punctuation.ps1`：6/6 成功；`测试，视频。mp4` 与 `测试，片段．mp4` 均进入处理，输出分别为 `测试，视频.hevc.mp4`、`测试，片段.hevc.mp4`。
+- `Test-Filename-Punctuation.ps1`：8/8 成功；`测试，视频。mp4` 与 `测试，片段．mp4` 均进入处理，输出分别为 `测试，视频.hevc.mp4`、`测试，片段.hevc.mp4`；`测试 空格 mp4` 输出 `测试 空格.hevc.mp4`；嵌套目录输出为 `输出 目录，标点【三】[四]\子[目录] 空格，中文\嵌套 视频【测试】[一].hevc.mp4`。
+- 独立目录复现：输入 `源 目录，标点【一】[二]`、输出 `输出 目录，标点【三】[四]`，含嵌套 `子[目录] 空格，中文`；修复前首个文件报 `Unable to find the specified file`，修复后 2/2 SUCCESS，`-Overwrite` 二次运行同样 2/2。
 - 34 个中文标点/全角符号名字的混合目录：扫描 34、成功 34、失败 0，无 `..mp4`。
 - `Test-Regression.ps1`：8 成功、2 跳过，`[5b/8]` 通过，原有断言不受影响。
+- `Benchmark-Profile.ps1` 在 `C:\Users\li\AppData\Local\Temp\bench 输出[一]，中文` 冒烟通过；`Search-Logs.ps1 -ExportCsv` 导出到 `导出 目录[五]，中文\报告 结果.csv` 通过；`Run-NightBatch.ps1` 输出根 `夜间 输出[六]，中文` 下 Live 7/7 成功、两个空批次按空告警处理。
 - 未覆盖：文件名含真实 ASCII 通配符 `*`/`?`（Windows 不允许）；含全角斜杠/反斜杠等极端符号已单独直探 FFprobe 通过，但未纳入自动回归。
 

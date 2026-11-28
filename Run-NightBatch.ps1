@@ -26,7 +26,7 @@ if ($MaxHeight -notin @(0,720,1080,1440,2160)) { throw "MaxHeight 仅允许 0、
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $main = Join-Path $here "Compress-Video.ps1"
 if (-not (Test-Path -LiteralPath $main)) { throw "找不到主程序：$main" }
-New-Item -ItemType Directory -Force -Path $OutputRoot | Out-Null
+[void][IO.Directory]::CreateDirectory($OutputRoot)
 $jobs = @(
     @{ Name="Live"; Input=$LiveInput; Profile="live" },
     @{ Name="Movies"; Input=$MovieInput; Profile="movie" },
