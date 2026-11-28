@@ -272,3 +272,53 @@
 ### 保持不变的编码基线
 
 本轮不改 `profiles.json` 中的 CRF、preset、x265 AQ/psy-rd、pools/frame-threads，不改 AMF QP 组合，不改音频复制/回退策略、输出映射和 sidecar `kitVersion=3.8`。目的为修复测试口径与边界验证，不以未经 A/B 的参数变化改变画质/速度基线。Benchmark 仍是 **SDR 8-bit 4:2:0 视频通道测速**，不能用来代表 Main10、音频/字幕流处理或 AMF GPU 的最终吞吐。
+
+## V3.8.7 — 实机复核（Windows 11 + pwsh 7.6.4 + RX 6650 XT）
+
+上一轮审查机没有 pwsh、也不是 Windows，结论全部来自读代码，并把“AMF 需真机验证”写进已知限制。本轮换到目标主机逐条复跑：四个 PowerShell 集成测试全部真实执行，`-Encoder amf-hevc` 在主脚本和基准脚本上都跑通，上一轮报告的 12 项结论首次在运行时核对。
+
+### 本轮新发现并修复的问题
+
+| 优先级 | 发现 | 风险/结论 | 处理 |
+|---|---|---|---|
+| P1 | V3.8.4 只把分辨率分类前移到 HDR/BT.2020/格式/隔行/HEVC 跳过之前；仍有一批跳过在**探测源文件之前**就返回：无清单 `SKIPPED_UNTRACKED_EXISTING`、旧清单 `SKIPPED_STALE_EXISTING`、清单损坏 `SKIPPED_INVALID_EXISTING`、既有输出解码复核失败、被其它实例锁定 | 这些行的 CSV `ResolutionClass`、`Width/Height`、`DisplayWidth/Height`、`DurationSeconds`、`FPS` 全为空，`summary.resolutionBreakdown.found` 少计，`Search-Logs -ResolutionClass` 搜不到；上一轮修复只覆盖了“已探测源文件之后”的跳过 | 把旋转/SAR/显示尺寸计算抽成 `Get-DisplayGeometry`，编码路径和 `finally` 里的迟到分类共用同一实现；分类为空且源文件存在时补做一次最小探测。实测五类跳过行均带完整几何与分类 |
+| P1 | `Test-Environment.ps1` 用 64×64 单帧探 AMF | AMF 在该尺寸 `encoder->Init() failed with error 5`，RX 6650 XT 正常也会被判“AMF 不可用”，与实际能力相反，属于误报（诊断比功能更误导） | 改 320×240、3 帧，并把 FFmpeg stderr 一并输出；本机由告警改为 `[OK] hevc_amf 可用` |
+| P2 | `file-skip-interlaced`、`file-skip-existing-hevc` 事件的 Data 里没有 `resolutionClass` | CSV 有该列但 JSONL 事件没有，按事件检索分辨率时漏这两类 | 补 `resolutionClass`（以及 `fieldOrder`/`codec`/`pixelFormat`） |
+| P2 | V3.8.6 提交在 `Compress-Video.ps1` 每一行后插入了一个空行（1246 → 2495 行） | 不影响执行，但使后续 diff 失效、代码审查成本翻倍 | 清除伪空行；非空行序列逐行比对一致（1203 行），语法解析 0 错误，随后才做本轮功能修改 |
+
+### 上一轮报告各项的运行时复核
+
+| # | 上一轮结论 | 本轮实测 | 结果 |
+|---|---|---|---|
+| 1 | `hevc_amf` 没有 `-qp_b`，AMF 路径必失败 | `ffmpeg -h encoder=hevc_amf` 确认只有 `qp_i`/`qp_p`；主脚本 `-Encoder amf-hevc` 实跑 SUCCESS，输出 HEVC Main、`hvc1`、`yuv420p`，完整解码通过 | 已修复且实机可用 |
+| 2 | 输出可能比源文件大仍标 SUCCESS | 5 秒极低码率样片（2.7 KB）重压后 5.6 KB：写 `output-larger-than-source` WARN，CSV `LargerThanSource=True`，summary `largerOutputCount=1`，状态仍 SUCCESS、退出码 0 | 行为符合预期 |
+| 3 | 无清单输出的恢复提示会误导用户整批 `-Overwrite` | 删 sidecar 后：`SKIPPED_UNTRACKED_EXISTING`、退出码 1、日志提示“可只删除这一个输出文件后重跑”；按提示只删该输出后重跑 SUCCESS；`-Overwrite` 同样恢复 | 提示可执行 |
+| 4 | 跳过文件 ResolutionClass 为空 | HDR、ambiguous BT.2020、已是 HEVC、无清单、旧清单、清单损坏六类行均有分类；本轮补齐后五类“未探测源”的跳过也有分类、宽高与时长 | 完整覆盖 |
+| 5 | 清单没记录实际编码参数 | 清单含 `encoderParamHash`（参数串 SHA-256）与 `audioPolicyVersion`；改 kitVersion 模拟旧清单会判 stale 而非复用 | 有效 |
+| 6 | CSV 无 BOM | 主报告与基准报告前 3 字节均为 BOM，重复追加不在中间插入 BOM | 有效 |
+| 7 | 中文日志可能乱码 | 两个跑 FFmpeg 的脚本设置 UTF-8 输出编码、stdout/stderr 走 `ProcessStartInfo` 解码；本轮中文路径批量（含 `输出 目录，标点【三】[四]`）日志无替换字符 | 机制已闭环 |
+| 8 | 续跑 ETA 启动阶段偏高 | 文件被访问时立即扣除字节；首文件阶段仍保守，属已记录限制 | 保留 |
+| 9 | 丢弃流无运行时提示 | 回归与实跑可见 `streams-dropped` 统计 | 有效 |
+| 10 | Benchmark 起点/BT.2020/样片清理/缩放 | 6 秒样片默认 `-Start` 自动回退 0 秒；`-MaxHeight` 与主脚本同几何；样片默认删除；BT.2020 SDR 放行 | 有效 |
+| 11 | Search-Logs 缺 `#Requires` | 已补，全部脚本统一 7.0 | 有效 |
+| 12 | profile psy-rd 差异属调参 | 未改；`profiles.json` 保留待确认 | 待用户确认 |
+
+### 实测记录
+
+- `Test-Environment.ps1`：通过；`libx265`、`hevc_amf`（实机初始化）、`-progress pipe:1` 全部 OK。
+- `Test-Regression.ps1`：`[8/8]` 通过，8 成功 / 2 保护性跳过；含 1440p/4K 限高、1440×1080 SAR 显示几何（验证 `Get-DisplayGeometry` 重构与旧内联逻辑等价）、SDR Main10、full-range、BT.2020 SDR/unknown、HDR 跳过分类、`LargerThanSource`、CSV BOM、清单哈希、续跑与“FFmpeg 版本变化 + 输入目录移动”识别。
+- `Test-Audio-Subtitles-Rotation.ps1`：`[5/5]` 通过；AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声≈192k、单声道≈128k）、SRT→mov_text、旋转 90° 输出 240×320。
+- `Test-Benchmark-Profile.ps1`：通过；旋转 90° 限高 1080p 输出 606×1080、短样片起点回退与实际时长、帧数/FPS 统计、4:2:2 输入在编码前拒绝。
+- `Test-Filename-Punctuation.ps1`：11/11 成功；含全角句号/全角点、空格直接接 `mp4`、MTS/MPEG/3GP、带 `[ ]` 的输入/输出/嵌套目录，以及 `-Overwrite` 二次发布。
+- AMF 主脚本：640×360、25 fps、6 秒 SDR 样片 → SUCCESS，1.02 MB→0.86 MB（15.22%），441–455 FPS、17.6–18.2× 实时。
+- AMF 基准：`-Encoder amf-hevc -Profile all` 三行全部成功，约 205–241 FPS、8.2–9.6× 实时；同一 QP 下体积几乎不降（ratio≈1.0），说明 AMF CQP 与 x265 CRF 不可按数字互换。
+- 断点/恢复场景矩阵：`SKIPPED_EXISTS`（退出码 0）→ 删 sidecar（`SKIPPED_UNTRACKED_EXISTING`，退出码 1）→ 只删该输出重跑（SUCCESS）→ 改 `kitVersion=3.6`（`SKIPPED_STALE_EXISTING`）→ 写坏 JSON 清单（`SKIPPED_INVALID_EXISTING`）→ `-Overwrite`（SUCCESS，清单重建）。
+
+### 仍然保留的已知限制
+
+- **AMF 质量口径未对齐**：只验证了正确性和速度，CQP 与 x265 CRF 不等价，同体积/同质量的对比仍需按内容 A/B。
+- **进度读取无看门狗**：阻塞 `ReadLine()`，FFmpeg 卡死时批次会停住。
+- **隔行只看 `field_order`**：未做 `idet` 深探测，标错场序的素材仍可能被当逐行处理。
+- **续跑 ETA 启动阶段偏保守**：未访问文件先计入待处理字节。
+- **profile psy-rd 待确认**：live 用 x265 默认 2.0，movie 1.0，mmd 1.5，是否重排属调参决策，本次未改。
+- **Benchmark 口径**：仍是 SDR 8-bit 4:2:0 视频通道测速，不代表 Main10、音频/字幕流程或整机吞吐。

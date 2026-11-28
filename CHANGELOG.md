@@ -1,5 +1,14 @@
 ﻿# Changelog
 
+## V3.8.7 — AMF 实机验证与跳过行分类补齐
+
+- **AMF 首次实机验证**：RX 6650 XT + FFmpeg `2026-11-11` 上 `-Encoder amf-hevc` 端到端跑通（主脚本 SUCCESS、输出 HEVC Main/hvc1/yuv420p、完整解码校验通过，6 秒 640×360 SDR 样片约 441–455 FPS、17.6–18.2× 实时），`Benchmark-Profile.ps1 -Encoder amf-hevc -Profile all` 三个 profile 也全部跑通（约 205–241 FPS、8.2–9.6× 实时）。AMF 的 CQP 数值不与 x265 CRF 等价，本轮只验证正确性与速度，未做同质量对比。
+- **环境检查 AMF 探针修正**：原探针用 64×64 单帧，AMF 在该尺寸直接 `encoder->Init() failed with error 5`，即使显卡正常也会被误报“AMF 不可用”。改为 320×240、3 帧，并保留 FFmpeg stderr 供诊断；本机由“告警不可用”变为 `[OK] hevc_amf 可用`。
+- **跳过行的分辨率分类补齐**：无清单（`SKIPPED_UNTRACKED_EXISTING`）、旧清单（`SKIPPED_STALE_EXISTING`）、清单损坏（`SKIPPED_INVALID_EXISTING`）、解码复核失败、被其它实例锁定这几类在探测源文件之前就返回，CSV 的 `ResolutionClass`/`Width`/`Height`/`DisplayWidth`/`DisplayHeight`/`DurationSeconds`/`FPS` 全为空。现在把旋转/SAR/显示尺寸计算抽成 `Get-DisplayGeometry`，编码路径与 `finally` 的迟到分类共用同一套逻辑，这五类跳过也会带完整几何与分类，`summary.resolutionBreakdown.found` 与 `Search-Logs -ResolutionClass` 不再漏计。
+- **跳过事件字段补齐**：`file-skip-interlaced`、`file-skip-existing-hevc` 事件补 `resolutionClass`（此前只有 CSV 有，JSONL 事件没有，事件检索搜不到）。
+- **源码格式修复**：V3.8.6 提交把 `Compress-Video.ps1` 每一行后面都插入了一个空行（1246 行变 2495 行）。本轮清除这些伪空行，非空行序列逐行比对完全一致（1203 行），语法解析 0 错误。
+- **不变项**：CRF、preset、x265 AQ/psy-rd、pools/frame-threads、AMF QP 组合、音频复制/回退策略、输出映射与 sidecar `kitVersion=3.8` 均未改动，既有已验证输出继续有效。
+
 ## V3.8.6 — Benchmark 与正式脚本一致性、校验阈值和回归可靠性
 
 - **输出时长校验收紧**：正式脚本不再对所有素材固定允许至少 2 秒或 1% 偏差；改为按源帧时长和片长计算，已知 FPS 时以 20 ms 为时间戳舍入下限、未知 FPS 时回退 100 ms，最高 2 秒，减少短片多帧截断仍被标为成功的风险。

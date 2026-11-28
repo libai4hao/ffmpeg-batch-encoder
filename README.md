@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.8.6
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.8.7
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。
@@ -84,7 +84,7 @@ AMF 快速模式基准：
 .\Benchmark-Profile.ps1 -InputFile "D:\Videos\sample.mp4" -Profile all -Encoder amf-hevc
 ```
 
-AMF 估算速度约 60–150 FPS 仅作为试跑容量规划，实际依赖驱动、FFmpeg AMF 支持、解码瓶颈和质量参数。AMF 的 QP 数字不等于 x265 CRF，不能用相同数字判断同质量或同体积。
+AMF 估算速度约 60–150 FPS 仅作为试跑容量规划，实际依赖驱动、FFmpeg AMF 支持、解码瓶颈和质量参数。RX 6650 XT 实测（6 秒 640×360 SDR、QP 20–24）主脚本 441–455 FPS / 17.6–18.2× 实时，基准脚本 205–241 FPS / 8.2–9.6× 实时；小分辨率数字不能直接外推到 1080p/4K。AMF 的 QP 数字不等于 x265 CRF，不能用相同数字判断同质量或同体积。
 
 ## 3. 获取代码、安装和环境检查
 
@@ -104,13 +104,13 @@ ffmpeg -hide_banner -encoders | findstr /i "libx265 hevc_amf"
 .\Test-Environment.ps1 -Sample "D:\Videos\sample.mp4"
 ```
 
-必须有 `libx265`。环境检查会运行一段 64×64 的超短测试，验证 `-progress pipe:1`、`-fps_mode`（FFmpeg 5.1+）和 `-stats_period` 这些主脚本实际使用的参数；`hevc_amf` 是可选项。建议首次使用先运行 `Test-Regression.ps1`，它会在 TEMP 创建唯一测试目录，成功后自动清理；失败时保留现场。若传入自定义 `-WorkDirectory`，必须是空目录，默认不会自动删除；只有额外指定 `-CleanupWorkDirectory` 才会在成功后清理。`profiles.json` 是便于查看/版本管理的参数清单，目前不是运行时配置文件，修改 JSON 不会自动改变 PowerShell 脚本内的编码参数。AMF 具体参数以当前 FFmpeg 编码器帮助为准：
+必须有 `libx265`。环境检查会运行一段 64×64 的超短测试，验证 `-progress pipe:1`、`-fps_mode`（FFmpeg 5.1+）和 `-stats_period` 这些主脚本实际使用的参数；`hevc_amf` 是可选项，会用 320×240、3 帧实际初始化一次（64×64 会被 AMF 直接拒绝，用小帧探测会把可用显卡误报成不可用）。建议首次使用先运行 `Test-Regression.ps1`，它会在 TEMP 创建唯一测试目录，成功后自动清理；失败时保留现场。若传入自定义 `-WorkDirectory`，必须是空目录，默认不会自动删除；只有额外指定 `-CleanupWorkDirectory` 才会在成功后清理。`profiles.json` 是便于查看/版本管理的参数清单，目前不是运行时配置文件，修改 JSON 不会自动改变 PowerShell 脚本内的编码参数。AMF 具体参数以当前 FFmpeg 编码器帮助为准：
 
 ```powershell
 ffmpeg -hide_banner -h encoder=hevc_amf
 ```
 
-V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这个选项，旧版会让每个文件在参数解析/初始化阶段失败）；环境检查会实际初始化一次 `hevc_amf`，能区分“编码器存在”和“设备可用”。
+V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这个选项，旧版会让每个文件在参数解析/初始化阶段失败）；环境检查会实际初始化一次 `hevc_amf`，能区分“编码器存在”和“设备可用”。V3.8.7 起主脚本与基准脚本的 AMF 路径均已在 RX 6650 XT 上端到端验证（输出 HEVC Main、`hvc1`、8-bit 4:2:0，完整解码通过）。
 
 首次部署建议执行自动回归：
 
@@ -133,7 +133,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 .\Test-Benchmark-Profile.ps1
 ```
 
-测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、被跳过文件仍有 ResolutionClass、CSV UTF-8 BOM、新清单的 encoderParamHash/audioPolicyVersion、完整解码、第二次运行清单匹配，以及“FFmpeg 版本变化 + 输入目录移动”后仍识别 8 个已验证输出。`Test-Audio-Subtitles-Rotation.ps1` 另外覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声约 192k、单声道约 128k）、SRT→mov_text、旋转 90° 输出 240×320。`Test-Filename-Punctuation.ps1` 覆盖 `。mp4`/`．mp4`/中文标点 + 正常 `.mp4`、空格直接接 `mp4`、MTS/MPEG/3GP 扩展名、带 `[ ]` 的输入/输出/嵌套目录，以及 `-Overwrite` 二次发布，共 11 个文件。`Test-Benchmark-Profile.ps1` 覆盖旋转 90° 后限高到 1080p 的输出尺寸、短样片自动回退起点及按剩余时长截取、FFmpeg 实际帧数/FPS 报告、4:2:2 输入拒绝。测试只验证当前 Windows/FFmpeg 环境，不代表 RX 6650 XT AMF 实机已经通过。
+测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、被跳过文件仍有 ResolutionClass、CSV UTF-8 BOM、新清单的 encoderParamHash/audioPolicyVersion、完整解码、第二次运行清单匹配，以及“FFmpeg 版本变化 + 输入目录移动”后仍识别 8 个已验证输出。`Test-Audio-Subtitles-Rotation.ps1` 另外覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声约 192k、单声道约 128k）、SRT→mov_text、旋转 90° 输出 240×320。`Test-Filename-Punctuation.ps1` 覆盖 `。mp4`/`．mp4`/中文标点 + 正常 `.mp4`、空格直接接 `mp4`、MTS/MPEG/3GP 扩展名、带 `[ ]` 的输入/输出/嵌套目录，以及 `-Overwrite` 二次发布，共 11 个文件。`Test-Benchmark-Profile.ps1` 覆盖旋转 90° 后限高到 1080p 的输出尺寸、短样片自动回退起点及按剩余时长截取、FFmpeg 实际帧数/FPS 报告、4:2:2 输入拒绝。V3.8.7 已在 RX 6650 XT 主机上把这四个集成测试和 AMF 主脚本/基准实跑全部执行通过；测试仍只代表当前 Windows/FFmpeg/驱动组合，换驱动或换 FFmpeg 构建后建议重跑。
 
 ## 4. 批量压制
 
@@ -392,12 +392,12 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.8.3）
+## 已知限制（V3.8.7）
 
 - **Windows PowerShell 5.1 不支持**：已实测 `2>`/`2>>` 在 `Stop` 下会把 FFmpeg/FFprobe 的 stderr 变成终止性异常并留下空日志，因此所有核心脚本加 `#Requires -Version 7.0`。如确实需要 5.1，必须先把所有原生命令改成 `ProcessStartInfo` 捕获（见 CODE-REVIEW）。
 - **没有单文件看门狗**：进度读取是阻塞 `ReadLine()`；FFmpeg 若卡在坏盘/网络盘上，整晚批次会一起停住，只能人工发现。建议分批、不要直接对网络盘压制。
 - **隔行检测只看 `field_order`**：tt/bb/tb/bt 直接跳过；unknown 按逐行处理并告警，不做 idet 深度探测，标错场序的素材仍可能压出梳状条纹。
 - **gamma22/gamma28 的 transfer 会丢失**：libx265 不接受这两个名称，输出 VUI 标记为 unknown（日志告警），其余像素/色域参数照常保留。
 - **续跑 ETA 启动阶段偏保守**：批次开始时所有未访问文件都计入待处理字节，其中包含马上会被跳过的已验证输出；随着文件被访问会快速扣除，因此第一个文件阶段的 ETA 偏高，随后收敛。首个成功编码完成前仍显示未知。
-- **AMF 路径只在参数层校验**：本机 FFmpeg 编译了 `hevc_amf`，但无 AMD 设备可初始化，`-qp_i`/`-qp_p` 组合按当前编码器帮助核对，真实编码仍需 RX 6650 XT 实机验证。
-- AMF 路径、真实 HDR 素材、VFR 素材仍缺少实机验证；`profiles.json` 只是文档化参数清单，不是运行时配置。
+- **AMF 已实机验证，但质量口径未对齐**：RX 6650 XT + FFmpeg `2026-11-11` 上 `-qp_i`/`-qp_p` 组合实跑通过（主脚本与基准脚本），6 秒 640×360 SDR 样片约 441–455 FPS。AMF 的 CQP 数值与 x265 CRF 不等价，同数字不代表同质量/同体积，按内容 A/B 才能定 QP。
+- 真实 HDR 素材、VFR 素材仍缺少实机验证；`profiles.json` 只是文档化参数清单，不是运行时配置。

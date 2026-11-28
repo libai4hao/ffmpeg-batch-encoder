@@ -182,7 +182,7 @@
   },
   "parallel_output_protection": "machine-wide Global\\ named Mutex per output path, falling back to Local\\ when the account lacks SeCreateGlobalPrivilege (logged as a warning)",
   "code_review": {
-    "version": "3.8.5",
+    "version": "3.8.7",
     "changes": [
       "recognise video suffixes after full-width Chinese punctuation or spaces used as an extension separator (video。mp4 / video．mp4 / video mp4), where FileInfo.Extension is empty",
       "scan, output base and source extension share Get-VideoNameInfo; output is name.hevc.mp4 instead of name.mp4..mp4",
@@ -200,6 +200,14 @@
       "runtime INFO when extra video/bitmap subtitles/data/attachments are dropped",
       "Benchmark: auto start for short samples, BT.2020 SDR allowed, -MaxHeight scaling, sample cleanup, BOM",
       "Search-Logs requires PowerShell 7"
+    ],
+    "v3_8_7": [
+      "AMF verified end to end on an RX 6650 XT: main script and benchmark both encode HEVC Main/hvc1/8-bit 4:2:0 and pass full decode validation",
+      "environment AMF probe uses 320x240 at 3 frames instead of 64x64, which AMF rejects with Init() error 5 even on a healthy GPU",
+      "Get-DisplayGeometry extracted so encode path and late skip classification share rotation/SAR/display-size math",
+      "skip rows that return before probing the source (untracked, old manifest, invalid manifest, decode-failed, locked) now carry ResolutionClass, width/height/display size, duration and FPS",
+      "interlaced and already-HEVC skip events include resolutionClass in JSONL",
+      "doubled blank lines introduced by the V3.8.6 commit removed with the non-blank line sequence verified identical"
     ],
     "windows_runtime_test_required": false,
     "v3_8_3": [
@@ -235,6 +243,6 @@
       "output color metadata and profile validation",
       "root-aware paths and native 1440p/4K regression"
     ],
-    "latest_finding": "V3.8.5 fixes filename and directory path compatibility: full-width Chinese punctuation before mp4 (for example video。mp4) leaves FileInfo.Extension empty, so the scanner skipped the file or produced a doubled .mp4..mp4 output name; and PowerShell 2>> treats a bracketed log path as a wildcard, which made processing fail with Unable to find the specified file even after discovery. Scan/output naming now share Get-VideoNameInfo, native stderr is captured via ProcessStartInfo and Add-Content -LiteralPath, and all output/export directories use Directory.CreateDirectory. V3.8.4 fixed the second review's high-impact items: the AMF path no longer sends qp_b (which hevc_amf does not expose), output growth is flagged, untracked-output guidance no longer pushes whole-batch overwrite, skipped files keep their resolution class, and new manifests pin encoder-parameter/audio-policy hashes. CSV now opens cleanly in Excel. Known limits kept: startup ETA is conservative, profile psy-rd differences await confirmation, blocking progress read has no watchdog, and no deep interlaced probing."
+    "latest_finding": "V3.8.7 is the real-hardware round: all four PowerShell integration suites and the AMF path (main script and benchmark) ran on Windows 11 + pwsh 7.6.4 + FFmpeg 2026-11-11 + RX 6650 XT, so AMF is no longer merely encoder-help-checked. The 64x64 AMF probe was a false-negative (AMF refuses that frame size) and now uses 320x240x3. Skip rows that return before probing the source now get resolution class and geometry through Get-DisplayGeometry, which the encode path shares. V3.8.5 fixed filename and directory path compatibility: full-width Chinese punctuation before mp4 (for example video。mp4) leaves FileInfo.Extension empty, so the scanner skipped the file or produced a doubled .mp4..mp4 output name; and PowerShell 2>> treats a bracketed log path as a wildcard, which made processing fail with Unable to find the specified file even after discovery. Scan/output naming now share Get-VideoNameInfo, native stderr is captured via ProcessStartInfo and Add-Content -LiteralPath, and all output/export directories use Directory.CreateDirectory. V3.8.4 fixed the second review's high-impact items: the AMF path no longer sends qp_b (which hevc_amf does not expose), output growth is flagged, untracked-output guidance no longer pushes whole-batch overwrite, skipped files keep their resolution class, and new manifests pin encoder-parameter/audio-policy hashes. CSV now opens cleanly in Excel. Known limits kept: AMF CQP is not quality-matched to x265 CRF, startup ETA is conservative, profile psy-rd differences await confirmation, blocking progress read has no watchdog, and no deep interlaced probing."
   }
 }

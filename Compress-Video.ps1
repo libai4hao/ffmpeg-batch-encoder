@@ -421,6 +421,53 @@ function Get-ResolutionClass([int]$Width, [int]$Height) {
 }
 
 
+function Get-DisplayGeometry($VideoStream) {
+    # Shared by the encode path and the late classification of skip rows (untracked/legacy/
+    # invalid/locked outputs return before the source is probed). FFmpeg autorotates 90/270
+    # degree sources, so coded axes are swapped and SAR inverted before display aspect is
+    # computed; anamorphic 1440x1080 with SAR 4:3 is reported as a 1920x1080 display frame.
+    $codedWidth = [int](Get-ObjectField $VideoStream "width" 0)
+    $codedHeight = [int](Get-ObjectField $VideoStream "height" 0)
+    $rotation = 0.0
+    foreach ($sideData in @(Get-ObjectField $VideoStream "side_data_list" @())) {
+        $sideRotation = Get-ObjectField $sideData "rotation"
+        if ($null -ne $sideRotation) {
+            [void][double]::TryParse([string]$sideRotation, [Globalization.NumberStyles]::Any, [Globalization.CultureInfo]::InvariantCulture, [ref]$rotation)
+        }
+    }
+    $rotateTag = Get-ObjectField (Get-ObjectField $VideoStream "tags") "rotate"
+    if ($rotation -eq 0 -and $null -ne $rotateTag) {
+        [void][double]::TryParse([string]$rotateTag, [Globalization.NumberStyles]::Any, [Globalization.CultureInfo]::InvariantCulture, [ref]$rotation)
+    }
+    $rotationNorm = ([math]::Abs($rotation) % 360)
+    $swapsAxes = ([math]::Abs($rotationNorm - 90) -lt 1) -or ([math]::Abs($rotationNorm - 270) -lt 1)
+    $displayWidth = if ($swapsAxes) { $codedHeight } else { $codedWidth }
+    $displayHeight = if ($swapsAxes) { $codedWidth } else { $codedHeight }
+    $sar = 1.0
+    $sampleAspectRatio = [string](Get-ObjectField $VideoStream "sample_aspect_ratio" "1:1")
+    if ($sampleAspectRatio -match '^(\d+):(\d+)$') {
+        $sarNum = [double]$Matches[1]; $sarDen = [double]$Matches[2]
+        if ($sarDen -gt 0) { $sar = $sarNum / $sarDen }
+    }
+    $displaySar = if ($swapsAxes) { if ($sar -gt 0) { 1.0 / $sar } else { 1.0 } } else { $sar }
+    $displayAspect = if ($displayHeight -gt 0) { ($displayWidth * $displaySar) / $displayHeight } else { 1.0 }
+    if ($displayHeight -gt 0 -and $displayAspect -gt 0) {
+        $displayWidth = [int][math]::Round($displayHeight * $displayAspect, [MidpointRounding]::AwayFromZero)
+    }
+    return [pscustomobject]@{
+        Width = $codedWidth
+        Height = $codedHeight
+        Rotation = $rotation
+        Sar = $sar
+        DisplaySar = $displaySar
+        DisplayWidth = $displayWidth
+        DisplayHeight = $displayHeight
+        DisplayAspect = $displayAspect
+        ResolutionClass = (Get-ResolutionClass $displayWidth $displayHeight)
+    }
+}
+
+
 function Convert-Fraction([string]$Value) {
     if ([string]::IsNullOrWhiteSpace($Value) -or $Value -eq "0/0") { return 0.0 }
     if ($Value -match '^([0-9.]+)/([0-9.]+)$') {
@@ -767,43 +814,18 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
         # Detect display rotation before classification/scaling. FFmpeg autorotates by default.
         $sideDataList = Get-ObjectField $v "side_data_list" @()
-        if ($sideDataList) {
-            foreach ($sideData in $sideDataList) {
-                $sideRotation = Get-ObjectField $sideData "rotation"
-                if ($null -ne $sideRotation) {
-                    [void][double]::TryParse([string]$sideRotation, [Globalization.NumberStyles]::Any, [Globalization.CultureInfo]::InvariantCulture, [ref]$rotation)
-                }
-            }
-        }
-        $rotateTag = Get-ObjectField (Get-ObjectField $v "tags") "rotate"
-        if ($rotation -eq 0 -and $null -ne $rotateTag) {
-            [void][double]::TryParse([string]$rotateTag, [Globalization.NumberStyles]::Any, [Globalization.CultureInfo]::InvariantCulture, [ref]$rotation)
-        }
-        $displayWidth = $width
-        $displayHeight = $height
-        $displaySar = 1.0
-        $rotationNorm = ([math]::Abs($rotation) % 360)
-        if ([math]::Abs($rotationNorm - 90) -lt 1 -or [math]::Abs($rotationNorm - 270) -lt 1) {
-            $displayWidth = $height
-            $displayHeight = $width
-            $displaySar = -1.0 # recalculated from sample_aspect_ratio below
-        }
+        $geometry = Get-DisplayGeometry $v
+        $rotation = $geometry.Rotation
+        $sar = $geometry.Sar
+        $displaySar = $geometry.DisplaySar
+        $displayWidth = $geometry.DisplayWidth
+        $displayHeight = $geometry.DisplayHeight
+        $displayAspect = $geometry.DisplayAspect
         # Resolution class is finalized after SAR is applied, so anamorphic 1440x1080
         # with SAR 4:3 is reported as a 1920x1080 display frame, not 1440x1080.
         # Do this before HDR/format/interlace/HEVC skips: skipped rows must still carry a
         # ResolutionClass for CSV, summary.resolutionBreakdown and Search-Logs -ResolutionClass.
-        $sar = 1.0
-        $sampleAspectRatio = [string](Get-ObjectField $v "sample_aspect_ratio" "1:1")
-        if ($sampleAspectRatio -match '^(\d+):(\d+)$') {
-            $sarNum = [double]$Matches[1]; $sarDen = [double]$Matches[2]
-            if ($sarDen -gt 0) { $sar = $sarNum / $sarDen }
-        }
-        $displaySar = if ($displaySar -lt 0) { if ($sar -gt 0) { 1.0 / $sar } else { 1.0 } } else { $sar }
-        $displayAspect = if ($displayHeight -gt 0) { ($displayWidth * $displaySar) / $displayHeight } else { 1.0 }
-        if ($displayHeight -gt 0 -and $displayAspect -gt 0) {
-            $displayWidth = [int][math]::Round($displayHeight * $displayAspect, [MidpointRounding]::AwayFromZero)
-        }
-        $resolutionClass = Get-ResolutionClass $displayWidth $displayHeight
+        $resolutionClass = [string]$geometry.ResolutionClass
 
 
         $transfer = [string](Get-ObjectField $v "color_transfer" "")
@@ -863,7 +885,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         if ($fieldOrder -in @("tt","bb","tb","bt")) {
             $skipReason = "INTERLACED_SOURCE: field_order=$fieldOrder"
             $status = "SKIPPED_INTERLACED"
-            Write-Log "保护性跳过：$($File.FullName) | $skipReason" "WARN"
+            Write-Log "保护性跳过：$($File.FullName) | $skipReason" "WARN" "file-skip-interlaced" @{ source=$File.FullName; resolutionClass=$resolutionClass; fieldOrder=$fieldOrder; pixelFormat=$pixelFormat }
             return
         }
         if ([string]::IsNullOrWhiteSpace($fieldOrder) -or $fieldOrder -eq "unknown") {
@@ -874,7 +896,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         if ($SkipExistingHEVC -and $sourceCodec -in @("hevc","h265")) {
             $skipReason = "SOURCE_ALREADY_HEVC"
             $status = "SKIPPED_EXISTING_HEVC"
-            Write-Log "跳过已是 HEVC 的源文件（如确实要重压，请不使用 -SkipExistingHEVC）：$($File.FullName)" "WARN"
+            Write-Log "跳过已是 HEVC 的源文件（如确实要重压，请不使用 -SkipExistingHEVC）：$($File.FullName)" "WARN" "file-skip-existing-hevc" @{ source=$File.FullName; resolutionClass=$resolutionClass; codec=$sourceCodec; pixelFormat=$pixelFormat }
             return
         }
         if ($width -le 0 -or $height -le 0 -or $duration -le 0) { throw "源视频参数不完整" }
@@ -1156,6 +1178,32 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             try { $outputMutex.ReleaseMutex() } catch {}
         }
         if ($null -ne $outputMutex) { $outputMutex.Dispose() }
+        if ([string]::IsNullOrWhiteSpace($resolutionClass) -and $File.Exists) {
+            # Untracked / old-manifest / invalid / locked outputs return before the source is
+            # probed. Classify them here so the CSV row, summary.resolutionBreakdown.found and
+            # Search-Logs -ResolutionClass do not silently miss these files.
+            try {
+                $lateProbe = Get-Probe $File.FullName
+                $lateVideo = @((Get-ObjectField $lateProbe "streams" @()) | Where-Object {
+                    [string](Get-ObjectField $_ "codec_type" "") -eq "video" -and
+                    [int](Get-ObjectField (Get-ObjectField $_ "disposition") "attached_pic" 0) -ne 1
+                } | Select-Object -First 1)
+                if ($lateVideo.Count -gt 0) {
+                    $lateGeometry = Get-DisplayGeometry $lateVideo[0]
+                    $width = [int]$lateGeometry.Width
+                    $height = [int]$lateGeometry.Height
+                    $displayWidth = [int]$lateGeometry.DisplayWidth
+                    $displayHeight = [int]$lateGeometry.DisplayHeight
+                    $resolutionClass = [string]$lateGeometry.ResolutionClass
+                    if ($duration -le 0) { $duration = Convert-ToInvariantDouble (Get-ObjectField (Get-ObjectField $lateProbe "format") "duration") }
+                    if ($duration -le 0) { $duration = Convert-ToInvariantDouble (Get-ObjectField $lateVideo[0] "duration") }
+                    if ($fps -le 0) {
+                        $fps = Convert-Fraction ([string](Get-ObjectField $lateVideo[0] "avg_frame_rate"))
+                        if ($fps -le 0) { $fps = Convert-Fraction ([string](Get-ObjectField $lateVideo[0] "r_frame_rate")) }
+                    }
+                }
+            } catch {}
+        }
         $script:Rows.Add([pscustomobject]@{
             CompletedAt = (Get-Date).ToString("o")
             Source = $File.FullName

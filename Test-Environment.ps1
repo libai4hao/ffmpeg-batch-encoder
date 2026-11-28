@@ -21,9 +21,15 @@ else { throw "当前 FFmpeg 没有 libx265，无法运行默认压制工程。" 
 if ($encoderText -match '(?m)\bhevc_amf\b') {
     # The encoder can be compiled in without a usable AMD device/runtime. Actually open it:
     # this catches missing drivers and invalid option sets before a night batch.
-    & $ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=64x64:r=1" -frames:v 1 -c:v hevc_amf -usage transcoding -quality quality -rc cqp -qp_i 22 -qp_p 24 -pix_fmt nv12 -profile:v main -f null NUL 2>$null
-    if ($LASTEXITCODE -eq 0) { Write-Host "[OK] hevc_amf 可用（可选）" -ForegroundColor Green }
-    else { Write-Warning "hevc_amf 编码器存在，但当前设备无法初始化（通常是 AMD GPU/驱动/AMF runtime 缺失）；AMF 模式不可用，不影响 x265。" }
+    # Use a normal frame size: AMF refuses tiny frames (64x64 fails Init() with error 5 even
+    # on a working RX 6650 XT), which used to report a false "AMF unavailable" warning.
+    $amfProbe = & $ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=black:s=320x240:r=5" -frames:v 3 -c:v hevc_amf -usage transcoding -quality quality -rc cqp -qp_i 22 -qp_p 24 -pix_fmt nv12 -profile:v main -f null NUL 2>&1
+    $amfExit = $LASTEXITCODE
+    if ($amfExit -eq 0) { Write-Host "[OK] hevc_amf 可用（可选）" -ForegroundColor Green }
+    else {
+        $amfError = (@($amfProbe) -join " | ").Trim()
+        Write-Warning "hevc_amf 编码器存在，但当前设备无法初始化（通常是 AMD GPU/驱动/AMF runtime 缺失）；AMF 模式不可用，不影响 x265。FFmpeg 诊断：$amfError"
+    }
 } else { Write-Warning "未发现 hevc_amf；AMF 加速模式不可用，但不影响 x265 软件编码。" }
 
 # Smoke-test FFmpeg's machine-readable progress protocol used by Compress-Video.ps1.
