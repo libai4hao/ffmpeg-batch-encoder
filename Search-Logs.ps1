@@ -6,6 +6,7 @@ param(
     [string]$Level = "",
     [string]$Status = "",
     [string]$Profile = "",
+    [string]$ResolutionClass = "",
     [string]$RecordType = "",
     [datetime]$Since,
     [datetime]$Until,
@@ -18,16 +19,26 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+$script:StatusChoices = @(
+    "SUCCESS","FAILED",
+    "SKIPPED_EXISTS","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING",
+    "SKIPPED_HDR","SKIPPED_AMBIGUOUS_BT2020","SKIPPED_UNSUPPORTED_FORMAT","SKIPPED_AMF_10BIT",
+    "SKIPPED_INTERLACED","SKIPPED_EXISTING_HEVC","SKIPPED_LOCKED",
+    "SKIPPED_HDR_OR_10BIT"   # legacy status kept searchable for old logs
+)
+$script:ResolutionClassChoices = @("SD_BELOW_720P","HD_720P_CLASS","FHD_1080P_CLASS","QHD_1440P_CLASS","UHD_4K_PLUS_CLASS")
+$script:NeedsActionStatuses = @("FAILED","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING")
+
 if ($Level -and @("INFO","WARN","ERROR","DEBUG") -notcontains $Level.ToUpperInvariant()) { throw "无效 Level：$Level；可选 INFO/WARN/ERROR/DEBUG" }
-if ($Status -and @("SUCCESS","FAILED","SKIPPED_EXISTS","SKIPPED_INVALID_EXISTING","SKIPPED_HDR_OR_10BIT","SKIPPED_INTERLACED","SKIPPED_EXISTING_HEVC") -notcontains $Status.ToUpperInvariant()) { throw "无效 Status：$Status" }
+if ($Status -and $script:StatusChoices -notcontains $Status.ToUpperInvariant()) { throw "无效 Status：$Status；可选 $($script:StatusChoices -join '/')" }
 if ($Profile -and @("live","movie","mmd") -notcontains $Profile.ToLowerInvariant()) { throw "无效 Profile：$Profile；可选 live/movie/mmd" }
+if ($ResolutionClass -and $script:ResolutionClassChoices -notcontains $ResolutionClass.ToUpperInvariant()) { throw "无效 ResolutionClass：$ResolutionClass；可选 $($script:ResolutionClassChoices -join '/')" }
 if ($RecordType -and @("Event","Report","TextLog","FFmpegDiagnostic","MalformedEvent") -notcontains $RecordType) { throw "无效 RecordType：$RecordType" }
 if ($PSBoundParameters.ContainsKey("Since") -and $PSBoundParameters.ContainsKey("Until") -and $Since -gt $Until) { throw "Since 不能晚于 Until。" }
 if (-not (Test-Path -LiteralPath $Root)) { throw "检索目录不存在：$Root" }
+# Keep the caller's root: narrowing to <root>\_logs would hide nested batch dirs such as
+# Encoded\Live\_logs when Encoded itself also has a _logs folder.
 $resolvedRoot = (Resolve-Path -LiteralPath $Root).Path
-if ((Test-Path -LiteralPath (Join-Path $resolvedRoot "_logs") -PathType Container)) {
-    $resolvedRoot = (Resolve-Path -LiteralPath (Join-Path $resolvedRoot "_logs")).Path
-}
 
 $records = New-Object System.Collections.Generic.List[object]
 
@@ -78,6 +89,7 @@ foreach ($eventFile in $eventFiles) {
                 Level = [string](Get-Field $e "level")
                 Status = [string](Get-Field $e "status")
                 Profile = [string](Get-Field $e "profile")
+                ResolutionClass = [string](Get-Field $e "resolutionClass")
                 Source = [string](Get-Field $e "source" (Get-Field $e "input"))
                 Message = [string](Get-Field $e "message")
                 Details = $detailText
@@ -85,7 +97,7 @@ foreach ($eventFile in $eventFiles) {
             })
         } catch {
             # A partially written JSONL tail after a power loss should not break all searches.
-            $records.Add([pscustomobject]@{ Timestamp=$logLastWriteTime; RecordType="MalformedEvent"; Event="malformed-json"; Level="WARN"; Status=""; Profile=""; Source=""; Message="无法解析 JSONL 事件行"; Details=$line; LogFile=$logPath })
+            $records.Add([pscustomobject]@{ Timestamp=$logLastWriteTime; RecordType="MalformedEvent"; Event="malformed-json"; Level="WARN"; Status=""; Profile=""; ResolutionClass=""; Source=""; Message="无法解析 JSONL 事件行"; Details=$line; LogFile=$logPath })
         }
     }
 }
@@ -106,9 +118,10 @@ foreach ($eventFile in $eventFiles) {
                 Timestamp = Convert-SearchTimestamp ([string](Get-Field $r "CompletedAt")) $reportLastWriteTime
                 RecordType = "Report"
                 Event = "report-row"
-                Level = if ((Get-Field $r "Status") -eq "FAILED" -or (Get-Field $r "Status") -eq "SKIPPED_INVALID_EXISTING") { "ERROR" } elseif ((Get-Field $r "Status") -like "SKIPPED*") { "WARN" } else { "INFO" }
-                Status = [string](Get-Field $r "Status")
+                Level = if ($script:NeedsActionStatuses -contains $rowStatus) { "ERROR" } elseif ($rowStatus -like "SKIPPED*") { "WARN" } else { "INFO" }
+                Status = $rowStatus
                 Profile = [string](Get-Field $r "Profile")
+                ResolutionClass = [string](Get-Field $r "ResolutionClass")
                 Source = [string](Get-Field $r "Source" (Get-Field $r "InputFile" (Get-Field $r "File")))
                 Message = $msg
                 Details = $detail
@@ -146,6 +159,7 @@ foreach ($legacyLog in $legacyLogs) {
                 Level = $Matches.level
                 Status = ""
                 Profile = ""
+                ResolutionClass = ""
                 Source = ""
                 Message = $Matches.message
                 Details = ""
@@ -169,6 +183,7 @@ if ($IncludeFFmpegLogs) {
                     Level = if ($line -match '(?i)error|failed|invalid|unsupported') { "ERROR" } else { "WARN" }
                     Status = ""
                     Profile = ""
+                    ResolutionClass = ""
                     Source = ""
                     Message = $line.Trim()
                     Details = ""
@@ -188,10 +203,11 @@ $filtered = @($records | Where-Object {
     $sourceBlob = [string]::Join(" ", @($r.Source,$r.Message))
     if ($Source -and -not (Test-LiteralContains $sourceBlob $Source)) { return $false }
     if ($Level -and $r.Level -ne $Level) { return $false }
-    if ($Status -and $r.Status -ne $Status) { return $false }
+    if ($Status -and $r.Status -ne $Status.ToUpperInvariant()) { return $false }
     if ($Profile -and $r.Profile -ne $Profile) { return $false }
+    if ($ResolutionClass -and $r.ResolutionClass -ne $ResolutionClass.ToUpperInvariant()) { return $false }
     if ($RecordType -and $r.RecordType -ne $RecordType) { return $false }
-    if ($FailuresOnly -and $r.Level -ne "ERROR" -and $r.Status -notin @("FAILED","SKIPPED_INVALID_EXISTING")) { return $false }
+    if ($FailuresOnly -and $r.Level -ne "ERROR" -and $script:NeedsActionStatuses -notcontains $r.Status) { return $false }
     if ($hasSince -and $r.Timestamp -lt $Since) { return $false }
     if ($hasUntil -and $r.Timestamp -gt $Until) { return $false }
     return $true

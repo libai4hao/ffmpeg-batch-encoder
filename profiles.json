@@ -115,7 +115,29 @@
     "report": "report-<runId>.csv",
     "summary": "summary-<runId>.json",
     "ffmpeg_diagnostics": "ffmpeg-<runId>/*.ffmpeg.log",
-    "search_script": "Search-Logs.ps1"
+    "search_script": "Search-Logs.ps1",
+    "search_filters": [
+      "Keyword",
+      "Source",
+      "Level",
+      "Status",
+      "Profile",
+      "ResolutionClass",
+      "RecordType",
+      "Since",
+      "Until",
+      "Last",
+      "FailuresOnly",
+      "IncludeFFmpegLogs",
+      "ExportCsv"
+    ],
+    "search_keeps_caller_root": true,
+    "failures_only_statuses": [
+      "FAILED",
+      "SKIPPED_INVALID_EXISTING",
+      "SKIPPED_STALE_EXISTING",
+      "SKIPPED_UNTRACKED_EXISTING"
+    ]
   },
   "color_policy": {
     "bt2020_primaries_alone_is_not_hdr": true,
@@ -146,7 +168,7 @@
   },
   "parallel_output_protection": "Windows named Mutex per output path",
   "code_review": {
-    "version": "3.8",
+    "version": "3.8.2",
     "changes": [
       "dual-edge resolution classification",
       "full-range guard for yuvj420p",
@@ -166,6 +188,6 @@
       "output color metadata and profile validation",
       "root-aware paths and native 1440p/4K regression"
     ],
-    "latest_finding": "V3.8 hardens old-manifest reads and prevents concurrent benchmark sample filename collisions; V3.7 fixes anamorphic SAR downscale geometry."
+    "latest_finding": "V3.8.2 aligns code and docs: Search-Logs gains a working ResolutionClass filter, keeps the caller's search root, accepts all current SKIPPED_* statuses and matches the main script's failures-only semantics; Benchmark documentation now states its actual SDR 8-bit-only behavior."
   }
 }

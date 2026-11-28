@@ -42,8 +42,10 @@ if ($Sample) {
     $isHdr = ($transfer -in @("smpte2084","arib-std-b67")) -or ($sideDataText -match "(?i)mastering display metadata|content light level metadata|DOVI|Dolby Vision") -or ([string]$v[0].codec_tag_string -in @("dvhe","dvh1"))
     $knownSdr = @("bt709","bt470m","bt470bg","smpte170m","smpte240m","gamma22","gamma28","linear","iec61966-2-1","iec61966-2-4","bt1361e","bt2020-10","bt2020-12")
     $ambiguousBt2020 = ($primaries -eq "bt2020") -and (-not $isHdr) -and ($transfer -notin $knownSdr)
-    if ($isHdr -or $ambiguousBt2020) {
-        Write-Warning "该样片为 HDR 或 BT.2020 色彩传递标签不完整；批量脚本会保护性跳过，需单独确认色彩流程。"
+    if ($isHdr) {
+        Write-Warning "该样片为 HDR/Dolby Vision；批量脚本会保护性跳过，需单独确认色彩流程。"
+    } elseif ($ambiguousBt2020) {
+        Write-Warning "该样片为 BT.2020 primaries 但 transfer 缺失/未知（SKIPPED_AMBIGUOUS_BT2020）；请先确认是 SDR 还是 HDR 再处理。"
     } elseif ([string]$v[0].pix_fmt -match '(10|12|14|16)(le|be)?$') {
         Write-Host "[INFO] 该样片为高位深 SDR 候选；当前主程序支持 10-bit 4:2:0 SDR 的 HEVC Main10。" -ForegroundColor Cyan
     }

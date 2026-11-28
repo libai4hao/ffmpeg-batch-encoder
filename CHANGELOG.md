@@ -1,5 +1,14 @@
 ﻿# Changelog
 
+## V3.8.2 — 代码与文档一致性校正
+
+- Search-Logs 新增 `-ResolutionClass`（SD/HD/FHD/QHD/UHD 五档）过滤：Report 读 CSV 的 `ResolutionClass` 列，Event 读 JSONL 的 `resolutionClass`。
+- Search-Logs 不再把根目录收窄到 `<root>\_logs`，保留调用方根目录并递归所有下级 `_logs`；修复根级 `_logs` 与 `Live/Movies/MMD\_logs` 共存时漏检。
+- Search-Logs `-Status` 白名单更新为当前全部状态（含 `SKIPPED_HDR`、`SKIPPED_AMBIGUOUS_BT2020`、`SKIPPED_UNSUPPORTED_FORMAT`、`SKIPPED_AMF_10BIT`、`SKIPPED_STALE_EXISTING`、`SKIPPED_UNTRACKED_EXISTING`、`SKIPPED_LOCKED`），旧 `SKIPPED_HDR_OR_10BIT` 仍兼容。
+- `-FailuresOnly` 与主脚本“失败/需处理”口径统一，覆盖 stale/untracked/invalid 既有输出。
+- 文档回写：Benchmark 仅支持 SDR 8-bit 4:2:0；其报告字段、FPS 算法与 GUID 命名按现状描述；README 补 runId GUID 示例与默认输出目录说明。
+- 不改变编码参数、输出流结构和 sidecar `kitVersion`（仍为 3.8），无需重压已验证输出。
+
 ## V3.8.1 — Windows 回归日志热修复
 
 - 修复全跳过/空成功集时 `Measure-Object -Sum` 在 StrictMode 下缺失 `Sum` 属性导致的批次末尾崩溃；所有汇总统一使用空集合安全累加函数。
@@ -15,7 +24,7 @@
 
 - 旧版/损坏来源清单的可选字段统一通过安全字段读取函数访问，避免 PowerShell StrictMode 因属性缺失遮蔽原始状态判断。
 - 断点清单版本升级为 3.8；V3.7 及更旧清单需显式 `-Overwrite` 重压后建立新清单。
-- Benchmark 的每个样片输出名追加 GUID，避免并发/快速重复测试时同毫秒文件名冲突。
+- Benchmark 的每个样片输出名追加 GUID，避免并发/快速重复测试时同毫秒文件名冲突。（V3.8.2 校正：实际未落地，当前仍为时间戳命名。）
 - 保留 V3.7 的多分辨率、SAR、Main/Main10、色彩安全、进度/日志与检索修复。
 
 ## V3.7 — Anamorphic scaling and additional code-review fixes
@@ -25,7 +34,7 @@
 - AMF 8-bit HEVC output validation now accepts `nv12`, `yuv420p`, or `yuvj420p` as reported by different FFmpeg/AMF builds, while still validating HEVC Main profile, 8-bit 4:2:0, and color range.
 - Benchmark FFprobe optional color fields use safe access; an absent output video stream now produces a targeted error.
 - Empty input batches correctly return exit code 2 when `-ExitWithCode` is requested; source size/timestamp snapshots happen before mirrored output-folder creation so path permission failures still retain useful source statistics.
-- Search-Logs preserves the caller's search root and recursively indexes all nested `_logs` folders; run IDs include a short GUID suffix to avoid same-millisecond collisions.
+- Search-Logs preserves the caller's search root and recursively indexes all nested `_logs` folders; run IDs include a short GUID suffix to avoid same-millisecond collisions.（V3.8.2 实现根目录保留；GUID 仅主脚本 runId 具备，Benchmark 未加。）
 - Resume sidecar version updated to 3.7; V3.6 outputs are treated as stale and require explicit `-Overwrite` to rebuild under the corrected scaling behavior.
 
 ## V3.6 — Multi-resolution code-review hardening
@@ -34,7 +43,7 @@
 - Moved source file existence/length/timestamp snapshot inside the per-file try/catch so a disappearing source is recorded as a file failure rather than terminating the whole batch.
 - Added `-fps_mode passthrough` to preserve VFR/source timestamps instead of relying on FFmpeg output sync defaults.
 - Strengthened output verification with expected HEVC Main/Main10 profile and known color primaries/transfer/matrix checks; added robust output-duration fallback.
-- Benchmark now rejects interlaced samples, preserves limited/full range, uses passthrough timestamps, validates output profile/pixel format/range, and runs a post-measurement full decode check.
+- Benchmark now rejects interlaced samples, preserves limited/full range, uses passthrough timestamps, validates output profile/pixel format/range, and runs a post-measurement full decode check.（V3.8.2 校正：以上 Benchmark 侧能力实际未实现，仅主压制脚本具备。）
 - Regression test now verifies both capped 1080p downscaling and default native 1440p/4K preservation.
 - Resume sidecars are versioned 3.6; prior 3.5 outputs are treated as stale and require explicit `-Overwrite` to rebuild with the new timestamp policy and validation.
 

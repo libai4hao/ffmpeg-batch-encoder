@@ -12,7 +12,7 @@
 
 - 旧版/不完整旁置清单现在所有可选字段均通过 `Get-ObjectField` 读取；避免 `Set-StrictMode -Version Latest` 下缺失属性异常把“旧版本清单”误分类成普通读取错误。缺失版本字段按旧版处理，要求显式 `-Overwrite`。
 - 断点清单版本升级到 3.8；V3.7 及更旧清单不会被直接复用。
-- Benchmark 样片文件名追加 GUID，避免并行运行或同毫秒重复测试互相覆盖。
+- Benchmark 样片文件名追加 GUID，避免并行运行或同毫秒重复测试互相覆盖。（**V3.8.2 校正：该修复并未落到 Benchmark-Profile.ps1，目前输出名仍为时间戳；主脚本 runId 已带 GUID。**）
 
 
 | 严重度 | 问题 | 修复 |
@@ -24,11 +24,11 @@
 | High | BT.2020 primaries 单独不等同 HDR；简单按 BT.2020 跳过会误伤 SDR，忽略未知 transfer 又可能误压 HDR | PQ/HLG、Dolby Vision、HDR mastering/content-light side data 保护性跳过；BT.2020 + 明确 SDR transfer 允许通过；未知/缺失 transfer 记为 `SKIPPED_AMBIGUOUS_BT2020` |
 | High | 旧输出仅因 FFprobe 可读取就被当成成功，不能证明源文件/参数/输出结构匹配 | 旁置 JSON 清单校验源路径、大小、修改时间、编码设置、FFmpeg 版本、输出 codec/Profile、分辨率、pix_fmt、时长、音轨/字幕数和输出字节数；不匹配不会自动覆盖 |
 | High | `yuvj420p` full-range 输入可能被错误当作 limited range | 在 FFprobe 未给 `color_range` 时按 full range 处理；编码后核对 full-range 标记 |
-| Medium | 搜索根目录存在根级 `_logs` 时，旧检索逻辑会缩窄到该目录，漏掉 `Live/Movies/MMD` 的嵌套日志 | Search-Logs 保留用户指定根目录，递归检索所有下级 `_logs` |
+| Medium | 搜索根目录存在根级 `_logs` 时，旧检索逻辑会缩窄到该目录，漏掉 `Live/Movies/MMD` 的嵌套日志 | V3.8.2 已实装：保留调用方根目录，递归检索所有下级 `_logs` |
 | Medium | 空目录配合 `-ExitWithCode` 可能在设置全局状态后仍以进程码 0 返回 | 空批次显式 `exit 2` |
-| Medium | 并行启动时同毫秒时间戳可能产生日志/报告文件名碰撞 | 批次和 Benchmark runId 增加短 GUID 后缀 |
+| Medium | 并行启动时同毫秒时间戳可能产生日志/报告文件名碰撞 | 批次 runId 增加短 GUID 后缀（Benchmark sidecar 未落地，见 V3.8.2） |
 | Medium | AMF/FFmpeg 构建可能将 8-bit 4:2:0 输出报告为 NV12 或 planar 格式 | AMF 验证允许 `nv12` / `yuv420p` / `yuvj420p`，仍验证 Main、8-bit 4:2:0 和色彩范围；AMF 硬件路径尚待用户机器验证 |
-| Medium | VFR 素材按默认帧同步可能重复/丢帧；Benchmark 估速按平均帧率推算不准确 | 增加 `-fps_mode passthrough`；FPS 优先按 FFmpeg progress 的帧数/编码耗时计算 |
+| Medium | VFR 素材按默认帧同步可能重复/丢帧；Benchmark 估速按平均帧率推算不准确 | 主压制增加 `-fps_mode passthrough` 并按 progress 帧数计算 FPS；Benchmark 仍是平均帧率推算（见 V3.8.2） |
 | Medium | 旋转/色彩元数据缺失时，StrictMode 或 finally 可能遮蔽原始异常 | 初始化报告字段并通过安全字段读取函数处理可选元数据 |
 | Medium | 覆盖输出后保留旧清单可能让中断后的新输出错误匹配旧来源 | 发布新文件前删除旧清单；中断后无清单输出会被视为未跟踪文件 |
 | Medium | 显式给出的回归目录可能被脚本在成功后误删 | 自定义目录必须为空；只有额外指定 `-CleanupWorkDirectory` 才在成功后清理 |
@@ -116,3 +116,32 @@
 ### 保持不变的兼容性决策
 
 本热修复不修改编码命令、CRF、Preset、分辨率缩放或输出流结构，因此来源清单 `kitVersion` 继续为 `3.8`，不会让已验证 V3.8 输出仅因日志统计修复而失效，也不要求重新压制。
+
+## V3.8.2 — 代码与文档一致性校正
+
+对 61 项可验证断言逐项比对（AST 提取参数 + 实现比对 + 行为实测），明细见 `CONSISTENCY-AUDIT.md`。
+
+### 已修复（Search-Logs.ps1）
+
+- 新增 `-ResolutionClass` 过滤（SD/HD/FHD/QHD/UHD 五档）：Report 行读取 CSV 的 `ResolutionClass` 列，Event 行读取 JSONL 的 `resolutionClass` 字段；旧日志无该字段时不匹配。
+- 取消「根目录存在 `_logs` 就收窄到 `<root>\_logs`」的逻辑，保留调用方根目录；实测 `root\_logs` + `root\Live\_logs` 两组批次可同时检索到。
+- `-Status` 白名单更新为当前全部状态（`SKIPPED_HDR`、`SKIPPED_AMBIGUOUS_BT2020`、`SKIPPED_UNSUPPORTED_FORMAT`、`SKIPPED_AMF_10BIT`、`SKIPPED_STALE_EXISTING`、`SKIPPED_UNTRACKED_EXISTING`、`SKIPPED_LOCKED` 等），旧 `SKIPPED_HDR_OR_10BIT` 仍保留兼容。
+- `-FailuresOnly` 与主脚本“失败/需处理”口径统一：FAILED、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING；CSV 行级别同步标为 ERROR。
+- 实测：根目录+嵌套两批次检索 2/2、`-ResolutionClass FHD_1080P_CLASS` 精确命中、`-Status SKIPPED_STALE_EXISTING` 可检索、`-FailuresOnly` 覆盖 stale、非法类名按预期报错。
+
+### 文档回写（暂不补代码）
+
+以下声明与 `Benchmark-Profile.ps1` 现状不符，本次按现状修正文档，代码维持原样：
+
+- 10-bit SDR 样片支持：README §2 改为“仅接受 SDR 8-bit 4:2:0”。
+- 基准报告字段：README 改为实际列出的 InputFile/Profile/CRF/EncodeFPS/RealTimeFactor/体积/码率/压缩比。
+- 样片输出名与 runId 的 GUID：仍未实现，相关声明已标注。
+- 隔行拒绝、limited/full range 保留、`-fps_mode passthrough`、输出 Profile/pix_fmt/range 校验、测量后完整解码复核：仍未实现。
+- FPS 仍为 `时长 × avg_frame_rate / 耗时`。
+
+### 其他文档校正
+
+- README 日志结构示例补上 runId 的 `-{8位GUID}` 后缀。
+- README 补默认输出目录：省略 `-OutputPath` 时为输入路径上一级的 `encoded`。
+- `profiles.json` 的 `code_review.version` 对齐到 `3.8.2`（`kit_version` 仍为 sidecar 版本 `3.8`）。
+

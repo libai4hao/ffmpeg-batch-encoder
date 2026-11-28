@@ -1,4 +1,5 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.8.1
+Package version: 3.8.2
 Sidecar manifest kitVersion: 3.8 (unchanged; compatible with existing verified V3.8 outputs)
-Hotfix: empty-collection summary aggregation, resumed-output metrics, adaptive byte units, anamorphic display dimensions, BT.2020 SDR environment warning.
+Consistency (V3.8.2): Search-Logs -ResolutionClass filter, root-preserving recursive log search, current SKIPPED_* status whitelist, FailuresOnly parity with the main script; Benchmark documentation corrected to its actual SDR 8-bit-only behavior. Encoding parameters unchanged.
+Hotfix (V3.8.1): empty-collection summary aggregation, resumed-output metrics, adaptive byte units, anamorphic display dimensions, BT.2020 SDR environment warning.

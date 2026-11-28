@@ -101,3 +101,22 @@
 2. Benchmark：runId/输出名加 GUID、放开 10-bit SDR、补隔行拒绝/色彩范围/passthrough/输出校验/解码复核、CSV 增加分辨率类别与位深、FPS 改用 progress 帧数。
 
 建议先做 B 的 1（Search-Logs 三处是用户天天用的检索入口，且 CSV 已有字段），再视需要补 Benchmark；文档侧同步按 A 校准无法立刻实现的部分。
+
+## 四、处理结果（V3.8.2）
+
+| 编号 | 处理方式 | 说明 |
+|---|---|---|
+| P1-1 | 已修代码 | Search-Logs 新增 `-ResolutionClass`，Report 读 CSV 列、Event 读 JSONL 字段 |
+| P1-2 | 已修代码 | 不再收窄根目录，实测根级 + 嵌套两批次检索 2/2 |
+| P1-3 | 已修代码 | Status 白名单更新为当前 13 个状态 + 旧状态兼容 |
+| P1-4 | 文档回写 | Benchmark 仍未加 GUID，CHANGELOG/CODE-REVIEW 已标注 |
+| P1-5 | 文档回写 | README §2 改为「仅接受 SDR 8-bit 4:2:0」 |
+| P1-6 | 文档回写 | CHANGELOG V3.6 该句已标注 Benchmark 侧未实现 |
+| P2-7 | 文档回写 | README 基准报告字段改为实际列表 |
+| P2-8 | 文档回写 | 标注 Benchmark 仍用平均帧率推算 |
+| P2-9 | 已修文档 | README 日志示例补 `-{8位GUID}` |
+| P2-10 | 已修文档 | README §4 补默认 `encoded` 输出目录 |
+| P2-11 | 已修文档 | profiles.json `code_review.version` → 3.8.2 |
+| P3-12 | 已修代码 | Test-Environment 将 HDR 与 BT.2020 unknown 拆成两条提示 |
+
+另：`-FailuresOnly` 已与主脚本失败口径统一（含 stale/untracked/invalid 既有输出），CSV 行级别同步标为 ERROR；`VERSION.txt`、`CHANGELOG`、`CODE-REVIEW`、`CONSISTENCY-AUDIT` 均已同步到 3.8.2。编码参数、输出流结构与 sidecar `kitVersion=3.8` 未变，不需要重压已验证输出。

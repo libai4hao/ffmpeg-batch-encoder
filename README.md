@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.8.1
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.8.2
 
 要求 Windows PowerShell 5.1 或 PowerShell 7；脚本均使用 UTF-8 BOM，避免 Windows PowerShell 5.1 中文乱码。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
 
@@ -71,7 +71,7 @@ CRF 是恒定质量目标，不是固定码率或固定压缩比。输出体积�
 .\Benchmark-Profile.ps1 -InputFile "D:\Videos\sample.mp4" -Profile all -Encoder x265 -Start "00:05:00" -SampleSeconds 180
 ```
 
-如果样片不足 8 分钟，把 `-Start` 改为 `00:00:00`。基准报告记录源分辨率类别、位深、EncodeFPS、RealTimeFactor、每小时源视频预计耗时、测试片段体积和码率；支持 SDR 8-bit/10-bit 4:2:0，HDR 仍跳过。若 FFprobe 未提供源视频流码率，则不会伪造压缩比。用同一片段比较，才能比较不同 profile 的耗时。
+如果样片不足 8 分钟，把 `-Start` 改为 `00:00:00`。基准报告记录样片路径、Profile/CRF/Preset/Encoder、EncodeFPS、RealTimeFactor、每小时源视频预计耗时、测试片段体积、总码率和压缩比。**基准脚本目前只接受 SDR 8-bit 4:2:0 样片**：10-bit SDR、PQ/HLG、BT.2020 primaries 或带 HDR side data 的样片会被直接拒绝；10-bit SDR 的实际速度请用主脚本 `Compress-Video.ps1` 的 Main10 路径实测。若 FFprobe 未提供源视频流码率，则不会伪造压缩比。用同一片段比较，才能比较不同 profile 的耗时。
 
 AMF 快速模式基准：
 
@@ -116,6 +116,8 @@ ffmpeg -hide_banner -h encoder=hevc_amf
 测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、完整解码和第二次运行清单匹配。测试只验证当前 Windows/FFmpeg 环境，不代表 RX 6650 XT AMF 实机已经通过。
 
 ## 4. 批量压制
+
+省略 `-OutputPath` 时默认输出到输入路径上一级的 `encoded` 目录；输入是磁盘根目录时必须显式指定，且输出目录不能等于输入目录、也不能是输入目录的父目录。
 
 ### 实拍
 
@@ -262,11 +264,11 @@ D:\Encoded\Movies\
 ├── title.mkv.mp4
 ├── title.mkv.mp4.ffmpeg-batch.json   # 输出来源/设置清单，用于安全断点跳过
 └── _logs\
-    ├── batch-YYYYMMDD-HHMMSS-fff.log          # 人类可读主日志
-    ├── events-YYYYMMDD-HHMMSS-fff.jsonl       # 结构化事件/进度日志
-    ├── report-YYYYMMDD-HHMMSS-fff.csv         # 每个文件完成后立即检查点保存
-    ├── summary-YYYYMMDD-HHMMSS-fff.json       # 批次总览
-    └── ffmpeg-YYYYMMDD-HHMMSS-fff\           # 每个输入文件独立 stderr 日志
+    ├── batch-YYYYMMDD-HHMMSS-fff-{8位GUID}.log          # 人类可读主日志
+    ├── events-YYYYMMDD-HHMMSS-fff-{8位GUID}.jsonl       # 结构化事件/进度日志
+    ├── report-YYYYMMDD-HHMMSS-fff-{8位GUID}.csv         # 每个文件完成后立即检查点保存
+    ├── summary-YYYYMMDD-HHMMSS-fff-{8位GUID}.json       # 批次总览
+    └── ffmpeg-YYYYMMDD-HHMMSS-fff-{8位GUID}\           # 每个输入文件独立 stderr 日志
         ├── 00001_title.ffmpeg.log
         └── 00002_clip.ffmpeg.log
 ```
@@ -319,7 +321,14 @@ D:\Encoded\Movies\
 .\Search-Logs.ps1 -Root "D:\Encoded" -FailuresOnly -ExportCsv "D:\Encoded\failed-items.csv"
 ```
 
-检索根目录会递归扫描其所有下级 `_logs`，例如 `D:\Encoded` 同时包含 `Live\_logs`、`Movies\_logs` 和 `MMD\_logs` 时不会漏掉任何一类。支持 `-Keyword`、`-Source`、`-Level INFO/WARN/ERROR/DEBUG`、`-Status`、`-Profile`、`-ResolutionClass`（SD_BELOW_720P/HD_720P_CLASS/FHD_1080P_CLASS/QHD_1440P_CLASS/UHD_4K_PLUS_CLASS）、`-RecordType`、`-Since`、`-Until`、`-Last`、`-FailuresOnly`、`-IncludeFFmpegLogs` 和 `-ExportCsv`。JSONL 事件和 CSV 文件报告会以不同 `RecordType` 展示；旧版本没有 JSONL 的批次会回退检索旧 `.log`。
+检索保留你指定的根目录并递归扫描其所有下级 `_logs`，例如 `D:\Encoded` 同时包含根级 `_logs`、`Live\_logs`、`Movies\_logs` 和 `MMD\_logs` 时不会漏掉任何一类。支持的过滤参数：
+
+- `-Keyword`、`-Source`、`-Level INFO/WARN/ERROR/DEBUG`、`-Profile live/movie/mmd`、`-Since`/`-Until`、`-Last`（0 表示不限）、`-FailuresOnly`、`-IncludeFFmpegLogs`、`-ExportCsv`
+- `-ResolutionClass`：SD_BELOW_720P / HD_720P_CLASS / FHD_1080P_CLASS / QHD_1440P_CLASS / UHD_4K_PLUS_CLASS；Report 读取 CSV 的 `ResolutionClass` 列，Event 读取 JSONL 的 `resolutionClass`，旧日志没有该字段时匹配不到
+- `-Status`：SUCCESS、FAILED、SKIPPED_EXISTS、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING、SKIPPED_HDR、SKIPPED_AMBIGUOUS_BT2020、SKIPPED_UNSUPPORTED_FORMAT、SKIPPED_AMF_10BIT、SKIPPED_INTERLACED、SKIPPED_EXISTING_HEVC、SKIPPED_LOCKED（旧日志的 SKIPPED_HDR_OR_10BIT 仍可检索）
+- `-RecordType`：Event（JSONL 事件）、Report（CSV 逐文件报告）、TextLog（无 JSONL 的旧主日志）、FFmpegDiagnostic、MalformedEvent
+
+`-FailuresOnly` 与主脚本的“失败/需处理”口径一致：FAILED、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING 都会命中。JSONL 事件和 CSV 文件报告会以不同 `RecordType` 展示；旧版本没有 JSONL 的批次会回退检索旧 `.log`。
 
 ### 失败恢复
 
