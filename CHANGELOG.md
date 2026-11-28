@@ -1,5 +1,16 @@
 ﻿# Changelog
 
+## V3.8.6 — Benchmark 与正式脚本一致性、校验阈值和回归可靠性
+
+- **输出时长校验收紧**：正式脚本不再对所有素材固定允许至少 2 秒或 1% 偏差；改为按源帧时长和片长计算，已知 FPS 时以 20 ms 为时间戳舍入下限、未知 FPS 时回退 100 ms，最高 2 秒，减少短片多帧截断仍被标为成功的风险。
+- **Benchmark 旋转/SAR 对齐**：按主脚本读取 FFprobe display-matrix rotation，90°/270° 交换显示宽高并反向换算 SAR；Benchmark 限高时的目标尺寸因此与正式批处理一致。
+- **Benchmark 输入保护**：只接受 `yuv420p`/`yuvj420p`/`nv12` SDR 8-bit 4:2:0；拒绝 4:2:2、4:4:4、10-bit、高位深、PQ/HLG、HDR mastering/content-light side data、Dolby Vision，以及 BT.2020 transfer 不明确的样片。明确的 BT.2020 SDR 保持可测。
+- **Benchmark 色彩标签对齐**：x265 参数与输出 range/primaries/transfer/matrix 标签按正式脚本白名单传递；`yuvj420p` 缺少 range 标签时按 full-range `pc` 处理。
+- **Benchmark 实际时长和 FPS**：起点后剩余时长小于请求样片长度时，`-t` 自动按剩余时长截取，进度/ETA 使用实际时长；`EncodeFPS` 优先按 FFmpeg progress 最终 frame 计数计算，回退算法只用于未提供 frame 字段的情况。CSV 新增 RunId、旋转、样片请求/实际时长、FramesEncoded。
+- **Benchmark 可靠性**：校验 `MaxHeight` 与正式脚本使用相同枚举，拒绝负起点；日志/输出文件名使用时间戳 + GUID，降低并发重名；进程被中断或读取进度异常时终止 FFmpeg 子进程。
+- **回归脚本保护**：`Test-Filename-Punctuation.ps1` 失败时保留现场，不再反向删除失败证据；新增 MTS/MPEG/3GP 文件名覆盖。新增 `Test-Benchmark-Profile.ps1` 覆盖旋转限高、短样片时长、FPS 计数和非 4:2:0 拒绝。
+- **编码策略不变**：未擅自调整 x265 CRF、preset、AQ/psy-rd、线程数、AMF QP、音频策略及 sidecar `kitVersion=3.8`；既有 V3.8 清单兼容规则不变。
+
 ## V3.8.5 — 中文标点文件名/目录名与路径兼容修复
 
 - **全角标点被当作扩展名分隔符**：Windows/.NET 只把 ASCII `.` 当扩展名分隔符。中文输入法常用全角 `。`/`．`/`，` 等直接接 `mp4`（例如 `测试，视频。mp4`），`FileInfo.Extension` 为空，旧版 `Get-VideoFiles` 会直接过滤掉；单独指定该文件时又会生成 `原名.mp4..mp4` 的怪异输出名。现在统一用 `Get-VideoNameInfo` 识别“已知视频后缀 + 任意非 ASCII 标点/符号”结尾，扫描、基名、源扩展名三处共用同一结果。

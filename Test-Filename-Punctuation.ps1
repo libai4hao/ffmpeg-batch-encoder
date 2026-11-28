@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [string]$WorkDirectory = (Join-Path $env:TEMP ("ffmpeg-batch-punctuation-" + (Get-Date -Format "yyyyMMdd-HHmmss-fff"))),
-    [switch]$KeepWorkDirectory
+    [switch]$KeepWorkDirectory,
+    [switch]$CleanupWorkDirectory
 )
 
 Set-StrictMode -Version Latest
@@ -25,6 +26,7 @@ $nestedDir = Join-Path $sourceDir "子[目录] 空格，中文"
 [void][IO.Directory]::CreateDirectory($outputDir)
 [void][IO.Directory]::CreateDirectory($nestedDir)
 $testSucceeded = $false
+$workDirectoryWasExplicit = $PSBoundParameters.ContainsKey("WorkDirectory")
 
 try {
     $base = Join-Path $WorkDirectory "base.mp4"
@@ -40,7 +42,10 @@ try {
         "测试：片段；二！.mp4",
         "测试（一）、二【三】.mp4",
         "测试[方括号].mp4",
-        "测试 空格 mp4"
+        "测试 空格 mp4",
+        "旧格式.mts",
+        "MPEG 示例.mpeg",
+        "3GPP 样例.3gp"
     )
     foreach ($name in $names) {
         Copy-Item -LiteralPath $base -Destination (Join-Path $sourceDir $name)
@@ -57,7 +62,7 @@ try {
     & $compress -InputPath $sourceDir -OutputPath $outputDir -Recursive -Overwrite -Profile movie -Preset ultrafast -X265Pools 1 -X265FrameThreads 1 -NoProgress
     if ($global:FFmpegBatchExitCode -ne 0) { throw "覆盖批次返回非零退出码：$global:FFmpegBatchExitCode" }
 
-    Write-Host "[2/3] 检查 CSV 中 8 个文件全部进入处理……"
+    Write-Host "[2/3] 检查 CSV 中 11 个文件全部进入处理……"
     $reports = @(Get-ChildItem -LiteralPath (Join-Path $outputDir "_logs") -Filter "report-*.csv" -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
     if ($reports.Count -eq 0) { throw "未生成 CSV 报告" }
     $rows = @(Import-Csv -LiteralPath $reports[0].FullName)
@@ -77,7 +82,10 @@ try {
         "测试：片段；二！.hevc.mp4",
         "测试（一）、二【三】.hevc.mp4",
         "测试[方括号].hevc.mp4",
-        "测试 空格.hevc.mp4"
+        "测试 空格.hevc.mp4",
+        "旧格式.mts.mp4",
+        "MPEG 示例.mpeg.mp4",
+        "3GPP 样例.3gp.mp4"
     )
     foreach ($name in $expectedOutputs) {
         $path = Join-Path $outputDir $name
@@ -92,9 +100,14 @@ try {
     Write-Host "中文标点文件名/目录名测试通过：$($allNames.Count)/$($allNames.Count) 成功。"
 }
 finally {
-    if (-not $testSucceeded -or -not $KeepWorkDirectory) {
+    # Never delete failure evidence. A caller-provided directory is only cleaned when
+    # -CleanupWorkDirectory is explicitly supplied, matching Test-Regression.ps1.
+    $mayCleanup = (-not $workDirectoryWasExplicit) -or [bool]$CleanupWorkDirectory
+    if ($testSucceeded -and -not $KeepWorkDirectory -and $mayCleanup) {
         if (Test-Path -LiteralPath $WorkDirectory) { Remove-Item -LiteralPath $WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue }
-    } elseif ($testSucceeded) {
+    } elseif (-not $testSucceeded) {
+        Write-Host "失败现场已保留：$WorkDirectory" -ForegroundColor Yellow
+    } else {
         Write-Host "测试目录保留：$WorkDirectory"
     }
 }

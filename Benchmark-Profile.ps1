@@ -23,10 +23,11 @@ try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
 $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 $ffprobe = (Get-Command ffprobe -ErrorAction Stop).Source
 if (-not (Test-Path -LiteralPath $InputFile -PathType Leaf)) { throw "样片不存在：$InputFile" }
+if ($MaxHeight -notin @(0,720,1080,1440,2160)) { throw "MaxHeight 仅允许 0、720、1080、1440、2160。" }
 [void][IO.Directory]::CreateDirectory($OutputDirectory)
 $OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).Path
 $InputFile = (Resolve-Path -LiteralPath $InputFile).Path
-$runId = Get-Date -Format "yyyyMMdd-HHmmss-fff"
+$runId = (Get-Date -Format "yyyyMMdd-HHmmss-fff") + "-" + [guid]::NewGuid().ToString("N").Substring(0,8)
 $logFile = Join-Path $OutputDirectory "benchmark-$runId.log"
 $eventsFile = Join-Path $OutputDirectory "benchmark-events-$runId.jsonl"
 $csvFile = Join-Path $OutputDirectory "benchmark-report-$runId.csv"
@@ -133,34 +134,73 @@ if (-not [string]::IsNullOrWhiteSpace($videoBitrateText)) {
     $sourceBitrateMbps = [math]::Round(([double](Get-Field (Get-Field $raw "format") "bit_rate")/1000000),3)
     $sourceBitrateBasis = "container_total_fallback"
 }
-if (($pix -match '(10|12|14|16)(le|be)?$') -or ($transfer -in @("smpte2084","arib-std-b67")) -or ($primaries -eq "bt2020" -and $transfer -notin @("bt709","smpte170m","bt470m","bt470bg"))) {
-    throw "样片疑似 HDR/高位深。该基准脚本不做 HDR 处理，请换 SDR 8-bit 样片（BT.2020 primaries + SDR transfer 可以接受）。"
+$sourceColorSpace = [string](Get-Field $v[0] "color_space" "")
+$sourceColorRange = [string](Get-Field $v[0] "color_range" "")
+$codecTag = [string](Get-Field $v[0] "codec_tag_string" "")
+$sourceProfile = [string](Get-Field $v[0] "profile" "")
+$sideData = Get-Field $v[0] "side_data_list" @()
+$sideDataText = if ($sideData) { $sideData | ConvertTo-Json -Compress -Depth 5 } else { "" }
+$isDolbyVision = ($codecTag -in @("dvhe","dvh1")) -or ($sourceProfile -match "(?i)dolby vision|dovi") -or ($sideDataText -match "(?i)DOVI|Dolby Vision|dovi configuration")
+$hasHdrSideData = $sideDataText -match "(?i)mastering display metadata|content light level metadata"
+$knownSdrTransfers = @("bt709","bt470m","bt470bg","smpte170m","smpte240m","gamma22","gamma28","linear","iec61966-2-1","iec61966-2-4","bt1361e","bt2020-10","bt2020-12")
+if ($pix -notin @("yuv420p","yuvj420p","nv12")) {
+    throw "Benchmark 只接受 SDR 8-bit 4:2:0（yuv420p/yuvj420p/nv12）；当前 pix_fmt=$pix。"
+}
+if (($transfer -in @("smpte2084","arib-std-b67")) -or $hasHdrSideData -or $isDolbyVision) {
+    throw "样片疑似 HDR/Dolby Vision；该基准脚本不做 HDR 测试，请换 SDR 8-bit 4:2:0 样片。"
+}
+if ($primaries -eq "bt2020" -and $transfer -notin $knownSdrTransfers) {
+    throw "BT.2020 primaries 缺少可确认的 SDR transfer（当前 transfer=$transfer）；为避免把 HDR/未知色彩误作 SDR，拒绝测速。"
 }
 
 $duration = [double](Convert-ToInvariantDouble (Get-Field (Get-Field $raw "format") "duration" ""))
 $startExplicit = $PSBoundParameters.ContainsKey("Start")
 $startSeconds = 0.0
 try { $startSeconds = [TimeSpan]::Parse($Start,[Globalization.CultureInfo]::InvariantCulture).TotalSeconds } catch { throw "Start 时间格式无效：$Start（应类似 00:05:00）" }
+if ($startSeconds -lt 0) { throw "Start 不允许为负数：$Start" }
 if ($duration -gt 0) {
-    if (-not $startExplicit -and ($startSeconds + $SampleSeconds) -gt $duration) {
-        # Default 00:05:00 would produce an empty sample for short clips; fall back to the start.
+    if (-not $startExplicit -and ($startSeconds -ge $duration -or ($startSeconds + $SampleSeconds) -gt $duration)) {
+        # Default 00:05:00 would produce an empty/short sample for short clips; fall back to the start.
         $Start = "00:00:00"; $startSeconds = 0.0
-        Write-BenchLog "样片时长不足，自动把 -Start 改为 00:00:00（原默认 00:05:00 会截不到画面）" "INFO" "benchmark-start-adjusted" @{ durationSeconds=$duration; sampleSeconds=$SampleSeconds }
+        Write-BenchLog "样片时长不足，自动把 -Start 改为 00:00:00（默认起点无法提供完整样片）" "INFO" "benchmark-start-adjusted" @{ durationSeconds=$duration; sampleSeconds=$SampleSeconds }
     } elseif ($startExplicit -and $startSeconds -ge $duration) {
         throw "Start=$Start 超出样片时长（$([math]::Round($duration,1)) 秒）；请改用 00:00:00 或更小的起点。"
     }
 }
+$effectiveSampleSeconds = if ($duration -gt 0) { [math]::Min([double]$SampleSeconds, [math]::Max(0.0, $duration - $startSeconds)) } else { [double]$SampleSeconds }
+if ($effectiveSampleSeconds -le 0) { throw "无法从 Start=$Start 截取有效样片；输入时长=$duration 秒。" }
+$sampleDurationArg = $effectiveSampleSeconds.ToString("0.###",[Globalization.CultureInfo]::InvariantCulture)
 
 # Match Compress-Video's display-geometry logic (SAR + MaxHeight cap), so benchmark timing
 # reflects the same scaled frame size as the night batch.
 $srcWidth = [int](Convert-ToInvariantDouble (Get-Field $v[0] "width" 0))
 $srcHeight = [int](Convert-ToInvariantDouble (Get-Field $v[0] "height" 0))
+if ($srcWidth -le 0 -or $srcHeight -le 0) { throw "FFprobe 返回的源分辨率无效：${srcWidth}x${srcHeight}" }
 $sar = 1.0
 $sampleAspectRatio = [string](Get-Field $v[0] "sample_aspect_ratio" "1:1")
 if ($sampleAspectRatio -match '^(\d+):(\d+)$' -and [double]$Matches[2] -gt 0) { $sar = [double]$Matches[1] / [double]$Matches[2] }
-$displayAspect = if ($srcHeight -gt 0) { ($srcWidth * $sar) / $srcHeight } else { 1.0 }
+# Keep geometry in lockstep with Compress-Video: FFmpeg autorotates 90/270-degree sources,
+# so swap coded axes and invert SAR before calculating display aspect and scale dimensions.
+$rotation = 0.0
+foreach ($entry in @($sideData)) {
+    $sideRotation = Get-Field $entry "rotation"
+    if ($null -ne $sideRotation) { [void][double]::TryParse([string]$sideRotation,[Globalization.NumberStyles]::Any,[Globalization.CultureInfo]::InvariantCulture,[ref]$rotation) }
+}
+$rotateTag = Get-Field (Get-Field $v[0] "tags") "rotate"
+if ($rotation -eq 0 -and $null -ne $rotateTag) { [void][double]::TryParse([string]$rotateTag,[Globalization.NumberStyles]::Any,[Globalization.CultureInfo]::InvariantCulture,[ref]$rotation) }
+$displayWidth = $srcWidth
 $displayHeight = $srcHeight
-$displayWidth = if ($displayHeight -gt 0) { [int][math]::Round($displayHeight * $displayAspect, [MidpointRounding]::AwayFromZero) } else { $srcWidth }
+$displaySar = $sar
+$rotationNorm = [math]::Abs($rotation) % 360
+if ([math]::Abs($rotationNorm - 90) -lt 1 -or [math]::Abs($rotationNorm - 270) -lt 1) {
+    $displayWidth = $srcHeight
+    $displayHeight = $srcWidth
+    $displaySar = if ($sar -gt 0) { 1.0 / $sar } else { 1.0 }
+}
+$displayAspect = if ($displayHeight -gt 0) { ($displayWidth * $displaySar) / $displayHeight } else { 1.0 }
+if ($displayHeight -gt 0 -and $displayAspect -gt 0) {
+    $displayWidth = [int][math]::Round($displayHeight * $displayAspect,[MidpointRounding]::AwayFromZero)
+}
 $scaleFilter = ""
 if ($MaxHeight -gt 0 -and $displayHeight -gt $MaxHeight) {
     $displayHeight = $MaxHeight
@@ -181,16 +221,31 @@ $testProfiles = if ($Profile -eq "all") { @("live","movie","mmd") } else { @($Pr
 
 foreach ($name in $testProfiles) {
     $crf = [int]$profiles[$name].CRF
-    $suffix = Get-Date -Format "yyyyMMdd-HHmmss-fff"
+    $suffix = $runId
     $out = Join-Path $OutputDirectory ("bench-{0}-{1}-{2}.mp4" -f $name,$Encoder,$suffix)
     $stderrLog = Join-Path $OutputDirectory ("bench-{0}-{1}-{2}.ffmpeg.log" -f $name,$Encoder,$suffix)
     $ffArgs = New-Object System.Collections.Generic.List[string]
-    foreach ($a in @("-hide_banner","-nostdin","-y","-ss",$Start,"-i",$InputFile,"-t",[string]$SampleSeconds,"-map","0:$([int](Get-Field $v[0] "index" 0))","-an","-sn","-dn")) { $ffArgs.Add([string]$a) }
+    foreach ($a in @("-hide_banner","-nostdin","-y","-ss",$Start,"-i",$InputFile,"-t",$sampleDurationArg,"-map","0:$([int](Get-Field $v[0] "index" 0))","-an","-sn","-dn")) { $ffArgs.Add([string]$a) }
     if ($Encoder -eq "x265") {
-        foreach ($a in @("-c:v","libx265","-preset",$Preset,"-crf",[string]$crf,"-pix_fmt","yuv420p","-profile:v","main","-tag:v","hvc1","-x265-params",("pools=${X265Pools}:frame-threads=${X265FrameThreads}:" + [string]$profiles[$name].X265))) { $ffArgs.Add([string]$a) }
+        $x265Params = "pools=${X265Pools}:frame-threads=${X265FrameThreads}:" + [string]$profiles[$name].X265
+        $allowedPrimaries = @("bt709","bt470m","bt470bg","smpte170m","smpte240m","film","bt2020","smpte428","smpte431","smpte432","jedec-p22")
+        $allowedTransfers = @("bt709","bt470m","bt470bg","smpte170m","smpte240m","linear","log100","log316","iec61966-2-4","bt1361e","iec61966-2-1","bt2020-10","bt2020-12","smpte2084","smpte428","arib-std-b67")
+        $allowedMatrices = @("gbr","bt709","fcc","bt470bg","smpte170m","smpte240m","ycgco","bt2020nc","bt2020c","smpte2085","chroma-derived-nc","chroma-derived-c","ictcp")
+        if ($primaries -in $allowedPrimaries) { $x265Params += ":colorprim=$primaries" }
+        if ($transfer -in $allowedTransfers) { $x265Params += ":transfer=$transfer" }
+        if ($sourceColorSpace -in $allowedMatrices) { $x265Params += ":colormatrix=$sourceColorSpace" }
+        foreach ($a in @("-c:v","libx265","-preset",$Preset,"-crf",[string]$crf,"-pix_fmt","yuv420p","-profile:v","main","-tag:v","hvc1","-x265-params",$x265Params)) { $ffArgs.Add([string]$a) }
     } else {
         foreach ($a in @("-c:v","hevc_amf","-usage","transcoding","-quality","quality","-rc","cqp","-qp_i",[string][math]::Min(51,$crf),"-qp_p",[string][math]::Min(51,($crf+2)),"-pix_fmt","nv12","-profile:v","main","-tag:v","hvc1")) { $ffArgs.Add([string]$a) }
     }
+    if ($sourceColorRange -in @("tv","pc")) {
+        $ffArgs.Add("-color_range"); $ffArgs.Add($sourceColorRange)
+    } elseif ($pix -eq "yuvj420p") {
+        $ffArgs.Add("-color_range"); $ffArgs.Add("pc")
+    }
+    if ($primaries -and $primaries -ne "unknown") { $ffArgs.Add("-color_primaries"); $ffArgs.Add($primaries) }
+    if ($transfer -and $transfer -ne "unknown") { $ffArgs.Add("-color_trc"); $ffArgs.Add($transfer) }
+    if ($sourceColorSpace -and $sourceColorSpace -ne "unknown") { $ffArgs.Add("-colorspace"); $ffArgs.Add($sourceColorSpace) }
     if ($scaleFilter) { $ffArgs.Add("-vf"); $ffArgs.Add($scaleFilter) }
     foreach ($a in @("-movflags","+faststart","-stats_period",[string]$ProgressRefreshSeconds,"-progress","pipe:1","-nostats",$out)) { $ffArgs.Add([string]$a) }
 
@@ -210,43 +265,63 @@ foreach ($name in $testProfiles) {
     try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch {}
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $psi
-    if (-not $process.Start()) { throw "无法启动 FFmpeg 基准进程" }
-    $stderrTask = $process.StandardError.ReadToEndAsync()
-    while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
-        $line = [string]$line
-        if ($line -match '^([^=]+)=(.*)$') {
-            $lastState[$Matches[1]] = $Matches[2]
-            if ($Matches[1] -eq "progress") {
-                $outTime = 0.0
-                if ($lastState.ContainsKey("out_time_us")) {
-                    $microseconds = 0.0
-                    if ([double]::TryParse([string]$lastState["out_time_us"],[Globalization.NumberStyles]::Any,[Globalization.CultureInfo]::InvariantCulture,[ref]$microseconds)) { $outTime = $microseconds/1000000.0 }
-                }
-                $percent = [math]::Min(99.9,[math]::Max(0,($outTime/[double]$SampleSeconds)*100))
-                $speed = 0.0
-                if ($lastState.ContainsKey("speed")) {
-                    $speedText = ([string]$lastState["speed"]).TrimEnd('x')
-                    [void][double]::TryParse($speedText,[Globalization.NumberStyles]::Any,[Globalization.CultureInfo]::InvariantCulture,[ref]$speed)
-                }
-                if (-not $NoProgress) {
-                    $fpsNow = if ($lastState.ContainsKey("fps")) { [string]$lastState["fps"] } else { "?" }
-                    $bitrateNow = if ($lastState.ContainsKey("bitrate")) { [string]$lastState["bitrate"] } else { "?" }
-                    $eta = if ($speed -gt 0) { [math]::Max(0,($SampleSeconds-$outTime)/$speed) } else { -1 }
-                    Write-Progress -Id 20 -Activity "FFmpeg 基准测试" -Status ("{0} | {1}% | {2}/{3} | FPS {4} | speed {5:N2}x | bitrate {6} | ETA {7}" -f $name,[math]::Round($percent,1),(Format-Clock $outTime),(Format-Clock $SampleSeconds),$fpsNow,$speed,$bitrateNow,(Format-Clock $eta)) -PercentComplete $percent
-                }
-                if ($lastLog.Elapsed.TotalSeconds -ge 30) {
-                    Write-BenchLog "基准进度：$name | $([math]::Round($percent,1))% | out=$([math]::Round($outTime,1))s | speed=$speed" "DEBUG" "benchmark-progress" @{ profile=$name; percent=[math]::Round($percent,1); outTimeSeconds=[math]::Round($outTime,2); speed=$speed }
-                    $lastLog.Restart()
+    $processStarted = $false
+    $exitCode = -1
+    $stderr = ""
+    $stderrTask = $null
+    try {
+        if (-not $process.Start()) { throw "无法启动 FFmpeg 基准进程" }
+        $processStarted = $true
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
+            $line = [string]$line
+            if ($line -match '^([^=]+)=(.*)$') {
+                $lastState[$Matches[1]] = $Matches[2]
+                if ($Matches[1] -eq "progress") {
+                    $outTime = 0.0
+                    if ($lastState.ContainsKey("out_time_us")) {
+                        $microseconds = 0.0
+                        if ([double]::TryParse([string]$lastState["out_time_us"],[Globalization.NumberStyles]::Any,[Globalization.CultureInfo]::InvariantCulture,[ref]$microseconds)) { $outTime = $microseconds/1000000.0 }
+                    }
+                    $percent = [math]::Min(99.9,[math]::Max(0,($outTime/[double]$effectiveSampleSeconds)*100))
+                    $speed = 0.0
+                    if ($lastState.ContainsKey("speed")) {
+                        $speedText = ([string]$lastState["speed"]).TrimEnd('x')
+                        [void][double]::TryParse($speedText,[Globalization.NumberStyles]::Any,[Globalization.CultureInfo]::InvariantCulture,[ref]$speed)
+                    }
+                    if (-not $NoProgress) {
+                        $fpsNow = if ($lastState.ContainsKey("fps")) { [string]$lastState["fps"] } else { "?" }
+                        $bitrateNow = if ($lastState.ContainsKey("bitrate")) { [string]$lastState["bitrate"] } else { "?" }
+                        $eta = if ($speed -gt 0) { [math]::Max(0,($effectiveSampleSeconds-$outTime)/$speed) } else { -1 }
+                        Write-Progress -Id 20 -Activity "FFmpeg 基准测试" -Status ("{0} | {1}% | {2}/{3} | FPS {4} | speed {5:N2}x | bitrate {6} | ETA {7}" -f $name,[math]::Round($percent,1),(Format-Clock $outTime),(Format-Clock $effectiveSampleSeconds),$fpsNow,$speed,$bitrateNow,(Format-Clock $eta)) -PercentComplete $percent
+                    }
+                    if ($lastLog.Elapsed.TotalSeconds -ge 30) {
+                        Write-BenchLog "基准进度：$name | $([math]::Round($percent,1))% | out=$([math]::Round($outTime,1))s | speed=$speed" "DEBUG" "benchmark-progress" @{ profile=$name; percent=[math]::Round($percent,1); outTimeSeconds=[math]::Round($outTime,2); speed=$speed }
+                        $lastLog.Restart()
+                    }
                 }
             }
         }
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        $process.WaitForExit()
+        $exitCode = $process.ExitCode
+    } finally {
+        # Do not leave a child FFmpeg process running when Ctrl+C or a read/log error aborts the benchmark.
+        if ($processStarted -and -not $process.HasExited) {
+            try { $process.Kill($true) } catch { try { $process.Kill() } catch {} }
+            try { [void]$process.WaitForExit(5000) } catch {}
+        }
+        if ($null -ne $stderrTask -and [string]::IsNullOrEmpty($stderr)) {
+            try { $stderr = $stderrTask.GetAwaiter().GetResult() } catch {}
+        }
+        try {
+            if ($processStarted -and -not [string]::IsNullOrEmpty($stderr)) {
+                Add-Content -LiteralPath $stderrLog -Value $stderr -Encoding UTF8
+            }
+        } finally {
+            try { $process.Dispose() } finally { $sw.Stop() }
+        }
     }
-    $stderr = $stderrTask.GetAwaiter().GetResult()
-    $process.WaitForExit()
-    $exitCode = $process.ExitCode
-    if (-not [string]::IsNullOrEmpty($stderr)) { Add-Content -LiteralPath $stderrLog -Value $stderr -Encoding UTF8 }
-    $process.Dispose()
-    $sw.Stop()
     if (-not $NoProgress) { Write-Progress -Id 20 -Activity "FFmpeg 基准测试" -Completed }
     if ($exitCode -ne 0 -or -not (Test-Path -LiteralPath $out)) {
         $tail = if (Test-Path -LiteralPath $stderrLog) { (Get-Content -LiteralPath $stderrLog -Tail 25 -ErrorAction SilentlyContinue) -join " | " } else { "无 stderr 日志" }
@@ -263,7 +338,9 @@ foreach ($name in $testProfiles) {
     $outDurText = [string](Get-Field (Get-Field $outProbe "format") "duration" "")
     $outDur = if ([string]::IsNullOrWhiteSpace($outDurText)) { 0.0 } else { [double]::Parse($outDurText,[Globalization.CultureInfo]::InvariantCulture) }
     $rate = Convert-Fraction ([string](Get-Field $outVideoStream "avg_frame_rate" ""))
-    $fps = if ($sw.Elapsed.TotalSeconds -gt 0) { [math]::Round(($outDur*$rate)/$sw.Elapsed.TotalSeconds,2) } else { 0 }
+    $framesEncoded = 0L
+    if ($lastState.ContainsKey("frame")) { [void][long]::TryParse([string]$lastState["frame"],[Globalization.NumberStyles]::Integer,[Globalization.CultureInfo]::InvariantCulture,[ref]$framesEncoded) }
+    $fps = if ($sw.Elapsed.TotalSeconds -gt 0 -and $framesEncoded -gt 0) { [math]::Round($framesEncoded/$sw.Elapsed.TotalSeconds,2) } elseif ($sw.Elapsed.TotalSeconds -gt 0) { [math]::Round(($outDur*$rate)/$sw.Elapsed.TotalSeconds,2) } else { 0 }
     $factor = if ($sw.Elapsed.TotalSeconds -gt 0) { [math]::Round($outDur/$sw.Elapsed.TotalSeconds,3) } else { 0 }
     $outBytes = (Get-Item -LiteralPath $out).Length
     $sizeMB = [math]::Round($outBytes/1MB,2)
@@ -277,9 +354,9 @@ foreach ($name in $testProfiles) {
     $reductionPercent = if ($compressionRatio -gt 0) { [math]::Round((1-(1/$compressionRatio))*100,2) } else { 0 }
 
     $row = [pscustomobject]@{
-        CompletedAt=(Get-Date).ToString("o"); Profile=$name; Encoder=$Encoder; CRF=$crf; Preset=$Preset; MaxHeight=$MaxHeight; X265Pools=$X265Pools; X265FrameThreads=$X265FrameThreads; InputFile=$InputFile; SampleSeconds=$outDur
-        SourceWidth=$srcWidth; SourceHeight=$srcHeight; OutputWidth=$displayWidth; OutputHeight=$displayHeight; ScaleFilter=$scaleFilter
-        EncodeSeconds=[math]::Round($sw.Elapsed.TotalSeconds,2); EncodeFPS=$fps; RealTimeFactor=$factor
+        CompletedAt=(Get-Date).ToString("o"); RunId=$runId; Profile=$name; Encoder=$Encoder; CRF=$crf; Preset=$Preset; MaxHeight=$MaxHeight; X265Pools=$X265Pools; X265FrameThreads=$X265FrameThreads; InputFile=$InputFile; SampleSeconds=$outDur
+        SourceWidth=$srcWidth; SourceHeight=$srcHeight; OutputWidth=$displayWidth; OutputHeight=$displayHeight; RotationDegrees=$rotation; SampleStartSeconds=$startSeconds; SampleRequestedSeconds=$SampleSeconds; SampleEncodedSeconds=$effectiveSampleSeconds; ScaleFilter=$scaleFilter
+        FramesEncoded=$framesEncoded; EncodeSeconds=[math]::Round($sw.Elapsed.TotalSeconds,2); EncodeFPS=$fps; RealTimeFactor=$factor
         ProjectedMinutesPerSourceHour=$minsPerHour; SourceBitrateMbps=$sourceBitrateMbps; SourceBitrateBasis=$sourceBitrateBasis
         OutputMB=$sizeMB; OutputVideoBitrateMbps=$videoBitrate; OutputTotalBitrateMbps=$totalBitrate
         CompressionRatio=$compressionRatio; BitrateReductionPercent=$reductionPercent; RatioBasis=$ratioBasis

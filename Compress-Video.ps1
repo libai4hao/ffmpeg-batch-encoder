@@ -1,1246 +1,2495 @@
 ﻿#Requires -Version 7.0
+
 # Windows PowerShell 5.1 is not supported. Verified on 5.1: native stderr redirection
+
 # (2> / 2>>) under $ErrorActionPreference='Stop' turns any FFmpeg/FFprobe stderr line into
+
 # a terminating RemoteException and leaves the target log empty, which breaks ffprobe,
+
 # decode verification and the benchmark. See CODE-REVIEW.md.
 
+
+
 [CmdletBinding()]
+
 param(
+
     [Parameter(Mandatory=$true)][string]$InputPath,
+
     [string]$OutputPath = "",
+
     [ValidateSet("live","movie","mmd")][string]$Profile = "live",
+
     [ValidateSet("x265","amf-hevc")][string]$Encoder = "x265",
+
     [ValidateRange(0,51)][int]$CRF = 0,
+
     [ValidateSet("ultrafast","superfast","veryfast","faster","fast","medium","slow","slower","veryslow")][string]$Preset = "slow",
+
     [switch]$Recursive,
+
     [switch]$NoDecodeVerify,
+
     [switch]$Overwrite,
+
     [switch]$KeepFailedTemp,
+
     [switch]$SkipExistingHEVC,
+
     [ValidateRange(0,2160)][int]$MaxHeight = 0,
+
     [ValidateRange(1,32)][int]$X265Pools = 8,
+
     [ValidateRange(1,16)][int]$X265FrameThreads = 2,
+
     [switch]$NoProgress,
+
     [switch]$VerifyExistingDecode,
+
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1,
+
     [switch]$ExitWithCode
+
 )
 
+
+
 Set-StrictMode -Version Latest
+
 $ErrorActionPreference = "Stop"
+
 # Native FFmpeg/FFprobe diagnostics are UTF-8; decode them as UTF-8 so Chinese paths and
+
 # encoder messages are not garbled in redirected stderr/log files on Chinese Windows.
+
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
 
+
+
 $script:FFmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
+
 $script:FFprobe = (Get-Command ffprobe -ErrorAction Stop).Source
+
 $script:Profiles = @{
+
     live  = @{ CRF = 22; Description = "实拍"; X265 = "aq-mode=3:aq-strength=1.0" }
+
     movie = @{ CRF = 21; Description = "电影"; X265 = "aq-mode=3:aq-strength=1.0:psy-rd=1.0" }
+
     mmd   = @{ CRF = 20; Description = "MMD"; X265 = "aq-mode=3:aq-strength=1.0:psy-rd=1.5:psy-rdoq=1.0" }
+
 }
+
 # Bump when audio mapping/fallback decisions change; stored in the sidecar so future policy
+
 # changes invalidate only outputs built under the older policy.
+
 $script:AudioPolicyVersion = "v2-channel-graded"
+
 if ($CRF -le 0) { $CRF = [int]$script:Profiles[$Profile].CRF }
+
 if ($MaxHeight -notin @(0,720,1080,1440,2160)) { throw "MaxHeight 仅允许 0、720、1080、1440、2160。" }
 
+
+
 function Normalize-FullPath([string]$Path) {
+
     $full = [IO.Path]::GetFullPath($Path)
+
     $rootPath = [IO.Path]::GetPathRoot($full)
+
     if ($full.Length -gt $rootPath.Length) { return $full.TrimEnd('\','/') }
+
     return $rootPath
+
 }
+
+
 
 if (-not (Test-Path -LiteralPath $InputPath)) { throw "输入路径不存在：$InputPath" }
+
 $resolvedInput = (Resolve-Path -LiteralPath $InputPath).Path
+
 if (Test-Path -LiteralPath $resolvedInput -PathType Container) {
+
     $script:InputRoot = Normalize-FullPath $resolvedInput
+
     $inputIsDirectory = $true
+
 } else {
+
     $script:InputRoot = Normalize-FullPath (Split-Path -Parent $resolvedInput)
+
     $inputIsDirectory = $false
+
 }
+
 if ([string]::IsNullOrWhiteSpace($OutputPath)) {
+
     $inputRootDrive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($script:InputRoot))
+
     if ($script:InputRoot.Equals($inputRootDrive.TrimEnd('\','/'), [StringComparison]::OrdinalIgnoreCase) -or $script:InputRoot.Equals($inputRootDrive, [StringComparison]::OrdinalIgnoreCase)) {
+
         throw "输入根目录是磁盘根目录时必须显式指定 -OutputPath，避免默认输出到不确定位置。"
+
     }
+
     $OutputPath = Join-Path (Split-Path -Parent $script:InputRoot) "encoded"
+
 }
+
 [void][IO.Directory]::CreateDirectory($OutputPath)
+
 $script:OutputRoot = Normalize-FullPath (Resolve-Path -LiteralPath $OutputPath).Path
+
 if ($script:OutputRoot.Equals($script:InputRoot, [StringComparison]::OrdinalIgnoreCase)) {
+
     throw "输出目录不能与输入根目录相同；请指定独立输出目录。"
+
 }
+
 $inputPrefix = if ($script:InputRoot.EndsWith([string][IO.Path]::DirectorySeparatorChar)) { $script:InputRoot } else { $script:InputRoot + [IO.Path]::DirectorySeparatorChar }
+
 $outputPrefix = if ($script:OutputRoot.EndsWith([string][IO.Path]::DirectorySeparatorChar)) { $script:OutputRoot } else { $script:OutputRoot + [IO.Path]::DirectorySeparatorChar }
+
 if ($inputPrefix.StartsWith($outputPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+
     throw "输出目录不能是输入目录的父目录，否则可能混淆输入与输出文件：$script:OutputRoot"
+
 }
+
 $logDir = Join-Path $script:OutputRoot "_logs"
+
 [void][IO.Directory]::CreateDirectory($logDir)
+
 $runId = (Get-Date -Format "yyyyMMdd-HHmmss-fff") + "-" + ([guid]::NewGuid().ToString("N").Substring(0,8))
+
 $script:RunId = $runId
+
 $script:RunStarted = Get-Date
+
 $script:LogFile = Join-Path $logDir "batch-$runId.log"
+
 $script:EventsFile = Join-Path $logDir "events-$runId.jsonl"
+
 $script:CsvFile = Join-Path $logDir "report-$runId.csv"
+
 $script:SummaryFile = Join-Path $logDir "summary-$runId.json"
+
 $script:FfmpegLogDir = Join-Path $logDir "ffmpeg-$runId"
+
 [void][IO.Directory]::CreateDirectory($script:FfmpegLogDir)
+
 $script:Rows = New-Object System.Collections.Generic.List[object]
+
 $script:SavedRowCount = 0
+
 $script:CompletedFileElapsedSeconds = 0.0
+
 # Batch ETA is byte-throughput based: only files that really encoded contribute throughput,
+
 # and files already verified/skipped are no longer counted as pending work.
+
 $script:PendingSourceBytes = 0.0
+
 $script:EncodedSourceBytesTotal = 0.0
+
 $script:EncodedSecondsTotal = 0.0
+
 $script:FfmpegVersionDriftLogged = $false
 
+
+
 function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "log", [hashtable]$Data = $null) {
+
     $now = Get-Date
+
     $line = "{0} [{1}] {2}" -f $now.ToString("yyyy-MM-dd HH:mm:ss.fff"), $Level, $Message
+
     Write-Host $line
+
     Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8
+
     $record = [ordered]@{
+
         timestamp = $now.ToString("o")
+
         runId = $script:RunId
+
         level = $Level
+
         event = $Event
+
         message = $Message
+
         profile = $Profile
+
         encoder = $Encoder
+
         crf = $CRF
+
         preset = $Preset
+
     }
+
     if ($Data) { foreach ($key in $Data.Keys) { $record[$key] = $Data[$key] } }
+
     Add-Content -LiteralPath $script:EventsFile -Value ($record | ConvertTo-Json -Compress -Depth 8) -Encoding UTF8
+
 }
+
+
 
 function Save-Report {
+
     if ($script:Rows.Count -gt $script:SavedRowCount) {
+
         $pending = New-Object System.Collections.Generic.List[object]
+
         for ($rowIndex = $script:SavedRowCount; $rowIndex -lt $script:Rows.Count; $rowIndex++) {
+
             $pending.Add($script:Rows[$rowIndex])
+
         }
+
         if (Test-Path -LiteralPath $script:CsvFile) {
+
             $pending | Export-Csv -LiteralPath $script:CsvFile -NoTypeInformation -Encoding utf8BOM -Append
+
         } else {
+
             $pending | Export-Csv -LiteralPath $script:CsvFile -NoTypeInformation -Encoding utf8BOM
+
         }
+
         $script:SavedRowCount = $script:Rows.Count
+
     }
+
 }
+
+
 
 function Format-Clock([double]$Seconds) {
+
     if ($Seconds -lt 0 -or [double]::IsNaN($Seconds) -or [double]::IsInfinity($Seconds)) { return "--:--:--" }
+
     $time = [TimeSpan]::FromSeconds($Seconds)
+
     return ("{0:D2}:{1:D2}:{2:D2}" -f [int][math]::Floor($time.TotalHours),$time.Minutes,$time.Seconds)
+
 }
+
+
 
 function Quote-WindowsArgument([string]$Argument) {
+
     if ($null -eq $Argument) { return '""' }
+
     if ($Argument.Length -gt 0 -and $Argument -notmatch '[\s"]') { return $Argument }
+
     $builder = New-Object System.Text.StringBuilder
+
     [void]$builder.Append('"')
+
     $slashes = 0
+
     foreach ($character in $Argument.ToCharArray()) {
+
         if ($character -eq [char]92) {
+
             $slashes++
+
         } elseif ($character -eq [char]34) {
+
             if ($slashes -gt 0) { [void]$builder.Append(('\' * (2 * $slashes))) }
+
             [void]$builder.Append('\"')
+
             $slashes = 0
+
         } else {
+
             if ($slashes -gt 0) { [void]$builder.Append(('\' * $slashes)); $slashes = 0 }
+
             [void]$builder.Append($character)
+
         }
+
     }
+
     if ($slashes -gt 0) { [void]$builder.Append(('\' * (2 * $slashes))) }
+
     [void]$builder.Append('"')
+
     return $builder.ToString()
+
 }
+
+
 
 function Invoke-FfmpegWithProgress {
+
     param(
+
         [string[]]$Arguments,
+
         [double]$DurationSeconds,
+
         [int]$Index,
+
         [int]$Total,
+
         [string]$DisplayName,
+
         [string]$StderrLog
+
     )
+
     $psi = New-Object System.Diagnostics.ProcessStartInfo
+
     $psi.FileName = $script:FFmpeg
+
     $quoted = foreach ($argument in $Arguments) { Quote-WindowsArgument ([string]$argument) }
+
     $psi.Arguments = [string]::Join(' ', [string[]]$quoted)
+
     $psi.UseShellExecute = $false
+
     $psi.CreateNoWindow = $true
+
     $psi.RedirectStandardOutput = $true
+
     $psi.RedirectStandardError = $true
+
     try { $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+
     try { $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
+
+
     $process = New-Object System.Diagnostics.Process
+
     $process.StartInfo = $psi
+
     $clock = [Diagnostics.Stopwatch]::StartNew()
+
     $lastLog = [Diagnostics.Stopwatch]::StartNew()
+
     $lastState = @{}
+
     $exitCode = -1
+
     $stderr = ""
+
     try {
+
         if (-not $process.Start()) { throw "无法启动 FFmpeg 进程" }
+
         # Drain stderr asynchronously while reading progress from stdout to avoid pipe deadlocks.
+
         $stderrTask = $process.StandardError.ReadToEndAsync()
+
         while ($true) {
+
             $line = $process.StandardOutput.ReadLine()
+
             if ($null -eq $line) { break }
+
             if ($line -match '^([^=]+)=(.*)$') {
+
                 $lastState[$Matches[1]] = $Matches[2]
+
                 if ($Matches[1] -eq 'progress') {
+
                     $outSeconds = 0.0
+
                     if ($lastState.ContainsKey('out_time')) {
+
                         $parsedTime = [TimeSpan]::Zero
+
                         if ([TimeSpan]::TryParse([string]$lastState['out_time'], [Globalization.CultureInfo]::InvariantCulture, [ref]$parsedTime)) {
+
                             $outSeconds = $parsedTime.TotalSeconds
+
                         }
+
                     }
+
                     if ($outSeconds -le 0 -and $lastState.ContainsKey('out_time_us')) {
+
                         $microseconds = 0.0
+
                         if ([double]::TryParse([string]$lastState['out_time_us'], [Globalization.NumberStyles]::Any, [Globalization.CultureInfo]::InvariantCulture, [ref]$microseconds)) {
+
                             $outSeconds = $microseconds / 1000000.0
+
                         }
+
                     }
+
                     $percent = if ($DurationSeconds -gt 0) { [math]::Min(99.9, [math]::Max(0.0, ($outSeconds / $DurationSeconds) * 100.0)) } else { 0.0 }
+
                     $speed = 0.0
+
                     if ($lastState.ContainsKey('speed')) {
+
                         $speedText = ([string]$lastState['speed']).TrimEnd('x')
+
                         [void][double]::TryParse($speedText, [Globalization.NumberStyles]::Any, [Globalization.CultureInfo]::InvariantCulture, [ref]$speed)
+
                     }
+
                     if ($speed -le 0 -and $outSeconds -gt 0 -and $clock.Elapsed.TotalSeconds -gt 0) { $speed = $outSeconds / $clock.Elapsed.TotalSeconds }
+
                     $remaining = if ($speed -gt 0) { [math]::Max(0, ($DurationSeconds - $outSeconds) / $speed) } else { -1 }
+
                     $remainingFiles = [math]::Max(0, $Total - $Index)
+
                     # Estimate the queue from measured encode throughput (source bytes per encode
+
                     # second) instead of a per-file average: skipped/verified files finish in
+
                     # milliseconds and would otherwise make a resumed batch look almost done.
+
                     $throughputBytesPerSecond = if ($script:EncodedSecondsTotal -gt 0) { $script:EncodedSourceBytesTotal / $script:EncodedSecondsTotal } else { 0.0 }
+
                     $remainingQueueSeconds = if ([double]$script:PendingSourceBytes -le 0) { 0.0 }
+
                         elseif ($throughputBytesPerSecond -gt 0) { [double]$script:PendingSourceBytes / $throughputBytesPerSecond }
+
                         else { -1 }
+
                     $batchEta = if ($remaining -ge 0 -and $remainingQueueSeconds -ge 0) { $remaining + $remainingQueueSeconds } else { -1 }
+
                     $frame = if ($lastState.ContainsKey('frame')) { [string]$lastState['frame'] } else { "?" }
+
                     $fpsText = if ($lastState.ContainsKey('fps')) { [string]$lastState['fps'] } else { "?" }
+
                     $bitrate = if ($lastState.ContainsKey('bitrate')) { [string]$lastState['bitrate'] } else { "?" }
+
                     $speedLabel = if ($speed -gt 0) { ('{0:N2}x' -f $speed) } else { "N/A" }
+
                     $status = "文件 $Index/$Total | $DisplayName | {0}% | {1}/{2} | FPS {3} | {4} | bitrate {5} | 当前 ETA {6} | 批次 ETA {7}" -f ([math]::Round($percent,1)),(Format-Clock $outSeconds),(Format-Clock $DurationSeconds),$fpsText,$speedLabel,$bitrate,(Format-Clock $remaining),(Format-Clock $batchEta)
+
                     if (-not $NoProgress) {
+
                         $overall = (($Index - 1) + ($percent / 100.0)) / [math]::Max(1,$Total) * 100.0
+
                         Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status $status -PercentComplete ([math]::Min(99.9,$overall))
+
                         Write-Progress -Id 2 -ParentId 1 -Activity "当前文件" -Status ("frame={0} | elapsed={1}" -f $frame,(Format-Clock $clock.Elapsed.TotalSeconds)) -PercentComplete $percent
+
                     }
+
                     if ($lastLog.Elapsed.TotalSeconds -ge 30) {
+
                         Write-Log "编码进度：$status" "DEBUG" "progress" @{ source=$DisplayName; index=$Index; total=$Total; percent=[math]::Round($percent,1); outTimeSeconds=[math]::Round($outSeconds,2); speed=$speed; fps=$fpsText; frame=$frame; bitrate=$bitrate; etaSeconds=[math]::Round($remaining,1); batchEtaSeconds=[math]::Round($batchEta,1); remainingFiles=$remainingFiles }
+
                         $lastLog.Restart()
+
                     }
+
                 }
+
             }
+
         }
+
         $process.WaitForExit()
+
         $stderr = $stderrTask.GetAwaiter().GetResult()
+
         $exitCode = $process.ExitCode
+
         if (-not [string]::IsNullOrEmpty($stderr)) {
+
             [IO.File]::WriteAllText($StderrLog, $stderr, ([System.Text.UTF8Encoding]::new($false)))
+
         } else {
+
             [IO.File]::WriteAllText($StderrLog, "", ([System.Text.UTF8Encoding]::new($false)))
+
         }
+
         if (-not $NoProgress) {
+
             # Encoding has ended, but keep the batch just below the file boundary until validation passes.
+
             $overallDone = (($Index - 0.01) / [math]::Max(1,$Total)) * 100.0
+
             Write-Progress -Id 2 -ParentId 1 -Activity "当前文件" -Completed
+
             Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status "文件 $Index/$Total 编码完成，等待输出校验：$DisplayName" -PercentComplete ([math]::Min(99.9,$overallDone))
+
         }
+
         return [pscustomobject]@{ ExitCode=$exitCode; ElapsedSeconds=$clock.Elapsed.TotalSeconds; LastProgress=$lastState; StderrLog=$StderrLog }
+
     } finally {
+
         $clock.Stop()
+
         if ($process) {
+
             try {
+
                 if (-not $process.HasExited) {
+
                     $process.Kill()
+
                     $process.WaitForExit()
+
                 }
+
             } catch {}
+
             $process.Dispose()
+
         }
+
     }
+
 }
+
+
 
 function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$LogPath) {
+
     # PowerShell's native stderr redirection (2>>) resolves the target as a wildcard path,
+
     # so an output directory containing "[" or "]" fails with "wildcard path ... did not
+
     # resolve to a file". Capture both streams through ProcessStartInfo instead and append
+
     # stderr with Add-Content -LiteralPath, which treats the path literally.
+
     $psi = [Diagnostics.ProcessStartInfo]::new()
+
     $psi.FileName = $FilePath
+
     foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add([string]$argument) }
+
     $psi.UseShellExecute = $false
+
     $psi.CreateNoWindow = $true
+
     $psi.RedirectStandardOutput = $true
+
     $psi.RedirectStandardError = $true
+
     try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch {}
+
     try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch {}
+
     $process = [Diagnostics.Process]::new()
+
     $process.StartInfo = $psi
+
     try {
+
         if (-not $process.Start()) { throw "无法启动进程：$FilePath" }
+
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+
         $stderrTask = $process.StandardError.ReadToEndAsync()
+
         $stdout = $stdoutTask.GetAwaiter().GetResult()
+
         $stderr = $stderrTask.GetAwaiter().GetResult()
+
         $process.WaitForExit()
+
         if (-not [string]::IsNullOrEmpty($stderr) -and -not [string]::IsNullOrWhiteSpace($LogPath)) {
+
             Add-Content -LiteralPath $LogPath -Value $stderr -Encoding UTF8
+
         }
+
         return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $stdout; Error = $stderr }
+
     } finally {
+
         $process.Dispose()
+
     }
+
 }
+
+
 
 function Get-Probe([string]$Path) {
+
     $result = Invoke-LoggedNative $script:FFprobe @("-v","error","-show_streams","-show_format","-of","json",$Path) $script:LogFile
+
     if ($result.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($result.Output)) {
+
         throw "ffprobe 无法读取文件：$Path"
+
     }
+
     return ($result.Output | ConvertFrom-Json)
+
 }
+
+
 
 function Get-ObjectField($Object, [string]$Name, $Default = $null) {
+
     if ($null -eq $Object) { return $Default }
+
     $property = $Object.PSObject.Properties[$Name]
+
     if ($null -ne $property) { return $property.Value }
+
     return $Default
+
 }
+
+
 
 function Get-StringSha256([string]$Text) {
+
     $sha = [Security.Cryptography.SHA256]::Create()
+
     try {
+
         return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)))).Replace("-","")
+
     } finally { $sha.Dispose() }
+
 }
+
+
 
 function Get-EncoderParamSignature([string]$EncoderName, [int]$Pools, [int]$FrameThreads, [int]$Crf, [string]$ProfileName) {
+
     # Fingerprint the actual encoder options that are not already stored as scalar manifest fields.
+
     # Old manifests without this hash keep working; new ones become stale if aq-mode/psy-rd changes.
+
     if ($EncoderName -eq "x265") {
+
         return ("x265|pools=$Pools|frame-threads=$FrameThreads|" + [string]$script:Profiles[$ProfileName].X265)
+
     }
+
     return "amf-hevc|cqp|qp_i=$([math]::Min(51,$Crf))|qp_p=$([math]::Min(51,($Crf+2)))"
+
 }
+
+
 
 function Get-SafeSum {
+
     param(
+
         [AllowNull()]
+
         [AllowEmptyCollection()]
+
         [object[]]$Items,
+
         [Parameter(Mandatory=$true)]
+
         [string]$Property
+
     )
+
     # Measure-Object -Sum does not expose Sum consistently for an empty pipeline under
+
     # StrictMode Latest. Explicit aggregation keeps empty/all-skipped batches valid.
+
     [double]$sum = 0.0
+
     foreach ($item in $Items) {
+
         if ($null -eq $item) { continue }
+
         $value = Get-ObjectField $item $Property $null
+
         if ($null -eq $value -or [string]::IsNullOrWhiteSpace([string]$value)) { continue }
+
         $number = 0.0
+
         if ([double]::TryParse([string]$value, [Globalization.NumberStyles]::Any, [Globalization.CultureInfo]::InvariantCulture, [ref]$number)) {
+
             $sum += $number
+
         }
+
     }
+
     return $sum
+
 }
+
+
 
 function Format-ByteSize([double]$Bytes) {
+
     if ($Bytes -lt 0) { return "-$((Format-ByteSize ([math]::Abs($Bytes))))" }
+
     if ($Bytes -ge 1TB) { return ("{0:N2} TB" -f ($Bytes / 1TB)) }
+
     if ($Bytes -ge 1GB) { return ("{0:N2} GB" -f ($Bytes / 1GB)) }
+
     if ($Bytes -ge 1MB) { return ("{0:N2} MB" -f ($Bytes / 1MB)) }
+
     if ($Bytes -ge 1KB) { return ("{0:N2} KB" -f ($Bytes / 1KB)) }
+
     return ("{0:N0} B" -f $Bytes)
+
 }
+
+
 
 function Get-FallbackAudioBitrate([int]$Channels) {
+
     # AAC-LC fallback bitrate by channel count. The previous 256k/320k split wasted bits on
+
     # mono/stereo and under-served 7.1; 128k/192k/256k/320k/448k tracks typical transparency.
+
     if ($Channels -le 1) { return "128k" }
+
     if ($Channels -eq 2) { return "192k" }
+
     if ($Channels -le 4) { return "256k" }
+
     if ($Channels -le 6) { return "320k" }
+
     return "448k"
+
 }
+
+
 
 function Convert-ToInvariantDouble($Value, [double]$Default = 0.0) {
+
     if ($null -eq $Value) { return $Default }
+
     $parsed = 0.0
+
     if ([double]::TryParse([string]$Value, [Globalization.NumberStyles]::Any, [Globalization.CultureInfo]::InvariantCulture, [ref]$parsed)) { return $parsed }
+
     return $Default
+
 }
+
+
 
 function Get-ResolutionClass([int]$Width, [int]$Height) {
+
     # Use both long and short edges so anamorphic 1440x1080 is not mislabeled as 720p.
+
     $longEdge = [math]::Max($Width, $Height)
+
     $shortEdge = [math]::Min($Width, $Height)
+
     if ($longEdge -ge 3840 -or $shortEdge -ge 2160) { return "UHD_4K_PLUS_CLASS" }
+
     if ($longEdge -ge 2560 -or $shortEdge -ge 1440) { return "QHD_1440P_CLASS" }
+
     if ($longEdge -ge 1920 -or $shortEdge -ge 1080) { return "FHD_1080P_CLASS" }
+
     if ($longEdge -ge 1280 -or $shortEdge -ge 720) { return "HD_720P_CLASS" }
+
     return "SD_BELOW_720P"
+
 }
+
+
 
 function Convert-Fraction([string]$Value) {
+
     if ([string]::IsNullOrWhiteSpace($Value) -or $Value -eq "0/0") { return 0.0 }
+
     if ($Value -match '^([0-9.]+)/([0-9.]+)$') {
+
         $n = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
+
         $d = [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture)
+
         if ($d -ne 0) { return ($n / $d) }
+
     }
+
     $v = 0.0
+
     [void][double]::TryParse($Value, [Globalization.NumberStyles]::Any, [Globalization.CultureInfo]::InvariantCulture, [ref]$v)
+
     return $v
+
 }
+
+
 
 function Is-UnderPath([string]$Path, [string]$Parent) {
+
     $p = Normalize-FullPath $Path
+
     $r = Normalize-FullPath $Parent
+
     $prefix = if ($r.EndsWith([string][IO.Path]::DirectorySeparatorChar)) { $r } else { $r + [IO.Path]::DirectorySeparatorChar }
+
     return $p.Equals($r, [StringComparison]::OrdinalIgnoreCase) -or
+
         $p.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+
 }
+
+
 
 function Get-VideoNameInfo([string]$Name) {
+
     # Windows treats only ASCII "." as the extension separator. Chinese IME commonly produces
+
     # full-width punctuation instead (for example "视频。mp4"), and users also type spaces or
+
     # ASCII punctuation before mp4, all of which leave FileInfo.Extension empty even though
+
     # the file is a normal MP4. Recognise the same video suffixes when they follow any
+
     # non-alphanumeric separator, and strip that separator from the output base.
-    $extensions = @(".m2ts",".webm",".mp4",".mkv",".mov",".avi",".wmv",".m4v",".ts",".flv")
+
+    $extensions = @(".m2ts",".m2t",".mts",".mpegts",".webm",".mp4",".mkv",".mov",".avi",".wmv",".m4v",".ts",".flv",".mpg",".mpeg",".mpe",".m1v",".m2v",".3gp",".3g2",".vob",".ogv",".mxf",".asf",".f4v")
+
     foreach ($ext in $extensions) {
+
         if ($Name.EndsWith($ext, [StringComparison]::OrdinalIgnoreCase)) {
+
             return [pscustomobject]@{
+
                 Base = $Name.Substring(0, $Name.Length - $ext.Length)
+
                 Extension = $ext.Substring(1).ToLowerInvariant()
+
             }
+
         }
+
     }
+
     foreach ($ext in $extensions) {
+
         $token = $ext.Substring(1)
+
         if (-not $Name.EndsWith($token, [StringComparison]::OrdinalIgnoreCase)) { continue }
+
         $prefix = $Name.Substring(0, $Name.Length - $token.Length)
+
         if ($prefix.Length -lt 2) { continue }
+
         $separator = $prefix[$prefix.Length - 1]
+
         if ([char]::IsLetterOrDigit($separator)) { continue }
+
         return [pscustomobject]@{
+
             Base = $prefix.Substring(0, $prefix.Length - 1)
+
             Extension = $token.ToLowerInvariant()
+
         }
+
     }
+
     return $null
+
 }
+
+
 
 function Get-VideoFiles([string]$Path, [bool]$Recurse, [bool]$IsDirectory) {
+
     if (-not $IsDirectory) { return ,(Get-Item -LiteralPath $Path) }
+
     $items = Get-ChildItem -LiteralPath $Path -File -Recurse:$Recurse |
+
         Where-Object { $null -ne (Get-VideoNameInfo $_.Name) } |
+
         Where-Object { -not (Is-UnderPath $_.FullName $script:OutputRoot) }
+
     return $items
+
 }
+
+
 
 function Get-RelativeFilePath([System.IO.FileInfo]$File) {
+
     $prefix = $script:InputRoot.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
+
     if ($File.FullName.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+
         return $File.FullName.Substring($prefix.Length)
+
     }
+
     return $File.Name
+
 }
+
+
 
 function Get-SizeMB([string]$Path) {
+
     if (Test-Path -LiteralPath $Path) { return [math]::Round((Get-Item -LiteralPath $Path).Length / 1MB, 2) }
+
     return 0.0
+
 }
+
+
 
 function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1) {
+
     $timer = [Diagnostics.Stopwatch]::StartNew()
+
     $encodeTimer = $null
+
     $nameInfo = Get-VideoNameInfo $File.Name
+
     $base = if ($null -ne $nameInfo) { $nameInfo.Base } else { [IO.Path]::GetFileNameWithoutExtension($File.Name) }
+
     $dest = ""; $temp = ""; $fileLogPath = ""; $manifestPath = ""
+
     $outputMutex = $null; $ownsOutputMutex = $false
+
     $status = "FAILED"
+
     $errorText = ""
+
     $skipReason = ""
+
     $sourceBytes = 0.0
+
     $sourceLastWriteUtcTicks = 0L
+
     $srcMB = 0.0
+
     $outMB = 0.0; $outBytes = 0.0; $ratio = 0.0; $reduction = 0.0; $width = 0; $height = 0
+
     $fps = 0.0; $duration = 0.0; $encodeSeconds = 0.0; $realTimeFactor = 0.0; $encodeFPS = 0.0; $encodedFrameCount = 0L
+
     $outBitrateMbps = 0.0; $outVideoBitrateMbps = 0.0; $sourceVideoBitrateMbps = 0.0
+
     $sourceBitrateBasis = "unavailable"
+
     $sourceCodec = ""; $pixelFormat = ""; $audioCount = 0; $subtitleCount = 0
+
     # Initialize every value consumed by finally/reporting: strict mode must not mask the original error.
+
     $rotation = 0.0; $displayWidth = 0; $displayHeight = 0; $displaySar = 1.0
+
     $resolutionClass = ""; $outputResolutionClass = ""; $outputWidth = 0; $outputHeight = 0
+
     $bitDepth = 0; $chromaSubsampling = ""; $outputPixelFormat = ""; $outputProfile = ""
+
     $transfer = ""; $primaries = ""; $colorSpace = ""; $codecTag = ""; $rawBits = 0
+
     $transferTagDropped = $false
+
     $largerThanSource = $false
+
     $currentEncoderParamHash = Get-StringSha256 (Get-EncoderParamSignature $Encoder $X265Pools $X265FrameThreads $CRF $Profile)
+
     $scaleFilter = ""; $needScale = $false; $sourceColorRange = ""
 
+
+
     try {
+
         # Snapshot the source before creating the matching output subtree. This keeps source-size
+
         # statistics available even when a destination subdirectory cannot be created.
+
         $File.Refresh()
+
         if (-not $File.Exists) { throw "扫描后源文件已不存在：$($File.FullName)" }
+
         $sourceBytes = [double]$File.Length
+
         $sourceLastWriteUtcTicks = [long]$File.LastWriteTimeUtc.Ticks
+
         $srcMB = [math]::Round($sourceBytes / 1MB, 2)
+
         # The current file's remaining time is tracked separately in the progress loop.
+
         $script:PendingSourceBytes = [math]::Max(0.0, [double]$script:PendingSourceBytes - $sourceBytes)
 
+
+
         # Resolve/create per-source output paths inside the guarded block: an inaccessible output
+
         # subdirectory must be recorded as a per-file failure, not abort the whole batch.
+
         $relative = Get-RelativeFilePath $File
+
         $relativeDir = Split-Path -Parent $relative
+
         $destDir = if ([string]::IsNullOrWhiteSpace($relativeDir)) { $script:OutputRoot } else { Join-Path $script:OutputRoot $relativeDir }
+
         [void][IO.Directory]::CreateDirectory($destDir)
+
         $sourceExt = if ($null -ne $nameInfo) { $nameInfo.Extension } else { $File.Extension.TrimStart('.').ToLowerInvariant() }
+
         if ([string]::IsNullOrWhiteSpace($sourceExt)) { $sourceExt = "video" }
+
         $outputBase = if ($sourceExt -eq "mp4") { $base + ".hevc" } else { $base + "." + $sourceExt }
+
         $dest = Join-Path $destDir ($outputBase + ".mp4")
+
         $temp = Join-Path $destDir ($outputBase + ".partial.mp4")
+
         $fileLogName = ("{0:D5}_{1}.ffmpeg.log" -f $Index, ($base -replace '[^\w\.-]','_'))
+
         $fileLogPath = Join-Path $script:FfmpegLogDir $fileLogName
+
         $manifestPath = $dest + ".ffmpeg-batch.json"
 
+
+
         # A named mutex prevents two PowerShell processes from writing the same output/temp file.
+
         $hashProvider = [Security.Cryptography.SHA256]::Create()
+
         try {
+
             $destHashBytes = $hashProvider.ComputeHash([Text.Encoding]::UTF8.GetBytes($dest.ToLowerInvariant()))
+
             $destHash = ([BitConverter]::ToString($destHashBytes)).Replace("-","")
+
         } finally { $hashProvider.Dispose() }
+
         # Global\ spans the whole machine (Task Scheduler vs interactive session); Local\ only
+
         # spans one logon session. Accounts without SeCreateGlobalPrivilege fall back to Local
+
         # instead of failing the file outright.
+
         $mutexName = "Global\FFmpegBatch_" + $destHash
+
         try {
+
             $outputMutex = [System.Threading.Mutex]::new($false, $mutexName)
+
         } catch {
+
             $mutexName = "Local\FFmpegBatch_" + $destHash
+
             Write-Log "无法创建全局互斥体（$($_.Exception.Message)），退回登录会话级 Local 互斥：$dest" "WARN" "mutex-global-fallback" @{ source=$File.FullName; output=$dest }
+
             $outputMutex = [System.Threading.Mutex]::new($false, $mutexName)
+
         }
+
         try { $ownsOutputMutex = $outputMutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $ownsOutputMutex = $true }
+
         if (-not $ownsOutputMutex) {
+
             $status = "SKIPPED_LOCKED"
+
             $skipReason = "OUTPUT_IS_BEING_PROCESSED_BY_ANOTHER_INSTANCE"
+
             Write-Log "跳过（另一个 FFmpeg 批处理实例正在处理同一目标）：$dest" "WARN" "file-skip-locked" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
+
             return
+
         }
+
+
 
         if ((Test-Path -LiteralPath $dest) -and -not $Overwrite) {
+
             try {
+
                 $File.Refresh()
+
                 if (-not $File.Exists) { throw "源文件已不存在：$($File.FullName)" }
+
                 $existingProbe = Get-Probe $dest
+
                 $existingVideo = @((Get-ObjectField $existingProbe "streams" @()) | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "video" } | Select-Object -First 1)
+
                 if ($existingVideo.Count -eq 0 -or [string](Get-ObjectField $existingVideo[0] "codec_name" "") -ne "hevc") {
+
                     $skipReason = "EXISTING_OUTPUT_IS_NOT_VALID_HEVC"
+
                     $status = "SKIPPED_INVALID_EXISTING"
+
                     Write-Log "目标文件不是可识别的 HEVC 视频；不会自动覆盖，请检查后使用 -Overwrite：$dest" "ERROR"
+
                 } elseif (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+
                     $skipReason = "EXISTING_OUTPUT_HAS_NO_PROVENANCE_SIDECAR"
+
                     $status = "SKIPPED_UNTRACKED_EXISTING"
+
                     Write-Log "目标文件可播放但缺少本工程来源清单，无法确认源文件/CRF/分辨率设置是否一致；确认要重新压制时，可只删除这一个输出文件后重跑（无需 -Overwrite 整批重压），或用 -Overwrite：$dest" "WARN" "file-skip-untracked" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
+
                 } else {
+
                     $existingManifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+
                     $sourceTicks = [long]$File.LastWriteTimeUtc.Ticks
+
                     $sourceCurrentBytes = [long]$File.Length
+
                     $expectedBytes = (Get-Item -LiteralPath $dest).Length
+
                     $existingDuration = Convert-ToInvariantDouble (Get-ObjectField $existingProbe.format "duration")
+
                     $manifestDuration = Convert-ToInvariantDouble (Get-ObjectField $existingManifest "outputDurationSeconds")
+
                     $existingOutputPixFmt = [string](Get-ObjectField $existingVideo[0] "pix_fmt" "")
+
                     $expectedOutputPixFmtFromManifest = [string](Get-ObjectField $existingManifest "outputPixelFormat" "")
+
                     $existingOutputWidth = [int](Get-ObjectField $existingVideo[0] "width" 0)
+
                     $existingOutputHeight = [int](Get-ObjectField $existingVideo[0] "height" 0)
+
                     $manifestWidth = [int](Get-ObjectField $existingManifest "outputWidth" 0)
+
                     $manifestHeight = [int](Get-ObjectField $existingManifest "outputHeight" 0)
+
                     $existingAudioCount = @((Get-ObjectField $existingProbe "streams" @()) | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "audio" }).Count
+
                     $existingSubtitleCount = @((Get-ObjectField $existingProbe "streams" @()) | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "subtitle" }).Count
+
                     $manifestAudioCount = [int](Get-ObjectField $existingManifest "outputAudioCount" -1)
+
                     $manifestSubtitleCount = [int](Get-ObjectField $existingManifest "outputSubtitleCount" -1)
+
                     $durationTolerance = [math]::Max(2.0, $manifestDuration * 0.01)
+
                     $outputStructureMatches =
+
                         ($manifestDuration -gt 0) -and
+
                         ($existingOutputPixFmt -eq $expectedOutputPixFmtFromManifest) -and
+
                         ([string](Get-ObjectField $existingManifest "outputProfile" "") -eq [string](Get-ObjectField $existingVideo[0] "profile" "")) -and
+
                         ($existingOutputWidth -eq $manifestWidth) -and
+
                         ($existingOutputHeight -eq $manifestHeight) -and
+
                         ($existingAudioCount -eq $manifestAudioCount) -and
+
                         ($existingSubtitleCount -eq $manifestSubtitleCount) -and
+
                         ([math]::Abs($existingDuration - $manifestDuration) -le $durationTolerance) -and
+
                         ([long](Get-ObjectField $existingManifest "outputBytes" 0) -eq [long]$expectedBytes)
+
                     $manifestParamHash = [string](Get-ObjectField $existingManifest "encoderParamHash" "")
+
                     $manifestAudioPolicy = [string](Get-ObjectField $existingManifest "audioPolicyVersion" "")
+
                     $manifestMatches =
+
                         $outputStructureMatches -and
+
                         ([string](Get-ObjectField $existingManifest "kitVersion" "") -eq "3.8") -and
+
                         ([IO.Path]::GetFileName([string](Get-ObjectField $existingManifest "source" "")) -eq [string]$File.Name) -and
+
                         ([long](Get-ObjectField $existingManifest "sourceBytes" -1) -eq [long]$sourceCurrentBytes) -and
+
                         ([long](Get-ObjectField $existingManifest "sourceLastWriteUtcTicks" -1) -eq [long]$sourceTicks) -and
+
                         ([string](Get-ObjectField $existingManifest "profile" "") -eq [string]$Profile) -and
+
                         ([string](Get-ObjectField $existingManifest "encoder" "") -eq [string]$Encoder) -and
+
                         ([int](Get-ObjectField $existingManifest "crf" -1) -eq [int]$CRF) -and
+
                         ([string](Get-ObjectField $existingManifest "preset" "") -eq [string]$Preset) -and
+
                         ([int](Get-ObjectField $existingManifest "maxHeight" -1) -eq [int]$MaxHeight) -and
+
                         ([int](Get-ObjectField $existingManifest "x265Pools" -1) -eq [int]$X265Pools) -and
+
                         ([int](Get-ObjectField $existingManifest "x265FrameThreads" -1) -eq [int]$X265FrameThreads) -and
+
                         ($manifestParamHash -eq "" -or $manifestParamHash -eq $currentEncoderParamHash) -and
+
                         ($manifestAudioPolicy -eq "" -or $manifestAudioPolicy -eq [string]$script:AudioPolicyVersion) -and
+
                         ([long](Get-ObjectField $existingManifest "outputBytes" -1) -eq [long]$expectedBytes)
+
                     # FFmpeg version and the absolute source folder are provenance only, not resume keys:
+
                     # upgrading FFmpeg or moving/renaming the input folder must not invalidate verified outputs.
+
                     # The output path is already derived from the relative source path; size + mtime identify the content.
+
                     $manifestFfmpegVersion = [string](Get-ObjectField $existingManifest "ffmpegVersion" "")
+
                     if ($manifestFfmpegVersion -ne [string]$script:FFmpegVersion) {
+
                         # Log the provenance drift once per batch; every other file would repeat it.
+
                         if (-not $script:FfmpegVersionDriftLogged) {
+
                             Write-Log "已有输出由不同 FFmpeg 版本生成（清单：$manifestFfmpegVersion）；参数与源指纹一致，仍视为有效（本条仅记录一次）：$dest" "INFO" "existing-ffmpeg-version-differs" @{ source=$File.FullName; output=$dest; manifestFfmpegVersion=$manifestFfmpegVersion; currentFfmpegVersion=[string]$script:FFmpegVersion }
+
                             $script:FfmpegVersionDriftLogged = $true
+
                         }
+
                     }
+
                     if ([string](Get-ObjectField $existingManifest "kitVersion" "") -ne "3.8") {
+
                         $status = "SKIPPED_STALE_EXISTING"
+
                         $skipReason = "OUTPUT_MANIFEST_VERSION_REQUIRES_REVALIDATION"
+
                         Write-Log "已有输出来源清单来自旧版本；需要使用 -Overwrite 重新压制并建立 V3.8 清单：$dest" "WARN" "file-skip-old-manifest" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
+
                     } elseif (-not $outputStructureMatches) {
+
                         $status = "SKIPPED_INVALID_EXISTING"
+
                         $skipReason = "OUTPUT_STRUCTURE_DOES_NOT_MATCH_PROVENANCE_SIDECAR"
+
                         Write-Log "目标文件可读取，但编码/尺寸/位深/时长/字节数与来源清单不一致；不会自动覆盖：$dest" "ERROR" "file-skip-invalid-structure" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
+
                     } elseif ($manifestMatches) {
+
                         $existingDecodePassed = $true
+
                         if ($VerifyExistingDecode) {
+
                             Write-Log "对已存在的匹配输出执行完整解码验证：$dest" "INFO" "existing-decode-verify-start" @{ source=$File.FullName; output=$dest }
+
                             $existingDecode = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$dest,"-map","0:v:0","-map","0:a?","-f","null","NUL") $script:LogFile
+
                             if ($existingDecode.ExitCode -ne 0) { $existingDecodePassed = $false }
+
                         }
+
                         if ($existingDecodePassed) {
+
                             # Populate output byte metrics for verified existing files. This lets
+
                             # resume-run summaries report the output corpus instead of 0 bytes.
+
                             $outBytes = [double]$expectedBytes
+
                             $outMB = [math]::Round($outBytes / 1MB, 2)
+
                             if ($sourceBytes -gt 0 -and $outBytes -gt 0) {
+
                                 $ratio = [math]::Round($sourceBytes / $outBytes, 3)
+
                                 $reduction = [math]::Round((1 - ($outBytes / $sourceBytes)) * 100, 2)
+
                                 $largerThanSource = $outBytes -gt $sourceBytes
+
                             }
+
                             $duration = $existingDuration
+
                             $width = [int](Get-ObjectField $existingManifest "sourceWidth" 0)
+
                             $height = [int](Get-ObjectField $existingManifest "sourceHeight" 0)
+
                             $outputWidth = $existingOutputWidth
+
                             $outputHeight = $existingOutputHeight
+
                             $resolutionClass = Get-ResolutionClass $width $height
+
                             $outputResolutionClass = Get-ResolutionClass $outputWidth $outputHeight
+
                             if ($duration -gt 0) { $outBitrateMbps = [math]::Round(($outBytes * 8 / $duration) / 1000000, 3) }
+
                             $outputPixelFormat = $existingOutputPixFmt
+
                             $outputProfile = [string](Get-ObjectField $existingVideo[0] "profile" "")
+
                             $bitDepth = if ($existingOutputPixFmt -match "(?i)(10|12|14|16)") { [int]([regex]::Match($existingOutputPixFmt, "(10|12|14|16)").Value) } else { 8 }
+
                             $audioCount = $existingAudioCount
+
                             $subtitleCount = $existingSubtitleCount
+
                             $status = "SKIPPED_EXISTS"
+
                             $skipReason = if ($VerifyExistingDecode) { "SOURCE_MANIFEST_AND_FULL_DECODE_MATCH" } else { "SOURCE_AND_ENCODING_MANIFEST_MATCH" }
+
                             Write-Log "跳过（源文件指纹、输出结构及压制参数与清单一致）：$dest" "INFO" "file-skip" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; fullDecodeVerified=[bool]$VerifyExistingDecode }
+
                         } else {
+
                             $status = "SKIPPED_INVALID_EXISTING"
+
                             $skipReason = "EXISTING_OUTPUT_FULL_DECODE_FAILED"
+
                             Write-Log "已有输出完整解码失败；不会自动覆盖，请检查后使用 -Overwrite：$dest" "ERROR" "existing-decode-verify-failed" @{ source=$File.FullName; output=$dest; status=$status }
+
                         }
+
                     } else {
+
                         $status = "SKIPPED_STALE_EXISTING"
+
                         $skipReason = "SOURCE_OR_ENCODING_SETTINGS_CHANGED"
+
                         Write-Log "目标文件与当前源文件/压制参数不匹配；不会自动覆盖，使用 -Overwrite 重新压制：$dest" "WARN" "file-skip-stale" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
+
                     }
+
                 }
+
             } catch {
+
                 $skipReason = "EXISTING_OUTPUT_UNREADABLE_OR_MANIFEST_INVALID: $($_.Exception.Message)"
+
                 $status = "SKIPPED_INVALID_EXISTING"
+
                 Write-Log "目标文件或来源清单无法验证；不会自动覆盖，请检查后使用 -Overwrite：$dest | $($_.Exception.Message)" "ERROR"
+
             }
+
             return
+
         }
+
+
 
         Write-Log "开始：$($File.FullName) | Profile=$Profile | Encoder=$Encoder | CRF=$CRF | Preset=$Preset | 文件 $Index/$Total" "INFO" "file-start" @{ source=$File.FullName; output=$dest; index=$Index; total=$Total; sourceBytes=$File.Length }
+
         $probe = Get-Probe $File.FullName
+
         $probeStreams = @(Get-ObjectField $probe "streams" @())
+
         $video = @($probeStreams | Where-Object {
+
             $disposition = Get-ObjectField $_ "disposition"
+
             $attachedPic = Get-ObjectField $disposition "attached_pic" 0
+
             [string](Get-ObjectField $_ "codec_type" "") -eq "video" -and [int]$attachedPic -ne 1
+
         } | Select-Object -First 1)
+
         if ($video.Count -eq 0) { throw "没有可用的视频流（可能只有封面图）" }
+
         $v = $video[0]
+
         $width = [int](Get-ObjectField $v "width" 0); $height = [int](Get-ObjectField $v "height" 0)
+
         $fps = Convert-Fraction ([string](Get-ObjectField $v "avg_frame_rate"))
+
         if ($fps -le 0) { $fps = Convert-Fraction ([string](Get-ObjectField $v "r_frame_rate")) }
+
         $duration = Convert-ToInvariantDouble (Get-ObjectField (Get-ObjectField $probe "format") "duration")
+
         if ($duration -le 0) { $duration = Convert-ToInvariantDouble (Get-ObjectField $v "duration") }
+
         if ($duration -le 0) {
+
             $durationTs = Convert-ToInvariantDouble (Get-ObjectField $v "duration_ts")
+
             $timeBaseSeconds = Convert-Fraction ([string](Get-ObjectField $v "time_base" "0/0"))
+
             if ($durationTs -gt 0 -and $timeBaseSeconds -gt 0) { $duration = $durationTs * $timeBaseSeconds }
+
         }
+
         $sourceCodec = [string](Get-ObjectField $v "codec_name" "")
+
         $pixelFormat = [string](Get-ObjectField $v "pix_fmt" "")
+
         $audioStreams = @($probeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "audio" })
+
         $audioCount = $audioStreams.Count
+
         $textSubtitleCodecs = @("subrip","srt","ass","ssa","webvtt","mov_text","text")
+
         $subStreams = @($probeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "subtitle" -and $textSubtitleCodecs -contains [string](Get-ObjectField $_ "codec_name" "") })
+
         $subtitleCount = $subStreams.Count
+
         # MP4 cannot carry every source stream. Count what is intentionally left behind so the
+
         # drop is visible at runtime instead of only in the README.
+
         $allVideoStreams = @($probeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "video" })
+
         $coverStreamCount = @($allVideoStreams | Where-Object { [int](Get-ObjectField (Get-ObjectField $_ "disposition") "attached_pic" 0) -eq 1 }).Count
+
         $extraVideoCount = [math]::Max(0, $allVideoStreams.Count - $coverStreamCount - 1)
+
         $allSubtitleCount = @($probeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "subtitle" }).Count
+
         $bitmapSubtitleCount = [math]::Max(0, $allSubtitleCount - $subtitleCount)
+
         $dataStreamCount = @($probeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "data" }).Count
+
         $attachmentCount = @($probeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "attachment" }).Count
+
         if (($extraVideoCount + $bitmapSubtitleCount + $dataStreamCount + $attachmentCount) -gt 0) {
+
             Write-Log ("将丢弃未映射流：额外视频 {0}、位图/非文本字幕 {1}、data {2}、附件 {3} | {4}" -f $extraVideoCount,$bitmapSubtitleCount,$dataStreamCount,$attachmentCount,$File.FullName) "INFO" "streams-dropped" @{ source=$File.FullName; extraVideoStreams=$extraVideoCount; bitmapSubtitles=$bitmapSubtitleCount; dataStreams=$dataStreamCount; attachments=$attachmentCount; coverStreams=$coverStreamCount }
+
         }
+
+
 
         $streamBitrate = Convert-ToInvariantDouble (Get-ObjectField $v "bit_rate")
+
         $containerBitrate = Convert-ToInvariantDouble (Get-ObjectField (Get-ObjectField $probe "format") "bit_rate")
+
         if ($streamBitrate -gt 0) {
+
             $sourceVideoBitrateMbps = [math]::Round(($streamBitrate / 1000000), 3)
+
             $sourceBitrateBasis = "video_stream"
+
         } elseif ($containerBitrate -gt 0) {
+
             $sourceVideoBitrateMbps = [math]::Round(($containerBitrate / 1000000), 3)
+
             $sourceBitrateBasis = "container_total_fallback"
+
         }
+
+
 
         # Detect display rotation before classification/scaling. FFmpeg autorotates by default.
+
         $sideDataList = Get-ObjectField $v "side_data_list" @()
+
         if ($sideDataList) {
+
             foreach ($sideData in $sideDataList) {
+
                 $sideRotation = Get-ObjectField $sideData "rotation"
+
                 if ($null -ne $sideRotation) {
+
                     [void][double]::TryParse([string]$sideRotation, [Globalization.NumberStyles]::Any, [Globalization.CultureInfo]::InvariantCulture, [ref]$rotation)
+
                 }
+
             }
+
         }
+
         $rotateTag = Get-ObjectField (Get-ObjectField $v "tags") "rotate"
+
         if ($rotation -eq 0 -and $null -ne $rotateTag) {
+
             [void][double]::TryParse([string]$rotateTag, [Globalization.NumberStyles]::Any, [Globalization.CultureInfo]::InvariantCulture, [ref]$rotation)
+
         }
+
         $displayWidth = $width
+
         $displayHeight = $height
+
         $displaySar = 1.0
+
         $rotationNorm = ([math]::Abs($rotation) % 360)
+
         if ([math]::Abs($rotationNorm - 90) -lt 1 -or [math]::Abs($rotationNorm - 270) -lt 1) {
+
             $displayWidth = $height
+
             $displayHeight = $width
+
             $displaySar = -1.0 # recalculated from sample_aspect_ratio below
+
         }
+
         # Resolution class is finalized after SAR is applied, so anamorphic 1440x1080
+
         # with SAR 4:3 is reported as a 1920x1080 display frame, not 1440x1080.
+
         # Do this before HDR/format/interlace/HEVC skips: skipped rows must still carry a
+
         # ResolutionClass for CSV, summary.resolutionBreakdown and Search-Logs -ResolutionClass.
+
         $sar = 1.0
+
         $sampleAspectRatio = [string](Get-ObjectField $v "sample_aspect_ratio" "1:1")
+
         if ($sampleAspectRatio -match '^(\d+):(\d+)$') {
+
             $sarNum = [double]$Matches[1]; $sarDen = [double]$Matches[2]
+
             if ($sarDen -gt 0) { $sar = $sarNum / $sarDen }
+
         }
+
         $displaySar = if ($displaySar -lt 0) { if ($sar -gt 0) { 1.0 / $sar } else { 1.0 } } else { $sar }
+
         $displayAspect = if ($displayHeight -gt 0) { ($displayWidth * $displaySar) / $displayHeight } else { 1.0 }
+
         if ($displayHeight -gt 0 -and $displayAspect -gt 0) {
+
             $displayWidth = [int][math]::Round($displayHeight * $displayAspect, [MidpointRounding]::AwayFromZero)
+
         }
+
         $resolutionClass = Get-ResolutionClass $displayWidth $displayHeight
 
+
+
         $transfer = [string](Get-ObjectField $v "color_transfer" "")
+
         $primaries = [string](Get-ObjectField $v "color_primaries" "")
+
         $colorSpace = [string](Get-ObjectField $v "color_space" "")
+
         $rawBits = 0
+
         $rawBitsValue = Get-ObjectField $v "bits_per_raw_sample"
+
         if ($null -ne $rawBitsValue) { [void][int]::TryParse([string]$rawBitsValue, [ref]$rawBits) }
+
         $sideDataText = if ($sideDataList) { $sideDataList | ConvertTo-Json -Compress -Depth 5 } else { "" }
+
         $codecTag = [string](Get-ObjectField $v "codec_tag_string" "")
+
         $sourceProfile = [string](Get-ObjectField $v "profile" "")
+
         $isDolbyVision = ($codecTag -in @("dvhe","dvh1")) -or ($sourceProfile -match "(?i)dolby vision|dovi") -or ($sideDataText -match "(?i)DOVI|Dolby Vision")
+
         # BT.2020 primaries alone do not prove HDR: BT.2020 SDR is valid. Detect HDR from transfer function or HDR side data.
+
         $hasHdrTransfer = $transfer -in @("smpte2084","arib-std-b67")
+
         $hasHdrSideData = $sideDataText -match "(?i)mastering display metadata|content light level metadata|dovi configuration"
+
         $looksHDR = $hasHdrTransfer -or $hasHdrSideData -or $isDolbyVision
+
         $knownSdrTransfers = @("bt709","bt470m","bt470bg","smpte170m","smpte240m","gamma22","gamma28","linear","iec61966-2-1","iec61966-2-4","bt1361e","bt2020-10","bt2020-12")
+
         $ambiguousBt2020 = ($primaries -eq "bt2020") -and (-not $looksHDR) -and ($transfer -notin $knownSdrTransfers)
+
         if ($looksHDR) {
+
             $skipReason = "HDR_OR_DOLBY_VISION: pix_fmt=$pixelFormat transfer=$transfer primaries=$primaries colorspace=$colorSpace codecTag=$codecTag"
+
             $status = "SKIPPED_HDR"
+
             Write-Log "保护性跳过 HDR/Dolby Vision：$($File.FullName) | $skipReason" "WARN" "file-skip-hdr" @{ source=$File.FullName; resolutionClass=$resolutionClass; pixelFormat=$pixelFormat; transfer=$transfer; primaries=$primaries; colorSpace=$colorSpace }
+
             return
+
         }
+
         if ($ambiguousBt2020) {
+
             $skipReason = "BT2020_PRIMARIES_WITH_UNKNOWN_OR_UNSUPPORTED_TRANSFER: transfer=$transfer"
+
             $status = "SKIPPED_AMBIGUOUS_BT2020"
+
             Write-Log "保护性跳过色彩标签不完整的 BT.2020 素材，需确认 SDR/HDR 后再处理：$($File.FullName) | $skipReason" "WARN" "file-skip-ambiguous-color" @{ source=$File.FullName; resolutionClass=$resolutionClass; pixelFormat=$pixelFormat; transfer=$transfer; primaries=$primaries; colorSpace=$colorSpace }
+
             return
+
         }
+
+
 
         # Only encode 4:2:0 SDR sources supported by the selected output profile.
+
         if ($pixelFormat -in @("yuv420p","yuvj420p","nv12")) {
+
             $bitDepth = 8
+
             $outputPixelFormat = "yuv420p"
+
             $outputProfile = "main"
+
             $chromaSubsampling = "4:2:0"
+
         } elseif ($pixelFormat -in @("yuv420p10le","yuv420p10be","p010le","p010be")) {
+
             $bitDepth = 10
+
             $chromaSubsampling = "4:2:0"
+
             if ($Encoder -eq "amf-hevc") {
+
                 $skipReason = "AMF_10BIT_PATH_NOT_ENABLED_IN_THIS_KIT"
+
                 $status = "SKIPPED_AMF_10BIT"
+
                 Write-Log "保护性跳过 AMF 10-bit 输入；请使用默认 x265 Main10 模式：$($File.FullName)" "WARN" "file-skip-amf-10bit" @{ source=$File.FullName; resolutionClass=$resolutionClass; pixelFormat=$pixelFormat }
+
                 return
+
             }
+
             $outputPixelFormat = "yuv420p10le"
+
             $outputProfile = "main10"
+
         } else {
+
             $skipReason = "UNSUPPORTED_PIXEL_FORMAT_OR_CHROMA: pix_fmt=$pixelFormat"
+
             $status = "SKIPPED_UNSUPPORTED_FORMAT"
+
             Write-Log "保护性跳过非 4:2:0 SDR 或不支持像素格式：$($File.FullName) | $skipReason" "WARN" "file-skip-format" @{ source=$File.FullName; resolutionClass=$resolutionClass; pixelFormat=$pixelFormat }
+
             return
+
         }
+
         $fieldOrder = [string](Get-ObjectField $v "field_order" "unknown")
+
         if ($fieldOrder -in @("tt","bb","tb","bt")) {
+
             $skipReason = "INTERLACED_SOURCE: field_order=$fieldOrder"
+
             $status = "SKIPPED_INTERLACED"
+
             Write-Log "保护性跳过：$($File.FullName) | $skipReason" "WARN"
+
             return
+
         }
+
         if ([string]::IsNullOrWhiteSpace($fieldOrder) -or $fieldOrder -eq "unknown") {
+
             # Containers/codecs that do not declare field order (common in some TS/AVI/MKV files)
+
             # are treated as progressive. Keep it visible instead of silently assuming.
+
             Write-Log "源未声明 field_order（$fieldOrder），按逐行处理；若画面有梳状条纹，请先人工去隔行再压制：$($File.FullName)" "WARN" "file-field-order-unknown" @{ source=$File.FullName; fieldOrder=$fieldOrder; codec=$sourceCodec }
+
         }
+
         if ($SkipExistingHEVC -and $sourceCodec -in @("hevc","h265")) {
+
             $skipReason = "SOURCE_ALREADY_HEVC"
+
             $status = "SKIPPED_EXISTING_HEVC"
+
             Write-Log "跳过已是 HEVC 的源文件（如确实要重压，请不使用 -SkipExistingHEVC）：$($File.FullName)" "WARN"
+
             return
+
         }
+
         if ($width -le 0 -or $height -le 0 -or $duration -le 0) { throw "源视频参数不完整" }
+
         $outputWidth = $displayWidth
+
         $outputHeight = $displayHeight
+
         $needScale = $false
+
         if ($MaxHeight -gt 0 -and $displayHeight -gt $MaxHeight) {
+
             $outputHeight = $MaxHeight
+
             $outputWidth = [int]([math]::Floor((($outputHeight * $displayAspect) / 2.0)) * 2)
+
             $needScale = $true
+
         } elseif (($displayWidth % 2) -ne 0 -or ($displayHeight % 2) -ne 0 -or [math]::Abs($sar - 1.0) -gt 0.0001) {
+
             # Normalize odd 4:2:0 geometry and non-square pixels to even square-pixel output.
+
             $outputHeight = [int]([math]::Floor($displayHeight / 2.0) * 2)
+
             $outputWidth = [int]([math]::Floor((($outputHeight * $displayAspect) / 2.0)) * 2)
+
             $needScale = $true
+
         }
+
         if ($outputWidth -lt 2 -or $outputHeight -lt 2) { throw "计算得到的输出分辨率无效：${outputWidth}x${outputHeight}" }
+
         $outputResolutionClass = Get-ResolutionClass $outputWidth $outputHeight
+
         if ($needScale) {
+
             # Use precomputed display geometry. A generic scale=w=-2:h=... can calculate against
+
             # coded dimensions before SAR is flattened, producing e.g. 960x720 (4:3) from a
+
             # 1440x1080 SAR 4:3 source whose display aspect is 16:9. Explicit dimensions avoid it.
+
             $scaleFilter = "scale=w=${outputWidth}:h=${outputHeight}:flags=lanczos,setsar=1"
+
         }
+
         if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
 
+
+
         $ffArgs = New-Object System.Collections.Generic.List[string]
+
         foreach ($a in @("-hide_banner","-nostdin","-y","-i",$File.FullName,"-map","0:$(Get-ObjectField $v "index" 0)")) { $ffArgs.Add([string]$a) }
 
+
+
         # Copy common MP4-compatible lossy/lossless codecs. Convert FLAC and integer PCM to ALAC.
+
         # Float PCM and uncommon codecs fall back to AAC because ALAC accepts integer PCM sample formats.
+
         for ($i=0; $i -lt $audioStreams.Count; $i++) {
+
             $s = $audioStreams[$i]
+
             $audioCodec = [string](Get-ObjectField $s "codec_name" "")
+
             $ffArgs.Add("-map"); $ffArgs.Add("0:$(Get-ObjectField $s "index" 0)")
+
             if (@("aac","mp3","ac3","eac3","alac") -contains $audioCodec) {
+
                 $ffArgs.Add("-c:a:$i"); $ffArgs.Add("copy")
+
             } elseif (@("flac","pcm_s16le","pcm_s24le","pcm_s32le") -contains $audioCodec) {
+
                 $ffArgs.Add("-c:a:$i"); $ffArgs.Add("alac")
+
             } else {
+
                 $ffArgs.Add("-c:a:$i"); $ffArgs.Add("aac")
+
                 $sourceChannels = [int](Convert-ToInvariantDouble (Get-ObjectField $s "channels" 2))
+
                 if ($sourceChannels -lt 1) { $sourceChannels = 2 }
+
                 $ffArgs.Add("-b:a:$i"); $ffArgs.Add((Get-FallbackAudioBitrate $sourceChannels))
+
             }
+
         }
+
+
 
         # MP4 text subtitles: convert to mov_text. Bitmap subtitles and ASS styling/attachments cannot be preserved fully in MP4.
+
         for ($i=0; $i -lt $subStreams.Count; $i++) {
+
             $ffArgs.Add("-map"); $ffArgs.Add("0:$(Get-ObjectField $subStreams[$i] "index" 0)")
+
             $ffArgs.Add("-c:s:$i"); $ffArgs.Add("mov_text")
+
         }
+
         $ffArgs.Add("-map_metadata"); $ffArgs.Add("0")
+
         $ffArgs.Add("-map_chapters"); $ffArgs.Add("0")
 
+
+
         if ($needScale) {
+
             $ffArgs.Add("-vf"); $ffArgs.Add($scaleFilter)
+
         }
+
         # Verified against libx265: it rejects gamma22/gamma28 ("Invalid value for transfer") and
+
         # then writes no VUI transfer at all. Neither encoder can signal these, so the tag is
+
         # dropped by design and output validation allows exactly that.
+
         $unrepresentableTransfers = @("gamma22","gamma28")
+
         if ($transfer -in $unrepresentableTransfers) {
+
             $transferTagDropped = $true
+
             Write-Log "源色 transfer=$transfer 无法写入 HEVC VUI（编码器只接受有限名称）；输出 transfer 标记将为 unknown，其余流程继续：$($File.FullName)" "WARN" "color-transfer-not-representable" @{ source=$File.FullName; transfer=$transfer; encoder=$Encoder }
+
         }
+
         if ($Encoder -eq "x265") {
+
             $x265Params = "pools=${X265Pools}:frame-threads=${X265FrameThreads}:" + [string]$script:Profiles[$Profile].X265
+
             $allowedPrimaries = @("bt709","bt470m","bt470bg","smpte170m","smpte240m","film","bt2020","smpte428","smpte431","smpte432","jedec-p22")
+
             $allowedTransfers = @("bt709","bt470m","bt470bg","smpte170m","smpte240m","linear","log100","log316","iec61966-2-4","bt1361e","iec61966-2-1","bt2020-10","bt2020-12","smpte2084","smpte428","arib-std-b67")
+
             $allowedMatrices = @("gbr","bt709","fcc","bt470bg","smpte170m","smpte240m","ycgco","bt2020nc","bt2020c","smpte2085","chroma-derived-nc","chroma-derived-c","ictcp")
+
             if ($primaries -in $allowedPrimaries) { $x265Params += ":colorprim=$primaries" }
+
             if ($transfer -in $allowedTransfers) {
+
                 $x265Params += ":transfer=$transfer"
+
             }
+
             if ($colorSpace -in $allowedMatrices) { $x265Params += ":colormatrix=$colorSpace" }
+
             foreach ($a in @("-c:v","libx265","-preset",$Preset,"-crf",[string]$CRF,"-pix_fmt",$outputPixelFormat,"-profile:v",$outputProfile,"-tag:v","hvc1","-x265-params",$x265Params)) { $ffArgs.Add([string]$a) }
+
         } else {
+
             # AMF CQP is a speed-oriented fallback; its QP values are not numerically equivalent to x265 CRF.
+
             foreach ($a in @("-c:v","hevc_amf","-usage","transcoding","-quality","quality","-rc","cqp","-qp_i",[string][math]::Min(51,$CRF),"-qp_p",[string][math]::Min(51,($CRF+2)),"-pix_fmt","nv12","-profile:v","main","-tag:v","hvc1")) { $ffArgs.Add([string]$a) }
+
         }
+
         $sourceColorRange = [string](Get-ObjectField $v "color_range" "")
+
         if ($sourceColorRange -in @("tv","pc")) {
+
             $ffArgs.Add("-color_range"); $ffArgs.Add($sourceColorRange)
+
         } elseif ($pixelFormat -eq "yuvj420p") {
+
             # Legacy JPEG-range pixel format implies full range even if FFprobe omitted color_range.
+
             $sourceColorRange = "pc"
+
             $ffArgs.Add("-color_range"); $ffArgs.Add("pc")
+
         }
+
         if ($primaries -and $primaries -ne "unknown") { $ffArgs.Add("-color_primaries"); $ffArgs.Add($primaries) }
+
         if ($transfer -and $transfer -ne "unknown") { $ffArgs.Add("-color_trc"); $ffArgs.Add($transfer) }
+
         if ($colorSpace -and $colorSpace -ne "unknown") { $ffArgs.Add("-colorspace"); $ffArgs.Add($colorSpace) }
+
         foreach ($a in @("-fps_mode","passthrough","-max_muxing_queue_size","2048","-movflags","+faststart","-stats_period",[string]$ProgressRefreshSeconds,"-progress","pipe:1","-nostats",$temp)) { $ffArgs.Add([string]$a) }
 
+
+
         $scaleLabel = if ($needScale) { $scaleFilter } else { "none" }
+
         Write-Log ("源参数：{0}x{1}（显示尺寸 {2}x{3}，{4}）@ {5:N3} fps, {6:N2}s, codec={7}, pix_fmt={8}, bitDepth={9}, 输出={10}x{11}, scale={12}, {13:N2} MB" -f $width,$height,$displayWidth,$displayHeight,$resolutionClass,$fps,$duration,$sourceCodec,$pixelFormat,$bitDepth,$outputWidth,$outputHeight,$scaleLabel,$srcMB) "INFO" "source-probe" @{ source=$File.FullName; width=$width; height=$height; displayWidth=$displayWidth; displayHeight=$displayHeight; resolutionClass=$resolutionClass; outputWidth=$outputWidth; outputHeight=$outputHeight; outputResolutionClass=$outputResolutionClass; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceCodec=$sourceCodec; fps=$fps; durationSeconds=$duration; maxHeight=$MaxHeight; scaleFilter=$scaleFilter }
+
         $encodeResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -Index $Index -Total $Total -DisplayName $File.Name -StderrLog $fileLogPath
+
         $encodeSeconds = [math]::Round($encodeResult.ElapsedSeconds, 2)
+
         if ($encodeResult.ExitCode -ne 0) {
+
             $tail = ""
+
             if (Test-Path -LiteralPath $fileLogPath) { $tail = (Get-Content -LiteralPath $fileLogPath -Tail 25 -ErrorAction SilentlyContinue) -join " | " }
+
             throw "FFmpeg 编码失败，退出码：$($encodeResult.ExitCode)。stderr 日志：$fileLogPath。末尾信息：$tail"
+
         }
+
         if (-not (Test-Path -LiteralPath $temp) -or (Get-Item -LiteralPath $temp).Length -lt 1024) { throw "输出文件不存在或异常过小" }
+
         Write-Log "编码结束，开始输出容器/流信息校验：$($File.Name)" "INFO" "validation-start" @{ source=$File.FullName; temp=$temp }
+
         if (-not $NoProgress) {
+
             Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status "文件 $Index/$Total 输出校验：$($File.Name)" -PercentComplete ([math]::Min(99.9,((($Index - 0.01) / [math]::Max(1,$Total)) * 100.0)))
+
             Write-Progress -Id 2 -ParentId 1 -Activity "输出校验" -Status "检查容器、分辨率、时长、音轨和字幕" -PercentComplete 50
+
         }
+
+
 
         $outProbe = Get-Probe $temp
+
         $outProbeStreams = @(Get-ObjectField $outProbe "streams" @())
+
         $outVideo = @($outProbeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "video" } | Select-Object -First 1)
+
         if ($outVideo.Count -eq 0) { throw "输出文件没有可识别的视频流" }
+
         $outWidth = [int](Get-ObjectField $outVideo[0] "width" 0)
+
         $outHeight = [int](Get-ObjectField $outVideo[0] "height" 0)
+
         if ([math]::Abs($outWidth - $outputWidth) -gt 2 -or [math]::Abs($outHeight - $outputHeight) -gt 2) { throw "输出分辨率不符合预期：预期=${outputWidth}x${outputHeight} 实际=${outWidth}x${outHeight}" }
+
         $actualOutputCodec = [string](Get-ObjectField $outVideo[0] "codec_name" "")
+
         if ($actualOutputCodec -ne "hevc") { throw "输出视频编码不是 HEVC：$actualOutputCodec" }
+
         $expectedProbeProfile = if ($outputProfile -eq "main10") { "Main 10" } else { "Main" }
+
         $actualOutputProfile = [string](Get-ObjectField $outVideo[0] "profile" "")
+
         if ($actualOutputProfile -ne $expectedProbeProfile) { throw "输出 HEVC Profile 不符合预期：预期=$expectedProbeProfile 实际=$actualOutputProfile" }
+
         $actualOutputPixFmt = [string](Get-ObjectField $outVideo[0] "pix_fmt" "")
+
         if ($bitDepth -eq 10) {
+
             if ($actualOutputPixFmt -ne "yuv420p10le") { throw "输出位深/像素格式不符合预期：预期=yuv420p10le 实际=$actualOutputPixFmt" }
+
         } elseif ($Encoder -eq "amf-hevc") {
+
             # AMF/FFmpeg builds may expose the encoder's 8-bit 4:2:0 output as nv12 or yuv420p.
+
             # Do not silently accept a bit-depth/chroma change; still require an 8-bit 4:2:0 format.
+
             if ($actualOutputPixFmt -notin @("nv12","yuv420p","yuvj420p")) {
+
                 throw "AMF 输出位深/像素格式不符合预期：8-bit 4:2:0 实际=$actualOutputPixFmt"
+
             }
+
         } elseif ($actualOutputPixFmt -notin @("yuv420p","yuvj420p")) {
+
             throw "输出位深/像素格式不符合预期：8-bit 4:2:0 实际=$actualOutputPixFmt"
+
         }
+
         $actualOutputRange = [string](Get-ObjectField $outVideo[0] "color_range" "")
+
         if ($sourceColorRange -in @("tv","pc") -and $actualOutputRange -ne $sourceColorRange) {
+
             throw "输出色彩范围与源不一致：预期=$sourceColorRange 实际=$actualOutputRange"
+
         }
+
         $expectedColorTags = @{
+
             color_primaries = $primaries
+
             color_transfer = $transfer
+
             color_space = $colorSpace
+
         }
+
         foreach ($fieldName in $expectedColorTags.Keys) {
+
             $expectedColor = [string]$expectedColorTags[$fieldName]
+
             if (-not [string]::IsNullOrWhiteSpace($expectedColor) -and $expectedColor -ne "unknown") {
+
                 $actualColor = [string](Get-ObjectField $outVideo[0] $fieldName "")
+
                 if ($fieldName -eq "color_transfer" -and $transferTagDropped) {
+
                     # libx265 cannot signal gamma22/gamma28; the tag is dropped by design.
+
                     if ($actualColor -notin @("unknown","")) { throw "输出色彩元数据不一致：$fieldName 预期可丢失，实际=$actualColor" }
+
                 } elseif ($actualColor -ne $expectedColor) {
+
                     throw "输出色彩元数据不一致：$fieldName 预期=$expectedColor 实际=$actualColor"
+
                 }
+
             }
+
         }
+
         $outDuration = Convert-ToInvariantDouble (Get-ObjectField (Get-ObjectField $outProbe "format") "duration")
+
         if ($outDuration -le 0) { $outDuration = Convert-ToInvariantDouble (Get-ObjectField $outVideo[0] "duration") }
+
         if ($outDuration -le 0) {
+
             $outDurationTs = Convert-ToInvariantDouble (Get-ObjectField $outVideo[0] "duration_ts")
+
             $outTimeBase = Convert-Fraction ([string](Get-ObjectField $outVideo[0] "time_base" "0/0"))
+
             if ($outDurationTs -gt 0 -and $outTimeBase -gt 0) { $outDuration = $outDurationTs * $outTimeBase }
+
         }
+
         if ($outDuration -le 0) { throw "FFprobe 未能读取输出时长" }
-        $allowedDelta = [math]::Max(2.0, $duration * 0.01)
+
+        # Allow one frame plus a small timestamp-rounding floor; if FPS is unknown, fall
+        # back to 100 ms. Cap at 2 s so a fixed tolerance cannot hide short-clip truncation.
+        $frameDurationTolerance = if ($fps -gt 0) { 1.0 / $fps } else { 0.1 }
+        $allowedDelta = [math]::Min(2.0, [math]::Max(0.02, [math]::Max($frameDurationTolerance, $duration * 0.001)))
+
         if ([math]::Abs($outDuration - $duration) -gt $allowedDelta) { throw "输出时长偏差过大：源=$duration 输出=$outDuration" }
+
         $outAudioCount = @($outProbeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "audio" }).Count
+
         if ($outAudioCount -ne $audioCount) { throw "音轨数量不一致：源=$audioCount 输出=$outAudioCount" }
+
         $outSubtitleCount = @($outProbeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "subtitle" }).Count
+
         if ($outSubtitleCount -ne $subtitleCount) { throw "文本字幕数量不一致：源可映射=$subtitleCount 输出=$outSubtitleCount" }
 
+
+
         if (-not $NoDecodeVerify) {
+
             Write-Log "执行完整视频/音频解码回归检查：$base" "INFO" "decode-verify-start" @{ source=$File.FullName; temp=$temp }
+
             if (-not $NoProgress) { Write-Progress -Id 2 -ParentId 1 -Activity "完整解码验证" -Status "正在完整读取视频和音频流；大文件可能需要较长时间" -PercentComplete 0 }
+
             $decodeCheck = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$temp,"-map","0:v:0","-map","0:a?","-f","null","NUL") $script:LogFile
+
             if ($decodeCheck.ExitCode -ne 0) { throw "完整解码检查失败，退出码：$($decodeCheck.ExitCode)" }
+
             Write-Log "完整视频/音频解码回归检查通过：$base" "INFO" "decode-verify-success" @{ source=$File.FullName }
+
         }
+
+
 
         # Remove old provenance before publishing a replacement. If the process is interrupted
+
         # between output publication and writing the new manifest, the next run must treat it as untracked.
+
         $File.Refresh()
+
         if (-not $File.Exists) { throw "源文件在压制期间被删除，拒绝发布输出：$($File.FullName)" }
+
         if ([long]$File.Length -ne [long]$sourceBytes -or [long]$File.LastWriteTimeUtc.Ticks -ne $sourceLastWriteUtcTicks) {
+
             throw "源文件在压制期间发生变化，拒绝发布可能不一致的输出：$($File.FullName)"
+
         }
+
         if (Test-Path -LiteralPath $manifestPath) {
+
             Remove-Item -LiteralPath $manifestPath -Force
+
         }
+
         if (Test-Path -LiteralPath $dest) {
+
             if ($Overwrite) { [IO.File]::Replace($temp, $dest, [NullString]::Value) }
+
             else { throw "目标文件已存在：$dest" }
+
         } else {
+
             Move-Item -LiteralPath $temp -Destination $dest
+
         }
+
         $outMB = Get-SizeMB $dest
+
         $outBytes = (Get-Item -LiteralPath $dest).Length
+
         if ($outBytes -gt 0 -and $sourceBytes -gt 0) {
+
             $ratio = [math]::Round($sourceBytes / $outBytes, 3)
+
             $reduction = [math]::Round((1 - ($outBytes / $sourceBytes)) * 100, 2)
+
             $largerThanSource = $outBytes -gt $sourceBytes
+
         }
+
         if ($largerThanSource) {
+
             # CRF is a quality target, not a size guarantee: already-efficient sources (low-bitrate
+
             # H.264, animation) can grow. Keep SUCCESS (the output is valid) but make it visible.
+
             Write-Log ("输出比源文件大：{0} | {1:N2} MB -> {2:N2} MB（{3:N2}%）；该文件白压，考虑跳过此内容或换更高 CRF" -f $dest,$srcMB,$outMB,$reduction) "WARN" "output-larger-than-source" @{ source=$File.FullName; output=$dest; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction }
+
         }
+
         if ($encodeResult.LastProgress -and $encodeResult.LastProgress.ContainsKey("frame")) {
+
             [void][long]::TryParse([string]$encodeResult.LastProgress["frame"], [ref]$encodedFrameCount)
+
         }
+
         if ($encodeSeconds -gt 0) {
+
             $realTimeFactor = [math]::Round($duration / $encodeSeconds, 3)
+
             if ($encodedFrameCount -gt 0) { $encodeFPS = [math]::Round($encodedFrameCount / $encodeSeconds, 2) }
+
             elseif ($fps -gt 0) { $encodeFPS = [math]::Round(($duration * $fps) / $encodeSeconds, 2) }
+
         }
+
         if ($duration -gt 0) { $outBitrateMbps = [math]::Round(($outBytes * 8 / $duration) / 1000000, 3) }
+
         $manifest = [ordered]@{
+
             kitVersion = "3.8"
+
             source = $File.FullName
+
             sourceBytes = [long]$sourceBytes
+
             sourceLastWriteUtcTicks = [long]$sourceLastWriteUtcTicks
+
             profile = $Profile
+
             encoder = $Encoder
+
             crf = $CRF
+
             preset = $Preset
+
             maxHeight = $MaxHeight
+
             outputDurationSeconds = [double]$outDuration
+
             outputCodec = [string](Get-ObjectField $outVideo[0] "codec_name" "")
+
             outputProfile = [string](Get-ObjectField $outVideo[0] "profile" "")
+
             outputPixelFormat = [string](Get-ObjectField $outVideo[0] "pix_fmt" "")
+
             outputAudioCount = [int]$outAudioCount
+
             outputSubtitleCount = [int]$outSubtitleCount
+
             x265Pools = $X265Pools
+
             x265FrameThreads = $X265FrameThreads
+
             encoderParamHash = $currentEncoderParamHash
+
             audioPolicyVersion = [string]$script:AudioPolicyVersion
+
             sourceWidth = $width
+
             sourceHeight = $height
+
             outputWidth = $outputWidth
+
             outputHeight = $outputHeight
+
             bitDepth = $bitDepth
+
             outputBytes = [long]$outBytes
+
             ffmpegVersion = [string]$script:FFmpegVersion
+
             completedAt = (Get-Date).ToString("o")
+
         }
+
         $manifestTemp = $manifestPath + ".partial"
+
         $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestTemp -Encoding UTF8
+
         Move-Item -LiteralPath $manifestTemp -Destination $manifestPath -Force
+
         $outputVideoBitrate = Convert-ToInvariantDouble (Get-ObjectField $outVideo[0] "bit_rate")
+
         if ($outputVideoBitrate -gt 0) { $outVideoBitrateMbps = [math]::Round(($outputVideoBitrate / 1000000), 3) }
+
         $status = "SUCCESS"
+
         Write-Log ("成功：{0} | {1:N2} MB -> {2:N2} MB | 缩减 {3:N2}% | 压缩比 {4}:1 | {5:N2} FPS | 实时倍速 {6:N2}x" -f $dest,$srcMB,$outMB,$reduction,$ratio,$encodeFPS,$realTimeFactor) "INFO" "file-success" @{ source=$File.FullName; output=$dest; status="SUCCESS"; index=$Index; total=$Total; resolutionClass=$resolutionClass; outputResolutionClass=$outputResolutionClass; width=$width; height=$height; outputWidth=$outputWidth; outputHeight=$outputHeight; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; framesEncoded=$encodedFrameCount; encodeFPS=$encodeFPS; realtimeFactor=$realTimeFactor; encodeSeconds=$encodeSeconds; ffmpegLog=$fileLogPath }
+
     }
+
     catch {
+
         $errorText = $_.Exception.Message
+
         Write-Log "失败：$($File.FullName) | $errorText" "ERROR" "file-failed" @{ source=$File.FullName; output=$dest; status="FAILED"; index=$Index; total=$Total; error=$errorText; ffmpegLog=$fileLogPath }
+
         if (-not $KeepFailedTemp -and $temp -and (Test-Path -LiteralPath $temp)) {
+
             Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+
         }
+
     }
+
     finally {
+
         $timer.Stop()
+
         $script:CompletedFileElapsedSeconds += $timer.Elapsed.TotalSeconds
+
         if ($status -eq "SUCCESS" -and $encodeSeconds -gt 0 -and $sourceBytes -gt 0) {
+
             $script:EncodedSourceBytesTotal += $sourceBytes
+
             $script:EncodedSecondsTotal += $encodeSeconds
+
         }
+
         if ($ownsOutputMutex -and $null -ne $outputMutex) {
+
             try { $outputMutex.ReleaseMutex() } catch {}
+
         }
+
         if ($null -ne $outputMutex) { $outputMutex.Dispose() }
+
         $script:Rows.Add([pscustomobject]@{
+
             CompletedAt = (Get-Date).ToString("o")
+
             Source = $File.FullName
+
             Output = if ($status -in @("SUCCESS","SKIPPED_EXISTS")) { $dest } else { "" }
+
             Profile = $Profile; Encoder = $Encoder; CRF = $CRF; Preset = $Preset
+
             SourceCodec = $sourceCodec; SourcePixelFormat = $pixelFormat; BitDepth = $bitDepth; ChromaSubsampling = $chromaSubsampling
+
             Width = $width; Height = $height; DisplayWidth = $displayWidth; DisplayHeight = $displayHeight
+
             OutputWidth = $outputWidth; OutputHeight = $outputHeight; ResolutionClass = $resolutionClass; OutputResolutionClass = $outputResolutionClass
+
             MaxHeight = $MaxHeight; ScaleFilter = $scaleFilter; FPS = [math]::Round($fps,3)
+
             DurationSeconds = [math]::Round($duration,2); AudioTracks = $audioCount; TextSubtitleTracks = $subtitleCount
+
             SourceReportedBitrateMbps = $sourceVideoBitrateMbps; SourceBitrateBasis = $sourceBitrateBasis
+
             SourceBytes = $sourceBytes; OutputBytes = $outBytes
+
             SourceMB = $srcMB; OutputMB = $outMB; OutputVideoBitrateMbps = $outVideoBitrateMbps
+
             OutputTotalBitrateMbps = $outBitrateMbps; ReductionPercent = $reduction; CompressionRatio = $ratio
+
             LargerThanSource = [bool]$largerThanSource
+
             FramesEncoded = $encodedFrameCount; EncodeFPS = $encodeFPS; RealTimeFactor = $realTimeFactor
+
             EncodeSeconds = $encodeSeconds; TotalElapsedSeconds = [math]::Round($timer.Elapsed.TotalSeconds,1)
+
             ProjectedMinutesPerSourceHour = if ($realTimeFactor -gt 0) { [math]::Round(60 / $realTimeFactor,1) } else { 0 }
+
             Status = $status; SkipReason = $skipReason; Error = $errorText
+
             FFmpegLog = if ($fileLogPath -and (Test-Path -LiteralPath $fileLogPath)) { $fileLogPath } else { "" }
+
         })
+
         Save-Report
+
         if ($status -ne "SUCCESS" -and $status -notlike "SKIPPED*") {
+
             Write-Log "文件结束状态：$status | $($File.FullName)" "ERROR" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; error=$errorText }
+
         } elseif ($status -like "SKIPPED*") {
+
             Write-Log "文件结束状态：$status | $($File.FullName)" "INFO" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; reason=$skipReason }
+
         } else {
+
             Write-Log "文件处理完成：$($File.FullName)" "INFO" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total }
+
         }
+
     }
+
 }
 
+
+
 $ffmpegVersion = (& $script:FFmpeg -version 2>$null | Select-Object -First 1)
+
 $script:FFmpegVersion = [string]$ffmpegVersion
+
 Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | CRF=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | x265 pools=$X265Pools frameThreads=$X265FrameThreads | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads }
+
 $scanTimer = [Diagnostics.Stopwatch]::StartNew()
+
 $files = @(Get-VideoFiles -Path $resolvedInput -Recurse ([bool]$Recursive) -IsDirectory $inputIsDirectory | Sort-Object FullName)
+
 $scanTimer.Stop()
+
 if ($files.Count -eq 0) {
+
     Write-Log "没有找到支持的视频文件。" "WARN" "batch-empty" @{ input=$resolvedInput }
+
     $global:FFmpegBatchExitCode = 2
+
     if ($ExitWithCode) { exit 2 }
+
     return
+
 }
+
 $totalSourceBytes = Get-SafeSum -Items $files -Property "Length"
+
 $script:PendingSourceBytes = [double]$totalSourceBytes
+
 Write-Log "扫描完成：发现 $($files.Count) 个视频文件，总计 $(Format-ByteSize $totalSourceBytes)，扫描耗时 $([math]::Round($scanTimer.Elapsed.TotalSeconds,1)) 秒" "INFO" "batch-scan" @{ fileCount=$files.Count; totalSourceBytes=$totalSourceBytes; scanSeconds=[math]::Round($scanTimer.Elapsed.TotalSeconds,2) }
+
 for ($i=0; $i -lt $files.Count; $i++) {
+
     $file = $files[$i]
+
     if (-not $NoProgress) { Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status ("准备文件 {0}/{1}：{2}" -f ($i+1),$files.Count,$file.Name) -PercentComplete (($i / [double]$files.Count) * 100) }
+
     Invoke-One -File $file -Index ($i+1) -Total $files.Count
+
     $done = $i + 1
+
     if (-not $NoProgress) {
+
         Write-Progress -Id 2 -ParentId 1 -Activity "当前文件" -Completed -ErrorAction SilentlyContinue
+
         $displayFailed = @($script:Rows | Where-Object { $_.Status -in @("FAILED","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
+
         $displaySkipped = @($script:Rows | Where-Object { $_.Status -like "SKIPPED*" -and $_.Status -notin @("SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
+
         Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status ("已处理 {0}/{1} | 成功 {2} | 失败/需处理 {3} | 跳过 {4}" -f $done,$files.Count,@($script:Rows | Where-Object Status -eq "SUCCESS").Count,$displayFailed,$displaySkipped) -PercentComplete (($done / [double]$files.Count) * 100)
+
     }
+
 }
+
 if (-not $NoProgress) {
+
     Write-Progress -Id 2 -Activity "当前文件" -Completed -ErrorAction SilentlyContinue
+
     Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Completed -ErrorAction SilentlyContinue
+
 }
+
 Save-Report
+
 $success = @($script:Rows | Where-Object Status -eq "SUCCESS").Count
+
 $failed = @($script:Rows | Where-Object { $_.Status -in @("FAILED","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
+
 $skipped = @($script:Rows | Where-Object { $_.Status -like "SKIPPED*" -and $_.Status -notin @("SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
+
 $successfulRows = @($script:Rows | Where-Object Status -eq "SUCCESS")
+
 $verifiedRows = @($script:Rows | Where-Object { $_.Status -in @("SUCCESS","SKIPPED_EXISTS") })
+
 $sourceBytesAll = [double](Get-SafeSum -Items @($script:Rows.ToArray()) -Property "SourceBytes")
+
 $successfulSourceBytes = [double](Get-SafeSum -Items $successfulRows -Property "SourceBytes")
+
 $outputBytesAll = [double](Get-SafeSum -Items $successfulRows -Property "OutputBytes")
+
 $verifiedSourceBytes = [double](Get-SafeSum -Items $verifiedRows -Property "SourceBytes")
+
 $verifiedOutputBytes = [double](Get-SafeSum -Items $verifiedRows -Property "OutputBytes")
+
 $totalEncodeSeconds = [double](Get-SafeSum -Items @($script:Rows.ToArray()) -Property "EncodeSeconds")
+
 $batchElapsed = (Get-Date) - $script:RunStarted
+
 $resolutionSummary = @{}
+
 foreach ($className in @("SD_BELOW_720P","HD_720P_CLASS","FHD_1080P_CLASS","QHD_1440P_CLASS","UHD_4K_PLUS_CLASS")) {
+
     $classRows = @($script:Rows | Where-Object { $_.ResolutionClass -eq $className })
+
     $classSuccess = @($classRows | Where-Object Status -eq "SUCCESS")
+
     $classSourceBytes = [double](Get-SafeSum -Items $classSuccess -Property "SourceBytes")
+
     $classOutputBytes = [double](Get-SafeSum -Items $classSuccess -Property "OutputBytes")
+
     $classVerified = @($classRows | Where-Object { $_.Status -in @("SUCCESS","SKIPPED_EXISTS") })
+
     $classVerifiedSourceBytes = [double](Get-SafeSum -Items $classVerified -Property "SourceBytes")
+
     $classVerifiedOutputBytes = [double](Get-SafeSum -Items $classVerified -Property "OutputBytes")
+
     $resolutionSummary[$className] = [ordered]@{ found=$classRows.Count; success=$classSuccess.Count; verified=$classVerified.Count; failed=@($classRows | Where-Object { $_.Status -in @("FAILED","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count; skipped=@($classRows | Where-Object { $_.Status -like "SKIPPED*" -and $_.Status -notin @("SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count; sourceBytes=$classSourceBytes; outputBytes=$classOutputBytes; reductionPercent=if($classSourceBytes -gt 0){[math]::Round((1-($classOutputBytes/$classSourceBytes))*100,2)}else{0}; verifiedSourceBytes=$classVerifiedSourceBytes; verifiedOutputBytes=$classVerifiedOutputBytes; verifiedReductionPercent=if($classVerifiedSourceBytes -gt 0){[math]::Round((1-($classVerifiedOutputBytes/$classVerifiedSourceBytes))*100,2)}else{0} }
+
 }
+
 $verifiedReductionPercent = if ($verifiedSourceBytes -gt 0) { [math]::Round((1 - ($verifiedOutputBytes / $verifiedSourceBytes))*100,2) } else { 0 }
+
 $summary = [ordered]@{
+
     runId = $script:RunId
+
     startedAt = $script:RunStarted.ToString("o")
+
     finishedAt = (Get-Date).ToString("o")
+
     elapsedSeconds = [math]::Round($batchElapsed.TotalSeconds,2)
+
     input = $resolvedInput
+
     output = $script:OutputRoot
+
     profile = $Profile
+
     encoder = $Encoder
+
     crf = $CRF
+
     preset = $Preset
+
     maxHeight = $MaxHeight
+
     x265Pools = $X265Pools
+
     x265FrameThreads = $X265FrameThreads
+
     filesFound = $files.Count
+
     success = $success
+
     failed = $failed
+
     skipped = $skipped
+
     allInputBytes = $sourceBytesAll
+
     successfulSourceBytes = $successfulSourceBytes
+
     outputTotalBytes = $outputBytesAll
+
     verifiedFileCount = $verifiedRows.Count
+
     verifiedSourceBytes = $verifiedSourceBytes
+
     verifiedOutputBytes = $verifiedOutputBytes
+
     verifiedSourceMB = [math]::Round($verifiedSourceBytes / 1MB,2)
+
     verifiedOutputMB = [math]::Round($verifiedOutputBytes / 1MB,2)
+
     verifiedReductionPercent = $verifiedReductionPercent
+
     largerOutputCount = @($successfulRows | Where-Object { $_.LargerThanSource }).Count
+
     resolutionBreakdown = $resolutionSummary
+
     sourceTotalMB = [math]::Round($sourceBytesAll / 1MB,2)
+
     successfulSourceMB = [math]::Round($successfulSourceBytes / 1MB,2)
+
     outputTotalMB = [math]::Round($outputBytesAll / 1MB,2)
+
     reductionPercentSuccessfulOnly = if ($successfulSourceBytes -gt 0) { [math]::Round((1 - ($outputBytesAll / $successfulSourceBytes))*100,2) } else { 0 }
+
     totalEncodeSeconds = [math]::Round($totalEncodeSeconds,2)
+
     report = $script:CsvFile
+
     log = $script:LogFile
+
     events = $script:EventsFile
+
 }
+
 $summary | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:SummaryFile -Encoding UTF8
+
 Write-Log "批次结束 | 发现=$($files.Count) 成功=$success 失败=$failed 跳过=$skipped | 新编码输出=$(Format-ByteSize $outputBytesAll) | 已验证输出=$(Format-ByteSize $verifiedOutputBytes) | 已验证压缩率=$verifiedReductionPercent% | 报告=$script:CsvFile" "INFO" "batch-finish" @{ filesFound=$files.Count; success=$success; failed=$failed; skipped=$skipped; encodedOutputBytes=$outputBytesAll; verifiedOutputBytes=$verifiedOutputBytes; verifiedSourceBytes=$verifiedSourceBytes; summary=$script:SummaryFile; report=$script:CsvFile }
+
 Write-Host "`n日志：$script:LogFile"
+
 Write-Host "事件：$script:EventsFile"
+
 Write-Host "CSV 报告：$script:CsvFile"
+
 Write-Host "汇总：$script:SummaryFile"
+
 Write-Host "FFmpeg 详细日志：$script:FfmpegLogDir"
+
 $global:FFmpegBatchExitCode = if ($failed -gt 0) { 1 } else { 0 }
+
 if ($ExitWithCode) { exit $global:FFmpegBatchExitCode }
+
 return
+

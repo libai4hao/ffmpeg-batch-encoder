@@ -240,3 +240,35 @@
 - `Benchmark-Profile.ps1` 在 `C:\Users\li\AppData\Local\Temp\bench 输出[一]，中文` 冒烟通过；`Search-Logs.ps1 -ExportCsv` 导出到 `导出 目录[五]，中文\报告 结果.csv` 通过；`Run-NightBatch.ps1` 输出根 `夜间 输出[六]，中文` 下 Live 7/7 成功、两个空批次按空告警处理。
 - 未覆盖：文件名含真实 ASCII 通配符 `*`/`?`（Windows 不允许）；含全角斜杠/反斜杠等极端符号已单独直探 FFprobe 通过，但未纳入自动回归。
 
+
+
+## V3.8.6 — Benchmark/主脚本一致性复核与批处理边界收紧
+
+本轮基于发布 ZIP 的完整脚本、README、配置与历史审查文档复核。重点检查 Benchmark 是否能代表正式批处理路径，以及短片、非标准输入格式、旋转/SAR 与回归失败现场的处理。
+
+### 本轮发现与处理
+
+| 优先级 | 发现 | 风险/结论 | 处理 |
+|---|---|---|---|
+| P1 | Benchmark 原来没有完整复刻正式脚本的旋转矩阵 + SAR 显示几何 | 对带 90°/270° 显示矩阵或非 1:1 SAR 的片源，测速尺寸可能与正式压制不一致，导致 FPS/批次耗时估算失真 | Benchmark 按正式脚本逻辑交换旋转后宽高、旋转时反转 SAR，再计算显示宽高比和 MaxHeight 偶数尺寸；记录旋转角度和计算后输出尺寸 |
+| P1 | Benchmark 对 4:2:2/4:4:4/10-bit 等输入缺少严格拒绝 | 把不受支持输入送入 Main/8-bit 4:2:0 速度测试，可能转码或失败，结果不再是同口径对比 | 仅放行 `yuv420p`/`yuvj420p`/`nv12`；拒绝 HDR mastering/content-light side data、PQ/HLG、Dolby Vision，以及 BT.2020 primaries 但无法确认 SDR transfer 的素材 |
+| P1 | 短片默认从 00:05:00 截取，且请求时长可能超过起点后的剩余片长 | 测试片段可能为空/过短，进度百分比和预计耗时分母也可能错误 | 默认起点无法取得完整请求样片时回退 00:00:00；显式越界起点报错；编码时长取请求时长与起点后剩余片长的较小值，并用该实际时长计算进度/ETA |
+| P1 | Benchmark FPS 主要由输出时长×平均帧率推算 | 对 VFR、截断或时间戳舍入片段，推算值与实际编码帧数可能不符 | 优先使用 FFmpeg `-progress` 最终 `frame` 计数除以实测耗时；缺失时才回退到输出时长×平均帧率；CSV 增加帧数、起点和请求/实际样片时长 |
+| P2 | 旧 Benchmark run ID 仅时间戳，快速重复/并发可能碰撞 | 报告、日志或样片可能覆盖 | run ID 追加短 GUID；同一轮各 profile 共用唯一 run ID，各自文件名前缀仍区分 profile |
+| P2 | Benchmark 进程读流/日志异常或中断时可能留下 FFmpeg 子进程；stderr 写入异常也可能阻止 Dispose | 长时间测速取消后仍占用 CPU/GPU 或句柄 | `finally` 检查并终止子进程，等待退出；stderr 追加失败时仍通过嵌套 `finally` Dispose 进程并停止计时器 |
+| P2 | 正式脚本对输出时长采用固定至少 2 秒或 1% 的容差 | 对短片段，1–2 秒截断可能被误判为合格输出 | 改为 `min(2s, max(20ms, 源帧时长, 源时长×0.1%))；源 FPS 未知时帧容差回退 100ms`；容差至少覆盖封装舍入/一帧误差，长片上限 2 秒 |
+| P2 | 文件扫描扩展名集合较窄 | 常见 MPEG/移动端/摄录机封装可能在扫描阶段直接漏掉 | 补 `.m2t/.mts/.mpegts/.mpg/.mpeg/.mpe/.m1v/.m2v/.3gp/.3g2/.vob/.ogv/.mxf/.asf/.f4v` 等后缀；扩展名命中不承诺封装或流映射一定可编码 |
+| P2 | 文件名回归失败时 finally 可能删除用户需要的证据 | 失败原因与生成样片被清理，增加定位成本 | 与主回归保持一致：失败现场默认保留；显式传入测试目录时只有指定 `-CleanupWorkDirectory` 才在成功后清理；增加 MTS/MPEG/3GP 名称样例 |
+| P2 | Benchmark/主脚本一致性缺乏独立回归 | 后续改滤镜/几何容易只改一侧 | 新增 `Test-Benchmark-Profile.ps1`，覆盖旋转 90° + 限高、短样片时长/帧数统计、拒绝 4:2:2；README 加入运行指令 |
+
+### 验证范围与结果
+
+- 本容器有 FFmpeg/FFprobe 7.1.5 与 libx265。命令级烟测生成 1920×1080、10fps、4 秒 SDR 片源，写入 90° display-matrix，FFprobe 读回 `rotation=90`；按主脚本相同的旋转/SAR/限高计算值编码后，输出经 FFprobe 确认是 **606×1080、yuv420p、4.000 秒、40 帧**。对应基准回归断言已据此固定为 606×1080。
+- 命令级烟测另生成 `yuv422p` 样片，FFprobe 确认其像素格式为 `yuv422p`；Benchmark 代码路径在该像素格式下会在启动编码前明确拒绝。
+- `.mts`、`.mpeg`、`.3gp` 后缀的 MP4 探针烟测均能由 FFprobe 自动识别为 MOV/MP4 家族容器；这验证的是扫描输入名的可探测性，不代表真正的 MPEG-TS、MPEG Program Stream 或 3GP 编码流在 MP4 输出端都能无损映射。
+- 静态检查确认主脚本时长容差使用已探测 FPS，并确认 Benchmark 几何公式与主脚本 90°/270° + SAR 逻辑一致；脚本和文档的版本号更新为 3.8.6。
+- **未执行** `Test-Regression.ps1`、`Test-Audio-Subtitles-Rotation.ps1`、`Test-Filename-Punctuation.ps1`、`Test-Benchmark-Profile.ps1` 等 PowerShell 集成测试：当前审查容器没有 `pwsh`/Windows PowerShell。上述 FFmpeg 命令级烟测不能替代 PowerShell 运行时测试。AMD RX 6650 XT 的 `hevc_amf` 实机初始化、长时间编码、温度/功耗与速度仍需在目标 Windows 11 主机实测。
+
+### 保持不变的编码基线
+
+本轮不改 `profiles.json` 中的 CRF、preset、x265 AQ/psy-rd、pools/frame-threads，不改 AMF QP 组合，不改音频复制/回退策略、输出映射和 sidecar `kitVersion=3.8`。目的为修复测试口径与边界验证，不以未经 A/B 的参数变化改变画质/速度基线。Benchmark 仍是 **SDR 8-bit 4:2:0 视频通道测速**，不能用来代表 Main10、音频/字幕流处理或 AMF GPU 的最终吞吐。

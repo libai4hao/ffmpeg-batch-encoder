@@ -1,6 +1,7 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.8.5
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.8.6
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
+扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。
 
 ## 目录
 
@@ -9,7 +10,8 @@
 - `Test-Environment.ps1`：检查 FFmpeg、FFprobe、libx265、AMF、`-progress pipe:1`、`-fps_mode` 和 `-stats_period`
 - `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR 样片，回归检查缩放、色彩识别、Main10、解码、断点恢复、被跳过文件的分辨率分类、CSV BOM、清单参数哈希，以及 FFmpeg 版本/输入目录变化后仍能复用已验证输出
 - `Test-Audio-Subtitles-Rotation.ps1`：回归检查音轨直拷/FLAC→ALAC/float PCM→AAC 的码率、SRT→mov_text、旋转 90° 的输出尺寸
-- `Test-Filename-Punctuation.ps1`：回归检查中文标点/全角扩展名分隔符的文件，以及带空格/中文/标点（含 `[ ]`）的目录和嵌套目录能被扫描、正常输出、覆盖发布且不产生 `..mp4`
+- `Test-Filename-Punctuation.ps1`：回归检查中文标点/全角扩展名分隔符、MTS/MPEG/3GP 等扩展名，以及带空格/中文/标点（含 `[ ]`）的目录和嵌套目录能被扫描、正常输出、覆盖发布且不产生 `..mp4`
+- `Test-Benchmark-Profile.ps1`：回归检查 Benchmark 的旋转显示尺寸、MaxHeight、短样片剩余时长、实际帧数/FPS、非 4:2:0 输入保护性拒绝
 - `Run-NightBatch.ps1`：按实拍、电影、MMD 顺序运行整夜批次
 - `START-NIGHT-BATCH.example.ps1`：夜间批次启动脚本模板
 - `Search-Logs.ps1`：按文件名、关键词、级别、状态、预设、时间范围检索日志和 CSV
@@ -74,7 +76,7 @@ CRF 是恒定质量目标，不是固定码率或固定压缩比。输出体积�
 .\Benchmark-Profile.ps1 -InputFile "D:\Videos\sample.mp4" -Profile all -Encoder x265 -Start "00:05:00" -SampleSeconds 180
 ```
 
-如果样片不足 8 分钟，脚本会在未显式给 `-Start` 时自动把起点改为 `00:00:00`；显式给一个超出时长的起点会报错。用 `-MaxHeight 1080` 可让基准与主脚本的限高缩放一致；`-KeepSamples` 保留测试片段（默认删除，只留日志和 CSV）。基准报告记录样片路径、Profile/CRF/Preset/Encoder、`X265Pools`/`X265FrameThreads`、`MaxHeight`、输出尺寸、EncodeFPS、RealTimeFactor、每小时源视频预计耗时、测试片段体积、总码率和压缩比。基准默认 `pools=8:frame-threads=2`，与主脚本一致；可用 `-X265Pools`、`-X265FrameThreads` 覆盖，报告与日志都会记录实际值。**基准脚本只接受 SDR 8-bit 4:2:0 样片**：10-bit SDR、PQ/HLG 或带 HDR side data 的样片会被拒绝；BT.2020 primaries + SDR transfer 可以接受。10-bit SDR 的实际速度请用主脚本 `Compress-Video.ps1` 的 Main10 路径实测。若 FFprobe 未提供源视频流码率，则不会伪造压缩比。用同一片段比较，才能比较不同 profile 的耗时。
+样片不足 8 分钟时，脚本会在未显式给 `-Start` 且默认 5 分钟起点无法截取完整样片时自动回退到 `00:00:00`；显式起点越界会报错，负起点会被拒绝。请求的 `-SampleSeconds` 若超过起点后的剩余片长，会自动截到文件结尾，并以实际样片时长计算进度/ETA。Benchmark 的旋转 90°/270°、SAR 显示尺寸、缩放尺寸和色彩标签与主脚本保持一致；`-MaxHeight` 仅允许 0/720/1080/1440/2160。`-KeepSamples` 保留测试片段（默认删除，只留日志和 CSV）。报告记录样片路径、Profile/CRF/Preset/Encoder、`X265Pools`/`X265FrameThreads`、旋转角度、请求/实际样片时长、实际编码帧数、FPS、实时倍速、每小时源视频预计耗时、测试片段体积、总码率和压缩比。EncodeFPS 优先用 FFmpeg progress 的实际 frame 计数计算，缺失时才回退到输出时长×平均帧率。Benchmark 只接受 SDR 8-bit 4:2:0（`yuv420p`/`yuvj420p`/`nv12`）；10-bit、4:2:2、4:4:4、PQ/HLG、HDR side data、Dolby Vision，以及 BT.2020 transfer 缺失/未知的样片会被拒绝；BT.2020 primaries + 已知 SDR transfer 可以接受。full-range `yuvj420p` 会显式保留 full-range 标签。10-bit SDR 的实际速度请用主脚本 `Compress-Video.ps1` 的 Main10 路径实测。若 FFprobe 未提供源视频流码率，则不会伪造压缩比。用同一片段比较，才能比较不同 profile 的耗时。
 
 AMF 快速模式基准：
 
@@ -126,9 +128,12 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 ```powershell
 # 中文标点/全角扩展名文件名：
 .\Test-Filename-Punctuation.ps1
+
+# Benchmark 与主脚本几何/样片边界一致性：
+.\Test-Benchmark-Profile.ps1
 ```
 
-测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、被跳过文件仍有 ResolutionClass、CSV UTF-8 BOM、新清单的 encoderParamHash/audioPolicyVersion、完整解码、第二次运行清单匹配，以及“FFmpeg 版本变化 + 输入目录移动”后仍识别 8 个已验证输出。`Test-Audio-Subtitles-Rotation.ps1` 另外覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声约 192k、单声道约 128k）、SRT→mov_text、旋转 90° 输出 240×320。`Test-Filename-Punctuation.ps1` 覆盖 `。mp4`/`．mp4`/中文标点 + 正常 `.mp4`、空格直接接 `mp4`、带 `[ ]` 的输入/输出/嵌套目录，以及 `-Overwrite` 二次发布，共 8 个文件。测试只验证当前 Windows/FFmpeg 环境，不代表 RX 6650 XT AMF 实机已经通过。
+测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、被跳过文件仍有 ResolutionClass、CSV UTF-8 BOM、新清单的 encoderParamHash/audioPolicyVersion、完整解码、第二次运行清单匹配，以及“FFmpeg 版本变化 + 输入目录移动”后仍识别 8 个已验证输出。`Test-Audio-Subtitles-Rotation.ps1` 另外覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声约 192k、单声道约 128k）、SRT→mov_text、旋转 90° 输出 240×320。`Test-Filename-Punctuation.ps1` 覆盖 `。mp4`/`．mp4`/中文标点 + 正常 `.mp4`、空格直接接 `mp4`、MTS/MPEG/3GP 扩展名、带 `[ ]` 的输入/输出/嵌套目录，以及 `-Overwrite` 二次发布，共 11 个文件。`Test-Benchmark-Profile.ps1` 覆盖旋转 90° 后限高到 1080p 的输出尺寸、短样片自动回退起点及按剩余时长截取、FFmpeg 实际帧数/FPS 报告、4:2:2 输入拒绝。测试只验证当前 Windows/FFmpeg 环境，不代表 RX 6650 XT AMF 实机已经通过。
 
 ## 4. 批量压制
 
@@ -239,7 +244,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 .\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -Profile live -Overwrite -Recursive
 ```
 
-默认已有目标必须同时满足 FFprobe 可读、旁置来源清单匹配、输出字节数/尺寸/位深/时长结构一致才会标记 `SKIPPED_EXISTS`。清单中的 FFmpeg 版本与源文件绝对路径只作为来源记录、不参与匹配：升级 FFmpeg、移动输入目录或改盘符/目录名都不会作废已验证输出（版本不一致会在批次日志里记录一次）；源文件用文件名、字节数和最后修改时间识别（改名源文件会被判为 stale）。新清单还会记录 `encoderParamHash`（x265 参数串或 AMF QP 组合的 SHA-256）和 `audioPolicyVersion`：以后修改 aq-mode/psy-rd 或音频回退策略会让旧输出变成 `SKIPPED_STALE_EXISTING`；V3.8.3 及更旧的清单没有这两个字段时按“未记录”兼容，不会被作废。V3.7 及更旧版本的清单会标记为过期，需要显式 `-Overwrite` 重新建立 V3.8 清单；没有清单的旧版输出会标记 `SKIPPED_UNTRACKED_EXISTING`；源/参数不匹配会标记 `SKIPPED_STALE_EXISTING`；损坏或结构与 V3.8 清单不一致会标记 `SKIPPED_INVALID_EXISTING`。这些需处理状态会使批次返回非零；使用 `-Overwrite` 明确重新压制。对单个无清单输出，也可以只删除该文件后重跑，避免整批重压。覆盖前先验证新临时文件，并在发布新输出前删除旧清单，避免中断后旧清单错误绑定新文件。
+默认已有目标必须同时满足 FFprobe 可读、旁置来源清单匹配、输出字节数/尺寸/位深/时长结构一致才会标记 `SKIPPED_EXISTS`。这里的“验证”是来源/清单/容器结构匹配，不代表每次续跑都会重新完整解码；完整解码只在新输出发布前默认执行，既有输出需加 `-VerifyExistingDecode` 才会重新完整读取。清单中的 FFmpeg 版本与源文件绝对路径只作为来源记录、不参与匹配：升级 FFmpeg、移动输入目录或改盘符/目录名都不会作废已验证输出（版本不一致会在批次日志里记录一次）；源文件用文件名、字节数和最后修改时间识别（改名源文件会被判为 stale）。新清单还会记录 `encoderParamHash`（x265 参数串或 AMF QP 组合的 SHA-256）和 `audioPolicyVersion`：以后修改 aq-mode/psy-rd 或音频回退策略会让旧输出变成 `SKIPPED_STALE_EXISTING`；V3.8.3 及更旧的清单没有这两个字段时按“未记录”兼容，不会被作废。V3.7 及更旧版本的清单会标记为过期，需要显式 `-Overwrite` 重新建立 V3.8 清单；没有清单的旧版输出会标记 `SKIPPED_UNTRACKED_EXISTING`；源/参数不匹配会标记 `SKIPPED_STALE_EXISTING`；损坏或结构与 V3.8 清单不一致会标记 `SKIPPED_INVALID_EXISTING`。这些需处理状态会使批次返回非零；使用 `-Overwrite` 明确重新压制。对单个无清单输出，也可以只删除该文件后重跑，避免整批重压。覆盖前先验证新临时文件，并在发布新输出前删除旧清单，避免中断后旧清单错误绑定新文件。
 
 ## 5. 自动检测、分辨率策略与保护措施
 
@@ -366,7 +371,7 @@ D:\Encoded\Movies\
 每类素材至少一段样片，确认：
 
 - [ ] 输出宽高与源文件一致；帧率/时间戳未强制改写
-- [ ] 时长误差不超过 max(2 秒, 1%)
+- [ ] 时长误差不超过 min(2 秒, max(20 毫秒, 源视频 1 帧时长, 源时长 × 0.1%))；若源 FPS 未知则按 100 毫秒帧容差
 - [ ] 音轨数量一致，完整解码通过
 - [ ] MP4 在 VLC/MPC-BE 和目标手机播放正常
 - [ ] 实拍检查运动、头发、暗部噪点；电影检查颗粒、暗部、渐变；MMD 检查轮廓、头发、粒子、透明效果和色带
