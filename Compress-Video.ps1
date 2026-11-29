@@ -24,6 +24,7 @@ param(
     [switch]$NoProgress,
     [switch]$VerifyExistingDecode,
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1,
+    [ValidateRange(0,86400)][int]$StallTimeoutSeconds = 600,
     [switch]$ExitWithCode
 )
 
@@ -47,6 +48,11 @@ $script:Profiles = @{
 $script:AudioPolicyVersion = "v2-channel-graded"
 if ($CRF -le 0) { $CRF = [int]$script:Profiles[$Profile].CRF }
 if ($MaxHeight -notin @(0,720,1080,1440,2160)) { throw "MaxHeight 仅允许 0、720、1080、1440、2160。" }
+# The watchdog measures silence between progress lines; FFmpeg emits one block per
+# -stats_period. A threshold below a few refresh periods would kill healthy encodes.
+if ($StallTimeoutSeconds -gt 0 -and $StallTimeoutSeconds -lt ($ProgressRefreshSeconds * 3)) {
+    throw "StallTimeoutSeconds（$StallTimeoutSeconds）必须至少为 ProgressRefreshSeconds（$ProgressRefreshSeconds）的 3 倍，否则正常进度刷新间隔会被误判为挂起；设为 0 可关闭看门狗。"
+}
 
 
 function Normalize-FullPath([string]$Path) {
@@ -205,9 +211,29 @@ function Invoke-FfmpegWithProgress {
         if (-not $process.Start()) { throw "无法启动 FFmpeg 进程" }
         # Drain stderr asynchronously while reading progress from stdout to avoid pipe deadlocks.
         $stderrTask = $process.StandardError.ReadToEndAsync()
+        # Read stdout through a timed async wait instead of a blocking ReadLine: a hung FFmpeg
+        # (stalled disk/driver, dead network share) would otherwise block the whole batch forever
+        # with no per-file watchdog. The 1 s wait slice also keeps Ctrl+C responsive.
+        # Note: +faststart relocates the moov atom after the last progress line and emits nothing
+        # while rewriting multi-GB outputs, so the stall threshold must cover that silent phase.
+        $stallClock = [Diagnostics.Stopwatch]::StartNew()
+        $readTask = $process.StandardOutput.ReadLineAsync()
         while ($true) {
-            $line = $process.StandardOutput.ReadLine()
+            while (-not $readTask.Wait(1000)) {
+                if ($StallTimeoutSeconds -gt 0 -and $stallClock.Elapsed.TotalSeconds -ge $StallTimeoutSeconds) {
+                    Write-Log "FFmpeg 超过 $StallTimeoutSeconds 秒无进度输出（疑似挂起），终止进程：$DisplayName" "ERROR" "ffmpeg-stalled" @{ source=$DisplayName; index=$Index; total=$Total; stallTimeoutSeconds=$StallTimeoutSeconds; elapsedSeconds=[math]::Round($clock.Elapsed.TotalSeconds,1) }
+                    try { $process.Kill(); [void]$process.WaitForExit(10000) } catch {}
+                    try {
+                        $stalledStderr = $stderrTask.GetAwaiter().GetResult()
+                        [IO.File]::WriteAllText($StderrLog, [string]$stalledStderr, ([System.Text.UTF8Encoding]::new($false)))
+                    } catch {}
+                    throw "FFmpeg 超过 $StallTimeoutSeconds 秒没有任何进度输出（疑似挂起），已终止进程。stderr 日志：$StderrLog。可用 -StallTimeoutSeconds 调整阈值（0=关闭）；+faststart 重写大文件期间同样没有进度输出，阈值需覆盖该阶段。"
+                }
+            }
+            $line = $readTask.GetAwaiter().GetResult()
             if ($null -eq $line) { break }
+            $stallClock.Restart()
+            $readTask = $process.StandardOutput.ReadLineAsync()
             if ($line -match '^([^=]+)=(.*)$') {
                 $lastState[$Matches[1]] = $Matches[2]
                 if ($Matches[1] -eq 'progress') {
@@ -921,6 +947,19 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             # 1440x1080 SAR 4:3 source whose display aspect is 16:9. Explicit dimensions avoid it.
             $scaleFilter = "scale=w=${outputWidth}:h=${outputHeight}:flags=lanczos,setsar=1"
         }
+        # Fail fast before a potentially multi-hour encode when the output volume cannot hold the
+        # result: CRF output can legitimately exceed the source size (see larger-than-source
+        # warning) and +faststart rewrites the file again. Require at least the source size free.
+        $outputDriveFreeBytes = -1.0
+        try {
+            $outputDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($destDir))
+            $outputDriveFreeBytes = [double]$outputDrive.AvailableFreeSpace
+        } catch [System.ArgumentException] {
+            # UNC/network output paths expose no DriveInfo; skip the local-volume check.
+        }
+        if ($outputDriveFreeBytes -ge 0 -and $outputDriveFreeBytes -lt $sourceBytes) {
+            throw "输出磁盘可用空间不足：$([IO.Path]::GetPathRoot($destDir)) 剩余 $(Format-ByteSize $outputDriveFreeBytes)，小于源文件 $(Format-ByteSize $sourceBytes)；请清理磁盘空间或用 -OutputPath 指向其他磁盘"
+        }
         if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
 
 
@@ -997,7 +1036,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
 
         $scaleLabel = if ($needScale) { $scaleFilter } else { "none" }
-        Write-Log ("源参数：{0}x{1}（显示尺寸 {2}x{3}，{4}）@ {5:N3} fps, {6:N2}s, codec={7}, pix_fmt={8}, bitDepth={9}, 输出={10}x{11}, scale={12}, {13:N2} MB" -f $width,$height,$displayWidth,$displayHeight,$resolutionClass,$fps,$duration,$sourceCodec,$pixelFormat,$bitDepth,$outputWidth,$outputHeight,$scaleLabel,$srcMB) "INFO" "source-probe" @{ source=$File.FullName; width=$width; height=$height; displayWidth=$displayWidth; displayHeight=$displayHeight; resolutionClass=$resolutionClass; outputWidth=$outputWidth; outputHeight=$outputHeight; outputResolutionClass=$outputResolutionClass; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceCodec=$sourceCodec; fps=$fps; durationSeconds=$duration; maxHeight=$MaxHeight; scaleFilter=$scaleFilter }
+        Write-Log ("源参数：{0}x{1}（显示尺寸 {2}x{3}，{4}）@ {5:N3} fps, {6:N2}s, codec={7}, pix_fmt={8}, bitDepth={9}, 输出={10}x{11}, scale={12}, {13:N2} MB" -f $width,$height,$displayWidth,$displayHeight,$resolutionClass,$fps,$duration,$sourceCodec,$pixelFormat,$bitDepth,$outputWidth,$outputHeight,$scaleLabel,$srcMB) "INFO" "source-probe" @{ source=$File.FullName; width=$width; height=$height; displayWidth=$displayWidth; displayHeight=$displayHeight; resolutionClass=$resolutionClass; outputWidth=$outputWidth; outputHeight=$outputHeight; outputResolutionClass=$outputResolutionClass; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceCodec=$sourceCodec; fps=$fps; durationSeconds=$duration; maxHeight=$MaxHeight; scaleFilter=$scaleFilter; outputDriveFreeBytes=$outputDriveFreeBytes }
         $encodeResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -Index $Index -Total $Total -DisplayName $File.Name -StderrLog $fileLogPath
         $encodeSeconds = [math]::Round($encodeResult.ElapsedSeconds, 2)
         if ($encodeResult.ExitCode -ne 0) {
@@ -1239,7 +1278,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
 $ffmpegVersion = (& $script:FFmpeg -version 2>$null | Select-Object -First 1)
 $script:FFmpegVersion = [string]$ffmpegVersion
-Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | CRF=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | x265 pools=$X265Pools frameThreads=$X265FrameThreads | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads }
+Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | CRF=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads }
 $scanTimer = [Diagnostics.Stopwatch]::StartNew()
 $files = @(Get-VideoFiles -Path $resolvedInput -Recurse ([bool]$Recursive) -IsDirectory $inputIsDirectory | Sort-Object FullName)
 $scanTimer.Stop()
@@ -1307,6 +1346,7 @@ $summary = [ordered]@{
     maxHeight = $MaxHeight
     x265Pools = $X265Pools
     x265FrameThreads = $X265FrameThreads
+    stallTimeoutSeconds = $StallTimeoutSeconds
     filesFound = $files.Count
     success = $success
     failed = $failed

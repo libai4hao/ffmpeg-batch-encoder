@@ -1,5 +1,14 @@
 ﻿# Changelog
 
+## V3.8.8 — 编码挂起看门狗与输出磁盘预检
+
+- **单文件挂起看门狗（关闭 V3.8.3 起的已知限制）**：进度读取从阻塞 `ReadLine()` 改为 `ReadLineAsync()` + 1 秒切片等待。新增 `-StallTimeoutSeconds`（默认 600，0=关闭）：FFmpeg 连续超过阈值没有任何 stdout 进度输出即判定挂起，终止子进程、保留 stderr 日志、该文件记 `FAILED`（事件 `ffmpeg-stalled`），批次继续处理后续文件。阈值必须 ≥ 3×`-ProgressRefreshSeconds`，否则启动时拒绝。1 秒等待切片同时让 Ctrl+C 及时响应。`Run-NightBatch.ps1` 透传该参数；`batch-start` 事件与 summary 记录 `stallTimeoutSeconds`。
+- **输出磁盘空间预检**：编码开始前检查输出卷可用空间，小于源文件大小时直接记 `FAILED` 并提示清理/换盘，避免数小时编码后才发现磁盘写满。按源大小预留是保守口径（CRF 输出可能大于源、`+faststart` 还要重写一遍）。UNC 网络路径取不到 `DriveInfo` 时跳过预检；可用空间记入 `source-probe` 事件 `outputDriveFreeBytes`。
+- **新增 `Test-Stall-Watchdog.ps1`**：用 dotnet SDK 编译"输出一行进度后永久挂起"的 ffmpeg 桩并置于 PATH 首位，验证阈值校验、约 3 秒超时终止、`FAILED`/`ffmpeg-stalled` 记录、无残留进程与 partial 文件；仅有 .NET 运行时时自动跳过。
+- **实机回归（Windows 11 + pwsh 7.6.4 + FFmpeg 2026-11-11，i5-13400F/RX 6650 XT）**：Test-Environment、Test-Regression（10 样片混合分辨率/续跑/目录移动）、Test-Filename-Punctuation（11/11）、Test-Audio-Subtitles-Rotation、Test-Benchmark-Profile、Test-Stall-Watchdog 全部通过。
+- **真实素材端到端验证（V3.8.8）**：111 分钟 VFR 录屏（1200×1152，平均 26.36 fps，175343 帧，4923 MB H.264+AAC）默认 live/slow 档 SUCCESS：输出 222.31 MB（缩减 95.48%，22.1:1），71.4 FPS / 2.71× 实时，VFR 时间戳 passthrough 保留（时长差 0.03 s），AAC 直拷，完整解码通过，重跑正确 `SKIPPED_EXISTS`。16 分钟 1080p 短视频（音频流在前）实测发现**源文件本身截断**（容器声明 977 s，实际数据仅 618 s，FFmpeg 报 partial file/Invalid NAL unit size），时长校验正确拒绝发布截断输出（FAILED），独立 `-xerror` 解码复核确认源损坏——保护机制按设计生效。
+- **不变项**：CRF、preset、x265 AQ/psy-rd、pools/frame-threads、AMF QP、音频策略、输出映射与 sidecar `kitVersion=3.8` 均未改动；新参数不影响输出内容，既有已验证输出继续有效，无需重压。
+
 ## V3.8.7 — AMF 实机验证与跳过行分类补齐
 
 - **AMF 首次实机验证**：RX 6650 XT + FFmpeg `2026-11-11` 上 `-Encoder amf-hevc` 端到端跑通（主脚本 SUCCESS、输出 HEVC Main/hvc1/yuv420p、完整解码校验通过，6 秒 640×360 SDR 样片约 441–455 FPS、17.6–18.2× 实时），`Benchmark-Profile.ps1 -Encoder amf-hevc -Profile all` 三个 profile 也全部跑通（约 205–241 FPS、8.2–9.6× 实时）。AMF 的 CQP 数值不与 x265 CRF 等价，本轮只验证正确性与速度，未做同质量对比。

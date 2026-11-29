@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.8.7
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.8.8
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。
@@ -131,6 +131,9 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 # Benchmark 与主脚本几何/样片边界一致性：
 .\Test-Benchmark-Profile.ps1
+
+# 挂起看门狗（需要 dotnet SDK 编译挂起桩；仅有运行时时自动跳过）：
+.\Test-Stall-Watchdog.ps1
 ```
 
 测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、被跳过文件仍有 ResolutionClass、CSV UTF-8 BOM、新清单的 encoderParamHash/audioPolicyVersion、完整解码、第二次运行清单匹配，以及“FFmpeg 版本变化 + 输入目录移动”后仍识别 8 个已验证输出。`Test-Audio-Subtitles-Rotation.ps1` 另外覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声约 192k、单声道约 128k）、SRT→mov_text、旋转 90° 输出 240×320。`Test-Filename-Punctuation.ps1` 覆盖 `。mp4`/`．mp4`/中文标点 + 正常 `.mp4`、空格直接接 `mp4`、MTS/MPEG/3GP 扩展名、带 `[ ]` 的输入/输出/嵌套目录，以及 `-Overwrite` 二次发布，共 11 个文件。`Test-Benchmark-Profile.ps1` 覆盖旋转 90° 后限高到 1080p 的输出尺寸、短样片自动回退起点及按剩余时长截取、FFmpeg 实际帧数/FPS 报告、4:2:2 输入拒绝。V3.8.7 已在 RX 6650 XT 主机上把这四个集成测试和 AMF 主脚本/基准实跑全部执行通过；测试仍只代表当前 Windows/FFmpeg/驱动组合，换驱动或换 FFmpeg 构建后建议重跑。
@@ -224,6 +227,19 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 `Write-Progress` 需要正常的 PowerShell 控制台宿主；如果在计划任务或重定向输出中运行，建议使用 `-NoProgress`，然后通过 JSONL 事件检索进度。
 
+### 挂起看门狗（V3.8.8）
+
+进度读取改为带超时的异步等待：FFmpeg 连续 `-StallTimeoutSeconds` 秒（默认 600，0=关闭）没有任何 stdout 进度输出时，判定为挂起（坏盘、网络盘断连、驱动卡死等），终止该 FFmpeg 进程并把文件记为 `FAILED`（事件 `ffmpeg-stalled`），批次继续处理后续文件，不再整晚卡死。阈值必须至少为 `-ProgressRefreshSeconds` 的 3 倍，否则启动时直接拒绝。注意 `+faststart` 在编码结束后重写 moov  atom 期间也没有进度输出，多 GB 输出在慢盘上可能静默数十秒到数分钟，默认 600 秒已覆盖常见场景；网络盘输出建议显式调大阈值或关闭看门狗。1 秒的等待切片同时让 Ctrl+C 能及时中断。
+
+```powershell
+# 默认 600 秒无进度即终止当前文件
+.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -Profile live -Recursive
+
+# 慢盘/超大输出放宽到 30 分钟；0 关闭看门狗（恢复旧的无限等待行为）
+.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -StallTimeoutSeconds 1800
+.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -StallTimeoutSeconds 0
+```
+
 ### AMD AMF 快速编码
 
 ```powershell
@@ -262,6 +278,8 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 当前可自动处理 SDR 8-bit 4:2:0 和 SDR 10-bit 4:2:0。PQ、HLG、Dolby Vision 或有明确 HDR mastering/content-light side data 的素材保护性跳过；BT.2020 primaries 单独出现不再直接判 HDR，若 transfer 明确为 bt709 等 SDR 值则允许压制，并将已知 primaries/transfer/matrix 通过白名单写入 x265 VUI。若 HDR 元数据缺失或素材标签本身不可信，仅凭 FFprobe 无法百分之百识别 HDR；疑似 HDR 素材应人工核验。4:2:2、4:4:4、12-bit/更高或未知像素格式保护性跳过；`field_order` 为 tt/bb/tb/bt 的隔行素材保护性跳过，`field_order` 为 unknown/缺失时按逐行处理并在日志里告警（容器没有声明场序的隔行素材需要人工确认）。gamma22/gamma28 的 SDR transfer 无法写入 HEVC VUI，会继续压制但输出 transfer 标记为 unknown 并记录警告。HDR 流程需要进一步保留/验证 Mastering Display、Content Light Level 和 Dolby Vision RPU，不能套用 SDR 参数。
 
 默认 x265 线程池为 8、frame-threads 为 2（参数可配置），目的是降低长时间满线程的概率，不是严格的 CPU 百分比限制。请监控温度、功耗和实际速度，不建议并行启动多个 x265 批次。
+
+编码开始前会预检输出磁盘剩余空间（V3.8.8）：可用空间小于源文件大小时直接记为 `FAILED` 并提示清理空间或更换 `-OutputPath`，避免压了几小时才因磁盘写满失败。按源大小预留是保守口径——CRF 输出可能合法地大于源（见“输出比源大”告警），且 `+faststart` 还会再重写一遍文件。网络盘（UNC）输出无法取剩余空间，跳过该预检；剩余空间会记录在 `source-probe` 事件的 `outputDriveFreeBytes` 字段。
 
 输出路径保留输入相对目录结构，减少递归批处理同名文件冲突。目录名中的空格、中文和标点（包括 `[ ]`）会按原样保留；`[ ]` 不会被当成 PowerShell 通配符。文件命名：非 MP4 输入为 `原名.源扩展名.mp4`；MP4 输入为 `原名.hevc.mp4`。中文输入法把扩展名分隔符打成全角标点时（如 `视频。mp4`、`视频．mp4`），按 MP4 处理并输出 `原名.hevc.mp4`，不会生成 `原名.mp4..mp4`。
 
@@ -392,12 +410,13 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.8.7）
+## 已知限制（V3.8.8）
 
 - **Windows PowerShell 5.1 不支持**：已实测 `2>`/`2>>` 在 `Stop` 下会把 FFmpeg/FFprobe 的 stderr 变成终止性异常并留下空日志，因此所有核心脚本加 `#Requires -Version 7.0`。如确实需要 5.1，必须先把所有原生命令改成 `ProcessStartInfo` 捕获（见 CODE-REVIEW）。
-- **没有单文件看门狗**：进度读取是阻塞 `ReadLine()`；FFmpeg 若卡在坏盘/网络盘上，整晚批次会一起停住，只能人工发现。建议分批、不要直接对网络盘压制。
+- **看门狗只覆盖编码阶段的 stdout 静默**：`-StallTimeoutSeconds`（默认 600）能终止挂起的 FFmpeg 编码进程，但 ffprobe 探测和完整解码验证仍是无超时等待；`+faststart` 重写大文件期间没有进度输出，阈值需覆盖该静默阶段，网络盘输出建议调大阈值或设 0 关闭。
 - **隔行检测只看 `field_order`**：tt/bb/tb/bt 直接跳过；unknown 按逐行处理并告警，不做 idet 深度探测，标错场序的素材仍可能压出梳状条纹。
 - **gamma22/gamma28 的 transfer 会丢失**：libx265 不接受这两个名称，输出 VUI 标记为 unknown（日志告警），其余像素/色域参数照常保留。
 - **续跑 ETA 启动阶段偏保守**：批次开始时所有未访问文件都计入待处理字节，其中包含马上会被跳过的已验证输出；随着文件被访问会快速扣除，因此第一个文件阶段的 ETA 偏高，随后收敛。首个成功编码完成前仍显示未知。
 - **AMF 已实机验证，但质量口径未对齐**：RX 6650 XT + FFmpeg `2026-11-11` 上 `-qp_i`/`-qp_p` 组合实跑通过（主脚本与基准脚本），6 秒 640×360 SDR 样片约 441–455 FPS。AMF 的 CQP 数值与 x265 CRF 不等价，同数字不代表同质量/同体积，按内容 A/B 才能定 QP。
-- 真实 HDR 素材、VFR 素材仍缺少实机验证；`profiles.json` 只是文档化参数清单，不是运行时配置。
+- 真实 HDR 素材仍缺少实机验证；VFR 素材已在 V3.8.8 端到端验证（111 分钟 VFR 录屏，时间戳 passthrough、时长校验、完整解码与续跑均通过）。`profiles.json` 只是文档化参数清单，不是运行时配置。
+- **截断/损坏源文件会被时长校验拒绝**：容器声明时长与实际可解码内容不符时（如下载不完整的 MP4），编码能完成但输出时长校验会判 FAILED，不发布截断输出；这是设计行为，请修复或重新获取源文件。
