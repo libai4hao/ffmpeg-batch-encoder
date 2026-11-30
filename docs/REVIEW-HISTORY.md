@@ -20,6 +20,7 @@
 | V3.10.0 | 第三方包审查 9 条（P1×2/P2×4/P3×3） + 本机实跑复核 | 9 条全部成立（P3-7/8 属结构性建议）；gamma22 前提有误 | 6 项 P1/P2 修复 + 2 个新测试；P3-7/8 顺延 |
 | V3.10.1 | 上轮顺延项 | AMF 行把 QP 装在 CRF 列、Profile 三处副本无测试 | 报表四列 + `Test-Profile-Consistency.ps1`，回归 14 步 |
 | 文档轮（无代码） | 第三方图片子系统方案包（基于 V3.9.0 快照） | 方案方向成立；16 处会导致实现错误或文档回退的问题 | 方案按 V3.10.1 重写；PROJECT-PLAN/CODE-MAP/README 增量更新，见 §8 |
+| Phase 0（引擎实测） | 图片子系统开工前的 libvips 能力验证 | 28 项契约实测：2 条原有断言需改写，新发现 APNG 静默丢帧、HEIC 不可写、线程并发无收益 | 新增 `Test-Image-Environment.ps1` + `docs/IMAGE-FORMAT-POLICY.md`，见 §8.5 |
 
 ## 2. 仍开放的问题（截至 V3.10.1）
 
@@ -552,17 +553,38 @@ V3.10.0 收官时按报告建议把 P3-7/P3-8 留到下一轮。这两项都不�
 
 其余 3 处（`vipsheader -a` 可能倒出 MB 级 blob、web/all 构建选择、"archive"档与两档方案的重叠）在方案里写成了 Phase 0 的验证项或直接决策，不再单列。
 
-### 8.3 本机没有验证的部分
+上表是**文档与源码级核对**的产物。随后的 Phase 0 实测又追加了 8 条（方案 §0 第 17–24 条），其中第 17 条（APNG 对 libvips 不可见）是纯文档核对不可能发现的，只能靠跑样本撞出来，见 §8.5。
 
-本机（Win11 + pwsh 7.6.4）**没有安装 libvips**，`vips`/`vipsheader` 均不在 PATH，因此：
+### 8.3 本机验证状态的变化
 
-- 方案里所有 libvips 行为均为**文档与源码级核对**，不是实测结论；文档已明确标注"Phase 0 必须实测"，没有把未验证的能力写成"已支持"。
-- 本轮不产出任何图片代码。理由与仓库既有纪律一致：`Test-Image-Environment.ps1` 都没有跑过的脚本，不该以"已实现"的身份进仓库。
-- 已有的 ffmpeg/ffprobe 与全部视频测试未受影响，本轮无代码改动，不需要重跑回归。
+复核当时的记录是：本机（Win11 + pwsh 7.6.4）**没有安装 libvips**，`vips`/`vipsheader` 均不在 PATH，因此方案里的 libvips 行为都是文档与源码级核对，不是实测结论。
+
+随后经用户同意，从上游 release 下载 `vips-dev-x64-all-8.18.8.zip` 到临时目录（不入 PATH、不改环境变量）完成了 Phase 0 实测，§8.2 的 13 条断言逐条复现，其中 2 条被实测修正（`autorot` 的标签处理、`copy` 的 `keep` 语法），并新发现 APNG 缺口。本轮仍**不产出任何图片流水线代码**，只交付一个可重复执行的门禁脚本 `Test-Image-Environment.ps1` 与能力矩阵 `docs/IMAGE-FORMAT-POLICY.md`。
+
+视频侧无任何代码改动，`Test-Environment.ps1`、`Test-Regression.ps1` 等既有回归不受影响。
 
 ### 8.4 结论
 
 方案值得做，架构判断（两条流水线共享约定、不共享编码、不先抽公共模块）与本仓库 V3.10.1 的实际取舍一致，可以作为实施依据；但必须按 V3.10.1 重写文档、修掉 §8.2 的断言，并从 Phase 0 的实测开始，而不是直接写 `Compress-Image.ps1`。
+
+### 8.5 Phase 0 实测结果（libvips 8.18.8，2026-11-30）
+
+工具：`Test-Image-Environment.ps1`（本仓库新增，退出码 0/1）→ 28 项 PASS、1 项 WARN、0 项 FAIL。完整矩阵与证据命令见 `docs/IMAGE-FORMAT-POLICY.md`。
+
+| 断言 | 文档/源码核对时的判断 | 实测结果 | 结论 |
+|---|---|---|---|
+| `jpegsave` 丢 alpha | 会（据官方文档） | exit=0、stderr 空、4 band → 3 band | 成立，且确实无声 |
+| `keep=all` 保留 ICC/EXIF | 应保留 | 保留；`keep=none` 清除；**默认也是 all** | 成立，默认值需显式化 |
+| `--vips-fatal` 使失败可见 | 会非零退出 | 退出码 `0xC0000409`（崩溃码），不留产物、不误杀尾随垃圾 | 成立，但判据必须是"≠0" |
+| `autorot` 防二次旋转 | 文档称"移除标签" | **实测归一到 1，标签仍在**，1–8 全档尺寸正确 | 机制成立，断言写法要改 |
+| `copy … --keep` | 方案示例这么写 | `Unknown option --keep`，直接失败 | 方案示例已修 |
+| `n-pages` 可判动画 | 假定通用 | GIF/WebP/多页 TIFF 可判；**APNG 字段缺失、转存静默丢帧** | 新增"自扫 `acTL`"要求 |
+| `--vips-concurrency` 控线程 | 唯一入口 | 语法正确，但 1 vs 8 线程耗时无差异；4 进程并行 2.81x | 并发模型改为进程级 |
+| 构建可选格式 | 未细化 | AVIF/JXL 可写；**HEIC 写不了**（`Unsupported compression`） | 输出能力表已标注 |
+
+**这次实测最有价值的产出不是"都通过了"，而是三条"通过得很危险"的项**：丢 alpha、APNG 丢帧、截断文件 exit=0 —— 三者都不会报错，只能靠实现里写死的前置动作（flatten / 扫 acTL / `--vips-fatal`）拦住。
+
+**Phase 0 门禁已过。** 后续每次升级 libvips 版本或更换 Windows 构建，都必须重跑 `Test-Image-Environment.ps1` 并记录差异。
 
 ## 附录 A：V3.8.1 一致性核验（61 项断言）
 

@@ -267,9 +267,11 @@ V3.10 的两类改动可以作为另外两个模板：
 
 ### 10.5 图片测试地图（计划）
 
+> `Test-Image-Environment.ps1` 已交付（29 项契约实测，退出码 0/1）；其余仍为计划项。
+
 | 测试 | 边界 |
 |---|---|
-| `Test-Image-Environment.ps1` | vips/vipsheader 版本与路径、逐格式 loader、`--vips-fatal` 是否生效 |
+| `Test-Image-Environment.ps1`（已交付） | 版本与路径同目录、逐格式 loader/saver、`jpegsave` 丢 alpha、`flatten`、`keep=all/none/默认`、`copy` 的 keep 语法、`autorot` 1–8、`n-pages` 三态与 APNG、`--vips-fatal` 退出码、尾随垃圾不误杀、CMYK、16-bit、线程 vs 进程并发、峰值内存 |
 | `Test-Image-Regression.ps1` | 单图/批量/多目录/递归、profile×格式、续跑五态、退出码、变大规则 |
 | `Test-Image-Metadata.ps1` | Orientation 1–8、ICC（sRGB/P3/CMYK）、EXIF/XMP、Alpha、StripAll |
 | `Test-Image-Format-Safety.ps1` | GIF/APNG/动画 WebP/多页 TIFF、伪装扩展名、截断与零字节 |

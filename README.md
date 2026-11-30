@@ -25,7 +25,9 @@
 - `Resolution-Guide.md`：分辨率自适应策略及下采样指南
 - `docs/PROJECT-PLAN.md`：项目方案——目标与边界、归档策略、质量门槛、里程碑与路线图
 - `docs/CODE-MAP.md`：代码地图——分区表、单文件流水线、数据结构、状态枚举、参数落点、测试地图与改动触点；§10 是图片流水线的目标地图（计划项）
-- `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`：图片压缩子系统实施规格——方案已定稿、**尚未实施**；本版本脚本不含图片处理
+- `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`：图片压缩子系统实施规格——方案已定稿、Phase 0 已过、**尚未实施**；本版本脚本不含图片处理
+- `docs/IMAGE-FORMAT-POLICY.md`：libvips 8.18.8 能力矩阵与保存契约实测记录（丢 alpha、APNG 不可见、`--vips-fatal` 退出码等）
+- `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），不代表已有图片压缩功能
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `CHANGELOG.md`：版本变更记录
 - `docs/REVIEW-HISTORY.md`：审查记录合并版——V3.8 到 V3.10.1 的每轮发现、处理与仍然开放的已知限制；§8 是图片方案复核
@@ -479,4 +481,4 @@ D:\Encoded\Movies\
 - **AMF 已实机验证，但质量口径未对齐**：RX 6650 XT + FFmpeg `2026-11-11` 上 `-qp_i`/`-qp_p` 组合实跑通过（主脚本与基准脚本），6 秒 640×360 SDR 样片约 441–455 FPS。AMF 的 CQP 数值与 x265 CRF 不等价，同数字不代表同质量/同体积，按内容 A/B 才能定 QP。报表已把码控模式与质量目标分列（`RateControl`/`QualityTarget`/`QpI`/`QpP`），所以 CSV 里 AMF 行不会再被读成 x265 的 CRF。
 - 真实 HDR 素材仍缺少实机验证；VFR 素材已在 V3.8.8 端到端验证（111 分钟 VFR 录屏，时间戳 passthrough、时长校验、完整解码与续跑均通过）。`profiles.json` 只是文档化参数清单，不是运行时配置；它与两处脚本定义的一致性由 `Test-Profile-Consistency.ps1` 保证（`Test-Regression.ps1` 第 14 步也会跑）。
 - **截断/损坏源文件会被时长校验拒绝**：容器声明时长与实际可解码内容不符时（如下载不完整的 MP4），编码能完成但输出时长校验会判 FAILED，不发布截断输出；这是设计行为，请修复或重新获取源文件。
-- **本版本不含图片压缩**：JPEG/PNG/WebP 的批量压缩子系统只在方案层面定稿（`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`），仓库里还没有 `Compress-Image.ps1`，也没有引入 libvips。需要图片处理请等该子系统实施后用新入口，不要指望 `Compress-Video.ps1` 顺带处理图片。
+- **本版本不含图片压缩**：JPEG/PNG/WebP 的批量压缩子系统只在方案层面定稿（`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`），仓库里还没有 `Compress-Image.ps1`，也没有引入 libvips。需要图片处理请等该子系统实施后用新入口，不要指望 `Compress-Video.ps1` 顺带处理图片。`Test-Image-Environment.ps1` 只是这个子系统的环境门禁（需自备 libvips），它不压缩任何文件。

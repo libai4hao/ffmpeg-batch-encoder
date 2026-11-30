@@ -1,9 +1,10 @@
 # 图片压缩子系统工程方案
 
-> 状态：**方案已定稿，尚未实施**。本文是实施规格，不表示相关脚本已存在。
+> 状态：**方案已定稿；Phase 0（引擎能力验证）已完成，尚未写主流水线**。本文是实施规格，不表示相关脚本已存在（`Test-Image-Environment.ps1` 除外）。
 > 基线代码：`ffmpeg-batch-encoder` **V3.10.1**（`Compress-Video.ps1` 1595 行；`kitVersion=3.8`）。
 > 目标平台：Windows 11 x64、PowerShell 7（5.1 明确不支持）。
 > 主引擎：libvips **8.18.8** Windows x64 预编译包（版本策略见 §3.1）。
+> Phase 0 实测结果见 `docs/IMAGE-FORMAT-POLICY.md`（28 项契约全部实机复现，含 5 条会被写错的关键事实）。
 > 本文读者：实现者、Code Agent、代码审查者、项目维护者。
 
 视频侧的边界、里程碑见 `docs/PROJECT-PLAN.md`；现有视频代码结构见 `docs/CODE-MAP.md`；本方案与历次审查的关系见 `docs/REVIEW-HISTORY.md` §8。
@@ -12,7 +13,7 @@
 
 ## 0. 本版修订（相对基于 V3.9.0 的初稿）
 
-初稿写于 V3.9.0 快照（`Compress-Video.ps1` 1435 行），本版按 V3.10.1 逐条复核后重写。修订点全部是"会让实现走错路"的，不是措辞润色。
+初稿写于 V3.9.0 快照（`Compress-Video.ps1` 1435 行），本版按 V3.10.1 逐条复核后重写；第 17–24 条是 Phase 0 在 8.18.8 上实测后追加的修正。修订点全部是"会让实现走错路"的，不是措辞润色。
 
 | # | 初稿内容 | 问题 | 本版处理 |
 |---|---|---|---|
@@ -32,6 +33,14 @@
 | 14 | `-FileTimeoutSeconds` 默认 0（关闭） | 视频侧对"可能永不返回的原生进程"一律给默认超时（探测 120 s、挂起 600 s）；图片单文件同样会挂死整批 | 默认 600，0=关闭（§5.3） |
 | 15 | Phase 0 交付物写成"`IMAGE-FORMAT-POLICY.md` 或本方案记录" | 两种交付物会导致 Phase 0 结束后没有可引用的能力矩阵 | Phase 0 固定交付 `docs/IMAGE-FORMAT-POLICY.md`（§13） |
 | 16 | §8.5 只说 Search-Logs"按字段存在性处理" | 现实现还有两处硬编码白名单（`-Profile` 只认 live/movie/mmd、`-Status` 只认 13 个视频状态），不改会直接 `throw` | 明确列出三处必改点 + 报告命名（§8.5） |
+| 17 | 把 `n-pages` 当作检测动画的通用手段 | **APNG 的 `n-pages` 根本不存在**：源文件有 `acTL`，libvips 只读第一帧且 exit=0，转存后动画静默消失。GIF/WebP/多页 TIFF 则正常 | APNG 改为"自扫 PNG chunk 里的 `acTL`"，单列必拦输入（§7.1、§9） |
+| 18 | §7.3 示例写 `vips copy … --keep=all --Q 85` | `copy` 不接受 `--keep`，实测直接 `Unknown option --keep`、exit=1 | 改为 `vips copy in "out.jpg[keep=all,Q=90]"` 或直接用 `jpegsave`（§7.3） |
+| 19 | "`--vips-fatal` 会非零退出" | 退出码是崩溃码 `0xC0000409`（有符号 -1073740791），不是 1；且不误杀带尾随垃圾的合法文件 | §10.1 只判"≠0"并记录原始码，禁止写"!=1 才算失败"（§10.1） |
+| 20 | 并发靠 `--vips-concurrency`，文件级串行 | 24 MP 单图 1 线程 475 ms、8 线程 477 ms；4 进程并行 2.81x。线程数只抬高内存（32→51 MB） | 改为进程级并发 `-MaxWorkers` + 每子进程 `--vips-concurrency 1`（§11.1） |
+| 21 | "`autorot` 移除 orientation 标签" | 实测为**归一到 1**（字段仍在），8/8 方向档正确 | 验证断言改为"值必须为 1"，不写"字段不存在"（§6.3、§10.1） |
+| 22 | `n-pages` 视作普通字段 | 单页文件上字段不存在且 `vipsheader` exit=1，与"读坏了"共用同一退出码 | 按"字段缺失=1 页"处理，用 stderr 文本区分真错误（§10.1） |
+| 23 | 未讨论 HEIC 输出 | 该构建 `heifsave` 写 `.heic` 直接 `Unsupported compression`；写 AVIF/ JXL 正常 | 输出能力表标注 HEIC 不可写，需求直接拒绝而非留 TODO（§4.2） |
+| 24 | 未讨论 CMYK 转换精度 | CMYK JPEG 转 PNG 自动变 sRGB，且是朴素换算（与显式 `colourspace` 同值，不经 ICC） | 只做直通或显式转换，并记录 `colorConversion=naive-cmyk-to-srgb`（§6.2） |
 
 ---
 
@@ -165,20 +174,25 @@ Media Batch Encoder（仓库现有定位的扩展）
 | `webpsave` | `effort` | **0–6，默认 4** | profile 里的 4/6 合法 |
 | `webpsave` | `lossless` / `alpha_q` | 无损开关 / alpha 质量 1–100，默认 100 | graphics 档用 lossless |
 | `webpsave` | `exact` | 保留透明像素的 RGB 值 | 归档向场景应开；否则"alpha 保留了，但透明区颜色被改写" |
-| 全部 saver | `keep` | `VipsForeignKeep` 位标志：none/exif/xmp/iptc/icc/other/**gainmap**，`ALL=63` | PreserveAll 必须**显式** `keep=all`，不依赖版本默认值 |
-| `autorot` | — | 按 EXIF Orientation 旋转/镜像，并**移除 orientation 标签**（防二次旋转） | 方向策略的实现基础，见 §6.3 |
+| 全部 saver | `keep` | `VipsForeignKeep` 位标志：none/exif/xmp/iptc/icc/other/**gainmap**，`ALL=63` | PreserveAll 必须**显式** `keep=all`；8.18.8 实测默认就是 all，但不依赖默认值（§6.1） |
+| 全部 saver | `keep` 的写法 | `jpegsave … --keep all` 可用；**`copy` 不接受 `--keep`**，只能写进输出名 `out.jpg[keep=all,Q=90]` | 实现里两个入口的参数字面量不同，共用同一份"选项拼装"函数时必须区分（§7.3） |
+| `autorot` | — | 按 EXIF Orientation 旋转/镜像；实测把 orientation **归一到 1**（字段仍存在，非删除） | 方向策略的实现基础；验证断言"值为 1"而非"字段不存在"，见 §6.3 |
+
+以上"实测"列均来自 `Test-Image-Environment.ps1` 在 8.18.8 上的运行结果，逐条证据见 `docs/IMAGE-FORMAT-POLICY.md` §4。
 
 ### 3.4 全局选项与并发
 
 `vips` CLI 的全局选项由 libvips 初始化时注册（`iofuncs/init.c`），必须写在操作名之前：
 
-- `--vips-concurrency N`：本次求值的线程数。**唯一入口**。
-- `--vips-fatal`：遇到第一个 error 或 warning 即中止（图片验证的失败开关，见 §10.1）。
+- `--vips-concurrency N`：本次求值的线程数。**语法入口唯一**，但见下方实测：它在单图上几乎没有收益。
+- `--vips-fatal`：遇到第一个 error 或 warning 即中止（图片验证的失败开关，见 §10.1）。注意它不在 `vips --help` 的选项列表里，但确实有效；失败时进程以 `0xC0000409` 中止。
 - `--vips-progress`：进度反馈（仅诊断用，不解析为百分比）。
 - `--vips-info` / `--vips-profile`：诊断与计时（Phase 0 测性能时用）。
 - `VIPS_MAX_THREADS`：环境变量上限。实现里固定写入子进程环境，防止用户机器上残留的配置把线程数放大。
 
 **不要使用 `VIPS_CONCURRENCY`**：v8.18.8 的 CLI 与线程池代码里没有这个变量名，写了也不会生效，只会让"我明明限制了线程"变成一句空话。
+
+**线程数的实测结论（8.18.8 / 16 逻辑核）**：24 MP 图 `jpegsave Q85`，1 线程 475 ms、8 线程 477 ms；`gaussblur` 545 ms / 552 ms；6 MP 图 152 ms / 148 ms。即**单图耗时对线程数不敏感**，线程数只影响内存（24 MP 峰值 32.3 MB → 51.5 MB）。吞吐只能靠多进程：4 个 vips 进程并行 2.81x（578 ms → 206 ms）。因此首版固定"每子进程 `--vips-concurrency 1` + 进程级 `-MaxWorkers`"（§11.1）。
 
 ### 3.5 不引入的工具
 
@@ -223,6 +237,8 @@ Media Batch Encoder（仓库现有定位的扩展）
 
 **多页/动画门禁**：libvips 对多页文件存在"只加载首页"的默认行为。扫描阶段必须读页数/动画属性；页数 ≠ 1、无法确认页数、或解码器无法证明是静态图时，一律不压缩并记录明确原因。不允许用"只保留第一页"假装成功。
 
+**APNG 是特例，必须自检**：Phase 0 实测 APNG 在 libvips 里连页数字段都没有（`acTL` 存在但 `n-pages` 报 not found），`vips copy` 转存后动画帧静默消失、退出码 0。只靠 `n-pages` 会把 APNG 当普通 PNG 压掉，因此 PNG 输入必须额外扫文件头的 `acTL` chunk（判据见 `docs/IMAGE-FORMAT-POLICY.md` §4.5）。
+
 ### 4.2 输出
 
 `-TargetFormat` 默认 `Source`（保持源格式）。允许显式指定 `JPEG`、`PNG`、`WebP`。
@@ -231,7 +247,7 @@ Media Batch Encoder（仓库现有定位的扩展）
 - 源含 Alpha 且目标为 JPEG：必须显式 `-AlphaBackground`，否则拒绝。
 - 目标格式无法表达源特性（透明度、位深、色彩配置、关键元数据）：默认拒绝并说明，不静默降级。
 - PNG→JPEG 这类有损转换必须由用户显式触发，并写入 manifest 与报表。
-- 首版不输出 AVIF/HEIC。
+- 首版不输出 AVIF/HEIC。实测补充：该构建**能写 AVIF/JXL，但写 HEIC 直接 `Unsupported compression`**，所以"以后支持 HEIC 输出"不是加个开关的事，别在代码里留半截路径。
 
 ---
 
@@ -356,11 +372,12 @@ Media Batch Encoder（仓库现有定位的扩展）
 - `PreserveAll` 下，源有 ICC 则输出必须能回读到 ICC；不能保留时明说（目标格式限制/引擎限制），不许沉默。
 - 不为了减体积去 strip ICC。
 - CMYK、灰度、16-bit、1-bit 图先探测再决定：能原样保留就保留，需要改变像素解释时拒绝或显式记录，**不假定 sRGB RGB**。
+- CMYK 的实测事实：存 JPEG 可原样保留 4 bands cmyk；一旦转成 PNG/WebP，libvips 会自动做**朴素 CMYK→sRGB**（与显式 `colourspace … srgb` 同像素值，不经 ICC）。所以首版对 CMYK 只允许"直通"或"用户显式转换"，转换时在 manifest 记 `sourceInterpretation=cmyk` 与 `colorConversion=naive-cmyk-to-srgb`，并在 summary 里计数，让色彩偏移是可见的。
 - HDR/UltraHDR/gain-map/CICP 输入首版跳过（`keep` 里的 gainmap 类别只是"别把增益图弄丢"，不等于支持 HDR 处理）。
 
 ### 6.3 EXIF Orientation
 
-策略：**规范化像素方向**。读 Orientation → `vips autorot` 应用旋转/镜像 → 保存。`autorot` 会移除 orientation 标签，因此不可能出现"像素转了、标签还在"的二次旋转。
+策略：**规范化像素方向**。读 Orientation → `vips autorot` 应用旋转/镜像 → 保存。实测 1–8 全档：1–4 尺寸不变、5–8 交换宽高，orientation **被归一为 1**（字段仍存在）。标签为 1 等价于"不旋转"，因此不会出现二次旋转；但验证代码要断言"值为 1"，不能断言"字段不存在"。
 
 必须写清代价：这一步会重编码像素（对 JPEG 是有损链的一环）。替代方案（保留标签、不转像素）在浏览器里同样正确，但对不读 EXIF 的老工具会显示成横躺。本项目选前者，因为归档目标是"十年后打开还对"。
 
@@ -407,6 +424,7 @@ Media Batch Encoder（仓库现有定位的扩展）
 - 默认不跟随 junction/symlink/reparse point（Windows 上循环与重复扫描的常见来源）。
 - 输出根不得等于输入目录，也不得位于任何递归输入目录之内；违反直接拒绝（否则下一轮会把输出当输入再压一遍）。
 - 扫描过滤：忽略 `_logs`、`*.partial.*`、`*.image-batch.json`。
+- 动画/多页预检的两条腿缺一不可：`vipsheader -f n-pages`（GIF、动画 WebP、多页 TIFF）+ **自扫 PNG 头部 `acTL`**（APNG）。后者 libvips 检测不到，会静默只取第一帧；见 `docs/IMAGE-FORMAT-POLICY.md` §4.5。
 - 候选文件数为 0 → `batch-empty` → exit 2（与视频一致）。
 
 ### 7.2 输出路径与碰撞预检
@@ -424,7 +442,13 @@ Media Batch Encoder（仓库现有定位的扩展）
 0) 探测 → 决定需要哪几步（有方向？有 alpha 且转 JPEG？要缩放？）
 1) vips autorot <src> <out>.partial.v                                   # 仅当 orientation ≠ 1
 2) vips flatten <stage.v> <out>.partial.flat.v --background <r,g,b>     # 仅 JPEG + 有 alpha
-3) vips copy <stage.v> <out>.partial.jpg --keep=all --Q 85              # 保存；要缩放则先 resize/thumbnail
+3) vips jpegsave <stage.v> <out>.partial.jpg --keep all --Q 85          # 保存；要缩放则先 resize/thumbnail
+```
+
+第 3 步如果改用 `vips copy`（例如同参数写多格式时复用），选项必须写进输出名：
+
+```text
+3') vips copy <stage.v> "<out>.partial.jpg[keep=all,Q=90]"              # copy 不接受 --keep
 ```
 
 规则：
@@ -604,9 +628,16 @@ VipsConcurrency, Status, SkipReason, Validation, Error, ImageLog
 ### 10.1 必需验证
 
 1. **文件**：存在、非零、可读；实际格式与扩展名一致。
-2. **结构**：宽高符合决策（缩放后按整数规则回读校验）；`pages=1`；Alpha 存在性符合策略；位深未被意外降级。
-3. **元数据**：从输出**重新读取** ICC 存在性、orientation 结果、EXIF 可解析性。
+2. **结构**：宽高符合决策（缩放后按整数规则回读校验）；`pages=1`（字段缺失=1 页，见下）；Alpha 存在性符合策略；位深未被意外降级；输出不得含 `acTL`。
+3. **元数据**：从输出**重新读取** ICC 存在性、orientation 结果（断言值为 1，不是"字段消失"）、EXIF 可解析性。
 4. **完整解码**：`vips --vips-fatal avg <output>`（全局选项必须写在操作名之前，见 §3.4），或等价的"强制全图求值 + 首错即停"路径。两个条件缺一不可：必须遍历全部像素，且解码错误/警告必须变成非零退出。用截断样本验证"确实会失败"，而不是假设。
+
+   已实测的判据细节（照抄，别自己发明）：
+
+   - 普通 `vips avg` 对 60% 截断的 JPEG **退出码 0**，只在 stderr 留 WARNING，算出的均值看起来完全正常 → 不能当验证手段。
+   - `--vips-fatal` 失败时退出码是 **`0xC0000409`（有符号 -1073740791）**，无输出文件、无弹窗、无 dump。判定只能写"退出码 ≠ 0"，禁止写"≠ 1 才算失败"。
+   - 带 200 字节尾随垃圾的合法 JPEG 在 `--vips-fatal` 下仍 exit=0，不会误杀。
+   - `n-pages` 在单页文件上不存在且 `vipsheader` 退出码为 1，与"文件读坏"共用退出码；必须匹配 stderr 的 `field "n-pages" not found` 才能判定为"1 页"，其余错误一律按失败处理。
 5. **源稳定**：发布前复查大小与 mtime；`-HashSource` 时比对 SHA-256。
 6. **体积策略**：按 §5.5 的两条规则判定是否发布。
 
@@ -623,9 +654,22 @@ VipsConcurrency, Status, SkipReason, Validation, Error, ImageLog
 
 ### 11.1 并发模型
 
-- 文件级串行，`MaxWorkers` 不进首版。
-- libvips 内部线程：`--vips-concurrency`（默认 4，可 1–8），子进程环境固定 `VIPS_MAX_THREADS` 作为上限。
-- 低负载档：i5-13400F 上建议 `-VipsConcurrency 2`，与视频夜间批次错开时段；这台机器的历史故障是"长时间满载后意外断电"，图片批次同样不该默认拉满。
+Phase 0 实测推翻了两条初稿假设，这里是修正后的模型：
+
+| 实测 | 数字 | 结论 |
+|---|---|---|
+| 24 MP 单图 `jpegsave`，1 线程 vs 8 线程 | 475 ms vs 477 ms | 线程数对单图耗时**无收益** |
+| `gaussblur` 1 vs 8 线程 | 545 ms vs 552 ms | 同上，不是个别操作的问题 |
+| 4 个 vips 进程并行 vs 串行 | 206 ms vs 578 ms（**2.81x**） | 吞吐只能靠多进程 |
+| 单进程峰值内存 6 MP / 24 MP | 24.6 MB / 32.3 MB（c=1） | 内存占用低，多进程可行 |
+| 单次 `vips.exe` 启动开销 | 28.6 ms | 两段式每文件固定成本 60–90 ms |
+
+模型：
+
+- **进程级并发**：`-MaxWorkers` 控制同时运行的 `vips.exe` 数。首版默认 2（低负载档），上限 `min(4, 逻辑核 / 4)`，允许用户显式调高。
+- **每子进程 `--vips-concurrency 1`**：既然线程无收益，就不必让它抢核；这也让"与视频夜间批次错开时段"的调度更好预测。
+- 文件内的两段/三段调用保持串行（阶段之间有数据依赖），并发发生在文件之间。
+- 低负载档的动机是这台机器的历史故障："长时间满载后意外断电"。图片批次默认不拉满，且每完成 N 个文件留一个空档（与视频夜间批次同一取向）。
 - 进度显示不伪造像素百分比：只报"已完成/总数、当前文件、已耗时、批次 ETA"；单张大图只有开始/结束阶段事件。
 
 ### 11.2 互斥
@@ -655,7 +699,7 @@ ffmpeg-batch-encoder/
 ├── Compress-Image.ps1                 新增：单图 / 批量 / 多目录主流水线
 ├── Run-ImageBatch.ps1                 新增：多个输入根的顺序编排（透传参数）
 ├── image-profiles.json                新增：唯一运行时图片 Profile
-├── Test-Image-Environment.ps1         新增：vips/vipsheader 版本与格式能力
+├── Test-Image-Environment.ps1         已交付：vips/vipsheader 版本与格式能力（Phase 0 门禁）
 ├── Test-Image-Regression.ps1          新增：单图/批量/多目录/续跑/退出码
 ├── Test-Image-Metadata.ps1            新增：EXIF/ICC/Orientation/Alpha/位深
 ├── Test-Image-Format-Safety.ps1       新增：动画/多页/伪装扩展名/损坏文件
@@ -668,7 +712,7 @@ ffmpeg-batch-encoder/
     ├── PROJECT-PLAN.md                更新：媒体范围与图片边界
     ├── CODE-MAP.md                    更新：视频地图 + 图片目标地图（§10）
     ├── IMAGE-COMPRESSION-PROJECT-PLAN.md   本文
-    ├── IMAGE-FORMAT-POLICY.md         Phase 0 产出：能力矩阵与实测记录
+    ├── IMAGE-FORMAT-POLICY.md         已交付：Phase 0 能力矩阵与实测记录
     ├── IMAGE-QUALITY-BENCHMARK.md     Phase 4 产出：样本、参数、结果
     └── REVIEW-HISTORY.md              追加实现期审查记录
 ```
@@ -679,22 +723,24 @@ ffmpeg-batch-encoder/
 
 ## 13. 实施阶段
 
-### Phase 0：libvips 能力验证（阻断性）
+### Phase 0：libvips 能力验证（阻断性）— **已完成（2026-11-30）**
 
-1. 安装并固定 `vips-dev-x64-all-8.18.8.zip`，记录解压路径与版本输出。
-2. 验证 `vips.exe` / `vipsheader.exe` 可执行、版本一致、同目录。
-3. 准备样本：JPEG（含 1–8 各方向）、PNG（8/16-bit、含/不含 alpha）、WebP（有损/无损/动画）、GIF、APNG、多页 TIFF、CMYK JPEG、灰度、1×1、超大图、截断文件、零字节、伪装扩展名。
-4. 逐项实测并记录：
-   - `jpegsave` 是否确实丢弃 alpha（预期是），`flatten` 后是否正常；
-   - `keep=all` / `keep=none` 对 ICC、EXIF、XMP 的实际效果；
-   - `autorot` 对 Orientation 1–8 的像素与标签结果；
-   - `vipsheader -f n-pages` 能否识别动画 WebP / APNG / 多页 TIFF（这是首版最重要的门禁）；
-   - `vips --vips-fatal avg` 对截断文件是否非零退出；
-   - `--vips-concurrency 1/2/4/6` 的耗时与峰值内存；
-   - `vipsheader -a` 遇到 ICC/EXIF blob 字段时的输出形式（会不会把几 MB 内容倒进 PowerShell 字符串），据此决定用 `-a` 还是逐字段 `-f`。
-5. 交付 `docs/IMAGE-FORMAT-POLICY.md`：格式 × 能力矩阵 + 实测命令 + 结论 + 未通过项。
+产物：`Test-Image-Environment.ps1`（可重复执行的门禁，退出码 0/1）+ `docs/IMAGE-FORMAT-POLICY.md`（能力矩阵、实测证据、未验证清单）。在 8.18.8 / `x64-all` 构建上 28 项契约全部复现，0 FAIL。
 
-**Phase 0 未通过不得开始写主脚本。** 唯一例外是先写 `Test-Image-Environment.ps1`（它本身就是 Phase 0 的工具）。
+已确认的项（细节见 POLICY §4）：
+
+1. 两个工具同目录、版本一致（`vips-8.18.8`）。
+2. `jpegsave` 对四通道静默丢 alpha；`flatten` 后正常。
+3. `keep=all` / `keep=none` 对 EXIF + ICC 生效；默认值为 all；`copy` 不接受 `--keep`。
+4. `autorot` 1–8 全档正确，orientation 归一到 1。
+5. `n-pages`：GIF/动画 WebP/多页 TIFF 可识别；**APNG 不可见**；单页文件该字段缺失。
+6. `--vips-fatal` 对截断文件必然失败（退出码 `0xC0000409`）、不产生产物、不误杀尾随垃圾。
+7. `--vips-concurrency` 无耗时收益，进程并行 2.81x。
+8. 16-bit PNG 不降位；CMYK JPEG 可读可存，转 RGB 为朴素换算。
+
+未覆盖、需在 Phase 1–2 补做的（不要当成已验证）：XMP/IPTC/gainmap 单项保留、HEIC/JXL/AVIF 的解码质量、>100 MP 与 16-bit CMYK 的内存曲线、1-bit/索引色 PNG、长路径与 UNC、`resize` 内核质量。
+
+**Phase 0 门禁已过，可以开始写主脚本。** 每次换版本或换构建都必须重跑 `Test-Image-Environment.ps1`。
 
 ### Phase 1：核心流水线
 
