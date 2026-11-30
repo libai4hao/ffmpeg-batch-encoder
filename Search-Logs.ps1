@@ -1,4 +1,21 @@
 ﻿#Requires -Version 7.0
+<#
+.SYNOPSIS
+    在 _logs 目录树里检索视频/图片两条流水线的日志、事件与报告。
+
+.DESCRIPTION
+    读取的文件类型：
+      events-*.jsonl / events-image-*.jsonl          逐事件结构化日志
+      report-*.csv / report-image-*.csv              逐文件结果表（列模板分开解析）
+      batch-*.log / batch-image-*.log                纯文本日志（有配对 JSONL 时跳过）
+      benchmark-events-*.jsonl / benchmark-report-*.csv / benchmark-*.log
+      *.ffmpeg.log / *.vips.log                      需 -IncludeFFmpegLogs
+
+    -MediaType 按文件名里的 -image- 标记区分两条流水线；不带标记的历史日志按视频处理。
+
+.PARAMETER MediaType
+    all（默认）/ video / image。选具体类型时，Status 与 Profile 的可选值也收窄到那一条流水线。
+#>
 
 [CmdletBinding()]
 param(
@@ -10,6 +27,7 @@ param(
     [string]$Profile = "",
     [string]$ResolutionClass = "",
     [string]$RecordType = "",
+    [ValidateSet("all","video","image")][string]$MediaType = "all",
     [datetime]$Since,
     [datetime]$Until,
     [ValidateRange(0,2147483647)][int]$Last = 100,
@@ -21,26 +39,63 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$script:StatusChoices = @(
+# 视频流水线的状态集合（Compress-Video.ps1）。
+$script:VideoStatuses = @(
     "SUCCESS","FAILED",
     "SKIPPED_EXISTS","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING",
     "SKIPPED_HDR","SKIPPED_AMBIGUOUS_BT2020","SKIPPED_UNSUPPORTED_FORMAT","SKIPPED_AMF_10BIT",
     "SKIPPED_INTERLACED","SKIPPED_EXISTING_HEVC","SKIPPED_LOCKED",
     "SKIPPED_HDR_OR_10BIT"   # legacy status kept searchable for old logs
 )
+# 图片流水线的状态集合（Compress-Image.ps1）。两边共享 SUCCESS/FAILED/EXISTS/LOCKED 等，
+# 各自独有的是视频侧的编码器/色彩决策与图片侧的格式/体积决策。
+$script:ImageStatuses = @(
+    "SUCCESS","FAILED",
+    "SKIPPED_EXISTS","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING",
+    "SKIPPED_LOCKED","SKIPPED_UNSUPPORTED_FORMAT",
+    "SKIPPED_ANIMATED_OR_MULTIPAGE","SKIPPED_FORMAT_MISMATCH","SKIPPED_POLICY_PASSTHROUGH","SKIPPED_NOT_SMALLER"
+)
+$script:VideoProfiles = @("live","movie","mmd")
+$script:ImageProfiles = @("photo","graphics")
 $script:ResolutionClassChoices = @("SD_BELOW_720P","HD_720P_CLASS","FHD_1080P_CLASS","QHD_1440P_CLASS","UHD_4K_PLUS_CLASS")
 $script:NeedsActionStatuses = @("FAILED","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING")
 
+$script:StatusChoices = switch ($MediaType) {
+    "video" { $script:VideoStatuses }
+    "image" { $script:ImageStatuses }
+    default { @($script:VideoStatuses + $script:ImageStatuses | Select-Object -Unique) }
+}
+$script:ProfileChoices = switch ($MediaType) {
+    "video" { $script:VideoProfiles }
+    "image" { $script:ImageProfiles }
+    default { @($script:VideoProfiles + $script:ImageProfiles) }
+}
+
 if ($Level -and @("INFO","WARN","ERROR","DEBUG") -notcontains $Level.ToUpperInvariant()) { throw "无效 Level：$Level；可选 INFO/WARN/ERROR/DEBUG" }
 if ($Status -and $script:StatusChoices -notcontains $Status.ToUpperInvariant()) { throw "无效 Status：$Status；可选 $($script:StatusChoices -join '/')" }
-if ($Profile -and @("live","movie","mmd") -notcontains $Profile.ToLowerInvariant()) { throw "无效 Profile：$Profile；可选 live/movie/mmd" }
+if ($Profile -and $script:ProfileChoices -notcontains $Profile.ToLowerInvariant()) { throw "无效 Profile：$Profile；可选 $($script:ProfileChoices -join '/')" }
 if ($ResolutionClass -and $script:ResolutionClassChoices -notcontains $ResolutionClass.ToUpperInvariant()) { throw "无效 ResolutionClass：$ResolutionClass；可选 $($script:ResolutionClassChoices -join '/')" }
-if ($RecordType -and @("Event","Report","TextLog","FFmpegDiagnostic","MalformedEvent") -notcontains $RecordType) { throw "无效 RecordType：$RecordType" }
+if ($RecordType -and @("Event","Report","TextLog","FFmpegDiagnostic","VipsDiagnostic","MalformedEvent") -notcontains $RecordType) { throw "无效 RecordType：$RecordType" }
 if ($PSBoundParameters.ContainsKey("Since") -and $PSBoundParameters.ContainsKey("Until") -and $Since -gt $Until) { throw "Since 不能晚于 Until。" }
 if (-not (Test-Path -LiteralPath $Root)) { throw "检索目录不存在：$Root" }
 # Keep the caller's root: narrowing to <root>\_logs would hide nested batch dirs such as
 # Encoded\Live\_logs when Encoded itself also has a _logs folder.
 $resolvedRoot = (Resolve-Path -LiteralPath $Root).Path
+
+# 日志文件的媒体类型由文件名判定：两条流水线共用 events-/report-/batch- 前缀，
+# 图片侧插一个 -image 标记（events-image-*、report-image-*、batch-image-*）。
+# 不带标记的历史日志一律按视频算，这样旧日志的检索行为不变。
+function Get-LogMediaType([string]$Path) {
+    $leaf = [IO.Path]::GetFileName($Path)
+    if ($leaf -match '(?i)-image-') { return "image" }
+    if ($leaf -match '(?i)-benchmark-') { return "video" }
+    return "video"
+}
+
+function Test-MediaTypeMatch([string]$Value) {
+    if ($MediaType -eq "all") { return $true }
+    return ($Value -eq $MediaType)
+}
 
 $records = New-Object System.Collections.Generic.List[object]
 
@@ -73,6 +128,8 @@ $eventFiles = @(
 foreach ($eventFile in $eventFiles) {
     $logPath = $eventFile.FullName
     $logLastWriteTime = $eventFile.LastWriteTime
+    $eventMedia = Get-LogMediaType $logPath
+    if (-not (Test-MediaTypeMatch $eventMedia)) { continue }
     foreach ($line in Get-Content -LiteralPath $logPath -ErrorAction SilentlyContinue) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         try {
@@ -96,10 +153,11 @@ foreach ($eventFile in $eventFiles) {
                 Message = [string](Get-Field $e "message")
                 Details = $detailText
                 LogFile = $logPath
+                MediaType = $eventMedia
             })
         } catch {
             # A partially written JSONL tail after a power loss should not break all searches.
-            $records.Add([pscustomobject]@{ Timestamp=$logLastWriteTime; RecordType="MalformedEvent"; Event="malformed-json"; Level="WARN"; Status=""; Profile=""; ResolutionClass=""; Source=""; Message="无法解析 JSONL 事件行"; Details=$line; LogFile=$logPath })
+            $records.Add([pscustomobject]@{ Timestamp=$logLastWriteTime; RecordType="MalformedEvent"; Event="malformed-json"; Level="WARN"; Status=""; Profile=""; ResolutionClass=""; Source=""; Message="无法解析 JSONL 事件行"; Details=$line; LogFile=$logPath; MediaType=$eventMedia })
         }
     }
 }
@@ -111,11 +169,21 @@ foreach ($eventFile in $eventFiles) {
 ) | ForEach-Object {
     $reportPath = $_.FullName
     $reportLastWriteTime = $_.LastWriteTime
+    $reportMedia = Get-LogMediaType $reportPath
+    if (-not (Test-MediaTypeMatch $reportMedia)) { return }
+    # 图片报告用 Manifest 列标记自己；视频报告没有这一列，两套列模板不能混用。
+    $isImageReport = ($reportMedia -eq "image") -or ($_.Name -match '(?i)^report-image-')
     try {
         foreach ($r in (Import-Csv -LiteralPath $reportPath)) {
-            $detail = "codec={0}; pix_fmt={1}; resolution={2}x{3}; fps={4}; src={5}MB; out={6}MB; reduction={7}%; ratio={8}:1; encode={9}s; speed={10}fps; realtime={11}x; projectedMinPerHour={12}; CRF={13}; preset={14}; sourceBitrate={15}Mbps; outputVideoBitrate={16}Mbps; outputTotalBitrate={17}Mbps; ratioBasis={18}" -f (Get-Field $r "SourceCodec"),(Get-Field $r "SourcePixelFormat"),(Get-Field $r "Width"),(Get-Field $r "Height"),(Get-Field $r "FPS"),(Get-Field $r "SourceMB"),(Get-Field $r "OutputMB"),(Get-Field $r "ReductionPercent"),(Get-Field $r "CompressionRatio"),(Get-Field $r "EncodeSeconds"),(Get-Field $r "EncodeFPS"),(Get-Field $r "RealTimeFactor"),(Get-Field $r "ProjectedMinutesPerSourceHour"),(Get-Field $r "CRF"),(Get-Field $r "Preset"),(Get-Field $r "SourceReportedBitrateMbps"),(Get-Field $r "OutputVideoBitrateMbps"),(Get-Field $r "OutputTotalBitrateMbps"),(Get-Field $r "RatioBasis")
+            $detail = if ($isImageReport) {
+                "target={0}; {1}x{2}; src={3}KB; out={4}KB; reduction={5}%; validation={6}; elapsed={7}s; alpha={8}; orientation={9}; manifest={10}" -f (Get-Field $r "TargetFormat"),(Get-Field $r "OutputWidth"),(Get-Field $r "OutputHeight"),(Get-Field $r "SourceBytes"),(Get-Field $r "OutputBytes"),(Get-Field $r "ReductionPercent"),(Get-Field $r "ValidationLevel"),(Get-Field $r "ElapsedSeconds"),(Get-Field $r "HasAlpha"),(Get-Field $r "Orientation"),(Get-Field $r "Manifest")
+            } else {
+                "codec={0}; pix_fmt={1}; resolution={2}x{3}; fps={4}; src={5}MB; out={6}MB; reduction={7}%; ratio={8}:1; encode={9}s; speed={10}fps; realtime={11}x; projectedMinPerHour={12}; CRF={13}; preset={14}; sourceBitrate={15}Mbps; outputVideoBitrate={16}Mbps; outputTotalBitrate={17}Mbps; bitrateBasis={18}" -f (Get-Field $r "SourceCodec"),(Get-Field $r "SourcePixelFormat"),(Get-Field $r "Width"),(Get-Field $r "Height"),(Get-Field $r "FPS"),(Get-Field $r "SourceMB"),(Get-Field $r "OutputMB"),(Get-Field $r "ReductionPercent"),(Get-Field $r "CompressionRatio"),(Get-Field $r "EncodeSeconds"),(Get-Field $r "EncodeFPS"),(Get-Field $r "RealTimeFactor"),(Get-Field $r "ProjectedMinutesPerSourceHour"),(Get-Field $r "CRF"),(Get-Field $r "Preset"),(Get-Field $r "SourceReportedBitrateMbps"),(Get-Field $r "OutputVideoBitrateMbps"),(Get-Field $r "OutputTotalBitrateMbps"),(Get-Field $r "SourceBitrateBasis")
+            }
             $rowStatus = [string](Get-Field $r "Status")
-            $msg = if (Get-Field $r "Error") { [string](Get-Field $r "Error") } else { "压制记录：$rowStatus" }
+            $rowReason = [string](Get-Field $r "Error")
+            if (-not $rowReason) { $rowReason = [string](Get-Field $r "Reason") }
+            $msg = if ($rowReason) { $rowReason } elseif ($isImageReport) { "压缩记录：$rowStatus" } else { "压制记录：$rowStatus" }
             $records.Add([pscustomobject]@{
                 Timestamp = Convert-SearchTimestamp ([string](Get-Field $r "CompletedAt")) $reportLastWriteTime
                 RecordType = "Report"
@@ -128,6 +196,7 @@ foreach ($eventFile in $eventFiles) {
                 Message = $msg
                 Details = $detail
                 LogFile = $reportPath
+                MediaType = $reportMedia
             })
         }
     } catch {
@@ -143,6 +212,8 @@ $legacyLogs = @(
 foreach ($legacyLog in $legacyLogs) {
     $logPath = $legacyLog.FullName
     $logLastWriteTime = $legacyLog.LastWriteTime
+    $logMedia = Get-LogMediaType $logPath
+    if (-not (Test-MediaTypeMatch $logMedia)) { continue }
     $logName = [IO.Path]::GetFileNameWithoutExtension($legacyLog.Name)
     if ($logName.StartsWith("batch-", [StringComparison]::OrdinalIgnoreCase)) {
         $runSuffix = $logName.Substring("batch-".Length)
@@ -166,22 +237,30 @@ foreach ($legacyLog in $legacyLogs) {
                 Message = $Matches.message
                 Details = ""
                 LogFile = $logPath
+                MediaType = $logMedia
             })
         }
     }
 }
 
 # FFmpeg stderr is verbose and is opt-in to keep ordinary searches readable.
+# libvips 的每个文件日志（*.vips.log）走同一开关，免得另开一个参数。
 if ($IncludeFFmpegLogs) {
-    Get-ChildItem -LiteralPath $resolvedRoot -Filter "*.ffmpeg.log" -File -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+    @(
+        Get-ChildItem -LiteralPath $resolvedRoot -Filter "*.ffmpeg.log" -File -Recurse -ErrorAction SilentlyContinue
+        Get-ChildItem -LiteralPath $resolvedRoot -Filter "*.vips.log" -File -Recurse -ErrorAction SilentlyContinue
+    ) | ForEach-Object {
         $logPath = $_.FullName
         $logLastWriteTime = $_.LastWriteTime
+        $logMedia = Get-LogMediaType $logPath
+        if (-not (Test-MediaTypeMatch $logMedia)) { return }
+        $isFfmpeg = $_.Extension -eq ".log" -and $_.Name -like "*.ffmpeg.log"
         foreach ($line in Get-Content -LiteralPath $logPath -ErrorAction SilentlyContinue) {
             if ($line -match '(?i)error|warning|failed|invalid|unsupported') {
                 $records.Add([pscustomobject]@{
                     Timestamp = $logLastWriteTime
-                    RecordType = "FFmpegDiagnostic"
-                    Event = "ffmpeg-diagnostic"
+                    RecordType = if ($isFfmpeg) { "FFmpegDiagnostic" } else { "VipsDiagnostic" }
+                    Event = if ($isFfmpeg) { "ffmpeg-diagnostic" } else { "vips-diagnostic" }
                     Level = if ($line -match '(?i)error|failed|invalid|unsupported') { "ERROR" } else { "WARN" }
                     Status = ""
                     Profile = ""
@@ -190,6 +269,7 @@ if ($IncludeFFmpegLogs) {
                     Message = $line.Trim()
                     Details = ""
                     LogFile = $logPath
+                    MediaType = $logMedia
                 })
             }
         }
@@ -201,6 +281,7 @@ $hasUntil = $PSBoundParameters.ContainsKey("Until")
 $filtered = @($records | Where-Object {
     $r = $_
     $searchBlob = [string]::Join(" ", @($r.Message,$r.Details,$r.Source,$r.LogFile))
+    if (-not (Test-MediaTypeMatch $r.MediaType)) { return $false }
     if ($Keyword -and -not (Test-LiteralContains $searchBlob $Keyword)) { return $false }
     $sourceBlob = [string]::Join(" ", @($r.Source,$r.Message))
     if ($Source -and -not (Test-LiteralContains $sourceBlob $Source)) { return $false }
@@ -219,11 +300,16 @@ $sorted = @($filtered | Sort-Object Timestamp -Descending)
 if ($Last -gt 0) { $sorted = @($sorted | Select-Object -First $Last) }
 
 Write-Host "检索目录：$resolvedRoot"
-Write-Host ("匹配记录：{0} / 总收集记录：{1}" -f $filtered.Count,$records.Count)
+Write-Host ("媒体类型：{0}    匹配记录：{1} / 总收集记录：{2}" -f $MediaType,$filtered.Count,$records.Count)
 if ($sorted.Count -eq 0) {
     Write-Host "没有符合条件的记录。"
 } else {
-    $sorted | Select-Object @{n="Time";e={$_.Timestamp.ToString("yyyy-MM-dd HH:mm:ss")}},RecordType,Event,Level,Status,Profile,Source,Message,Details | Format-Table -Wrap -AutoSize
+    # 列清单动态拼：-MediaType all 时多一列 Media，便于一眼看出记录来自哪条流水线。
+    $columns = [System.Collections.Generic.List[object]]::new()
+    $columns.Add(@{n="Time";e={$_.Timestamp.ToString("yyyy-MM-dd HH:mm:ss")}})
+    if ($MediaType -eq "all") { $columns.Add(@{n="Media";e={$_.MediaType}}) }
+    foreach ($name in @("RecordType","Event","Level","Status","Profile","Source","Message","Details")) { $columns.Add($name) }
+    $sorted | Select-Object -Property $columns.ToArray() | Format-Table -Wrap -AutoSize
 }
 
 if ($ExportCsv) {

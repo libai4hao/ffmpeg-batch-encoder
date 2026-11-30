@@ -158,15 +158,15 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 4. 回归门槛不变：`Test-Regression.ps1` 全绿 + 至少一个针对新行为的断言。
 5. 跨媒体改动先问"另一条流水线会不会被带坏"：日志文件名、CSV 列、状态枚举、退出码语义一旦共享，就必须同时跑两条线的回归；`Search-Logs.ps1` 的改动尤其如此，它的状态与 Profile 白名单是硬编码的。
 
-## 10. 图片扩展的架构约束（Phase 1 已落地，清单与报表待 Phase 2）
+## 10. 图片扩展的架构约束（Phase 2/3 已落地）
 
 1. **独立入口**：图片处理只放在新增的 `Compress-Image.ps1`，不得把 JPEG/PNG/WebP 的参数与元数据判断塞进视频 `Invoke-One`。✅ 已遵守。
-2. **不抽公共模块**：首版不新增 `.psm1`；两边的行为一致性由 `Test-Media-Contract.ps1` 静态比对（同 `Test-Profile-Consistency.ps1` 的思路），而不是共享代码。⏳ 脚本已按此边界写，契约测试待 Phase 2。
+2. **不抽公共模块**：首版不新增 `.psm1`；两边的行为一致性由 `Test-Media-Contract.ps1` 静态比对（同 `Test-Profile-Consistency.ps1` 的思路），而不是共享代码。✅ 已遵守（`Test-Media-Contract.ps1` 已交付，21 项）。
 3. **引擎锁定**：libvips 8.18.8 Windows x64 的 `x64-all` 构建。版本、loader 能力、`vipsheader` 是否存在必须由 `Test-Image-Environment.ps1` 实测，不信文档、不自动下载。✅ 已遵守（不自动下载，缺失即失败）。
 4. **格式保守**：首版只支持静态 JPEG/PNG/WebP；GIF/APNG/动画 WebP/多页 TIFF 显式跳过，绝不只取第一帧。✅ 已遵守（APNG 靠自扫 `acTL`）。
 5. **默认不改像素语义**：保留源格式、原始尺寸、ICC 与 EXIF；转格式、缩放、清元数据都要显式参数。透明图转 JPEG 必须显式给背景色，且由 `flatten` 实现（`jpegsave` 会静默丢 alpha）。✅ 已遵守（`-AlphaBackground` 未给则启动即报错）。
-6. **清单与策略版本独立**：`<output>.image-batch.json` + `schemaVersion`/`imagePolicyVersion`，绝不复用视频 `kitVersion=3.8`。⏳ Phase 2；Phase 1 的 `$script:ImagePolicyVersion` 已预留，但不落盘。
-7. **日志外形一致、内容分家**：`batch-image-*` / `events-image-*` / `vips-*`，Phase 2 补 `report-image-*` / `summary-image-*` 与 `MediaType=image`；`Search-Logs` 必须同时容得下两类报告。⏳ 文本与事件日志已分家，CSV 与 `Search-Logs` 扩展待 Phase 3。
+6. **清单与策略版本独立**：`<output>.image-batch.json` + `schemaVersion`/`imagePolicyVersion`，绝不复用视频 `kitVersion=3.8`。✅ 已遵守（schemaVersion=1，`policySignature` 覆盖会改变产物字节的决策）。
+7. **日志外形一致、内容分家**：`batch-image-*` / `events-image-*` / `report-image-*` / `summary-image-*` / `vips-*`；`Search-Logs` 用 `-MediaType` 同时容得下两类报告（图片 CSV 与视频 CSV 列模板分开）。✅ 已遵守。
 8. **资源口径**：文件级串行，`--vips-concurrency` 不设（Phase 0 实测单图 1 vs 8 线程无收益），不启用 GPU，不与视频夜间批次共用输出根。✅ 已遵守。
 9. **先验证再实现**：Phase 0（方向、ICC、Alpha、页数、全解码）不通过，不写主脚本；细节以 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` 为准。✅ 已遵守。
-10. **不提前宣布支持**：只写已交付的能力。当前对外口径是"静态图批量压缩可用，续跑/报表/并发未交付"，不把 `SKIPPED_EXISTS` 说成"已验证可复用"。✅ 已遵守。
+10. **不提前宣布支持**：只写已交付的能力。当前对外口径是"静态图批量压缩可用，清单/五态续跑/完整解码验证/报表已交付；进程级并发与格式扩展未交付"，`SKIPPED_EXISTS` 只在清单、源指纹、策略签名、产物结构全部对得上时才出现。✅ 已遵守。

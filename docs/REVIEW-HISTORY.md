@@ -602,6 +602,20 @@ V3.10.0 收官时按报告建议把 P3-7/P3-8 留到下一轮。这两项都不�
 
 同时确认了三条设计判断在本机成立：单进程多段（autorot → flatten → thumbnail → save）比多进程串联省一次整文件读写；一次 `vipsheader -a` 的探测足以支撑全部门禁与回读校验；`-FileTimeoutSeconds` 用"8000×6000 PNG + 1 秒阈值"能真实触发 kill 且不留半成品（约 1.2 s 终止，exit=1）。
 
+### 8.7 Phase 2/3 实现期自查（2026-12-01）
+
+README 里写的"续跑"很容易做成"看起来跳过、实际没验证"。这轮把续跑五态逐条实机跑了一遍，抓到三个会静默出错的缺陷：
+
+| 缺陷 | 现象 | 根因 | 修法 |
+|---|---|---|---|
+| 输出根互斥形同虚设 | 另一进程持有同名 `Global\` mutex 时，本实例照样处理了整批 | 抢 `Global\` 失败后降级去抢 `Local\`——两个命名空间互不影响，于是永远抢得到 | 只有"创建 Global 对象本身失败"才降级；创建成功但 `WaitOne` 拿不到 → `SKIPPED_LOCKED`。用独立进程持有 mutex 复测，整批 10 项全 `SKIPPED_LOCKED`、exit 0，释放后恢复正常 |
+| `-VerifyExistingDecode` 挡不住同长度损坏 | 把产物的中段 20% 写零（字节数不变、头与尺寸都对），清单记过 `FULL_DECODE` 就直接复用，报告 SUCCESS/SKIPPED | 最初语义是"只对 `STRUCTURE_ONLY` 的复用产物补做解码"，已验证过的不再复核 | 语义改为"对本次复用的每个产物强制重做完整解码"。同一损坏样本：加开关判 `SKIPPED_INVALID_EXISTING`（exit=-1073740791），不加开关仍判 `SKIPPED_EXISTS`——两种行为都是有意的，开关是"归档体检" |
+| 检索入口引用了不存在的列 | 视频行 `bitrateBasis` 恒为空 | `Search-Logs.ps1` 模板写 `RatioBasis`，视频 CSV 实际列是 `SourceBitrateBasis` | 模板改用 `SourceBitrateBasis`；并在 `Test-Media-Contract.ps1` 里把"检索所需列必须真实存在"固化成断言，防止再次漂移 |
+
+`Test-Media-Contract.ps1` 自己也有两个实现陷阱，记下来避免后人重写：① 赋值右侧的 AST 是 `CommandExpressionAst → ArrayExpressionAst → PipelineAst → CommandExpressionAst → ArrayLiteralAst` 五层，只判 `ArrayLiteralAst` 会一条都取不到；② 在 `FindAll` 的 predicate 里引用 `$script:` 作用域的变量取不到值，必须用函数参数（局部变量）。
+
+Phase 2 实机矩阵（12 个场景）见 `docs/CODE-MAP.md` §10.7；契约测试结果 PASS 20 / WARN 1（`SKIPPED_HDR_OR_10BIT` 是历史状态）/ FAIL 0。
+
 ## 附录 A：V3.8.1 一致性核验（61 项断言）
 
 核验日期：2026-11-28

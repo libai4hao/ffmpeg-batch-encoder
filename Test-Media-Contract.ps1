@@ -1,0 +1,347 @@
+﻿#Requires -Version 5.1
+
+<#
+.SYNOPSIS
+    校验视频/图片两条流水线与检索入口之间的静态契约（不跑真实压制）。
+
+.DESCRIPTION
+    Search-Logs.ps1 以及任何下游脚本都假设了几件事：状态名在某个白名单里、
+    日志文件按 <kind>-image-<runId> 命名、报告里有某些列、退出码语义一致。
+    这些假设一旦漂移，故障是"静默的"——日志照样写，只是搜不到、统计不到、
+    或者图片日志被当成视频日志。本脚本把假设变成可执行断言。
+
+    只读仓库里的脚本与 JSON，不调用 ffmpeg / libvips，秒级完成，可放进 CI。
+    判定三档：PASS / WARN（能工作但已陈旧，例如白名单里有没人再产出的状态）/
+    FAIL（契约已破，下游会出错）。有 FAIL 时进程退出码为 1。
+
+.PARAMETER RepoRoot
+    仓库根目录。缺省为脚本所在目录。
+
+.PARAMETER OutputJson
+    可选：把结果矩阵落成 JSON，便于归档或在别处引用。
+
+.EXAMPLE
+    .\Test-Media-Contract.ps1
+
+.EXAMPLE
+    .\Test-Media-Contract.ps1 -OutputJson ".\_logs\media-contract.json" -Verbose
+#>
+
+[CmdletBinding()]
+param(
+    [string]$RepoRoot = "",
+    [string]$OutputJson = ""
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not (Test-Path -LiteralPath $RepoRoot)) { throw "仓库目录不存在：$RepoRoot" }
+$RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
+
+$script:Results = New-Object System.Collections.ArrayList
+
+function Add-Result {
+    param(
+        [string]$Area,
+        [string]$Check,
+        [string]$Expected,
+        [string]$Actual,
+        [string]$Verdict   # PASS / FAIL / WARN / SKIP
+    )
+    $null = $script:Results.Add([pscustomobject]@{
+        Area     = $Area
+        Check    = $Check
+        Expected = $Expected
+        Actual   = $Actual
+        Verdict  = $Verdict
+    })
+}
+
+function Get-ScriptText([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { throw "缺少文件：$Path" }
+    return [IO.File]::ReadAllText($Path)
+}
+
+function Get-Ast([string]$Path) {
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+    if ($errors -and $errors.Count -gt 0) {
+        throw "无法解析 $([IO.Path]::GetFileName($Path))：$($errors[0].Message)（第 $($errors[0].Extent.StartLineNumber) 行）"
+    }
+    return $ast
+}
+
+function Get-ArrayLiteralValues([string]$Path, [string]$VariableName) {
+    # 取 "$script:Xxx = @( ... )" 这类数组字面量的字符串元素。
+    # 注意：赋值右侧是 CommandExpressionAst（包着 ArrayLiteralAst），不是裸的 ArrayLiteralAst。
+    $ast = Get-Ast $Path
+    $found = $ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.Extent.Text -eq $VariableName
+    }, $true)
+    $values = New-Object System.Collections.Generic.List[string]
+    foreach ($assignment in $found) {
+        # 赋值右侧的层级是：CommandExpressionAst → ArrayExpressionAst(@()) → PipelineAst → CommandExpressionAst → ArrayLiteralAst。
+        $right = $assignment.Right
+        if ($right -is [System.Management.Automation.Language.CommandExpressionAst]) { $right = $right.Expression }
+        if ($right -is [System.Management.Automation.Language.ArrayExpressionAst]) {
+            $statement = @($right.SubExpression.Statements)[0]
+            $pipeline = $statement -as [System.Management.Automation.Language.PipelineAst]
+            if ($null -ne $pipeline -and $pipeline.PipelineElements.Count -gt 0) {
+                $inner = $pipeline.PipelineElements[0]
+                if ($inner -is [System.Management.Automation.Language.CommandExpressionAst]) { $inner = $inner.Expression }
+                $right = $inner
+            } else {
+                $right = $null
+            }
+        }
+        if ($right -is [System.Management.Automation.Language.ArrayLiteralAst]) {
+            foreach ($element in $right.Elements) {
+                if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                    $values.Add($element.Value)
+                }
+            }
+        } elseif ($right -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+            $values.Add($right.Value)
+        }
+    }
+    return $values.ToArray()
+}
+
+function Get-StatusLiterals([string]$Path) {
+    # 脚本里出现的状态字面量：SKIPPED_* / SUCCESS / FAILED。
+    $ast = Get-Ast $Path
+    $values = New-Object System.Collections.Generic.List[string]
+    foreach ($node in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true)) {
+        if ($node.Value -cmatch '^(SUCCESS|FAILED|SKIPPED_[A-Z0-9_]+)$') { $values.Add($node.Value) }
+    }
+    return $values.ToArray() | Select-Object -Unique
+}
+
+function Get-HashtableKeySets([string]$Path) {
+    # 返回脚本里所有哈希表字面量的键名集合，用于定位结果行对象的列。
+    $ast = Get-Ast $Path
+    $sets = New-Object System.Collections.ArrayList
+    foreach ($node in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] }, $true)) {
+        $keys = New-Object System.Collections.Generic.List[string]
+        foreach ($pair in $node.KeyValuePairs) {
+            $keyAst = $pair.Item1
+            if ($keyAst -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $keys.Add($keyAst.Value) }
+            elseif ($keyAst -is [System.Management.Automation.Language.BareWordAst]) { $keys.Add($keyAst.Extent.Text) }
+        }
+        if ($keys.Count -gt 0) { $null = $sets.Add($keys.ToArray()) }
+    }
+    return $sets
+}
+
+function Find-RowColumns([string]$Path, [string[]]$RequiredHint) {
+    # 报告列对象 = 同时含 hint 键的那个哈希表；找不到返回空数组。
+    foreach ($keys in (Get-HashtableKeySets $Path)) {
+        $hit = $true
+        foreach ($hint in $RequiredHint) { if ($keys -notcontains $hint) { $hit = $false; break } }
+        if ($hit) { return $keys }
+    }
+    return @()
+}
+
+function Compare-Set([string[]]$Actual, [string[]]$Expected) {
+    $missing = @($Actual | Where-Object { $Expected -notcontains $_ })
+    $extra = @($Expected | Where-Object { $Actual -notcontains $_ })
+    return [pscustomobject]@{ Missing = $missing; Extra = $extra }
+}
+
+$videoScript = Join-Path $RepoRoot "Compress-Video.ps1"
+$imageScript = Join-Path $RepoRoot "Compress-Image.ps1"
+$searchScript = Join-Path $RepoRoot "Search-Logs.ps1"
+$videoProfilesFile = Join-Path $RepoRoot "profiles.json"
+$imageProfilesFile = Join-Path $RepoRoot "image-profiles.json"
+
+Write-Host "仓库：$RepoRoot" -ForegroundColor Cyan
+
+# ----------------------------------------------
+# 1. 必需文件
+# ----------------------------------------------
+foreach ($path in @($videoScript, $imageScript, $searchScript, $videoProfilesFile, $imageProfilesFile)) {
+    $name = Split-Path -Leaf $path
+    if (Test-Path -LiteralPath $path) {
+        Add-Result "文件" $name "存在" "存在" "PASS"
+    } else {
+        Add-Result "文件" $name "存在" "缺失" "FAIL"
+    }
+}
+
+$searchText = Get-ScriptText $searchScript
+$videoText = Get-ScriptText $videoScript
+$imageText = Get-ScriptText $imageScript
+
+# ----------------------------------------------
+# 2. 检索入口的媒体分流
+# ----------------------------------------------
+$hasMediaTypeParam = $searchText -match '\[ValidateSet\("all","video","image"\)\]\[string\]\$MediaType'
+Add-Result "检索分流" "-MediaType 参数" "all/video/image 三值" $(if ($hasMediaTypeParam) { "已定义" } else { "未定义" }) $(if ($hasMediaTypeParam) { "PASS" } else { "FAIL" })
+
+$hasImageMarker = $searchText -match "-image-"
+Add-Result "检索分流" "媒体判定标记" "按文件名里的 -image- 区分" $(if ($hasImageMarker) { "已使用 -image-" } else { "未见 -image- 判定" }) $(if ($hasImageMarker) { "PASS" } else { "FAIL" })
+
+# ----------------------------------------------
+# 3. 日志命名：图片侧必须带 -image-，视频侧必须不带
+# ----------------------------------------------
+$imageLogKinds = [ordered]@{
+    LogFile     = 'batch-image-'
+    EventsFile  = 'events-image-'
+    CsvFile     = 'report-image-'
+    SummaryFile = 'summary-image-'
+}
+$imageMissingKinds = @()
+foreach ($kind in $imageLogKinds.Keys) {
+    if ($imageText -notmatch [regex]::Escape($imageLogKinds[$kind])) { $imageMissingKinds += "$kind($($imageLogKinds[$kind]))" }
+}
+Add-Result "日志命名" "图片四类日志名" "batch-/events-/report-/summary- 全部带 image-" $(if ($imageMissingKinds.Count -eq 0) { "四类齐全且带 image-" } else { "缺：$($imageMissingKinds -join '、')" }) $(if ($imageMissingKinds.Count -eq 0) { "PASS" } else { "FAIL" })
+
+$videoLogNames = @(
+    'batch-$runId.log', 'events-$runId.jsonl', 'report-$runId.csv', 'summary-$runId.json'
+)
+$videoBadNames = @()
+foreach ($name in $videoLogNames) {
+    if ($videoText -notmatch [regex]::Escape($name)) { $videoBadNames += $name }
+}
+Add-Result "日志命名" "视频四类日志名" "batch-/events-/report-/summary-<runId>，不含 image 标记" $(if ($videoBadNames.Count -eq 0) { "四类齐全且不带 image 标记" } else { "缺：$($videoBadNames -join '、')" }) $(if ($videoBadNames.Count -eq 0) { "PASS" } else { "FAIL" })
+
+# ----------------------------------------------
+# 4. 状态白名单：脚本产出的状态必须都能被检索入口识别
+# ----------------------------------------------
+$videoWhitelist = @(Get-ArrayLiteralValues $searchScript '$script:VideoStatuses')
+$imageWhitelist = @(Get-ArrayLiteralValues $searchScript '$script:ImageStatuses')
+$videoLiterals = @(Get-StatusLiterals $videoScript)
+$imageLiterals = @(Get-StatusLiterals $imageScript)
+
+$videoDiff = Compare-Set $videoLiterals $videoWhitelist
+Add-Result "状态白名单" "视频状态 ⊆ Search-Logs 白名单" "0 个未登记" $(if ($videoDiff.Missing.Count -eq 0) { "0 个未登记（共 $($videoLiterals.Count) 个）" } else { "未登记：$($videoDiff.Missing -join '、')" }) $(if ($videoDiff.Missing.Count -eq 0) { "PASS" } else { "FAIL" })
+
+$imageDiff = Compare-Set $imageLiterals $imageWhitelist
+Add-Result "状态白名单" "图片状态 ⊆ Search-Logs 白名单" "0 个未登记" $(if ($imageDiff.Missing.Count -eq 0) { "0 个未登记（共 $($imageLiterals.Count) 个）" } else { "未登记：$($imageDiff.Missing -join '、')" }) $(if ($imageDiff.Missing.Count -eq 0) { "PASS" } else { "FAIL" })
+
+$staleEntries = @()
+foreach ($entry in ($videoDiff.Extra + $imageDiff.Extra)) { if ($staleEntries -notcontains $entry) { $staleEntries += $entry } }
+Add-Result "状态白名单" "白名单无陈旧条目" "每个登记的状态都有脚本产出（历史状态除外）" $(if ($staleEntries.Count -eq 0) { "无陈旧条目" } else { "无脚本产出的条目：$($staleEntries -join '、')" }) $(if ($staleEntries.Count -eq 0) { "PASS" } else { "WARN" })
+
+# ----------------------------------------------
+# 5. "需处理"状态与退出码语义必须两条流水线一致
+# ----------------------------------------------
+$imageAttention = @(Get-ArrayLiteralValues $imageScript '$script:NeedsAttentionStatuses')
+$videoAttentionMatch = [regex]::Match($videoText, '\$failed\s*=\s*@\(\$script:Rows\s*\|\s*Where-Object\s*\{\s*\$_.Status\s*-in\s*@\((?<list>[^)]*)\)')
+$videoAttention = @()
+if ($videoAttentionMatch.Success) {
+    $videoAttention = @($videoAttentionMatch.Groups['list'].Value -split ',' | ForEach-Object { $_.Trim().Trim('"').Trim("'") } | Where-Object { $_ })
+}
+Add-Result "退出码契约" "视频侧需处理状态可解析" '能解析 $failed 聚合表达式' $(if ($videoAttention.Count -gt 0) { "$($videoAttention -join '/')" } else { "未匹配到聚合表达式" }) $(if ($videoAttention.Count -gt 0) { "PASS" } else { "FAIL" })
+
+$attentionDiff = Compare-Set $imageAttention $videoAttention
+Add-Result "退出码契约" "两条流水线的需处理状态一致" "集合相同" $(if ($attentionDiff.Missing.Count -eq 0 -and $attentionDiff.Extra.Count -eq 0) { "相同（$($imageAttention -join '/')）" } else { "图片多：$($attentionDiff.Missing -join '/')；视频多：$($attentionDiff.Extra -join '/')" }) $(if ($attentionDiff.Missing.Count -eq 0 -and $attentionDiff.Extra.Count -eq 0) { "PASS" } else { "FAIL" })
+
+$searchNeedsAction = @(Get-ArrayLiteralValues $searchScript '$script:NeedsActionStatuses')
+$needsActionDiff = Compare-Set $imageAttention $searchNeedsAction
+Add-Result "退出码契约" "检索入口的 FailuresOnly 口径同步" "与需处理状态相同" $(if ($needsActionDiff.Missing.Count -eq 0 -and $needsActionDiff.Extra.Count -eq 0) { "相同（$($searchNeedsAction -join '/')）" } else { "差异：图片多 $($needsActionDiff.Missing -join '/')，检索多 $($needsActionDiff.Extra -join '/')" }) $(if ($needsActionDiff.Missing.Count -eq 0 -and $needsActionDiff.Extra.Count -eq 0) { "PASS" } else { "FAIL" })
+
+$exitSwitchVideo = $videoText -match '\[switch\]\$ExitWithCode'
+$exitSwitchImage = $imageText -match '\[switch\]\$ExitWithCode'
+$emptyTwoVideo = $videoText -match '\$global:FFmpegBatchExitCode\s*=\s*2'
+$emptyTwoImage = $imageText -match '\$global:ImageBatchExitCode\s*=\s*2'
+$rcVerdict = if ($exitSwitchVideo -and $exitSwitchImage -and $emptyTwoVideo -and $emptyTwoImage) { "PASS" } else { "FAIL" }
+Add-Result "退出码契约" "开关与空候选码" "-ExitWithCode 存在；空候选=2" ("视频开关={0} 图片开关={1}；视频空=2 {2}；图片空=2 {3}" -f $exitSwitchVideo, $exitSwitchImage, $emptyTwoVideo, $emptyTwoImage) $rcVerdict
+
+# ----------------------------------------------
+# 6. 来源清单后缀必须可区分
+# ----------------------------------------------
+$imageManifest = if ($imageText -match '\.image-batch\.json') { ".image-batch.json" } else { "(未找到)" }
+$videoManifest = if ($videoText -match '\.ffmpeg-batch\.json') { ".ffmpeg-batch.json" } else { "(未找到)" }
+$manifestVerdict = if ($imageManifest -ne $videoManifest -and $imageManifest -ne "(未找到)" -and $videoManifest -ne "(未找到)") { "PASS" } else { "FAIL" }
+Add-Result "清单后缀" "两条流水线的清单名不冲突" "各自独占后缀" "图片=$imageManifest 视频=$videoManifest" $manifestVerdict
+
+# ----------------------------------------------
+# 7. 报告列：检索入口读取的列必须真实存在
+# ----------------------------------------------
+$videoRequired = @(
+    "CompletedAt","Source","Profile","Status","Error","ResolutionClass",
+    "SourceCodec","SourcePixelFormat","Width","Height","FPS","SourceMB","OutputMB",
+    "ReductionPercent","CompressionRatio","EncodeSeconds","EncodeFPS","RealTimeFactor",
+    "ProjectedMinutesPerSourceHour","CRF","Preset","SourceReportedBitrateMbps",
+    "OutputVideoBitrateMbps","OutputTotalBitrateMbps","SourceBitrateBasis"
+)
+$imageRequired = @(
+    "CompletedAt","Source","Profile","Status","Reason","Manifest","TargetFormat",
+    "OutputWidth","OutputHeight","SourceBytes","OutputBytes","ReductionPercent",
+    "ValidationLevel","ElapsedSeconds","HasAlpha","Orientation"
+)
+$videoColumns = @(Find-RowColumns $videoScript @("Status","CompletedAt","Source"))
+$imageColumns = @(Find-RowColumns $imageScript @("Status","CompletedAt","Source"))
+
+foreach ($pair in @(
+    @{ Media = "视频"; Columns = $videoColumns; Required = $videoRequired },
+    @{ Media = "图片"; Columns = $imageColumns; Required = $imageRequired }
+)) {
+    $missing = @($pair.Required | Where-Object { $pair.Columns -notcontains $_ })
+    Add-Result "报告列" "$($pair.Media)报告含检索所需列" "0 个缺失" $(if ($missing.Count -eq 0) { "0 个缺失（共 $($pair.Columns.Count) 列）" } else { "缺：$($missing -join '、')" }) $(if ($missing.Count -eq 0) { "PASS" } else { "FAIL" })
+}
+
+# ----------------------------------------------
+# 8. Profile 白名单三处一致
+# ----------------------------------------------
+$imageProfileKeys = @((Get-Content -LiteralPath $imageProfilesFile -Raw | ConvertFrom-Json).profiles.PSObject.Properties.Name)
+$searchImageProfiles = @(Get-ArrayLiteralValues $searchScript '$script:ImageProfiles')
+
+$profileParamMatch = [regex]::Match($imageText, '\[ValidateSet\((?<list>[^)]*)\)\]\[string\]\$Profile')
+$profileParamValues = @()
+if ($profileParamMatch.Success) {
+    $profileParamValues = @($profileParamMatch.Groups['list'].Value -split ',' | ForEach-Object { $_.Trim().Trim('"').Trim("'") } | Where-Object { $_ })
+}
+$profileParamDiff = Compare-Set $profileParamValues $imageProfileKeys
+Add-Result "Profile" "图片 -Profile 与 image-profiles.json 一致" "键集合相同" $(if ($profileParamDiff.Missing.Count -eq 0 -and $profileParamDiff.Extra.Count -eq 0) { "相同（$($imageProfileKeys -join '/')）" } else { "参数独有：$($profileParamDiff.Missing -join '/')；JSON 独有：$($profileParamDiff.Extra -join '/')" }) $(if ($profileParamDiff.Missing.Count -eq 0 -and $profileParamDiff.Extra.Count -eq 0) { "PASS" } else { "FAIL" })
+
+$profileWhitelistDiff = Compare-Set $imageProfileKeys $searchImageProfiles
+Add-Result "Profile" "检索入口的图片 Profile 白名单同步" "键集合相同" $(if ($profileWhitelistDiff.Missing.Count -eq 0 -and $profileWhitelistDiff.Extra.Count -eq 0) { "相同（$($searchImageProfiles -join '/')）" } else { "JSON 独有：$($profileWhitelistDiff.Missing -join '/')；白名单独有：$($profileWhitelistDiff.Extra -join '/')" }) $(if ($profileWhitelistDiff.Missing.Count -eq 0 -and $profileWhitelistDiff.Extra.Count -eq 0) { "PASS" } else { "FAIL" })
+
+# ----------------------------------------------
+# 汇总
+# ----------------------------------------------
+$pass = @($script:Results | Where-Object Verdict -eq "PASS").Count
+$warn = @($script:Results | Where-Object Verdict -eq "WARN").Count
+$fail = @($script:Results | Where-Object Verdict -eq "FAIL").Count
+$skip = @($script:Results | Where-Object Verdict -eq "SKIP").Count
+
+Write-Host ""
+$script:Results | Select-Object Area,Check,Expected,Actual,Verdict | Format-Table -Wrap -AutoSize
+
+foreach ($row in $script:Results) {
+    $color = switch ($row.Verdict) {
+        "PASS" { "Green" }
+        "WARN" { "Yellow" }
+        "FAIL" { "Red" }
+        default { "Gray" }
+    }
+    Write-Host ("[{0}] {1} / {2}" -f $row.Verdict, $row.Area, $row.Check) -ForegroundColor $color
+    if ($row.Verdict -ne "PASS") { Write-Host ("       期望：{0}`n       实测：{1}" -f $row.Expected, $row.Actual) -ForegroundColor $color }
+}
+
+Write-Host ""
+Write-Host ("媒体契约检验：PASS {0} / WARN {1} / FAIL {2} / SKIP {3}（共 {4} 项）" -f $pass, $warn, $fail, $skip, $script:Results.Count) -ForegroundColor $(if ($fail -gt 0) { "Red" } elseif ($warn -gt 0) { "Yellow" } else { "Green" })
+
+if ($OutputJson) {
+    $parent = Split-Path -Parent $OutputJson
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) { [void][IO.Directory]::CreateDirectory($parent) }
+    $payload = [ordered]@{
+        generatedAt = (Get-Date).ToString("o")
+        repoRoot    = $RepoRoot
+        summary     = [ordered]@{ pass = $pass; warn = $warn; fail = $fail; skip = $skip; total = $script:Results.Count }
+        results     = @($script:Results)
+    }
+    $payload | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $OutputJson -Encoding UTF8
+    Write-Host "结果矩阵：$OutputJson"
+}
+
+if ($fail -gt 0) { exit 1 }
+exit 0

@@ -23,13 +23,14 @@
 - `profiles.json`：多分辨率配置、速度和体积估算
 - `Performance-Estimates.md`：720p/1080p/1440p/4K 速度与体积估算模型、换算公式和校准方法
 - `Resolution-Guide.md`：分辨率自适应策略及下采样指南
-- `Compress-Image.ps1`：图片批量压缩（需自备 libvips，与视频侧互不影响）——照相机/截图两档、JPEG/PNG/WebP 三格式、自动摆正、缩放、alpha 摆平、跳过而不是硬压
+- `Compress-Image.ps1`：图片批量压缩（需自备 libvips，与视频侧互不影响）——照相机/截图两档、JPEG/PNG/WebP 三格式、自动摆正、缩放、alpha 摆平、清单与五态续跑、完整解码验证、跳过而不是硬压
 - `image-profiles.json`：图片两档 × 三格式参数，**这是图片侧的唯一运行时真值**（脚本每次启动直接读它，改 JSON 立即生效）
 - `docs/PROJECT-PLAN.md`：项目方案——目标与边界、归档策略、质量门槛、里程碑与路线图
 - `docs/CODE-MAP.md`：代码地图——分区表、单文件流水线、数据结构、状态枚举、参数落点、测试地图与改动触点；§10 是图片流水线代码地图
-- `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`：图片压缩子系统实施规格——方案已定稿、Phase 0 已过、Phase 1 核心流水线已落地（`Compress-Image.ps1`）
+- `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`：图片压缩子系统实施规格——方案已定稿、Phase 0/1/2 已落地（`Compress-Image.ps1` 清单、续跑、报表）
 - `docs/IMAGE-FORMAT-POLICY.md`：libvips 8.18.8 能力矩阵与保存契约实测记录（丢 alpha、APNG 不可见、`--vips-fatal` 退出码等）
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
+- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单），秒级完成、不调用 ffmpeg/libvips
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `CHANGELOG.md`：版本变更记录
 - `docs/REVIEW-HISTORY.md`：审查记录合并版——V3.8 到 V3.10.1 的每轮发现、处理与仍然开放的已知限制；§8 是图片方案复核
@@ -376,7 +377,7 @@ D:\Encoded\Movies\
 - 批次 JSON 汇总：扫描文件数、成功/失败/跳过数、输入/输出总量、成功文件的整体缩减率、输出比源大的文件数、总编码时间，以及验证等级分布（`manifestMatchedFileCount`、`fullDecodeVerifiedFileCount`、`structureOnlyFileCount`、`unverifiedFileCount`、`validationBreakdown`）。
 - 独立 FFmpeg 日志：保存该文件的 stderr 诊断输出；失败时主日志会附上最后 25 行摘要。
 
-> 图片流水线的日志只有 `batch-image-*.log`、`events-image-*.jsonl` 和 `vips-*.log` 三类，没有 CSV 与 summary，`Search-Logs.ps1` 目前也**不认**图片日志（Phase 3 才扩展 `-MediaType`）。图片批次的现场排查请直接看 `_logs\batch-image-*.log`。
+> 图片流水线的日志与视频侧同构，只是每类文件名都插了 `image` 标记：`batch-image-*.log`、`events-image-*.jsonl`、`report-image-*.csv`、`summary-image-*.json`、`vips-*.log`。`Search-Logs.ps1` 用 `-MediaType` 区分两条流水线（见下节）。
 
 ### 日志检索
 
@@ -420,12 +421,22 @@ D:\Encoded\Movies\
 
 检索保留你指定的根目录并递归扫描其所有下级 `_logs`，例如 `D:\Encoded` 同时包含根级 `_logs`、`Live\_logs`、`Movies\_logs` 和 `MMD\_logs` 时不会漏掉任何一类。支持的过滤参数：
 
-- `-Keyword`、`-Source`、`-Level INFO/WARN/ERROR/DEBUG`、`-Profile live/movie/mmd`、`-Since`/`-Until`、`-Last`（0 表示不限）、`-FailuresOnly`、`-IncludeFFmpegLogs`、`-ExportCsv`
-- `-ResolutionClass`：SD_BELOW_720P / HD_720P_CLASS / FHD_1080P_CLASS / QHD_1440P_CLASS / UHD_4K_PLUS_CLASS；Report 读取 CSV 的 `ResolutionClass` 列，Event 读取 JSONL 的 `resolutionClass`，旧日志没有该字段时匹配不到
-- `-Status`：SUCCESS、FAILED、SKIPPED_EXISTS、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING、SKIPPED_HDR、SKIPPED_AMBIGUOUS_BT2020、SKIPPED_UNSUPPORTED_FORMAT、SKIPPED_AMF_10BIT、SKIPPED_INTERLACED、SKIPPED_EXISTING_HEVC、SKIPPED_LOCKED（旧日志的 SKIPPED_HDR_OR_10BIT 仍可检索）
-- `-RecordType`：Event（JSONL 事件）、Report（CSV 逐文件报告）、TextLog（无 JSONL 的旧主日志）、FFmpegDiagnostic、MalformedEvent
+- `-Keyword`、`-Source`、`-Level INFO/WARN/ERROR/DEBUG`、`-Profile`、`-Since`/`-Until`、`-Last`（0 表示不限）、`-FailuresOnly`、`-IncludeFFmpegLogs`、`-ExportCsv`
+- `-MediaType all/video/image`：按文件名里的 `-image-` 标记分流两条流水线（`events-image-*`、`report-image-*`、`batch-image-*` 归图片，其余归视频）。选具体类型时 `-Status` 与 `-Profile` 的可选值也收窄到那一条流水线
+- `-Profile`：视频 `live/movie/mmd`，图片 `photo/graphics`（`-MediaType all` 时四值都可用）
+- `-ResolutionClass`：SD_BELOW_720P / HD_720P_CLASS / FHD_1080P_CLASS / QHD_1440P_CLASS / UHD_4K_PLUS_CLASS；Report 读取 CSV 的 `ResolutionClass` 列，Event 读取 JSONL 的 `resolutionClass`，旧日志没有该字段时匹配不到（图片侧没有分辨率分档，这一项对图片记录恒不命中）
+- `-Status`：视频侧 SUCCESS、FAILED、SKIPPED_EXISTS、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING、SKIPPED_HDR、SKIPPED_AMBIGUOUS_BT2020、SKIPPED_UNSUPPORTED_FORMAT、SKIPPED_AMF_10BIT、SKIPPED_INTERLACED、SKIPPED_EXISTING_HEVC、SKIPPED_LOCKED（旧日志的 SKIPPED_HDR_OR_10BIT 仍可检索）；图片侧在此之外还有 SKIPPED_ANIMATED_OR_MULTIPAGE、SKIPPED_FORMAT_MISMATCH、SKIPPED_POLICY_PASSTHROUGH、SKIPPED_NOT_SMALLER
+- `-RecordType`：Event（JSONL 事件）、Report（CSV 逐文件报告）、TextLog（无 JSONL 的旧主日志）、FFmpegDiagnostic、VipsDiagnostic（libvips 每文件日志，随 `-IncludeFFmpegLogs` 一起扫）、MalformedEvent
 
-`-FailuresOnly` 与主脚本的“失败/需处理”口径一致：FAILED、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING 都会命中。JSONL 事件和 CSV 文件报告会以不同 `RecordType` 展示；旧版本没有 JSONL 的批次会回退检索旧 `.log`。
+`-FailuresOnly` 与两条流水线的“失败/需处理”口径一致：FAILED、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING 都会命中。JSONL 事件和 CSV 文件报告会以不同 `RecordType` 展示；旧版本没有 JSONL 的批次会回退检索旧 `.log`。图片 CSV 与视频 CSV 的列不同，`Search-Logs.ps1` 按文件名分流后用各自的模板拼 `Details`（视频是 codec/码率/速度，图片是目标格式/尺寸/验证等级）。
+
+```powershell
+# 只看图片批次，列出最近 50 条
+.\Search-Logs.ps1 -Root "D:\Archive" -MediaType image -Last 50
+
+# 图片侧真正需要动手的记录（产物失效/过期/未托管）
+.\Search-Logs.ps1 -Root "D:\Archive" -MediaType image -FailuresOnly -RecordType Report -Last 0
+```
 
 ### 失败恢复
 
@@ -464,7 +475,7 @@ D:\Encoded\Movies\
 建议 CRF 试压：实拍 21/22/23，电影 20/21/22，MMD 19/20/21。选肉眼不能稳定区分源片的最高 CRF，而不是机械追求最大的压缩比。
 
 
-## 9. 图片批量压缩（Phase 1）
+## 9. 图片批量压缩（Phase 2）
 
 这条流水线需要 **libvips 8.18.8**（`vips.exe` 与 `vipsheader.exe` 必须同目录），和使用 FFmpeg 的视频流水线互不影响：不共享编码流程，只共享命名、日志、退出码这些约定。装好或换版本后先过门禁：
 
@@ -519,17 +530,35 @@ D:\Encoded\Movies\
 - **输出结构镜像输入**：`-Recursive` 时子目录原样重建；多根输入的叶子目录同名、或同一批里 `a.jpg` 与 `a.png` 都转 PNG 这类目标撞车，会在编码前整批拒绝（`-Overwrite` 也不放行）。
 - 首版**不支持 TIFF / BMP / HEIC / AVIF / JXL / PDF / PSD / SVG / TGA / RAW 输入**（统一 `SKIPPED_UNSUPPORTED_FORMAT`，不送进 libvips）；也不做 HEIC 写入（该构建 `Unsupported compression`）。要处理这些格式请先用别的工具转成 JPEG/PNG/WebP。
 
-日志与视频侧同构，只是文件名带 `image`：
+日志与视频侧同构，每类文件名都插了 `image` 标记：
 
 ```text
-<OutputPath>\_logs\batch-image-<runId>.log        文本日志
-<OutputPath>\_logs\events-image-<runId>.jsonl     事件流（每个文件一条 file-success/file-skipped/file-failed）
-<OutputPath>\_logs\vips-<runId>\<相对路径>.vips.log   libvips 原生输出
+<OutputPath>\_logs\batch-image-<runId>.log          文本日志
+<OutputPath>\_logs\events-image-<runId>.jsonl       事件流
+<OutputPath>\_logs\report-image-<runId>.csv         逐文件结果（23 列，UTF-8 BOM，边处理边写）
+<OutputPath>\_logs\summary-image-<runId>.json       批次汇总（含 statusBreakdown / validationBreakdown）
+<OutputPath>\_logs\vips-<runId>\<相对路径>.vips.log libvips 原生输出
 ```
 
-退出码与视频侧一致：`0` 全部成功或跳过、`1` 有文件失败、`2` 没有找到输入图片；默认写 `$global:ImageBatchExitCode`，加 `-ExitWithCode` 才真正 `exit`（便于在同一会话里串多个批次）。参数、依赖或路径错误属于启动期错误，表现为抛异常、退出码 `1`，不会走到 `2`。单文件超时由 `-FileTimeoutSeconds`（默认 600）控制，超时终止进程树、不发布半成品；失败时临时文件默认删除，加 `-KeepFailedTemp` 保留现场（日志会记 `failed-temp-kept`）。
+**续跑**：每个产物旁边有一份 `<产物名>.image-batch.json`（例：`photo.jpg.image-batch.json`），记源文件大小/最后修改时间/SHA-256、策略签名、产物结构与宽高、验证等级、libvips 版本。重跑时按五态判定：
 
-**Phase 1 有意没做的事**（在 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` 的 Phase 2/3 里）：没有清单（`.image-batch.json`）与续跑状态机、没有源指纹复用、没有 CSV/summary 报表、没有进程级 `-MaxWorkers` 并发（当前严格串行，每进程单线程）、没有用 `--vips-fatal` 做完整解码验证。所以现阶段重复跑不会自动跳过已完成文件，只能靠 `SKIPPED_EXISTS`（目标存在即跳过）或 `-Overwrite`。
+| 情况 | 状态 |
+|---|---|
+| 清单、源指纹、策略、产物全部对得上 | `SKIPPED_EXISTS`（复用，不重压） |
+| 目标存在但没有清单 / 清单版本不认识 | `SKIPPED_UNTRACKED_EXISTING` |
+| 源内容变了，或 profile/`-Quality`/`-TargetFormat`/libvips 版本变了 | `SKIPPED_STALE_EXISTING` |
+| 既有产物结构校验不过（字节数、魔数、宽高不符） | `SKIPPED_INVALID_EXISTING` |
+| 另一个实例正占着同一个输出根 | `SKIPPED_LOCKED`（整批不处理，退出码 0） |
+
+源 mtime 变了但 SHA-256 没变（复制、touch、同步工具改时间戳）仍判 `SKIPPED_EXISTS`，不会白压一遍。三种 "EXISTING" 状态与 `FAILED` 一起算"需要处理"，退出码给 `1`；加 `-Overwrite` 才会无条件重压。
+
+**完整解码验证**：产物先以 `.partial` 写着，结构回读 + 源指纹复核之后，再用 `vips --vips-fatal avg` 整幅解码一遍，通过才 rename 成正式文件——所以归档里不会出现"能读头、解不动"的图。`-NoDecodeVerify` 跳过这一步（清单记 `STRUCTURE_ONLY`，续跑不把它当已验证）；`-VerifyExistingDecode` 对**本次复用的每个产物**重做一次完整解码（即使清单里已记过 `FULL_DECODE`），解不动就判 `SKIPPED_INVALID_EXISTING`——用来给归档做定期体检，能发现"字节数没变但内容被就地改坏"的产物。
+
+退出码：`0` 无失败/无"需处理"（各类明确跳过、`SKIPPED_LOCKED` 都算正常）、`1` 有 `FAILED` 或三种 "EXISTING" 状态、`2` 没有找到输入图片；默认写 `$global:ImageBatchExitCode`，加 `-ExitWithCode` 才真正 `exit`（便于在同一会话里串多个批次）。参数、依赖或路径错误属于启动期错误，表现为抛异常、退出码 `1`，不会走到 `2`。单文件超时由 `-FileTimeoutSeconds`（默认 600）控制，超时终止进程树、不发布半成品；失败时临时文件默认删除，加 `-KeepFailedTemp` 保留现场（日志会记 `failed-temp-kept`）。
+
+同一输出根不允许两个实例同时写（命名互斥量 `Global\ffmpeg-batch-encoder-image-<路径哈希>`，权限不足时降级 `Local\`）：抢不到就把整批记 `SKIPPED_LOCKED`，不猜也不并发写。
+
+**还没做**：进程级 `-MaxWorkers` 并发（当前严格串行、每进程单线程）、`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）、`Test-Image-Regression.ps1`（完整回归矩阵仍靠手工跑）。其余契约有 `Test-Media-Contract.ps1` 静态把关。
 
 ## 退出码与计划任务
 
@@ -552,4 +581,4 @@ D:\Encoded\Movies\
 - **AMF 已实机验证，但质量口径未对齐**：RX 6650 XT + FFmpeg `2026-11-11` 上 `-qp_i`/`-qp_p` 组合实跑通过（主脚本与基准脚本），6 秒 640×360 SDR 样片约 441–455 FPS。AMF 的 CQP 数值与 x265 CRF 不等价，同数字不代表同质量/同体积，按内容 A/B 才能定 QP。报表已把码控模式与质量目标分列（`RateControl`/`QualityTarget`/`QpI`/`QpP`），所以 CSV 里 AMF 行不会再被读成 x265 的 CRF。
 - 真实 HDR 素材仍缺少实机验证；VFR 素材已在 V3.8.8 端到端验证（111 分钟 VFR 录屏，时间戳 passthrough、时长校验、完整解码与续跑均通过）。`profiles.json` 只是文档化参数清单，不是运行时配置；它与两处脚本定义的一致性由 `Test-Profile-Consistency.ps1` 保证（`Test-Regression.ps1` 第 14 步也会跑）。
 - **截断/损坏源文件会被时长校验拒绝**：容器声明时长与实际可解码内容不符时（如下载不完整的 MP4），编码能完成但输出时长校验会判 FAILED，不发布截断输出；这是设计行为，请修复或重新获取源文件。
-- **图片子系统只到 Phase 1**：`Compress-Image.ps1` 能跑单目录/多目录/递归的批量压缩，但没有续跑清单、没有报表、没有并发、没有完整解码验证（见 §9 末段）。TIFF 只能靠外部工具先转；HEIC 只读不写。要长期归档请等 Phase 2 的清单与五态续跑，现在重复跑只有 `SKIPPED_EXISTS` 这一层保护。
+- **图片子系统到 Phase 2（无并发）**：`Compress-Image.ps1` 有清单与五态续跑、完整解码验证、CSV/summary 报表，但仍是**严格串行**（每进程单线程，没有 `-MaxWorkers`）。图片侧不做 TIFF/BMP/HEIC/AVIF/JXL/PDF/PSD/SVG/TGA/RAW 输入，HEIC 只读不写。清单里记了源与 libvips 的绝对路径（运行期需要），跨机器拷归档目录时这些字段只记录、不参与续跑判定。

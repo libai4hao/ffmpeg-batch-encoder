@@ -4,16 +4,19 @@
 
 <#
 .SYNOPSIS
-    图片批量压缩（Phase 1：单图 / 单目录 / 多目录跑通，不含续跑与 manifest）。
+    图片批量压缩（Phase 2：单图 / 单目录 / 多目录 + 清单 / 五态续跑 / 完整解码 / CSV / 汇总）。
 
 .DESCRIPTION
     与 Compress-Video.ps1 是两条独立流水线：共享日志与状态命名等约定，不共享编码逻辑。
-    本文件是 Phase 1 的实现（见 docs/IMAGE-COMPRESSION-PROJECT-PLAN.md §13）：
-    参数校验 → 扫描 → 输出映射 → 全批次碰撞预检 → 格式/动画拒绝 → 多段 vips 调用 → 发布。
+    本文件是 Phase 2 的实现（见 docs/IMAGE-COMPRESSION-PROJECT-PLAN.md §13）：
+    参数校验 → 扫描 → 输出映射 → 全批次碰撞预检 → 格式/动画拒绝 → 续跑五态判定
+    → 多段 vips 调用 → 结构校验 → 完整解码（--vips-fatal）→ 发布 → 清单 → CSV/汇总。
 
-    Phase 2 才做：manifest、五态续跑、源指纹复用、完整解码验证、CSV/summary、Search-Logs 集成。
-    因此本版本对"已存在的输出"只有一个简单判断（SKIPPED_EXISTS / -Overwrite），
-    不要把它当成"已验证可复用"。
+    续跑靠 <输出>.image-batch.json：源尺寸/mtime/SHA-256 + 策略签名 + 产物结构。
+    没有清单 = SKIPPED_UNTRACKED_EXISTING，清单不匹配 = STALE，产物不通过 = INVALID，
+    只有全部吻合才 SKIPPED_EXISTS（复用）。-Overwrite 无条件重压。
+
+    Phase 3+ 才做：Search-Logs 的 -MediaType 扩展、Test-Media-Contract、进程级并发。
 
     引擎契约（Phase 0 实测，见 docs/IMAGE-FORMAT-POLICY.md）：
       - jpegsave 对四通道输入静默丢 alpha → 目标为 JPEG 且有 alpha 时必须先 flatten；
@@ -45,6 +48,15 @@
 .PARAMETER InputName
     多输入时的根标签，顺序与 InputPath 对应；省略则取目录叶名/文件基名。
 
+.PARAMETER NoDecodeVerify
+    跳过发布前的完整解码（vips --vips-fatal avg）。产物只做结构验证，清单记 STRUCTURE_ONLY；
+    续跑不会把它当成"完整解码通过"。
+
+.PARAMETER VerifyExistingDecode
+    对本次续跑复用的每个既有产物强制重做一次完整解码（即使清单里已经记过 FULL_DECODE）。
+    解码失败判 SKIPPED_INVALID_EXISTING 并计入需关注项；通过则刷新清单里的验证等级与时间戳。
+    用途：对归档做定期体检，能发现"字节数没变但内容被就地改坏"的产物。
+
 .EXAMPLE
     .\Compress-Image.ps1 -InputPath "D:\photos\2026" -OutputPath "D:\photos-encoded" -Profile photo
 
@@ -66,6 +78,8 @@ param(
     [switch]$Overwrite,
     [switch]$KeepFailedTemp,
     [switch]$WhatIf,
+    [switch]$NoDecodeVerify,
+    [switch]$VerifyExistingDecode,
     [string]$VipsPath = "",
     [ValidateRange(1,1800)][int]$FileTimeoutSeconds = 600,
     [switch]$ExitWithCode
@@ -79,15 +93,27 @@ try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
 # Bump when the pixel/quality decisions change. Phase 2 writes this into the manifest so policy
 # changes invalidate only outputs built under the older policy (see plan §8.1).
 $script:ImagePolicyVersion = "1"
+$script:ManifestSchemaVersion = 1
 $script:StatusChoices = @(
     "SUCCESS",
     "SKIPPED_EXISTS",
+    "SKIPPED_UNTRACKED_EXISTING",
+    "SKIPPED_STALE_EXISTING",
+    "SKIPPED_INVALID_EXISTING",
+    "SKIPPED_LOCKED",
     "SKIPPED_UNSUPPORTED_FORMAT",
     "SKIPPED_ANIMATED_OR_MULTIPAGE",
     "SKIPPED_FORMAT_MISMATCH",
     "SKIPPED_POLICY_PASSTHROUGH",
     "SKIPPED_NOT_SMALLER",
     "FAILED"
+)
+# 这些状态需要人工处理，批次退出码为 1；其余跳过属于"明确的跳过"（0）。
+$script:NeedsAttentionStatuses = @(
+    "FAILED",
+    "SKIPPED_UNTRACKED_EXISTING",
+    "SKIPPED_STALE_EXISTING",
+    "SKIPPED_INVALID_EXISTING"
 )
 
 # Extensions we will look at. Everything here that we cannot handle gets an explicit
@@ -267,9 +293,35 @@ $script:RunId = (Get-Date -Format "yyyyMMdd-HHmmss-fff") + "-" + ([guid]::NewGui
 $script:RunStarted = Get-Date
 $script:LogFile = Join-Path $logDir ("batch-image-" + $script:RunId + ".log")
 $script:EventsFile = Join-Path $logDir ("events-image-" + $script:RunId + ".jsonl")
+$script:CsvFile = Join-Path $logDir ("report-image-" + $script:RunId + ".csv")
+$script:SummaryFile = Join-Path $logDir ("summary-image-" + $script:RunId + ".json")
 $script:VipsLogDir = Join-Path $logDir ("vips-" + $script:RunId)
 [void][IO.Directory]::CreateDirectory($script:VipsLogDir)
 $script:Rows = New-Object System.Collections.Generic.List[object]
+$script:CsvEncoding = New-Object Text.UTF8Encoding($true)
+$csvHeader = "File,Status,Reason,Profile,TargetFormat,SourceBytes,OutputBytes,ReductionPercent,SourceWidth,SourceHeight,OutputWidth,OutputHeight,HasAlpha,Orientation,ValidationLevel,LargerThanSource,ElapsedSeconds,SourceSha256,Source,Dest,Manifest,VipsLog,CompletedAt"
+[IO.File]::WriteAllText($script:CsvFile, $csvHeader + "`r`n", $script:CsvEncoding)
+
+# 输出根级别的进程互斥：同一输出目录不允许两个实例同时写（视频侧是逐目录锁）。
+# 命名空间只在"创建 Global 对象本身失败"（权限/命名空间不可用）时降级到 Local；
+# Global 创建成功但 WaitOne 拿不到，说明确实有另一个实例，必须判 LOCKED——不能降级到 Local 蒙混过去。
+$script:Mutex = $null
+$script:MutexAcquired = $false
+$mutexSuffix = (Get-StringSha256 $script:OutputRoot).Substring(0, 32)
+foreach ($scope in @("Global", "Local")) {
+    $mutexName = "{0}\ffmpeg-batch-encoder-image-{1}" -f $scope, $mutexSuffix
+    try {
+        $script:Mutex = New-Object Threading.Mutex($false, $mutexName)
+    } catch {
+        $script:Mutex = $null
+        continue
+    }
+    if ($script:Mutex.WaitOne(0)) { $script:MutexAcquired = $true }
+    break
+}
+
+# 策略签名：与"会不会改变产物字节"的决策绑定，用于续跑判定。
+$script:PolicySignatureCache = @{}
 
 function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "log", [hashtable]$Data = $null) {
     $now = Get-Date
@@ -827,6 +879,118 @@ function Get-JpegPassthrough([string]$ImageFormat) {
     return [bool](Get-ObjectField (Get-ObjectField $script:ActiveProfile "jpeg" $null) "passthrough" $false)
 }
 
+# ---------------------------------------------------------------------------
+# Phase 2：清单、策略签名、产物校验、完整解码、CSV
+# ---------------------------------------------------------------------------
+function Get-FileSha256([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        return ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace("-","")
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $sha.Dispose()
+    }
+}
+
+function Get-PolicyDescriptor([string]$ResolvedTargetFormat) {
+    # 只放"会改变产物字节"的决策；日志路径、并发等不影响产物的东西不进签名，
+    # 否则换个输出目录就会让整库失效。
+    return [ordered]@{
+        imagePolicyVersion    = $script:ImagePolicyVersion
+        profile               = $Profile
+        targetFormat          = $ResolvedTargetFormat
+        quality               = $(if ($Quality -gt 0) { $Quality } else { 0 })
+        maxLongEdge           = $MaxLongEdge
+        alphaBackground       = $AlphaBackground.Trim()
+        keep                  = "all"
+        vipsVersion           = $script:VipsVersion
+    }
+}
+
+function Get-PolicySignature([string]$ResolvedTargetFormat) {
+    $descriptor = Get-PolicyDescriptor $ResolvedTargetFormat
+    $canonical = ($descriptor.GetEnumerator() | Sort-Object Key | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ";"
+    return Get-StringSha256 $canonical
+}
+
+function Get-ManifestPath([string]$Dest) { return ($Dest + ".image-batch.json") }
+
+function Read-ImageManifest([string]$Dest) {
+    $path = Get-ManifestPath $Dest
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    try {
+        $document = (Get-Content -LiteralPath $path -Raw -Encoding UTF8) | ConvertFrom-Json
+        if ($null -eq $document) { return $null }
+        return $document
+    } catch {
+        # 清单读不动等同于没有清单：宁可当 untracked 让用户看见，也不要猜。
+        return $null
+    }
+}
+
+function Write-ImageManifest([string]$Dest, $Record) {
+    $path = Get-ManifestPath $Dest
+    $temp = $path + ".tmp"
+    $json = $Record | ConvertTo-Json -Depth 8
+    [IO.File]::WriteAllText($temp, $json, (New-Object Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $temp -Destination $path -Force
+}
+
+function Test-OutputStructure([string]$Path, [string]$ExpectFormat, [int]$ExpectWidth, [int]$ExpectHeight, [long]$ExpectLength) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return [pscustomobject]@{ Ok = $false; Reason = "产物不存在"; Probe = $null }
+    }
+    $length = (Get-Item -LiteralPath $Path).Length
+    if ($length -le 0) { return [pscustomobject]@{ Ok = $false; Reason = "产物为 0 字节"; Probe = $null } }
+    if ($ExpectLength -gt 0 -and $length -ne $ExpectLength) {
+        return [pscustomobject]@{ Ok = $false; Reason = "产物字节数与清单不符（实际 $length，清单 $ExpectLength）"; Probe = $null }
+    }
+    $magic = Get-MagicFormat $Path
+    if ($magic -ne $ExpectFormat) {
+        return [pscustomobject]@{ Ok = $false; Reason = "产物容器格式不符（实际 $magic，期望 $ExpectFormat）"; Probe = $null }
+    }
+    $probe = Get-ImageProbe $Path
+    if (-not $probe.Ok) { return [pscustomobject]@{ Ok = $false; Reason = "产物头不可读：$($probe.Error)"; Probe = $null } }
+    if ($probe.Pages -gt 1) { return [pscustomobject]@{ Ok = $false; Reason = "产物变成多页（n-pages=$($probe.Pages)）"; Probe = $probe } }
+    if ($ExpectWidth -gt 0 -and ($probe.Width -ne $ExpectWidth -or $probe.Height -ne $ExpectHeight)) {
+        return [pscustomobject]@{ Ok = $false; Reason = "产物尺寸与清单不符（实际 $($probe.Width)x$($probe.Height)，清单 ${ExpectWidth}x${ExpectHeight}）"; Probe = $probe }
+    }
+    return [pscustomobject]@{ Ok = $true; Reason = ""; Probe = $probe }
+}
+
+function Invoke-FullDecodeVerify([string]$Path, [string]$LogPath, [int]$TimeoutSeconds) {
+    # Phase 0 实测：截断 JPEG 下 vips avg 的退出码仍是 0（只有 WARNING），
+    # 必须加 --vips-fatal 才会以 0xC0000409 失败，所以判定只能写"≠0"。
+    $result = Invoke-VipsNative @("--vips-fatal", "avg", $Path) $LogPath $TimeoutSeconds
+    if ($result.TimedOut) { return [pscustomobject]@{ Ok = $false; Reason = "完整解码超时（$TimeoutSeconds 秒），已终止进程" } }
+    if ($result.ExitCode -ne 0) {
+        $detail = (($result.Error -split "`n" | Where-Object { $_ -match '\S' } | Select-Object -First 1) -join "").Trim()
+        return [pscustomobject]@{ Ok = $false; Reason = "完整解码失败（exit=$($result.ExitCode)）：$detail" }
+    }
+    return [pscustomobject]@{ Ok = $true; Reason = "" }
+}
+
+function ConvertTo-CsvField([object]$Value) {
+    $text = if ($null -eq $Value) { "" } else { [string]$Value }
+    if ($text -match '[",\r\n]') { return '"' + $text.Replace('"', '""') + '"' }
+    return $text
+}
+
+function Add-CsvRow([object]$Row) {
+    if ([string]::IsNullOrWhiteSpace($script:CsvFile)) { return }
+    $fields = @(
+        $Row.RelativePath, $Row.Status, $Row.Reason, $Row.Profile, $Row.TargetFormat,
+        $Row.SourceBytes, $Row.OutputBytes, $Row.ReductionPercent,
+        $Row.SourceWidth, $Row.SourceHeight, $Row.OutputWidth, $Row.OutputHeight,
+        $Row.HasAlpha, $Row.Orientation, $Row.ValidationLevel, $Row.LargerThanSource,
+        $Row.ElapsedSeconds, $Row.SourceSha256, $Row.Source, $Row.Dest, $Row.Manifest, $Row.VipsLog, $Row.CompletedAt
+    )
+    $line = (($fields | ForEach-Object { ConvertTo-CsvField $_ }) -join ",") + "`r`n"
+    [IO.File]::AppendAllText($script:CsvFile, $line, $script:CsvEncoding)
+}
+
 function New-Row([object]$Item, [string]$Status, [string]$Reason) {
     return [pscustomobject]@{
         Source = $Item.File.FullName
@@ -834,8 +998,12 @@ function New-Row([object]$Item, [string]$Status, [string]$Reason) {
         Status = $Status
         Reason = $Reason
         Dest = ""
+        Manifest = ""
+        VipsLog = ""
+        Profile = $Profile
         SourceBytes = $Item.File.Length
         OutputBytes = 0
+        ReductionPercent = 0.0
         SourceWidth = 0
         SourceHeight = 0
         OutputWidth = 0
@@ -843,14 +1011,65 @@ function New-Row([object]$Item, [string]$Status, [string]$Reason) {
         HasAlpha = $false
         Orientation = 1
         TargetFormat = ""
+        SourceSha256 = ""
+        ValidationLevel = "UNKNOWN"
         LargerThanSource = $false
         ElapsedSeconds = 0.0
+        CompletedAt = ""
     }
 }
 
 # ---------------------------------------------------------------------------
 # 单文件流水线
 # ---------------------------------------------------------------------------
+function Get-ResumeDecision([string]$Dest, [string]$SourcePath, [string]$PolicySignature) {
+    # Phase 2 五态续跑：没有清单 → untracked；清单在但策略/源/产物对不上 → stale/invalid；
+    # 全对上 → exists（复用）。只有 -Overwrite 才无条件重压，调用方负责。
+    $manifest = Read-ImageManifest $Dest
+    if ($null -eq $manifest) {
+        return [pscustomobject]@{ Status = "SKIPPED_UNTRACKED_EXISTING"; Reason = "目标已存在但没有清单，无法证明是本源的产物；如需重压请加 -Overwrite"; Manifest = $null; ValidationLevel = "UNKNOWN" }
+    }
+    $schema = 0
+    [void][int]::TryParse([string](Get-ObjectField $manifest "schemaVersion" 0), [ref]$schema)
+    if ($schema -ne $script:ManifestSchemaVersion) {
+        return [pscustomobject]@{ Status = "SKIPPED_UNTRACKED_EXISTING"; Reason = "清单 schemaVersion=$schema，当前版本是 $($script:ManifestSchemaVersion)；按未托管处理"; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
+    }
+    $recordedSignature = [string](Get-ObjectField $manifest "policySignature" "")
+    if ($recordedSignature -ne $PolicySignature) {
+        return [pscustomobject]@{ Status = "SKIPPED_STALE_EXISTING"; Reason = "策略、profile 或 vips 版本与清单不同（签名不匹配），需 -Overwrite 重压"; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
+    }
+    $sourceNode = Get-ObjectField $manifest "source" $null
+    if ($null -eq $sourceNode) {
+        return [pscustomobject]@{ Status = "SKIPPED_UNTRACKED_EXISTING"; Reason = "清单缺少 source 节点，按未托管处理"; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
+    }
+    $recordedLength = [long](Get-ObjectField $sourceNode "length" 0)
+    $recordedSha = [string](Get-ObjectField $sourceNode "sha256" "")
+    $recordedWrite = [string](Get-ObjectField $sourceNode "lastWriteTimeUtc" "")
+    $info = Get-Item -LiteralPath $SourcePath
+    if ($info.Length -ne $recordedLength) {
+        return [pscustomobject]@{ Status = "SKIPPED_STALE_EXISTING"; Reason = "源文件大小与清单不符（$($info.Length) vs $recordedLength）"; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
+    }
+    if ($recordedWrite -ne $info.LastWriteTimeUtc.ToString("o")) {
+        # mtime 变了可能只是被复制或触碰过：用内容哈希区分"真的改了"与"只是时间戳变了"。
+        $currentSha = Get-FileSha256 $SourcePath
+        if ($currentSha -ne $recordedSha) {
+            return [pscustomobject]@{ Status = "SKIPPED_STALE_EXISTING"; Reason = "源文件内容变了（mtime 与 SHA-256 均不同）；旧产物已失效"; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
+        }
+    }
+    $outputNode = Get-ObjectField $manifest "output" $null
+    if ($null -eq $outputNode) {
+        return [pscustomobject]@{ Status = "SKIPPED_UNTRACKED_EXISTING"; Reason = "清单缺少 output 节点，按未托管处理"; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
+    }
+    $check = Test-OutputStructure $Dest ([string](Get-ObjectField $outputNode "format" "")) ([int](Get-ObjectField $outputNode "width" 0)) ([int](Get-ObjectField $outputNode "height" 0)) ([long](Get-ObjectField $outputNode "length" 0))
+    if (-not $check.Ok) {
+        return [pscustomobject]@{ Status = "SKIPPED_INVALID_EXISTING"; Reason = "既有产物结构校验不通过：$($check.Reason)"; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
+    }
+    $verification = Get-ObjectField $manifest "verification" $null
+    $fullDecode = [bool](Get-ObjectField $verification "fullDecodeVerified" $false)
+    $level = if ($fullDecode) { "FULL_DECODE" } else { "STRUCTURE_ONLY" }
+    return [pscustomobject]@{ Status = "SKIPPED_EXISTS"; Reason = "清单与源、策略、产物全部匹配，复用既有产物"; Manifest = $manifest; ValidationLevel = $level }
+}
+
 function Remove-TempArtifacts([object]$Item, [object]$Target) {
     foreach ($candidate in @($Target.Partial)) {
         if (Test-Path -LiteralPath $candidate) { Remove-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue }
@@ -876,21 +1095,61 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
     $row.Orientation = $probe.Orientation
     $row.TargetFormat = $Entry.TargetFormat
     $fileLog = Join-Path $script:VipsLogDir (($item.RelativePath -replace '[\\/]','_') + ".vips.log")
+    $row.VipsLog = $fileLog
     $stages = New-Object System.Collections.Generic.List[string]
     $status = "FAILED"
     $reason = ""
     $dest = $target.Dest
     $row.Dest = $dest
+    $row.Manifest = Get-ManifestPath $dest
+    $policySignature = Get-PolicySignature $Entry.TargetFormat
 
     try {
         [void][IO.Directory]::CreateDirectory($target.DestDir)
 
-        # 已存在：Phase 1 不复用、不验证，只有 -Overwrite 才覆盖（Phase 2 才有五态续跑）
+        # 续跑：五态判定（untracked / stale / invalid / exists / 继续处理）。
         if ((Test-Path -LiteralPath $dest) -and -not $Overwrite) {
-            $row.Status = "SKIPPED_EXISTS"
-            $row.Reason = "目标已存在；未验证其有效性（Phase 1 无 manifest），如需重压请加 -Overwrite"
-            Write-Log "跳过（目标已存在）：$($item.RelativePath) -> $dest" "WARN" "file-skipped-exists" @{ source=$item.File.FullName; dest=$dest }
-            return $row
+            $decision = Get-ResumeDecision $dest $item.File.FullName $policySignature
+            if ($decision.Status -eq "SKIPPED_EXISTS" -and $VerifyExistingDecode) {
+                # -VerifyExistingDecode：对复用的产物强制重做完整解码（不是只补 STRUCTURE_ONLY）。
+                # 这样能发现"长度没变但内容被就地改坏"的产物；通过则刷新清单里的验证等级与时间戳。
+                $wasFullDecode = ($decision.ValidationLevel -eq "FULL_DECODE")
+                $upgrade = Invoke-FullDecodeVerify $dest $fileLog $FileTimeoutSeconds
+                if (-not $upgrade.Ok) {
+                    $decision = [pscustomobject]@{ Status = "SKIPPED_INVALID_EXISTING"; Reason = "既有产物完整解码失败：$($upgrade.Reason)"; Manifest = $decision.Manifest; ValidationLevel = "STRUCTURE_ONLY" }
+                } else {
+                    $doc = $decision.Manifest
+                    $verification = Get-ObjectField $doc "verification" $null
+                    if ($null -ne $verification) {
+                        $verification | Add-Member -NotePropertyName fullDecodeVerified -NotePropertyValue $true -Force
+                        $verification | Add-Member -NotePropertyName fullDecodeVerifiedAt -NotePropertyValue (Get-Date).ToString("o") -Force
+                        $verification | Add-Member -NotePropertyName decodeVerifySkipped -NotePropertyValue $false -Force
+                        try { Write-ImageManifest $dest $doc } catch { Write-Log "清单升级写入失败：$($_.Exception.Message)" "WARN" "manifest-upgrade-failed" @{ dest = $dest } }
+                    }
+                    $upgradeReason = if ($wasFullDecode) { "复用既有产物，本次按 -VerifyExistingDecode 重做完整解码并通过" } else { "复用既有产物，本次补做了完整解码验证并已写入清单" }
+                    $decision = [pscustomobject]@{ Status = "SKIPPED_EXISTS"; Reason = $upgradeReason; Manifest = $doc; ValidationLevel = "FULL_DECODE" }
+                }
+            }
+            if ($null -ne $decision) {
+                $row.Status = $decision.Status
+                $row.Reason = $decision.Reason
+                $row.ValidationLevel = $decision.ValidationLevel
+                if ($decision.Status -eq "SKIPPED_EXISTS") {
+                    $outputNode = Get-ObjectField $decision.Manifest "output" $null
+                    if ($null -ne $outputNode) {
+                        $row.OutputBytes = [long](Get-ObjectField $outputNode "length" 0)
+                        $row.OutputWidth = [int](Get-ObjectField $outputNode "width" 0)
+                        $row.OutputHeight = [int](Get-ObjectField $outputNode "height" 0)
+                        if ($row.SourceBytes -gt 0 -and $row.OutputBytes -gt 0) {
+                            $row.ReductionPercent = [math]::Round((1 - ($row.OutputBytes / [double]$row.SourceBytes)) * 100, 2)
+                        }
+                    }
+                    Write-Log "跳过（已验证复用）：$($item.RelativePath) [$($row.ValidationLevel)]" "INFO" "file-skipped-exists" @{ source=$item.File.FullName; dest=$dest; validationLevel=$row.ValidationLevel }
+                } else {
+                    Write-Log "跳过（$($decision.Status)）：$($item.RelativePath)：$($decision.Reason)" "WARN" "file-skipped-existing-state" @{ source=$item.File.FullName; dest=$dest; status=$decision.Status }
+                }
+                return $row
+            }
         }
 
         # graphics + JPEG + 无像素变更 → 直通，不做无意义的重编码
@@ -917,6 +1176,9 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
 
         $sourceLengthBefore = $item.File.Length
         $sourceWriteBefore = $item.File.LastWriteTimeUtc.Ticks
+        # 源内容指纹：写进清单，续跑时用来区分"只是 mtime 变了"与"内容真的改了"。
+        $sourceSha = Get-FileSha256 $item.File.FullName
+        $row.SourceSha256 = $sourceSha
 
         $current = $item.File.FullName
         $stageIndex = 0
@@ -1007,7 +1269,7 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             return $row
         }
 
-        # 源在编码期间被改动 → 不发布（Phase 2 会带 SHA-256 指纹）
+        # 源在编码期间被改动 → 不发布（长度/mtime 先查，便宜；内容哈希已在清单里）
         $item.File.Refresh()
         if ($item.File.Length -ne $sourceLengthBefore -or $item.File.LastWriteTimeUtc.Ticks -ne $sourceWriteBefore) {
             Remove-TempArtifacts $item $target
@@ -1017,16 +1279,67 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             return $row
         }
 
+        # 完整解码验证：发布前做，失败则整份产物不落地（Phase 0 实测必须配 --vips-fatal）。
+        $fullDecodeVerified = $false
+        if ($NoDecodeVerify) {
+            $row.ValidationLevel = "STRUCTURE_ONLY"
+        } else {
+            $fullDecode = Invoke-FullDecodeVerify $target.Partial $fileLog $FileTimeoutSeconds
+            if (-not $fullDecode.Ok) { throw $fullDecode.Reason }
+            $fullDecodeVerified = $true
+            $row.ValidationLevel = "FULL_DECODE"
+        }
+
         Move-Item -LiteralPath $target.Partial -Destination $dest -Force
         foreach ($stage in $stages) {
             if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }
         }
 
+        # 清单最后写：产物已落地，写清单失败只会让下次判成 untracked（可重压），不会丢产物。
+        $manifestRecord = [ordered]@{
+            schemaVersion      = $script:ManifestSchemaVersion
+            imagePolicyVersion = $script:ImagePolicyVersion
+            policySignature    = $policySignature
+            profile            = $Profile
+            policy             = Get-PolicyDescriptor $Entry.TargetFormat
+            source             = [ordered]@{
+                fullPath         = $item.File.FullName
+                length           = $sourceLengthBefore
+                lastWriteTimeUtc = $item.File.LastWriteTimeUtc.ToString("o")
+                sha256           = $sourceSha
+            }
+            output             = [ordered]@{
+                fileName   = [IO.Path]::GetFileName($dest)
+                length     = $outputLength
+                width      = $verify.Width
+                height     = $verify.Height
+                format     = $Entry.TargetFormat
+                bandFormat = $verify.BandFormat
+                hasAlpha   = $verify.HasAlpha
+                pages      = $verify.Pages
+            }
+            verification       = [ordered]@{
+                structureVerified    = $true
+                fullDecodeVerified   = $fullDecodeVerified
+                fullDecodeVerifiedAt = $(if ($fullDecodeVerified) { (Get-Date).ToString("o") } else { "" })
+                decodeVerifySkipped  = [bool]$NoDecodeVerify
+            }
+            tool               = [ordered]@{ vipsVersion = $script:VipsVersion; vipsPath = $script:Vips }
+            runId              = $script:RunId
+            createdAt          = (Get-Date).ToString("o")
+        }
+        try {
+            Write-ImageManifest $dest $manifestRecord
+        } catch {
+            Write-Log "清单写入失败（产物已发布，下次会判为 untracked）：$($_.Exception.Message)" "WARN" "manifest-write-failed" @{ dest = $dest }
+        }
+
         $row.Status = "SUCCESS"
         $row.OutputBytes = $outputLength
+        $row.ReductionPercent = if ($sourceLengthBefore -gt 0) { [math]::Round((1 - ($outputLength / $sourceLengthBefore)) * 100, 2) } else { 0 }
         $row.Reason = if ($row.LargerThanSource) { "显式格式转换：产物比源大（已如实记录）" } else { "" }
         $ratio = if ($sourceLengthBefore -gt 0) { [math]::Round((1 - ($outputLength / $sourceLengthBefore)) * 100, 1) } else { 0 }
-        Write-Log ("完成 | {0} | {1} -> {2} | {3} -> {4} | 压缩率 {5}%" -f $item.RelativePath, (Format-ByteSize $sourceLengthBefore), (Format-ByteSize $outputLength), "$($probe.Width)x$($probe.Height)", "$($verify.Width)x$($verify.Height)", $ratio) "INFO" "file-success" @{
+        Write-Log ("完成 | {0} | {1} -> {2} | {3} -> {4} | 压缩率 {5}% | 验证 {6}" -f $item.RelativePath, (Format-ByteSize $sourceLengthBefore), (Format-ByteSize $outputLength), "$($probe.Width)x$($probe.Height)", "$($verify.Width)x$($verify.Height)", $ratio, $row.ValidationLevel) "INFO" "file-success" @{
             source = $item.File.FullName
             dest = $dest
             sourceBytes = $sourceLengthBefore
@@ -1039,6 +1352,9 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             orientation = $probe.Orientation
             targetFormat = $Entry.TargetFormat
             largerThanSource = $row.LargerThanSource
+            validationLevel = $row.ValidationLevel
+            sourceSha256 = $sourceSha
+            manifest = $row.Manifest
         }
         return $row
     } catch {
@@ -1060,27 +1376,49 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
 }
 
 # ---------------------------------------------------------------------------
-# 主循环（Phase 1 串行；进程级并发在 Phase 2/4 与 -MaxWorkers 一起落地）
+# 主循环（串行；进程级并发留给 Phase 4 的 -MaxWorkers）
 # ---------------------------------------------------------------------------
 $index = 0
 $totalPlanned = $planned.Count
-foreach ($entry in $work) {
-    $index++
-    if (-not [string]::IsNullOrEmpty($entry.Status)) {
-        $row = New-Row $entry.Item $entry.Status $entry.Reason
+if (-not $script:MutexAcquired) {
+    # 另一个实例占着同一个输出根：整批记 SKIPPED_LOCKED，不猜也不并发写。
+    Write-Host "输出根被另一个实例占用，本批不处理任何文件。" -ForegroundColor Yellow
+    foreach ($entry in $work) {
+        $row = New-Row $entry.Item "SKIPPED_LOCKED" "输出根被另一个实例占用（命名互斥量未获取到），本批未处理"
         if ($null -ne $entry.Probe) {
             $row.SourceWidth = $entry.Probe.Width
             $row.SourceHeight = $entry.Probe.Height
             $row.HasAlpha = $entry.Probe.HasAlpha
             $row.Orientation = $entry.Probe.Orientation
         }
+        $row.CompletedAt = (Get-Date).ToString("o")
         $script:Rows.Add($row)
-        Write-Log ("跳过 [{0}/{1}] {2}：{3}" -f $index, $work.Count, $entry.Item.RelativePath, $entry.Reason) "WARN" "file-skipped" @{ source = $entry.Item.File.FullName; status = $entry.Status }
-        continue
+        Add-CsvRow $row
+        Write-Log "跳过（输出根被占用）：$($entry.Item.RelativePath)" "WARN" "file-skipped-locked" @{ source = $entry.Item.File.FullName; status = "SKIPPED_LOCKED" }
     }
-    Write-Host ("[{0}/{1}] {2}" -f $index, $work.Count, $entry.Item.RelativePath) -ForegroundColor Cyan
-    $row = Invoke-OneImage $entry $index $work.Count
-    $script:Rows.Add($row)
+} else {
+    foreach ($entry in $work) {
+        $index++
+        if (-not [string]::IsNullOrEmpty($entry.Status)) {
+            $row = New-Row $entry.Item $entry.Status $entry.Reason
+            if ($null -ne $entry.Probe) {
+                $row.SourceWidth = $entry.Probe.Width
+                $row.SourceHeight = $entry.Probe.Height
+                $row.HasAlpha = $entry.Probe.HasAlpha
+                $row.Orientation = $entry.Probe.Orientation
+            }
+            $row.CompletedAt = (Get-Date).ToString("o")
+            $script:Rows.Add($row)
+            Add-CsvRow $row
+            Write-Log ("跳过 [{0}/{1}] {2}：{3}" -f $index, $work.Count, $entry.Item.RelativePath, $entry.Reason) "WARN" "file-skipped" @{ source = $entry.Item.File.FullName; status = $entry.Status }
+            continue
+        }
+        Write-Host ("[{0}/{1}] {2}" -f $index, $work.Count, $entry.Item.RelativePath) -ForegroundColor Cyan
+        $row = Invoke-OneImage $entry $index $work.Count
+        $row.CompletedAt = (Get-Date).ToString("o")
+        $script:Rows.Add($row)
+        Add-CsvRow $row
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -1099,6 +1437,11 @@ $statusBreakdown = [ordered]@{}
 foreach ($choice in $script:StatusChoices) {
     $statusBreakdown[$choice] = @($script:Rows | Where-Object { $_.Status -eq $choice }).Count
 }
+$validationBreakdown = [ordered]@{
+    FULL_DECODE    = @($script:Rows | Where-Object { $_.ValidationLevel -eq "FULL_DECODE" }).Count
+    STRUCTURE_ONLY = @($script:Rows | Where-Object { $_.ValidationLevel -eq "STRUCTURE_ONLY" }).Count
+    UNKNOWN        = @($script:Rows | Where-Object { $_.ValidationLevel -eq "UNKNOWN" }).Count
+}
 
 Write-Host ""
 Write-Host "=== 批次结果 ===" -ForegroundColor Cyan
@@ -1112,7 +1455,42 @@ if ($largerCount -gt 0) {
 }
 Write-Host "日志：$($script:LogFile)"
 Write-Host "事件：$($script:EventsFile)"
+Write-Host "CSV： $($script:CsvFile)"
+Write-Host "汇总：$($script:SummaryFile)"
 Write-Host "vips 输出：$($script:VipsLogDir)"
+
+$summaryRecord = [ordered]@{
+    schemaVersion        = 1
+    imagePolicyVersion   = $script:ImagePolicyVersion
+    runId                = $script:RunId
+    profile              = $Profile
+    targetFormat         = $TargetFormat
+    maxLongEdge          = $MaxLongEdge
+    decodeVerify         = (-not $NoDecodeVerify)
+    verifyExistingDecode = [bool]$VerifyExistingDecode
+    vipsVersion          = $script:VipsVersion
+    filesFound           = $script:Rows.Count
+    success              = $successRows.Count
+    skipped              = $skippedRows.Count
+    failed               = $failedRows.Count
+    outputBytes          = $outputBytesAll
+    sourceBytes          = $sourceBytesAll
+    reductionPercent     = $reduction
+    largerOutputCount    = $largerCount
+    statusBreakdown      = $statusBreakdown
+    validationBreakdown  = $validationBreakdown
+    elapsedSeconds       = [math]::Round($batchElapsed.TotalSeconds, 2)
+    log                  = $script:LogFile
+    events               = $script:EventsFile
+    csv                  = $script:CsvFile
+    summary              = $script:SummaryFile
+    vipsLogDir           = $script:VipsLogDir
+}
+try {
+    [IO.File]::WriteAllText($script:SummaryFile, ($summaryRecord | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
+} catch {
+    Write-Host "汇总写入失败：$($_.Exception.Message)" -ForegroundColor Yellow
+}
 
 Write-Log ("批次结束 | 候选={0} 成功={1} 跳过={2} 失败={3} | 输出={4} 成功项源={5} 压缩率={6}%" -f `
     $script:Rows.Count, $successRows.Count, $skippedRows.Count, $failedRows.Count, `
@@ -1125,11 +1503,25 @@ Write-Log ("批次结束 | 候选={0} 成功={1} 跳过={2} 失败={3} | 输出=
     sourceBytes = $sourceBytesAll
     reductionPercent = $reduction
     largerOutputCount = $largerCount
+    fullDecodeVerified = $validationBreakdown["FULL_DECODE"]
+    structureOnly = $validationBreakdown["STRUCTURE_ONLY"]
     elapsedSeconds = [math]::Round($batchElapsed.TotalSeconds, 2)
     log = $script:LogFile
     events = $script:EventsFile
+    csv = $script:CsvFile
+    summary = $script:SummaryFile
     vipsLogDir = $script:VipsLogDir
 }
 
-$global:ImageBatchExitCode = if ($failedRows.Count -gt 0) { 1 } else { 0 }
+$attentionCount = @($script:Rows | Where-Object { $script:NeedsAttentionStatuses -contains $_.Status }).Count
+$global:ImageBatchExitCode = if ($attentionCount -gt 0) { 1 } else { 0 }
+
+if ($script:MutexAcquired -and $null -ne $script:Mutex) {
+    try { [void]$script:Mutex.ReleaseMutex() } catch {}
+}
+if ($null -ne $script:Mutex) {
+    try { $script:Mutex.Dispose() } catch {}
+    $script:Mutex = $null
+}
+
 if ($ExitWithCode) { exit $global:ImageBatchExitCode }

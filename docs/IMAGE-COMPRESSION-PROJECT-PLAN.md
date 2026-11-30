@@ -1,6 +1,6 @@
 # 图片压缩子系统工程方案
 
-> 状态：**方案已定稿；Phase 0（引擎能力验证）与 Phase 1（核心流水线）已完成（2026-12-01）**。已存在：`Test-Image-Environment.ps1`、`Compress-Image.ps1`、`image-profiles.json`。本文其余章节是 Phase 2–5 仍要按此实现的目标规格（清单、续跑、报表、编排、基准、格式扩展），**不要因为写了就以为已经实现**。
+> 状态：**方案已定稿；Phase 0（引擎能力验证）、Phase 1（核心流水线）、Phase 2（清单/续跑/验证/报表）、Phase 3（检索扩展与契约校验）已完成（2026-12-01）**。已存在：`Test-Image-Environment.ps1`、`Compress-Image.ps1`、`image-profiles.json`、`Test-Media-Contract.ps1`，`Search-Logs.ps1` 已支持 `-MediaType`。本文其余章节仍是 Phase 4–5（基准、格式扩展）与并发/编排的目标规格，**不要因为写了就以为已经实现**。
 > 基线代码：`ffmpeg-batch-encoder` **V3.10.1**（`Compress-Video.ps1` 1595 行；`kitVersion=3.8`）。
 > 目标平台：Windows 11 x64、PowerShell 7（5.1 明确不支持）。
 > 主引擎：libvips **8.18.8** Windows x64 预编译包（版本策略见 §3.1）。
@@ -96,14 +96,14 @@ Media Batch Encoder（仓库现有定位的扩展）
 │   ├── Compress-Video.ps1 / Run-NightBatch.ps1 / Benchmark-Profile.ps1
 │   └── ffmpeg · ffprobe · HEVC MP4 · kitVersion 3.8
 │
-├── 图片流水线（Phase 1 已落地）
-│   ├── Compress-Image.ps1（已交付） / Run-ImageBatch.ps1 / Benchmark-Image-Profile.ps1（Phase 3–4）
-│   └── vips · vipsheader · JPEG/PNG/WebP · imagePolicyVersion 1
+├── 图片流水线（Phase 2 已落地）
+│   ├── Compress-Image.ps1（已交付） / Benchmark-Image-Profile.ps1（Phase 4） / Run-ImageBatch.ps1（暂不做，多根已由 -InputPath 支持）
+│   └── vips · vipsheader · JPEG/PNG/WebP · imagePolicyVersion 1 · manifest schemaVersion 1
 │
 └── 共享约定（先统一契约，不先统一代码）
     ├── PowerShell 7 / -LiteralPath / 串行执行 / 命名 mutex
-    ├── CSV + JSONL + Summary + sidecar 清单（图片侧 CSV/清单待 Phase 2）
-    ├── 源只读 / 临时文件 / 验证后原子发布 / 四态续跑（图片侧续跑待 Phase 2）
+    ├── CSV + JSONL + Summary + sidecar 清单（图片侧已对齐）
+    ├── 源只读 / 临时文件 / 验证后原子发布 / 五态续跑（图片侧已对齐）
     ├── 状态枚举与退出码语义
     └── 文档、版本、回归规范
 ```
@@ -612,7 +612,7 @@ VipsConcurrency, Status, SkipReason, Validation, Error, ImageLog
 | `FAILED_SOURCE_CHANGED_DURING_PROCESSING` | 处理期间源发生变化 |
 | `FAILED` | 其他文件级异常 |
 
-**Phase 1 实际只实现 8 个**：`SUCCESS`、`SKIPPED_EXISTS`、`SKIPPED_UNSUPPORTED_FORMAT`、`SKIPPED_ANIMATED_OR_MULTIPAGE`、`SKIPPED_FORMAT_MISMATCH`、`SKIPPED_POLICY_PASSTHROUGH`、`SKIPPED_NOT_SMALLER`、`FAILED`。四个 `*_EXISTING` 变体依赖 manifest 判定，`SKIPPED_LOCKED` 依赖互斥，`FAILED_SOURCE_CHANGED_DURING_PROCESSING` 只以事件形式记录——都在 Phase 2 补。`SKIPPED_EXISTS` 现在的语义只是"目标文件已存在"，**不代表**源与策略一致。
+**实际实现 12 个**（Phase 2 后）：`SUCCESS`、`FAILED`、`SKIPPED_EXISTS`、`SKIPPED_UNTRACKED_EXISTING`、`SKIPPED_STALE_EXISTING`、`SKIPPED_INVALID_EXISTING`、`SKIPPED_LOCKED`、`SKIPPED_UNSUPPORTED_FORMAT`、`SKIPPED_ANIMATED_OR_MULTIPAGE`、`SKIPPED_FORMAT_MISMATCH`、`SKIPPED_POLICY_PASSTHROUGH`、`SKIPPED_NOT_SMALLER`。`SKIPPED_EXISTS` 的语义已收紧为"清单、源指纹、策略签名、产物结构全部对得上"，不再是"目标文件存在就算"。`FAILED_SOURCE_CHANGED_DURING_PROCESSING` 仍只以事件形式记录（状态统一归 `FAILED`），没有独立的终态字符串。
 
 退出码（与视频同语义，便于计划任务统一判断）：
 
@@ -699,18 +699,18 @@ ffmpeg-batch-encoder/
 ├── Compress-Video.ps1                 现有：不动
 ├── Run-NightBatch.ps1                 现有：不动
 ├── Benchmark-Profile.ps1              现有：不动
-├── Search-Logs.ps1                    现有：扩展 MediaType / Profile / Status / vips 日志（§8.5）
+├── Search-Logs.ps1                    已扩展（Phase 3）：-MediaType / 图片状态与 Profile 白名单 / 图片 CSV 模板 / vips 日志
 │
-├── Compress-Image.ps1                 已交付（Phase 1）：单图 / 批量 / 多目录主流水线
-├── Run-ImageBatch.ps1                 Phase 3：多个输入根的顺序编排（透传参数；`-InputPath` 已支持多根，编排脚本可能冗余，届时再定）
+├── Compress-Image.ps1                 已交付（Phase 2）：单图 / 批量 / 多目录 / 清单 / 五态续跑 / 完整解码验证 / 报表
+├── Run-ImageBatch.ps1                 暂不做：`-InputPath` 已支持多根，独立编排脚本冗余，等真有跨根策略再说
 ├── image-profiles.json                已交付：唯一运行时图片 Profile
 ├── Test-Image-Environment.ps1         已交付：vips/vipsheader 版本与格式能力（Phase 0 门禁）
-├── Test-Image-Regression.ps1          Phase 2：单图/批量/多目录/续跑/退出码
-├── Test-Image-Metadata.ps1            Phase 2：EXIF/ICC/Orientation/Alpha/位深
-├── Test-Image-Format-Safety.ps1       Phase 2：动画/多页/伪装扩展名/损坏文件
-├── Test-Image-Filename.ps1            Phase 2：中文/空格/[]/全角/大小写冲突
-├── Test-Image-Timeout.ps1             Phase 2：永不退出的 vips 桩
-├── Test-Media-Contract.ps1            Phase 3：视频与图片的契约一致性（静态检查）
+├── Test-Image-Regression.ps1          计划：单图/批量/多目录/续跑/退出码（续跑五态已手工验证）
+├── Test-Image-Metadata.ps1            计划：EXIF/ICC/Orientation/Alpha/位深
+├── Test-Image-Format-Safety.ps1       计划：动画/多页/伪装扩展名/损坏文件
+├── Test-Image-Filename.ps1            计划：中文/空格/[]/全角/大小写冲突
+├── Test-Image-Timeout.ps1             计划：永不退出的 vips 桩
+├── Test-Media-Contract.ps1            已交付（Phase 3）：两条流水线与检索入口的静态契约（21 项）
 ├── Benchmark-Image-Profile.ps1        Phase 4：固定样本压缩率/耗时/内存
 │
 └── docs/
@@ -768,22 +768,38 @@ ffmpeg-batch-encoder/
 **与本文规格的偏差（有意，且已在此登记）**：
 
 1. **没有两段式 `*.partial.<ext>` 命名**：改成"同目录临时名 + 校验通过后 Move"，语义等价（校验前不碰最终目标），但省掉一次整文件复制。
-2. **没有 `Get-ImagePolicy` 签名合并**：Phase 1 不做 manifest，签名无处落地；`imagePolicyVersion` 只作为常量与 `batch-start` 事件字段存在。
-3. **没有 `--vips-fatal` 全图求值**：Phase 1 的验证只到结构层（§10.1 的"必需验证"第一条全解码留 Phase 2）；因此本版本不能声称"已验证输出可长期归档"。
+2. **没有 `Get-ImagePolicy` 签名合并**：Phase 1 不做 manifest，签名无处落地；`imagePolicyVersion` 只作为常量与 `batch-start` 事件字段存在。（**Phase 2 已补**：`Get-PolicyDescriptor` / `Get-PolicySignature` 落地，见下。）
+3. **没有 `--vips-fatal` 全图求值**：Phase 1 的验证只到结构层。（**Phase 2 已补**：发布前 `Invoke-FullDecodeVerify` 整幅解码，失败整份不落地。）
 4. **`-AlphaBackground` 语法是 `"R G B"`**（三个 0–255 整数），不是十六进制；`-TargetFormat JPEG` 且未给底色时**启动即抛错**，比规格要求的"运行到该文件才拒绝"更早。
 5. **并发保持 1**：规格 §11.1 的进程级并发（`-MaxWorkers`）未实现，`--vips-concurrency` 也不传——Phase 0 实测单图多线程无收益，Phase 1 先保证正确性。
 
 验收结果：单图/单目录/多目录/递归/碰撞/续跑语义（`SKIPPED_EXISTS` + `-Overwrite`）/透明转 JPEG/缩放/graphics 三格式/ICC 与 EXIF 保留/超时终止/空输入 exit 2 全部实机通过；结果逐项记在 `docs/CODE-MAP.md` §10.7。
 
-### Phase 2：归档安全与可观测性
+### Phase 2：归档安全与可观测性（已完成）
 
-manifest schema 1（含签名与验证分项）→ 五态续跑与 `-Overwrite` → 源未变检查 → 结构/元数据/完整解码验证 → 原子发布与 manifest 原子写 → CSV/JSONL/summary → `Search-Logs -MediaType`。
+manifest schema 1（含签名与验证分项）→ 五态续跑与 `-Overwrite` → 源未变检查 → 结构/元数据/完整解码验证 → 原子发布与 manifest 原子写 → CSV/JSONL/summary。
 
-交付：可重复运行、可中断续跑的首个可用版本。
+交付：可重复运行、可中断续跑的首个可用版本。**实际形态**：
 
-### Phase 3：编排、文档与契约
+- 清单 `<产物>.image-batch.json`：`schemaVersion=1`、`imagePolicyVersion`、`policySignature`、`profile`、`policy`、`source{fullPath,length,lastWriteTimeUtc,sha256}`、`output{fileName,length,width,height,format,bandFormat,hasAlpha,pages}`、`verification{...}`、`tool{vipsVersion,vipsPath}`、`runId`、`createdAt`；写 `.tmp` 后 `Move`。
+- 五态判定顺序：清单缺失/版本不认识 → untracked；策略签名不等 → stale；源大小不等 → stale；mtime 变了再比 SHA-256 → stale；产物结构不符 → invalid；全对上 → exists。
+- 发布链路：`.partial` 写完 → 结构回读 → 源指纹复核 → 完整解码（`--vips-fatal avg`，判"≠0"）→ `Move` 发布 → 写清单 → 记 CSV 行。
+- 互斥：输出根级命名互斥量；`Global\` 创建成功但抢不到 → 整批 `SKIPPED_LOCKED`（**不降级到 `Local\`**，那是锁形同虚设的写法）。只有创建 Global 对象本身失败才降级。
+- 报表：`report-image-<runId>.csv`（23 列，UTF-8 BOM，逐文件追加）、`summary-image-<runId>.json`（含 `statusBreakdown`/`validationBreakdown`）。
 
-`Run-ImageBatch.ps1` → `Test-Media-Contract.ps1` → README/CHANGELOG/VERSION 同步 → PROJECT-PLAN 与 CODE-MAP 标注实际状态 → 升级与回滚说明。
+**Phase 2 的偏差（有意，已登记）**：
+
+1. **`-VerifyExistingDecode` 语义比"补做"更强**：对本次复用的每个产物强制重做完整解码（即使清单里已记 `FULL_DECODE`）。原因：只补 `STRUCTURE_ONLY` 挡不住"字节数没变但内容被就地改坏"，实测同长度写零的产物会被当作已验证复用。
+2. **源指纹是"两级"而不是每次全量哈希**：大小不等直接 stale；只有 mtime 变了才去算 SHA-256。这样复制/touch 触发的 mtime 变化不会导致整批重压。
+3. **`SKIPPED_LOCKED` 归 0 而不是 1**：它不是"需要人处理的数据问题"，而是"这次没跑，请稍后重试"，与视频侧的 `SKIPPED_LOCKED` 口径一致。
+
+### Phase 3：编排、文档与契约（已完成，编排脚本取消）
+
+`Search-Logs.ps1 -MediaType` → `Test-Media-Contract.ps1` → README/CHANGELOG/VERSION 同步 → PROJECT-PLAN 与 CODE-MAP 标注实际状态 → 升级与回滚说明。
+
+`Run-ImageBatch.ps1` **决定不做**：`-InputPath` 已接受多根、`-InputName` 已能分层，独立编排脚本只会把参数透传一遍再多一层失败面。真需要跨根策略（不同 profile 跑不同根）时再按需加，而不是先占个文件名。
+
+`Test-Media-Contract.ps1` 用 AST 静态读取三份脚本 + 两份 profile JSON，断言 21 项契约（日志命名、状态白名单、需处理集合、退出码、清单后缀、报告列、profile 三方一致）。当前 PASS 20 / WARN 1（`SKIPPED_HDR_OR_10BIT` 是历史状态）/ FAIL 0。
 
 ### Phase 4：基准与调参
 

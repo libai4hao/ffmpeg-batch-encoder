@@ -211,7 +211,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不抽公共模块、不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家。
 
-**实现状态（Phase 1 已交付）**：`Compress-Image.ps1` 约 1130 行，覆盖 10.1 里全部"安全必须项"，26 个函数，见 10.2。标 `Phase 2+` 的项（manifest、续跑、源指纹复用、CSV/summary、全图求值）**当前不存在**，改动前先看 10.3 的真实差异。
+**实现状态（Phase 2 已交付，Phase 3 已交付）**：`Compress-Image.ps1` 约 1520 行、36 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付并把 10.4 的触点变成可执行断言。仍未做的是进程级 `-MaxWorkers` 并发（当前严格串行、每进程单线程）与 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
 
 ### 10.1 `Compress-Image.ps1` 分区
 
@@ -224,9 +224,11 @@ V3.10 的两类改动可以作为另外两个模板：
 | 进程执行 | 已交付 | `ProcessStartInfo.ArgumentList`、双流异步读、`-FileTimeoutSeconds`、超时 `Kill($true)`；禁止 `Invoke-Expression` / `cmd /c` 拼串 |
 | 探测 | 已交付 | 门禁顺序：魔数 → "明确不支持"清单（BMP/HEIC/AVIF/JXL/PDF/PSD/SVG/TGA 与 RAW 扩展名，不送引擎）→ `vipsheader -a` 拿全字段（宽高/页数/orientation/band/interpretation/位深/ICC）→ `n-pages`/`acTL` → 支持矩阵。容器格式由 `Get-MagicFormat` 判（含 PSD、SVG 文本嗅探、TGA 尾部签名），扩展名只做初筛 |
 | 策略 | 已交付 | photo/graphics × 目标格式 × 缩放 × 元数据 × 背景色；不默认缩放/转格式/去元数据；特殊输入拒绝而非降级 |
-| 编码 | 已交付 | 单进程多段：autorot →（flatten）→（thumbnail 缩放）→ 保存到临时名 → Move 发布；中间文件同目录、失败必清 |
-| 校验 | 已交付（结构层） | 回读容器魔数、位深（同格式时）、尺寸、页数、alpha；`--vips-fatal` 全图求值留给 Phase 2 |
-| 发布与记账 | 已交付（无清单） | 源未变复查 → Move 发布 → 文本日志 + JSONL 事件；manifest/CSV/summary 为 `Phase 2+` |
+| 编码 | 已交付 | 单进程多段：autorot →（flatten）→（thumbnail 缩放）→ 保存到 `.partial`；中间文件同目录、失败必清 |
+| 校验 | 已交付 | 结构层：回读容器魔数、位深（同格式时）、尺寸、页数、alpha；完整层：`vips --vips-fatal avg` 整幅解码（发布前，`-NoDecodeVerify` 可跳）；续跑复用另有结构复核与可选的 `-VerifyExistingDecode` |
+| 续跑 | 已交付 | `Get-ResumeDecision` 五态：untracked / stale / invalid / exists / 继续处理；判定依据 = 清单 schemaVersion → 策略签名 → 源长度 + mtime +（必要时）SHA-256 → 产物结构 |
+| 发布与记账 | 已交付 | 完整解码通过后 `Move` 发布 → 写清单（`.tmp` → `Move`）→ 文本日志 + JSONL 事件 + CSV 行 + summary |
+| 并发 | 未做 | 输出根级命名互斥量只防"两个实例互相踩"，不提供并行；串行处理，每进程单线程 |
 
 ### 10.2 关键函数边界（实际函数名）
 
@@ -243,52 +245,55 @@ V3.10 的两类改动可以作为另外两个模板：
 - `Assert-NoOutputCollision`：编码前全批次 `OrdinalIgnoreCase` 查重，冲突即终止整批。
 - `Get-SaveArguments`：按格式产出保存器参数（`--keep all`、Q/compression/effort/lossless/exact）。
 - `Get-JpegPassthrough`：读 `image-profiles.json` 的 `jpeg.passthrough`（graphics 档用）。
+- Phase 2 新增件：`Get-FileSha256`、`Get-PolicyDescriptor` / `Get-PolicySignature`（对"会改变产物字节"的决策做规范串哈希）、`Get-ManifestPath` / `Read-ImageManifest` / `Write-ImageManifest`、`Test-OutputStructure`、`Test-ImageSourceUnchanged`、`Invoke-FullDecodeVerify`、`ConvertTo-CsvField` / `Add-CsvRow`、`Get-ResumeDecision`。
 - `New-Row` / `Remove-TempArtifacts` / `Invoke-OneImage`：行记录、临时文件清理、单文件流水线。
-- `Write-Log`：文本日志 + JSONL 事件双写，事件名与视频侧同风格（`batch-start`/`file-success`/`file-skipped`/`file-failed`/`batch-finish`）。
+- `Write-Log`：文本日志 + JSONL 事件双写，事件名与视频侧同风格（`batch-start`/`file-success`/`file-skipped`/`file-skipped-exists`/`file-skipped-existing-state`/`file-skipped-locked`/`file-failed`/`batch-finish`）。
 
-`Phase 2+`（尚不存在，勿按名字去找）：`Read-ImageManifest` / `Write-ImageManifest` / `Save-ImageReport` / `Save-ImageSummary` / `Test-ImageSourceUnchanged` / `Test-ImageOutput`（全图求值）。
+清单字段（`<产物>.image-batch.json`，`schemaVersion=1`）：`imagePolicyVersion`、`policySignature`、`profile`、`policy{...}`、`source{fullPath,length,lastWriteTimeUtc,sha256}`、`output{fileName,length,width,height,format,bandFormat,hasAlpha,pages}`、`verification{structureVerified,fullDecodeVerified,fullDecodeVerifiedAt,decodeVerifySkipped}`、`tool{vipsVersion,vipsPath}`、`runId`、`createdAt`。**改动这里要同时改 `Get-ResumeDecision` 与 `Read-ImageManifest`，否则旧清单会被当成 untracked。**
 
-### 10.3 与视频的一致项 / 差异项（按 Phase 1 实际形态）
+### 10.3 与视频的一致项 / 差异项（按 Phase 2 实际形态）
 
-| 项 | 视频 | 图片（Phase 1） | 是否一致 |
+| 项 | 视频 | 图片（Phase 2） | 是否一致 |
 |---|---|---|---|
 | 入口 | `Compress-Video.ps1` | `Compress-Image.ps1` | 各自独立 |
-| 日志 | `report-*.csv` / `events-*.jsonl` / `summary-*.json` / `ffmpeg-*.log` | `batch-image-*.log` / `events-image-*.jsonl` / `vips-*.log`（**无 CSV、无 summary**） | 外形一致、前缀分家，报表待 Phase 2 |
-| 清单 | `<out>.ffmpeg-batch.json`，`kitVersion=3.8` | 无（Phase 2 才写 `<out>.image-batch.json`） | 现状不同 |
-| 状态 | 11 个 `SKIPPED_*` + `FAILED` | 8 个：`SUCCESS`、`SKIPPED_EXISTS`、`SKIPPED_UNSUPPORTED_FORMAT`、`SKIPPED_ANIMATED_OR_MULTIPAGE`、`SKIPPED_FORMAT_MISMATCH`、`SKIPPED_POLICY_PASSTHROUGH`、`SKIPPED_NOT_SMALLER`、`FAILED` | 命名风格一致，枚举独立 |
+| 日志 | `report-*.csv` / `events-*.jsonl` / `summary-*.json` / `ffmpeg-*.log` | `batch-image-*.log` / `events-image-*.jsonl` / `report-image-*.csv` / `summary-image-*.json` / `vips-*.log` | 外形一致、前缀分家 |
+| 清单 | `<out>.ffmpeg-batch.json`，`kitVersion=3.8` | `<out>.image-batch.json`，`schemaVersion=1` | 后缀与版本字段都不共用，互不误读 |
+| 状态 | 11 个 `SKIPPED_*` + `SUCCESS` + `FAILED` | 12 个：`SUCCESS`、`FAILED`、`SKIPPED_EXISTS`、`SKIPPED_UNTRACKED_EXISTING`、`SKIPPED_STALE_EXISTING`、`SKIPPED_INVALID_EXISTING`、`SKIPPED_LOCKED`、`SKIPPED_UNSUPPORTED_FORMAT`、`SKIPPED_ANIMATED_OR_MULTIPAGE`、`SKIPPED_FORMAT_MISMATCH`、`SKIPPED_POLICY_PASSTHROUGH`、`SKIPPED_NOT_SMALLER` | 命名风格一致，枚举独立 |
+| 需处理状态 | `FAILED` + 三种 EXISTING | 同左 | 一致（`Test-Media-Contract.ps1` 断言） |
 | 退出码 | 0 / 1 / 2（2 = 无输入） | 0 / 1 / 2（2 = 无候选；参数/依赖/路径错误是抛错，退出码 1） | 一致 |
 | 退出变量 | `$global:FFmpegBatchExitCode` / `-ExitWithCode` | `$global:ImageBatchExitCode` / `-ExitWithCode` | 同机制、不同变量名，可同会话串跑 |
 | 超时 | 探测 120 / 挂起 600 / 全解码 0 | 单文件 600（`-FileTimeoutSeconds`，一个进程管全部阶段） | 语义一致、粒度不同 |
-| 互斥 | 逐输出目录 | 进程内无锁（Phase 2 再定） | 待补齐 |
+| 互斥 | 逐输出目录 | 输出根级命名互斥量（`Global\` 抢不到 → `SKIPPED_LOCKED`；仅创建失败才降级 `Local\`） | 粒度不同，语义一致 |
 | Profile 真值 | 三处副本 + 一致性测试 | `image-profiles.json` 单点，脚本启动即读 | 图片更严 |
+| 验证等级 | `FULL_DECODE` / `STRUCTURE_ONLY` / `UNKNOWN` | 同三档，字段名也相同 | 一致 |
 
-### 10.4 `Search-Logs.ps1` 的触点
+### 10.4 `Search-Logs.ps1` 的触点（Phase 3 已落地）
 
-三处硬编码必须改，否则图片日志直接 `throw` 或渲染成空字段：
+三处硬编码已按媒体分流，改动时不要退回"一份模板走两条流水线"：
 
-1. `$script:StatusChoices`（第 23–27 行附近）加图片状态。
-2. `-Profile` 校验（第 36 行）加 `photo` / `graphics`。
-3. CSV 行详情串（第 115 行附近）先读 `MediaType`，再选视频模板或图片模板。
+1. 状态白名单拆成 `$script:VideoStatuses` / `$script:ImageStatuses`，`$script:StatusChoices` 按 `-MediaType` 取并集或单边。
+2. `-Profile` 校验拆成 `$script:VideoProfiles` / `$script:ImageProfiles`，同样按 `-MediaType` 收窄。
+3. CSV 行详情串先判媒体（文件名 `-image-` 标记 + `Manifest` 列），再选视频模板或图片模板；视频模板用的是 `SourceBitrateBasis`（曾误写成不存在的 `RatioBasis`）。
 
-另加 `-MediaType video|image`、`-IncludeFFmpegLogs` 兼容 `*.vips.log`。旧事件没有 `mediaType` 时按 `video` 处理，历史日志不得变成 malformed。
+媒体判定规则：文件名含 `-image-` → image，含 `-benchmark-` → video，其余历史日志一律 video。`-IncludeFFmpegLogs` 同时扫 `*.vips.log`（`RecordType=VipsDiagnostic`）。
 
 ### 10.5 图片测试地图
 
-> `Test-Image-Environment.ps1` 已交付（Phase 0，29 项契约，退出码 0/1）；`Compress-Image.ps1` 的 Phase 1 行为目前靠**手工实机矩阵**验证（见 10.7）；下表其余脚本仍是计划项。
+> `Test-Image-Environment.ps1`（Phase 0）与 `Test-Media-Contract.ps1`（Phase 3）已交付；`Compress-Image.ps1` 的 Phase 2 行为已用实机矩阵验证（见 10.7），其余脚本仍是计划项。
 
 | 测试 | 边界 | 状态 |
 |---|---|---|
 | `Test-Image-Environment.ps1` | 版本与路径同目录、逐格式 loader/saver、`jpegsave` 丢 alpha、`flatten`、`keep=all/none/默认`、`copy` 的 keep 语法、`autorot` 1–8、`n-pages` 三态与 APNG、`--vips-fatal` 退出码、尾随垃圾不误杀、CMYK、16-bit、线程 vs 进程并发、峰值内存 | 已交付 |
-| `Test-Image-Regression.ps1` | 单图/批量/多目录/递归、profile×格式、续跑五态、退出码、变大规则 | 计划（Phase 2，依赖清单） |
+| `Test-Image-Regression.ps1` | 单图/批量/多目录/递归、profile×格式、续跑五态、退出码、变大规则 | 计划（续跑五态已手工验证，见 10.7） |
 | `Test-Image-Metadata.ps1` | Orientation 1–8、ICC（sRGB/P3/CMYK）、EXIF/XMP、Alpha、StripAll | 计划 |
 | `Test-Image-Format-Safety.ps1` | GIF/APNG/动画 WebP/多页 TIFF、伪装扩展名、截断与零字节 | 计划 |
 | `Test-Image-Filename.ps1` | 中文、空格、`[]`、全角标点、大小写冲突、多根标签 | 计划 |
 | `Test-Image-Timeout.ps1` | 永不退出的 vips 桩、进程树终止、临时文件清理 | 计划（Phase 1 已用"大图 + 1 秒超时"手工验证同一路径） |
-| `Test-Media-Contract.ps1` | 两个主脚本的状态枚举/CSV 列/日志命名/退出码一致（静态，无需 FFmpeg 或 vips） | 计划 |
+| `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（21 项，当前 20 PASS / 1 WARN） |
 
 ### 10.6 实现顺序与红线
 
-顺序：Phase 0 能力验证（完成）→ 单图（完成）→ 批量/多根/预检（完成）→ 续跑与验证（Phase 2）→ 日志与 `Search-Logs`（Phase 3）→ 编排与文档 → 基准。
+顺序：Phase 0 能力验证（完成）→ 单图（完成）→ 批量/多根/预检（完成）→ 续跑与验证（Phase 2，完成）→ 日志与 `Search-Logs`（Phase 3，完成）→ 编排与文档 → 基准。
 
 红线（违反任一条即不算完成）：
 
@@ -297,9 +302,9 @@ V3.10 的两类改动可以作为另外两个模板：
 3. 预检与正式处理必须调用同一个路径推导函数。
 4. 动画/多页不确定时跳过，不"取第一帧"。
 5. 未指定背景色的透明图转 JPEG 必须拒绝。
-6. 图片 manifest 不复用 `kitVersion=3.8`，不冒充"已完整解码"（Phase 2 才写清单，届时另立 `schemaVersion`）。
+6. 图片 manifest 不复用 `kitVersion=3.8`，不冒充"已完整解码"：图片侧独享 `schemaVersion` + `imagePolicyVersion`，验证等级按 `verification.fullDecodeVerified` 单独记，`STRUCTURE_ONLY` 不会因为续跑升级成 `FULL_DECODE`（只有 `-VerifyExistingDecode` 真跑过才升级）。
 
-### 10.7 Phase 1 手工验证矩阵
+### 10.7 手工验证矩阵（Phase 1 + Phase 2）
 
 `Compress-Image.ps1` 尚无自动化回归脚本，以下矩阵是 2026-12-01 在 Windows + pwsh 7.6.4 + libvips 8.18.8 上逐项实跑的结果，改代码后照这张表重跑：
 
@@ -315,7 +320,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | 认识但不支持的扩展名 | `.psd` / `.svg` / `.tga` / `.dng` / `.pdf` | 全部 `SKIPPED_UNSUPPORTED_FORMAT`，**不送进 libvips**（不再误报"可能已损坏"） |
 | 目标撞车 | `photo.jpg` + `photo.png` 都转 PNG | 编码前整批抛错，`-Overwrite` 也不放行 |
 | 多根同叶名 | 两个 `2026` 目录 | 不给 `-InputName` 时抛错；给了则按标签分层 |
-| 续跑/覆盖 | 同输出目录再跑一次 | `SKIPPED_EXISTS`；加 `-Overwrite` 覆盖 |
+| 续跑/覆盖 | 同输出目录再跑一次 | `SKIPPED_EXISTS` 并带验证等级；加 `-Overwrite` 覆盖 |
 | 递归 | `sub\nested.jpg` | 不带 `-Recursive` 10 个候选，带上 11 个并镜像子目录 |
 | 透明转 JPEG | `icon.png` RGBA | 不给 `-AlphaBackground` 启动即 throw；给 `"255 255 255"` 后 1.85 MB→148 KB、3 band |
 | 缩放 | `-MaxLongEdge 800` | 2400×1600 → 800×533 |
@@ -324,4 +329,22 @@ V3.10 的两类改动可以作为另外两个模板：
 | 空目录 | 空输入 | exit=2 |
 | 超时 | 8000×6000 PNG + `-FileTimeoutSeconds 1` | 约 1.2 s 终止进程、`FAILED`、无残留产物、exit=1 |
 | `-WhatIf` | 任意目录 | 只列清单，不建输出目录、不写文件 |
+
+Phase 2 追加的续跑与记账项：
+
+| 场景 | 操作 | 期望 / 实测 |
+|---|---|---|
+| 首次运行 | 10 个样本跑到空输出根 | 4 份产物各有 `.image-batch.json`；CSV 表头 + 行、summary 含 `statusBreakdown`/`validationBreakdown` |
+| 原样重跑 | 不删任何文件 | 4 个成功项全 `SKIPPED_EXISTS`，验证等级 `FULL_DECODE` |
+| 只改源 mtime | 内容不变，改 `LastWriteTimeUtc` | 仍 `SKIPPED_EXISTS`（走 SHA-256 相等路径） |
+| 源内容变了 | 源文件中间一字节取反（长度不变） | `SKIPPED_STALE_EXISTING`，Reason 指出 mtime 与 SHA-256 均不同 |
+| 策略变了 | `-Profile graphics` 去复用 photo 产物 | `SKIPPED_STALE_EXISTING`（签名不匹配） |
+| 删清单 | 删掉 `.image-batch.json` 留产物 | `SKIPPED_UNTRACKED_EXISTING` |
+| 产物截断 | 把 6 MB 产物截到 1000 B | `SKIPPED_INVALID_EXISTING`（字节数与清单不符），exit=1 |
+| 产物同长度损坏 | 中段写零、字节数不变 | 不加开关 → `SKIPPED_EXISTS`（只做结构校验）；加 `-VerifyExistingDecode` → `SKIPPED_INVALID_EXISTING`（解码失败退出码 -1073740791） |
+| `-NoDecodeVerify` | 新输出根 + 该开关 | 成功但清单 `STRUCTURE_ONLY`、`decodeVerifySkipped=true` |
+| 升级验证等级 | 对上一行加 `-VerifyExistingDecode` | `SKIPPED_EXISTS`，清单升为 `FULL_DECODE` 并刷新时间戳 |
+| `-Overwrite` | 已有产物 + 该开关 | 无条件重压，`SUCCESS` 并刷新清单 |
+| 输出根被占 | 另一进程持有同名 Global 互斥量 | 整批 `SKIPPED_LOCKED`、exit=0，不写任何产物 |
+| 互斥量释放后 | 占用进程退出后再跑 | 正常处理（验证过不会"降级 Local 蒙混过去"） |
 
