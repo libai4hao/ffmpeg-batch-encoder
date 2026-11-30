@@ -107,7 +107,8 @@ MP4 + `+faststart`（网络盘/移动端播放在意首帧），`-map_metadata 0
 2. **ffprobe 超时**：探测阶段目前无超时，坏盘会卡住整批；做法同 `Invoke-LoggedNative` 的 `-TimeoutSeconds`。
 3. **HDR 只读标注**：不改画面，只在 CSV/manifest 标出 HDR 类型与峰值亮度，便于后续人工挑选工具链。
 4. **AMF 质量对齐**：CQP 与 x265 CRF 目前不可比，需要固定片源做质量-码率曲线。
-5. **文档收口**：`CODE-REVIEW.md`、`REVIEW-V3.8.6.md`、`CONSISTENCY-AUDIT.md` 三份历史审查存在时间线重叠，宜合并成一份带日期的审查记录。
+
+已完成：三份历史审查（`CODE-REVIEW.md`、`REVIEW-V3.8.6.md`、`CONSISTENCY-AUDIT.md`）合并为 `docs/REVIEW-HISTORY.md`，仓库根目录只保留使用手册与策略说明。
 
 明确不做：HDR→SDR 自动转码、多任务并发、GUI、容器化。
 
@@ -119,7 +120,7 @@ MP4 + `+faststart`（网络盘/移动端播放在意首帧），`-map_metadata 0
 | `Resolution-Guide.md` | 分辨率策略与档位换算 | 调参的人 |
 | `docs/PROJECT-PLAN.md` | 本文：设计意图、边界、路线图 | 维护者 |
 | `docs/CODE-MAP.md` | 代码结构、流水线落点、改动触点 | 改代码的人 |
-| `CODE-REVIEW.md` / `REVIEW-V3.8.6.md` / `CONSISTENCY-AUDIT.md` | 历史审查记录（只增不改） | 追溯决策的人 |
+| `docs/REVIEW-HISTORY.md` | 审查记录合并版：V3.8 → V3.9.0 每轮发现、处理、仍开放的限制 | 追溯决策的人 |
 | `CHANGELOG.md` / `VERSION.txt` | 变更日志与一致性声明 | 升级前核对 |
 
 ## 9. 变更规则

@@ -1,14 +1,56 @@
-﻿# Code Review — FFmpeg Multi-Resolution Batch Kit V3.8.5
+# 审查记录（合并版）
 
-## 审查范围与结论
+本文合并自原仓库根目录的 `CODE-REVIEW.md`、`REVIEW-V3.8.6.md`、`CONSISTENCY-AUDIT.md`，并补入 V3.9.0 一轮，按时间线排列。三份原文件已删除，需要逐字对照旧版时用 git 历史（例如 `git log --all -- CODE-REVIEW.md`）。正文里出现的「CODE-REVIEW」「CONSISTENCY-AUDIT」等旧名，指的就是本文对应章节。
+
+阅读提示：原始记录中的行号、版本号、测试步骤编号都是当轮的实测快照，只用于说明当时的定位与结论，不要当现值用。当前行为以 `README.md` 和 `docs/CODE-MAP.md` 为准。
+
+## 1. 索引
+
+| 轮次 | 审查来源 | 主要结论 | 处理 |
+|---|---|---|---|
+| V3.8 | 内部复核 | 旧清单字段 StrictMode 安全读取、清单版本升到 3.8 | 已改代码 |
+| V3.8.1 | 用户 Windows 实机日志 | 全跳过批次 summary 崩溃（空集合 `Measure-Object`）；字节统计不分层 | `Get-SafeSum` + 分层统计，已修 |
+| V3.8.2 | 61 项断言一致性核验 | 12 项不一致，集中在 Search-Logs 与 Benchmark | Search-Logs 三处改代码，其余按代码回写文档 |
+| V3.8.3 | 第三方报告 13 条 | 10 条成立：5.1 stderr 致命、Mutex 非跨会话、ETA 失真、AAC 码率单一、清单比较版本/路径 | 已修；`#Requires 7.0`、`Global\` Mutex、分档码率 |
+| V3.8.4 | 第二轮只读审查 12 条 | `-qp_b` 阻断 AMF、输出变大仍 SUCCESS、CSV 无 BOM、清单缺参数哈希 | 已修；`encoderParamHash`、`audioPolicyVersion`、utf8BOM |
+| V3.8.5 | 用户实机反馈 | 全角标点扩展名漏扫、`[ ]` 目录下 `2>>` 被当通配符 | `Get-VideoNameInfo` + `Invoke-LoggedNative` |
+| V3.8.6 | 发布包复核 | Benchmark 与主脚本口径不一致、短片样片边界、时长容差过松 | 已修；新增 `Test-Benchmark-Profile.ps1` |
+| V3.8.7 | 目标主机实机复核（Win11 + pwsh 7.6.4 + RX 6650 XT） | AMF 路径跑通、未探测源文件的跳过行几何缺失、Environment 误报 AMF | 已修；`Get-DisplayGeometry` 复用 |
+| V3.9.0 | 第三方 review pack（设计级） | 6 项 P0/P1 全部已在源码实现，非缺陷；真正要修 3 项 | `-MaxShortEdge`、HEVC 跳过顺序、解码验证超时 |
+
+## 2. 仍开放的问题（截至 V3.9.0）
+
+尚未关闭，已进 `docs/PROJECT-PLAN.md` 路线图或列为已知限制：
+
+1. **AMF 质量口径未对齐**：CQP 与 x265 CRF 不可按数字互换，缺同内容 A/B 曲线。
+2. **profile psy-rd 待确认**：live 走 x265 默认 2.0、movie 1.0、mmd 1.5，是否重排属调参决策。
+3. **ffprobe 探测无超时**：V3.9 只给全解码加了超时，探测阶段遇坏盘仍会卡住整批。
+4. **隔行只按 `field_order`**：未做 `idet` 深探测，标错场序的素材仍可能被当逐行。
+5. **源指纹非内容哈希**：大小 + mtime 相同但内容变化识别不出。
+6. **续跑 ETA 启动阶段偏保守**：未访问的待处理文件先计入。
+7. **HDR 判定依赖元数据**：transfer/primaries/side data 被剥净或错标时无法识别。
+8. **只支持 PowerShell 7**：5.1 明确不支持（见 V3.8.3 实测）。
+9. **MP4/HEVC 非全设备兼容**：部分设备需 HEVC 扩展或不支持 Main10。
+10. **Benchmark 口径**：仅代表 SDR 8-bit 4:2:0 视频通道，不代表 Main10、音频/字幕或整机吞吐。
+
+已关闭（历史记录里曾列为限制）：
+
+- 进度读取无看门狗 → V3.8.8 用 `ReadLineAsync` + `-StallTimeoutSeconds` 解决。
+- 全解码验证无超时 → V3.9.0 用 `-VerifyTimeoutSeconds` 解决。
+- 竖屏素材被 `-MaxHeight` 压到 606×1080 → V3.9.0 新增 `-MaxShortEdge`。
+- `-SkipExistingHEVC` 吞掉必需的下采样 → V3.9.0 调整判定顺序。
+
+## 3. V3.8 → V3.8.7（Code Review 原始记录）
+
+### 审查范围与结论
 
 本轮审查覆盖 `Compress-Video.ps1`、`Benchmark-Profile.ps1`、`Search-Logs.ps1`、`Run-NightBatch.ps1`、`Test-Environment.ps1`、`Test-Regression.ps1`、FFmpeg/FFprobe 参数拼装、分辨率/SAR/旋转、位深和色彩元数据、音轨/字幕映射、覆盖与断点恢复、日志/进度和任务退出码。
 
 **结论：** V3.8.4 在 Windows 11 + PowerShell 7.6.4 + FFmpeg `2026-11-11` 上复核了第二轮只读代码审查，并跑完环境检查、字典回归（含新增断言）、音轨/字幕/旋转回归和基准冒烟。12 条发现中 10 条确认并修复，1 条（ETA 启动阶段保守）保留并写入已知限制，1 条（profile psy-rd）待确认；AMF 的 `-qp_b` 是确认的阻断性缺陷。Windows PowerShell 5.1 仍然不支持。V3.8.5 追加修复中文全角标点作为扩展名分隔符时的扫描漏检和输出双扩展名，详见末章。
 
-## 本轮发现并修复的问题
+### 本轮发现并修复的问题
 
-### V3.8 附加修订
+#### V3.8 附加修订
 
 - 旧版/不完整旁置清单现在所有可选字段均通过 `Get-ObjectField` 读取；避免 `Set-StrictMode -Version Latest` 下缺失属性异常把“旧版本清单”误分类成普通读取错误。缺失版本字段按旧版处理，要求显式 `-Overwrite`。
 - 断点清单版本升级到 3.8；V3.7 及更旧清单不会被直接复用。
@@ -33,7 +75,7 @@
 | Medium | 覆盖输出后保留旧清单可能让中断后的新输出错误匹配旧来源 | 发布新文件前删除旧清单；中断后无清单输出会被视为未跟踪文件 |
 | Medium | 显式给出的回归目录可能被脚本在成功后误删 | 自定义目录必须为空；只有额外指定 `-CleanupWorkDirectory` 才在成功后清理 |
 
-## 当前行为约定
+### 当前行为约定
 
 - 默认保留源显示分辨率：不放大 720p、不自动把 4K 降为 1080p。
 - `-MaxHeight 720|1080|1440|2160` 只下采样超过上限的素材；`0` 代表原分辨率。
@@ -45,7 +87,7 @@
 - 只处理第一条非封面视频流。源文件不会被删除或覆盖。
 - 断点恢复按文件进行；中断中的当前文件从头重压，不支持帧级续压。
 
-## 尚存风险 / 不应夸大的能力
+### 尚存风险 / 不应夸大的能力
 
 1. **Windows PowerShell 5.1 明确不支持（V3.8.3 实测定性）。** 在本机 5.1 上以 `$ErrorActionPreference='Stop'` 重定向原生命令 stderr，任意一行 stderr（如 ffprobe 的 `Invalid data found...`）都会变成终止性 `RemoteException`，且 `2>>` 目标日志为 0 字节；`>>` 还会写 UTF-16。因此核心脚本统一加 `#Requires -Version 7.0`，不再声称兼容 5.1。若必须回到 5.1，需把所有原生命令改走 `ProcessStartInfo` 捕获。
 2. **RX 6650 XT AMF 仍缺硬件实测。** 当前 FFmpeg build 编译了 `hevc_amf`，但本机没有 AMD 设备/驱动可初始化（`Test-Environment` 会实际初始化并告警）。V3.8.4 已按 `ffmpeg -h encoder=hevc_amf` 和上游 `amfenc_hevc.c` 删掉不存在的 `-qp_b`；真实编码仍需在 RX 6650 XT 上验一次。
@@ -59,7 +101,7 @@
 10. **进度读取无看门狗（已知限制）。** 进度用阻塞 `ReadLine()`；FFmpeg 若卡死（典型是网络盘/坏盘），批次会一直停住，没有单文件超时或自动放弃。
 11. **隔行深探测未做（已知限制）。** 仅按 `field_order` 判断；标错场序的真实素材仍可能被当逐行压出梳状条纹，需要人工 `idet` 复核。
 
-## 当前环境完成的验证
+### 当前环境完成的验证
 
 环境：FFmpeg 7.1.5；`libx265` 可用；`hevc_amf` 不可用；无 `pwsh` / Windows PowerShell。
 
@@ -75,7 +117,7 @@
 
 未完成：Windows PowerShell 实际解析/运行、完整 `Test-Regression.ps1` 在 Windows 上执行、AMF 硬件编码、i5-13400F 实际 FPS 基准、目标手机/电视播放验证。
 
-## 首次在 Windows 上必须执行
+### 首次在 Windows 上必须执行
 
 ```powershell
 .\Test-Environment.ps1
@@ -85,15 +127,15 @@
 回归通过后，再用实拍/电影/MMD 各一段短样片运行完整压制，检查 CSV、JSONL、FFmpeg stderr、音轨/字幕和目标设备播放，再启动整夜批次。
 
 
-## V3.8.1 — 基于用户 Windows 实机日志的增量 Code Review
+### V3.8.1 — 基于用户 Windows 实机日志的增量 Code Review
 
-### 用户提供的实机环境与测试证据（2026-11-28）
+#### 用户提供的实机环境与测试证据（2026-11-28）
 
 环境检查实际通过：PowerShell 7.6.10；FFmpeg/FFprobe `2026-11-11-git-23c4540053-full_build-www.gyan.dev`；`libx265` 与 `-progress pipe:1` 可用；`hevc_amf` 编码器存在，但本机无 AMD 设备可初始化（V3.8.4 的环境检查会明确告警）。
 
 首次混合分辨率回归批次：发现 10 个样片，8 个编码及完整解码成功，2 个按设计保护性跳过（BT.2020 transfer 未知、HDR10）。日志还支持以下行为已在用户机器执行成功：720p/1080p 原尺寸保留；1440p/4K 限高 1080p；BT.2020 SDR 通过；SDR Main10 输出；full-range 输入输出；第二次运行识别了 8 个有匹配清单的现有产物。
 
-### 用户日志暴露的缺陷
+#### 用户日志暴露的缺陷
 
 **High — 全跳过批次汇总崩溃。** 第二次运行中没有任何新编码 `SUCCESS` 项，`$successfulRows` 为空。代码对空集合调用 `Measure-Object -Property ... -Sum` 后直接访问 `.Sum`，在用户的 PowerShell 7.6.10 + `Set-StrictMode -Version Latest` 环境触发“找不到属性 Sum”，导致步骤 5 完成文件级跳过检查后，批次 JSON 汇总阶段崩溃。该缺陷不会破坏已经完成的 MP4，但会让第二次运行缺少完整 summary 并中止后续回归步骤。
 
@@ -105,25 +147,25 @@
 - 汇总分别记录新编码产物 (`outputTotalBytes`) 和整个本批已验证产物 (`verifiedOutputBytes`)。因此第二次运行可以正确报告“本次新编码 0 字节，但已有 8 个输出已验证”。
 - 回归脚本新增第二次运行 summary JSON 和字节统计断言。
 
-### 由日志观察到但不属于编码故障的现象
+#### 由日志观察到但不属于编码故障的现象
 
 - 测试片段只有 1–2 秒且源码率很低；MP4 容器、音频/视频头、HEVC 参数集开销可能大于编码节省，因此 720p/1080p/1440p-SAR 的输出出现负缩减率。这不能用于推断实际电影/实拍/MMD 的压缩表现。应该用真实 1–3 分钟片段比较。
 - 首轮总量显示 `0 GB` 是因为日志只按 GB 保留两位小数；V3.8.1 改为自适应 B/KB/MB/GB/TB 显示。
 - 用户日志中 SAR 样片的显示几何此前打印为 1440×1080，但 SAR 4:3 对应 DAR 16:9。V3.8.1 修正 DisplayWidth 计算，并在回归中断言 1920×1080 的显示尺寸。
 
-### 当前回归状态
+#### 当前回归状态
 
 用户提供的日志已验证首批步骤和二次运行的文件级恢复逻辑，但在步骤 5 的最终汇总处中断，因此 `[6/8]` 原分辨率保留、`[7/8]` anamorphic SAR 限高、`[8/8]` 完整结束尚未由该次日志证明。V3.8.1 已为上述三个阶段保留原测试，并增加全跳过批次汇总的断言；需要在用户 Windows 环境再次执行 `Test-Regression.ps1 -KeepWorkDirectory` 验证补丁。
 
-### 保持不变的兼容性决策
+#### 保持不变的兼容性决策
 
 本热修复不修改编码命令、CRF、Preset、分辨率缩放或输出流结构，因此来源清单 `kitVersion` 继续为 `3.8`，不会让已验证 V3.8 输出仅因日志统计修复而失效，也不要求重新压制。
 
-## V3.8.2 — 代码与文档一致性校正
+### V3.8.2 — 代码与文档一致性校正
 
 对 61 项可验证断言逐项比对（AST 提取参数 + 实现比对 + 行为实测），明细见 `CONSISTENCY-AUDIT.md`。
 
-### 已修复（Search-Logs.ps1）
+#### 已修复（Search-Logs.ps1）
 
 - 新增 `-ResolutionClass` 过滤（SD/HD/FHD/QHD/UHD 五档）：Report 行读取 CSV 的 `ResolutionClass` 列，Event 行读取 JSONL 的 `resolutionClass` 字段；旧日志无该字段时不匹配。
 - 取消「根目录存在 `_logs` 就收窄到 `<root>\_logs`」的逻辑，保留调用方根目录；实测 `root\_logs` + `root\Live\_logs` 两组批次可同时检索到。
@@ -131,7 +173,7 @@
 - `-FailuresOnly` 与主脚本“失败/需处理”口径统一：FAILED、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING；CSV 行级别同步标为 ERROR。
 - 实测：根目录+嵌套两批次检索 2/2、`-ResolutionClass FHD_1080P_CLASS` 精确命中、`-Status SKIPPED_STALE_EXISTING` 可检索、`-FailuresOnly` 覆盖 stale、非法类名按预期报错。
 
-### 文档回写（暂不补代码）
+#### 文档回写（暂不补代码）
 
 以下声明与 `Benchmark-Profile.ps1` 现状不符，本次按现状修正文档，代码维持原样：
 
@@ -141,21 +183,21 @@
 - 隔行拒绝、limited/full range 保留、`-fps_mode passthrough`、输出 Profile/pix_fmt/range 校验、测量后完整解码复核：仍未实现。
 - FPS 仍为 `时长 × avg_frame_rate / 耗时`。
 
-### 其他文档校正
+#### 其他文档校正
 
 - README 日志结构示例补上 runId 的 `-{8位GUID}` 后缀。
 - README 补默认输出目录：省略 `-OutputPath` 时为输入路径上一级的 `encoded`。
 - `profiles.json` 的 `code_review.version` 对齐到 `3.8.2`（`kit_version` 仍为 sidecar 版本 `3.8`）。
 
-## V3.8.3 — 第三方审查报告复核（Windows 实机）
+### V3.8.3 — 第三方审查报告复核（Windows 实机）
 
-### 复核方法与环境
+#### 复核方法与环境
 
 - 环境：Windows 11 + PowerShell **7.6.4**（`pwsh`）与 Windows PowerShell 5.1（仅用于验证 5.1 行为）；FFmpeg/FFprobe `2026-11-11-git-23c4540053-full_build-www.gyan.dev`（`libx265` 可用，`hevc_amf` 不可用）。
 - 先跑基线 `Test-Regression.ps1`：8 成功、2 预期跳过、13.1 秒，确认测试环境可用；再逐条对照代码并做针对性实测。审查报告在 Linux pwsh 7.4.6 + FFmpeg 6.1.1 上完成，未覆盖 Windows/5.1。
 - 报告称“未发现会破坏数据的 bug”，复核同意：原子发布、互斥、源变更拒绝发布、SAR/旋转、sidecar 设计没有数据破坏性缺陷。13 条问题中 10 条确认成立并修复，3 条确认为已知限制或文档问题。
 
-### 逐条结论
+#### 逐条结论
 
 | # | 报告问题 | 复核结论 | 处理 |
 |---|---|---|---|
@@ -173,18 +215,18 @@
 | 12 | AAC 回退单/立体声都 256k，7.1 只 320k | **成立** | 新增 `Get-FallbackAudioBitrate`：≤1ch 128k、2ch 192k、3–4ch 256k、5.1 320k、7.1 448k。实测输出 126k/177k |
 | 13 | 隔行只看 `field_order`，unknown 静默当逐行 | **成立** | 加 `field-order-unknown` WARN，仍按逐行；tt/bb/tb/bt 仍跳过。**不做 idet 深探测**，列为已知限制 |
 
-### 复核中新增的覆盖与验证
+#### 复核中新增的覆盖与验证
 
 - 自带回归样片全部 `-an`，音频/字幕/旋转零覆盖。新增 `Test-Audio-Subtitles-Rotation.ps1`：多音轨 mkv（AAC 2ch、AC3 5.1、FLAC、float PCM 2ch/1ch）+ SRT，以及 `-display_rotation 90` 旋转样片。断言音轨编码序列、声道数、码率区间、`mov_text`、输出 240×320 且无 rotation side data；实测通过。
 - `-metadata rotate=90` 在 FFmpeg 8 不写 side data，测试改用 `-display_rotation 90 -i in -c copy`。
 - 最终验证：`Test-Environment.ps1`、`Test-Regression.ps1`、`Test-Audio-Subtitles-Rotation.ps1` 全部通过；所有 `.ps1` 为 UTF-8 BOM。
 - 未覆盖：AMF 硬件路径、真实 HDR 素材、VFR、Windows 5.1（已改为不支持）。
 
-## V3.8.4 — 第二轮只读代码审查复核
+### V3.8.4 — 第二轮只读代码审查复核
 
 审查方环境没有 pwsh 且不是 Windows，结论全部来自读代码；本轮在 Windows 11 + pwsh 7.6.4 + 同一 FFmpeg build 上逐条实测。
 
-### 逐条结论
+#### 逐条结论
 
 | # | 发现 | 复核结论 | 处理 |
 |---|---|---|---|
@@ -201,7 +243,7 @@
 | 11 | Search-Logs 缺 `#Requires` | **成立** | 补 `#Requires -Version 7.0` |
 | 12 | live 未写 psy-rd（默认 2.0），movie=1.0，实拍反而最强 | **成立，属调参而非 bug** | 本次不改；`profiles.json` 记录待 A/B 确认，避免未经确认改变画质基线 |
 
-### 实测记录
+#### 实测记录
 
 - `Test-Environment.ps1`：通过；`hevc_amf` 编码器存在但设备初始化失败，正确告警而非误报可用。
 - `Test-Regression.ps1`：8 成功、2 跳过；新增“跳过文件非空 ResolutionClass”“至少一个 LargerThanSource”“CSV BOM”“清单 encoderParamHash/audioPolicyVersion”断言全部通过；`[5b/8]` 仍通过。
@@ -210,11 +252,11 @@
 - 专项日志验证：中文名损坏源 `中文素材.mp4` 的 ffprobe 错误行完整写入日志，无替换字符；双视频轨 + 附件的 MKV 触发 `将丢弃未映射流：额外视频 1、附件 1`，随后正常 SUCCESS。
 - 未覆盖：真实 AMD 设备上的 AMF 编码、真实 HDR/VFR、中文系统 stderr 的实际乱码复现（已从机制上统一 UTF-8）。
 
-## V3.8.5 — 中文标点文件名/目录名与路径兼容修复
+### V3.8.5 — 中文标点文件名/目录名与路径兼容修复
 
 用户实测反馈：文件名带中文标点的视频“能正常发现”，进入处理时又提示找不到文件并失败退出。复现确认有两层根因：第一层是**扫描阶段的扩展名判定**；第二层是**目录名含 `[ ]` 时 PowerShell 原生 stderr 重定向把日志路径当通配符**。15 个带正常 `.mp4` 的中文标点名直接执行 `ffprobe` 全部退出码 0，说明不是 FFprobe/参数传递问题。
 
-### 根因
+#### 根因
 
 - Windows/.NET 只把 ASCII `.` 当扩展名分隔符。`测试，视频。mp4` 在“视频”和 `mp4` 之间只有全角句号 `。`，`[IO.Path]::GetExtension()` / `FileInfo.Extension` 返回空。
 - 旧版 `Get-VideoFiles` 用 `$_.Extension.ToLowerInvariant()` 与白名单比较，于是把这类文件当“无扩展名”直接过滤；目录批次变成“没有找到支持的视频文件”，若显式传入单文件则继续处理，但 `$base` 退化为带 `.mp4` 的整名，输出名成为 `测试，视频。mp4..mp4`。
@@ -223,7 +265,7 @@
 - 另一个本轮实测暴露的回归：`New-Item` 在 PowerShell 7 不支持 `-LiteralPath`；改为 `[IO.Directory]::CreateDirectory()`，同时避免 `-Path` 对 `[ ]` 的通配符解释。
 - `-Overwrite` 的 `[IO.File]::Replace($temp, $dest, $null)` 在 PowerShell 下把 `$null` 绑成空备份路径，报 `Exception calling "Replace" ... The path is empty`；改用 `[NullString]::Value`。
 
-### 修复
+#### 修复
 
 - 新增 `Get-VideoNameInfo(Name)`：先匹配正常 ASCII 点号后缀（`.m2ts`/`.webm`/`.mp4`/`.mkv`/...），再匹配“已知后缀紧跟在任意非 ASCII 标点/符号之后”（如 `。mp4`、`．mp4`、`，mp4`、`！mp4`）。返回 `Base` 与 `Extension`；`Get-VideoFiles`、`Invoke-One` 的基名和源扩展名统一使用它。
 - `测试，视频。mp4` 现在输出 `测试，视频.hevc.mp4`；无扩展名的显式单文件回退为 `原名.video.mp4`，不再出现空扩展名或双点。
@@ -231,7 +273,7 @@
 - 输出根目录、`_logs`、FFmpeg 日志目录、`Run-NightBatch`/`Benchmark`/`Search-Logs` 导出目录统一使用 `[IO.Directory]::CreateDirectory()`；`-Overwrite` 使用 `[NullString]::Value`。
 - 新增/扩展 `Test-Filename-Punctuation.ps1`：8 个文件覆盖普通名、全角句号、全角点、中文冒号/分号/感叹号/顿号/圆括号/方头括号、ASCII 方括号、空格直接接 `mp4`、带 `[ ]` 的输入/输出目录和嵌套目录；执行一次 `-Overwrite` 二次运行；断言 8/8 SUCCESS、嵌套目录输出存在、无 `..mp4`。
 
-### 实测
+#### 实测
 
 - `Test-Filename-Punctuation.ps1`：8/8 成功；`测试，视频。mp4` 与 `测试，片段．mp4` 均进入处理，输出分别为 `测试，视频.hevc.mp4`、`测试，片段.hevc.mp4`；`测试 空格 mp4` 输出 `测试 空格.hevc.mp4`；嵌套目录输出为 `输出 目录，标点【三】[四]\子[目录] 空格，中文\嵌套 视频【测试】[一].hevc.mp4`。
 - 独立目录复现：输入 `源 目录，标点【一】[二]`、输出 `输出 目录，标点【三】[四]`，含嵌套 `子[目录] 空格，中文`；修复前首个文件报 `Unable to find the specified file`，修复后 2/2 SUCCESS，`-Overwrite` 二次运行同样 2/2。
@@ -242,11 +284,11 @@
 
 
 
-## V3.8.6 — Benchmark/主脚本一致性复核与批处理边界收紧
+### V3.8.6 — Benchmark/主脚本一致性复核与批处理边界收紧
 
 本轮基于发布 ZIP 的完整脚本、README、配置与历史审查文档复核。重点检查 Benchmark 是否能代表正式批处理路径，以及短片、非标准输入格式、旋转/SAR 与回归失败现场的处理。
 
-### 本轮发现与处理
+#### 本轮发现与处理
 
 | 优先级 | 发现 | 风险/结论 | 处理 |
 |---|---|---|---|
@@ -261,7 +303,7 @@
 | P2 | 文件名回归失败时 finally 可能删除用户需要的证据 | 失败原因与生成样片被清理，增加定位成本 | 与主回归保持一致：失败现场默认保留；显式传入测试目录时只有指定 `-CleanupWorkDirectory` 才在成功后清理；增加 MTS/MPEG/3GP 名称样例 |
 | P2 | Benchmark/主脚本一致性缺乏独立回归 | 后续改滤镜/几何容易只改一侧 | 新增 `Test-Benchmark-Profile.ps1`，覆盖旋转 90° + 限高、短样片时长/帧数统计、拒绝 4:2:2；README 加入运行指令 |
 
-### 验证范围与结果
+#### 验证范围与结果
 
 - 本容器有 FFmpeg/FFprobe 7.1.5 与 libx265。命令级烟测生成 1920×1080、10fps、4 秒 SDR 片源，写入 90° display-matrix，FFprobe 读回 `rotation=90`；按主脚本相同的旋转/SAR/限高计算值编码后，输出经 FFprobe 确认是 **606×1080、yuv420p、4.000 秒、40 帧**。对应基准回归断言已据此固定为 606×1080。
 - 命令级烟测另生成 `yuv422p` 样片，FFprobe 确认其像素格式为 `yuv422p`；Benchmark 代码路径在该像素格式下会在启动编码前明确拒绝。
@@ -269,15 +311,15 @@
 - 静态检查确认主脚本时长容差使用已探测 FPS，并确认 Benchmark 几何公式与主脚本 90°/270° + SAR 逻辑一致；脚本和文档的版本号更新为 3.8.6。
 - **未执行** `Test-Regression.ps1`、`Test-Audio-Subtitles-Rotation.ps1`、`Test-Filename-Punctuation.ps1`、`Test-Benchmark-Profile.ps1` 等 PowerShell 集成测试：当前审查容器没有 `pwsh`/Windows PowerShell。上述 FFmpeg 命令级烟测不能替代 PowerShell 运行时测试。AMD RX 6650 XT 的 `hevc_amf` 实机初始化、长时间编码、温度/功耗与速度仍需在目标 Windows 11 主机实测。
 
-### 保持不变的编码基线
+#### 保持不变的编码基线
 
 本轮不改 `profiles.json` 中的 CRF、preset、x265 AQ/psy-rd、pools/frame-threads，不改 AMF QP 组合，不改音频复制/回退策略、输出映射和 sidecar `kitVersion=3.8`。目的为修复测试口径与边界验证，不以未经 A/B 的参数变化改变画质/速度基线。Benchmark 仍是 **SDR 8-bit 4:2:0 视频通道测速**，不能用来代表 Main10、音频/字幕流处理或 AMF GPU 的最终吞吐。
 
-## V3.8.7 — 实机复核（Windows 11 + pwsh 7.6.4 + RX 6650 XT）
+### V3.8.7 — 实机复核（Windows 11 + pwsh 7.6.4 + RX 6650 XT）
 
 上一轮审查机没有 pwsh、也不是 Windows，结论全部来自读代码，并把“AMF 需真机验证”写进已知限制。本轮换到目标主机逐条复跑：四个 PowerShell 集成测试全部真实执行，`-Encoder amf-hevc` 在主脚本和基准脚本上都跑通，上一轮报告的 12 项结论首次在运行时核对。
 
-### 本轮新发现并修复的问题
+#### 本轮新发现并修复的问题
 
 | 优先级 | 发现 | 风险/结论 | 处理 |
 |---|---|---|---|
@@ -286,7 +328,7 @@
 | P2 | `file-skip-interlaced`、`file-skip-existing-hevc` 事件的 Data 里没有 `resolutionClass` | CSV 有该列但 JSONL 事件没有，按事件检索分辨率时漏这两类 | 补 `resolutionClass`（以及 `fieldOrder`/`codec`/`pixelFormat`） |
 | P2 | V3.8.6 提交在 `Compress-Video.ps1` 每一行后插入了一个空行（1246 → 2495 行） | 不影响执行，但使后续 diff 失效、代码审查成本翻倍 | 清除伪空行；非空行序列逐行比对一致（1203 行），语法解析 0 错误，随后才做本轮功能修改 |
 
-### 上一轮报告各项的运行时复核
+#### 上一轮报告各项的运行时复核
 
 | # | 上一轮结论 | 本轮实测 | 结果 |
 |---|---|---|---|
@@ -303,7 +345,7 @@
 | 11 | Search-Logs 缺 `#Requires` | 已补，全部脚本统一 7.0 | 有效 |
 | 12 | profile psy-rd 差异属调参 | 未改；`profiles.json` 保留待确认 | 待用户确认 |
 
-### 实测记录
+#### 实测记录
 
 - `Test-Environment.ps1`：通过；`libx265`、`hevc_amf`（实机初始化）、`-progress pipe:1` 全部 OK。
 - `Test-Regression.ps1`：`[8/8]` 通过，8 成功 / 2 保护性跳过；含 1440p/4K 限高、1440×1080 SAR 显示几何（验证 `Get-DisplayGeometry` 重构与旧内联逻辑等价）、SDR Main10、full-range、BT.2020 SDR/unknown、HDR 跳过分类、`LargerThanSource`、CSV BOM、清单哈希、续跑与“FFmpeg 版本变化 + 输入目录移动”识别。
@@ -314,7 +356,7 @@
 - AMF 基准：`-Encoder amf-hevc -Profile all` 三行全部成功，约 205–241 FPS、8.2–9.6× 实时；同一 QP 下体积几乎不降（ratio≈1.0），说明 AMF CQP 与 x265 CRF 不可按数字互换。
 - 断点/恢复场景矩阵：`SKIPPED_EXISTS`（退出码 0）→ 删 sidecar（`SKIPPED_UNTRACKED_EXISTING`，退出码 1）→ 只删该输出重跑（SUCCESS）→ 改 `kitVersion=3.6`（`SKIPPED_STALE_EXISTING`）→ 写坏 JSON 清单（`SKIPPED_INVALID_EXISTING`）→ `-Overwrite`（SUCCESS，清单重建）。
 
-### 仍然保留的已知限制
+#### 仍然保留的已知限制
 
 - **AMF 质量口径未对齐**：只验证了正确性和速度，CQP 与 x265 CRF 不等价，同体积/同质量的对比仍需按内容 A/B。
 - **进度读取无看门狗**：阻塞 `ReadLine()`，FFmpeg 卡死时批次会停住。
@@ -322,3 +364,196 @@
 - **续跑 ETA 启动阶段偏保守**：未访问文件先计入待处理字节。
 - **profile psy-rd 待确认**：live 用 x265 默认 2.0，movie 1.0，mmd 1.5，是否重排属调参决策，本次未改。
 - **Benchmark 口径**：仍是 SDR 8-bit 4:2:0 视频通道测速，不代表 Main10、音频/字幕流程或整机吞吐。
+
+## 4. V3.8.6 复核补充（口径与边界）
+
+### 总体结论
+
+项目整体结构完整，已经具备多分辨率处理、HDR/格式保护、断点清单、逐文件报告、进度/ETA、日志检索和音频/字幕/旋转专项回归。本轮没有发现需要推翻编码架构的理由；发现的主要问题集中在 **Benchmark 与正式压制口径不一致、短样片统计边界、输出时长校验过松、回归失败现场清理**。这些问题已在 V3.8.6 修订。
+
+本轮刻意不改变 CRF、preset、x265 AQ/psy-rd、线程池、AMF QP、音频策略或 sidecar 版本，避免在缺少主机 A/B 画质/速度数据时引入新的质量基线。
+
+### 实际验证
+
+**已完成（当前容器）**
+
+- FFmpeg/FFprobe 7.1.5 + libx265 命令级烟测。
+- 生成 1920×1080、10fps、4 秒 SDR 片源并写入 90° display-matrix；FFprobe 读回 rotation=90。
+- 按与主脚本相同的 90° 旋转/SAR/MaxHeight 几何计算编码，输出经 FFprobe 确认为 **606×1080、yuv420p、4.000 秒、40 帧**。
+- 生成 `yuv422p` 输入，FFprobe 确认其像素格式，Benchmark 实现会在编码启动前拒绝此类输入。
+- 将 MP4 测试字节流分别改名为 `.mts`、`.mpeg`、`.3gp`，FFprobe 均可探测到容器；这只验证扫描后探针可识别，不代表这些扩展名对应的所有实际容器都可无损压成 MP4。
+- 检查了 PowerShell 文件编码/换行及关键实现与 README 的一致性。
+
+**尚未完成（需要 Windows 11 + PowerShell 7）**
+
+当前审查容器没有 `pwsh` 或 Windows PowerShell，因此不能声称 PowerShell 集成回归已通过。需要在目标 Windows 主机执行：
+
+```powershell
+.\Test-Environment.ps1
+.\Test-Regression.ps1
+.\Test-Audio-Subtitles-Rotation.ps1
+.\Test-Filename-Punctuation.ps1
+.\Test-Benchmark-Profile.ps1
+```
+
+RX 6650 XT 的 AMF 设备初始化与实际编码、长时间负载、温度/功耗及吞吐仍需在目标主机验证；当前命令级烟测只验证 libx265 处理链。
+
+### 需要保留的已知限制
+
+1. Benchmark 仅测 SDR 8-bit 4:2:0 视频编码，不代表 Main10、音轨/字幕处理或 AMF 实际性能。
+2. 源文件身份指纹基于文件名、大小和修改时间，不是完整内容 SHA-256；极少数“内容变了但大小与时间戳保持不变”的源可能无法被识别。
+3. Benchmark/正式脚本进度读取仍为同步逐行读取，未加入单文件超时 watchdog；异常中断时现在会尝试终止 Benchmark 子进程，但正式主脚本的卡死检测仍是后续改进项。
+4. `field_order=unknown` 仍按逐行处理并记录警告，没有对全部素材执行昂贵的 `idet` 深探测。
+5. 被扩展名识别不等于该封装/内部流一定支持 MP4 输出；额外视频轨、位图字幕、data、附件等按项目既有策略会被丢弃并记日志，重要素材需先核对报告。
+6. 新增扩展名只扩大扫描范围，不会改变当前 HEVC Main/Main10 与 HDR/隔行/像素格式保护策略。
+
+### 与用户机器的建议
+
+针对 i5-13400F + RX 6650 XT，先用目标机器在相同片段上分别跑 x265 Benchmark 和 AMF Benchmark，再跑整套 PowerShell 回归。不要直接拿本容器的 libx265 帧率外推 RX 6650 XT AMF 性能。实际夜间批次估算应按 Live/Movie/MMD、分辨率、帧率和编码器分别取样；主机确认 AMF 设备稳定后再决定是否将 AMF 作为默认路径。
+
+## 5. V3.9.0 归档口径审查（第三方 review pack 复核）
+
+第三方交付了一套 Personal Video Archive V1.1 方案与补丁包，其中列出 6 项 P0/P1。逐条对照本地源码的结果是：**6 项全部已实现**，报告本身也写明属"未取得源码的设计级复核"，因此不构成本仓库缺陷；补丁只新增文件、不接编码链路，未合入。
+
+| 编号 | 报告结论 | 源码实况 | 判定 |
+|---|---|---|---|
+| D-01 | 8-bit 强制转 Main10 | 8-bit 4:2:0 → `main`/`yuv420p`，10-bit → `main10`/`yuv420p10le`，其余格式保护性跳过；编码后回验 Profile 与 pix_fmt | 不成立 |
+| D-02 | 只保留第一条音轨 | 循环映射全部音频流并按轨指定编码；发布前校验输出音轨数等于源音轨数 | 不成立 |
+| D-03 | 无条件 `-ac 2` | 全脚本无 `-ac`；AAC 回退按源声道数分档给码率 | 不成立 |
+| D-04 | HDR/DV 进入普通转码 | transfer 白名单 + `side_data_list` + `dvhe/dvh1` 三重判定，命中即 `SKIPPED_HDR`；BT.2020 标签不全走 `SKIPPED_AMBIGUOUS_BT2020` | 不成立 |
+| D-05 | 固定 1920×1080 缩放框 | 按显示尺寸与宽高比计算，仅当超过上限才缩，永不放大；奇数尺寸与 SAR 归一到偶数方形像素 | 不成立（但竖屏语义有坑） |
+| D-06 | 仅用文件存在判断成功 | 结构逐项比对 + 全解码 + 时长容差，通过后才原子发布 | 不成立 |
+| D-07 | 编码结束直接删源 | 源文件全程只读；`Remove-Item` 只作用于 temp、旧清单、失败 temp | 不成立 |
+
+补丁本身的问题（未合入的理由）：Python 策略模块与 PowerShell 单栈并行，形成第二份规则源；HDR 判定只读 `color_transfer`，弱于现状；编码参数缺 `-x265-params`、色彩标签、`+faststart` 等；分辨率口径与 `-MaxHeight` 冲突；18 个单测只测自身模块。
+
+本轮的 3 项实质修复：
+
+1. **`-MaxShortEdge`**：按旋转后短边封顶，竖屏 2160×3840 → 1080×1920，横屏 3840×2160 → 1920×1080；`-MaxHeight` 语义不变，两者互斥。
+2. **`-SkipExistingHEVC` 顺序**：跳过判定移到缩放计算之后，只在下采样/归一都不需要时跳过。
+3. **`-VerifyTimeoutSeconds`**：全解码验证支持超时，超时杀进程树、记 `decode-verify-timeout`、不发布。
+
+实测：竖屏短边 1080 输出 1080×1920（DAR 9:16、SAR 1:1）；4K HEVC + 限高 1080 + `-SkipExistingHEVC` 重压到 1920×1080；无缩放时仍跳过；旧清单删掉 `maxShortEdge` 字段仍判 `SKIPPED_EXISTS`；全解码挂起桩 5 秒被终止、无输出发布、无残留进程。`Test-Regression.ps1` 9 步全过，新增 `Test-Verify-Timeout.ps1`。
+
+## 附录 A：V3.8.1 一致性核验（61 项断言）
+
+核验日期：2026-11-28
+范围：`Compress-Video.ps1`、`Benchmark-Profile.ps1`、`Search-Logs.ps1`、`Run-NightBatch.ps1`、`Test-Environment.ps1`、`Test-Regression.ps1`、`profiles.json` 与 README / CHANGELOG / CODE-REVIEW / Resolution-Guide / Performance-Estimates 的描述逐项比对。
+方法：PowerShell AST 提取全部参数与默认值；grep 关键实现；对可执行行为做实测（Search-Logs 两种场景）。
+
+### 结论
+
+**主压制链路（Compress-Video.ps1）与文档高度一致；不一致集中在 Search-Logs 与 Benchmark-Profile 两个辅助脚本。**
+
+共核对 61 个可验证断言：49 项一致、12 项不一致（P1 6 项、P2 5 项、P3 1 项）。P1 均为「文档/变更日志声称已实现，代码里没有或行为相反」。
+
+### 一、已确认一致的关键项（抽样）
+
+| 项目 | 代码事实 | 文档 |
+|---|---|---|
+| CRF / x265 参数 | live 22 `aq-mode=3`、movie 21 `+psy-rd=1.0`、mmd 20 `+psy-rd=1.5:psy-rdoq=1.0` | README 表格、profiles.json 完全一致 |
+| 线程默认 | `pools=8:frame-threads=2` | 一致 |
+| MaxHeight | 仅允许 0/720/1080/1440/2160，不放大，Lanczos + setsar=1 | 一致 |
+| 保护性跳过状态 | `SKIPPED_HDR`、`SKIPPED_AMBIGUOUS_BT2020`、`SKIPPED_UNSUPPORTED_FORMAT`、`SKIPPED_AMF_10BIT`、`SKIPPED_INTERLACED`、`SKIPPED_EXISTING_HEVC`、`SKIPPED_LOCKED` 等 | README §5 一致 |
+| 断点清单 | `.ffmpeg-batch.json`、`kitVersion=3.8`、比对源路径/大小/mtime/参数/FFmpeg 版本/输出结构/字节数 | README §4、profiles.json 一致 |
+| 日志命名 | `batch-*.log`、`events-*.jsonl`、`report-*.csv`、`summary-*.json`、`ffmpeg-*/`，runId 带 8 位 GUID | 除示例缺 GUID 外一致 |
+| CSV 列 | 与 README 列举的字段逐项对应 | 一致 |
+| 退出码 | 0 / 1 / 2（空批次 `exit 2`） | 一致 |
+| 其他 | Mutex、`-fps_mode passthrough`、自适应字节单位、批次 ETA、耗时/体积统计 | 一致 |
+
+### 二、不一致清单
+
+#### P1-1 Search-Logs 不存在 `-ResolutionClass` 参数
+
+- 文档：README 第 295、298、322 行示例与参数列表；CHANGELOG 第 78 行「日志检索增加 `-ResolutionClass`」。
+- 代码：`Search-Logs.ps1` param 块无此参数，全文无 `Resolution` 过滤逻辑。
+- 实测：`-ResolutionClass FHD_1080P_CLASS` → `A parameter cannot be found that matches parameter name 'ResolutionClass'`。
+- README 中两条示例命令当前必然报错。
+
+#### P1-2 Search-Logs 仍会把根目录收窄到 `<root>\_logs`，嵌套日志漏检
+
+- 文档：README 第 322 行「递归扫描其所有下级 `_logs`，不会漏掉任何一类」；CHANGELOG 第 28 行、CODE-REVIEW 第 27 行均称「保留调用方根目录」。
+- 代码：`Search-Logs.ps1` 第 28-30 行，只要 `<root>\_logs` 存在就把 `$resolvedRoot` 指向它。
+- 实测：构造 `root\_logs\report-root.csv` 与 `root\Live\_logs\report-live.csv`，`-Root root -RecordType Report` 只返回 1 条（root 级），`Live` 批次被漏掉。
+- 与 CODE-REVIEW 自己描述的「旧逻辑缺陷」完全一致，说明该修复未落地。
+
+#### P1-3 Search-Logs 的 `-Status` 白名单过期，新状态无法检索
+
+- 代码：`Search-Logs.ps1` 第 22 行只接受 `SUCCESS / FAILED / SKIPPED_EXISTS / SKIPPED_INVALID_EXISTING / SKIPPED_HDR_OR_10BIT / SKIPPED_INTERLACED / SKIPPED_EXISTING_HEVC`。
+- 现状：主脚本已不产生 `SKIPPED_HDR_OR_10BIT`；`SKIPPED_HDR`、`SKIPPED_AMBIGUOUS_BT2020`、`SKIPPED_UNSUPPORTED_FORMAT`、`SKIPPED_AMF_10BIT`、`SKIPPED_STALE_EXISTING`、`SKIPPED_UNTRACKED_EXISTING`、`SKIPPED_LOCKED` 全部被参数校验拒绝。
+- 影响：README §4/§7 引导用户按需处理状态排查，但这些状态检索不了。属于代码缺陷，不是纯文档问题。
+
+#### P1-4 Benchmark 输出名与 runId 未加 GUID
+
+- 文档：CHANGELOG 第 18 行、CODE-REVIEW 第 15、29 行称 benchmark 样片名/runId 追加 GUID。
+- 代码：`Benchmark-Profile.ps1` 第 22 行 `runId = yyyyMMdd-HHmmss-fff`；第 98-100 行输出名 `bench-<profile>-<encoder>-<timestamp>.mp4`，无 GUID。
+- 主脚本第 71 行已加 8 位 GUID，说明该修复只做了一半。
+
+#### P1-5 Benchmark 拒绝 10-bit SDR 输入
+
+- 文档：README 第 74 行「支持 SDR 8-bit/10-bit 4:2:0，HDR 仍跳过」。
+- 代码：`Benchmark-Profile.ps1` 第 85 行，`pix_fmt` 匹配 10/12/14/16 位即直接 throw「疑似 HDR/高位深」。
+- 结果：SDR Main10 样片无法基准测速，与 README 描述相反。主脚本支持 10-bit，仅 Benchmark 不支持。
+
+#### P1-6 Benchmark 缺少 V3.6 声称的多项校验
+
+- 文档：CHANGELOG 第 37 行「Benchmark now rejects interlaced samples, preserves limited/full range, uses passthrough timestamps, validates output profile/pixel format/range, and runs a post-measurement full decode check」。
+- 代码（第 102-108 行参数、153-168 行输出统计）：无 `field_order` 隔行拒绝、无 `-color_range` 传递、无 `-fps_mode passthrough`、无输出 Profile/pix_fmt/range 校验、测量后无完整解码检查。
+- 单条声称里 5 个子项全部未实现。
+
+#### P2-7 Benchmark 报告字段少于文档描述
+
+- 文档：README 第 74 行「基准报告记录源分辨率类别、位深……」。
+- 代码：CSV 行字段（第 170-177 行）无分辨率类别、无位深，仅有 InputFile/Profile/CRF/EncodeFPS/RealTimeFactor/码率/体积等。
+
+#### P2-8 Benchmark 的 FPS 仍按平均帧率推算
+
+- 文档：CODE-REVIEW 第 31 行、Resolution-Guide 第 79 行「FPS 优先按 FFmpeg progress 的帧数/编码耗时」。
+- 代码：主脚本第 864 行符合；Benchmark 第 158 行仍是 `duration × avg_frame_rate / elapsed`，未使用 progress `frame` 计数。
+
+#### P2-9 README 日志结构示例缺 GUID 后缀
+
+- README 第 260-266 行示例只有 `YYYYMMDD-HHMMSS-fff`；实际 runId 追加 `-<8位GUID>`（`Compress-Video.ps1` 第 71 行），CHANGELOG 也说明加了短 GUID。
+
+#### P2-10 README 未说明 `-OutputPath` 的默认值
+
+- 代码：省略 `-OutputPath` 时默认输出到 `<输入父目录>\encoded`，输入为磁盘根目录则强制要求显式指定（第 52-58 行）。
+- README/Resolution-Guide 只提到磁盘根目录限制，未写默认值，用户会误以为参数必填。
+
+#### P2-11 profiles.json 的 code_review 版本滞后
+
+- `profiles.json` `code_review.version = "3.8"`，而包版本与 CODE-REVIEW 标题已是 3.8.1；`kit_version` 保持 3.8 是 purposely 的 sidecar 版本，不在此列。
+
+#### P3-12 Test-Environment 的提示未按 CHANGELOG 分开
+
+- CHANGELOG 第 3.8.1 节称「将 BT.2020 SDR、未知 transfer 与 HDR 分开提示」；`Test-Environment.ps1` 第 45-46 行把 HDR 与 ambiguous BT.2020 合并成同一条 WARNING（SDR 候选另有 INFO 分支）。
+
+### 三、修复选项
+
+**A. 以代码为准修文档（零功能风险，约 30 分钟）**
+改写 README 第 74、295、298、322 行，CHANGELOG/CODE-REVIEW 中未落地的 5 处声称改为「计划/未实现」，补默认输出目录与 runId 说明，profiles.json 版本号对齐。
+
+**B. 以文档为准补代码（需要实现与回归，约半天）**
+1. Search-Logs：增加 `-ResolutionClass` 过滤（CSV 已有 `ResolutionClass` 列）、不再收窄根目录、`-Status` 白名单改为当前状态集；
+2. Benchmark：runId/输出名加 GUID、放开 10-bit SDR、补隔行拒绝/色彩范围/passthrough/输出校验/解码复核、CSV 增加分辨率类别与位深、FPS 改用 progress 帧数。
+
+建议先做 B 的 1（Search-Logs 三处是用户天天用的检索入口，且 CSV 已有字段），再视需要补 Benchmark；文档侧同步按 A 校准无法立刻实现的部分。
+
+### 四、处理结果（V3.8.2）
+
+| 编号 | 处理方式 | 说明 |
+|---|---|---|
+| P1-1 | 已修代码 | Search-Logs 新增 `-ResolutionClass`，Report 读 CSV 列、Event 读 JSONL 字段 |
+| P1-2 | 已修代码 | 不再收窄根目录，实测根级 + 嵌套两批次检索 2/2 |
+| P1-3 | 已修代码 | Status 白名单更新为当前 13 个状态 + 旧状态兼容 |
+| P1-4 | 文档回写 | Benchmark 仍未加 GUID，CHANGELOG/CODE-REVIEW 已标注 |
+| P1-5 | 文档回写 | README §2 改为「仅接受 SDR 8-bit 4:2:0」 |
+| P1-6 | 文档回写 | CHANGELOG V3.6 该句已标注 Benchmark 侧未实现 |
+| P2-7 | 文档回写 | README 基准报告字段改为实际列表 |
+| P2-8 | 文档回写 | 标注 Benchmark 仍用平均帧率推算 |
+| P2-9 | 已修文档 | README 日志示例补 `-{8位GUID}` |
+| P2-10 | 已修文档 | README §4 补默认 `encoded` 输出目录 |
+| P2-11 | 已修文档 | profiles.json `code_review.version` → 3.8.2 |
+| P3-12 | 已修代码 | Test-Environment 将 HDR 与 BT.2020 unknown 拆成两条提示 |
+
+另：`-FailuresOnly` 已与主脚本失败口径统一（含 stale/untracked/invalid 既有输出），CSV 行级别同步标为 ERROR；`VERSION.txt`、`CHANGELOG`、`CODE-REVIEW`、`CONSISTENCY-AUDIT` 均已同步到 3.8.2。编码参数、输出流结构与 sidecar `kitVersion=3.8` 未变，不需要重压已验证输出。

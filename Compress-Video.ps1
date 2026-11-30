@@ -2,7 +2,7 @@
 # Windows PowerShell 5.1 is not supported. Verified on 5.1: native stderr redirection
 # (2> / 2>>) under $ErrorActionPreference='Stop' turns any FFmpeg/FFprobe stderr line into
 # a terminating RemoteException and leaves the target log empty, which breaks ffprobe,
-# decode verification and the benchmark. See CODE-REVIEW.md.
+# decode verification and the benchmark. See docs/REVIEW-HISTORY.md (V3.8.3).
 
 
 [CmdletBinding()]

@@ -13,7 +13,7 @@ Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比�
 Search-Logs.ps1           日志查询：读 JSONL 事件与 CSV，按状态/事件名/文件过滤
 profiles.json             参数参考（CRF/AQ/psy 的说明性副本，运行时以脚本内 $script:Profiles 为准）
 Test-*.ps1                6 个集成/回归测试，见 §7
-docs/                     方案与代码地图（本文）
+docs/                     方案、代码地图与审查记录（PROJECT-PLAN / CODE-MAP / REVIEW-HISTORY）
 ```
 
 调用关系是单向的：

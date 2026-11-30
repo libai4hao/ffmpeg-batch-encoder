@@ -23,7 +23,7 @@
 - `docs/CODE-MAP.md`：代码地图——分区表、单文件流水线、数据结构、状态枚举、参数落点、测试地图与改动触点
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `CHANGELOG.md`：版本变更记录
-- `CODE-REVIEW.md`：本轮代码审查、修复项、已知限制和实机验证清单
+- `docs/REVIEW-HISTORY.md`：审查记录合并版——V3.8 到 V3.9.0 的每轮发现、处理与仍然开放的已知限制
 
 ## 1. 自动分辨率识别与默认编码标准
 
@@ -436,7 +436,7 @@ D:\Encoded\Movies\
 
 ## 已知限制（V3.9）
 
-- **Windows PowerShell 5.1 不支持**：已实测 `2>`/`2>>` 在 `Stop` 下会把 FFmpeg/FFprobe 的 stderr 变成终止性异常并留下空日志，因此所有核心脚本加 `#Requires -Version 7.0`。如确实需要 5.1，必须先把所有原生命令改成 `ProcessStartInfo` 捕获（见 CODE-REVIEW）。
+- **Windows PowerShell 5.1 不支持**：已实测 `2>`/`2>>` 在 `Stop` 下会把 FFmpeg/FFprobe 的 stderr 变成终止性异常并留下空日志，因此所有核心脚本加 `#Requires -Version 7.0`。如确实需要 5.1，必须先把所有原生命令改成 `ProcessStartInfo` 捕获（见 `docs/REVIEW-HISTORY.md` 的 V3.8.3 一节）。
 - **看门狗与解码验证是两个独立超时**：`-StallTimeoutSeconds`（默认 600）只覆盖编码阶段的 stdout 静默；`-VerifyTimeoutSeconds`（V3.9，默认 0=关闭）覆盖新输出发布前的完整解码，超时按 `FAILED` 记事件 `decode-verify-timeout` 且不提交输出；`-VerifyExistingDecode` 时既有输出的复核同样受它约束（事件 `existing-decode-verify-timeout`）。**ffprobe 探测仍无超时**，`+faststart` 重写大文件期间的静默仍需靠 `-StallTimeoutSeconds` 覆盖。
 - **隔行检测只看 `field_order`**：tt/bb/tb/bt 直接跳过；unknown 按逐行处理并告警，不做 idet 深度探测，标错场序的素材仍可能压出梳状条纹。
 - **gamma22/gamma28 的 transfer 会丢失**：libx265 不接受这两个名称，输出 VUI 标记为 unknown（日志告警），其余像素/色域参数照常保留。
