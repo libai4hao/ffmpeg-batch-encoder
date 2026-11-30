@@ -1,0 +1,1062 @@
+﻿#Requires -Version 7.0
+# Windows PowerShell 5.1 is not supported (same reason as Compress-Video.ps1: native stderr
+# redirection under $ErrorActionPreference='Stop' is fatal on 5.1). See docs/REVIEW-HISTORY.md V3.8.3.
+
+<#
+.SYNOPSIS
+    图片批量压缩（Phase 1：单图 / 单目录 / 多目录跑通，不含续跑与 manifest）。
+
+.DESCRIPTION
+    与 Compress-Video.ps1 是两条独立流水线：共享日志与状态命名等约定，不共享编码逻辑。
+    本文件是 Phase 1 的实现（见 docs/IMAGE-COMPRESSION-PROJECT-PLAN.md §13）：
+    参数校验 → 扫描 → 输出映射 → 全批次碰撞预检 → 格式/动画拒绝 → 多段 vips 调用 → 发布。
+
+    Phase 2 才做：manifest、五态续跑、源指纹复用、完整解码验证、CSV/summary、Search-Logs 集成。
+    因此本版本对"已存在的输出"只有一个简单判断（SKIPPED_EXISTS / -Overwrite），
+    不要把它当成"已验证可复用"。
+
+    引擎契约（Phase 0 实测，见 docs/IMAGE-FORMAT-POLICY.md）：
+      - jpegsave 对四通道输入静默丢 alpha → 目标为 JPEG 且有 alpha 时必须先 flatten；
+      - APNG 在 libvips 里不可见（n-pages 缺失、转存丢帧）→ 自己扫 acTL；
+      - --vips-fatal 的失败退出码是 0xC0000409，不是 1 → 只判"非 0"；
+      - vips copy 不接受 --keep，保存器选项走 --option 形式或输出名后缀。
+
+.PARAMETER InputPath
+    一个或多个输入：文件或目录。多输入时输出按 <OutputPath>\<根标签>\<相对路径> 镜像。
+
+.PARAMETER OutputPath
+    输出根目录。省略时为输入根的兄弟目录 encoded-images。
+
+.PARAMETER Profile
+    photo（有损，适合照片）或 graphics（PNG/WebP 无损、JPEG 直通）。
+
+.PARAMETER TargetFormat
+    Source 保持源格式；JPEG/PNG/WebP 显式转换（转换豁免"不变大才发布"的体积门槛）。
+
+.PARAMETER Quality
+    覆盖 profile 里的质量参数（JPEG/WebP 的 Q，0=用 profile 默认）。
+
+.PARAMETER MaxLongEdge
+    长边上限像素；0=不缩放。只缩不放。
+
+.PARAMETER AlphaBackground
+    目标为 JPEG 时合成透明区用的底色，形如 "255 255 255"。源含 alpha 且转 JPEG 时必须显式给出。
+
+.PARAMETER InputName
+    多输入时的根标签，顺序与 InputPath 对应；省略则取目录叶名/文件基名。
+
+.EXAMPLE
+    .\Compress-Image.ps1 -InputPath "D:\photos\2026" -OutputPath "D:\photos-encoded" -Profile photo
+
+.EXAMPLE
+    .\Compress-Image.ps1 -InputPath "D:\a","D:\b" -OutputPath "D:\out" -TargetFormat WebP -WhatIf
+#>
+
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true)][string[]]$InputPath,
+    [string]$OutputPath = "",
+    [ValidateSet("photo","graphics")][string]$Profile = "photo",
+    [ValidateSet("Source","JPEG","PNG","WebP")][string]$TargetFormat = "Source",
+    [ValidateRange(0,100)][int]$Quality = 0,
+    [ValidateRange(0,10000)][int]$MaxLongEdge = 0,
+    [string]$AlphaBackground = "",
+    [string[]]$InputName = @(),
+    [switch]$Recursive,
+    [switch]$Overwrite,
+    [switch]$KeepFailedTemp,
+    [switch]$WhatIf,
+    [string]$VipsPath = "",
+    [ValidateRange(1,1800)][int]$FileTimeoutSeconds = 600,
+    [switch]$ExitWithCode
+)
+
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
+
+# Bump when the pixel/quality decisions change. Phase 2 writes this into the manifest so policy
+# changes invalidate only outputs built under the older policy (see plan §8.1).
+$script:ImagePolicyVersion = "1"
+$script:StatusChoices = @(
+    "SUCCESS",
+    "SKIPPED_EXISTS",
+    "SKIPPED_UNSUPPORTED_FORMAT",
+    "SKIPPED_ANIMATED_OR_MULTIPAGE",
+    "SKIPPED_FORMAT_MISMATCH",
+    "SKIPPED_POLICY_PASSTHROUGH",
+    "SKIPPED_NOT_SMALLER",
+    "FAILED"
+)
+
+# Extensions we will look at. Everything here that we cannot handle gets an explicit
+# SKIPPED_* status instead of being silently ignored: "not listed" and "not supported" are
+# different answers for a user auditing an archive.
+$script:ImageExtensions = @(
+    ".jpg",".jpeg",".jpe",".jfif",".png",".webp",".gif",".tif",".tiff",
+    ".bmp",".heic",".heif",".avif",".jxl",".tga",".psd",".svg",".pdf",".dng"
+)
+$script:SupportedSourceFormats = @("JPEG","PNG","WebP")
+
+function Normalize-FullPath([string]$Path) {
+    $full = [IO.Path]::GetFullPath($Path)
+    $rootPath = [IO.Path]::GetPathRoot($full)
+    if ($full.Length -gt $rootPath.Length) { return $full.TrimEnd('\','/') }
+    return $rootPath
+}
+
+function Format-Clock([double]$Seconds) {
+    if ($Seconds -lt 0 -or [double]::IsNaN($Seconds) -or [double]::IsInfinity($Seconds)) { return "--:--:--" }
+    $time = [TimeSpan]::FromSeconds($Seconds)
+    return ("{0:D2}:{1:D2}:{2:D2}" -f [int][math]::Floor($time.TotalHours),$time.Minutes,$time.Seconds)
+}
+
+function Format-ByteSize([double]$Bytes) {
+    if ($Bytes -lt 0) { return "-$((Format-ByteSize ([math]::Abs($Bytes))))" }
+    if ($Bytes -ge 1GB) { return ("{0:N2} GB" -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ("{0:N2} MB" -f ($Bytes / 1MB)) }
+    if ($Bytes -ge 1KB) { return ("{0:N2} KB" -f ($Bytes / 1KB)) }
+    return ("{0:N0} B" -f $Bytes)
+}
+
+function Get-StringSha256([string]$Text) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)))).Replace("-","")
+    } finally { $sha.Dispose() }
+}
+
+function Get-ObjectField($Object, [string]$Name, $Default = $null) {
+    if ($null -eq $Object) { return $Default }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -ne $property) { return $property.Value }
+    return $Default
+}
+
+# ---------------------------------------------------------------------------
+# 引擎发现：显式 -VipsPath → VIPS_HOME → PATH。两个工具必须同目录。
+# ---------------------------------------------------------------------------
+function Resolve-VipsTools([string]$ExplicitPath) {
+    $candidate = $null
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        if (Test-Path -LiteralPath $ExplicitPath -PathType Container) {
+            $candidate = Join-Path $ExplicitPath "vips.exe"
+        } else {
+            $candidate = $ExplicitPath
+        }
+    } elseif ($env:VIPS_HOME) {
+        $candidate = Join-Path $env:VIPS_HOME "bin\vips.exe"
+        if (-not (Test-Path -LiteralPath $candidate)) { $candidate = Join-Path $env:VIPS_HOME "vips.exe" }
+    } else {
+        $command = Get-Command vips.exe -ErrorAction SilentlyContinue
+        if ($command) { $candidate = $command.Source }
+    }
+    if (-not $candidate -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+        throw "找不到 vips.exe。请用 -VipsPath 指定 vips.exe 或其所在目录；解压路径与版本要求见 docs/IMAGE-FORMAT-POLICY.md §2。"
+    }
+    $vips = (Resolve-Path -LiteralPath $candidate).ProviderPath
+    $toolDir = Split-Path -Parent $vips
+    $header = Join-Path $toolDir "vipsheader.exe"
+    if (-not (Test-Path -LiteralPath $header -PathType Leaf)) {
+        throw "vipsheader.exe 必须与 vips.exe 同目录，未在 $toolDir 找到。不允许跨目录拼凑两个版本。"
+    }
+    return [pscustomobject]@{ Vips = $vips; Header = (Resolve-Path -LiteralPath $header).ProviderPath; Dir = $toolDir }
+}
+
+# ---------------------------------------------------------------------------
+# 参数校验（在扫描之前失败，避免跑到一半才发现策略不成立）
+# ---------------------------------------------------------------------------
+if ([string]::IsNullOrWhiteSpace($AlphaBackground)) {
+    if ($TargetFormat -eq "JPEG") {
+        throw "目标为 JPEG 时必须显式给出 -AlphaBackground（如 ""255 255 255""）：有透明区的源会被合成到这个底色上，默认白底/黑底属于隐性决策，工具不替用户决定。"
+    }
+} elseif ($AlphaBackground -notmatch '^\s*\d{1,3}\s+\d{1,3}\s+\d{1,3}\s*$') {
+    throw "-AlphaBackground 需要三个 0-255 的整数，例如 ""255 255 255""（当前：$AlphaBackground）。"
+} else {
+    foreach ($component in ($AlphaBackground.Trim() -split '\s+')) {
+        if ([int]$component -gt 255) { throw "-AlphaBackground 的分量必须 ≤255（当前：$AlphaBackground）。" }
+    }
+}
+
+$script:Tools = Resolve-VipsTools $VipsPath
+$script:Vips = $script:Tools.Vips
+$script:VipsHeader = $script:Tools.Header
+$script:VipsVersion = (@(& $script:Vips --version 2>&1) -join " ").Trim()
+$script:HeaderVersion = (@(& $script:VipsHeader --version 2>&1) -join " ").Trim()
+if (-not [string]::IsNullOrWhiteSpace($script:VipsVersion) -and $script:VipsVersion -ne $script:HeaderVersion) {
+    throw "vips 与 vipsheader 版本不一致（$($script:VipsVersion) / $($script:HeaderVersion)），拒绝混用。"
+}
+
+# image-profiles.json 是唯一运行时真值（与视频侧 profiles.json 的"说明副本"性质不同）。
+$script:ProfilesPath = Join-Path $PSScriptRoot "image-profiles.json"
+if (-not (Test-Path -LiteralPath $script:ProfilesPath -PathType Leaf)) {
+    throw "缺少 image-profiles.json（应与本脚本同目录）：$script:ProfilesPath"
+}
+$profileDocument = (Get-Content -LiteralPath $script:ProfilesPath -Raw -Encoding UTF8) | ConvertFrom-Json
+$profileTable = Get-ObjectField $profileDocument "profiles" $null
+if ($null -eq $profileTable) { throw "image-profiles.json 缺少 profiles 节点。" }
+if ($null -eq $profileTable.PSObject.Properties[$Profile]) {
+    throw "image-profiles.json 里没有 profile '$Profile'；现有：$((@($profileTable.PSObject.Properties.Name)) -join ', ')"
+}
+$script:ActiveProfile = $profileTable.$Profile
+$documentPolicy = [string](Get-ObjectField $profileDocument "policyVersion" "")
+if (-not [string]::IsNullOrWhiteSpace($documentPolicy)) { $script:ImagePolicyVersion = $documentPolicy }
+
+# ---------------------------------------------------------------------------
+# 输出根与日志
+# ---------------------------------------------------------------------------
+$script:InputSpecs = New-Object System.Collections.Generic.List[object]
+foreach ($entry in $InputPath) {
+    if (-not (Test-Path -LiteralPath $entry)) { throw "输入路径不存在：$entry" }
+    $resolved = (Resolve-Path -LiteralPath $entry).ProviderPath
+    $isDirectory = Test-Path -LiteralPath $resolved -PathType Container
+    $script:InputSpecs.Add([pscustomobject]@{
+        Spec = $entry
+        Path = Normalize-FullPath $resolved
+        IsDirectory = $isDirectory
+        Leaf = if ($isDirectory) { Split-Path -Leaf (Normalize-FullPath $resolved) } else { [IO.Path]::GetFileNameWithoutExtension($resolved) }
+    })
+}
+if ($InputName.Count -gt 0 -and $InputName.Count -ne $script:InputSpecs.Count) {
+    throw "-InputName 的数量（$($InputName.Count)）必须与 -InputPath 的数量（$($script:InputSpecs.Count)）一致。"
+}
+
+if ([string]::IsNullOrWhiteSpace($OutputPath)) {
+    $firstRoot = if ($script:InputSpecs[0].IsDirectory) { $script:InputSpecs[0].Path } else { Split-Path -Parent $script:InputSpecs[0].Path }
+    $drive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($firstRoot))
+    if ($firstRoot.Equals($drive.TrimEnd('\','/'), [StringComparison]::OrdinalIgnoreCase) -or $firstRoot.Equals($drive, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "输入根是磁盘根目录时必须显式指定 -OutputPath。"
+    }
+    $OutputPath = Join-Path (Split-Path -Parent $firstRoot) "encoded-images"
+}
+[void][IO.Directory]::CreateDirectory($OutputPath)
+$script:OutputRoot = Normalize-FullPath (Resolve-Path -LiteralPath $OutputPath).ProviderPath
+$outputPrefix = $script:OutputRoot + [IO.Path]::DirectorySeparatorChar
+
+foreach ($spec in $script:InputSpecs) {
+    $inputRootForCheck = if ($spec.IsDirectory) { $spec.Path } else { Normalize-FullPath (Split-Path -Parent $spec.Path) }
+    $inputPrefixForCheck = $inputRootForCheck + [IO.Path]::DirectorySeparatorChar
+    if ($script:OutputRoot.Equals($inputRootForCheck, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "输出目录不能与输入根相同：$($script:OutputRoot)"
+    }
+    if ($inputPrefixForCheck.StartsWith($outputPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "输出目录不能是输入目录的父目录，否则下一轮会把输出当输入：$($script:OutputRoot)"
+    }
+    if ($outputPrefix.StartsWith($inputPrefixForCheck, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "输出目录不能位于输入目录之内，否则扫描会把自己的产物当输入：$($script:OutputRoot)"
+    }
+}
+
+$logDir = Join-Path $script:OutputRoot "_logs"
+[void][IO.Directory]::CreateDirectory($logDir)
+$script:RunId = (Get-Date -Format "yyyyMMdd-HHmmss-fff") + "-" + ([guid]::NewGuid().ToString("N").Substring(0,8))
+$script:RunStarted = Get-Date
+$script:LogFile = Join-Path $logDir ("batch-image-" + $script:RunId + ".log")
+$script:EventsFile = Join-Path $logDir ("events-image-" + $script:RunId + ".jsonl")
+$script:VipsLogDir = Join-Path $logDir ("vips-" + $script:RunId)
+[void][IO.Directory]::CreateDirectory($script:VipsLogDir)
+$script:Rows = New-Object System.Collections.Generic.List[object]
+
+function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "log", [hashtable]$Data = $null) {
+    $now = Get-Date
+    $line = "{0} [{1}] {2}" -f $now.ToString("yyyy-MM-dd HH:mm:ss.fff"), $Level, $Message
+    Write-Host $line
+    Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8
+    $record = [ordered]@{
+        timestamp = $now.ToString("o")
+        runId = $script:RunId
+        level = $Level
+        event = $Event
+        message = $Message
+        profile = $Profile
+        targetFormat = $TargetFormat
+        imagePolicyVersion = $script:ImagePolicyVersion
+    }
+    if ($Data) { foreach ($key in $Data.Keys) { $record[$key] = $Data[$key] } }
+    Add-Content -LiteralPath $script:EventsFile -Value ($record | ConvertTo-Json -Compress -Depth 8) -Encoding UTF8
+}
+
+# ---------------------------------------------------------------------------
+# 原生调用：ArgumentList + 双流捕获 + 进程树超时终止。
+# 不走 PowerShell 的 2>：输出目录里带 [ ] 时会被当通配符（视频侧踩过，见 REVIEW-HISTORY V3.8.5）。
+# ---------------------------------------------------------------------------
+function Invoke-VipsNative([string[]]$Arguments, [string]$LogPath, [int]$TimeoutSeconds = 0) {
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $script:Vips
+    foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add([string]$argument) }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch {}
+    try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch {}
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $psi
+    $timedOut = $false
+    try {
+        if (-not $process.Start()) { throw "无法启动进程：$script:Vips" }
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        if ($TimeoutSeconds -gt 0) {
+            if (-not $process.WaitForExit([int]($TimeoutSeconds * 1000))) {
+                $timedOut = $true
+                try { $process.Kill($true) } catch { try { $process.Kill() } catch {} }
+                [void]$process.WaitForExit(10000)
+            }
+        }
+        if (-not $process.HasExited) { $process.WaitForExit() }
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
+            $header = "`n--- vips " + ($Arguments -join " ") + "`n"
+            Add-Content -LiteralPath $LogPath -Value $header -Encoding UTF8
+            if (-not [string]::IsNullOrEmpty($stdout)) { Add-Content -LiteralPath $LogPath -Value $stdout -Encoding UTF8 }
+            if (-not [string]::IsNullOrEmpty($stderr)) { Add-Content -LiteralPath $LogPath -Value $stderr -Encoding UTF8 }
+        }
+        return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $stdout; Error = $stderr; TimedOut = $timedOut }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Invoke-VipsHeader([string[]]$Arguments, [int]$TimeoutSeconds = 60) {
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $script:VipsHeader
+    foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add([string]$argument) }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch {}
+    try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch {}
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $psi
+    $timedOut = $false
+    try {
+        if (-not $process.Start()) { throw "无法启动进程：$script:VipsHeader" }
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        if ($TimeoutSeconds -gt 0) {
+            if (-not $process.WaitForExit([int]($TimeoutSeconds * 1000))) {
+                $timedOut = $true
+                try { $process.Kill($true) } catch { try { $process.Kill() } catch {} }
+                [void]$process.WaitForExit(10000)
+            }
+        }
+        if (-not $process.HasExited) { $process.WaitForExit() }
+        return [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            Output = $stdoutTask.GetAwaiter().GetResult()
+            Error = $stderrTask.GetAwaiter().GetResult()
+            TimedOut = $timedOut
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 格式识别：只认魔数，扩展名只用于初筛（plan §4.1 "扩展名与内容不一致 → SKIPPED_FORMAT_MISMATCH"）
+# ---------------------------------------------------------------------------
+function Get-MagicFormat([string]$Path) {
+    $stream = $null
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        $buffer = New-Object byte[] 32
+        $read = $stream.Read($buffer, 0, $buffer.Length)
+        if ($read -lt 12) { return "UNKNOWN" }
+        if ($buffer[0] -eq 0xFF -and $buffer[1] -eq 0xD8 -and $buffer[2] -eq 0xFF) { return "JPEG" }
+        if ($buffer[0] -eq 0x89 -and $buffer[1] -eq 0x50 -and $buffer[2] -eq 0x4E -and $buffer[3] -eq 0x47) { return "PNG" }
+        if ($buffer[0] -eq 0x47 -and $buffer[1] -eq 0x49 -and $buffer[2] -eq 0x46) { return "GIF" }
+        if ($buffer[0] -eq 0x42 -and $buffer[1] -eq 0x4D) { return "BMP" }
+        if (($buffer[0] -eq 0x49 -and $buffer[1] -eq 0x49 -and $buffer[2] -eq 0x2A) -or ($buffer[0] -eq 0x4D -and $buffer[1] -eq 0x4D -and $buffer[3] -eq 0x2A)) { return "TIFF" }
+        if ($buffer[0] -eq 0x52 -and $buffer[1] -eq 0x49 -and $buffer[2] -eq 0x46 -and $buffer[3] -eq 0x46 -and
+            $buffer[8] -eq 0x57 -and $buffer[9] -eq 0x45 -and $buffer[10] -eq 0x42 -and $buffer[11] -eq 0x50) { return "WebP" }
+        if ($buffer[0] -eq 0xFF -and $buffer[1] -eq 0x0A) { return "JXL" }
+        # ISO-BMFF: 4 字节长度 + 'ftyp' + brand
+        if ($buffer[4] -eq 0x66 -and $buffer[5] -eq 0x74 -and $buffer[6] -eq 0x79 -and $buffer[7] -eq 0x70) {
+            $brand = [Text.Encoding]::ASCII.GetString($buffer, 8, 4)
+            if ($brand -in @("avif","avis")) { return "AVIF" }
+            if ($brand -in @("heic","heix","hevc","mif1","msf1")) { return "HEIC" }
+            return "ISOBMFF"
+        }
+        if ($buffer[0] -eq 0x25 -and $buffer[1] -eq 0x50 -and $buffer[2] -eq 0x44 -and $buffer[3] -eq 0x46) { return "PDF" }
+        return "UNKNOWN"
+    } catch {
+        return "UNKNOWN"
+    } finally {
+        if ($stream) { $stream.Dispose() }
+    }
+}
+
+function Test-PngHasAnimationControl([string]$Path) {
+    # APNG 的 acTL 出现在第一个 IDAT 之前；8 KB 足够覆盖任何正常 PNG 的头部块。
+    # libvips 8.18.8 完全看不到这个块（n-pages 缺失、转存丢帧），只能自己扫。
+    $stream = $null
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        $length = [int][math]::Min(8192, $stream.Length)
+        $buffer = New-Object byte[] $length
+        [void]$stream.Read($buffer, 0, $length)
+        $text = [Text.Encoding]::GetEncoding(28591).GetString($buffer)
+        return $text.Contains("acTL")
+    } catch {
+        return $false
+    } finally {
+        if ($stream) { $stream.Dispose() }
+    }
+}
+
+function Convert-EnumToken([string]$Value) {
+    if ($Value -match 'VIPS_[A-Z_]+_([A-Za-z0-9]+)\s*\)') { return $Matches[1].ToLowerInvariant() }
+    return $Value.Trim().ToLowerInvariant()
+}
+
+function Get-AlphaFromHeader([string]$Interpretation, [int]$Bands) {
+    # libvips 的惯例：alpha 不是一个标签，而是"多出来的 band"。
+    # 基础 band 数由色彩解释决定：cmyk=4，单色=1，其余 RGB 类=3。
+    $base = 3
+    switch ($Interpretation) {
+        "cmyk" { $base = 4 }
+        "cmykq" { $base = 4 }
+        "b-w" { $base = 1 }
+        "grey16" { $base = 1 }
+        "srgb" { $base = 3 }
+        "rgb16" { $base = 3 }
+        "scrgb" { $base = 3 }
+        "multiband" { $base = $Bands }
+        default { $base = $Bands }
+    }
+    return ($Bands -gt $base)
+}
+
+function Get-ImageProbe([string]$Path) {
+    # 一次 vipsheader -a 拿到全部字段：逐字段 -f 要 6-7 次进程启动（28.6 ms/次），
+    # 上千张小图会白花两分钟。-a 对二进制字段只输出"N bytes of binary data"，
+    # 不会把 ICC/EXIF 的几 MB 内容倒进 PowerShell 字符串（这一点已实测）。
+    $result = Invoke-VipsHeader @("-a", $Path) 60
+    if ($result.TimedOut) {
+        return [pscustomobject]@{ Ok = $false; Error = "vipsheader 超时"; Path = $Path }
+    }
+    if ($result.ExitCode -ne 0) {
+        return [pscustomobject]@{ Ok = $false; Error = (($result.Error -split "`n" | Where-Object { $_ -match '\S' } | Select-Object -First 3) -join " ").Trim(); Path = $Path }
+    }
+    $fields = @{}
+    foreach ($line in ($result.Output -split "`r?`n")) {
+        if ($line -match '^([A-Za-z0-9_\-]+):\s?(.*)$') {
+            $key = $Matches[1]
+            $value = $Matches[2]
+            if (-not $fields.ContainsKey($key)) { $fields[$key] = $value }
+        }
+    }
+    if (-not $fields.ContainsKey("width") -or -not $fields.ContainsKey("height")) {
+        return [pscustomobject]@{ Ok = $false; Error = "vipsheader 未返回宽高"; Path = $Path }
+    }
+    $bands = 0
+    [void][int]::TryParse([string]$fields["bands"], [ref]$bands)
+    $interpretation = Convert-EnumToken ([string]$fields["interpretation"])
+    # 注意命名：这是"每样本的位深类型"（uchar/ushort/float），不是容器格式（JPEG/PNG）。
+    # 早期版本把它叫 Format 并与目标格式比较，导致所有文件都被判"类型不符"。
+    $bandFormat = Convert-EnumToken ([string]$fields["format"])
+    $orientation = 1
+    if ($fields.ContainsKey("orientation")) { [void][int]::TryParse([string]$fields["orientation"], [ref]$orientation) }
+    $pages = 1
+    if ($fields.ContainsKey("n-pages")) {
+        $parsedPages = 0
+        if ([int]::TryParse([string]$fields["n-pages"], [ref]$parsedPages)) { $pages = $parsedPages }
+    }
+    return [pscustomobject]@{
+        Ok = $true
+        Path = $Path
+        Width = [int]$fields["width"]
+        Height = [int]$fields["height"]
+        Bands = $bands
+        BandFormat = $bandFormat
+        Interpretation = $interpretation
+        Orientation = $orientation
+        Pages = $pages
+        Loader = [string]$fields["vips-loader"]
+        HasIcc = $fields.ContainsKey("icc-profile-data")
+        HasAlpha = (Get-AlphaFromHeader $interpretation $bands)
+        Error = ""
+    }
+}
+
+function Get-LongEdge([int]$Width, [int]$Height) {
+    if ($Width -ge $Height) { return $Width }
+    return $Height
+}
+
+# ---------------------------------------------------------------------------
+# 输出映射与碰撞预检：Get-ImageOutputTarget 是唯一推导入口。
+# ---------------------------------------------------------------------------
+function Get-ImageTargetFormat([string]$SourceFormat, [string]$Requested) {
+    if ($Requested -eq "Source") { return $SourceFormat }
+    return $Requested
+}
+
+function Get-OutputExtension([string]$ImageFormat) {
+    switch ($ImageFormat) {
+        "JPEG" { return ".jpg" }
+        "PNG" { return ".png" }
+        "WebP" { return ".webp" }
+        default { return "" }
+    }
+}
+
+function Get-ImageOutputTarget([object]$Item) {
+    $base = [IO.Path]::GetFileNameWithoutExtension($Item.File.Name)
+    $relativeDir = Split-Path -Parent $Item.RelativePath
+    $destDir = if ([string]::IsNullOrWhiteSpace($relativeDir)) {
+        Join-Path $script:OutputRoot $Item.Label
+    } else {
+        Join-Path (Join-Path $script:OutputRoot $Item.Label) $relativeDir
+    }
+    $extension = Get-OutputExtension $Item.TargetFormat
+    $dest = Join-Path $destDir ($base + $extension)
+    return [pscustomobject]@{
+        Base = $base
+        DestDir = $destDir
+        Dest = $dest
+        Partial = ($dest + ".partial" + $extension)
+        TempPrefix = ($dest + ".partial")
+    }
+}
+
+function Assert-NoOutputCollision([object[]]$Items) {
+    $seen = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $collisions = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $Items) {
+        if ($null -eq $item) { continue }
+        $target = Get-ImageOutputTarget $item
+        $key = [IO.Path]::GetFullPath($target.Dest)
+        $first = $null
+        if ($seen.TryGetValue($key, [ref]$first)) {
+            $collisions.Add([pscustomobject]@{ Output = $target.Dest; First = $first.File.FullName; Second = $item.File.FullName })
+        } else {
+            $seen[$key] = $item
+        }
+    }
+    if ($collisions.Count -eq 0) { return }
+    foreach ($collision in $collisions) {
+        Write-Log "输出路径冲突：$($collision.First) 与 $($collision.Second) 都会写到 $($collision.Output)" "ERROR" "output-path-collision" @{ output=$collision.Output; firstSource=$collision.First; secondSource=$collision.Second }
+    }
+    $details = ($collisions | Select-Object -First 10 | ForEach-Object { "$($_.First) / $($_.Second) -> $($_.Output)" }) -join "；"
+    throw "发现 $($collisions.Count) 组输出路径冲突，批次在任何编码前终止（不自动改名，-Overwrite 也不放行）：$details"
+}
+
+# ---------------------------------------------------------------------------
+# 扫描
+# ---------------------------------------------------------------------------
+$useLabel = $script:InputSpecs.Count -gt 1
+$labelSeen = @{}
+$items = New-Object System.Collections.Generic.List[object]
+foreach ($index in 0..($script:InputSpecs.Count - 1)) {
+    $spec = $script:InputSpecs[$index]
+    $label = if ($InputName.Count -gt 0) { $InputName[$index] } else { $spec.Leaf }
+    if ([string]::IsNullOrWhiteSpace($label)) { throw "无法为输入推导根标签：$($spec.Path)；请用 -InputName 指定。" }
+    if ($useLabel) {
+        $labelKey = $label.ToLowerInvariant()
+        if ($labelSeen.ContainsKey($labelKey)) {
+            throw "输入根标签重复：'$label'（$($labelSeen[$labelKey]) 与 $($spec.Path)）。多输入必须有唯一标签，请用 -InputName 指定，工具不会自动去重覆盖。"
+        }
+        $labelSeen[$labelKey] = $spec.Path
+        $itemLabel = $label
+    } else {
+        $itemLabel = ""
+    }
+
+    $files = @()
+    if ($spec.IsDirectory) {
+        $files = @(Get-ChildItem -LiteralPath $spec.Path -File -Recurse:$Recursive -ErrorAction Stop |
+            Where-Object { $script:ImageExtensions -contains $_.Extension.ToLowerInvariant() })
+        foreach ($file in $files) {
+            $relative = $file.FullName.Substring($spec.Path.Length).TrimStart('\','/')
+            $items.Add([pscustomobject]@{
+                File = $file
+                RelativePath = $relative
+                Label = $itemLabel
+                RootPath = $spec.Path
+            })
+        }
+    } else {
+        $fileInfo = Get-Item -LiteralPath $spec.Path
+        $items.Add([pscustomobject]@{
+            File = $fileInfo
+            RelativePath = $fileInfo.Name
+            Label = $itemLabel
+            RootPath = (Split-Path -Parent $spec.Path)
+        })
+    }
+}
+
+# 扫描过滤：_logs、中断残留的 partial 产物都要跳过，否则下一轮会把它们当输入。
+$items = @($items | Where-Object {
+    $relative = $_.RelativePath
+    if ($relative -match '(^|[\\/])_logs([\\/]|$)') { return $false }
+    if ($_.File.Name -match '\.partial\.') { return $false }
+    if ($_.File.Name -match '\.image-batch\.json$') { return $false }
+    return $true
+})
+
+if ($items.Count -eq 0) {
+    Write-Log "没有找到可处理的图片文件（扩展名白名单见脚本头部）。" "WARN" "batch-empty" @{ input = ($InputPath -join '; ') }
+    Write-Host "没有找到可处理的图片文件。"
+    $global:ImageBatchExitCode = 2
+    if ($ExitWithCode) { exit $global:ImageBatchExitCode }
+    return
+}
+
+# ---------------------------------------------------------------------------
+# 预检：探测 + 门禁（不做任何编码）
+# ---------------------------------------------------------------------------
+Write-Log "批次开始 | 输入=$($InputPath -join '; ') 输出=$($script:OutputRoot) profile=$Profile 目标格式=$TargetFormat 候选=$($items.Count)" "INFO" "batch-start" @{
+    input = ($InputPath -join '; ')
+    output = $script:OutputRoot
+    candidateCount = $items.Count
+    vipsVersion = $script:VipsVersion
+    vipsPath = $script:Vips
+    recursive = [bool]$Recursive
+    overwrite = [bool]$Overwrite
+    maxLongEdge = $MaxLongEdge
+}
+
+$work = New-Object System.Collections.Generic.List[object]
+foreach ($item in $items) {
+    $extension = $item.File.Extension.ToLowerInvariant()
+    $magic = Get-MagicFormat $item.File.FullName
+
+    if ($magic -eq "UNKNOWN") {
+        # 扩展名在图片白名单里但内容不是图片（或已损坏到读不出魔数）
+        $work.Add([pscustomobject]@{ Item = $item; Status = "FAILED"; Reason = "无法识别文件内容（魔数不匹配任何支持格式），可能已损坏"; Probe = $null; TargetFormat = ""; ContainerFormat = "" })
+        continue
+    }
+
+    $expectedByExtension = switch ($extension) {
+        ".jpg" { "JPEG" } ".jpeg" { "JPEG" } ".jpe" { "JPEG" } ".jfif" { "JPEG" }
+        ".png" { "PNG" }
+        ".webp" { "WebP" }
+        ".gif" { "GIF" }
+        ".tif" { "TIFF" } ".tiff" { "TIFF" }
+        ".bmp" { "BMP" }
+        ".heic" { "HEIC" } ".heif" { "HEIC" }
+        ".avif" { "AVIF" }
+        ".jxl" { "JXL" }
+        default { "" }
+    }
+    if (-not [string]::IsNullOrEmpty($expectedByExtension) -and $expectedByExtension -ne $magic) {
+        # HEIC/AVIF 共用 ISO-BMFF 容器，brand 判定允许互换，不算不匹配
+        $containerPair = (@("HEIC","AVIF") -contains $expectedByExtension) -and (@("HEIC","AVIF","ISOBMFF") -contains $magic)
+        if (-not $containerPair) {
+            $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_FORMAT_MISMATCH"; Reason = "扩展名暗示 $expectedByExtension，实际内容是 $magic"; Probe = $null; TargetFormat = ""; ContainerFormat = "" })
+            continue
+        }
+    }
+
+    $probe = Get-ImageProbe $item.File.FullName
+    if (-not $probe.Ok) {
+        $work.Add([pscustomobject]@{ Item = $item; Status = "FAILED"; Reason = "无法读取图片头：$($probe.Error)"; Probe = $null; TargetFormat = ""; ContainerFormat = "" })
+        continue
+    }
+
+    # 动画/多页门禁先于"支持格式"判定：动画 GIF 更应该报"多帧"，而不是笼统的"不支持"。
+    # n-pages 管 GIF / 动画 WebP / 多页 TIFF；APNG 只能自己扫 acTL。
+    if ($probe.Pages -gt 1) {
+        $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_ANIMATED_OR_MULTIPAGE"; Reason = "多帧/多页（n-pages=$($probe.Pages)），首版整体跳过"; Probe = $probe; TargetFormat = ""; ContainerFormat = $magic })
+        continue
+    }
+    if ($magic -eq "PNG" -and (Test-PngHasAnimationControl $item.File.FullName)) {
+        $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_ANIMATED_OR_MULTIPAGE"; Reason = "APNG（含 acTL，libvips 看不到这个块），转存会静默丢帧"; Probe = $probe; TargetFormat = ""; ContainerFormat = $magic })
+        continue
+    }
+
+    if ($script:SupportedSourceFormats -notcontains $magic) {
+        $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_UNSUPPORTED_FORMAT"; Reason = "首版不支持 $magic 输入（见方案 §4.1）"; Probe = $probe; TargetFormat = ""; ContainerFormat = $magic })
+        continue
+    }
+
+    # 变量名不能叫 $targetFormat：PowerShell 变量名大小写不敏感，会直接改写参数 $TargetFormat，
+    # 结果是"第一个文件是 PNG 之后整批都变 PNG"（已踩过）。
+    $resolvedTargetFormat = Get-ImageTargetFormat $magic $TargetFormat
+    $work.Add([pscustomobject]@{ Item = $item; Status = ""; Reason = ""; Probe = $probe; TargetFormat = $resolvedTargetFormat; ContainerFormat = $magic })
+}
+
+# 碰撞预检只针对真正会产出的项，先给每个候选算出目标路径
+$planned = @($work | Where-Object { [string]::IsNullOrEmpty($_.Status) })
+foreach ($entry in $planned) {
+    $entry.Item | Add-Member -NotePropertyName TargetFormat -NotePropertyValue $entry.TargetFormat -Force
+}
+if ($planned.Count -gt 0) { Assert-NoOutputCollision -Items @($planned | ForEach-Object { $_.Item }) }
+
+if ($WhatIf) {
+    Write-Host ""
+    Write-Host "=== 预检清单（-WhatIf，不写任何文件）==="
+    foreach ($entry in $work) {
+        $target = if ([string]::IsNullOrEmpty($entry.Status)) { (Get-ImageOutputTarget $entry.Item).Dest } else { "-" }
+        $state = if ([string]::IsNullOrEmpty($entry.Status)) { "PLANNED" } else { $entry.Status }
+        Write-Host ("{0,-34} {1,-10} {2}" -f $entry.Item.RelativePath, $state, $target)
+        if (-not [string]::IsNullOrEmpty($entry.Reason)) { Write-Host ("    " + $entry.Reason) -ForegroundColor DarkYellow }
+    }
+    $wouldSkip = @($work | Where-Object { -not [string]::IsNullOrEmpty($_.Status) }).Count
+    Write-Host ""
+    Write-Host ("候选 {0} 个：计划处理 {1}，预检已排除 {2}。" -f $work.Count, $planned.Count, $wouldSkip)
+    $global:ImageBatchExitCode = 0
+    if ($ExitWithCode) { exit $global:ImageBatchExitCode }
+    return
+}
+
+# ---------------------------------------------------------------------------
+# 保存参数：profile × 目标格式
+# ---------------------------------------------------------------------------
+function Get-SaveArguments([string]$ImageFormat, [string]$InputPathForSave, [string]$OutputPathForSave, [bool]$HasAlpha) {
+    $profileNode = Get-ObjectField $script:ActiveProfile $ImageFormat.ToLowerInvariant() $null
+    if ($null -eq $profileNode) { throw "image-profiles.json 的 '$Profile' 缺少 '$($ImageFormat.ToLowerInvariant())' 节点。" }
+    $arguments = New-Object System.Collections.Generic.List[string]
+    switch ($ImageFormat) {
+        "JPEG" {
+            $arguments.Add("jpegsave")
+            $arguments.Add($InputPathForSave)
+            $arguments.Add($OutputPathForSave)
+            $quality = if ($Quality -gt 0) { $Quality } else { [int](Get-ObjectField $profileNode "Q" 85) }
+            $arguments.Add("--Q"); $arguments.Add([string]$quality)
+        }
+        "PNG" {
+            $arguments.Add("pngsave")
+            $arguments.Add($InputPathForSave)
+            $arguments.Add($OutputPathForSave)
+            $compression = [int](Get-ObjectField $profileNode "compression" 6)
+            $arguments.Add("--compression"); $arguments.Add([string]$compression)
+        }
+        "WebP" {
+            $arguments.Add("webpsave")
+            $arguments.Add($InputPathForSave)
+            $arguments.Add($OutputPathForSave)
+            $lossless = [bool](Get-ObjectField $profileNode "lossless" $false)
+            if ($lossless) {
+                $arguments.Add("--lossless")
+            } else {
+                $quality = if ($Quality -gt 0) { $Quality } else { [int](Get-ObjectField $profileNode "Q" 82) }
+                $arguments.Add("--Q"); $arguments.Add([string]$quality)
+            }
+            $arguments.Add("--effort"); $arguments.Add([string][int](Get-ObjectField $profileNode "effort" 4))
+            if ([bool](Get-ObjectField $profileNode "exact" $false)) { $arguments.Add("--exact") }
+        }
+        default { throw "不支持的目标格式：$ImageFormat" }
+    }
+    # keep 必须显式：默认值属于实现细节，升级后可能变，而"默认变 none"会静默删掉用户的 ICC。
+    $arguments.Add("--keep"); $arguments.Add("all")
+    return $arguments.ToArray()
+}
+
+function Get-JpegPassthrough([string]$ImageFormat) {
+    if ($ImageFormat -ne "JPEG") { return $false }
+    return [bool](Get-ObjectField (Get-ObjectField $script:ActiveProfile "jpeg" $null) "passthrough" $false)
+}
+
+function New-Row([object]$Item, [string]$Status, [string]$Reason) {
+    return [pscustomobject]@{
+        Source = $Item.File.FullName
+        RelativePath = $Item.RelativePath
+        Status = $Status
+        Reason = $Reason
+        Dest = ""
+        SourceBytes = $Item.File.Length
+        OutputBytes = 0
+        SourceWidth = 0
+        SourceHeight = 0
+        OutputWidth = 0
+        OutputHeight = 0
+        HasAlpha = $false
+        Orientation = 1
+        TargetFormat = ""
+        LargerThanSource = $false
+        ElapsedSeconds = 0.0
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 单文件流水线
+# ---------------------------------------------------------------------------
+function Remove-TempArtifacts([object]$Item, [object]$Target) {
+    foreach ($candidate in @($Target.Partial)) {
+        if (Test-Path -LiteralPath $candidate) { Remove-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue }
+    }
+    $prefix = $Target.TempPrefix
+    $directory = Split-Path -Parent $prefix
+    $leaf = Split-Path -Leaf $prefix
+    if (Test-Path -LiteralPath $directory) {
+        Get-ChildItem -LiteralPath $directory -File -Filter ($leaf + "*.v") -ErrorAction SilentlyContinue |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
+    $item = $Entry.Item
+    $probe = $Entry.Probe
+    $target = Get-ImageOutputTarget $item
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $row = New-Row $item "FAILED" ""
+    $row.SourceWidth = $probe.Width
+    $row.SourceHeight = $probe.Height
+    $row.HasAlpha = $probe.HasAlpha
+    $row.Orientation = $probe.Orientation
+    $row.TargetFormat = $Entry.TargetFormat
+    $fileLog = Join-Path $script:VipsLogDir (($item.RelativePath -replace '[\\/]','_') + ".vips.log")
+    $stages = New-Object System.Collections.Generic.List[string]
+    $status = "FAILED"
+    $reason = ""
+    $dest = $target.Dest
+    $row.Dest = $dest
+
+    try {
+        [void][IO.Directory]::CreateDirectory($target.DestDir)
+
+        # 已存在：Phase 1 不复用、不验证，只有 -Overwrite 才覆盖（Phase 2 才有五态续跑）
+        if ((Test-Path -LiteralPath $dest) -and -not $Overwrite) {
+            $row.Status = "SKIPPED_EXISTS"
+            $row.Reason = "目标已存在；未验证其有效性（Phase 1 无 manifest），如需重压请加 -Overwrite"
+            Write-Log "跳过（目标已存在）：$($item.RelativePath) -> $dest" "WARN" "file-skipped-exists" @{ source=$item.File.FullName; dest=$dest }
+            return $row
+        }
+
+        # graphics + JPEG + 无水印变更 → 直通，不做无意义的重编码
+        $needsRotate = ($probe.Orientation -ne 1)
+        $resize = $null
+        if ($MaxLongEdge -gt 0) {
+            $longEdge = Get-LongEdge $probe.Width $probe.Height
+            if ($longEdge -gt $MaxLongEdge) {
+                $scale = $MaxLongEdge / [double]$longEdge
+                $resize = [pscustomobject]@{
+                    Width = [int][math]::Max(1, [math]::Round($probe.Width * $scale))
+                    Height = [int][math]::Max(1, [math]::Round($probe.Height * $scale))
+                }
+            }
+        }
+        $needsFlatten = ($Entry.TargetFormat -eq "JPEG" -and $probe.HasAlpha)
+
+        if ((Get-JpegPassthrough $Entry.TargetFormat) -and $Entry.ContainerFormat -eq "JPEG" -and -not $needsRotate -and -not $needsFlatten -and $null -eq $resize) {
+            $row.Status = "SKIPPED_POLICY_PASSTHROUGH"
+            $row.Reason = "graphics 档的 JPEG 直通策略：不改像素、不重编码，因此不产出新文件"
+            Write-Log "跳过（JPEG 直通）：$($item.RelativePath)" "INFO" "file-skipped-passthrough" @{ source=$item.File.FullName }
+            return $row
+        }
+
+        $sourceLengthBefore = $item.File.Length
+        $sourceWriteBefore = $item.File.LastWriteTimeUtc.Ticks
+
+        $current = $item.File.FullName
+        $stageIndex = 0
+
+        if ($needsRotate) {
+            $stageIndex++
+            $rotated = "$($target.TempPrefix).$stageIndex.v"
+            $stages.Add($rotated)
+            $result = Invoke-VipsNative @("autorot", $current, $rotated) $fileLog $FileTimeoutSeconds
+            if ($result.TimedOut) { throw "autorot 超时（$FileTimeoutSeconds 秒），已终止进程" }
+            if ($result.ExitCode -ne 0) { throw "autorot 失败（exit=$($result.ExitCode)）：$(($result.Error -split "`n")[0])" }
+            $current = $rotated
+        }
+        if ($needsFlatten) {
+            $stageIndex++
+            $flattened = "$($target.TempPrefix).$stageIndex.v"
+            $stages.Add($flattened)
+            $result = Invoke-VipsNative @("flatten", $current, $flattened, "--background", $AlphaBackground.Trim()) $fileLog $FileTimeoutSeconds
+            if ($result.TimedOut) { throw "flatten 超时（$FileTimeoutSeconds 秒），已终止进程" }
+            if ($result.ExitCode -ne 0) { throw "flatten 失败（exit=$($result.ExitCode)）：$(($result.Error -split "`n")[0])" }
+            $current = $flattened
+        }
+        if ($null -ne $resize) {
+            $stageIndex++
+            $resized = "$($target.TempPrefix).$stageIndex.v"
+            $stages.Add($resized)
+            # 已经 autorot 过，禁止 thumbnail 再按 EXIF 自转一次（--no-rotate）；
+            # size=force 才能保证回读尺寸与这里算的像素完全一致。
+            $result = Invoke-VipsNative @("thumbnail", $current, $resized, [string]$resize.Width, "--height", [string]$resize.Height, "--size", "force", "--no-rotate") $fileLog $FileTimeoutSeconds
+            if ($result.TimedOut) { throw "thumbnail 超时（$FileTimeoutSeconds 秒），已终止进程" }
+            if ($result.ExitCode -ne 0) { throw "thumbnail 失败（exit=$($result.ExitCode)）：$(($result.Error -split "`n")[0])" }
+            $current = $resized
+        }
+
+        $saveArguments = Get-SaveArguments $Entry.TargetFormat $current $target.Partial $probe.HasAlpha
+        $saveResult = Invoke-VipsNative $saveArguments $fileLog $FileTimeoutSeconds
+        if ($saveResult.TimedOut) { throw "保存超时（$FileTimeoutSeconds 秒），已终止进程" }
+        if ($saveResult.ExitCode -ne 0) { throw "保存失败（exit=$($saveResult.ExitCode)）：$(($saveResult.Error -split "`n")[0])" }
+        if (-not (Test-Path -LiteralPath $target.Partial)) { throw "保存命令退出码为 0 但没有产物：$($target.Partial)" }
+
+        # 回读验证：结构（尺寸/页数/格式/alpha）必须与决策一致
+        $verify = Get-ImageProbe $target.Partial
+        if (-not $verify.Ok) { throw "回读产物失败：$($verify.Error)" }
+        if ($verify.Pages -gt 1) { throw "产物变成多页（n-pages=$($verify.Pages)），拒绝发布" }
+        if ($null -ne $resize) {
+            if ($verify.Width -ne $resize.Width -or $verify.Height -ne $resize.Height) {
+                throw "缩放尺寸不符：期望 $($resize.Width)x$($resize.Height)，实际 $($verify.Width)x$($verify.Height)"
+            }
+        } elseif ($verify.Width -ne $probe.Width -or $verify.Height -ne $probe.Height) {
+            # 未要求缩放时尺寸必须与源一致：autorot 会交换宽高，所以这里比较"旋转后应有的尺寸"
+            $expectedWidth = if ($needsRotate) { $probe.Height } else { $probe.Width }
+            $expectedHeight = if ($needsRotate) { $probe.Width } else { $probe.Height }
+            if ($verify.Width -ne $expectedWidth -or $verify.Height -ne $expectedHeight) {
+                throw "尺寸不符：期望 ${expectedWidth}x${expectedHeight}，实际 $($verify.Width)x$($verify.Height)"
+            }
+        }
+        $expectedFormatLower = $Entry.TargetFormat.ToLowerInvariant()
+        # 容器格式与位深分开验证：位深类型（uchar/ushort）和容器（JPEG/PNG）是两个概念，
+        # 早期版本混为一谈，导致每个文件都被判"类型不符"。
+        $partialMagic = Get-MagicFormat $target.Partial
+        if ($partialMagic -ne $Entry.TargetFormat) {
+            throw "产物容器格式不符：期望 $($Entry.TargetFormat)，实际 $partialMagic"
+        }
+        $sameFormat = ($Entry.TargetFormat -eq $Entry.ContainerFormat)
+        if ($sameFormat -and $verify.BandFormat -ne $probe.BandFormat) {
+            # 同格式重压缩不得改位深（16-bit PNG 被降成 8-bit 是不可接受的静默降级）；
+            # 换格式时位深变化是预期行为（例如 16-bit PNG → JPEG 必然是 8-bit）。
+            throw "位深被意外改变：源 $($probe.BandFormat)，产物 $($verify.BandFormat)"
+        }
+        if ($Entry.TargetFormat -in @("PNG","WebP") -and $probe.HasAlpha -and -not $verify.HasAlpha) {
+            throw "alpha 丢失：源有透明区，$($Entry.TargetFormat) 产物没有"
+        }
+        if ($Entry.TargetFormat -eq "JPEG" -and $verify.HasAlpha) {
+            throw "产物仍是四通道：JPEG 不应保留 alpha，说明 flatten 没有生效"
+        }
+
+        $outputLength = (Get-Item -LiteralPath $target.Partial).Length
+        $row.OutputWidth = $verify.Width
+        $row.OutputHeight = $verify.Height
+
+        # 体积规则（方案 §5.5）：同格式重压缩时才要求"不变大"；显式换格式豁免，但要如实记录。
+        $row.LargerThanSource = ($outputLength -gt $sourceLengthBefore)
+        if ($sameFormat -and $outputLength -ge $sourceLengthBefore) {
+            Remove-TempArtifacts $item $target
+            $row.Status = "SKIPPED_NOT_SMALLER"
+            $row.Reason = "同格式重压缩后没有变小（源 $(Format-ByteSize $sourceLengthBefore)，产物 $(Format-ByteSize $outputLength)），不发布"
+            Write-Log "跳过（未变小）：$($item.RelativePath) $(Format-ByteSize $sourceLengthBefore) -> $(Format-ByteSize $outputLength)" "WARN" "file-skipped-not-smaller" @{ source=$item.File.FullName; sourceBytes=$sourceLengthBefore; outputBytes=$outputLength }
+            return $row
+        }
+
+        # 源在编码期间被改动 → 不发布（Phase 2 会带 SHA-256 指纹）
+        $item.File.Refresh()
+        if ($item.File.Length -ne $sourceLengthBefore -or $item.File.LastWriteTimeUtc.Ticks -ne $sourceWriteBefore) {
+            Remove-TempArtifacts $item $target
+            $row.Status = "FAILED"
+            $row.Reason = "源文件在处理期间被修改，已丢弃产物"
+            Write-Log "源文件在处理期间变化：$($item.File.FullName)" "ERROR" "source-changed" @{ source=$item.File.FullName }
+            return $row
+        }
+
+        Move-Item -LiteralPath $target.Partial -Destination $dest -Force
+        foreach ($stage in $stages) {
+            if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }
+        }
+
+        $row.Status = "SUCCESS"
+        $row.OutputBytes = $outputLength
+        $row.Reason = if ($row.LargerThanSource) { "显式格式转换：产物比源大（已如实记录）" } else { "" }
+        $ratio = if ($sourceLengthBefore -gt 0) { [math]::Round((1 - ($outputLength / $sourceLengthBefore)) * 100, 1) } else { 0 }
+        Write-Log ("完成 | {0} | {1} -> {2} | {3} -> {4} | 压缩率 {5}%" -f $item.RelativePath, (Format-ByteSize $sourceLengthBefore), (Format-ByteSize $outputLength), "$($probe.Width)x$($probe.Height)", "$($verify.Width)x$($verify.Height)", $ratio) "INFO" "file-success" @{
+            source = $item.File.FullName
+            dest = $dest
+            sourceBytes = $sourceLengthBefore
+            outputBytes = $outputLength
+            sourceWidth = $probe.Width
+            sourceHeight = $probe.Height
+            outputWidth = $verify.Width
+            outputHeight = $verify.Height
+            hasAlpha = $probe.HasAlpha
+            orientation = $probe.Orientation
+            targetFormat = $Entry.TargetFormat
+            largerThanSource = $row.LargerThanSource
+        }
+        return $row
+    } catch {
+        $status = "FAILED"
+        $reason = $_.Exception.Message
+        $row.Status = "FAILED"
+        $row.Reason = $reason
+        Write-Log "失败 | $($item.RelativePath)：$reason" "ERROR" "file-failed" @{ source=$item.File.FullName; reason=$reason }
+        if (-not $KeepFailedTemp) {
+            Remove-TempArtifacts $item $target
+        } else {
+            Write-Log "已保留失败产物（-KeepFailedTemp）：$($target.TempPrefix)*" "WARN" "failed-temp-kept" @{ prefix = $target.TempPrefix }
+        }
+        return $row
+    } finally {
+        $timer.Stop()
+        $row.ElapsedSeconds = [math]::Round($timer.Elapsed.TotalSeconds, 2)
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 主循环（Phase 1 串行；进程级并发在 Phase 2/4 与 -MaxWorkers 一起落地）
+# ---------------------------------------------------------------------------
+$index = 0
+$totalPlanned = $planned.Count
+foreach ($entry in $work) {
+    $index++
+    if (-not [string]::IsNullOrEmpty($entry.Status)) {
+        $row = New-Row $entry.Item $entry.Status $entry.Reason
+        if ($null -ne $entry.Probe) {
+            $row.SourceWidth = $entry.Probe.Width
+            $row.SourceHeight = $entry.Probe.Height
+            $row.HasAlpha = $entry.Probe.HasAlpha
+            $row.Orientation = $entry.Probe.Orientation
+        }
+        $script:Rows.Add($row)
+        Write-Log ("跳过 [{0}/{1}] {2}：{3}" -f $index, $work.Count, $entry.Item.RelativePath, $entry.Reason) "WARN" "file-skipped" @{ source = $entry.Item.File.FullName; status = $entry.Status }
+        continue
+    }
+    Write-Host ("[{0}/{1}] {2}" -f $index, $work.Count, $entry.Item.RelativePath) -ForegroundColor Cyan
+    $row = Invoke-OneImage $entry $index $work.Count
+    $script:Rows.Add($row)
+}
+
+# ---------------------------------------------------------------------------
+# 批次汇总
+# ---------------------------------------------------------------------------
+$successRows = @($script:Rows | Where-Object { $_.Status -eq "SUCCESS" })
+$skippedRows = @($script:Rows | Where-Object { $_.Status -like "SKIPPED*" })
+$failedRows = @($script:Rows | Where-Object { $_.Status -eq "FAILED" })
+[double]$sourceBytesAll = 0.0
+[double]$outputBytesAll = 0.0
+foreach ($row in $successRows) { $sourceBytesAll += [double]$row.SourceBytes; $outputBytesAll += [double]$row.OutputBytes }
+$reduction = if ($sourceBytesAll -gt 0) { [math]::Round((1 - ($outputBytesAll / $sourceBytesAll)) * 100, 2) } else { 0 }
+$batchElapsed = (Get-Date) - $script:RunStarted
+$largerCount = @($successRows | Where-Object { $_.LargerThanSource }).Count
+$statusBreakdown = [ordered]@{}
+foreach ($choice in $script:StatusChoices) {
+    $statusBreakdown[$choice] = @($script:Rows | Where-Object { $_.Status -eq $choice }).Count
+}
+
+Write-Host ""
+Write-Host "=== 批次结果 ===" -ForegroundColor Cyan
+$script:Rows | Select-Object @{Name="文件";Expression={$_.RelativePath}}, Status, @{Name="源";Expression={Format-ByteSize $_.SourceBytes}}, @{Name="产物";Expression={if($_.OutputBytes -gt 0){Format-ByteSize $_.OutputBytes}else{"-"}}}, Reason |
+    Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+Write-Host ("合计：候选 {0}，成功 {1}，跳过 {2}，失败 {3}；输出 {4}，成功项源 {5}，压缩率 {6}%，耗时 {7}" -f `
+    $script:Rows.Count, $successRows.Count, $skippedRows.Count, $failedRows.Count, `
+    (Format-ByteSize $outputBytesAll), (Format-ByteSize $sourceBytesAll), $reduction, (Format-Clock $batchElapsed.TotalSeconds))
+if ($largerCount -gt 0) {
+    Write-Host ("提示：{0} 个产物比源文件大（显式格式转换正常会出现，已记录在事件流）" -f $largerCount) -ForegroundColor Yellow
+}
+Write-Host "日志：$($script:LogFile)"
+Write-Host "事件：$($script:EventsFile)"
+Write-Host "vips 输出：$($script:VipsLogDir)"
+
+Write-Log ("批次结束 | 候选={0} 成功={1} 跳过={2} 失败={3} | 输出={4} 成功项源={5} 压缩率={6}%" -f `
+    $script:Rows.Count, $successRows.Count, $skippedRows.Count, $failedRows.Count, `
+    (Format-ByteSize $outputBytesAll), (Format-ByteSize $sourceBytesAll), $reduction) "INFO" "batch-finish" @{
+    filesFound = $script:Rows.Count
+    success = $successRows.Count
+    skipped = $skippedRows.Count
+    failed = $failedRows.Count
+    outputBytes = $outputBytesAll
+    sourceBytes = $sourceBytesAll
+    reductionPercent = $reduction
+    largerOutputCount = $largerCount
+    elapsedSeconds = [math]::Round($batchElapsed.TotalSeconds, 2)
+    log = $script:LogFile
+    events = $script:EventsFile
+    vipsLogDir = $script:VipsLogDir
+}
+
+$global:ImageBatchExitCode = if ($failedRows.Count -gt 0) { 1 } else { 0 }
+if ($ExitWithCode) { exit $global:ImageBatchExitCode }

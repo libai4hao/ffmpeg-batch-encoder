@@ -21,6 +21,7 @@
 | V3.10.1 | 上轮顺延项 | AMF 行把 QP 装在 CRF 列、Profile 三处副本无测试 | 报表四列 + `Test-Profile-Consistency.ps1`，回归 14 步 |
 | 文档轮（无代码） | 第三方图片子系统方案包（基于 V3.9.0 快照） | 方案方向成立；16 处会导致实现错误或文档回退的问题 | 方案按 V3.10.1 重写；PROJECT-PLAN/CODE-MAP/README 增量更新，见 §8 |
 | Phase 0（引擎实测） | 图片子系统开工前的 libvips 能力验证 | 28 项契约实测：2 条原有断言需改写，新发现 APNG 静默丢帧、HEIC 不可写、线程并发无收益 | 新增 `Test-Image-Environment.ps1` + `docs/IMAGE-FORMAT-POLICY.md`，见 §8.5 |
+| Phase 1（实现自查） | `Compress-Image.ps1` 首轮实机跑批 | 3 个自引入缺陷（位深/容器格式混判、局部变量覆盖参数、门禁顺序）；批次汇总"源"口径易误读 | 提交前修复，见 §8.6 |
 
 ## 2. 仍开放的问题（截至 V3.10.1）
 
@@ -37,6 +38,7 @@
 9. **Benchmark 口径**：仅代表 SDR 8-bit 4:2:0 视频通道，不代表 Main10、音频/字幕或整机吞吐。
 10. **旧清单验证等级不可追溯**：V3.10 之前的输出永远是 `UNKNOWN`，要 `FULL_DECODE` 需重跑或 `-VerifyExistingDecode`。
 11. **profile 仍是三处副本**：一致性由测试保证，不是单一数据源；新增 profile 必须同步三处。
+12. **图片侧只到 Phase 1**：没有清单与五态续跑（`SKIPPED_EXISTS` 只判"目标存在"）、没有 CSV/summary、没有进程级并发、没有 `--vips-fatal` 全图求值；`Search-Logs` 也还不能检索图片日志。均在 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §13 的 Phase 2–3。
 
 已关闭（历史记录里曾列为限制）：
 
@@ -585,6 +587,20 @@ V3.10.0 收官时按报告建议把 P3-7/P3-8 留到下一轮。这两项都不�
 **这次实测最有价值的产出不是"都通过了"，而是三条"通过得很危险"的项**：丢 alpha、APNG 丢帧、截断文件 exit=0 —— 三者都不会报错，只能靠实现里写死的前置动作（flatten / 扫 acTL / `--vips-fatal`）拦住。
 
 **Phase 0 门禁已过。** 后续每次升级 libvips 版本或更换 Windows 构建，都必须重跑 `Test-Image-Environment.ps1` 并记录差异。
+
+### 8.6 Phase 1 实现期自查（2026-12-01）
+
+`Compress-Image.ps1` 写完后的第一轮实机跑批暴露了三个自己引入的缺陷，都在提交前修掉，记录在此避免重犯：
+
+| 缺陷 | 现象 | 根因 | 修法 |
+|---|---|---|---|
+| 所有文件都判"类型不符" | 每个候选都 `SKIPPED_FORMAT_MISMATCH` | `$probe.Format` 同时被当成"位深"（uchar/ushort）和"容器格式"比较 | 拆成 `BandFormat` 与独立来自魔数的 `ContainerFormat`；位深只在同格式重压缩时断言不变 |
+| 整批输出成 PNG | `photo.jpg` 738 KB → 1.84 MB PNG | 局部变量 `$targetFormat` 与参数 `$TargetFormat` **大小写不敏感同名**，首次赋值把参数改成了 "PNG" | 改名 `$resolvedTargetFormat`；结论写进 `CODE-MAP` §10.2 提醒 |
+| 动画 GIF 报"不支持格式" | 状态不精确，用户看不出是动画被跳过 | 格式门禁顺序把支持矩阵判在页数判断之前 | 顺序改为：魔数不匹配 → 探测 → `n-pages`/`acTL` → 支持矩阵 |
+
+另外修正一处报表口径：批次汇总的"源"原本只累加成功项，全部失败时显示 `源 0 B`，容易被读成"没读源文件"。现在明确写成"成功项源"，与压缩率口径（只算成功项）一致。
+
+同时确认了三条设计判断在本机成立：单进程多段（autorot → flatten → thumbnail → save）比多进程串联省一次整文件读写；一次 `vipsheader -a` 的探测足以支撑全部门禁与回读校验；`-FileTimeoutSeconds` 用"8000×6000 PNG + 1 秒阈值"能真实触发 kill 且不留半成品（约 1.2 s 终止，exit=1）。
 
 ## 附录 A：V3.8.1 一致性核验（61 项断言）
 

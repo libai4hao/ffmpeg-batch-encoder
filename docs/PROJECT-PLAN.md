@@ -2,13 +2,13 @@
 
 本文是这套工具的**设计说明**：为什么这样切分、每条策略守什么底线、下一步往哪走。使用方式、参数、示例见根目录 `README.md`；分辨率数字见 `Resolution-Guide.md`；代码结构见 `docs/CODE-MAP.md`。
 
-当前代码版本 V3.10.1，配套 FFmpeg 2026-11-11 实测。**图片压缩子系统已完成方案评审、尚未实施**，实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`；本文 §10 只写它的架构约束，不表示仓库里已有图片脚本。
+当前代码版本 V3.10.1，配套 FFmpeg 2026-11-11 实测。**图片压缩子系统已过方案评审与 Phase 0 引擎验证，Phase 1 核心流水线（`Compress-Image.ps1`）已落地**——只做静态图批量压缩，无清单与续跑；实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`，本文 §10 只写架构约束。
 
 ## 1. 目标与边界
 
 目标：把一个装满录屏、手机视频、番剧、MMD 的目录，收敛成"体积可控、能长期存、随时能播"的 HEVC MP4 归档，且**中断可续、失败不污染、源文件永不丢**。
 
-扩展目标（已评审、待实施）：增加一条独立的图片压缩流水线，支持单张、单目录、多目录的静态 JPEG/PNG/WebP 压缩。视频与图片共享批处理约定（日志、清单、四态续跑、原子发布），**不共享编码流水线**；规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。
+扩展目标（Phase 1 已落地，续跑与报表待 Phase 2/3）：增加一条独立的图片压缩流水线，支持单张、单目录、多目录的静态 JPEG/PNG/WebP 压缩。视频与图片共享批处理约定（日志命名、状态风格、退出码、原子发布），**不共享编码流水线**；规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。
 
 明确的边界：
 
@@ -116,12 +116,13 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 
 更早的版本见 `CHANGELOG.md`；每个版本的验收都要求：`Test-Regression.ps1` 全过 + 相关单项测试 + 至少一次真实素材端到端（含中断续跑）。
 
-**未发布**：图片压缩子系统（`Compress-Image.ps1` 起始的独立流水线）。方案已于 2026-11-30 定稿并在 V3.10.1 基线上复核，实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。首版范围是静态 JPEG/PNG/WebP，不改变任何视频行为，不加公共模块。
+**未发布**：图片压缩子系统（`Compress-Image.ps1` 起始的独立流水线）。方案于 2026-11-30 定稿并在 V3.10.1 基线上复核，Phase 0 引擎验证与 Phase 1 核心流水线均已完成（2026-12-01），实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §13。首版范围是静态 JPEG/PNG/WebP，不改变任何视频行为，不加公共模块；**尚无清单、续跑、CSV/summary 与并发**，重复跑只靠 `SKIPPED_EXISTS`。
 
 ## 7. 路线图（按价值排序，未排期）
 
 1. **VMAF/SSIM 旁路脚本**：抽样算质量分，回答"CRF 20 与 22 差多少"，不回写主流程。（V3.9 方案里的 3.4，未实施）
-2. ~~**图片子系统的 Phase 0（libvips 能力验证）**~~：**已完成（2026-11-30）**。8.18.8 上 28 项契约全部实测，产物是 `Test-Image-Environment.ps1` 与 `docs/IMAGE-FORMAT-POLICY.md`。下一步是方案 §13 的 Phase 1（核心流水线），本轮未排期。
+2. ~~**图片子系统的 Phase 0（libvips 能力验证）**~~：**已完成（2026-11-30）**。8.18.8 上 28 项契约全部实测，产物是 `Test-Image-Environment.ps1` 与 `docs/IMAGE-FORMAT-POLICY.md`。
+   - ~~**Phase 1（核心流水线）**~~：**已完成（2026-12-01）**。产物是 `Compress-Image.ps1` + `image-profiles.json`，支持单图/单目录/多目录/递归、photo/graphics 两档、JPEG/PNG/WebP 互转、autorot、长边缩放、alpha 摆平、编码前碰撞预检、`-WhatIf` 与单文件超时。下一步是 Phase 2（清单 + 五态续跑 + CSV/summary + 完整解码验证）。
 3. **HDR 只读标注**：不改画面，只在 CSV/manifest 标出 HDR 类型与峰值亮度，便于后续人工挑选工具链。
 4. **AMF 质量对齐**：CQP 与 x265 CRF 目前不可比，需要固定片源做质量-码率曲线（报表字段已在 V3.10.1 分列，缺的是曲线本身）。
 
@@ -144,7 +145,7 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 | `README.md` | 使用手册：参数、示例、已知限制、故障处理 | 使用者 |
 | `Resolution-Guide.md` | 分辨率策略与档位换算 | 调参的人 |
 | `docs/PROJECT-PLAN.md` | 本文：设计意图、边界、路线图 | 维护者 |
-| `docs/CODE-MAP.md` | 视频代码结构、流水线落点、改动触点；§10 为图片目标代码地图（计划项） | 改代码的人 |
+| `docs/CODE-MAP.md` | 视频代码结构、流水线落点、改动触点；§10 为图片流水线代码地图（Phase 1 现状 + 手工验证矩阵） | 改代码的人 |
 | `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` | 图片子系统实施规格：引擎事实、CLI、格式策略、manifest、验证、阶段与验收 | 图片实现者 / Code Agent |
 | `docs/REVIEW-HISTORY.md` | 审查记录合并版：V3.8 → V3.10.1 每轮发现、处理、仍开放的限制；§8 为图片方案复核 | 追溯决策的人 |
 | `CHANGELOG.md` / `VERSION.txt` | 变更日志与一致性声明 | 升级前核对 |
@@ -157,15 +158,15 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 4. 回归门槛不变：`Test-Regression.ps1` 全绿 + 至少一个针对新行为的断言。
 5. 跨媒体改动先问"另一条流水线会不会被带坏"：日志文件名、CSV 列、状态枚举、退出码语义一旦共享，就必须同时跑两条线的回归；`Search-Logs.ps1` 的改动尤其如此，它的状态与 Profile 白名单是硬编码的。
 
-## 10. 图片扩展的架构约束（方案已定稿，待实施）
+## 10. 图片扩展的架构约束（Phase 1 已落地，清单与报表待 Phase 2）
 
-1. **独立入口**：图片处理只放在新增的 `Compress-Image.ps1`，不得把 JPEG/PNG/WebP 的参数与元数据判断塞进视频 `Invoke-One`。
-2. **不抽公共模块**：首版不新增 `.psm1`；两边的行为一致性由 `Test-Media-Contract.ps1` 静态比对（同 `Test-Profile-Consistency.ps1` 的思路），而不是共享代码。
-3. **引擎锁定**：libvips 8.18.8 Windows x64 的 `x64-all` 构建。版本、loader 能力、`vipsheader` 是否存在必须由 `Test-Image-Environment.ps1` 实测，不信文档、不自动下载。
-4. **格式保守**：首版只支持静态 JPEG/PNG/WebP；GIF/APNG/动画 WebP/多页 TIFF 显式跳过，绝不只取第一帧。
-5. **默认不改像素语义**：保留源格式、原始尺寸、ICC 与 EXIF；转格式、缩放、清元数据都要显式参数。透明图转 JPEG 必须显式给背景色，且由 `flatten` 实现（`jpegsave` 会静默丢 alpha）。
-6. **清单与策略版本独立**：`<output>.image-batch.json` + `schemaVersion`/`imagePolicyVersion`，绝不复用视频 `kitVersion=3.8`。
-7. **日志外形一致、内容分家**：`report-image-*` / `events-image-*` / `summary-image-*`，CSV 带 `MediaType=image`；`Search-Logs` 必须同时容得下两类报告。
-8. **资源口径**：文件级串行，libvips 线程默认 4（可降到 2），不启用 GPU，不与视频夜间批次共用输出根。
-9. **先验证再实现**：Phase 0（方向、ICC、Alpha、页数、全解码）不通过，不写主脚本；细节以 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` 为准。
-10. **不提前宣布支持**：图片功能落地前，`README.md` 不写"已支持图片"，`VERSION.txt` 不声称发布图片版本。
+1. **独立入口**：图片处理只放在新增的 `Compress-Image.ps1`，不得把 JPEG/PNG/WebP 的参数与元数据判断塞进视频 `Invoke-One`。✅ 已遵守。
+2. **不抽公共模块**：首版不新增 `.psm1`；两边的行为一致性由 `Test-Media-Contract.ps1` 静态比对（同 `Test-Profile-Consistency.ps1` 的思路），而不是共享代码。⏳ 脚本已按此边界写，契约测试待 Phase 2。
+3. **引擎锁定**：libvips 8.18.8 Windows x64 的 `x64-all` 构建。版本、loader 能力、`vipsheader` 是否存在必须由 `Test-Image-Environment.ps1` 实测，不信文档、不自动下载。✅ 已遵守（不自动下载，缺失即失败）。
+4. **格式保守**：首版只支持静态 JPEG/PNG/WebP；GIF/APNG/动画 WebP/多页 TIFF 显式跳过，绝不只取第一帧。✅ 已遵守（APNG 靠自扫 `acTL`）。
+5. **默认不改像素语义**：保留源格式、原始尺寸、ICC 与 EXIF；转格式、缩放、清元数据都要显式参数。透明图转 JPEG 必须显式给背景色，且由 `flatten` 实现（`jpegsave` 会静默丢 alpha）。✅ 已遵守（`-AlphaBackground` 未给则启动即报错）。
+6. **清单与策略版本独立**：`<output>.image-batch.json` + `schemaVersion`/`imagePolicyVersion`，绝不复用视频 `kitVersion=3.8`。⏳ Phase 2；Phase 1 的 `$script:ImagePolicyVersion` 已预留，但不落盘。
+7. **日志外形一致、内容分家**：`batch-image-*` / `events-image-*` / `vips-*`，Phase 2 补 `report-image-*` / `summary-image-*` 与 `MediaType=image`；`Search-Logs` 必须同时容得下两类报告。⏳ 文本与事件日志已分家，CSV 与 `Search-Logs` 扩展待 Phase 3。
+8. **资源口径**：文件级串行，`--vips-concurrency` 不设（Phase 0 实测单图 1 vs 8 线程无收益），不启用 GPU，不与视频夜间批次共用输出根。✅ 已遵守。
+9. **先验证再实现**：Phase 0（方向、ICC、Alpha、页数、全解码）不通过，不写主脚本；细节以 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` 为准。✅ 已遵守。
+10. **不提前宣布支持**：只写已交付的能力。当前对外口径是"静态图批量压缩可用，续跑/报表/并发未交付"，不把 `SKIPPED_EXISTS` 说成"已验证可复用"。✅ 已遵守。

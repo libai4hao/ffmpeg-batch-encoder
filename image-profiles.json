@@ -1,0 +1,37 @@
+{
+  "policyVersion": "1",
+  "note": "图片 Profile 的唯一运行时真值是本文件（Compress-Image.ps1 直接读取，不像视频侧 profiles.json 只是文档副本）。改这里立即生效，改脚本不会生效。photo=有损重编码；graphics=无损优先、JPEG 直通。",
+  "profiles": {
+    "photo": {
+      "description": "照片：有损重编码，追求体积",
+      "jpeg": {
+        "Q": 85,
+        "passthrough": false
+      },
+      "png": {
+        "compression": 6
+      },
+      "webp": {
+        "Q": 82,
+        "effort": 4,
+        "lossless": false,
+        "exact": false
+      }
+    },
+    "graphics": {
+      "description": "截图/图形：无损优先，JPEG 不做重编码（直通）",
+      "jpeg": {
+        "Q": 92,
+        "passthrough": true
+      },
+      "png": {
+        "compression": 9
+      },
+      "webp": {
+        "lossless": true,
+        "effort": 6,
+        "exact": true
+      }
+    }
+  }
+}

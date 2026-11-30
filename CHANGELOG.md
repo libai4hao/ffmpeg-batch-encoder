@@ -1,20 +1,27 @@
 ﻿# Changelog
 
-## 未发布 — 图片子系统：方案定稿 + Phase 0 引擎验证（视频代码无变更）
+## 未发布 — 图片子系统：方案定稿 + Phase 0 引擎验证 + Phase 1 核心流水线（视频代码无变更）
 
-- **新增 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`**：图片压缩子系统的实施规格（独立 `Compress-Image.ps1`、libvips 8.18.8、静态 JPEG/PNG/WebP、photo/graphics 两档、五态续跑、独立 `imagePolicyVersion`）。文档明确标注"尚未实施"，仓库内仍无图片脚本、未引入 libvips。
+- **新增 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`**：图片压缩子系统的实施规格（独立 `Compress-Image.ps1`、libvips 8.18.8、静态 JPEG/PNG/WebP、photo/graphics 两档、五态续跑、独立 `imagePolicyVersion`）。**当时**文档标注"尚未实施"、仓库内无图片脚本；这两个状态已由本节的 Phase 0/Phase 1 条目取代。
 - **方案按 V3.10.1 基线复核**：初稿基于 V3.9.0 快照（1435 行主脚本），会漏掉 V3.10 的碰撞预检、验证等级、三段超时与 Benchmark 看门狗。修订点共 16 项，逐条记在方案 §0，其中会直接导致实现错误的几条：`jpegsave` 保存前自动转 RGB/Mono/CMYK 会**静默丢 alpha**（必须显式 `flatten`）；`VIPS_CONCURRENCY` 环境变量不存在（实际是 `--vips-concurrency` 与 `VIPS_MAX_THREADS`）；`pngsave` 没有 `lossless` 参数；`vips avg` 读全图不等于解码错误会让进程失败（要配 `--vips-fatal`）；显式 `-TargetFormat` 与"不变大才发布"的规则冲突。
 - **版本事实更正**：libvips v8.19.0 已于 2026-11-30 11:41 UTC 转为正式版，初稿"8.18.8 是最新稳定版"当天即失效。方案改为锁定 8.18.8（发布不到 12 小时的正式版不进锁），并写清升级条件与复核入口，不再写"最新稳定版"这类会过期的断言。
 - **`docs/PROJECT-PLAN.md`**：改为"媒体归档压缩"的双流水线边界（新增 §10 架构约束），补图片路线图与文档职责；同时修正表头遗留的"当前版本 V3.9.0"（代码早已是 V3.10.1）。
 - **`docs/CODE-MAP.md`**：新增 §10 图片目标代码地图（分区、函数边界、与视频的一致项/差异项、`Search-Logs.ps1` 三处硬编码触点、测试地图、红线），§1–§9 视频内容不动。
 - **`docs/REVIEW-HISTORY.md`**：新增 §8，记录本轮对第三方方案包的复核结论与处理。
-- **`README.md`**：目录补两份文档；已知限制新增"本版本不含图片压缩"，避免用户误以为主脚本能顺带处理图片。
+- **`README.md`**：目录补两份文档；已知限制当时写"本版本不含图片压缩"，避免用户误以为主脚本能顺带处理图片（Phase 1 后该条已改写为"图片子系统只到 Phase 1"，并新增 §9 使用说明）。
 - **Phase 0 完成：新增 `Test-Image-Environment.ps1`**（约 550 行，UTF-8 BOM、5.1 与 7 均可运行、无第三方依赖）。对指定 libvips 构建实测 29 项契约：两工具同目录与版本一致、必需 loader/saver、`jpegsave` 丢 alpha、`flatten`、`keep=all/none/默认`、`copy` 的 `keep` 语法、`autorot` 1–8、`n-pages` 三态、APNG 可见性、截断文件在两种模式下的退出码、尾随垃圾不误杀、CMYK、16-bit、线程/进程并发与峰值内存。退出码 0/1，可直接作为换版本时的门禁。
 - **新增 `docs/IMAGE-FORMAT-POLICY.md`**：Phase 0 能力矩阵与实测证据（格式 × loader/saver、逐条契约的期望/实测/判定、未验证清单、复现命令）。
 - **实测改写了方案的两处断言**：`autorot` 不是"移除 orientation 标签"而是**归一到 1**（验证要断言"值为 1"）；`vips copy` **不接受** `--keep`，只能写进输出名 `out.jpg[keep=all,Q=90]`，方案 §7.3 的示例原本是错的。
 - **实测新增三条实现约束**：① **APNG 对 libvips 不可见**（源有 `acTL`、`n-pages` 报 not found、转存后动画静默消失且 exit=0），必须自己扫 `acTL` 拦截；② `--vips-fatal` 的失败退出码是崩溃码 `0xC0000409`，判定只能写"≠0"；③ `--vips-concurrency` 对单图耗时无收益（1 vs 8 线程 475/477 ms），4 进程并行 2.81x，并发模型改为进程级 + 每进程单线程。
 - **构建能力澄清**：该 `x64-all` 构建能写 AVIF/JXL，但**写 HEIC 直接 `Unsupported compression`**；HEIC 只能读。首版输出能力表已据此标注，不留 TODO。
-- **不变项**：`Compress-Video.ps1`、`Benchmark-Profile.ps1`、`Run-NightBatch.ps1`、`Search-Logs.ps1`、`profiles.json`、全部视频测试与 `VERSION.txt` 均未改动；`kitVersion=3.8`、编码参数、报表字段、退出码语义不变。不需要重压任何已验证输出。
+- **Phase 1 完成：新增 `Compress-Image.ps1`**（约 1050 行，pwsh 7、UTF-8 BOM、CRLF）。首版图片流水线：参数校验 → 扫描（扩展名只做初筛，格式靠文件头魔数确认）→ 输出映射 → **编码前全批次碰撞预检** → 动画/格式拒绝 → 多段 libvips 调用 → 回读验证 → 原子发布。状态沿用视频侧风格并扩到 8 个：`SUCCESS`/`SKIPPED_EXISTS`/`SKIPPED_UNSUPPORTED_FORMAT`/`SKIPPED_ANIMATED_OR_MULTIPAGE`/`SKIPPED_FORMAT_MISMATCH`/`SKIPPED_POLICY_PASSTHROUGH`/`SKIPPED_NOT_SMALLER`/`FAILED`；退出码 `0/1/2`（2=没找到输入图片），默认写 `$global:ImageBatchExitCode`，`-ExitWithCode` 才真 `exit`。
+- **新增 `image-profiles.json`**：photo（JPEG Q85 / PNG compression 6 / WebP Q82 effort4）与 graphics（JPEG 直通 / PNG compression 9 / WebP lossless effort6 exact）两档。与视频侧 `profiles.json` 的性质**故意不同**——这是图片侧唯一运行时真值，脚本每次启动直接读它，改 JSON 立即生效；方案 §7.2 的"两处副本靠测试同步"在图片侧不适用。
+- **把 Phase 0 的四条实测结论落成代码约束**：① 目标 JPEG 且有 alpha 时先 `flatten`（否则 libvips 静默丢 alpha），底色必须由 `-AlphaBackground` 显式给出，`-TargetFormat JPEG` 却不给底色时**启动即抛错**，不替用户决定白底还是黑底；② APNG 自己扫 `acTL` 拦下（libvips 看不见这个块，转存会丢帧且 exit=0），GIF 走 `n-pages`；③ 保存器选项用 `--option` 形式，不用 `vips copy --keep`；④ 位深/容器格式分开判定（`vipsheader -f format` 返回 GObject 枚举文本，`-a` 才是 `uchar`/`ushort`）。
+- **体积规则分两类**：同格式重压缩时产物不比源小就不发布（`SKIPPED_NOT_SMALLER`，源文件保留）；显式 `-TargetFormat` 换格式豁免该规则并在事件里记 `LargerThanSource`。`graphics` 档的 JPEG 直通记 `SKIPPED_POLICY_PASSTHROUGH`，不产出任何文件。
+- **一次 `vipsheader -a` 拿全部字段**：`-a` 对 blob 字段只输出"3144 bytes of binary data"，不会把 ICC 内容倒进日志；逐字段 `-f` 需要 6–7 次进程启动，在批量场景下是纯浪费。
+- **Phase 1 明确不做**（留给 Phase 2/3）：manifest 与 `imagePolicyVersion` 落盘、五态续跑、源 SHA-256 指纹复用、`--vips-fatal` 完整解码验证、CSV/summary 报表、`Search-Logs.ps1 -MediaType` 扩展、`Test-Media-Contract.ps1` 与 `Test-Image-Regression.ps1`、进程级 `-MaxWorkers` 并发（当前严格串行、每进程单线程，`--vips-concurrency` 实测对单图无收益）。
+- **Phase 1 实机验证**（Windows 11 + pwsh 7.6.4 + libvips 8.18.8）：单文件、单目录、多目录、`-Recursive`、目标撞车整批拒绝、`-InputName` 分层、`-WhatIf`、`SKIPPED_EXISTS` 与 `-Overwrite`、空目录 exit 2、透明 PNG 转 JPEG 的底色强制、`-MaxLongEdge`、graphics 三格式、ICC/EXIF 保留、`-FileTimeoutSeconds` 超时终止且不留半成品，全部按预期。典型结果：738 KB 的 Q95 照片 → 178 KB（75.9%）；EXIF orientation=6 的 1200×800 → 800×1200 且 orientation 归一为 1；注入的 3144 字节 ICC 在产物里仍为 3144 字节。
+- **不变项**：`Compress-Video.ps1`、`Benchmark-Profile.ps1`、`Run-NightBatch.ps1`、`Search-Logs.ps1`、`profiles.json`、全部视频测试与 `VERSION.txt` 均未改动；`kitVersion=3.8`、编码参数、报表字段、退出码语义不变。不需要重压任何已验证输出。图片侧只新增文件，不触碰任何既有脚本与清单。
 
 ## V3.10.1 — 质量口径分列与 Profile 一致性
 

@@ -207,53 +207,59 @@ V3.10 的两类改动可以作为另外两个模板：
 4. 主流程（1467–1595）—— 批次怎么记账、碰撞预检在哪一步。
 5. `Get-DisplayGeometry`（478）与 `Get-OutputTarget`（596）—— 只有遇到旋转/非方形像素、或要改输出命名时再回来读。
 
-## 10. 图片流水线目标代码地图（计划项，不代表已存在）
+## 10. 图片流水线代码地图
 
 完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不抽公共模块、不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家。
 
+**实现状态（Phase 1 已交付）**：`Compress-Image.ps1` 约 1050 行，覆盖 10.1 里全部"安全必须项"，24 个函数，见 10.2。标 `Phase 2+` 的项（manifest、续跑、源指纹复用、CSV/summary、全图求值）**当前不存在**，改动前先看 10.3 的真实差异。
+
 ### 10.1 `Compress-Image.ps1` 分区
 
-| 分区 | 职责 | 关键要求 |
+| 分区 | 现状 | 关键要求 |
 |---|---|---|
-| 参数与环境 | `param`、`#Requires -Version 7.0`、StrictMode、vips/vipsheader 解析 | `-InputPath string[]`；依赖缺失立即失败，不自动下载 |
-| 配置 | 读 `image-profiles.json`、白名单校验键名 | 唯一运行时真值；未知键直接失败，不静默忽略 |
-| 路径与输入 | 多输入根规范化、枚举、相对路径、`-InputName` 标签 | 全 `-LiteralPath`；不跟随 reparse point；输出不得嵌在输入根内 |
-| 目标预检 | `Get-ImageOutputTarget` 一次算齐最终/partial/manifest 路径 + 全批次冲突 | `OrdinalIgnoreCase`；`-Overwrite` 不豁免碰撞 |
-| 进程执行 | `ProcessStartInfo.ArgumentList`、双流异步读、`-FileTimeoutSeconds`、`Kill($true)` | 禁止 `Invoke-Expression` / `cmd /c` 拼串 |
-| 探测 | 格式、宽高、页数、方向、Alpha、ICC、位深 | 以实际解码信息为准；动画/多页/未知先跳过 |
-| 策略 | photo/graphics × 目标格式 × 缩放 × 元数据 × 背景色 | 不默认缩放/转格式/去元数据；特殊输入拒绝而非降级 |
-| 编码 | 两段式：转正 →（flatten）→（缩放）→ 保存到 `*.partial.<ext>` | 中间 `.v` 同目录、统一命名、失败必清 |
-| 校验 | header/格式/尺寸/页数/Alpha/ICC/方向 + 全图求值（`--vips-fatal`） | 只读 header 不算验证 |
-| 发布与记账 | 源指纹复查 → 原子替换 → manifest 原子写 → CSV/JSONL/summary | 验证前不碰最终目标；源只读 |
+| 参数与环境 | 已交付 | `param`、`#Requires -Version 7.0`、StrictMode、`Resolve-VipsTools` 解析 vips/vipsheader（必须同目录、版本一致）；依赖缺失立即失败，不自动下载 |
+| 配置 | 已交付 | 读同目录 `image-profiles.json`；profile 或格式键缺失直接失败，不静默忽略。**这是图片侧唯一运行时真值**（与视频 `profiles.json` 的"文档副本"性质相反） |
+| 路径与输入 | 已交付 | 多输入根规范化、枚举、相对路径、`-InputName` 标签；递归用 `Get-ChildItem -File` 不穿符号链接目录；输出根与输入根互相嵌套时启动即拒绝 |
+| 目标预检 | 已交付 | `Get-ImageOutputTarget` 一次算齐最终/临时路径；`Assert-NoOutputCollision` 编码前全批次查重（`OrdinalIgnoreCase`，`-Overwrite` 不豁免） |
+| 进程执行 | 已交付 | `ProcessStartInfo.ArgumentList`、双流异步读、`-FileTimeoutSeconds`、超时 `Kill($true)`；禁止 `Invoke-Expression` / `cmd /c` 拼串 |
+| 探测 | 已交付 | 一次 `vipsheader -a` 拿全字段（宽高/页数/orientation/band/interpretation/位深/ICC）；容器格式另由魔数判（`Get-MagicFormat`），扩展名只做初筛 |
+| 策略 | 已交付 | photo/graphics × 目标格式 × 缩放 × 元数据 × 背景色；不默认缩放/转格式/去元数据；特殊输入拒绝而非降级 |
+| 编码 | 已交付 | 单进程多段：autorot →（flatten）→（thumbnail 缩放）→ 保存到临时名 → Move 发布；中间文件同目录、失败必清 |
+| 校验 | 已交付（结构层） | 回读容器魔数、位深（同格式时）、尺寸、页数、alpha；`--vips-fatal` 全图求值留给 Phase 2 |
+| 发布与记账 | 已交付（无清单） | 源未变复查 → Move 发布 → 文本日志 + JSONL 事件；manifest/CSV/summary 为 `Phase 2+` |
 
-### 10.2 关键函数边界
+### 10.2 关键函数边界（实际函数名）
 
-- `Resolve-VipsTools`：发现并校验 `vips.exe` / `vipsheader.exe`（同目录）、版本、格式能力。
-- `Get-ImageInputFiles`：多根展开、去重、过滤 `_logs` 与 `*.partial.*`。
-- `Get-ImageRootMap`：给每个输入根分配唯一输出标签，重复即报错。
-- `Get-ImageProbe`：一次探测拿全字段（页数/方向/Alpha/ICC/位深），供门禁与签名复用。
-- `Test-ImageFormatAllowed`：按支持矩阵判定，返回状态而非布尔（要能区分"不支持"与"多页"）。
-- `Get-ImageOutputTarget`：最终路径、partial 路径、manifest 路径的唯一推导入口。
-- `Assert-NoImageCollision`：编码前全批次查重，冲突即终止整批。
-- `Get-ImagePolicy`：profile + CLI 覆盖合并，产出实际参数与 `signature`。
-- `Invoke-VipsNative`：参数数组、双流、超时、进程树清理、退出码归一。
-- `Invoke-ImageTransform`：两段式变换，返回中间产物清单供清理。
-- `Test-ImageOutput`：结构 + 元数据 + 全图求值，逐项返回。
-- `Test-ImageSourceUnchanged` / `Publish-ImageOutput` / `Read-ImageManifest` / `Write-ImageManifest`。
-- `Write-ImageEvent` / `Save-ImageReport` / `Save-ImageSummary`。
+- `Resolve-VipsTools`：发现并校验 `vips.exe` / `vipsheader.exe`（同目录、版本一致），返回两者绝对路径。
+- `Invoke-VipsNative` / `Invoke-VipsHeader`：参数数组 + 双流异步读 + 超时 + 进程树清理；所有 vips 调用的唯一入口，禁止拼接命令行。
+- `Get-MagicFormat`：按文件头魔数判容器格式（JPEG/PNG/WebP/GIF/TIFF/HEIF 族），扩展名只做初筛。
+- `Test-PngHasAnimationControl`：自己扫 PNG 的 `acTL` 块——libvips 对 APNG 完全不可见，这是唯一能拦住"静默丢帧"的手段。
+- `Get-ImageProbe`：一次 `vipsheader -a` 解析全字段（宽高/页数/orientation/bands/interpretation/BandFormat/ICC），`-a` 对 blob 只写"N bytes of binary data"。
+- `Get-AlphaFromHeader`：由 interpretation + bands 判 alpha（该版本无 `srgba`，4 band + srgb 即带 alpha）。
+- `Convert-EnumToken`：把 `((VipsBandFormat) VIPS_FORMAT_USHORT)` 归一成 `ushort`。
+- `Get-ImageTargetFormat` / `Get-OutputExtension`：源格式 + `-TargetFormat` → 实际输出格式与扩展名（**不要把结果赋值给与参数同名的变量**，PowerShell 大小写不敏感，会覆盖参数）。
+- `Get-ImageOutputTarget`：最终路径与临时路径的唯一推导入口。
+- `Assert-NoOutputCollision`：编码前全批次 `OrdinalIgnoreCase` 查重，冲突即终止整批。
+- `Get-SaveArguments`：按格式产出保存器参数（`--keep all`、Q/compression/effort/lossless/exact）。
+- `Get-JpegPassthrough`：读 `image-profiles.json` 的 `jpeg.passthrough`（graphics 档用）。
+- `New-Row` / `Remove-TempArtifacts` / `Invoke-OneImage`：行记录、临时文件清理、单文件流水线。
+- `Write-Log`：文本日志 + JSONL 事件双写，事件名与视频侧同风格（`batch-start`/`file-success`/`file-skipped`/`file-failed`/`batch-finish`）。
 
-### 10.3 与视频的一致项 / 差异项
+`Phase 2+`（尚不存在，勿按名字去找）：`Read-ImageManifest` / `Write-ImageManifest` / `Save-ImageReport` / `Save-ImageSummary` / `Test-ImageSourceUnchanged` / `Test-ImageOutput`（全图求值）。
 
-| 项 | 视频 | 图片 | 是否一致 |
+### 10.3 与视频的一致项 / 差异项（按 Phase 1 实际形态）
+
+| 项 | 视频 | 图片（Phase 1） | 是否一致 |
 |---|---|---|---|
 | 入口 | `Compress-Video.ps1` | `Compress-Image.ps1` | 各自独立 |
-| 日志 | `report-*.csv` / `events-*.jsonl` / `summary-*.json` / `ffmpeg-*.log` | `report-image-*.csv` / `events-image-*.jsonl` / `summary-image-*.json` / `vips-*.log` | 外形一致、前缀分家 |
-| 清单 | `<out>.ffmpeg-batch.json`，`kitVersion=3.8` | `<out>.image-batch.json`，`schemaVersion=1` | 独立 |
-| 状态 | 11 个 `SKIPPED_*` + `FAILED` | 13 个（含 `SKIPPED_NOT_SMALLER` 等） | 命名风格一致 |
-| 退出码 | 0 / 1 / 2（2 = 无输入） | 0 / 1 / 2（2 = 无候选 + 前置失败） | 一致 |
-| 超时 | 探测 120 / 挂起 600 / 全解码 0 | 单文件 600（一个进程管全部阶段） | 语义一致、粒度不同 |
-| 互斥 | 逐输出目录 | 批次级（输出根） | 粒度不同，理由见规格 §11.2 |
-| Profile 真值 | 三处副本 + 一致性测试 | `image-profiles.json` 单点 | 图片更严 |
+| 日志 | `report-*.csv` / `events-*.jsonl` / `summary-*.json` / `ffmpeg-*.log` | `batch-image-*.log` / `events-image-*.jsonl` / `vips-*.log`（**无 CSV、无 summary**） | 外形一致、前缀分家，报表待 Phase 2 |
+| 清单 | `<out>.ffmpeg-batch.json`，`kitVersion=3.8` | 无（Phase 2 才写 `<out>.image-batch.json`） | 现状不同 |
+| 状态 | 11 个 `SKIPPED_*` + `FAILED` | 8 个：`SUCCESS`、`SKIPPED_EXISTS`、`SKIPPED_UNSUPPORTED_FORMAT`、`SKIPPED_ANIMATED_OR_MULTIPAGE`、`SKIPPED_FORMAT_MISMATCH`、`SKIPPED_POLICY_PASSTHROUGH`、`SKIPPED_NOT_SMALLER`、`FAILED` | 命名风格一致，枚举独立 |
+| 退出码 | 0 / 1 / 2（2 = 无输入） | 0 / 1 / 2（2 = 无候选） | 一致 |
+| 退出变量 | `$global:FFmpegBatchExitCode` / `-ExitWithCode` | `$global:ImageBatchExitCode` / `-ExitWithCode` | 同机制、不同变量名，可同会话串跑 |
+| 超时 | 探测 120 / 挂起 600 / 全解码 0 | 单文件 600（`-FileTimeoutSeconds`，一个进程管全部阶段） | 语义一致、粒度不同 |
+| 互斥 | 逐输出目录 | 进程内无锁（Phase 2 再定） | 待补齐 |
+| Profile 真值 | 三处副本 + 一致性测试 | `image-profiles.json` 单点，脚本启动即读 | 图片更严 |
 
 ### 10.4 `Search-Logs.ps1` 的触点
 
@@ -265,30 +271,55 @@ V3.10 的两类改动可以作为另外两个模板：
 
 另加 `-MediaType video|image`、`-IncludeFFmpegLogs` 兼容 `*.vips.log`。旧事件没有 `mediaType` 时按 `video` 处理，历史日志不得变成 malformed。
 
-### 10.5 图片测试地图（计划）
+### 10.5 图片测试地图
 
-> `Test-Image-Environment.ps1` 已交付（29 项契约实测，退出码 0/1）；其余仍为计划项。
+> `Test-Image-Environment.ps1` 已交付（Phase 0，29 项契约，退出码 0/1）；`Compress-Image.ps1` 的 Phase 1 行为目前靠**手工实机矩阵**验证（见 10.7）；下表其余脚本仍是计划项。
 
-| 测试 | 边界 |
-|---|---|
-| `Test-Image-Environment.ps1`（已交付） | 版本与路径同目录、逐格式 loader/saver、`jpegsave` 丢 alpha、`flatten`、`keep=all/none/默认`、`copy` 的 keep 语法、`autorot` 1–8、`n-pages` 三态与 APNG、`--vips-fatal` 退出码、尾随垃圾不误杀、CMYK、16-bit、线程 vs 进程并发、峰值内存 |
-| `Test-Image-Regression.ps1` | 单图/批量/多目录/递归、profile×格式、续跑五态、退出码、变大规则 |
-| `Test-Image-Metadata.ps1` | Orientation 1–8、ICC（sRGB/P3/CMYK）、EXIF/XMP、Alpha、StripAll |
-| `Test-Image-Format-Safety.ps1` | GIF/APNG/动画 WebP/多页 TIFF、伪装扩展名、截断与零字节 |
-| `Test-Image-Filename.ps1` | 中文、空格、`[]`、全角标点、大小写冲突、多根标签 |
-| `Test-Image-Timeout.ps1` | 永不退出的 vips 桩、进程树终止、临时文件清理 |
-| `Test-Media-Contract.ps1` | 两个主脚本的状态枚举/CSV 列/日志命名/退出码一致（静态，无需 FFmpeg 或 vips） |
+| 测试 | 边界 | 状态 |
+|---|---|---|
+| `Test-Image-Environment.ps1` | 版本与路径同目录、逐格式 loader/saver、`jpegsave` 丢 alpha、`flatten`、`keep=all/none/默认`、`copy` 的 keep 语法、`autorot` 1–8、`n-pages` 三态与 APNG、`--vips-fatal` 退出码、尾随垃圾不误杀、CMYK、16-bit、线程 vs 进程并发、峰值内存 | 已交付 |
+| `Test-Image-Regression.ps1` | 单图/批量/多目录/递归、profile×格式、续跑五态、退出码、变大规则 | 计划（Phase 2，依赖清单） |
+| `Test-Image-Metadata.ps1` | Orientation 1–8、ICC（sRGB/P3/CMYK）、EXIF/XMP、Alpha、StripAll | 计划 |
+| `Test-Image-Format-Safety.ps1` | GIF/APNG/动画 WebP/多页 TIFF、伪装扩展名、截断与零字节 | 计划 |
+| `Test-Image-Filename.ps1` | 中文、空格、`[]`、全角标点、大小写冲突、多根标签 | 计划 |
+| `Test-Image-Timeout.ps1` | 永不退出的 vips 桩、进程树终止、临时文件清理 | 计划（Phase 1 已用"大图 + 1 秒超时"手工验证同一路径） |
+| `Test-Media-Contract.ps1` | 两个主脚本的状态枚举/CSV 列/日志命名/退出码一致（静态，无需 FFmpeg 或 vips） | 计划 |
 
 ### 10.6 实现顺序与红线
 
-顺序：Phase 0 能力验证 → 单图 → 批量/多根/预检 → 续跑与验证 → 日志与 `Search-Logs` → 编排与文档 → 基准。
+顺序：Phase 0 能力验证（完成）→ 单图（完成）→ 批量/多根/预检（完成）→ 续跑与验证（Phase 2）→ 日志与 `Search-Logs`（Phase 3）→ 编排与文档 → 基准。
 
 红线（违反任一条即不算完成）：
 
 1. 源文件不写、不删、不改名；没有任何 `Remove-Item`/`Move-Item` 指向源。
-2. 最终目标只在验证通过后被替换；失败只留 partial（或按开关保留并标记）。
+2. 最终目标只在验证通过后被替换；失败只留临时文件（或按开关保留并标记）。Phase 1 的做法是先写同目录临时名，回读校验通过后 `Move-Item -Force` 落位。
 3. 预检与正式处理必须调用同一个路径推导函数。
 4. 动画/多页不确定时跳过，不"取第一帧"。
 5. 未指定背景色的透明图转 JPEG 必须拒绝。
-6. 图片 manifest 不复用 `kitVersion=3.8`，不冒充"已完整解码"。
+6. 图片 manifest 不复用 `kitVersion=3.8`，不冒充"已完整解码"（Phase 2 才写清单，届时另立 `schemaVersion`）。
+
+### 10.7 Phase 1 手工验证矩阵
+
+`Compress-Image.ps1` 尚无自动化回归脚本，以下矩阵是 2026-12-01 在 Windows + pwsh 7.6.4 + libvips 8.18.8 上逐项实跑的结果，改代码后照这张表重跑：
+
+| 场景 | 样本 | 期望 / 实测 |
+|---|---|---|
+| 单目录 photo 档 | 10 个混合样本 | 4 成功、5 跳过、1 失败（`trash.jpg`），exit=1 |
+| 体积效果 | Q95 738 KB 照片 / WebP 288 KB | 177.73 KB（75.9%）/ 100.70 KB（65.1%） |
+| EXIF orientation=6 | 1200×800 rot6 | 输出 800×1200，orientation 归一为 1 |
+| 动画 | `anim.gif`（5 帧）、`anim.png`（APNG） | 均 `SKIPPED_ANIMATED_OR_MULTIPAGE`，APNG 靠自扫 `acTL` 拦下 |
+| 伪装扩展名 | `fake.jpg`（实为 PNG） | `SKIPPED_FORMAT_MISMATCH` |
+| 垃圾字节 | `trash.jpg`（500 B） | `FAILED`，不喂 vips |
+| 不支持格式 | `scan.tif` | `SKIPPED_UNSUPPORTED_FORMAT` |
+| 目标撞车 | `photo.jpg` + `photo.png` 都转 PNG | 编码前整批抛错，`-Overwrite` 也不放行 |
+| 多根同叶名 | 两个 `2026` 目录 | 不给 `-InputName` 时抛错；给了则按标签分层 |
+| 续跑/覆盖 | 同输出目录再跑一次 | `SKIPPED_EXISTS`；加 `-Overwrite` 覆盖 |
+| 递归 | `sub\nested.jpg` | 不带 `-Recursive` 10 个候选，带上 11 个并镜像子目录 |
+| 透明转 JPEG | `icon.png` RGBA | 不给 `-AlphaBackground` 启动即 throw；给 `"255 255 255"` 后 1.85 MB→148 KB、3 band |
+| 缩放 | `-MaxLongEdge 800` | 2400×1600 → 800×533 |
+| graphics 档 | 同批样本 | JPEG `SKIPPED_POLICY_PASSTHROUGH`；PNG c9；WebP lossless 变大 → `SKIPPED_NOT_SMALLER` |
+| 元数据 | 注入 3144 B ICC、EXIF | 产物 ICC 仍 3144 B，EXIF 保留 |
+| 空目录 | 空输入 | exit=2 |
+| 超时 | 8000×6000 PNG + `-FileTimeoutSeconds 1` | 约 1.2 s 终止进程、`FAILED`、无残留产物、exit=1 |
+| `-WhatIf` | 任意目录 | 只列清单，不建输出目录、不写文件 |
 

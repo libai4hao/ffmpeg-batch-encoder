@@ -23,11 +23,13 @@
 - `profiles.json`：多分辨率配置、速度和体积估算
 - `Performance-Estimates.md`：720p/1080p/1440p/4K 速度与体积估算模型、换算公式和校准方法
 - `Resolution-Guide.md`：分辨率自适应策略及下采样指南
+- `Compress-Image.ps1`：图片批量压缩（需自备 libvips，与视频侧互不影响）——照相机/截图两档、JPEG/PNG/WebP 三格式、自动摆正、缩放、alpha 摆平、跳过而不是硬压
+- `image-profiles.json`：图片两档 × 三格式参数，**这是图片侧的唯一运行时真值**（脚本每次启动直接读它，改 JSON 立即生效）
 - `docs/PROJECT-PLAN.md`：项目方案——目标与边界、归档策略、质量门槛、里程碑与路线图
-- `docs/CODE-MAP.md`：代码地图——分区表、单文件流水线、数据结构、状态枚举、参数落点、测试地图与改动触点；§10 是图片流水线的目标地图（计划项）
-- `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`：图片压缩子系统实施规格——方案已定稿、Phase 0 已过、**尚未实施**；本版本脚本不含图片处理
+- `docs/CODE-MAP.md`：代码地图——分区表、单文件流水线、数据结构、状态枚举、参数落点、测试地图与改动触点；§10 是图片流水线代码地图
+- `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`：图片压缩子系统实施规格——方案已定稿、Phase 0 已过、Phase 1 核心流水线已落地（`Compress-Image.ps1`）
 - `docs/IMAGE-FORMAT-POLICY.md`：libvips 8.18.8 能力矩阵与保存契约实测记录（丢 alpha、APNG 不可见、`--vips-fatal` 退出码等）
-- `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），不代表已有图片压缩功能
+- `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `CHANGELOG.md`：版本变更记录
 - `docs/REVIEW-HISTORY.md`：审查记录合并版——V3.8 到 V3.10.1 的每轮发现、处理与仍然开放的已知限制；§8 是图片方案复核
@@ -116,7 +118,7 @@ ffmpeg -hide_banner -encoders | findstr /i "libx265 hevc_amf"
 .\Test-Environment.ps1 -Sample "D:\Videos\sample.mp4"
 ```
 
-必须有 `libx265`。环境检查会运行一段 64×64 的超短测试，验证 `-progress pipe:1`、`-fps_mode`（FFmpeg 5.1+）和 `-stats_period` 这些主脚本实际使用的参数；`hevc_amf` 是可选项，会用 320×240、3 帧实际初始化一次（64×64 会被 AMF 直接拒绝，用小帧探测会把可用显卡误报成不可用）。建议首次使用先运行 `Test-Regression.ps1`，它会在 TEMP 创建唯一测试目录，成功后自动清理；失败时保留现场。若传入自定义 `-WorkDirectory`，必须是空目录，默认不会自动删除；只有额外指定 `-CleanupWorkDirectory` 才会在成功后清理。`profiles.json` 是便于查看/版本管理的参数清单，目前不是运行时配置文件，修改 JSON 不会自动改变 PowerShell 脚本内的编码参数；但三者必须一致，`Test-Profile-Consistency.ps1` 会在不一致时报错。AMF 具体参数以当前 FFmpeg 编码器帮助为准：
+必须装有 `libx265` 才能使用视频主流程。图片流程是另一套依赖，需要 libvips（见 §9）；不需要图片就别装，`Test-Environment.ps1` 也不检查它。环境检查会运行一段 64×64 的超短测试，验证 `-progress pipe:1`、`-fps_mode`（FFmpeg 5.1+）和 `-stats_period` 这些主脚本实际使用的参数；`hevc_amf` 是可选项，会用 320×240、3 帧实际初始化一次（64×64 会被 AMF 直接拒绝，用小帧探测会把可用显卡误报成不可用）。建议首次使用先运行 `Test-Regression.ps1`，它会在 TEMP 创建唯一测试目录，成功后自动清理；失败时保留现场。若传入自定义 `-WorkDirectory`，必须是空目录，默认不会自动删除；只有额外指定 `-CleanupWorkDirectory` 才会在成功后清理。`profiles.json` 是便于查看/版本管理的参数清单，目前不是运行时配置文件，修改 JSON 不会自动改变 PowerShell 脚本内的编码参数；但三者必须一致，`Test-Profile-Consistency.ps1` 会在不一致时报错。AMF 具体参数以当前 FFmpeg 编码器帮助为准：
 
 ```powershell
 ffmpeg -hide_banner -h encoder=hevc_amf
@@ -374,6 +376,8 @@ D:\Encoded\Movies\
 - 批次 JSON 汇总：扫描文件数、成功/失败/跳过数、输入/输出总量、成功文件的整体缩减率、输出比源大的文件数、总编码时间，以及验证等级分布（`manifestMatchedFileCount`、`fullDecodeVerifiedFileCount`、`structureOnlyFileCount`、`unverifiedFileCount`、`validationBreakdown`）。
 - 独立 FFmpeg 日志：保存该文件的 stderr 诊断输出；失败时主日志会附上最后 25 行摘要。
 
+> 图片流水线的日志只有 `batch-image-*.log`、`events-image-*.jsonl` 和 `vips-*.log` 三类，没有 CSV 与 summary，`Search-Logs.ps1` 目前也**不认**图片日志（Phase 3 才扩展 `-MediaType`）。图片批次的现场排查请直接看 `_logs\batch-image-*.log`。
+
 ### 日志检索
 
 ```powershell
@@ -460,6 +464,69 @@ D:\Encoded\Movies\
 建议 CRF 试压：实拍 21/22/23，电影 20/21/22，MMD 19/20/21。选肉眼不能稳定区分源片的最高 CRF，而不是机械追求最大的压缩比。
 
 
+## 9. 图片批量压缩（Phase 1）
+
+这条流水线需要 **libvips 8.18.8**（`vips.exe` 与 `vipsheader.exe` 必须同目录），和使用 FFmpeg 的视频流水线互不影响：不共享编码流程，只共享命名、日志、退出码这些约定。装好或换版本后先过门禁：
+
+```powershell
+.\Test-Image-Environment.ps1 -VipsPath "D:\Tools\vips\bin"
+```
+
+`-VipsPath` 不给时按 PATH 找 `vips.exe`。门禁退出码 0 表示这台机器能按方案里的契约跑，1 表示版本或保存契约不符（会逐条说明哪项不符）。
+
+拍照素材重压、截图保真，分别用 `photo` 与 `graphics` 两档：
+
+```powershell
+.\Compress-Image.ps1 -InputPath "D:\Photos\2026-11" -OutputPath "D:\Archive\Photos\2026-11" -Profile photo
+.\Compress-Image.ps1 -InputPath "D:\Shots" -OutputPath "D:\Archive\Shots" -Profile graphics -Recursive
+```
+
+参数都在 `image-profiles.json` 里，**改 JSON 立即生效**（这是图片侧唯一运行时真值，脚本里没有第二份副本）：
+
+| 档位 | JPEG | PNG | WebP | 适用 |
+|---|---|---|---|---|
+| `photo` | Q85 重编码 | compression 6 | Q82 + effort 4 | 照片、实拍，追求体积 |
+| `graphics` | 直通不重编码 | compression 9 | lossless + effort 6 | 截图、线稿、UI 图，避免色带与文字糊边 |
+
+几个常用组合：
+
+```powershell
+# 统一转 WebP，并把长边压到 1920（不放大）
+.\Compress-Image.ps1 -InputPath "D:\Photos" -OutputPath "D:\Out" -TargetFormat WebP -MaxLongEdge 1920
+
+# 透明 PNG 转 JPEG：必须给底色（三个 0-255 的整数），否则启动就报错（libvips 会静默丢 alpha）
+.\Compress-Image.ps1 -InputPath "D:\Icons" -OutputPath "D:\Out" -TargetFormat JPEG -AlphaBackground "255 255 255"
+
+# 多个来源一次跑，用 -InputName 指定各自的输出子目录名（不给就用源目录名）
+.\Compress-Image.ps1 -InputPath "D:\A\2026", "D:\B\2026" -InputName "albumA", "albumB" -OutputPath "D:\Out"
+
+# 覆盖已有产物 / 只看清单不动文件
+.\Compress-Image.ps1 -InputPath "D:\Photos" -OutputPath "D:\Out" -Overwrite
+.\Compress-Image.ps1 -InputPath "D:\Photos" -OutputPath "D:\Out" -WhatIf
+```
+
+处理规则（决定了它为什么"跳过"而不是"硬压"）：
+
+- **格式靠魔数认，扩展名只做初筛**：`fake.jpg` 实际是 PNG 会被拦成 `SKIPPED_FORMAT_MISMATCH`；文件头不认识的记 `FAILED`，不会拿去喂 libvips 碰运气。
+- **动画一律整帧跳过**：GIF 按 `n-pages` 判断；APNG 必须自己扫 `acTL`，因为 libvips 完全看不见这个块，转存会静默丢帧且退出码是 0。状态 `SKIPPED_ANIMATED_OR_MULTIPAGE`。
+- **同格式重压不变小就不发布**：源已经很省时（截图转 PNG）产物可能更大，记 `SKIPPED_NOT_SMALLER` 并保留源文件；显式 `-TargetFormat` 换格式不受这条限制，但会在事件里记 `LargerThanSource`。
+- **旋转与缩放**：有 EXIF orientation 时先摆正（`autorot`），输出 orientation 归一为 1、像素已实际旋转；`-MaxLongEdge` 只缩不放，`-Size force` 语义不受短边限制。
+- **元数据保留**：保存用 `keep=all`，ICC 与 EXIF 随输出带走（实测 3144 字节 ICC 注入样本，产物仍带同长度 profile）。色彩不做转换，CMYK JPEG 由 libvips 朴素转 sRGB（与显式 `colourspace` 同像素值，不经 ICC）。
+- **输出结构镜像输入**：`-Recursive` 时子目录原样重建；多根输入的叶子目录同名、或同一批里 `a.jpg` 与 `a.png` 都转 PNG 这类目标撞车，会在编码前整批拒绝（`-Overwrite` 也不放行）。
+- 首版**不支持 TIFF 输入**（`SKIPPED_UNSUPPORTED_FORMAT`），也不做 HEIC 写入（该构建 `Unsupported compression`）。
+
+日志与视频侧同构，只是文件名带 `image`：
+
+```text
+<OutputPath>\_logs\batch-image-<runId>.log        文本日志
+<OutputPath>\_logs\events-image-<runId>.jsonl     事件流（每个文件一条 file-success/file-skipped/file-failed）
+<OutputPath>\_logs\vips-<runId>\<相对路径>.vips.log   libvips 原生输出
+```
+
+退出码与视频侧一致：`0` 全部成功或跳过、`1` 有文件失败、`2` 没有找到输入图片；默认写 `$global:ImageBatchExitCode`，加 `-ExitWithCode` 才真正 `exit`（便于在同一会话里串多个批次）。单文件超时由 `-FileTimeoutSeconds`（默认 600）控制，超时终止进程树、不发布半成品。
+
+**Phase 1 有意没做的事**（在 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` 的 Phase 2/3 里）：没有清单（`.image-batch.json`）与续跑状态机、没有源指纹复用、没有 CSV/summary 报表、没有进程级 `-MaxWorkers` 并发（当前严格串行，每进程单线程）、没有用 `--vips-fatal` 做完整解码验证。所以现阶段重复跑不会自动跳过已完成文件，只能靠 `SKIPPED_EXISTS`（目标存在即跳过）或 `-Overwrite`。
+
 ## 退出码与计划任务
 
 单独运行 `Compress-Video.ps1` 时，默认把批次退出状态保存在 `$global:FFmpegBatchExitCode`，便于 `Run-NightBatch.ps1` 在同一 PowerShell 会话中汇总。若要让单文件批处理直接向调用进程返回真实退出码（0 成功、1 有失败/需处理输出、2 没有找到输入视频），增加 `-ExitWithCode`：
@@ -481,4 +548,4 @@ D:\Encoded\Movies\
 - **AMF 已实机验证，但质量口径未对齐**：RX 6650 XT + FFmpeg `2026-11-11` 上 `-qp_i`/`-qp_p` 组合实跑通过（主脚本与基准脚本），6 秒 640×360 SDR 样片约 441–455 FPS。AMF 的 CQP 数值与 x265 CRF 不等价，同数字不代表同质量/同体积，按内容 A/B 才能定 QP。报表已把码控模式与质量目标分列（`RateControl`/`QualityTarget`/`QpI`/`QpP`），所以 CSV 里 AMF 行不会再被读成 x265 的 CRF。
 - 真实 HDR 素材仍缺少实机验证；VFR 素材已在 V3.8.8 端到端验证（111 分钟 VFR 录屏，时间戳 passthrough、时长校验、完整解码与续跑均通过）。`profiles.json` 只是文档化参数清单，不是运行时配置；它与两处脚本定义的一致性由 `Test-Profile-Consistency.ps1` 保证（`Test-Regression.ps1` 第 14 步也会跑）。
 - **截断/损坏源文件会被时长校验拒绝**：容器声明时长与实际可解码内容不符时（如下载不完整的 MP4），编码能完成但输出时长校验会判 FAILED，不发布截断输出；这是设计行为，请修复或重新获取源文件。
-- **本版本不含图片压缩**：JPEG/PNG/WebP 的批量压缩子系统只在方案层面定稿（`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`），仓库里还没有 `Compress-Image.ps1`，也没有引入 libvips。需要图片处理请等该子系统实施后用新入口，不要指望 `Compress-Video.ps1` 顺带处理图片。`Test-Image-Environment.ps1` 只是这个子系统的环境门禁（需自备 libvips），它不压缩任何文件。
+- **图片子系统只到 Phase 1**：`Compress-Image.ps1` 能跑单目录/多目录/递归的批量压缩，但没有续跑清单、没有报表、没有并发、没有完整解码验证（见 §9 末段）。TIFF 只能靠外部工具先转；HEIC 只读不写。要长期归档请等 Phase 2 的清单与五态续跑，现在重复跑只有 `SKIPPED_EXISTS` 这一层保护。
