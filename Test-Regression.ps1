@@ -38,7 +38,7 @@ function Get-VideoProbe([string]$Path) {
 }
 
 try {
-    Write-Host "[1/8] 生成 720p、1080p、1440p、4K、1440x1080 SAR、full-range、SDR Main10、BT.2020 SDR/未知 transfer、HDR 保护样片……"
+    Write-Host "[1/9] 生成 720p、1080p、1440p、4K、1440x1080 SAR、full-range、SDR Main10、BT.2020 SDR/未知 transfer、HDR 保护样片……"
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=1280x720:rate=2","-t","2","-an","-c:v","libx264","-preset","ultrafast","-crf","35","-pix_fmt","yuv420p",(Join-Path $sourceDir "fixture-720p.mp4")) "720p"
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=1920x1080:rate=2","-t","2","-an","-c:v","libx264","-preset","ultrafast","-crf","35","-pix_fmt","yuv420p",(Join-Path $sourceDir "fixture-1080p.mp4")) "1080p"
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=2560x1440:rate=1","-t","1","-an","-c:v","libx264","-preset","ultrafast","-crf","38","-pix_fmt","yuv420p",(Join-Path $sourceDir "fixture-1440p.mp4")) "1440p"
@@ -50,12 +50,12 @@ try {
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=1280x720:rate=2,format=yuv420p","-t","2","-an","-c:v","libx265","-preset","ultrafast","-pix_fmt","yuv420p","-profile:v","main","-color_primaries","bt2020","-colorspace","bt2020nc","-x265-params","pools=2:frame-threads=1:log-level=error:colorprim=bt2020:colormatrix=bt2020nc",(Join-Path $sourceDir "fixture-bt2020-unknown.mp4")) "BT.2020 unknown transfer"
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=1280x720:rate=2,format=yuv420p10le","-t","2","-an","-c:v","libx265","-preset","ultrafast","-pix_fmt","yuv420p10le","-profile:v","main10","-color_primaries","bt2020","-color_trc","smpte2084","-colorspace","bt2020nc","-x265-params","pools=2:frame-threads=1:log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",(Join-Path $sourceDir "fixture-hdr10.mp4")) "HDR10 tagged"
 
-    Write-Host "[2/8] 执行混合分辨率批量压制（1440p/4K 最高限制 1080p）……"
+    Write-Host "[2/9] 执行混合分辨率批量压制（1440p/4K 最高限制 1080p）……"
     $global:FFmpegBatchExitCode = 0
     & $compress -InputPath $sourceDir -OutputPath $outputDir -Profile movie -MaxHeight 1080 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress
     if ($global:FFmpegBatchExitCode -ne 0) { throw "回归批次返回非零退出码：$global:FFmpegBatchExitCode" }
 
-    Write-Host "[3/8] 检查 CSV 状态和分辨率……"
+    Write-Host "[3/9] 检查 CSV 状态和分辨率……"
     $reports = Get-ChildItem -LiteralPath (Join-Path $outputDir "_logs") -Filter "report-*.csv" -File
     if (-not $reports) { throw "未生成 CSV 报告" }
     $rows = @(Import-Csv -LiteralPath $reports[0].FullName)
@@ -90,7 +90,7 @@ try {
     $manifestObject = Get-Content -LiteralPath $manifestSample.FullName -Raw | ConvertFrom-Json
     if ([string]::IsNullOrWhiteSpace([string]$manifestObject.encoderParamHash) -or [string]::IsNullOrWhiteSpace([string]$manifestObject.audioPolicyVersion)) { throw "新清单缺少 encoderParamHash/audioPolicyVersion" }
 
-    Write-Host "[4/8] 验证输出 Main/Main10 与完整解码……"
+    Write-Host "[4/9] 验证输出 Main/Main10 与完整解码……"
     foreach ($row in @($r720,$r1080,$r1440,$r4k,$rSar,$rFullRange,$r10,$rBt2020Sdr)) {
         $probe = Get-VideoProbe $row.Output
         $v = @($probe.streams | Where-Object codec_type -eq "video" | Select-Object -First 1)[0]
@@ -102,7 +102,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "输出完整解码检查失败：$($row.Output)" }
     }
 
-    Write-Host "[5/8] 验证断点恢复/重复运行……"
+    Write-Host "[5/9] 验证断点恢复/重复运行……"
     $global:FFmpegBatchExitCode = 0
     & $compress -InputPath $sourceDir -OutputPath $outputDir -Profile movie -MaxHeight 1080 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -VerifyExistingDecode
     if ($global:FFmpegBatchExitCode -ne 0) { throw "第二次运行返回非零退出码：$global:FFmpegBatchExitCode" }
@@ -116,7 +116,7 @@ try {
     if ([int]$resumeSummary.success -ne 0 -or [int]$resumeSummary.verifiedFileCount -ne 8) { throw "重复运行汇总计数错误：success=$($resumeSummary.success), verifiedFileCount=$($resumeSummary.verifiedFileCount)" }
     if ([double]$resumeSummary.verifiedOutputBytes -le 0) { throw "重复运行汇总未统计已验证的既有输出字节数" }
     if ([double]$resumeSummary.outputTotalBytes -ne 0) { throw "重复运行不应将未重新编码的文件计入本次新编码输出" }
-    Write-Host "[5b/8] 验证 FFmpeg 版本变化与输入目录移动不会使已验证输出失效……"
+    Write-Host "[5b/9] 验证 FFmpeg 版本变化与输入目录移动不会使已验证输出失效……"
     foreach ($manifestFile in @(Get-ChildItem -LiteralPath $outputDir -Recurse -Filter "*.ffmpeg-batch.json" -File)) {
         $manifestObject = Get-Content -LiteralPath $manifestFile.FullName -Raw | ConvertFrom-Json
         $manifestObject.ffmpegVersion = "ffmpeg version 0.0 (simulated upgrade)"
@@ -135,7 +135,7 @@ try {
     $driftSkips = @(Import-Csv -LiteralPath $driftReport.FullName | Where-Object Status -eq "SKIPPED_EXISTS").Count
     if ($driftSkips -ne 8) { throw "FFmpeg 版本变化 + 输入目录移动后应仍识别 8 个有效输出，实际 $driftSkips" }
 
-    Write-Host "[6/8] 验证默认模式保留 1440p / 4K 源分辨率……"
+    Write-Host "[6/9] 验证默认模式保留 1440p / 4K 源分辨率……"
     $nativeOutputDir = Join-Path $WorkDirectory "output-native"
     New-Item -ItemType Directory -Force -Path $nativeOutputDir | Out-Null
     $global:FFmpegBatchExitCode = 0
@@ -148,7 +148,7 @@ try {
     if ($native1440.Status -ne "SUCCESS" -or [int]$native1440.OutputWidth -ne 2560 -or [int]$native1440.OutputHeight -ne 1440) { throw "默认模式未保留 1440p 原始分辨率" }
     if ($native4k.Status -ne "SUCCESS" -or [int]$native4k.OutputWidth -ne 3840 -or [int]$native4k.OutputHeight -ne 2160) { throw "默认模式未保留 4K 原始分辨率" }
 
-    Write-Host "[7/8] 验证 anamorphic SAR 4:3 源限高到 720 时仍保持 16:9 显示比例……"
+    Write-Host "[7/9] 验证 anamorphic SAR 4:3 源限高到 720 时仍保持 16:9 显示比例……"
     $sarCapOutputDir = Join-Path $WorkDirectory "output-sar-cap"
     New-Item -ItemType Directory -Force -Path $sarCapOutputDir | Out-Null
     $global:FFmpegBatchExitCode = 0
@@ -162,7 +162,51 @@ try {
     $sarCapVideo = @($sarCapProbe.streams | Where-Object codec_type -eq "video" | Select-Object -First 1)[0]
     if ($sarCapVideo.sample_aspect_ratio -ne "1:1" -or $sarCapVideo.display_aspect_ratio -ne "16:9") { throw "anamorphic SAR 限高后显示比例错误：SAR=$($sarCapVideo.sample_aspect_ratio) DAR=$($sarCapVideo.display_aspect_ratio)" }
 
-    Write-Host "[8/8] 全部回归测试通过（含全跳过批次的安全汇总）。" -ForegroundColor Green
+    Write-Host "[8/9] 验证竖屏短边限制与 HEVC 跳过顺序……"
+    $extraSourceDir = Join-Path $WorkDirectory "source-extra"
+    New-Item -ItemType Directory -Force -Path $extraSourceDir | Out-Null
+    Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=2160x3840:rate=1","-t","1","-an","-c:v","libx264","-preset","ultrafast","-crf","38","-pix_fmt","yuv420p",(Join-Path $extraSourceDir "fixture-portrait-4k.mp4")) "portrait 4K"
+    Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=3840x2160:rate=1","-t","1","-an","-c:v","libx265","-preset","ultrafast","-crf","38","-pix_fmt","yuv420p","-x265-params","pools=2:frame-threads=1:log-level=error",(Join-Path $extraSourceDir "fixture-4k-hevc.mp4")) "4K HEVC"
+    # 3840x2160 -> 1920x1080 and 2160x3840 -> 1080x1920: the same pixel budget regardless of
+    # orientation. Capping the height instead reduced the portrait clip to 606x1080.
+    $portraitOutputDir = Join-Path $WorkDirectory "output-portrait"
+    New-Item -ItemType Directory -Force -Path $portraitOutputDir | Out-Null
+    $global:FFmpegBatchExitCode = 0
+    & $compress -InputPath (Join-Path $extraSourceDir "fixture-portrait-4k.mp4") -OutputPath $portraitOutputDir -Profile movie -MaxShortEdge 1080 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress
+    if ($global:FFmpegBatchExitCode -ne 0) { throw "竖屏短边限制批次返回非零退出码：$global:FFmpegBatchExitCode" }
+    $portraitRows = @(Import-Csv -LiteralPath (Get-ChildItem -LiteralPath (Join-Path $portraitOutputDir "_logs") -Filter "report-*.csv" -File)[0].FullName)
+    $portraitRow = $portraitRows | Where-Object { $_.Source -like "*fixture-portrait-4k.mp4" }
+    if ($portraitRow.Status -ne "SUCCESS" -or [int]$portraitRow.OutputWidth -ne 1080 -or [int]$portraitRow.OutputHeight -ne 1920) { throw "竖屏 4K 限短边 1080 后尺寸错误：$($portraitRow.OutputWidth)x$($portraitRow.OutputHeight)" }
+    $portraitProbe = Get-VideoProbe $portraitRow.Output
+    $portraitVideo = @($portraitProbe.streams | Where-Object codec_type -eq "video" | Select-Object -First 1)[0]
+    if ($portraitVideo.sample_aspect_ratio -ne "1:1" -or $portraitVideo.display_aspect_ratio -ne "9:16") { throw "竖屏短边限制后显示比例错误：SAR=$($portraitVideo.sample_aspect_ratio) DAR=$($portraitVideo.display_aspect_ratio)" }
+    # -SkipExistingHEVC must not hide a required downscale: 4K HEVC under -MaxHeight 1080 has work to do.
+    $hevcScaleDir = Join-Path $WorkDirectory "output-hevc-scale"
+    New-Item -ItemType Directory -Force -Path $hevcScaleDir | Out-Null
+    $global:FFmpegBatchExitCode = 0
+    & $compress -InputPath (Join-Path $extraSourceDir "fixture-4k-hevc.mp4") -OutputPath $hevcScaleDir -Profile movie -MaxHeight 1080 -SkipExistingHEVC -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress
+    if ($global:FFmpegBatchExitCode -ne 0) { throw "HEVC 缩放批次返回非零退出码：$global:FFmpegBatchExitCode" }
+    $hevcScaleRows = @(Import-Csv -LiteralPath (Get-ChildItem -LiteralPath (Join-Path $hevcScaleDir "_logs") -Filter "report-*.csv" -File)[0].FullName)
+    $hevcScaleRow = $hevcScaleRows | Where-Object { $_.Source -like "*fixture-4k-hevc.mp4" }
+    if ($hevcScaleRow.Status -ne "SUCCESS" -or [int]$hevcScaleRow.OutputWidth -ne 1920 -or [int]$hevcScaleRow.OutputHeight -ne 1080) { throw "4K HEVC 在限高 1080 + -SkipExistingHEVC 下应重压到 1920x1080，实际状态=$($hevcScaleRow.Status) 尺寸=$($hevcScaleRow.OutputWidth)x$($hevcScaleRow.OutputHeight)" }
+    # Without a downscale the same flag must still skip, otherwise it would re-encode every HEVC file.
+    $hevcNoopDir = Join-Path $WorkDirectory "output-hevc-noop"
+    New-Item -ItemType Directory -Force -Path $hevcNoopDir | Out-Null
+    $global:FFmpegBatchExitCode = 0
+    & $compress -InputPath (Join-Path $extraSourceDir "fixture-4k-hevc.mp4") -OutputPath $hevcNoopDir -Profile movie -SkipExistingHEVC -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress
+    if ($global:FFmpegBatchExitCode -ne 0) { throw "HEVC 无缩放跳过批次返回非零退出码：$global:FFmpegBatchExitCode" }
+    $hevcNoopRow = @(Import-Csv -LiteralPath (Get-ChildItem -LiteralPath (Join-Path $hevcNoopDir "_logs") -Filter "report-*.csv" -File)[0].FullName) | Where-Object { $_.Source -like "*fixture-4k-hevc.mp4" }
+    if ($hevcNoopRow.Status -ne "SKIPPED_EXISTING_HEVC") { throw "无需缩放的 HEVC 源应保持跳过，实际状态=$($hevcNoopRow.Status)" }
+    # The two caps describe different geometry and must not be combined silently.
+    $mixedCapsRejected = $false
+    try {
+        & $compress -InputPath (Join-Path $extraSourceDir "fixture-portrait-4k.mp4") -OutputPath (Join-Path $WorkDirectory "output-mixed-caps") -MaxHeight 1080 -MaxShortEdge 1080 -NoProgress | Out-Null
+    } catch {
+        if ($_.Exception.Message -match "不能同时指定") { $mixedCapsRejected = $true }
+    }
+    if (-not $mixedCapsRejected) { throw "-MaxHeight 与 -MaxShortEdge 同时指定时未被拒绝" }
+
+    Write-Host "[9/9] 全部回归测试通过（含全跳过批次的安全汇总）。" -ForegroundColor Green
     $testSucceeded = $true
     Write-Host "测试目录：$WorkDirectory"
     Write-Host "首次 CSV：$($reports[0].FullName)"

@@ -8,7 +8,7 @@
 - `Compress-Video.ps1`：批量编码、保护性跳过、验证、CSV 统计
 - `Benchmark-Profile.ps1`：用你的真实素材测出实际 FPS、实时倍速和每小时源视频耗时
 - `Test-Environment.ps1`：检查 FFmpeg、FFprobe、libx265、AMF、`-progress pipe:1`、`-fps_mode` 和 `-stats_period`
-- `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR 样片，回归检查缩放、色彩识别、Main10、解码、断点恢复、被跳过文件的分辨率分类、CSV BOM、清单参数哈希，以及 FFmpeg 版本/输入目录变化后仍能复用已验证输出
+- `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/竖屏 4K/4K HEVC/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR 样片，回归检查缩放、色彩识别、Main10、解码、断点恢复、被跳过文件的分辨率分类、CSV BOM、清单参数哈希、`-MaxShortEdge` 竖屏像素预算、`-SkipExistingHEVC` 不再吞掉缩放，以及 FFmpeg 版本/输入目录变化后仍能复用已验证输出
 - `Test-Audio-Subtitles-Rotation.ps1`：回归检查音轨直拷/FLAC→ALAC/float PCM→AAC 的码率、SRT→mov_text、旋转 90° 的输出尺寸
 - `Test-Filename-Punctuation.ps1`：回归检查中文标点/全角扩展名分隔符、MTS/MPEG/3GP 等扩展名，以及带空格/中文/标点（含 `[ ]`）的目录和嵌套目录能被扫描、正常输出、覆盖发布且不产生 `..mp4`
 - `Test-Benchmark-Profile.ps1`：回归检查 Benchmark 的旋转显示尺寸、MaxHeight、短样片剩余时长、实际帧数/FPS、非 4:2:0 输入保护性拒绝
@@ -134,6 +134,9 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 # 挂起看门狗（需要 dotnet SDK 编译挂起桩；仅有运行时时自动跳过）：
 .\Test-Stall-Watchdog.ps1
+
+# 解码验证超时（V3.9，需要 dotnet SDK；桩只挂起 -f null 全解码，其余转给真实 FFmpeg）：
+.\Test-Verify-Timeout.ps1
 ```
 
 测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、被跳过文件仍有 ResolutionClass、CSV UTF-8 BOM、新清单的 encoderParamHash/audioPolicyVersion、完整解码、第二次运行清单匹配，以及“FFmpeg 版本变化 + 输入目录移动”后仍识别 8 个已验证输出。`Test-Audio-Subtitles-Rotation.ps1` 另外覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声约 192k、单声道约 128k）、SRT→mov_text、旋转 90° 输出 240×320。`Test-Filename-Punctuation.ps1` 覆盖 `。mp4`/`．mp4`/中文标点 + 正常 `.mp4`、空格直接接 `mp4`、MTS/MPEG/3GP 扩展名、带 `[ ]` 的输入/输出/嵌套目录，以及 `-Overwrite` 二次发布，共 11 个文件。`Test-Benchmark-Profile.ps1` 覆盖旋转 90° 后限高到 1080p 的输出尺寸、短样片自动回退起点及按剩余时长截取、FFmpeg 实际帧数/FPS 报告、4:2:2 输入拒绝。V3.8.7 已在 RX 6650 XT 主机上把这四个集成测试和 AMF 主脚本/基准实跑全部执行通过；测试仍只代表当前 Windows/FFmpeg/驱动组合，换驱动或换 FFmpeg 构建后建议重跑。
@@ -175,6 +178,18 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 ```
 
 720p 不会放大；1080p 保持；1440p 和 4K 会按比例缩小到最高 1080p。若你需要保留 4K 母版，不要设置 `-MaxHeight`。
+
+注意 `-MaxHeight` 卡的是"高"，不看画面方向：手机竖拍的 4K（2160×3840）会被压到 606×1080，像素量只有横拍 1920×1080 的三分之一。竖屏素材占多数时改用 `-MaxShortEdge`（V3.9）。
+
+### 可选：按短边统一像素预算（V3.9，推荐用于手机素材）
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos\Phone" -OutputPath "D:\Encoded\Phone-1080p" -Profile live -MaxShortEdge 1080 -Recursive
+```
+
+`-MaxShortEdge` 限制的是旋转后显示尺寸的**短边**，所以横屏 3840×2160 和竖屏 2160×3840 都得到同样约 207 万像素：前者 1920×1080，后者 1080×1920。旁边 1440×1080（4:3）会变成 1440×1080（短边 1080 已达标，不缩放），不放大低分辨率源。
+
+`-MaxShortEdge` 与 `-MaxHeight` 语义不同，**不能同时指定**，同时给出会直接报错。取值同样只允许 0、720、1080、1440、2160。清单（`*.ffmpeg-batch.json`）会记录 `maxShortEdge`；旧清单没有该字段时按 0 处理，不会让你已有的输出失效。
 
 ### 可选：调整 x265 线程池
 
@@ -254,6 +269,8 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 默认不启用 `-SkipExistingHEVC`，因为高码率 HEVC 有时仍有体积优化空间；但对低码率 HEVC 建议先试压，不要盲目二次编码。
 
+V3.9 起该开关只在**确实无事可做**时生效：源已是 HEVC 且不需要缩放/SAR 归一才标记 `SKIPPED_EXISTING_HEVC`（原因 `SOURCE_ALREADY_HEVC_NO_SCALE`）。带 `-MaxHeight`/`-MaxShortEdge` 跑 4K HEVC 库时，需要下采样的文件会正常重压；此前跳过判定排在缩放计算之前，整个 4K HEVC 库会被原样跳过、一帧不缩。
+
 ### 重新压制已有目标
 
 ```powershell
@@ -274,6 +291,10 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 | `-MaxHeight 1080` | 4K/1440p 降到最高 1080p；720p 保持 720p |
 | `-MaxHeight 1440` | 所有显示高度超过 1440 的源按比例降到最高 1440p；低于 1440p 不变 |
 | `-MaxHeight 2160` | 只限制源高度高于 2160 的视频，不做任何放大 |
+| `-MaxShortEdge 1080` | 限制短边：横屏 4K→1920×1080，竖屏 4K→1080×1920，两者像素量一致 |
+| `-MaxShortEdge 720` | 同上，横屏→1280×720，竖屏→720×1280 |
+
+`-MaxHeight` 与 `-MaxShortEdge` 互斥，同时指定会在启动时直接报错。需要"同一像素预算、不分横竖"时用 `-MaxShortEdge`；需要"不管多宽，只限高度"时沿用 `-MaxHeight`。
 
 当前可自动处理 SDR 8-bit 4:2:0 和 SDR 10-bit 4:2:0。PQ、HLG、Dolby Vision 或有明确 HDR mastering/content-light side data 的素材保护性跳过；BT.2020 primaries 单独出现不再直接判 HDR，若 transfer 明确为 bt709 等 SDR 值则允许压制，并将已知 primaries/transfer/matrix 通过白名单写入 x265 VUI。若 HDR 元数据缺失或素材标签本身不可信，仅凭 FFprobe 无法百分之百识别 HDR；疑似 HDR 素材应人工核验。4:2:2、4:4:4、12-bit/更高或未知像素格式保护性跳过；`field_order` 为 tt/bb/tb/bt 的隔行素材保护性跳过，`field_order` 为 unknown/缺失时按逐行处理并在日志里告警（容器没有声明场序的隔行素材需要人工确认）。gamma22/gamma28 的 SDR transfer 无法写入 HEVC VUI，会继续压制但输出 transfer 标记为 unknown 并记录警告。HDR 流程需要进一步保留/验证 Mastering Display、Content Light Level 和 Dolby Vision RPU，不能套用 SDR 参数。
 
@@ -410,10 +431,10 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.8.8）
+## 已知限制（V3.9）
 
 - **Windows PowerShell 5.1 不支持**：已实测 `2>`/`2>>` 在 `Stop` 下会把 FFmpeg/FFprobe 的 stderr 变成终止性异常并留下空日志，因此所有核心脚本加 `#Requires -Version 7.0`。如确实需要 5.1，必须先把所有原生命令改成 `ProcessStartInfo` 捕获（见 CODE-REVIEW）。
-- **看门狗只覆盖编码阶段的 stdout 静默**：`-StallTimeoutSeconds`（默认 600）能终止挂起的 FFmpeg 编码进程，但 ffprobe 探测和完整解码验证仍是无超时等待；`+faststart` 重写大文件期间没有进度输出，阈值需覆盖该静默阶段，网络盘输出建议调大阈值或设 0 关闭。
+- **看门狗与解码验证是两个独立超时**：`-StallTimeoutSeconds`（默认 600）只覆盖编码阶段的 stdout 静默；`-VerifyTimeoutSeconds`（V3.9，默认 0=关闭）覆盖新输出发布前的完整解码，超时按 `FAILED` 记事件 `decode-verify-timeout` 且不提交输出；`-VerifyExistingDecode` 时既有输出的复核同样受它约束（事件 `existing-decode-verify-timeout`）。**ffprobe 探测仍无超时**，`+faststart` 重写大文件期间的静默仍需靠 `-StallTimeoutSeconds` 覆盖。
 - **隔行检测只看 `field_order`**：tt/bb/tb/bt 直接跳过；unknown 按逐行处理并告警，不做 idet 深度探测，标错场序的素材仍可能压出梳状条纹。
 - **gamma22/gamma28 的 transfer 会丢失**：libx265 不接受这两个名称，输出 VUI 标记为 unknown（日志告警），其余像素/色域参数照常保留。
 - **续跑 ETA 启动阶段偏保守**：批次开始时所有未访问文件都计入待处理字节，其中包含马上会被跳过的已验证输出；随着文件被访问会快速扣除，因此第一个文件阶段的 ETA 偏高，随后收敛。首个成功编码完成前仍显示未知。

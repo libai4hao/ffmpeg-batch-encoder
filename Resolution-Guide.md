@@ -1,13 +1,14 @@
-﻿# 多分辨率编码策略 — V3.8（多分辨率代码审查修订版）
+# 多分辨率编码策略 — V3.9（竖屏短边预算修订）
 
 ## 默认原则
 
 1. 用 FFprobe 自动读取编码流的实际宽高、旋转、SAR、帧率、像素格式、位深和色彩标签。
 2. 默认保留源显示分辨率：不把 720p 放大，不把 4K 自动缩为 1080p。
 3. 允许显式指定 `-MaxHeight 720|1080|1440|2160`；只在源显示高度超过上限时下采样，不做上采样。
-4. 不强制修改帧率；不添加 `-r` 或帧率转换滤镜。
-5. 实拍、电影、MMD 是内容语义分类，必须由目录或 `-Profile` 指定，不能仅凭分辨率/FFprobe 自动猜测。
-6. 8-bit SDR 4:2:0 使用 HEVC Main；10-bit SDR 4:2:0 使用 HEVC Main10；HDR/Dolby Vision 和其他色度格式保护性跳过。
+4. 允许显式指定 `-MaxShortEdge 720|1080|1440|2160`（V3.9）；按旋转后显示尺寸的**短边**限制，横屏与竖屏得到同一像素预算。与 `-MaxHeight` 互斥，同时指定直接报错。
+5. 不强制修改帧率；不添加 `-r` 或帧率转换滤镜。
+6. 实拍、电影、MMD 是内容语义分类，必须由目录或 `-Profile` 指定，不能仅凭分辨率/FFprobe 自动猜测。
+7. 8-bit SDR 4:2:0 使用 HEVC Main；10-bit SDR 4:2:0 使用 HEVC Main10；HDR/Dolby Vision 和其他色度格式保护性跳过。
 
 ## 分辨率档位
 
@@ -35,11 +36,27 @@
 # 仅将 4K 缩到最高 1440；720p/1080p 保持
 .\Compress-Video.ps1 -InputPath "D:\Videos\Mixed" -OutputPath "D:\Encoded\Mixed-1440p" -Profile mmd -MaxHeight 1440 -Recursive
 
+# 手机素材（横拍+竖拍混合）：按短边统一到 1080 级像素预算
+.\Compress-Video.ps1 -InputPath "D:\Videos\Phone" -OutputPath "D:\Encoded\Phone-1080p" -Profile live -MaxShortEdge 1080 -Recursive
+
 # 夜间三类目录串行执行
 .\Run-NightBatch.ps1 -LiveInput "D:\Videos\Live" -MovieInput "D:\Videos\Movies" -MmdInput "D:\Videos\MMD" -OutputRoot "D:\Encoded" -Recursive -MaxHeight 0 -X265Pools 8 -X265FrameThreads 2
 ```
 
 `MaxHeight=0` 默认不缩放。缩放使用 Lanczos、按显示宽高比和偶数尺寸输出，并将 SAR 规范为 1:1。遇到非标准 SAR、旋转元数据时，应使用回归样片确认播放方向和画面比例。
+
+## 竖屏与短边预算（V3.9）
+
+`-MaxHeight` 卡的是高度，与画面方向无关。对竖屏素材这等于卡长边：
+
+| 源 | `-MaxHeight 1080` | `-MaxShortEdge 1080` |
+|---|---|---|
+| 3840×2160 横屏 | 1920×1080（2.07 MP） | 1920×1080（2.07 MP） |
+| 2160×3840 竖屏 | 606×1080（0.65 MP） | 1080×1920（2.07 MP） |
+| 1920×1440 4:3 | 1440×1080（1.55 MP） | 1440×1080（短边已达标，不缩放） |
+| 1280×720 | 1280×720（不放大） | 1280×720（不放大） |
+
+同一台手机横拍、竖拍的素材混在一个目录时，用 `-MaxShortEdge` 才能保证归档后像素预算一致；只关心"高度不超过 N"的历史用法继续用 `-MaxHeight`。两者互斥，同时给出会在启动时直接报错。
 
 ## 位深与色彩安全策略
 

@@ -19,12 +19,14 @@ param(
     [switch]$KeepFailedTemp,
     [switch]$SkipExistingHEVC,
     [ValidateRange(0,2160)][int]$MaxHeight = 0,
+    [ValidateRange(0,2160)][int]$MaxShortEdge = 0,
     [ValidateRange(1,32)][int]$X265Pools = 8,
     [ValidateRange(1,16)][int]$X265FrameThreads = 2,
     [switch]$NoProgress,
     [switch]$VerifyExistingDecode,
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1,
     [ValidateRange(0,86400)][int]$StallTimeoutSeconds = 600,
+    [ValidateRange(0,86400)][int]$VerifyTimeoutSeconds = 0,
     [switch]$ExitWithCode
 )
 
@@ -48,6 +50,10 @@ $script:Profiles = @{
 $script:AudioPolicyVersion = "v2-channel-graded"
 if ($CRF -le 0) { $CRF = [int]$script:Profiles[$Profile].CRF }
 if ($MaxHeight -notin @(0,720,1080,1440,2160)) { throw "MaxHeight 仅允许 0、720、1080、1440、2160。" }
+if ($MaxShortEdge -notin @(0,720,1080,1440,2160)) { throw "MaxShortEdge 仅允许 0、720、1080、1440、2160。" }
+if ($MaxShortEdge -gt 0 -and $MaxHeight -gt 0) {
+    throw "MaxShortEdge 与 MaxHeight 不能同时指定：前者按短边限制（横屏与竖屏像素预算一致），后者按高度限制（保留旧行为）。请只保留一个。"
+}
 # The watchdog measures silence between progress lines; FFmpeg emits one block per
 # -stats_period. A threshold below a few refresh periods would kill healthy encodes.
 if ($StallTimeoutSeconds -gt 0 -and $StallTimeoutSeconds -lt ($ProgressRefreshSeconds * 3)) {
@@ -314,11 +320,13 @@ function Invoke-FfmpegWithProgress {
 }
 
 
-function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$LogPath) {
+function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$LogPath, [int]$TimeoutSeconds = 0) {
     # PowerShell's native stderr redirection (2>>) resolves the target as a wildcard path,
     # so an output directory containing "[" or "]" fails with "wildcard path ... did not
     # resolve to a file". Capture both streams through ProcessStartInfo instead and append
     # stderr with Add-Content -LiteralPath, which treats the path literally.
+    # TimeoutSeconds > 0 bounds the wait: the process tree is killed and TimedOut is set so the
+    # caller can tell "ran too long" apart from "failed". 0 keeps the historical wait-forever.
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $FilePath
     foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add([string]$argument) }
@@ -330,17 +338,25 @@ function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$L
     try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch {}
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $psi
+    $timedOut = $false
     try {
         if (-not $process.Start()) { throw "无法启动进程：$FilePath" }
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
+        if ($TimeoutSeconds -gt 0) {
+            if (-not $process.WaitForExit([int]($TimeoutSeconds * 1000))) {
+                $timedOut = $true
+                try { $process.Kill($true) } catch { try { $process.Kill() } catch {} }
+                [void]$process.WaitForExit(10000)
+            }
+        }
+        if (-not $process.HasExited) { $process.WaitForExit() }
         $stdout = $stdoutTask.GetAwaiter().GetResult()
         $stderr = $stderrTask.GetAwaiter().GetResult()
-        $process.WaitForExit()
         if (-not [string]::IsNullOrEmpty($stderr) -and -not [string]::IsNullOrWhiteSpace($LogPath)) {
             Add-Content -LiteralPath $LogPath -Value $stderr -Encoding UTF8
         }
-        return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $stdout; Error = $stderr }
+        return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $stdout; Error = $stderr; TimedOut = $timedOut }
     } finally {
         $process.Dispose()
     }
@@ -709,6 +725,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                         ([int](Get-ObjectField $existingManifest "crf" -1) -eq [int]$CRF) -and
                         ([string](Get-ObjectField $existingManifest "preset" "") -eq [string]$Preset) -and
                         ([int](Get-ObjectField $existingManifest "maxHeight" -1) -eq [int]$MaxHeight) -and
+                        ([int](Get-ObjectField $existingManifest "maxShortEdge" 0) -eq [int]$MaxShortEdge) -and
                         ([int](Get-ObjectField $existingManifest "x265Pools" -1) -eq [int]$X265Pools) -and
                         ([int](Get-ObjectField $existingManifest "x265FrameThreads" -1) -eq [int]$X265FrameThreads) -and
                         ($manifestParamHash -eq "" -or $manifestParamHash -eq $currentEncoderParamHash) -and
@@ -735,10 +752,17 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                         Write-Log "目标文件可读取，但编码/尺寸/位深/时长/字节数与来源清单不一致；不会自动覆盖：$dest" "ERROR" "file-skip-invalid-structure" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
                     } elseif ($manifestMatches) {
                         $existingDecodePassed = $true
+                        $existingDecodeTimeout = $false
                         if ($VerifyExistingDecode) {
-                            Write-Log "对已存在的匹配输出执行完整解码验证：$dest" "INFO" "existing-decode-verify-start" @{ source=$File.FullName; output=$dest }
-                            $existingDecode = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$dest,"-map","0:v:0","-map","0:a?","-f","null","NUL") $script:LogFile
-                            if ($existingDecode.ExitCode -ne 0) { $existingDecodePassed = $false }
+                            Write-Log "对已存在的匹配输出执行完整解码验证：$dest" "INFO" "existing-decode-verify-start" @{ source=$File.FullName; output=$dest; verifyTimeoutSeconds=$VerifyTimeoutSeconds }
+                            $existingDecode = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$dest,"-map","0:v:0","-map","0:a?","-f","null","NUL") $script:LogFile -TimeoutSeconds $VerifyTimeoutSeconds
+                            if ($existingDecode.TimedOut) {
+                                $existingDecodePassed = $false
+                                $existingDecodeTimeout = $true
+                                Write-Log "已有输出的完整解码验证超时（$VerifyTimeoutSeconds 秒），疑似坏盘/网盘断连：$dest" "ERROR" "existing-decode-verify-timeout" @{ source=$File.FullName; output=$dest; verifyTimeoutSeconds=$VerifyTimeoutSeconds }
+                            } elseif ($existingDecode.ExitCode -ne 0) {
+                                $existingDecodePassed = $false
+                            }
                         }
                         if ($existingDecodePassed) {
                             # Populate output byte metrics for verified existing files. This lets
@@ -768,7 +792,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                             Write-Log "跳过（源文件指纹、输出结构及压制参数与清单一致）：$dest" "INFO" "file-skip" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; fullDecodeVerified=[bool]$VerifyExistingDecode }
                         } else {
                             $status = "SKIPPED_INVALID_EXISTING"
-                            $skipReason = "EXISTING_OUTPUT_FULL_DECODE_FAILED"
+                            $skipReason = if ($existingDecodeTimeout) { "EXISTING_OUTPUT_DECODE_VERIFY_TIMEOUT" } else { "EXISTING_OUTPUT_FULL_DECODE_FAILED" }
                             Write-Log "已有输出完整解码失败；不会自动覆盖，请检查后使用 -Overwrite：$dest" "ERROR" "existing-decode-verify-failed" @{ source=$File.FullName; output=$dest; status=$status }
                         }
                     } else {
@@ -919,27 +943,48 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             # are treated as progressive. Keep it visible instead of silently assuming.
             Write-Log "源未声明 field_order（$fieldOrder），按逐行处理；若画面有梳状条纹，请先人工去隔行再压制：$($File.FullName)" "WARN" "file-field-order-unknown" @{ source=$File.FullName; fieldOrder=$fieldOrder; codec=$sourceCodec }
         }
-        if ($SkipExistingHEVC -and $sourceCodec -in @("hevc","h265")) {
-            $skipReason = "SOURCE_ALREADY_HEVC"
-            $status = "SKIPPED_EXISTING_HEVC"
-            Write-Log "跳过已是 HEVC 的源文件（如确实要重压，请不使用 -SkipExistingHEVC）：$($File.FullName)" "WARN" "file-skip-existing-hevc" @{ source=$File.FullName; resolutionClass=$resolutionClass; codec=$sourceCodec; pixelFormat=$pixelFormat }
-            return
-        }
         if ($width -le 0 -or $height -le 0 -or $duration -le 0) { throw "源视频参数不完整" }
         $outputWidth = $displayWidth
         $outputHeight = $displayHeight
         $needScale = $false
-        if ($MaxHeight -gt 0 -and $displayHeight -gt $MaxHeight) {
+        if ($MaxShortEdge -gt 0) {
+            # MaxShortEdge caps the SHORT edge so landscape and portrait footage keep the same
+            # pixel budget: 3840x2160 -> 1920x1080 and 2160x3840 -> 1080x1920. Capping the height
+            # instead (MaxHeight 1080) reduces the same 4K portrait clip to 606x1080, one third
+            # of the pixels, purely because the phone was held upright.
+            $shortEdge = [math]::Min($displayWidth, $displayHeight)
+            if ($shortEdge -gt $MaxShortEdge) {
+                $scaleRatio = $MaxShortEdge / $shortEdge
+                if ($displayWidth -ge $displayHeight) {
+                    $outputHeight = $MaxShortEdge
+                    $outputWidth = [int]([math]::Floor((($displayWidth * $scaleRatio) / 2.0)) * 2)
+                } else {
+                    $outputWidth = $MaxShortEdge
+                    $outputHeight = [int]([math]::Floor((($displayHeight * $scaleRatio) / 2.0)) * 2)
+                }
+                $needScale = $true
+            }
+        } elseif ($MaxHeight -gt 0 -and $displayHeight -gt $MaxHeight) {
             $outputHeight = $MaxHeight
             $outputWidth = [int]([math]::Floor((($outputHeight * $displayAspect) / 2.0)) * 2)
             $needScale = $true
-        } elseif (($displayWidth % 2) -ne 0 -or ($displayHeight % 2) -ne 0 -or [math]::Abs($sar - 1.0) -gt 0.0001) {
+        }
+        if (-not $needScale -and (($displayWidth % 2) -ne 0 -or ($displayHeight % 2) -ne 0 -or [math]::Abs($sar - 1.0) -gt 0.0001)) {
             # Normalize odd 4:2:0 geometry and non-square pixels to even square-pixel output.
             $outputHeight = [int]([math]::Floor($displayHeight / 2.0) * 2)
             $outputWidth = [int]([math]::Floor((($outputHeight * $displayAspect) / 2.0)) * 2)
             $needScale = $true
         }
         if ($outputWidth -lt 2 -or $outputHeight -lt 2) { throw "计算得到的输出分辨率无效：${outputWidth}x${outputHeight}" }
+        # Skip only when there is genuinely nothing to do. The skip used to run before the scale
+        # decision, so a 4K HEVC library under -MaxHeight 1080 was marked SKIPPED_EXISTING_HEVC and
+        # never downscaled.
+        if ($SkipExistingHEVC -and -not $needScale -and $sourceCodec -in @("hevc","h265")) {
+            $skipReason = "SOURCE_ALREADY_HEVC_NO_SCALE"
+            $status = "SKIPPED_EXISTING_HEVC"
+            Write-Log "跳过已是 HEVC 且无需缩放的源文件（如确实要重压，请不使用 -SkipExistingHEVC）：$($File.FullName)" "WARN" "file-skip-existing-hevc" @{ source=$File.FullName; resolutionClass=$resolutionClass; codec=$sourceCodec; pixelFormat=$pixelFormat; reason=$skipReason }
+            return
+        }
         $outputResolutionClass = Get-ResolutionClass $outputWidth $outputHeight
         if ($needScale) {
             # Use precomputed display geometry. A generic scale=w=-2:h=... can calculate against
@@ -1117,9 +1162,13 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
 
         if (-not $NoDecodeVerify) {
-            Write-Log "执行完整视频/音频解码回归检查：$base" "INFO" "decode-verify-start" @{ source=$File.FullName; temp=$temp }
+            Write-Log "执行完整视频/音频解码回归检查：$base" "INFO" "decode-verify-start" @{ source=$File.FullName; temp=$temp; verifyTimeoutSeconds=$VerifyTimeoutSeconds }
             if (-not $NoProgress) { Write-Progress -Id 2 -ParentId 1 -Activity "完整解码验证" -Status "正在完整读取视频和音频流；大文件可能需要较长时间" -PercentComplete 0 }
-            $decodeCheck = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$temp,"-map","0:v:0","-map","0:a?","-f","null","NUL") $script:LogFile
+            $decodeCheck = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$temp,"-map","0:v:0","-map","0:a?","-f","null","NUL") $script:LogFile -TimeoutSeconds $VerifyTimeoutSeconds
+            if ($decodeCheck.TimedOut) {
+                Write-Log "完整解码检查超时（$VerifyTimeoutSeconds 秒），输出未提交：$($File.FullName)" "ERROR" "decode-verify-timeout" @{ source=$File.FullName; temp=$temp; verifyTimeoutSeconds=$VerifyTimeoutSeconds }
+                throw "完整解码检查超时（-VerifyTimeoutSeconds $VerifyTimeoutSeconds 秒）：疑似坏盘、网盘断连或解码器卡死，输出未提交"
+            }
             if ($decodeCheck.ExitCode -ne 0) { throw "完整解码检查失败，退出码：$($decodeCheck.ExitCode)" }
             Write-Log "完整视频/音频解码回归检查通过：$base" "INFO" "decode-verify-success" @{ source=$File.FullName }
         }
@@ -1172,6 +1221,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             crf = $CRF
             preset = $Preset
             maxHeight = $MaxHeight
+            maxShortEdge = $MaxShortEdge
             outputDurationSeconds = [double]$outDuration
             outputCodec = [string](Get-ObjectField $outVideo[0] "codec_name" "")
             outputProfile = [string](Get-ObjectField $outVideo[0] "profile" "")
@@ -1251,7 +1301,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             SourceCodec = $sourceCodec; SourcePixelFormat = $pixelFormat; BitDepth = $bitDepth; ChromaSubsampling = $chromaSubsampling
             Width = $width; Height = $height; DisplayWidth = $displayWidth; DisplayHeight = $displayHeight
             OutputWidth = $outputWidth; OutputHeight = $outputHeight; ResolutionClass = $resolutionClass; OutputResolutionClass = $outputResolutionClass
-            MaxHeight = $MaxHeight; ScaleFilter = $scaleFilter; FPS = [math]::Round($fps,3)
+            MaxHeight = $MaxHeight; MaxShortEdge = $MaxShortEdge; ScaleFilter = $scaleFilter; FPS = [math]::Round($fps,3)
             DurationSeconds = [math]::Round($duration,2); AudioTracks = $audioCount; TextSubtitleTracks = $subtitleCount
             SourceReportedBitrateMbps = $sourceVideoBitrateMbps; SourceBitrateBasis = $sourceBitrateBasis
             SourceBytes = $sourceBytes; OutputBytes = $outBytes
@@ -1278,7 +1328,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
 $ffmpegVersion = (& $script:FFmpeg -version 2>$null | Select-Object -First 1)
 $script:FFmpegVersion = [string]$ffmpegVersion
-Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | CRF=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads }
+Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | CRF=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads }
 $scanTimer = [Diagnostics.Stopwatch]::StartNew()
 $files = @(Get-VideoFiles -Path $resolvedInput -Recurse ([bool]$Recursive) -IsDirectory $inputIsDirectory | Sort-Object FullName)
 $scanTimer.Stop()
@@ -1344,9 +1394,11 @@ $summary = [ordered]@{
     crf = $CRF
     preset = $Preset
     maxHeight = $MaxHeight
+    maxShortEdge = $MaxShortEdge
     x265Pools = $X265Pools
     x265FrameThreads = $X265FrameThreads
     stallTimeoutSeconds = $StallTimeoutSeconds
+    verifyTimeoutSeconds = $VerifyTimeoutSeconds
     filesFound = $files.Count
     success = $success
     failed = $failed

@@ -13,6 +13,7 @@ param(
     [switch]$Overwrite,
     [switch]$KeepFailedTemp,
     [ValidateRange(0,2160)][int]$MaxHeight = 0,
+    [ValidateRange(0,2160)][int]$MaxShortEdge = 0,
     [ValidateRange(0,51)][int]$CRF = 0,
     [ValidateSet("ultrafast","superfast","veryfast","faster","fast","medium","slow","slower","veryslow")][string]$Preset = "slow",
     [switch]$SkipExistingHEVC,
@@ -20,10 +21,13 @@ param(
     [ValidateRange(1,16)][int]$X265FrameThreads = 2,
     [ValidateSet("x265","amf-hevc")][string]$Encoder = "x265",
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1,
-    [ValidateRange(0,86400)][int]$StallTimeoutSeconds = 600
+    [ValidateRange(0,86400)][int]$StallTimeoutSeconds = 600,
+    [ValidateRange(0,86400)][int]$VerifyTimeoutSeconds = 0
 )
 $ErrorActionPreference = "Continue"
 if ($MaxHeight -notin @(0,720,1080,1440,2160)) { throw "MaxHeight 仅允许 0、720、1080、1440、2160。" }
+if ($MaxShortEdge -notin @(0,720,1080,1440,2160)) { throw "MaxShortEdge 仅允许 0、720、1080、1440、2160。" }
+if ($MaxShortEdge -gt 0 -and $MaxHeight -gt 0) { throw "MaxShortEdge 与 MaxHeight 不能同时指定。" }
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $main = Join-Path $here "Compress-Video.ps1"
 if (-not (Test-Path -LiteralPath $main)) { throw "找不到主程序：$main" }
@@ -43,13 +47,14 @@ foreach ($job in $jobs) {
         continue
     }
     $out = Join-Path $OutputRoot $job.Name
-    Write-Host "`n===== $($job.Name) / $($job.Profile) | Encoder=$Encoder | CRF=$(if ($CRF -gt 0) { $CRF } else { 'profile-default' }) | Preset=$Preset | MaxHeight=$MaxHeight | pools=$X265Pools frameThreads=$X265FrameThreads ====="
+    Write-Host "`n===== $($job.Name) / $($job.Profile) | Encoder=$Encoder | CRF=$(if ($CRF -gt 0) { $CRF } else { 'profile-default' }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | pools=$X265Pools frameThreads=$X265FrameThreads ====="
     $params = @{
         InputPath = $job.Input
         OutputPath = $out
         Profile = $job.Profile
         Encoder = $Encoder
         MaxHeight = $MaxHeight
+        MaxShortEdge = $MaxShortEdge
         Preset = $Preset
         CRF = $CRF
         X265Pools = $X265Pools
@@ -64,6 +69,7 @@ foreach ($job in $jobs) {
     if ($SkipExistingHEVC) { $params.SkipExistingHEVC = $true }
     $params.ProgressRefreshSeconds = $ProgressRefreshSeconds
     $params.StallTimeoutSeconds = $StallTimeoutSeconds
+    $params.VerifyTimeoutSeconds = $VerifyTimeoutSeconds
     $global:FFmpegBatchExitCode = 0
     try {
         & $main @params

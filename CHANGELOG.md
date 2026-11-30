@@ -1,5 +1,16 @@
 ﻿# Changelog
 
+## V3.9.0 — 竖屏短边预算、HEVC 跳过顺序与解码验证超时
+
+- **新增 `-MaxShortEdge 720|1080|1440|2160`**：按旋转后显示尺寸的短边限制缩放，横屏与竖屏得到同一像素预算。此前只有 `-MaxHeight`，卡的是高度，手机竖拍 4K（2160×3840）会被压成 606×1080（0.65 MP），而横拍 4K 得到 1920×1080（2.07 MP），同一批素材像素量差 3 倍。现在竖屏 4K 得到 1080×1920。与 `-MaxHeight` 互斥，同时给出启动即报错；不放大低分辨率源、奇数尺寸与 SAR 归一规则不变。`Run-NightBatch.ps1` 透传该参数。
+- **修复 `-SkipExistingHEVC` 吞掉缩放**：跳过判定此前排在缩放计算之前，带 `-MaxHeight 1080` 跑 4K HEVC 库会整批 `SKIPPED_EXISTING_HEVC`，一帧不缩。现在只在“已是 HEVC 且无需缩放/SAR 归一”时跳过，原因记为 `SOURCE_ALREADY_HEVC_NO_SCALE`；需要下采样的 HEVC 正常重压。行为变更已在 README 显式提示，不需要缩放的 HEVC 源仍按原样跳过。
+- **新增 `-VerifyTimeoutSeconds`（默认 0=关闭）**：完整解码验证此前是无超时等待，坏盘/网盘断连/解码器卡死会永久挂住。现在 `Invoke-LoggedNative` 支持超时：超时即杀掉进程树、按 `FAILED` 记事件 `decode-verify-timeout`（`-VerifyExistingDecode` 路径为 `existing-decode-verify-timeout`）、输出不提交、临时文件清理。0 保持历史行为；ffprobe 探测仍无超时（已在已知限制中写明）。
+- **清单新增 `maxShortEdge`**：旧清单缺该字段时按 0 读取，`kitVersion` 仍为 `3.8`，既有已验证输出不会因升级失效；用 `-MaxShortEdge` 与非 0 值的旧输出会被判 `SKIPPED_STALE_EXISTING` 并提示 `-Overwrite`。
+- **CSV/summary 字段**：CSV 增 `MaxShortEdge` 列，summary 增 `maxShortEdge`、`verifyTimeoutSeconds`，`batch-start` 事件同步记录。
+- **新增 `Test-Verify-Timeout.ps1`**：编译“只把 `-f null` 全解码挂起、其余转发真实 FFmpeg”的桩，验证约 5 秒超时终止、`FAILED`、超时事件、输出未发布、无 partial 与残留进程；仅运行时环境自动跳过。
+- **`Test-Regression.ps1` 扩到 9 步**：新增竖屏 4K 限短边、4K HEVC 限高重压、HEVC 无缩放仍跳过、两个参数互斥拒绝四组断言。
+- **不变项**：CRF、preset、x265 AQ/psy-rd、pools/frame-threads、AMF QP、音频/字幕映射、色彩标签透传、原子发布逻辑与 `kitVersion=3.8` 均未改动；`-MaxHeight` 语义保持原样。
+
 ## V3.8.8 — 编码挂起看门狗与输出磁盘预检
 
 - **单文件挂起看门狗（关闭 V3.8.3 起的已知限制）**：进度读取从阻塞 `ReadLine()` 改为 `ReadLineAsync()` + 1 秒切片等待。新增 `-StallTimeoutSeconds`（默认 600，0=关闭）：FFmpeg 连续超过阈值没有任何 stdout 进度输出即判定挂起，终止子进程、保留 stderr 日志、该文件记 `FAILED`（事件 `ffmpeg-stalled`），批次继续处理后续文件。阈值必须 ≥ 3×`-ProgressRefreshSeconds`，否则启动时拒绝。1 秒等待切片同时让 Ctrl+C 及时响应。`Run-NightBatch.ps1` 透传该参数；`batch-start` 事件与 summary 记录 `stallTimeoutSeconds`。
