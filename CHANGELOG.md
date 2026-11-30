@@ -9,6 +9,7 @@
 - **CSV/summary 字段**：CSV 增 `MaxShortEdge` 列，summary 增 `maxShortEdge`、`verifyTimeoutSeconds`，`batch-start` 事件同步记录。
 - **新增 `Test-Verify-Timeout.ps1`**：编译“只把 `-f null` 全解码挂起、其余转发真实 FFmpeg”的桩，验证约 5 秒超时终止、`FAILED`、超时事件、输出未发布、无 partial 与残留进程；仅运行时环境自动跳过。
 - **`Test-Regression.ps1` 扩到 9 步**：新增竖屏 4K 限短边、4K HEVC 限高重压、HEVC 无缩放仍跳过、两个参数互斥拒绝四组断言。
+- **新增 `docs/PROJECT-PLAN.md` 与 `docs/CODE-MAP.md`**：前者写设计意图、边界、归档策略、质量门槛、里程碑与路线图；后者给分区表、`Invoke-One` 十二步流水线、清单/CSV/summary 字段、状态与跳过原因枚举、参数落点、测试地图和改动触点清单。`README.md` 目录同步收录。
 - **不变项**：CRF、preset、x265 AQ/psy-rd、pools/frame-threads、AMF QP、音频/字幕映射、色彩标签透传、原子发布逻辑与 `kitVersion=3.8` 均未改动；`-MaxHeight` 语义保持原样。
 
 ## V3.8.8 — 编码挂起看门狗与输出磁盘预检

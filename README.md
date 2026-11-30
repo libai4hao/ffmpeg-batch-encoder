@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.8.8
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.9.0
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。
@@ -12,12 +12,15 @@
 - `Test-Audio-Subtitles-Rotation.ps1`：回归检查音轨直拷/FLAC→ALAC/float PCM→AAC 的码率、SRT→mov_text、旋转 90° 的输出尺寸
 - `Test-Filename-Punctuation.ps1`：回归检查中文标点/全角扩展名分隔符、MTS/MPEG/3GP 等扩展名，以及带空格/中文/标点（含 `[ ]`）的目录和嵌套目录能被扫描、正常输出、覆盖发布且不产生 `..mp4`
 - `Test-Benchmark-Profile.ps1`：回归检查 Benchmark 的旋转显示尺寸、MaxHeight、短样片剩余时长、实际帧数/FPS、非 4:2:0 输入保护性拒绝
+- `Test-Verify-Timeout.ps1`：构建"只挂起全解码、其余转发真实 FFmpeg"的桩，回归检查解码验证超时终止、`FAILED` 记录、超时事件、输出未发布与进程清理
 - `Run-NightBatch.ps1`：按实拍、电影、MMD 顺序运行整夜批次
 - `START-NIGHT-BATCH.example.ps1`：夜间批次启动脚本模板
 - `Search-Logs.ps1`：按文件名、关键词、级别、状态、预设、时间范围检索日志和 CSV
 - `profiles.json`：多分辨率配置、速度和体积估算
 - `Performance-Estimates.md`：720p/1080p/1440p/4K 速度与体积估算模型、换算公式和校准方法
 - `Resolution-Guide.md`：分辨率自适应策略及下采样指南
+- `docs/PROJECT-PLAN.md`：项目方案——目标与边界、归档策略、质量门槛、里程碑与路线图
+- `docs/CODE-MAP.md`：代码地图——分区表、单文件流水线、数据结构、状态枚举、参数落点、测试地图与改动触点
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `CHANGELOG.md`：版本变更记录
 - `CODE-REVIEW.md`：本轮代码审查、修复项、已知限制和实机验证清单
