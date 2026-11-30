@@ -12,6 +12,7 @@
 - `Test-Audio-Subtitles-Rotation.ps1`：回归检查音轨直拷/FLAC→ALAC/float PCM→AAC 的码率、SRT→mov_text、旋转 90° 的输出尺寸
 - `Test-Filename-Punctuation.ps1`：回归检查中文标点/全角扩展名分隔符、MTS/MPEG/3GP 等扩展名，以及带空格/中文/标点（含 `[ ]`）的目录和嵌套目录能被扫描、正常输出、覆盖发布且不产生 `..mp4`
 - `Test-Benchmark-Profile.ps1`：回归检查 Benchmark 的旋转显示尺寸、MaxHeight、短样片剩余时长、实际帧数/FPS、非 4:2:0 输入保护性拒绝
+- `Test-Stall-Watchdog.ps1`：构建编码期只输出一条进度后挂起的 ffmpeg 桩，回归检查主脚本看门狗的超时终止、`FAILED` 记录、`ffmpeg-stalled` 事件与进程清理
 - `Test-Verify-Timeout.ps1`：构建"只挂起全解码、其余转发真实 FFmpeg"的桩，回归检查解码验证超时终止、`FAILED` 记录、超时事件、输出未发布与进程清理
 - `Test-Probe-Timeout.ps1`：构建永不返回的 ffprobe 桩，回归检查探测超时终止、每个文件 `FAILED`/`probe-timeout`、批次继续处理其余文件、无输出残留
 - `Test-Benchmark-Stall.ps1`：构建只输出一行进度后挂起的 ffmpeg 桩，回归检查 Benchmark 的阈值校验、超时终止、`benchmark-stalled` 事件、半成品与进程清理
@@ -82,7 +83,7 @@ CRF 是恒定质量目标，不是固定码率或固定压缩比。输出体积�
 .\Benchmark-Profile.ps1 -InputFile "D:\Videos\sample.mp4" -Profile all -Encoder x265 -Start "00:05:00" -SampleSeconds 180
 ```
 
-样片不足 8 分钟时，脚本会在未显式给 `-Start` 且默认 5 分钟起点无法截取完整样片时自动回退到 `00:00:00`；显式起点越界会报错，负起点会被拒绝。请求的 `-SampleSeconds` 若超过起点后的剩余片长，会自动截到文件结尾，并以实际样片时长计算进度/ETA。Benchmark 的旋转 90°/270°、SAR 显示尺寸、缩放尺寸和色彩标签与主脚本保持一致；`-MaxHeight` 仅允许 0/720/1080/1440/2160。`-KeepSamples` 保留测试片段（默认删除，只留日志和 CSV）。报告记录样片路径、Profile/CRF/Preset/Encoder、`X265Pools`/`X265FrameThreads`、旋转角度、请求/实际样片时长、实际编码帧数、FPS、实时倍速、每小时源视频预计耗时、测试片段体积、总码率和压缩比。EncodeFPS 优先用 FFmpeg progress 的实际 frame 计数计算，缺失时才回退到输出时长×平均帧率。Benchmark 只接受 SDR 8-bit 4:2:0（`yuv420p`/`yuvj420p`/`nv12`）；10-bit、4:2:2、4:4:4、PQ/HLG、HDR side data、Dolby Vision，以及 BT.2020 transfer 缺失/未知的样片会被拒绝；BT.2020 primaries + 已知 SDR transfer 可以接受。full-range `yuvj420p` 会显式保留 full-range 标签。10-bit SDR 的实际速度请用主脚本 `Compress-Video.ps1` 的 Main10 路径实测。若 FFprobe 未提供源视频流码率，则不会伪造压缩比。用同一片段比较，才能比较不同 profile 的耗时。
+样片不足 8 分钟时，脚本会在未显式给 `-Start` 且默认 5 分钟起点无法截取完整样片时自动回退到 `00:00:00`；显式起点越界会报错，负起点会被拒绝。请求的 `-SampleSeconds` 若超过起点后的剩余片长，会自动截到文件结尾，并以实际样片时长计算进度/ETA。Benchmark 的旋转 90°/270°、SAR 显示尺寸、缩放尺寸和色彩标签与主脚本保持一致；`-MaxHeight` 仅允许 0/720/1080/1440/2160。`-KeepSamples` 保留测试片段（默认删除，只留日志和 CSV）。报告记录样片路径、Profile/CRF/Preset/Encoder、`RateControl`/`QualityTarget`/`QpI`/`QpP`、`X265Pools`/`X265FrameThreads`、旋转角度、请求/实际样片时长、实际编码帧数、FPS、实时倍速、每小时源视频预计耗时、测试片段体积、总码率和压缩比。x265 行的 `RateControl` 是 `CRF`、Qp 两列留空；AMF 行是 `CQP` 并把实际 `qp_i`/`qp_p` 写进 `QpI`/`QpP`，这样同一张表里不会把 AMF 的 QP 与 x265 的 CRF 当成同一单位。EncodeFPS 优先用 FFmpeg progress 的实际 frame 计数计算，缺失时才回退到输出时长×平均帧率。Benchmark 只接受 SDR 8-bit 4:2:0（`yuv420p`/`yuvj420p`/`nv12`）；10-bit、4:2:2、4:4:4、PQ/HLG、HDR side data、Dolby Vision，以及 BT.2020 transfer 缺失/未知的样片会被拒绝；BT.2020 primaries + 已知 SDR transfer 可以接受。full-range `yuvj420p` 会显式保留 full-range 标签。10-bit SDR 的实际速度请用主脚本 `Compress-Video.ps1` 的 Main10 路径实测。若 FFprobe 未提供源视频流码率，则不会伪造压缩比。用同一片段比较，才能比较不同 profile 的耗时。
 
 AMF 快速模式基准：
 
@@ -91,6 +92,8 @@ AMF 快速模式基准：
 ```
 
 AMF 估算速度约 60–150 FPS 仅作为试跑容量规划，实际依赖驱动、FFmpeg AMF 支持、解码瓶颈和质量参数。RX 6650 XT 实测（6 秒 640×360 SDR、QP 20–24）主脚本 441–455 FPS / 17.6–18.2× 实时，基准脚本 205–241 FPS / 8.2–9.6× 实时；小分辨率数字不能直接外推到 1080p/4K。AMF 的 QP 数字不等于 x265 CRF，不能用相同数字判断同质量或同体积。
+
+基准脚本有自己的一套超时（与主脚本互不共享）：`-StallTimeoutSeconds`（默认 600，0=关闭，须 ≥3×`-ProgressRefreshSeconds`）管单组基准编码的进度静默，触发时记 `benchmark-stalled`、终止进程树并删掉半成品样片，不会留下 `bench-*.mp4`；`-ProbeTimeoutSeconds`（默认 120，0=关闭）管样片探测。报告、样片与日志直接写在 `-OutputDirectory`（默认 `.\benchmark-results`）下，可用该参数改到归档盘上，方便 `Search-Logs.ps1 -Root` 统一检索。
 
 ## 3. 获取代码、安装和环境检查
 
@@ -232,7 +235,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 .\Run-NightBatch.ps1 -LiveInput "D:\Videos\Live" -MovieInput "D:\Videos\Movies" -MmdInput "D:\Videos\MMD" -OutputRoot "D:\Encoded" -Recursive -NoProgress
 ```
 
-该脚本按实拍、电影、MMD 顺序串行处理，不会同时启动三个 x265 任务争抢 CPU；任一批次失败会在最后返回非零退出码。`-Preset`、`-CRF`、`-SkipExistingHEVC` 会透传给三个子批次（例如 `-Preset medium -CRF 23 -SkipExistingHEVC`）；某个输入目录里没有视频文件时只记为空批次警告，不计为失败。计划任务必须调用 `pwsh.exe`（PowerShell 7），不要用 `powershell.exe`。
+该脚本按实拍、电影、MMD 顺序串行处理，不会同时启动三个 x265 任务争抢 CPU；任一批次失败会在最后返回非零退出码。`-Preset`、`-CRF`、`-SkipExistingHEVC`、`-MaxHeight`/`-MaxShortEdge`、`-X265Pools`/`-X265FrameThreads` 以及三个超时（`-StallTimeoutSeconds`/`-VerifyTimeoutSeconds`/`-ProbeTimeoutSeconds`）都会透传给三个子批次（例如 `-Preset medium -CRF 23 -SkipExistingHEVC`）；某个输入目录里没有视频文件时只记为空批次警告，不计为失败。计划任务必须调用 `pwsh.exe`（PowerShell 7），不要用 `powershell.exe`。
 
 ### 自定义 CRF / preset
 
@@ -364,8 +367,8 @@ D:\Encoded\Movies\
 
 - 主日志：批次开始、文件扫描、源媒体参数、跳过原因、错误、编码结果、批次汇总。
 - JSONL 事件日志：每行一个 JSON 事件，含时间、级别、事件类型、源文件、输出文件、预设、CRF、状态；编码期间每 30 秒记录一次进度快照。
-- CSV 报告：逐文件完成时间、源/输出精确字节数、MB、缩减百分比、压缩比、`LargerThanSource`、源报告码率及依据、输出视频/总码率、分辨率、帧率、源编码/像素格式、音轨/字幕数、EncodeFPS、实时倍速、每小时源视频预计耗时、编码耗时、总耗时、状态和独立 FFmpeg 日志路径。质量参数分列：`RateControl` 是实际码控模式（`CRF` 或 `CQP`）、`QualityTarget` 是质量目标值、`QpI`/`QpP` 是 AMF 实际用的 QP（x265 行为空），`CRF` 列保留兼容但只表示"质量目标参数"，AMF 下它等于 QP 基准而不是 CRF。CSV 使用 UTF-8 BOM，中文 Windows 的 Excel 可直接打开中文路径。每处理完一个文件就写入一次，异常中断也能保留已完成记录；`-Since` / `-Until` 对 CSV 记录按逐文件完成时间筛选。
-- 批次 JSON 汇总：扫描文件数、成功/失败/跳过数、输入/输出总量、成功文件的整体缩减率、输出比源大的文件数、总编码时间。
+- CSV 报告：逐文件完成时间、源/输出精确字节数、MB、缩减百分比、压缩比、`LargerThanSource`、源报告码率及依据、输出视频/总码率、分辨率、帧率、源编码/像素格式、音轨/字幕数、EncodeFPS、实时倍速、每小时源视频预计耗时、编码耗时、总耗时、验证等级（`ValidationLevel`）、状态和独立 FFmpeg 日志路径。质量参数分列：`RateControl` 是实际码控模式（`CRF` 或 `CQP`）、`QualityTarget` 是质量目标值、`QpI`/`QpP` 是 AMF 实际用的 QP（x265 行为空），`CRF` 列保留兼容但只表示"质量目标参数"，AMF 下它等于 QP 基准而不是 CRF。CSV 使用 UTF-8 BOM，中文 Windows 的 Excel 可直接打开中文路径。每处理完一个文件就写入一次，异常中断也能保留已完成记录；`-Since` / `-Until` 对 CSV 记录按逐文件完成时间筛选。
+- 批次 JSON 汇总：扫描文件数、成功/失败/跳过数、输入/输出总量、成功文件的整体缩减率、输出比源大的文件数、总编码时间，以及验证等级分布（`manifestMatchedFileCount`、`fullDecodeVerifiedFileCount`、`structureOnlyFileCount`、`unverifiedFileCount`、`validationBreakdown`）。
 - 独立 FFmpeg 日志：保存该文件的 stderr 诊断输出；失败时主日志会附上最后 25 行摘要。
 
 ### 日志检索

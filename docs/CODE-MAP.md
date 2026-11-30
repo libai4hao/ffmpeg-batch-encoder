@@ -11,8 +11,8 @@ Compress-Video.ps1        主脚本：一个文件 = 一条流水线（1595 行�
 Run-NightBatch.ps1        批次编排：live / movie / mmd 三组任务，串行调用主脚本
 Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比速度/体积，不改归档产物
 Search-Logs.ps1           日志查询：读 JSONL 事件与 CSV，按状态/事件名/文件过滤
-profiles.json             参数参考（CRF/AQ/psy 的说明性副本，运行时以脚本内 $script:Profiles 为准）
-Test-*.ps1                9 个集成/回归测试，见 §7
+profiles.json             参数参考（CRF/AQ/psy 的说明性副本，运行时以脚本内 $script:Profiles 为准；与两处脚本定义的一致性由 Test-Profile-Consistency.ps1 检查）
+Test-*.ps1                10 个集成/回归测试，见 §7
 docs/                     方案、代码地图与审查记录（PROJECT-PLAN / CODE-MAP / REVIEW-HISTORY）
 ```
 
@@ -43,8 +43,8 @@ Test-*            ──► 调 Compress-Video / Benchmark-Profile 或自建 FFm
 | 371–456 | 探测与指纹 | `Get-Probe`（带探测超时）、`Get-ObjectField`、SHA256、`Get-EncoderParamSignature`、尺寸/字节格式化、AAC 回退码率 |
 | 458–523 | 分辨率几何 | `Get-ResolutionClass`、`Get-DisplayGeometry`（旋转/SAR/显示尺寸） |
 | 525–655 | 路径与文件枚举 | `Convert-Fraction`、`Is-UnderPath`、`Get-VideoNameInfo`、`Get-VideoFiles`、相对路径、`Get-OutputTarget`（596，输出路径唯一真源）、`Assert-NoOutputCollision`（621，批次级冲突预检）、大小 |
-| 658–1455 | **`Invoke-One`** | 单文件全流程，见 §3 |
-| 1457–1584 | 批次主流程 | 输出根校验 → `ffmpeg -version` → `batch-start` → 扫描 → **碰撞预检**（1475）→ `for` 循环 → 分等级汇总 → 退出码 |
+| 658–1464 | **`Invoke-One`** | 单文件全流程，见 §3 |
+| 1467–1595 | 批次主流程 | 输出根校验 → `ffmpeg -version` → `batch-start` → 扫描 → **碰撞预检**（1484）→ `for` 循环 → 分等级汇总 → 退出码 |
 
 ## 3. `Invoke-One` 流水线（单文件 12 步）
 
@@ -52,7 +52,7 @@ Test-*            ──► 调 Compress-Video / Benchmark-Profile 或自建 FFm
 |---|---|---|---|
 | 1 | 662–720 | `Get-OutputTarget` 一次算齐 `dest` / `temp` / `manifestPath`（与碰撞预检同一个函数，不再有第二份命名规则），源指纹（大小 + mtime ticks） | 源在扫描后消失 → `FAILED` |
 | 2 | 720–750 | 取输出目录命名 mutex，读已有清单与结构 | 撞锁 → `SKIPPED_LOCKED` |
-| 3 | 750–910 | 既有输出四态判定；续跑几何优先读清单的 `sourceDisplayWidth/Height`，旧清单缺字段则 `Get-Probe` 重新算显示尺寸（857），`-VerifyExistingDecode` 可复核全解码 | `SKIPPED_EXISTS` / `SKIPPED_STALE_EXISTING` / `SKIPPED_INVALID_EXISTING` / `SKIPPED_UNTRACKED_EXISTING` |
+| 3 | 750–910 | 既有输出四态判定；续跑几何优先读清单的 `sourceDisplayWidth/Height`，旧清单缺字段则 `Get-Probe` 重新算显示尺寸（871），`-VerifyExistingDecode` 可复核全解码 | `SKIPPED_EXISTS` / `SKIPPED_STALE_EXISTING` / `SKIPPED_INVALID_EXISTING` / `SKIPPED_UNTRACKED_EXISTING` |
 | 4 | 917–940 | `Get-Probe`（受 `-ProbeTimeoutSeconds` 约束），取主视频流与格式时长 | 探测超时/失败 → `FAILED`（事件 `probe-timeout`） |
 | 5 | 940–995 | 流分类：音频、文本字幕、位图字幕、附件、data；逐类记录丢弃原因 | 仅记录，不中断 |
 | 6 | 995–1015 | HDR / DV / BT.2020 门禁 | `SKIPPED_HDR` / `SKIPPED_AMBIGUOUS_BT2020` |
@@ -61,7 +61,7 @@ Test-*            ──► 调 Compress-Video / Benchmark-Profile 或自建 FFm
 | 9 | 1055–1100 | **分辨率决策**：`-MaxShortEdge` → `-MaxHeight` → 奇偶/SAR 归一；随后 `-SkipExistingHEVC` 判定；按显示尺寸算类别 | `SKIPPED_EXISTING_HEVC` |
 | 10 | 1100–1200 | 组装 `ffargs`（`-map` 视频/音频/字幕、metadata/chapters、色彩标签——`transferTagDropped` 时不加 `-color_trc`、x265/AMF 参数、faststart、progress）并编码到 `temp` | 非零退出 → `FAILED`（详见 ffmpeg-*.log） |
 | 11 | 1200–1285 | 三级校验：结构比对（分辨率/编码/Profile/位深/色彩/range/时长/音轨数/字幕数）→ 全解码（受 `-VerifyTimeoutSeconds` 约束） | `FAILED`，temp 删除或按 `-KeepFailedTemp` 保留 |
-| 12 | 1285–1455 | 源未变校验 → 原子发布（`Replace`/`Move`）→ 写清单（1321 起，含几何与验证等级）→ 追加 CSV 行（`ValidationLevel`）→ 释放 mutex | 发布失败 → `FAILED` |
+| 12 | 1285–1464 | 源未变校验 → 原子发布（`Replace`/`Move`）→ 写清单（1321 起，含几何与验证等级）→ 追加 CSV 行（1433 起，含 `ValidationLevel`）→ 释放 mutex | 发布失败 → `FAILED` |
 
 关键不变量：**`temp` 是唯一写入目标**，发布前任何异常都不会产生最终文件名；**源文件只读**，全程没有 `Remove-Item` 指向源。
 
@@ -73,15 +73,15 @@ Test-*            ──► 调 Compress-Video / Benchmark-Profile 或自建 FFm
 
 续跑判定读的就是这份文件；新增字段必须给缺省值，否则旧输出会被判 `SKIPPED_STALE_EXISTING`。验证相关的五个键全部是可选的：旧清单缺 `fullDecodeVerified` 时判 `UNKNOWN`，**不得**当成"完整解码通过"。几何五字段缺失时重新探测源文件（行 857），而不是拿 `sourceWidth/Height` 冒充显示尺寸。
 
-### 4.2 CSV 列（行 1420 起）
+### 4.2 CSV 列（行 1433 起）
 
-`CompletedAt`、`Source`、`Output`、`Profile`、`Encoder`、`CRF`、**`RateControl`、`QualityTarget`、`QpI`、`QpP`**、`Preset`、`SourceCodec`、`SourcePixelFormat`、`BitDepth`、`ChromaSubsampling`、`Width/Height`、`DisplayWidth/Height`、`OutputWidth/Height`、`ResolutionClass`、`OutputResolutionClass`、`MaxHeight`、`MaxShortEdge`、`ScaleFilter`、`FPS`、`DurationSeconds`、`AudioTracks`、`TextSubtitleTracks`、`SourceReportedBitrateMbps`、`SourceBitrateBasis`、`SourceBytes`、`OutputBytes`、`SourceMB`、`OutputMB`、`OutputVideoBitrateMbps`、`OutputTotalBitrateMbps`、`ReductionPercent`、`CompressionRatio`、`LargerThanSource`、`FramesEncoded`、`EncodeFPS`、`RealTimeFactor`、`EncodeSeconds`、`TotalElapsedSeconds`、`ProjectedMinutesPerSourceHour`、`Status`、`SkipReason`、`Error`、**`ValidationLevel`**、`FFmpegLog`。
+`CompletedAt`、`Source`、`Output`、`Profile`、`Encoder`、`CRF`、`Preset`、**`RateControl`、`QualityTarget`、`QpI`、`QpP`**、`SourceCodec`、`SourcePixelFormat`、`BitDepth`、`ChromaSubsampling`、`Width/Height`、`DisplayWidth/Height`、`OutputWidth/Height`、`ResolutionClass`、`OutputResolutionClass`、`MaxHeight`、`MaxShortEdge`、`ScaleFilter`、`FPS`、`DurationSeconds`、`AudioTracks`、`TextSubtitleTracks`、`SourceReportedBitrateMbps`、`SourceBitrateBasis`、`SourceBytes`、`OutputBytes`、`SourceMB`、`OutputMB`、`OutputVideoBitrateMbps`、`OutputTotalBitrateMbps`、`ReductionPercent`、`CompressionRatio`、`LargerThanSource`、`FramesEncoded`、`EncodeFPS`、`RealTimeFactor`、`EncodeSeconds`、`TotalElapsedSeconds`、`ProjectedMinutesPerSourceHour`、`Status`、`SkipReason`、`Error`、**`ValidationLevel`**、`FFmpegLog`。
 
 `Output` 只在 `SUCCESS` / `SKIPPED_EXISTS` 时填值，其余为空。`ValidationLevel` 只有 `FULL_DECODE` / `STRUCTURE_ONLY` / `UNKNOWN` 三值，`SUCCESS` 行也可以是 `STRUCTURE_ONLY`（`-NoDecodeVerify`），别按 `Status` 推断验证强度。
 
 质量口径：`RateControl` 为 `CRF`（x265）或 `CQP`（AMF）；`QualityTarget` 是喂给 `-crf` 或 QP 基准的数值；`QpI`/`QpP` 只在 AMF 行有值，等于 `Min(51,CRF)` 与 `Min(51,CRF+2)`，也就是实际传给 `-qp_i`/`-qp_p` 的数字。`CRF` 列是兼容列，AMF 下它不是 CRF，别拿它和 x265 行比较。
 
-### 4.3 summary JSON（行 1530–1560）
+### 4.3 summary JSON（行 1533 起）
 
 批次级：`runId`、起止时间、`elapsedSeconds`、输入输出根、编码参数（含 `rateControl`、`qualityTarget`、`maxShortEdge`、`stallTimeoutSeconds`、`verifyTimeoutSeconds`、`probeTimeoutSeconds`）、`filesFound/success/failed/skipped`、字节汇总、**`verifiedFileCount`（清单与结构匹配数，不是"完整解码数"）**、`manifestMatchedFileCount`、`fullDecodeVerifiedFileCount`、`structureOnlyFileCount`、`unverifiedFileCount`、`validationBreakdown{fullDecode,structureOnly,unknown}`、`resolutionBreakdown`、`report/log/events` 三个产物路径。
 
@@ -95,28 +95,30 @@ V3.10 新增/常用事件：`probe-timeout`（ffprobe 超时，本文件 `FAILED
 
 ## 5. 状态与跳过原因
 
-| Status | SkipReason | 触发点 | 含义 |
+| Status | SkipReason | 触发步骤（§3） | 含义 |
 |---|---|---|---|
-| `SUCCESS` | — | 1249 | 已发布并通过三级校验 |
-| `SKIPPED_EXISTS` | `SOURCE_AND_ENCODING_MANIFEST_MATCH`（加 `-VerifyExistingDecode` 时为 `SOURCE_MANIFEST_AND_FULL_DECODE_MATCH`） | 790–791 | 源指纹 + 参数 + 结构全一致，零成本复用 |
-| `SKIPPED_STALE_EXISTING` | `SOURCE_OR_ENCODING_SETTINGS_CHANGED` | 799–800 | 参数或源变了，需 `-Overwrite` |
-| `SKIPPED_STALE_EXISTING` | `OUTPUT_MANIFEST_VERSION_REQUIRES_REVALIDATION` | 746–747 | 清单版本需重新验证 |
-| `SKIPPED_INVALID_EXISTING` | `OUTPUT_STRUCTURE_DOES_NOT_MATCH_PROVENANCE_SIDECAR` | 750–751 | 文件与清单对不上 |
-| `SKIPPED_INVALID_EXISTING` | `EXISTING_OUTPUT_FULL_DECODE_FAILED` | 794–795 | 复核解码失败 |
-| `SKIPPED_INVALID_EXISTING` | `EXISTING_OUTPUT_DECODE_VERIFY_TIMEOUT` | 794–795 | V3.9：复核解码超时 |
-| `SKIPPED_INVALID_EXISTING` | `EXISTING_OUTPUT_IS_NOT_VALID_HEVC` | 680 | 目标文件不是合法 HEVC |
-| `SKIPPED_INVALID_EXISTING` | `EXISTING_OUTPUT_UNREADABLE_OR_MANIFEST_INVALID: …` | 805 | 读不了或清单坏 |
-| `SKIPPED_UNTRACKED_EXISTING` | `EXISTING_OUTPUT_HAS_NO_PROVENANCE_SIDECAR` | 684 | 有文件无清单，不认领 |
-| `SKIPPED_LOCKED` | `OUTPUT_IS_BEING_PROCESSED_BY_ANOTHER_INSTANCE` | 666 | 另一个实例在写同目录 |
-| `SKIPPED_HDR` | `HDR_OR_DOLBY_VISION: …` | 898 | HDR/DV 隔离 |
-| `SKIPPED_AMBIGUOUS_BT2020` | `BT2020_PRIMARIES_WITH_UNKNOWN_OR_UNSUPPORTED_TRANSFER` | 904 | BT.2020 标签不全 |
-| `SKIPPED_AMF_10BIT` | `AMF_10BIT_PATH_NOT_ENABLED_IN_THIS_KIT` | 921 | AMF 不支持 10-bit 路径 |
-| `SKIPPED_UNSUPPORTED_FORMAT` | `UNSUPPORTED_PIXEL_FORMAT_OR_CHROMA` | 929 | 4:2:2 / 4:4:4 / 12-bit |
-| `SKIPPED_INTERLACED` | `INTERLACED_SOURCE: field_order=…` | 936 | 隔行源 |
-| `SKIPPED_EXISTING_HEVC` | `SOURCE_ALREADY_HEVC_NO_SCALE` | 983 | V3.9：已是 HEVC 且无需缩放 |
-| `FAILED` | — | 1252 | 任何异常；`Error` 列给原因 |
+| `SUCCESS` | — | 步 12 | 已发布并通过三级校验 |
+| `SKIPPED_EXISTS` | `SOURCE_AND_ENCODING_MANIFEST_MATCH`（加 `-VerifyExistingDecode` 时为 `SOURCE_MANIFEST_AND_FULL_DECODE_MATCH`） | 步 3 | 源指纹 + 参数 + 结构全一致，零成本复用 |
+| `SKIPPED_STALE_EXISTING` | `SOURCE_OR_ENCODING_SETTINGS_CHANGED` | 步 3 | 参数或源变了，需 `-Overwrite` |
+| `SKIPPED_STALE_EXISTING` | `OUTPUT_MANIFEST_VERSION_REQUIRES_REVALIDATION` | 步 3 | 清单版本需重新验证 |
+| `SKIPPED_INVALID_EXISTING` | `OUTPUT_STRUCTURE_DOES_NOT_MATCH_PROVENANCE_SIDECAR` | 步 3 | 文件与清单对不上 |
+| `SKIPPED_INVALID_EXISTING` | `EXISTING_OUTPUT_FULL_DECODE_FAILED` | 步 3 | 复核解码失败 |
+| `SKIPPED_INVALID_EXISTING` | `EXISTING_OUTPUT_DECODE_VERIFY_TIMEOUT` | 步 3 | V3.9：复核解码超时 |
+| `SKIPPED_INVALID_EXISTING` | `EXISTING_OUTPUT_IS_NOT_VALID_HEVC` | 步 2 | 目标文件不是合法 HEVC |
+| `SKIPPED_INVALID_EXISTING` | `EXISTING_OUTPUT_UNREADABLE_OR_MANIFEST_INVALID: …` | 步 2 | 读不了或清单坏 |
+| `SKIPPED_UNTRACKED_EXISTING` | `EXISTING_OUTPUT_HAS_NO_PROVENANCE_SIDECAR` | 步 3 | 有文件无清单，不认领 |
+| `SKIPPED_LOCKED` | `OUTPUT_IS_BEING_PROCESSED_BY_ANOTHER_INSTANCE` | 步 2 | 另一个实例在写同目录 |
+| `SKIPPED_HDR` | `HDR_OR_DOLBY_VISION: …` | 步 6 | HDR/DV 隔离 |
+| `SKIPPED_AMBIGUOUS_BT2020` | `BT2020_PRIMARIES_WITH_UNKNOWN_OR_UNSUPPORTED_TRANSFER` | 步 6 | BT.2020 标签不全 |
+| `SKIPPED_AMF_10BIT` | `AMF_10BIT_PATH_NOT_ENABLED_IN_THIS_KIT` | 步 7 | AMF 不支持 10-bit 路径 |
+| `SKIPPED_UNSUPPORTED_FORMAT` | `UNSUPPORTED_PIXEL_FORMAT_OR_CHROMA` | 步 7 | 4:2:2 / 4:4:4 / 12-bit |
+| `SKIPPED_INTERLACED` | `INTERLACED_SOURCE: field_order=…` | 步 8 | 隔行源 |
+| `SKIPPED_EXISTING_HEVC` | `SOURCE_ALREADY_HEVC_NO_SCALE` | 步 9 | V3.9：已是 HEVC 且无需缩放 |
+| `FAILED` | — | 任意步 | 任何异常；`Error` 列给原因 |
 
-退出码：`0` 全成功，`1` 有失败或需处理项，`2` 输入/输出根等前置校验失败（`-ExitWithCode` 才真正 `exit`）。
+行号故意不写：`Invoke-One` 每次改动都会移位，步骤号与 §3 表一一对应，比行号耐用。
+
+退出码：`0` 全成功，`1` 有失败或需处理项（`FAILED` / `SKIPPED_INVALID_EXISTING` / `SKIPPED_STALE_EXISTING` / `SKIPPED_UNTRACKED_EXISTING` 都计入），`2` 没找到输入视频（`batch-empty`）；路径/参数前置校验是直接抛异常终止，不走退出码。只有 `-ExitWithCode` 才真正 `exit`。
 
 两条与状态正交的信息：
 
@@ -127,17 +129,20 @@ V3.10 新增/常用事件：`probe-timeout`（ffprobe 超时，本文件 `FAILED
 
 | 参数 | 校验 | 生效点 | 进清单 | 进 CSV/summary |
 |---|---|---|---|---|
-| `-Profile` / `-Encoder` / `-CRF` / `-Preset` | 内置表 / ValidateSet | 参数装配段 | 是 | 是 |
-| `-MaxHeight` | 52 | 分辨率决策 | 是（`maxHeight`） | 是 |
-| `-MaxShortEdge` | 53–56（与 MaxHeight 互斥） | 分辨率决策 | 是（`maxShortEdge`） | 是 |
-| `-SkipExistingHEVC` | — | 分辨率决策之后 | 否 | 否 |
-| `-X265Pools` / `-X265FrameThreads` | ValidateRange | `-x265-params`，并入 `encoderParamHash` | 是 | 是 |
-| `-StallTimeoutSeconds` | 59–61 | `Invoke-FfmpegWithProgress` 内的看门狗判定 | 否 | summary + `batch-start` |
-| `-ProbeTimeoutSeconds` | 30（ValidateRange 0–86400，默认 120） | 375（`Get-Probe` → `Invoke-LoggedNative -TimeoutSeconds`） | 否 | summary + `batch-start` + `probe-timeout` 事件 |
-| `-VerifyTimeoutSeconds` | ValidateRange | 既有复核、新输出全解码 | 否 | summary + 事件 |
+| `-InputPath` / `-OutputPath` | 磁盘根目录必须显式给 `-OutputPath`；输出≠输入、也不能是输入父目录 | 路径解析段 | 否 | summary `input`/`output` |
+| `-Profile` / `-Encoder` / `-CRF` / `-Preset` | 内置表 / ValidateSet / `ValidateRange(0,51)`（0=用 profile 值） | 参数装配段 | 是 | 是 |
+| `-MaxHeight` | `ValidateRange(0,2160)`，且只允许 0/720/1080/1440/2160 | 分辨率决策 | 是（`maxHeight`） | 是 |
+| `-MaxShortEdge` | 同上；与 `-MaxHeight` 互斥 | 分辨率决策 | 是（`maxShortEdge`） | 是 |
+| `-SkipExistingHEVC` | switch | 分辨率决策之后 | 否 | 否 |
+| `-X265Pools` / `-X265FrameThreads` | `ValidateRange(1,32)` / `(1,16)` | `-x265-params`，并入 `encoderParamHash` | 是 | 是 |
+| `-ProgressRefreshSeconds` | `ValidateRange(1,60)` | 进度刷新；同时决定看门狗下限 | 否 | 否 |
+| `-StallTimeoutSeconds` | `ValidateRange(0,86400)`，须为 0 或 ≥3×`ProgressRefreshSeconds` | `Invoke-FfmpegWithProgress` 内的看门狗判定 | 否 | summary + `batch-start` |
+| `-ProbeTimeoutSeconds` | `ValidateRange(0,86400)`，默认 120 | `Get-Probe` → `Invoke-LoggedNative -TimeoutSeconds` | 否 | summary + `batch-start` + `probe-timeout` 事件 |
+| `-VerifyTimeoutSeconds` | `ValidateRange(0,86400)`，默认 0=关闭 | 既有复核、新输出全解码 | 否 | summary + 事件 |
 | `-VerifyExistingDecode` | switch | 既有输出复核段 | 否 | summary 字段 `verifyExistingDecode` |
 | `-Overwrite` / `-KeepFailedTemp` | switch | 四态判定 / 失败清理；**不绕过输出碰撞预检** | 否 | 否 |
 | `-Recursive` / `-NoProgress` / `-NoDecodeVerify` | switch | 扫描 / 进度 / 结构校验（`NoDecodeVerify` 决定清单的 `fullDecodeVerified`） | `NoDecodeVerify` 结果进清单 | 是（`ValidationLevel`） |
+| `-ExitWithCode` | switch | 末尾 `exit`；默认只写 `$global:FFmpegBatchExitCode` | 否 | 否 |
 
 `-CRF` 是双语义参数：x265 下就是 CRF；AMF 下是 QP 基准，实际编码参数是 `-rc cqp -qp_i Min(51,CRF) -qp_p Min(51,CRF+2)`。改这里必须同步 CSV 的 `RateControl`/`QpI`/`QpP`，否则报表会重新把 QP 当成 CRF。profile 的 CRF/x265 参数同时存在于主脚本 `$script:Profiles`、`Benchmark-Profile.ps1` 的 `$profiles` 与 `profiles.json`，改一处就要跑 `Test-Profile-Consistency.ps1`。
 
@@ -184,6 +189,6 @@ V3.10 的两类改动可以作为另外两个模板：
 
 1. `Invoke-FfmpegWithProgress`（193）—— 先搞清一次编码怎么跑、进度和看门狗怎么工作。
 2. `Invoke-One` 的 3→10 步（750–1200）—— 一条视频怎么被判定、被缩放、被压。
-3. 11→12 步（1200–1455）—— 为什么不会产出坏文件。
-4. 主流程（1457–1584）—— 批次怎么记账、碰撞预检在哪一步。
+3. 11→12 步（1200–1464）—— 为什么不会产出坏文件。
+4. 主流程（1467–1595）—— 批次怎么记账、碰撞预检在哪一步。
 5. `Get-DisplayGeometry`（478）与 `Get-OutputTarget`（596）—— 只有遇到旋转/非方形像素、或要改输出命名时再回来读。

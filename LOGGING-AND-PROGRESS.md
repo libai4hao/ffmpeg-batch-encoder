@@ -49,6 +49,8 @@
 
 ## 代码审查补充
 
-- 批次 ETA 使用已完成文件的累计处理耗时做粗估，第一项样本未完成前显示 `--:--:--`；批次百分比按文件数而非素材时长加权。
+- 批次 ETA 按**字节吞吐**估算（已完成文件的字节数 ÷ 实际耗时，再乘剩余字节），不是按文件数或时长线性外推；第一项样本未完成前显示 `--:--:--`，启动阶段偏保守。批次百分比仍按文件数加权。
 - `-VerifyExistingDecode` 可选地对符合 sidecar 的旧输出执行完整解码复核。
 - `-ExitWithCode` 让单个主脚本向计划任务返回真实退出码；嵌套批次由 `Run-NightBatch.ps1` 自己汇总。
+- 三段超时互不替代：`-ProbeTimeoutSeconds`（探测，默认 120）、`-StallTimeoutSeconds`（编码期 stdout 静默，默认 600）、`-VerifyTimeoutSeconds`（全解码，默认 0=关闭）。超时事件分别是 `probe-timeout`、`ffmpeg-stalled`、`decode-verify-timeout`。
+- 报表里判断"验证到什么程度"看 CSV 的 `ValidationLevel`（`FULL_DECODE`/`STRUCTURE_ONLY`/`UNKNOWN`）与 summary 的 `fullDecodeVerifiedFileCount`；不要用 `Status=SUCCESS` 推断完整解码已执行。

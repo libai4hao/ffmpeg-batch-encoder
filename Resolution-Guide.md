@@ -1,4 +1,4 @@
-# 多分辨率编码策略 — V3.9（竖屏短边预算修订）
+# 多分辨率编码策略 — V3.10.1（竖屏短边预算沿用 V3.9）
 
 ## 默认原则
 
@@ -80,11 +80,17 @@
 
 程序将输出分辨率与预期尺寸（考虑旋转、MaxHeight、SAR 和偶数尺寸）比较，容差 2 像素；验证输出 HEVC codec、时长、音轨/文本字幕数量，并可执行完整解码验证。色彩和主观画质仍需在目标设备上抽样检查。
 
+## V3.10 续跑与验证口径
+
+- 清单从 V3.10 起保存 `sourceSar`、`sourceRotation`、`sourceDisplayWidth/Height`、`sourceResolutionClass`。续跑直接复用这些显示几何，因此非方形像素或带旋转的素材第二次运行时，CSV 的 `DisplayWidth/Height` 与 `ResolutionClass` 与首次编码一致；旧清单缺字段时会重新探测源文件，而不是拿编码尺寸顶替显示尺寸。
+- 清单同时保存验证等级（`structureVerified`、`fullDecodeVerified`、`decodeVerifySkipped`）。CSV 的 `ValidationLevel` 只有 `FULL_DECODE` / `STRUCTURE_ONLY` / `UNKNOWN` 三态：`-NoDecodeVerify` 产生的输出、以及 V3.10 之前没有该字段的旧清单，都不会被当作"完整解码通过"。
+- 分辨率分类（`ResolutionClass`）按**显示尺寸**计算，所以 1280×720 SAR 2:1 的素材显示为 2560×720，归 `QHD_1440P_CLASS`，而不是 `HD_720P_CLASS`。
+
 ## V3.4 额外保护
 
 - 每条视频的报告变量在文件处理前初始化，避免 StrictMode 下提前失败后 `finally` 再因未定义字段覆盖原始异常。
 - 同一目标输出使用命名 Mutex 防止不同 PowerShell 实例争用同一个临时文件。
-- 成功输出生成旁置 `*.ffmpeg-batch.json`，记录源路径、源文件大小/最后修改时间、预设、CRF、Preset、MaxHeight、线程数、FFmpeg 版本及输出尺寸、位深/像素格式、时长和输出大小。重复运行会先核对输出结构与清单，再决定是否跳过。
+- 成功输出生成旁置 `*.ffmpeg-batch.json`，记录源路径、源文件大小/最后修改时间、预设、CRF、Preset、MaxHeight、线程数、FFmpeg 版本及输出尺寸、位深/像素格式、时长和输出大小；V3.10 起另记显示几何（SAR/旋转/显示宽高/分类）与验证等级（`structureVerified`/`fullDecodeVerified`/`decodeVerifySkipped`）。重复运行会先核对输出结构与清单，再决定是否跳过。
 - BT.2020 SDR 的 primaries/transfer/matrix 通过受限白名单进入 x265 VUI，避免将 BT.2020 标签直接当作 HDR。
 
 

@@ -18,7 +18,7 @@
 - **`-ProbeTimeoutSeconds`（P2，默认 120，0=关闭）**：ffprobe 探测从此有超时，坏盘/休眠移动硬盘/掉线网络共享不会再让整批卡在第一步。超时终止进程树，该文件记 `FAILED`、事件 `probe-timeout`，批次继续；探测已超时的文件不再在收尾阶段重复探测一次（坏盘上每文件少等一个阈值）。`Run-NightBatch.ps1` 透传到三个子批次。
 - **Benchmark 挂起看门狗（P2）**：基准脚本的进度读取从阻塞 `ReadLine()` 改为 `ReadLineAsync()` + 1 秒切片，新增 `-StallTimeoutSeconds`（默认 600，0=关闭，必须 ≥3×刷新周期）。挂起时终止进程树、记 `benchmark-stalled`、删除半成品样片并抛出；`Invoke-BenchCaptured` 也支持超时（用于探测），失败时清理残留样片。
 - **其他**：主脚本看门狗改用 `Kill($true)` 终止进程树，与 `Invoke-LoggedNative` 的清理策略一致；`batch-start` 事件与 summary 记录 `probeTimeoutSeconds`。
-- **测试**：`Test-Regression.ps1` 扩到 12 步，新增 gamma 2.2（bt470m）标签端到端透传、SAR 2:1 显示尺寸、续跑与首次编码的显示尺寸/分类/输出尺寸/验证等级一致、旧清单缺显示字段时重新探测、`-NoDecodeVerify` 的等级与汇总口径、`demo.mp4` 与 `demo。mp4` 在带/不带 `-Overwrite` 时都被整批拒绝；新增 `Test-Probe-Timeout.ps1`（永不返回的 ffprobe 桩）与 `Test-Benchmark-Stall.ps1`（只输出一行进度后挂起的 ffmpeg 桩）。本轮在 Windows 11 + pwsh 7.6.4 + FFmpeg 2026-11-11 上实跑通过：`Test-Regression`、`Test-Probe-Timeout`、`Test-Benchmark-Stall`。
+- **测试**：`Test-Regression.ps1` 扩到 12 步（V3.10.1 又加了 AMF 质量口径与 Profile 一致性两步，现为 14 步），新增 gamma 2.2（bt470m）标签端到端透传、SAR 2:1 显示尺寸、续跑与首次编码的显示尺寸/分类/输出尺寸/验证等级一致、旧清单缺显示字段时重新探测、`-NoDecodeVerify` 的等级与汇总口径、`demo.mp4` 与 `demo。mp4` 在带/不带 `-Overwrite` 时都被整批拒绝；新增 `Test-Probe-Timeout.ps1`（永不返回的 ffprobe 桩）与 `Test-Benchmark-Stall.ps1`（只输出一行进度后挂起的 ffmpeg 桩）。本轮在 Windows 11 + pwsh 7.6.4 + FFmpeg 2026-11-11 上实跑通过：`Test-Regression`、`Test-Probe-Timeout`、`Test-Benchmark-Stall`。
 - **不变项**：CRF、preset、x265 AQ/psy-rd、pools/frame-threads、AMF QP、音频/字幕映射、HDR 保护性跳过、原子发布、`kitVersion=3.8`、`-MaxHeight`/`-MaxShortEdge` 语义均未改动。
 
 ## V3.9.0 — 竖屏短边预算、HEVC 跳过顺序与解码验证超时
