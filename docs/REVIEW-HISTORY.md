@@ -1,6 +1,6 @@
 # 审查记录（合并版）
 
-本文合并自原仓库根目录的 `CODE-REVIEW.md`、`REVIEW-V3.8.6.md`、`CONSISTENCY-AUDIT.md`，并补入 V3.9.0 与 V3.10.0 两轮，按时间线排列。三份原文件已删除，需要逐字对照旧版时用 git 历史（例如 `git log --all -- CODE-REVIEW.md`）。正文里出现的「CODE-REVIEW」「CONSISTENCY-AUDIT」等旧名，指的就是本文对应章节。
+本文合并自原仓库根目录的 `CODE-REVIEW.md`、`REVIEW-V3.8.6.md`、`CONSISTENCY-AUDIT.md`，并补入 V3.9.0、V3.10.0 与 V3.10.1 三轮，按时间线排列。三份原文件已删除，需要逐字对照旧版时用 git 历史（例如 `git log --all -- CODE-REVIEW.md`）。正文里出现的「CODE-REVIEW」「CONSISTENCY-AUDIT」等旧名，指的就是本文对应章节。
 
 阅读提示：原始记录中的行号、版本号、测试步骤编号都是当轮的实测快照，只用于说明当时的定位与结论，不要当现值用。当前行为以 `README.md` 和 `docs/CODE-MAP.md` 为准。
 
@@ -17,24 +17,24 @@
 | V3.8.6 | 发布包复核 | Benchmark 与主脚本口径不一致、短片样片边界、时长容差过松 | 已修；新增 `Test-Benchmark-Profile.ps1` |
 | V3.8.7 | 目标主机实机复核（Win11 + pwsh 7.6.4 + RX 6650 XT） | AMF 路径跑通、未探测源文件的跳过行几何缺失、Environment 误报 AMF | 已修；`Get-DisplayGeometry` 复用 |
 | V3.9.0 | 第三方 review pack（设计级） | 6 项 P0/P1 全部已在源码实现，非缺陷；真正要修 3 项 | `-MaxShortEdge`、HEVC 跳过顺序、解码验证超时 |
-| V3.10.0 | 第三方包审查 9 条（P1×2/P2×4/P3×3） + 本机实跑复核 | 9 条全部成立（P3-7/8 属结构性建议）；gamma22 前提有误 | 6 项 P1/P2 修复 + 2 个新测试；P3-7/8 进路线图 |
+| V3.10.0 | 第三方包审查 9 条（P1×2/P2×4/P3×3） + 本机实跑复核 | 9 条全部成立（P3-7/8 属结构性建议）；gamma22 前提有误 | 6 项 P1/P2 修复 + 2 个新测试；P3-7/8 顺延 |
+| V3.10.1 | 上轮顺延项 | AMF 行把 QP 装在 CRF 列、Profile 三处副本无测试 | 报表四列 + `Test-Profile-Consistency.ps1`，回归 14 步 |
 
-## 2. 仍开放的问题（截至 V3.10.0）
+## 2. 仍开放的问题（截至 V3.10.1）
 
 尚未关闭，已进 `docs/PROJECT-PLAN.md` 路线图或列为已知限制：
 
-1. **AMF 质量口径未对齐**：CQP 与 x265 CRF 不可按数字互换，缺同内容 A/B 曲线。
+1. **AMF 质量口径未对齐**：CQP 与 x265 CRF 不可按数字互换，报表虽已分列，仍缺同内容 A/B 曲线。
 2. **profile psy-rd 待确认**：live 走 x265 默认 2.0、movie 1.0、mmd 1.5，是否重排属调参决策。
-3. **Profile 定义三处副本**：主脚本、Benchmark、profiles.json 各一份，缺一致性回归测试。
-4. **AMF 报表字段**：AMF 行的 `CRF` 列实际是 QP 目标，缺 `rateControl`/`qualityTarget`/`qpI`/`qpP`。
-5. **隔行只按 `field_order`**：未做 `idet` 深探测，标错场序的素材仍可能被当逐行。
-6. **源指纹非内容哈希**：大小 + mtime 相同但内容变化识别不出。
-7. **续跑 ETA 启动阶段偏保守**：未访问的待处理文件先计入。
-8. **HDR 判定依赖元数据**：transfer/primaries/side data 被剥净或错标时无法识别。
-9. **只支持 PowerShell 7**：5.1 明确不支持（见 V3.8.3 实测）。
-10. **MP4/HEVC 非全设备兼容**：部分设备需 HEVC 扩展或不支持 Main10。
-11. **Benchmark 口径**：仅代表 SDR 8-bit 4:2:0 视频通道，不代表 Main10、音频/字幕或整机吞吐。
-12. **旧清单验证等级不可追溯**：V3.10 之前的输出永远是 `UNKNOWN`，要 `FULL_DECODE` 需重跑或 `-VerifyExistingDecode`。
+3. **隔行只按 `field_order`**：未做 `idet` 深探测，标错场序的素材仍可能被当逐行。
+4. **源指纹非内容哈希**：大小 + mtime 相同但内容变化识别不出。
+5. **续跑 ETA 启动阶段偏保守**：未访问的待处理文件先计入。
+6. **HDR 判定依赖元数据**：transfer/primaries/side data 被剥净或错标时无法识别。
+7. **只支持 PowerShell 7**：5.1 明确不支持（见 V3.8.3 实测）。
+8. **MP4/HEVC 非全设备兼容**：部分设备需 HEVC 扩展或不支持 Main10。
+9. **Benchmark 口径**：仅代表 SDR 8-bit 4:2:0 视频通道，不代表 Main10、音频/字幕或整机吞吐。
+10. **旧清单验证等级不可追溯**：V3.10 之前的输出永远是 `UNKNOWN`，要 `FULL_DECODE` 需重跑或 `-VerifyExistingDecode`。
+11. **profile 仍是三处副本**：一致性由测试保证，不是单一数据源；新增 profile 必须同步三处。
 
 已关闭（历史记录里曾列为限制）：
 
@@ -47,6 +47,8 @@
 - 「已验证」被读成「都完整解码过」→ V3.10.0 验证等级三态 + 汇总拆分。
 - 续跑显示尺寸归零、分类掉档 → V3.10.0 清单存显示几何并回填。
 - Benchmark 无挂起看门狗 → V3.10.0 异步读 + `-StallTimeoutSeconds`。
+- AMF 的 QP 装在 CRF 列里 → V3.10.1 报表分列 `RateControl`/`QualityTarget`/`QpI`/`QpP`。
+- Profile 三处副本会悄悄漂移 → V3.10.1 `Test-Profile-Consistency.ps1`（含负向验证）。
 
 ## 3. V3.8 → V3.8.7（Code Review 原始记录）
 
@@ -485,7 +487,28 @@ RX 6650 XT 的 AMF 设备初始化与实际编码、长时间负载、温度/功
 
 ### 仍未做
 
-报告 P3-7、P3-8 按建议留给下一轮（Profile 一致性测试、AMF `rateControl`/`qualityTarget`/`qpI`/`qpP` 字段）。另外报告未提、但维护时该记住的一条：`validationVersion=1` 不会追溯升级旧清单，旧输出永远是 `UNKNOWN`——想要 `FULL_DECODE` 必须重跑一次或显式 `-VerifyExistingDecode`。
+报告 P3-7、P3-8 已在 V3.10.1 补上（见第 7 节）。仍在开放的是报告未提、但维护时该记住的一条：`validationVersion=1` 不会追溯升级旧清单，旧输出永远是 `UNKNOWN`——想要 `FULL_DECODE` 必须重跑一次或显式 `-VerifyExistingDecode`。
+
+## 7. V3.10.1 剩余两项（P3-7 Profile 副本、P3-8 AMF 报表字段）
+
+V3.10.0 收官时按报告建议把 P3-7/P3-8 留到下一轮。这两项都不改变编码行为，只影响"报表能不能被正确解读"和"改参数会不会漏改一处"。
+
+**P3-8 AMF 报表字段。** 问题不在数值错，而在列名说谎：AMF 走 `-rc cqp -qp_i CRF -qp_p CRF+2`，`CRF` 列装的其实是 QP 基准，把 AMF 行和 x265 行放进同一张表排序就会得出"AMF 的 21 比 x265 的 21 更省"这类无法成立的结论。现在 CSV 与 Benchmark 报表都多四列：
+
+| 编码器 | RateControl | QualityTarget | QpI | QpP | 兼容列 CRF |
+|---|---|---|---|---|---|
+| x265 | `CRF` | CRF 值 | 空 | 空 | 同 QualityTarget |
+| AMF | `CQP` | QP 基准 | `Min(51,CRF)` | `Min(51,CRF+2)` | 同 QualityTarget |
+
+`QpI`/`QpP` 不是新算的，就是拼进 `-qp_i`/`-qp_p` 的那两个数（含 51 上限截断），所以报表与实际命令不可能分叉。日志同步：AMF 下 `batch-start` 打 `QP(目标)=`、`file-start` 打 `QP=`；事件与 summary 也带上这四个值。保留 `CRF` 列是为了不让既有导出脚本一夜失效。
+
+**P3-7 Profile 副本。** 三个 profile 的 CRF 与 x265 参数存在三处：`Compress-Video.ps1` 的 `$script:Profiles`、`Benchmark-Profile.ps1` 的 `$profiles`、`profiles.json`。改 movie 的 psy-rd 只改一处，基准测出来的就不是归档实际用的编码器，而报表上看不出任何异常。这里仍然不抽公共模块——单文件流水线能单独拷走是刻意保留的性质。替代方案是 `Test-Profile-Consistency.ps1`：用 AST 读出两处字面量哈希表（不执行脚本、不启动 FFmpeg，约 1 秒），与 `profiles.json` 比对集合、CRF、x265 参数、Description，再校验两处 `-Profile` 的 ValidateSet 与表键一致。
+
+**实测。** `Test-Profile-Consistency.ps1` 通过（`live=CRF22，mmd=CRF20，movie=CRF21`）；把它复制到临时目录、把 `profiles.json` 里 mmd 的 `psy-rd=1.5` 改成 `1.6`，测试以 exit 1 失败并指出具体哪一项、期望值是什么——负向验证过，不是只测了顺利路径。`Test-Regression.ps1` 扩到 14 步并全过，新增第 13 步（10-bit 源 + `-Encoder amf-hevc` 触发 `SKIPPED_AMF_10BIT`，仍然写出完整 CSV 行，断言 `RateControl=CQP`、`QualityTarget=21`、`QpI=21`、`QpP=23`——在没有 AMD 显卡的机器上也确定性通过）与第 14 步（调用 Profile 一致性测试）。
+
+**顺带做的小事。** `file-start`/`batch-start` 的 `CRF=` 文案在 AMF 下改成 `QP(目标)=`/`QP=`，避免日志正文与 CSV 含义相反；`docs/CODE-MAP.md` 把 `-CRF` 标为双语义参数。
+
+**仍未做：** VMAF/SSIM、HDR 只读标注、AMF 质量曲线（需要固定片源做质量-码率 A/B，不是代码问题）。
 
 ## 附录 A：V3.8.1 一致性核验（61 项断言）
 

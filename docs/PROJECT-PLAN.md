@@ -74,6 +74,8 @@ MP4 + `+faststart`（网络盘/移动端播放在意首帧），`-map_metadata 0
 
 三件产物一次批次生成：CSV（一行一文件，供 Excel/脚本消费）、JSONL 事件（带 event 名与结构化 data，供排查）、summary JSON（批次汇总）。日志写入用 `-LiteralPath`，输出目录含 `[` `]` 全角标点也不会炸。
 
+CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQP，`QualityTarget` 是喂进去的数值，`QpI`/`QpP` 是 AMF 真正使用的 QP；`CRF` 列只为兼容旧导出而保留。一个个人归档工具几年后再看报表时，不应该需要回忆"这列当年到底是 CRF 还是 QP"。
+
 ## 4. 质量门槛
 
 三级验证，逐级加严，任一级失败都不发布：
@@ -104,7 +106,8 @@ MP4 + `+faststart`（网络盘/移动端播放在意首帧），`-map_metadata 0
 | V3.8.7 | AMF 与报表 | AMF 实机验证、跳过行分类补齐 |
 | V3.8.8 | 稳定性 | 挂起看门狗、磁盘预检、日志 `-LiteralPath` |
 | V3.9.0 | 归档口径修正 | `-MaxShortEdge` 竖屏预算、HEVC 跳过顺序、解码验证超时 |
-| **V3.10.0** | **归档完整性收口** | 输出路径碰撞预检、清单验证等级、续跑显示几何、探测超时、Benchmark 看门狗 |
+| V3.10.0 | 归档完整性收口 | 输出路径碰撞预检、清单验证等级、续跑显示几何、探测超时、Benchmark 看门狗 |
+| **V3.10.1** | **报表口径与一致性** | AMF 质量目标分列（`RateControl`/`QualityTarget`/`QpI`/`QpP`）、Profile 三处一致性测试 |
 
 更早的版本见 `CHANGELOG.md`；每个版本的验收都要求：`Test-Regression.ps1` 全过 + 相关单项测试 + 至少一次真实素材端到端（含中断续跑）。
 
@@ -112,11 +115,13 @@ MP4 + `+faststart`（网络盘/移动端播放在意首帧），`-map_metadata 0
 
 1. **VMAF/SSIM 旁路脚本**：抽样算质量分，回答"CRF 20 与 22 差多少"，不回写主流程。（V3.9 方案里的 3.4，未实施）
 2. **HDR 只读标注**：不改画面，只在 CSV/manifest 标出 HDR 类型与峰值亮度，便于后续人工挑选工具链。
-3. **AMF 质量对齐**：CQP 与 x265 CRF 目前不可比，需要固定片源做质量-码率曲线。
-4. **AMF 报表字段**：`rateControl`/`qualityTarget`/`qpI`/`qpP` 替代 AMF 行里的 CRF 列（保留旧列做兼容），免得后期分析把 QP 当成 CRF。
-5. **Profile 单点定义**：主脚本、Benchmark、`profiles.json` 各有一份参数；优先加一致性回归测试，不拆单文件。
+3. **AMF 质量对齐**：CQP 与 x265 CRF 目前不可比，需要固定片源做质量-码率曲线（报表字段已在 V3.10.1 分列，缺的是曲线本身）。
 
 ~~ffprobe 超时~~：V3.10.0 已用 `-ProbeTimeoutSeconds` 关闭（探测、编码、全解码三段各有超时）。
+
+~~AMF 报表字段~~：V3.10.1 已加 `RateControl`/`QualityTarget`/`QpI`/`QpP`，`CRF` 保留为兼容列。
+
+~~Profile 单点定义~~：V3.10.1 用 `Test-Profile-Consistency.ps1` 保证三处一致，仍不抽公共模块（脚本要能单独拷走）。
 
 已完成：三份历史审查（`CODE-REVIEW.md`、`REVIEW-V3.8.6.md`、`CONSISTENCY-AUDIT.md`）合并为 `docs/REVIEW-HISTORY.md`，仓库根目录只保留使用手册与策略说明。
 

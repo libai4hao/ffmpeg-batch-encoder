@@ -57,6 +57,11 @@ try {
     if ([double]$row.SampleEncodedSeconds -lt 3.5 -or [double]$row.SampleEncodedSeconds -gt 4.5) { throw "短样片实际编码时长计算错误：$($row.SampleEncodedSeconds)" }
     if ([long]$row.FramesEncoded -le 0 -or [double]$row.EncodeFPS -le 0) { throw "Benchmark 未记录实际帧数/FPS：frames=$($row.FramesEncoded), fps=$($row.EncodeFPS)" }
     if (-not (Test-Path -LiteralPath ([string]$row.File) -PathType Leaf)) { throw "-KeepSamples 未保留测试输出：$($row.File)" }
+    # -CRF is a real CRF for x265, so the benchmark table must label it as such and leave the
+    # AMF-only QP columns empty instead of echoing the CRF number into them.
+    if ($row.RateControl -ne "CRF") { throw "x265 基准行的 RateControl 应为 CRF，实际 $($row.RateControl)" }
+    if ([int]$row.QualityTarget -ne 21 -or [int]$row.CRF -ne 21) { throw "x265 基准行质量目标错误：QualityTarget=$($row.QualityTarget) CRF=$($row.CRF)" }
+    if (-not [string]::IsNullOrWhiteSpace([string]$row.QpI) -or -not [string]::IsNullOrWhiteSpace([string]$row.QpP)) { throw "x265 基准行的 QpI/QpP 应为空，实际 $($row.QpI)/$($row.QpP)" }
     if ([string]::IsNullOrWhiteSpace([string]$row.RunId)) { throw "Benchmark CSV 未记录 RunId" }
 
     Write-Host "[3/3] 验证非 4:2:0 输入被明确拒绝……"

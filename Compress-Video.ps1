@@ -913,7 +913,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         }
 
 
-        Write-Log "开始：$($File.FullName) | Profile=$Profile | Encoder=$Encoder | CRF=$CRF | Preset=$Preset | 文件 $Index/$Total" "INFO" "file-start" @{ source=$File.FullName; output=$dest; index=$Index; total=$Total; sourceBytes=$File.Length }
+        Write-Log "开始：$($File.FullName) | Profile=$Profile | Encoder=$Encoder | $(if ($Encoder -eq "amf-hevc") { "QP" } else { "CRF" })=$CRF | Preset=$Preset | 文件 $Index/$Total" "INFO" "file-start" @{ source=$File.FullName; output=$dest; index=$Index; total=$Total; sourceBytes=$File.Length; rateControl=$(if ($Encoder -eq "amf-hevc") { "CQP" } else { "CRF" }); qualityTarget=$CRF }
         $probe = Get-Probe $File.FullName
         $probeStreams = @(Get-ObjectField $probe "streams" @())
         $video = @($probeStreams | Where-Object {
@@ -1422,11 +1422,20 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 }
             } catch {}
         }
+        # -CRF means two different things per encoder: x265 constant-rate-factor, or the QP baseline
+        # for AMF's -rc cqp (qp_i=CRF, qp_p=CRF+2, both clamped to 51). Keep the CRF column for
+        # compatibility, but report the actual rate-control mode and the QP values so a later
+        # analysis cannot compare an AMF QP number with an x265 CRF number by accident.
+        $isAmfRateControl = ($Encoder -eq "amf-hevc")
+        $rateControl = if ($isAmfRateControl) { "CQP" } else { "CRF" }
+        $qpI = if ($isAmfRateControl) { [math]::Min(51, $CRF) } else { "" }
+        $qpP = if ($isAmfRateControl) { [math]::Min(51, ($CRF + 2)) } else { "" }
         $script:Rows.Add([pscustomobject]@{
             CompletedAt = (Get-Date).ToString("o")
             Source = $File.FullName
             Output = if ($status -in @("SUCCESS","SKIPPED_EXISTS")) { $dest } else { "" }
             Profile = $Profile; Encoder = $Encoder; CRF = $CRF; Preset = $Preset
+            RateControl = $rateControl; QualityTarget = $CRF; QpI = $qpI; QpP = $qpP
             SourceCodec = $sourceCodec; SourcePixelFormat = $pixelFormat; BitDepth = $bitDepth; ChromaSubsampling = $chromaSubsampling
             Width = $width; Height = $height; DisplayWidth = $displayWidth; DisplayHeight = $displayHeight
             OutputWidth = $outputWidth; OutputHeight = $outputHeight; ResolutionClass = $resolutionClass; OutputResolutionClass = $outputResolutionClass
@@ -1457,7 +1466,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
 $ffmpegVersion = (& $script:FFmpeg -version 2>$null | Select-Object -First 1)
 $script:FFmpegVersion = [string]$ffmpegVersion
-Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | CRF=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads }
+Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | $(if ($Encoder -eq "amf-hevc") { "QP(目标)" } else { "CRF" })=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads }
 $scanTimer = [Diagnostics.Stopwatch]::StartNew()
 $files = @(Get-VideoFiles -Path $resolvedInput -Recurse ([bool]$Recursive) -IsDirectory $inputIsDirectory | Sort-Object FullName)
 $scanTimer.Stop()
@@ -1531,6 +1540,8 @@ $summary = [ordered]@{
     profile = $Profile
     encoder = $Encoder
     crf = $CRF
+    rateControl = if ($Encoder -eq "amf-hevc") { "CQP" } else { "CRF" }
+    qualityTarget = $CRF
     preset = $Preset
     maxHeight = $MaxHeight
     maxShortEdge = $MaxShortEdge

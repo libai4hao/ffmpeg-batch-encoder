@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.10.0
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.10.1
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。
@@ -8,13 +8,14 @@
 - `Compress-Video.ps1`：批量编码、保护性跳过、验证、CSV 统计
 - `Benchmark-Profile.ps1`：用你的真实素材测出实际 FPS、实时倍速和每小时源视频耗时
 - `Test-Environment.ps1`：检查 FFmpeg、FFprobe、libx265、AMF、`-progress pipe:1`、`-fps_mode` 和 `-stats_period`
-- `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/竖屏 4K/4K HEVC/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR/gamma 2.2 标签样片，回归检查缩放、色彩识别与透传、Main10、解码、断点恢复、被跳过文件的分辨率分类、CSV BOM、清单参数哈希与验证等级、`-MaxShortEdge` 竖屏像素预算、`-SkipExistingHEVC` 不再吞掉缩放、FFmpeg 版本/输入目录变化后仍能复用已验证输出、续跑显示尺寸与首次编码一致、`-NoDecodeVerify` 不被伪装成完整解码，以及 `demo.mp4` 与 `demo。mp4` 的输出路径冲突被整批拒绝
+- `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/竖屏 4K/4K HEVC/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR/gamma 2.2 标签样片，回归检查缩放、色彩识别与透传、Main10、解码、断点恢复、被跳过文件的分辨率分类、CSV BOM、清单参数哈希与验证等级、`-MaxShortEdge` 竖屏像素预算、`-SkipExistingHEVC` 不再吞掉缩放、FFmpeg 版本/输入目录变化后仍能复用已验证输出、续跑显示尺寸与首次编码一致、`-NoDecodeVerify` 不被伪装成完整解码、`demo.mp4` 与 `demo。mp4` 的输出路径冲突被整批拒绝、AMF 行把 CRF 列标注为 CQP 并列出真实 QP，以及 Profile 三处定义一致（共 14 步）
 - `Test-Audio-Subtitles-Rotation.ps1`：回归检查音轨直拷/FLAC→ALAC/float PCM→AAC 的码率、SRT→mov_text、旋转 90° 的输出尺寸
 - `Test-Filename-Punctuation.ps1`：回归检查中文标点/全角扩展名分隔符、MTS/MPEG/3GP 等扩展名，以及带空格/中文/标点（含 `[ ]`）的目录和嵌套目录能被扫描、正常输出、覆盖发布且不产生 `..mp4`
 - `Test-Benchmark-Profile.ps1`：回归检查 Benchmark 的旋转显示尺寸、MaxHeight、短样片剩余时长、实际帧数/FPS、非 4:2:0 输入保护性拒绝
 - `Test-Verify-Timeout.ps1`：构建"只挂起全解码、其余转发真实 FFmpeg"的桩，回归检查解码验证超时终止、`FAILED` 记录、超时事件、输出未发布与进程清理
 - `Test-Probe-Timeout.ps1`：构建永不返回的 ffprobe 桩，回归检查探测超时终止、每个文件 `FAILED`/`probe-timeout`、批次继续处理其余文件、无输出残留
 - `Test-Benchmark-Stall.ps1`：构建只输出一行进度后挂起的 ffmpeg 桩，回归检查 Benchmark 的阈值校验、超时终止、`benchmark-stalled` 事件、半成品与进程清理
+- `Test-Profile-Consistency.ps1`：静态比对主脚本、`Benchmark-Profile.ps1` 与 `profiles.json` 三处的 profile 集合、CRF、x265 参数、描述与 `-Profile` 白名单，约 1 秒、不需要 FFmpeg
 - `Run-NightBatch.ps1`：按实拍、电影、MMD 顺序运行整夜批次
 - `START-NIGHT-BATCH.example.ps1`：夜间批次启动脚本模板
 - `Search-Logs.ps1`：按文件名、关键词、级别、状态、预设、时间范围检索日志和 CSV
@@ -109,7 +110,7 @@ ffmpeg -hide_banner -encoders | findstr /i "libx265 hevc_amf"
 .\Test-Environment.ps1 -Sample "D:\Videos\sample.mp4"
 ```
 
-必须有 `libx265`。环境检查会运行一段 64×64 的超短测试，验证 `-progress pipe:1`、`-fps_mode`（FFmpeg 5.1+）和 `-stats_period` 这些主脚本实际使用的参数；`hevc_amf` 是可选项，会用 320×240、3 帧实际初始化一次（64×64 会被 AMF 直接拒绝，用小帧探测会把可用显卡误报成不可用）。建议首次使用先运行 `Test-Regression.ps1`，它会在 TEMP 创建唯一测试目录，成功后自动清理；失败时保留现场。若传入自定义 `-WorkDirectory`，必须是空目录，默认不会自动删除；只有额外指定 `-CleanupWorkDirectory` 才会在成功后清理。`profiles.json` 是便于查看/版本管理的参数清单，目前不是运行时配置文件，修改 JSON 不会自动改变 PowerShell 脚本内的编码参数。AMF 具体参数以当前 FFmpeg 编码器帮助为准：
+必须有 `libx265`。环境检查会运行一段 64×64 的超短测试，验证 `-progress pipe:1`、`-fps_mode`（FFmpeg 5.1+）和 `-stats_period` 这些主脚本实际使用的参数；`hevc_amf` 是可选项，会用 320×240、3 帧实际初始化一次（64×64 会被 AMF 直接拒绝，用小帧探测会把可用显卡误报成不可用）。建议首次使用先运行 `Test-Regression.ps1`，它会在 TEMP 创建唯一测试目录，成功后自动清理；失败时保留现场。若传入自定义 `-WorkDirectory`，必须是空目录，默认不会自动删除；只有额外指定 `-CleanupWorkDirectory` 才会在成功后清理。`profiles.json` 是便于查看/版本管理的参数清单，目前不是运行时配置文件，修改 JSON 不会自动改变 PowerShell 脚本内的编码参数；但三者必须一致，`Test-Profile-Consistency.ps1` 会在不一致时报错。AMF 具体参数以当前 FFmpeg 编码器帮助为准：
 
 ```powershell
 ffmpeg -hide_banner -h encoder=hevc_amf
@@ -148,6 +149,9 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 # Benchmark 挂起看门狗（V3.10，需要 dotnet SDK；桩只打一行进度就挂住）：
 .\Test-Benchmark-Stall.ps1
+
+# Profile 三处定义一致性（V3.10.1，静态解析，不需要 FFmpeg）：
+.\Test-Profile-Consistency.ps1
 ```
 
 测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、被跳过文件仍有 ResolutionClass、CSV UTF-8 BOM、新清单的 encoderParamHash/audioPolicyVersion、完整解码、第二次运行清单匹配，以及“FFmpeg 版本变化 + 输入目录移动”后仍识别 8 个已验证输出。`Test-Audio-Subtitles-Rotation.ps1` 另外覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声约 192k、单声道约 128k）、SRT→mov_text、旋转 90° 输出 240×320。`Test-Filename-Punctuation.ps1` 覆盖 `。mp4`/`．mp4`/中文标点 + 正常 `.mp4`、空格直接接 `mp4`、MTS/MPEG/3GP 扩展名、带 `[ ]` 的输入/输出/嵌套目录，以及 `-Overwrite` 二次发布，共 11 个文件。`Test-Benchmark-Profile.ps1` 覆盖旋转 90° 后限高到 1080p 的输出尺寸、短样片自动回退起点及按剩余时长截取、FFmpeg 实际帧数/FPS 报告、4:2:2 输入拒绝。V3.8.7 已在 RX 6650 XT 主机上把这四个集成测试和 AMF 主脚本/基准实跑全部执行通过；测试仍只代表当前 Windows/FFmpeg/驱动组合，换驱动或换 FFmpeg 构建后建议重跑。
@@ -360,7 +364,7 @@ D:\Encoded\Movies\
 
 - 主日志：批次开始、文件扫描、源媒体参数、跳过原因、错误、编码结果、批次汇总。
 - JSONL 事件日志：每行一个 JSON 事件，含时间、级别、事件类型、源文件、输出文件、预设、CRF、状态；编码期间每 30 秒记录一次进度快照。
-- CSV 报告：逐文件完成时间、源/输出精确字节数、MB、缩减百分比、压缩比、`LargerThanSource`、源报告码率及依据、输出视频/总码率、分辨率、帧率、源编码/像素格式、音轨/字幕数、EncodeFPS、实时倍速、每小时源视频预计耗时、编码耗时、总耗时、状态和独立 FFmpeg 日志路径。CSV 使用 UTF-8 BOM，中文 Windows 的 Excel 可直接打开中文路径。每处理完一个文件就写入一次，异常中断也能保留已完成记录；`-Since` / `-Until` 对 CSV 记录按逐文件完成时间筛选。
+- CSV 报告：逐文件完成时间、源/输出精确字节数、MB、缩减百分比、压缩比、`LargerThanSource`、源报告码率及依据、输出视频/总码率、分辨率、帧率、源编码/像素格式、音轨/字幕数、EncodeFPS、实时倍速、每小时源视频预计耗时、编码耗时、总耗时、状态和独立 FFmpeg 日志路径。质量参数分列：`RateControl` 是实际码控模式（`CRF` 或 `CQP`）、`QualityTarget` 是质量目标值、`QpI`/`QpP` 是 AMF 实际用的 QP（x265 行为空），`CRF` 列保留兼容但只表示"质量目标参数"，AMF 下它等于 QP 基准而不是 CRF。CSV 使用 UTF-8 BOM，中文 Windows 的 Excel 可直接打开中文路径。每处理完一个文件就写入一次，异常中断也能保留已完成记录；`-Since` / `-Until` 对 CSV 记录按逐文件完成时间筛选。
 - 批次 JSON 汇总：扫描文件数、成功/失败/跳过数、输入/输出总量、成功文件的整体缩减率、输出比源大的文件数、总编码时间。
 - 独立 FFmpeg 日志：保存该文件的 stderr 诊断输出；失败时主日志会附上最后 25 行摘要。
 
@@ -445,6 +449,7 @@ D:\Encoded\Movies\
 - [ ] `-NoDecodeVerify` 的输出在 CSV 标 `STRUCTURE_ONLY`，summary 的 `fullDecodeVerifiedFileCount` 不计入它
 - [ ] 输出目录里不存在两个源文件映射到同一个目标（碰撞预检会整批拒绝）
 - [ ] 多个批处理进程不会同时写同一个输出目标；失败临时文件不会成为正式输出
+- [ ] 混合跑 x265 与 AMF 时，看 `RateControl`/`QualityTarget` 而不是 `CRF` 列比较质量（两者单位不同）
 
 建议 CRF 试压：实拍 21/22/23，电影 20/21/22，MMD 19/20/21。选肉眼不能稳定区分源片的最高 CRF，而不是机械追求最大的压缩比。
 
@@ -459,7 +464,7 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.10）
+## 已知限制（V3.10.1）
 
 - **Windows PowerShell 5.1 不支持**：已实测 `2>`/`2>>` 在 `Stop` 下会把 FFmpeg/FFprobe 的 stderr 变成终止性异常并留下空日志，因此所有核心脚本加 `#Requires -Version 7.0`。如确实需要 5.1，必须先把所有原生命令改成 `ProcessStartInfo` 捕获（见 `docs/REVIEW-HISTORY.md` 的 V3.8.3 一节）。
 - **三段超时各管一段，互不替代**：`-StallTimeoutSeconds`（默认 600）只覆盖编码阶段的 stdout 静默；`-VerifyTimeoutSeconds`（V3.9，默认 0=关闭）覆盖新输出发布前的完整解码，超时按 `FAILED` 记事件 `decode-verify-timeout` 且不提交输出；`-ProbeTimeoutSeconds`（V3.10，默认 120）覆盖 ffprobe 探测，超时记 `probe-timeout` 并继续后续文件。`+faststart` 重写大文件期间的静默仍需靠 `-StallTimeoutSeconds` 覆盖。
@@ -467,6 +472,6 @@ D:\Encoded\Movies\
 - **隔行检测只看 `field_order`**：tt/bb/tb/bt 直接跳过；unknown 按逐行处理并告警，不做 idet 深度探测，标错场序的素材仍可能压出梳状条纹。
 - **gamma22/gamma28 的 transfer 会丢失**：libx265 不接受这两个名称，V3.10 起脚本连 `-color_trc` 一起不传（此前只从 `-x265-params` 去掉，标签仍会经 `-color_trc` 传回），输出 VUI 标为 unknown 并告警。注意 ffprobe 通常把这两个值报告成等价名 `bt470m`/`bt470bg`，而这两个名称可以正常写入 VUI——真正会丢标签的只有少数仍按旧名报告的容器。
 - **续跑 ETA 启动阶段偏保守**：批次开始时所有未访问文件都计入待处理字节，其中包含马上会被跳过的已验证输出；随着文件被访问会快速扣除，因此第一个文件阶段的 ETA 偏高，随后收敛。首个成功编码完成前仍显示未知。
-- **AMF 已实机验证，但质量口径未对齐**：RX 6650 XT + FFmpeg `2026-11-11` 上 `-qp_i`/`-qp_p` 组合实跑通过（主脚本与基准脚本），6 秒 640×360 SDR 样片约 441–455 FPS。AMF 的 CQP 数值与 x265 CRF 不等价，同数字不代表同质量/同体积，按内容 A/B 才能定 QP。
-- 真实 HDR 素材仍缺少实机验证；VFR 素材已在 V3.8.8 端到端验证（111 分钟 VFR 录屏，时间戳 passthrough、时长校验、完整解码与续跑均通过）。`profiles.json` 只是文档化参数清单，不是运行时配置。
+- **AMF 已实机验证，但质量口径未对齐**：RX 6650 XT + FFmpeg `2026-11-11` 上 `-qp_i`/`-qp_p` 组合实跑通过（主脚本与基准脚本），6 秒 640×360 SDR 样片约 441–455 FPS。AMF 的 CQP 数值与 x265 CRF 不等价，同数字不代表同质量/同体积，按内容 A/B 才能定 QP。报表已把码控模式与质量目标分列（`RateControl`/`QualityTarget`/`QpI`/`QpP`），所以 CSV 里 AMF 行不会再被读成 x265 的 CRF。
+- 真实 HDR 素材仍缺少实机验证；VFR 素材已在 V3.8.8 端到端验证（111 分钟 VFR 录屏，时间戳 passthrough、时长校验、完整解码与续跑均通过）。`profiles.json` 只是文档化参数清单，不是运行时配置；它与两处脚本定义的一致性由 `Test-Profile-Consistency.ps1` 保证（`Test-Regression.ps1` 第 14 步也会跑）。
 - **截断/损坏源文件会被时长校验拒绝**：容器声明时长与实际可解码内容不符时（如下载不完整的 MP4），编码能完成但输出时长校验会判 FAILED，不发布截断输出；这是设计行为，请修复或重新获取源文件。

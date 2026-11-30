@@ -38,7 +38,7 @@ function Get-VideoProbe([string]$Path) {
 }
 
 try {
-    Write-Host "[1/12] 生成 720p、1080p、1440p、4K、1440x1080 SAR、full-range、SDR Main10、BT.2020 SDR/未知 transfer、HDR 保护样片……"
+    Write-Host "[1/14] 生成 720p、1080p、1440p、4K、1440x1080 SAR、full-range、SDR Main10、BT.2020 SDR/未知 transfer、HDR 保护样片……"
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=1280x720:rate=2","-t","2","-an","-c:v","libx264","-preset","ultrafast","-crf","35","-pix_fmt","yuv420p",(Join-Path $sourceDir "fixture-720p.mp4")) "720p"
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=1920x1080:rate=2","-t","2","-an","-c:v","libx264","-preset","ultrafast","-crf","35","-pix_fmt","yuv420p",(Join-Path $sourceDir "fixture-1080p.mp4")) "1080p"
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=2560x1440:rate=1","-t","1","-an","-c:v","libx264","-preset","ultrafast","-crf","38","-pix_fmt","yuv420p",(Join-Path $sourceDir "fixture-1440p.mp4")) "1440p"
@@ -50,12 +50,12 @@ try {
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=1280x720:rate=2,format=yuv420p","-t","2","-an","-c:v","libx265","-preset","ultrafast","-pix_fmt","yuv420p","-profile:v","main","-color_primaries","bt2020","-colorspace","bt2020nc","-x265-params","pools=2:frame-threads=1:log-level=error:colorprim=bt2020:colormatrix=bt2020nc",(Join-Path $sourceDir "fixture-bt2020-unknown.mp4")) "BT.2020 unknown transfer"
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=1280x720:rate=2,format=yuv420p10le","-t","2","-an","-c:v","libx265","-preset","ultrafast","-pix_fmt","yuv420p10le","-profile:v","main10","-color_primaries","bt2020","-color_trc","smpte2084","-colorspace","bt2020nc","-x265-params","pools=2:frame-threads=1:log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",(Join-Path $sourceDir "fixture-hdr10.mp4")) "HDR10 tagged"
 
-    Write-Host "[2/12] 执行混合分辨率批量压制（1440p/4K 最高限制 1080p）……"
+    Write-Host "[2/14] 执行混合分辨率批量压制（1440p/4K 最高限制 1080p）……"
     $global:FFmpegBatchExitCode = 0
     & $compress -InputPath $sourceDir -OutputPath $outputDir -Profile movie -MaxHeight 1080 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress
     if ($global:FFmpegBatchExitCode -ne 0) { throw "回归批次返回非零退出码：$global:FFmpegBatchExitCode" }
 
-    Write-Host "[3/12] 检查 CSV 状态和分辨率……"
+    Write-Host "[3/14] 检查 CSV 状态和分辨率……"
     $reports = Get-ChildItem -LiteralPath (Join-Path $outputDir "_logs") -Filter "report-*.csv" -File
     if (-not $reports) { throw "未生成 CSV 报告" }
     $rows = @(Import-Csv -LiteralPath $reports[0].FullName)
@@ -84,6 +84,11 @@ try {
         if ([string]::IsNullOrWhiteSpace([string]$skippedRow.ResolutionClass)) { throw "被跳过文件的 ResolutionClass 不应为空：$($skippedRow.Source)" }
     }
     if (@($rows | Where-Object { $_.LargerThanSource -eq "True" }).Count -eq 0) { throw "测试样片应至少有一个输出大于源文件，用于验证 larger-than-source 标记" }
+    # x265 rows: -CRF is a real CRF, so RateControl must say CRF, QualityTarget mirrors it, and the
+    # AMF-only QP columns stay empty instead of silently repeating the CRF number.
+    if ($r720.RateControl -ne "CRF" -or [int]$r720.QualityTarget -ne 21) { throw "x265 报表质量口径错误：RateControl=$($r720.RateControl) QualityTarget=$($r720.QualityTarget)" }
+    if (-not [string]::IsNullOrWhiteSpace([string]$r720.QpI) -or -not [string]::IsNullOrWhiteSpace([string]$r720.QpP)) { throw "x265 行的 QpI/QpP 应为空，实际 $($r720.QpI)/$($r720.QpP)" }
+    if ([int]$r720.CRF -ne 21) { throw "兼容列 CRF 应保留 x265 的 CRF 值，实际 $($r720.CRF)" }
     $csvHead = [byte[]](Get-Content -LiteralPath $reports[0].FullName -AsByteStream -TotalCount 3)
     if (($csvHead -join ',') -ne '239,187,191') { throw "CSV 报告缺少 UTF-8 BOM，Excel 打开中文路径可能乱码" }
     $manifestSample = Get-ChildItem -LiteralPath $outputDir -Recurse -Filter "*.ffmpeg-batch.json" -File | Select-Object -First 1
@@ -94,7 +99,7 @@ try {
         if ($null -eq $manifestObject.PSObject.Properties[$geometryField]) { throw "新清单缺少显示尺寸字段：$geometryField" }
     }
 
-    Write-Host "[4/12] 验证输出 Main/Main10 与完整解码……"
+    Write-Host "[4/14] 验证输出 Main/Main10 与完整解码……"
     foreach ($row in @($r720,$r1080,$r1440,$r4k,$rSar,$rFullRange,$r10,$rBt2020Sdr)) {
         $probe = Get-VideoProbe $row.Output
         $v = @($probe.streams | Where-Object codec_type -eq "video" | Select-Object -First 1)[0]
@@ -106,7 +111,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "输出完整解码检查失败：$($row.Output)" }
     }
 
-    Write-Host "[5/12] 验证断点恢复/重复运行……"
+    Write-Host "[5/14] 验证断点恢复/重复运行……"
     $global:FFmpegBatchExitCode = 0
     & $compress -InputPath $sourceDir -OutputPath $outputDir -Profile movie -MaxHeight 1080 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -VerifyExistingDecode
     if ($global:FFmpegBatchExitCode -ne 0) { throw "第二次运行返回非零退出码：$global:FFmpegBatchExitCode" }
@@ -120,7 +125,7 @@ try {
     if ([int]$resumeSummary.success -ne 0 -or [int]$resumeSummary.verifiedFileCount -ne 8) { throw "重复运行汇总计数错误：success=$($resumeSummary.success), verifiedFileCount=$($resumeSummary.verifiedFileCount)" }
     if ([double]$resumeSummary.verifiedOutputBytes -le 0) { throw "重复运行汇总未统计已验证的既有输出字节数" }
     if ([double]$resumeSummary.outputTotalBytes -ne 0) { throw "重复运行不应将未重新编码的文件计入本次新编码输出" }
-    Write-Host "[5b/12] 验证 FFmpeg 版本变化与输入目录移动不会使已验证输出失效……"
+    Write-Host "[5b/14] 验证 FFmpeg 版本变化与输入目录移动不会使已验证输出失效……"
     foreach ($manifestFile in @(Get-ChildItem -LiteralPath $outputDir -Recurse -Filter "*.ffmpeg-batch.json" -File)) {
         $manifestObject = Get-Content -LiteralPath $manifestFile.FullName -Raw | ConvertFrom-Json
         $manifestObject.ffmpegVersion = "ffmpeg version 0.0 (simulated upgrade)"
@@ -139,7 +144,7 @@ try {
     $driftSkips = @(Import-Csv -LiteralPath $driftReport.FullName | Where-Object Status -eq "SKIPPED_EXISTS").Count
     if ($driftSkips -ne 8) { throw "FFmpeg 版本变化 + 输入目录移动后应仍识别 8 个有效输出，实际 $driftSkips" }
 
-    Write-Host "[6/12] 验证默认模式保留 1440p / 4K 源分辨率……"
+    Write-Host "[6/14] 验证默认模式保留 1440p / 4K 源分辨率……"
     $nativeOutputDir = Join-Path $WorkDirectory "output-native"
     New-Item -ItemType Directory -Force -Path $nativeOutputDir | Out-Null
     $global:FFmpegBatchExitCode = 0
@@ -152,7 +157,7 @@ try {
     if ($native1440.Status -ne "SUCCESS" -or [int]$native1440.OutputWidth -ne 2560 -or [int]$native1440.OutputHeight -ne 1440) { throw "默认模式未保留 1440p 原始分辨率" }
     if ($native4k.Status -ne "SUCCESS" -or [int]$native4k.OutputWidth -ne 3840 -or [int]$native4k.OutputHeight -ne 2160) { throw "默认模式未保留 4K 原始分辨率" }
 
-    Write-Host "[7/12] 验证 anamorphic SAR 4:3 源限高到 720 时仍保持 16:9 显示比例……"
+    Write-Host "[7/14] 验证 anamorphic SAR 4:3 源限高到 720 时仍保持 16:9 显示比例……"
     $sarCapOutputDir = Join-Path $WorkDirectory "output-sar-cap"
     New-Item -ItemType Directory -Force -Path $sarCapOutputDir | Out-Null
     $global:FFmpegBatchExitCode = 0
@@ -166,7 +171,7 @@ try {
     $sarCapVideo = @($sarCapProbe.streams | Where-Object codec_type -eq "video" | Select-Object -First 1)[0]
     if ($sarCapVideo.sample_aspect_ratio -ne "1:1" -or $sarCapVideo.display_aspect_ratio -ne "16:9") { throw "anamorphic SAR 限高后显示比例错误：SAR=$($sarCapVideo.sample_aspect_ratio) DAR=$($sarCapVideo.display_aspect_ratio)" }
 
-    Write-Host "[8/12] 验证竖屏短边限制与 HEVC 跳过顺序……"
+    Write-Host "[8/14] 验证竖屏短边限制与 HEVC 跳过顺序……"
     $extraSourceDir = Join-Path $WorkDirectory "source-extra"
     New-Item -ItemType Directory -Force -Path $extraSourceDir | Out-Null
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=2160x3840:rate=1","-t","1","-an","-c:v","libx264","-preset","ultrafast","-crf","38","-pix_fmt","yuv420p",(Join-Path $extraSourceDir "fixture-portrait-4k.mp4")) "portrait 4K"
@@ -210,7 +215,7 @@ try {
     }
     if (-not $mixedCapsRejected) { throw "-MaxHeight 与 -MaxShortEdge 同时指定时未被拒绝" }
 
-    Write-Host "[9/12] 验证色彩标签透传（gamma 2.2 的 bt470m 名称）与 SAR 2:1 显示尺寸……"
+    Write-Host "[9/14] 验证色彩标签透传（gamma 2.2 的 bt470m 名称）与 SAR 2:1 显示尺寸……"
     $metaSourceDir = Join-Path $WorkDirectory "source-meta"
     New-Item -ItemType Directory -Force -Path $metaSourceDir | Out-Null
     # transfer=4 is gamma 2.2. Modern FFprobe names it bt470m (the literal "gamma22" only survives in
@@ -239,7 +244,7 @@ try {
         throw "SAR 2:1 显示尺寸/分辨率分类错误：显示=$($sarRow.DisplayWidth)x$($sarRow.DisplayHeight) 分类=$($sarRow.ResolutionClass) 输出=$($sarRow.OutputWidth)x$($sarRow.OutputHeight)"
     }
 
-    Write-Host "[10/12] 验证续跑报表与首次编码一致（显示尺寸、分辨率分类、验证等级）……"
+    Write-Host "[10/14] 验证续跑报表与首次编码一致（显示尺寸、分辨率分类、验证等级）……"
     $global:FFmpegBatchExitCode = 0
     & $compress -InputPath $metaSourceDir -OutputPath $metaOutputDir -Profile movie -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -VerifyExistingDecode
     if ($global:FFmpegBatchExitCode -ne 0) { throw "续跑一致性批次返回非零退出码：$global:FFmpegBatchExitCode" }
@@ -272,7 +277,7 @@ try {
         throw "旧清单续跑未重新探测显示尺寸：$($legacyResumeRow.DisplayWidth)x$($legacyResumeRow.DisplayHeight) $($legacyResumeRow.ResolutionClass)"
     }
 
-    Write-Host "[11/12] 验证 -NoDecodeVerify 的验证等级不会被伪装成完整解码……"
+    Write-Host "[11/14] 验证 -NoDecodeVerify 的验证等级不会被伪装成完整解码……"
     $tierOutputDir = Join-Path $WorkDirectory "output-structure-only"
     New-Item -ItemType Directory -Force -Path $tierOutputDir | Out-Null
     $global:FFmpegBatchExitCode = 0
@@ -298,7 +303,7 @@ try {
     $tierResumeSummary = Get-Content -LiteralPath (Get-ChildItem -LiteralPath (Join-Path $tierOutputDir "_logs") -Filter "summary-*.json" -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName -Raw | ConvertFrom-Json
     if ([int]$tierResumeSummary.fullDecodeVerifiedFileCount -ne 0) { throw "仅结构验证的输出在续跑汇总中被计入完整解码" }
 
-    Write-Host "[12/12] 验证输出路径碰撞预检（demo.mp4 与 demo。mp4 必须拒绝整批）……"
+    Write-Host "[12/14] 验证输出路径碰撞预检（demo.mp4 与 demo。mp4 必须拒绝整批）……"
     $collisionSourceDir = Join-Path $WorkDirectory "source-collision"
     $collisionOutputDir = Join-Path $WorkDirectory "output-collision"
     New-Item -ItemType Directory -Force -Path $collisionSourceDir,$collisionOutputDir | Out-Null
@@ -319,7 +324,27 @@ try {
     $collisionEvents = @(Get-ChildItem -LiteralPath (Join-Path $collisionOutputDir "_logs") -Filter "events-*.jsonl" -File | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object { $_ -match '"output-path-collision"' })
     if ($collisionEvents.Count -lt 2) { throw "碰撞事件未按每次运行记录（实际 $($collisionEvents.Count) 条）" }
 
-    Write-Host "[全部通过] 回归测试通过（含碰撞预检、验证等级、续跑几何、色彩标签与全跳过批次的安全汇总）。" -ForegroundColor Green
+    Write-Host "[13/14] 验证 AMF 行的质量口径（CRF 列承载 QP 目标时必须显式标注 CQP）……"
+    # A 10-bit source is refused by the AMF gate before any encoding, so this stays deterministic on
+    # machines without an AMD GPU while still writing a full CSV row through the AMF code path.
+    $amfOutputDir = Join-Path $WorkDirectory "output-amf-qp"
+    $amfSourceDir = Join-Path $WorkDirectory "source-amf"
+    New-Item -ItemType Directory -Force -Path $amfSourceDir,$amfOutputDir | Out-Null
+    Copy-Item -LiteralPath (Join-Path $sourceDir "fixture-sdr-10bit.mp4") -Destination (Join-Path $amfSourceDir "fixture-sdr-10bit.mp4")
+    & $compress -InputPath $amfSourceDir -OutputPath $amfOutputDir -Profile movie -Encoder amf-hevc -Preset ultrafast -NoProgress | Out-Null
+    $amfRows = @(Get-ChildItem -LiteralPath (Join-Path $amfOutputDir "_logs") -Filter "report-*.csv" -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1 | ForEach-Object { Import-Csv -LiteralPath $_.FullName })
+    if ($amfRows.Count -ne 1) { throw "AMF 报表行数异常：$($amfRows.Count)" }
+    $amfRow = $amfRows[0]
+    if ($amfRow.Status -ne "SKIPPED_AMF_10BIT") { throw "10-bit 源在 AMF 下应保护性跳过，实际 $($amfRow.Status)" }
+    if ($amfRow.RateControl -ne "CQP") { throw "AMF 行的 RateControl 应为 CQP，实际 $($amfRow.RateControl)" }
+    if ([int]$amfRow.QualityTarget -ne 21 -or [int]$amfRow.CRF -ne 21) { throw "AMF 行应保留 QP 目标 21：QualityTarget=$($amfRow.QualityTarget) CRF=$($amfRow.CRF)" }
+    if ([int]$amfRow.QpI -ne 21 -or [int]$amfRow.QpP -ne 23) { throw "AMF 行 QpI/QpP 应为 21/23，实际 $($amfRow.QpI)/$($amfRow.QpP)" }
+
+    Write-Host "[14/14] 验证 Profile 定义在主脚本、Benchmark 与 profiles.json 三处一致……"
+    & (Join-Path $PSScriptRoot "Test-Profile-Consistency.ps1")
+    if (-not $?) { throw "Profile 一致性测试失败" }
+
+    Write-Host "[全部通过] 回归测试通过（含碰撞预检、验证等级、续跑几何、色彩标签、AMF 质量口径、Profile 一致性与全跳过批次的安全汇总）。" -ForegroundColor Green
     $testSucceeded = $true
     Write-Host "测试目录：$WorkDirectory"
     Write-Host "首次 CSV：$($reports[0].FullName)"

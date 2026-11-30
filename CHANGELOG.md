@@ -1,5 +1,13 @@
 ﻿# Changelog
 
+## V3.10.1 — 质量口径分列与 Profile 一致性
+
+- **AMF 报表字段（P3-8）**：CSV 新增 `RateControl`、`QualityTarget`、`QpI`、`QpP`。x265 行是 `RateControl=CRF`、`QualityTarget` 等于 CRF 值、`QpI/QpP` 为空；AMF 行是 `RateControl=CQP`、`QualityTarget` 等于 QP 基准、`QpI/QpP` 是实际传给 `-qp_i`/`-qp_p` 的值（`Min(51,CRF)` 与 `Min(51,CRF+2)`）。`CRF` 列保留为兼容列，语义收窄为"质量目标参数"，不再暗示 AMF 的 QP 与 x265 的 CRF 可比。
+- **日志与汇总同步**：AMF 下 `batch-start` 写 `QP(目标)=`、`file-start` 写 `QP=`，不再写 `CRF=`；事件 `file-start`/`benchmark-profile-start`/`benchmark-profile-success` 带 `rateControl`/`qualityTarget`/`qpI`/`qpP`；summary 增 `rateControl`、`qualityTarget`。Benchmark CSV 同样新增四列，终端摘要改为显示 `RateControl/QualityTarget/QpI/QpP`。
+- **Profile 一致性测试（P3-7）**：新增 `Test-Profile-Consistency.ps1`，用 AST 静态提取主脚本 `$script:Profiles` 与 `Benchmark-Profile.ps1` 的 `$profiles`，与 `profiles.json` 三方比对 profile 集合、CRF、x265 参数、描述，并校验两处 `-Profile` 的 ValidateSet 与表键一致。约 1 秒、不需要 FFmpeg；故意改坏 `profiles.json` 验证过它会以 exit 1 失败。`Test-Regression.ps1` 扩到 14 步（新增 AMF 质量口径、Profile 一致性两步）。
+- **仍不拆文件**：保留"单主脚本 + 旁路工具 + sidecar"结构，两处 Profile 定义靠测试保持同步，而不是抽公共模块——共享模块会让每个脚本都不能单独拷走使用。
+- **不变项**：编码参数、CRF/preset 取值、x265 pools/threads、AMF QP 计算、清单字段与 `kitVersion=3.8`、续跑口径、验证等级判定均未改动。
+
 ## V3.10.0 — 归档完整性收口（输出碰撞、验证等级、探测超时、基准看门狗）
 
 - **输出路径碰撞预检（P1）**：`demo.mp4` 与 `demo。mp4`（中文输入法全角句点）都会解析成 `demo`，都映射到 `demo.hevc.mp4`。此前第二个文件要么在已有目标后失败，要么在 `-Overwrite` 下把第一个输出覆盖掉，而两行记录都可能是 SUCCESS。现在抽出 `Get-OutputTarget` 作为唯一的输出路径推导入口，批次扫描后、编码前用 `OrdinalIgnoreCase` 做全批次冲突预检（`Assert-NoOutputCollision`）：发现冲突即写 `output-path-collision` 事件并终止整批，**不自动改名、`-Overwrite` 也不放行**。输出目录与输入目录保持 1:1 镜像。

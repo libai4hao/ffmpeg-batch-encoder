@@ -1,18 +1,18 @@
-# 代码地图 — ffmpeg-batch-encoder
+﻿# 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.10.0**，`Compress-Video.ps1` 共 1584 行。改代码后行号会漂移，定位时以函数名和注释标记为准，不要直接跳行。
+行号基准：**V3.10.1**，`Compress-Video.ps1` 共 1595 行。改代码后行号会漂移，定位时以函数名和注释标记为准，不要直接跳行。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
 ## 1. 仓库结构与调用关系
 
 ```
-Compress-Video.ps1        主脚本：一个文件 = 一条流水线（1584 行，唯一有编码逻辑的地方）
+Compress-Video.ps1        主脚本：一个文件 = 一条流水线（1595 行，唯一有编码逻辑的地方）
 Run-NightBatch.ps1        批次编排：live / movie / mmd 三组任务，串行调用主脚本
 Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比速度/体积，不改归档产物
 Search-Logs.ps1           日志查询：读 JSONL 事件与 CSV，按状态/事件名/文件过滤
 profiles.json             参数参考（CRF/AQ/psy 的说明性副本，运行时以脚本内 $script:Profiles 为准）
-Test-*.ps1                8 个集成/回归测试，见 §7
+Test-*.ps1                9 个集成/回归测试，见 §7
 docs/                     方案、代码地图与审查记录（PROJECT-PLAN / CODE-MAP / REVIEW-HISTORY）
 ```
 
@@ -75,13 +75,15 @@ Test-*            ──► 调 Compress-Video / Benchmark-Profile 或自建 FFm
 
 ### 4.2 CSV 列（行 1420 起）
 
-`CompletedAt`、`Source`、`Output`、`Profile`、`Encoder`、`CRF`、`Preset`、`SourceCodec`、`SourcePixelFormat`、`BitDepth`、`ChromaSubsampling`、`Width/Height`、`DisplayWidth/Height`、`OutputWidth/Height`、`ResolutionClass`、`OutputResolutionClass`、`MaxHeight`、`MaxShortEdge`、`ScaleFilter`、`FPS`、`DurationSeconds`、`AudioTracks`、`TextSubtitleTracks`、`SourceReportedBitrateMbps`、`SourceBitrateBasis`、`SourceBytes`、`OutputBytes`、`SourceMB`、`OutputMB`、`OutputVideoBitrateMbps`、`OutputTotalBitrateMbps`、`ReductionPercent`、`CompressionRatio`、`LargerThanSource`、`FramesEncoded`、`EncodeFPS`、`RealTimeFactor`、`EncodeSeconds`、`TotalElapsedSeconds`、`ProjectedMinutesPerSourceHour`、`Status`、`SkipReason`、`Error`、**`ValidationLevel`**、`FFmpegLog`。
+`CompletedAt`、`Source`、`Output`、`Profile`、`Encoder`、`CRF`、**`RateControl`、`QualityTarget`、`QpI`、`QpP`**、`Preset`、`SourceCodec`、`SourcePixelFormat`、`BitDepth`、`ChromaSubsampling`、`Width/Height`、`DisplayWidth/Height`、`OutputWidth/Height`、`ResolutionClass`、`OutputResolutionClass`、`MaxHeight`、`MaxShortEdge`、`ScaleFilter`、`FPS`、`DurationSeconds`、`AudioTracks`、`TextSubtitleTracks`、`SourceReportedBitrateMbps`、`SourceBitrateBasis`、`SourceBytes`、`OutputBytes`、`SourceMB`、`OutputMB`、`OutputVideoBitrateMbps`、`OutputTotalBitrateMbps`、`ReductionPercent`、`CompressionRatio`、`LargerThanSource`、`FramesEncoded`、`EncodeFPS`、`RealTimeFactor`、`EncodeSeconds`、`TotalElapsedSeconds`、`ProjectedMinutesPerSourceHour`、`Status`、`SkipReason`、`Error`、**`ValidationLevel`**、`FFmpegLog`。
 
 `Output` 只在 `SUCCESS` / `SKIPPED_EXISTS` 时填值，其余为空。`ValidationLevel` 只有 `FULL_DECODE` / `STRUCTURE_ONLY` / `UNKNOWN` 三值，`SUCCESS` 行也可以是 `STRUCTURE_ONLY`（`-NoDecodeVerify`），别按 `Status` 推断验证强度。
 
+质量口径：`RateControl` 为 `CRF`（x265）或 `CQP`（AMF）；`QualityTarget` 是喂给 `-crf` 或 QP 基准的数值；`QpI`/`QpP` 只在 AMF 行有值，等于 `Min(51,CRF)` 与 `Min(51,CRF+2)`，也就是实际传给 `-qp_i`/`-qp_p` 的数字。`CRF` 列是兼容列，AMF 下它不是 CRF，别拿它和 x265 行比较。
+
 ### 4.3 summary JSON（行 1530–1560）
 
-批次级：`runId`、起止时间、`elapsedSeconds`、输入输出根、编码参数（含 `maxShortEdge`、`stallTimeoutSeconds`、`verifyTimeoutSeconds`、`probeTimeoutSeconds`）、`filesFound/success/failed/skipped`、字节汇总、**`verifiedFileCount`（清单与结构匹配数，不是"完整解码数"）**、`manifestMatchedFileCount`、`fullDecodeVerifiedFileCount`、`structureOnlyFileCount`、`unverifiedFileCount`、`validationBreakdown{fullDecode,structureOnly,unknown}`、`resolutionBreakdown`、`report/log/events` 三个产物路径。
+批次级：`runId`、起止时间、`elapsedSeconds`、输入输出根、编码参数（含 `rateControl`、`qualityTarget`、`maxShortEdge`、`stallTimeoutSeconds`、`verifyTimeoutSeconds`、`probeTimeoutSeconds`）、`filesFound/success/failed/skipped`、字节汇总、**`verifiedFileCount`（清单与结构匹配数，不是"完整解码数"）**、`manifestMatchedFileCount`、`fullDecodeVerifiedFileCount`、`structureOnlyFileCount`、`unverifiedFileCount`、`validationBreakdown{fullDecode,structureOnly,unknown}`、`resolutionBreakdown`、`report/log/events` 三个产物路径。
 
 `fullDecodeVerifiedFileCount` 才是"这台机器真的把输出完整解码过一遍"的数量；`verifiedFileCount` 与它不相等是正常现象。
 
@@ -137,12 +139,14 @@ V3.10 新增/常用事件：`probe-timeout`（ffprobe 超时，本文件 `FAILED
 | `-Overwrite` / `-KeepFailedTemp` | switch | 四态判定 / 失败清理；**不绕过输出碰撞预检** | 否 | 否 |
 | `-Recursive` / `-NoProgress` / `-NoDecodeVerify` | switch | 扫描 / 进度 / 结构校验（`NoDecodeVerify` 决定清单的 `fullDecodeVerified`） | `NoDecodeVerify` 结果进清单 | 是（`ValidationLevel`） |
 
+`-CRF` 是双语义参数：x265 下就是 CRF；AMF 下是 QP 基准，实际编码参数是 `-rc cqp -qp_i Min(51,CRF) -qp_p Min(51,CRF+2)`。改这里必须同步 CSV 的 `RateControl`/`QpI`/`QpP`，否则报表会重新把 QP 当成 CRF。profile 的 CRF/x265 参数同时存在于主脚本 `$script:Profiles`、`Benchmark-Profile.ps1` 的 `$profiles` 与 `profiles.json`，改一处就要跑 `Test-Profile-Consistency.ps1`。
+
 ## 7. 测试地图
 
 | 测试 | 覆盖 | 触发条件 |
 |---|---|---|
 | `Test-Environment.ps1` | ffmpeg/ffprobe 可用、libx265、hevc_amf（可选）、`-progress pipe:1` | 装完先跑 |
-| `Test-Regression.ps1`（12 步） | 生成 720p/1080p/1440p/4K/竖屏 4K/4K HEVC/非方形 SAR/10-bit SDR/BT.2020/未知 transfer/HDR/gamma 2.2/SAR 2:1 样片；覆盖缩放、色彩识别与透传、Main10、断点续跑、跳过分类、CSV BOM、参数哈希、竖屏短边、HEVC 缩放顺序、参数互斥、续跑显示几何与首次一致、旧清单缺几何字段重探测、`-NoDecodeVerify` 的 `STRUCTURE_ONLY` 口径、`demo.mp4`×`demo。mp4` 碰撞整批拒绝（含 `-Overwrite`） | 每次改代码 |
+| `Test-Regression.ps1`（14 步） | 生成 720p/1080p/1440p/4K/竖屏 4K/4K HEVC/非方形 SAR/10-bit SDR/BT.2020/未知 transfer/HDR/gamma 2.2/SAR 2:1 样片；覆盖缩放、色彩识别与透传、Main10、断点续跑、跳过分类、CSV BOM、参数哈希、竖屏短边、HEVC 缩放顺序、参数互斥、续跑显示几何与首次一致、旧清单缺几何字段重探测、`-NoDecodeVerify` 的 `STRUCTURE_ONLY` 口径、`demo.mp4`×`demo。mp4` 碰撞整批拒绝（含 `-Overwrite`）、AMF 行 `RateControl=CQP` 且 QpI/QpP 与编码参数一致、Profile 三处一致 | 每次改代码 |
 | `Test-Audio-Subtitles-Rotation.ps1` | 多音轨直通 / ALAC / AAC 回退、字幕转换、旋转 90° 尺寸 | 改音频/字幕/几何 |
 | `Test-Filename-Punctuation.ps1` | 中文、空格、`[]`、全角标点路径与输出结构（11 个文件） | 改路径处理 |
 | `Test-Stall-Watchdog.ps1` | 构建永久挂起的 ffmpeg 桩，验证阈值校验、约 3 秒杀进程、`FAILED`/事件、进程清理 | 改 `Invoke-FfmpegWithProgress` |
@@ -150,6 +154,7 @@ V3.10 新增/常用事件：`probe-timeout`（ffprobe 超时，本文件 `FAILED
 | `Test-Benchmark-Profile.ps1` | 基准脚本的旋转/SAR 几何、限高、样片长度、帧数统计、4:2:2 安全拒绝 | 改 `Benchmark-Profile.ps1` |
 | `Test-Probe-Timeout.ps1`（V3.10） | 编译一个永不返回的 `ffprobe` 桩，验证 `-ProbeTimeoutSeconds 3` 时每文件 `FAILED` + `probe-timeout`、无输出、无残留进程 | 改 `Get-Probe` / `Invoke-LoggedNative` |
 | `Test-Benchmark-Stall.ps1`（V3.10） | `ffmpeg` 桩只打一行进度后挂起，验证阈值校验、约 3 秒终止、`benchmark-stalled`、无 `bench-*.mp4` 残留、无残留进程 | 改 `Benchmark-Profile.ps1` 的进度读取 |
+| `Test-Profile-Consistency.ps1`（V3.10.1） | AST 静态提取 `$script:Profiles`（主脚本）与 `$profiles`（Benchmark），与 `profiles.json` 比对集合/CRF/x265 参数/描述，并校验两处 `-Profile` ValidateSet；无需 FFmpeg，约 1 秒 | 改任一 profile 定义 |
 
 四条测试自己会造 FFmpeg 桩（`Test-Stall-Watchdog`、`Test-Verify-Timeout`、`Test-Probe-Timeout`、`Test-Benchmark-Stall`），需要 dotnet SDK；缺 SDK 时自动跳过并告警。
 

@@ -242,6 +242,13 @@ $testProfiles = if ($Profile -eq "all") { @("live","movie","mmd") } else { @($Pr
 
 foreach ($name in $testProfiles) {
     $crf = [int]$profiles[$name].CRF
+    # Mirror Compress-Video: -CRF carries an x265 CRF for libx265, but only a QP baseline for
+    # AMF (-rc cqp with qp_i=CRF, qp_p=CRF+2). Report the mode and the QP values explicitly so a
+    # benchmark table cannot be read as "AMF CRF 21 equals x265 CRF 21".
+    $isAmfRateControl = ($Encoder -eq "amf-hevc")
+    $rateControl = if ($isAmfRateControl) { "CQP" } else { "CRF" }
+    $qpI = if ($isAmfRateControl) { [math]::Min(51, $crf) } else { "" }
+    $qpP = if ($isAmfRateControl) { [math]::Min(51, ($crf + 2)) } else { "" }
     $suffix = $runId
     $out = Join-Path $OutputDirectory ("bench-{0}-{1}-{2}.mp4" -f $name,$Encoder,$suffix)
     $stderrLog = Join-Path $OutputDirectory ("bench-{0}-{1}-{2}.ffmpeg.log" -f $name,$Encoder,$suffix)
@@ -270,7 +277,7 @@ foreach ($name in $testProfiles) {
     if ($scaleFilter) { $ffArgs.Add("-vf"); $ffArgs.Add($scaleFilter) }
     foreach ($a in @("-movflags","+faststart","-stats_period",[string]$ProgressRefreshSeconds,"-progress","pipe:1","-nostats",$out)) { $ffArgs.Add([string]$a) }
 
-    Write-BenchLog "开始基准编码：$name | CRF=$crf | 输出=${displayWidth}x${displayHeight} | MaxHeight=$MaxHeight | 输出=$out" "INFO" "benchmark-profile-start" @{ profile=$name; crf=$crf; preset=$Preset; maxHeight=$MaxHeight; scaleFilter=$scaleFilter; output=$out; stderrLog=$stderrLog }
+    Write-BenchLog "开始基准编码：$name | $rateControl=$crf | 输出=${displayWidth}x${displayHeight} | MaxHeight=$MaxHeight | 输出=$out" "INFO" "benchmark-profile-start" @{ profile=$name; crf=$crf; rateControl=$rateControl; qualityTarget=$crf; qpI=$qpI; qpP=$qpP; preset=$Preset; maxHeight=$MaxHeight; scaleFilter=$scaleFilter; output=$out; stderrLog=$stderrLog }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $lastState = @{}
     $lastLog = [Diagnostics.Stopwatch]::StartNew()
@@ -394,7 +401,7 @@ foreach ($name in $testProfiles) {
     $reductionPercent = if ($compressionRatio -gt 0) { [math]::Round((1-(1/$compressionRatio))*100,2) } else { 0 }
 
     $row = [pscustomobject]@{
-        CompletedAt=(Get-Date).ToString("o"); RunId=$runId; Profile=$name; Encoder=$Encoder; CRF=$crf; Preset=$Preset; MaxHeight=$MaxHeight; X265Pools=$X265Pools; X265FrameThreads=$X265FrameThreads; InputFile=$InputFile; SampleSeconds=$outDur
+        CompletedAt=(Get-Date).ToString("o"); RunId=$runId; Profile=$name; Encoder=$Encoder; CRF=$crf; RateControl=$rateControl; QualityTarget=$crf; QpI=$qpI; QpP=$qpP; Preset=$Preset; MaxHeight=$MaxHeight; X265Pools=$X265Pools; X265FrameThreads=$X265FrameThreads; InputFile=$InputFile; SampleSeconds=$outDur
         SourceWidth=$srcWidth; SourceHeight=$srcHeight; OutputWidth=$displayWidth; OutputHeight=$displayHeight; RotationDegrees=$rotation; SampleStartSeconds=$startSeconds; SampleRequestedSeconds=$SampleSeconds; SampleEncodedSeconds=$effectiveSampleSeconds; ScaleFilter=$scaleFilter
         FramesEncoded=$framesEncoded; EncodeSeconds=[math]::Round($sw.Elapsed.TotalSeconds,2); EncodeFPS=$fps; RealTimeFactor=$factor
         ProjectedMinutesPerSourceHour=$minsPerHour; SourceBitrateMbps=$sourceBitrateMbps; SourceBitrateBasis=$sourceBitrateBasis
@@ -405,10 +412,10 @@ foreach ($name in $testProfiles) {
     $rows.Add($row)
     Save-BenchmarkReport
     if (-not $KeepSamples) { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }
-    Write-BenchLog ("完成：{0} | {1:N2} FPS | {2:N2}x realtime | {3:N1} min/source-hour | {4:N2} MB | output {5:N3} Mbps | ratio {6}:1" -f $name,$fps,$factor,$minsPerHour,$sizeMB,$totalBitrate,$compressionRatio) "INFO" "benchmark-profile-success" @{ profile=$name; crf=$crf; encodeFPS=$fps; realTimeFactor=$factor; outputMB=$sizeMB; outputBitrateMbps=$totalBitrate; compressionRatio=$compressionRatio; stderrLog=$stderrLog }
+    Write-BenchLog ("完成：{0} | {1}={2} | {3:N2} FPS | {4:N2}x realtime | {5:N1} min/source-hour | {6:N2} MB | output {7:N3} Mbps | ratio {8}:1" -f $name,$rateControl,$crf,$fps,$factor,$minsPerHour,$sizeMB,$totalBitrate,$compressionRatio) "INFO" "benchmark-profile-success" @{ profile=$name; crf=$crf; rateControl=$rateControl; qualityTarget=$crf; qpI=$qpI; qpP=$qpP; encodeFPS=$fps; realTimeFactor=$factor; outputMB=$sizeMB; outputBitrateMbps=$totalBitrate; compressionRatio=$compressionRatio; stderrLog=$stderrLog }
 }
 
-$rows | Format-Table Profile,Encoder,CRF,EncodeFPS,RealTimeFactor,ProjectedMinutesPerSourceHour,SourceBitrateMbps,OutputTotalBitrateMbps,CompressionRatio,OutputMB -AutoSize
+$rows | Format-Table Profile,Encoder,RateControl,QualityTarget,QpI,QpP,EncodeFPS,RealTimeFactor,ProjectedMinutesPerSourceHour,SourceBitrateMbps,OutputTotalBitrateMbps,CompressionRatio,OutputMB -AutoSize
 Write-BenchLog "基准测试结束 | 报告=$csvFile" "INFO" "benchmark-finish" @{ report=$csvFile; events=$eventsFile; log=$logFile; rows=$rows.Count }
 Write-Host "`nCSV 报告：$csvFile"
 Write-Host "运行日志：$logFile"

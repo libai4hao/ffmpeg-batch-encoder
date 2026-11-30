@@ -155,7 +155,7 @@
     "bt2020_primaries_alone_is_not_hdr": true,
     "bt2020_sdr": "Allow when transfer is explicitly SDR; preserve known primaries/transfer/matrix through an x265 VUI whitelist",
     "automatic_detection_limit": "Missing or incorrect HDR metadata cannot be fully detected by FFprobe metadata alone",
-    "transfer_whitelist_note": "gamma22/gamma28 are accepted by ffprobe as SDR transfers but rejected by libx265; those tags are dropped (output transfer=unknown) with a warning instead of failing the file"
+    "transfer_whitelist_note": "gamma22/gamma28 are accepted by ffprobe as SDR transfers but rejected by libx265; those tags are dropped (output transfer=unknown) with a warning instead of failing the file. Since V3.10 the drop also skips -color_trc, otherwise the tag would be handed back to the encoder through AVCodecContext.color_trc. ffprobe normally reports these values as bt470m (2.2) / bt470bg (2.8), which libx265 does accept, so ordinary material keeps its tags."
   },
   "resume_manifest": {
     "sidecar_suffix": ".ffmpeg-batch.json",
@@ -165,7 +165,7 @@
       "source last-write UTC ticks",
       "profile",
       "encoder",
-      "CRF",
+      "CRF (quality target; x265 CRF or AMF QP baseline, not comparable across encoders)",
       "preset",
       "MaxHeight",
       "x265 pools",
@@ -182,7 +182,7 @@
   },
   "parallel_output_protection": "machine-wide Global\\ named Mutex per output path, falling back to Local\\ when the account lacks SeCreateGlobalPrivilege (logged as a warning)",
   "code_review": {
-    "version": "3.8.7",
+    "version": "3.10.1",
     "changes": [
       "recognise video suffixes after full-width Chinese punctuation or spaces used as an extension separator (video。mp4 / video．mp4 / video mp4), where FileInfo.Extension is empty",
       "scan, output base and source extension share Get-VideoNameInfo; output is name.hevc.mp4 instead of name.mp4..mp4",
@@ -200,6 +200,11 @@
       "runtime INFO when extra video/bitmap subtitles/data/attachments are dropped",
       "Benchmark: auto start for short samples, BT.2020 SDR allowed, -MaxHeight scaling, sample cleanup, BOM",
       "Search-Logs requires PowerShell 7"
+    ],
+    "v3_10": [
+      "CSV and benchmark reports add RateControl/QualityTarget/QpI/QpP; the legacy CRF column stays but is documented as the quality-target parameter (x265 CRF vs AMF QP baseline)",
+      "batch-start/file-start log lines print QP(目标)=/QP= for AMF instead of CRF=; summary carries rateControl/qualityTarget",
+      "Test-Profile-Consistency.ps1 statically compares this file with $script:Profiles and $profiles, including each -Profile ValidateSet"
     ],
     "v3_8_7": [
       "AMF verified end to end on an RX 6650 XT: main script and benchmark both encode HEVC Main/hvc1/8-bit 4:2:0 and pass full decode validation",
