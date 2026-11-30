@@ -211,7 +211,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不抽公共模块、不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家。
 
-**实现状态（Phase 1 已交付）**：`Compress-Image.ps1` 约 1050 行，覆盖 10.1 里全部"安全必须项"，24 个函数，见 10.2。标 `Phase 2+` 的项（manifest、续跑、源指纹复用、CSV/summary、全图求值）**当前不存在**，改动前先看 10.3 的真实差异。
+**实现状态（Phase 1 已交付）**：`Compress-Image.ps1` 约 1130 行，覆盖 10.1 里全部"安全必须项"，26 个函数，见 10.2。标 `Phase 2+` 的项（manifest、续跑、源指纹复用、CSV/summary、全图求值）**当前不存在**，改动前先看 10.3 的真实差异。
 
 ### 10.1 `Compress-Image.ps1` 分区
 
@@ -219,10 +219,10 @@ V3.10 的两类改动可以作为另外两个模板：
 |---|---|---|
 | 参数与环境 | 已交付 | `param`、`#Requires -Version 7.0`、StrictMode、`Resolve-VipsTools` 解析 vips/vipsheader（必须同目录、版本一致）；依赖缺失立即失败，不自动下载 |
 | 配置 | 已交付 | 读同目录 `image-profiles.json`；profile 或格式键缺失直接失败，不静默忽略。**这是图片侧唯一运行时真值**（与视频 `profiles.json` 的"文档副本"性质相反） |
-| 路径与输入 | 已交付 | 多输入根规范化、枚举、相对路径、`-InputName` 标签；递归用 `Get-ChildItem -File` 不穿符号链接目录；输出根与输入根互相嵌套时启动即拒绝 |
+| 路径与输入 | 已交付 | 多输入根规范化、枚举、相对路径、`-InputName` 标签（数量必须与 `-InputPath` 一致）；递归用 `Get-ChildItem -File` 不穿符号链接目录；扫描时排除 `_logs`、`*.partial.*`、`*.image-batch.json`；输出根与输入根互相嵌套时启动即拒绝 |
 | 目标预检 | 已交付 | `Get-ImageOutputTarget` 一次算齐最终/临时路径；`Assert-NoOutputCollision` 编码前全批次查重（`OrdinalIgnoreCase`，`-Overwrite` 不豁免） |
 | 进程执行 | 已交付 | `ProcessStartInfo.ArgumentList`、双流异步读、`-FileTimeoutSeconds`、超时 `Kill($true)`；禁止 `Invoke-Expression` / `cmd /c` 拼串 |
-| 探测 | 已交付 | 一次 `vipsheader -a` 拿全字段（宽高/页数/orientation/band/interpretation/位深/ICC）；容器格式另由魔数判（`Get-MagicFormat`），扩展名只做初筛 |
+| 探测 | 已交付 | 门禁顺序：魔数 → "明确不支持"清单（BMP/HEIC/AVIF/JXL/PDF/PSD/SVG/TGA 与 RAW 扩展名，不送引擎）→ `vipsheader -a` 拿全字段（宽高/页数/orientation/band/interpretation/位深/ICC）→ `n-pages`/`acTL` → 支持矩阵。容器格式由 `Get-MagicFormat` 判（含 PSD、SVG 文本嗅探、TGA 尾部签名），扩展名只做初筛 |
 | 策略 | 已交付 | photo/graphics × 目标格式 × 缩放 × 元数据 × 背景色；不默认缩放/转格式/去元数据；特殊输入拒绝而非降级 |
 | 编码 | 已交付 | 单进程多段：autorot →（flatten）→（thumbnail 缩放）→ 保存到临时名 → Move 发布；中间文件同目录、失败必清 |
 | 校验 | 已交付（结构层） | 回读容器魔数、位深（同格式时）、尺寸、页数、alpha；`--vips-fatal` 全图求值留给 Phase 2 |
@@ -233,6 +233,7 @@ V3.10 的两类改动可以作为另外两个模板：
 - `Resolve-VipsTools`：发现并校验 `vips.exe` / `vipsheader.exe`（同目录、版本一致），返回两者绝对路径。
 - `Invoke-VipsNative` / `Invoke-VipsHeader`：参数数组 + 双流异步读 + 超时 + 进程树清理；所有 vips 调用的唯一入口，禁止拼接命令行。
 - `Get-MagicFormat`：按文件头魔数判容器格式（JPEG/PNG/WebP/GIF/TIFF/HEIF 族），扩展名只做初筛。
+- `Get-MagicFormat`：按文件头魔数判容器（JPEG/PNG/GIF/BMP/TIFF/WebP/JXL/ISO-BMFF(HEIC·AVIF)/PDF/PSD），外加 SVG 文本嗅探与 TGA 尾部 `TRUEVISION-XFILE` 签名；认不出来返回 `UNKNOWN`，由调用方区分"损坏"与"不支持"。
 - `Test-PngHasAnimationControl`：自己扫 PNG 的 `acTL` 块——libvips 对 APNG 完全不可见，这是唯一能拦住"静默丢帧"的手段。
 - `Get-ImageProbe`：一次 `vipsheader -a` 解析全字段（宽高/页数/orientation/bands/interpretation/BandFormat/ICC），`-a` 对 blob 只写"N bytes of binary data"。
 - `Get-AlphaFromHeader`：由 interpretation + bands 判 alpha（该版本无 `srgba`，4 band + srgb 即带 alpha）。
@@ -255,7 +256,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | 日志 | `report-*.csv` / `events-*.jsonl` / `summary-*.json` / `ffmpeg-*.log` | `batch-image-*.log` / `events-image-*.jsonl` / `vips-*.log`（**无 CSV、无 summary**） | 外形一致、前缀分家，报表待 Phase 2 |
 | 清单 | `<out>.ffmpeg-batch.json`，`kitVersion=3.8` | 无（Phase 2 才写 `<out>.image-batch.json`） | 现状不同 |
 | 状态 | 11 个 `SKIPPED_*` + `FAILED` | 8 个：`SUCCESS`、`SKIPPED_EXISTS`、`SKIPPED_UNSUPPORTED_FORMAT`、`SKIPPED_ANIMATED_OR_MULTIPAGE`、`SKIPPED_FORMAT_MISMATCH`、`SKIPPED_POLICY_PASSTHROUGH`、`SKIPPED_NOT_SMALLER`、`FAILED` | 命名风格一致，枚举独立 |
-| 退出码 | 0 / 1 / 2（2 = 无输入） | 0 / 1 / 2（2 = 无候选） | 一致 |
+| 退出码 | 0 / 1 / 2（2 = 无输入） | 0 / 1 / 2（2 = 无候选；参数/依赖/路径错误是抛错，退出码 1） | 一致 |
 | 退出变量 | `$global:FFmpegBatchExitCode` / `-ExitWithCode` | `$global:ImageBatchExitCode` / `-ExitWithCode` | 同机制、不同变量名，可同会话串跑 |
 | 超时 | 探测 120 / 挂起 600 / 全解码 0 | 单文件 600（`-FileTimeoutSeconds`，一个进程管全部阶段） | 语义一致、粒度不同 |
 | 互斥 | 逐输出目录 | 进程内无锁（Phase 2 再定） | 待补齐 |
@@ -311,6 +312,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | 伪装扩展名 | `fake.jpg`（实为 PNG） | `SKIPPED_FORMAT_MISMATCH` |
 | 垃圾字节 | `trash.jpg`（500 B） | `FAILED`，不喂 vips |
 | 不支持格式 | `scan.tif` | `SKIPPED_UNSUPPORTED_FORMAT` |
+| 认识但不支持的扩展名 | `.psd` / `.svg` / `.tga` / `.dng` / `.pdf` | 全部 `SKIPPED_UNSUPPORTED_FORMAT`，**不送进 libvips**（不再误报"可能已损坏"） |
 | 目标撞车 | `photo.jpg` + `photo.png` 都转 PNG | 编码前整批抛错，`-Overwrite` 也不放行 |
 | 多根同叶名 | 两个 `2026` 目录 | 不给 `-InputName` 时抛错；给了则按标签分层 |
 | 续跑/覆盖 | 同输出目录再跑一次 | `SKIPPED_EXISTS`；加 `-Overwrite` 覆盖 |

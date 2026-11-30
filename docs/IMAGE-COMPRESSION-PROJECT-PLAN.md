@@ -235,6 +235,8 @@ Media Batch Encoder（仓库现有定位的扩展）
 
 **扩展名只用于初筛，实际格式以 libvips 识别结果为准。** 扩展名与内容不一致 → `SKIPPED_FORMAT_MISMATCH`，不得按后缀改名输出。
 
+**"认识但不支持"必须有明确状态**：扫描白名单故意包含 `gif/tif/tiff/bmp/heic/heif/avif/jxl/tga/psd/svg/pdf/dng`，这些格式统一记 `SKIPPED_UNSUPPORTED_FORMAT`，并且**不送进 libvips**（PDF 会去调 ghostscript、DNG 会去调 dcraw，引擎报错对用户没有意义）。只有本来会处理的 10 个有魔数的扩展名读不出文件头时才记 `FAILED`（视为损坏）。Phase 1 实测修正过这一点：早期版本把 `.psd/.svg/.tga` 报成"可能已损坏"，把 `.pdf/.dng` 报成引擎错误。
+
 **多页/动画门禁**：libvips 对多页文件存在"只加载首页"的默认行为。扫描阶段必须读页数/动画属性；页数 ≠ 1、无法确认页数、或解码器无法证明是静态图时，一律不压缩并记录明确原因。不允许用"只保留第一页"假装成功。
 
 **APNG 是特例，必须自检**：Phase 0 实测 APNG 在 libvips 里连页数字段都没有（`acTL` 存在但 `n-pages` 报 not found），`vips copy` 转存后动画帧静默消失、退出码 0。只靠 `n-pages` 会把 APNG 当普通 PNG 压掉，因此 PNG 输入必须额外扫文件头的 `acTL` chunk（判据见 `docs/IMAGE-FORMAT-POLICY.md` §4.5）。
@@ -616,7 +618,8 @@ VipsConcurrency, Status, SkipReason, Validation, Error, ImageLog
 
 - `0`：没有需要人工处理的项（`SUCCESS`、各类"明确的跳过"都算）。
 - `1`：存在 `FAILED` / `SKIPPED_INVALID_EXISTING` / `SKIPPED_STALE_EXISTING` / `SKIPPED_UNTRACKED_EXISTING`。
-- `2`：前置条件失败（参数、依赖、输入根、输出根无效），或候选文件数为 0（`batch-empty`）。
+- `2`：候选文件数为 0（`batch-empty`，日志与事件照写，不建产物）。
+- 参数、依赖、输入根、输出根无效属于启动期错误：**直接抛异常**，`-ExitWithCode` 下进程退出码是 `1`，不是 `2`（Phase 1 的实测行为，与视频侧一致）。
 - 只有 `-ExitWithCode` 才真正 `exit`；被其他脚本调用时只写 `$global:ImageBatchExitCode`。
 
 状态字符串在脚本、CSV、JSONL、summary、`Search-Logs` 与测试里必须一致，集中成一张常量表。
@@ -748,7 +751,7 @@ ffmpeg-batch-encoder/
 
 计划范围：参数与校验 → 路径规范化与扫描 → 输入根标签与相对映射 → 全批次碰撞预检 → 静态格式识别与动画/多页拒绝 → photo/graphics × 三种目标格式 → 两段式 vips 调用（ArgumentList、双流日志、超时、进程树终止）→ partial 与失败清理。
 
-实际交付（`Compress-Image.ps1` 约 1050 行 + `image-profiles.json`）：
+实际交付（`Compress-Image.ps1` 约 1130 行 + `image-profiles.json`）：
 
 | 计划项 | 实际形态 |
 |---|---|

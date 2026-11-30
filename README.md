@@ -472,7 +472,7 @@ D:\Encoded\Movies\
 .\Test-Image-Environment.ps1 -VipsPath "D:\Tools\vips\bin"
 ```
 
-`-VipsPath` 不给时按 PATH 找 `vips.exe`。门禁退出码 0 表示这台机器能按方案里的契约跑，1 表示版本或保存契约不符（会逐条说明哪项不符）。
+`-VipsPath` 可以给 `bin` 目录，也可以直接给 `vips.exe`。查找顺序是 `-VipsPath` → 环境变量 `VIPS_HOME`（找 `<VIPS_HOME>\bin\vips.exe`，再找 `<VIPS_HOME>\vips.exe`）→ PATH；三处都没有就报错并提示怎么给。`vipsheader.exe` 必须与 `vips.exe` 同目录、版本一致，跨目录拼两个版本会被拒绝。门禁退出码 0 表示这台机器能按方案里的契约跑，1 表示版本或保存契约不符（会逐条说明哪项不符）。
 
 拍照素材重压、截图保真，分别用 `photo` 与 `graphics` 两档：
 
@@ -487,6 +487,10 @@ D:\Encoded\Movies\
 |---|---|---|---|---|
 | `photo` | Q85 重编码 | compression 6 | Q82 + effort 4 | 照片、实拍，追求体积 |
 | `graphics` | 直通不重编码 | compression 9 | lossless + effort 6 | 截图、线稿、UI 图，避免色带与文字糊边 |
+
+`-Quality` 只在命令行临时覆盖 JPEG 的 `Q` 与 WebP 的 `Q`（`0` = 用 profile 值）；PNG 没有 Q，只有 `compression`。要长期改就改 JSON。`graphics` 档的 JPEG 直通只在"完全不用动像素"时生效——一旦要摆正、缩放或合成透明区，就会正常重编码（此时 `-Quality` 生效，默认 Q92）。
+
+省略 `-OutputPath` 时输出到输入根的**同级目录** `encoded-images`（输入是磁盘根目录时必须显式给）。
 
 几个常用组合：
 
@@ -507,13 +511,13 @@ D:\Encoded\Movies\
 
 处理规则（决定了它为什么"跳过"而不是"硬压"）：
 
-- **格式靠魔数认，扩展名只做初筛**：`fake.jpg` 实际是 PNG 会被拦成 `SKIPPED_FORMAT_MISMATCH`；文件头不认识的记 `FAILED`，不会拿去喂 libvips 碰运气。
-- **动画一律整帧跳过**：GIF 按 `n-pages` 判断；APNG 必须自己扫 `acTL`，因为 libvips 完全看不见这个块，转存会静默丢帧且退出码是 0。状态 `SKIPPED_ANIMATED_OR_MULTIPAGE`。
+- **格式靠魔数认，扩展名只做初筛**：扫描的白名单里除了 `jpg/jpeg/jpe/jfif/png/webp`，还包含 `gif/tif/tiff/bmp/heic/heif/avif/jxl/tga/psd/svg/pdf/dng`——这些"认识但不支持"的格式会得到明确的 `SKIPPED_UNSUPPORTED_FORMAT`，而不是被静默忽略；只有**本来会处理的格式**（上面 10 个有可靠魔数的）读不出文件头才记 `FAILED`（视为损坏）。`fake.jpg` 实际是 PNG 会被拦成 `SKIPPED_FORMAT_MISMATCH`。
+- **动画一律整帧跳过**：GIF 按 `n-pages` 判断；APNG 必须自己扫 `acTL`，因为 libvips 完全看不见这个块，转存会静默丢帧且退出码是 0。状态 `SKIPPED_ANIMATED_OR_MULTIPAGE`。注意**单帧 GIF 也不处理**（GIF 不在首版支持矩阵里），会报 `SKIPPED_UNSUPPORTED_FORMAT`。
 - **同格式重压不变小就不发布**：源已经很省时（截图转 PNG）产物可能更大，记 `SKIPPED_NOT_SMALLER` 并保留源文件；显式 `-TargetFormat` 换格式不受这条限制，但会在事件里记 `LargerThanSource`。
 - **旋转与缩放**：有 EXIF orientation 时先摆正（`autorot`），输出 orientation 归一为 1、像素已实际旋转；`-MaxLongEdge` 只缩不放，`-Size force` 语义不受短边限制。
 - **元数据保留**：保存用 `keep=all`，ICC 与 EXIF 随输出带走（实测 3144 字节 ICC 注入样本，产物仍带同长度 profile）。色彩不做转换，CMYK JPEG 由 libvips 朴素转 sRGB（与显式 `colourspace` 同像素值，不经 ICC）。
 - **输出结构镜像输入**：`-Recursive` 时子目录原样重建；多根输入的叶子目录同名、或同一批里 `a.jpg` 与 `a.png` 都转 PNG 这类目标撞车，会在编码前整批拒绝（`-Overwrite` 也不放行）。
-- 首版**不支持 TIFF 输入**（`SKIPPED_UNSUPPORTED_FORMAT`），也不做 HEIC 写入（该构建 `Unsupported compression`）。
+- 首版**不支持 TIFF / BMP / HEIC / AVIF / JXL / PDF / PSD / SVG / TGA / RAW 输入**（统一 `SKIPPED_UNSUPPORTED_FORMAT`，不送进 libvips）；也不做 HEIC 写入（该构建 `Unsupported compression`）。要处理这些格式请先用别的工具转成 JPEG/PNG/WebP。
 
 日志与视频侧同构，只是文件名带 `image`：
 
@@ -523,7 +527,7 @@ D:\Encoded\Movies\
 <OutputPath>\_logs\vips-<runId>\<相对路径>.vips.log   libvips 原生输出
 ```
 
-退出码与视频侧一致：`0` 全部成功或跳过、`1` 有文件失败、`2` 没有找到输入图片；默认写 `$global:ImageBatchExitCode`，加 `-ExitWithCode` 才真正 `exit`（便于在同一会话里串多个批次）。单文件超时由 `-FileTimeoutSeconds`（默认 600）控制，超时终止进程树、不发布半成品。
+退出码与视频侧一致：`0` 全部成功或跳过、`1` 有文件失败、`2` 没有找到输入图片；默认写 `$global:ImageBatchExitCode`，加 `-ExitWithCode` 才真正 `exit`（便于在同一会话里串多个批次）。参数、依赖或路径错误属于启动期错误，表现为抛异常、退出码 `1`，不会走到 `2`。单文件超时由 `-FileTimeoutSeconds`（默认 600）控制，超时终止进程树、不发布半成品；失败时临时文件默认删除，加 `-KeepFailedTemp` 保留现场（日志会记 `failed-temp-kept`）。
 
 **Phase 1 有意没做的事**（在 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` 的 Phase 2/3 里）：没有清单（`.image-batch.json`）与续跑状态机、没有源指纹复用、没有 CSV/summary 报表、没有进程级 `-MaxWorkers` 并发（当前严格串行，每进程单线程）、没有用 `--vips-fatal` 做完整解码验证。所以现阶段重复跑不会自动跳过已完成文件，只能靠 `SKIPPED_EXISTS`（目标存在即跳过）或 `-Overwrite`。
 

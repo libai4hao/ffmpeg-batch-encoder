@@ -99,6 +99,19 @@ $script:ImageExtensions = @(
 )
 $script:SupportedSourceFormats = @("JPEG","PNG","WebP")
 
+# 有可靠魔数、且我们确实会处理的格式：这些扩展名读不出魔数只能是文件坏了。
+# 其余扩展名（tga/psd/svg/dng…）本来就不支持，读不出魔数不能报"可能已损坏"。
+$script:SignatureCheckedExtensions = @(
+    ".jpg",".jpeg",".jpe",".jfif",".png",".webp",".gif",".tif",".tiff",
+    ".bmp",".heic",".heif",".avif",".jxl",".pdf"
+)
+
+# 首版明确不支持、且没有"多帧"概念的容器：直接判 SKIPPED_UNSUPPORTED_FORMAT，
+# 不送进 libvips（PDF 会去调 ghostscript、DNG 会去调 dcraw，失败信息对用户没有意义）。
+$script:DefinitelyUnsupportedFormats = @("BMP","HEIC","AVIF","ISOBMFF","JXL","PDF","PSD","SVG","TGA")
+# RAW 家族与 TIFF 共魔数，靠扩展名提前挡掉，避免 dcraw 的加载器差异进入判定。
+$script:UnsupportedRawExtensions = @(".dng",".cr2",".cr3",".nef",".arw",".raf",".orf",".rw2",".pef",".srw")
+
 function Normalize-FullPath([string]$Path) {
     $full = [IO.Path]::GetFullPath($Path)
     $rootPath = [IO.Path]::GetPathRoot($full)
@@ -359,6 +372,42 @@ function Invoke-VipsHeader([string[]]$Arguments, [int]$TimeoutSeconds = 60) {
 # ---------------------------------------------------------------------------
 # 格式识别：只认魔数，扩展名只用于初筛（plan §4.1 "扩展名与内容不一致 → SKIPPED_FORMAT_MISMATCH"）
 # ---------------------------------------------------------------------------
+function Test-TgaFooterSignature([string]$Path) {
+    # TGA 2.0 在文件尾 18 字节写 "TRUEVISION-XFILE.\0"；老式 TGA 没有签名。
+    $stream = $null
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        if ($stream.Length -lt 26) { return $false }
+        [void]$stream.Seek(-26, [IO.SeekOrigin]::End)
+        $buffer = New-Object byte[] 26
+        [void]$stream.Read($buffer, 0, 26)
+        $text = [Text.Encoding]::GetEncoding(28591).GetString($buffer, 0, 17)
+        return $text.StartsWith("TRUEVISION-XFILE")
+    } catch {
+        return $false
+    } finally {
+        if ($stream) { $stream.Dispose() }
+    }
+}
+
+function Test-SvgSignature([string]$Path) {
+    $stream = $null
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        $length = [int][math]::Min(2048, $stream.Length)
+        if ($length -le 0) { return $false }
+        $buffer = New-Object byte[] $length
+        [void]$stream.Read($buffer, 0, $length)
+        $text = [Text.Encoding]::UTF8.GetString($buffer).TrimStart([char]0xFEFF, ' ', "`t", "`r", "`n")
+        if (-not $text.StartsWith("<")) { return $false }
+        return ($text -match '(?i)<svg[\s>]')
+    } catch {
+        return $false
+    } finally {
+        if ($stream) { $stream.Dispose() }
+    }
+}
+
 function Get-MagicFormat([string]$Path) {
     $stream = $null
     try {
@@ -382,6 +431,14 @@ function Get-MagicFormat([string]$Path) {
             return "ISOBMFF"
         }
         if ($buffer[0] -eq 0x25 -and $buffer[1] -eq 0x50 -and $buffer[2] -eq 0x44 -and $buffer[3] -eq 0x46) { return "PDF" }
+        # PSD: '8BPS'
+        if ($buffer[0] -eq 0x38 -and $buffer[1] -eq 0x42 -and $buffer[2] -eq 0x50 -and $buffer[3] -eq 0x53) { return "PSD" }
+        # TGA 没有文件头魔数，标准做法是看文件尾 18 字节的签名；无签名时按 UNKNOWN 处理。
+        if ($Path -match '(?i)\.tga$' -and (Test-TgaFooterSignature $Path)) { return "TGA" }
+        # SVG 是文本：允许 BOM/XML 声明/注释在 <svg 之前，所以在文件开头 2 KB 里嗅探。
+        if ($buffer[0] -eq 0x3C -or ($buffer[0] -eq 0xEF -and $buffer[1] -eq 0xBB)) {
+            if (Test-SvgSignature $Path) { return "SVG" }
+        }
         return "UNKNOWN"
     } catch {
         return "UNKNOWN"
@@ -628,8 +685,13 @@ foreach ($item in $items) {
     $magic = Get-MagicFormat $item.File.FullName
 
     if ($magic -eq "UNKNOWN") {
-        # 扩展名在图片白名单里但内容不是图片（或已损坏到读不出魔数）
-        $work.Add([pscustomobject]@{ Item = $item; Status = "FAILED"; Reason = "无法识别文件内容（魔数不匹配任何支持格式），可能已损坏"; Probe = $null; TargetFormat = ""; ContainerFormat = "" })
+        # 有可靠魔数、且我们本来会处理的格式：读不出魔数 = 文件坏了或不是图片。
+        # 其余扩展名（tga/psd/svg 无签名、以及白名单里本来就不支持的格式）不该报"已损坏"。
+        if ($script:SignatureCheckedExtensions -contains $extension) {
+            $work.Add([pscustomobject]@{ Item = $item; Status = "FAILED"; Reason = "无法识别文件内容（魔数不匹配任何支持格式），可能已损坏"; Probe = $null; TargetFormat = ""; ContainerFormat = "" })
+        } else {
+            $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_UNSUPPORTED_FORMAT"; Reason = "首版不支持 $extension（无法校验魔数，也未送进引擎）"; Probe = $null; TargetFormat = ""; ContainerFormat = "" })
+        }
         continue
     }
 
@@ -652,6 +714,17 @@ foreach ($item in $items) {
             $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_FORMAT_MISMATCH"; Reason = "扩展名暗示 $expectedByExtension，实际内容是 $magic"; Probe = $null; TargetFormat = ""; ContainerFormat = "" })
             continue
         }
+    }
+
+    # 明确不支持、且没有"多帧"概念的容器：不送进 libvips（PDF 会去调 ghostscript、
+    # DNG 会去调 dcraw，失败原因对用户没有意义），直接给出可读的跳过原因。
+    if ($script:DefinitelyUnsupportedFormats -contains $magic) {
+        $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_UNSUPPORTED_FORMAT"; Reason = "首版不支持 $magic 输入（见方案 §4.1）"; Probe = $null; TargetFormat = ""; ContainerFormat = $magic })
+        continue
+    }
+    if ($script:UnsupportedRawExtensions -contains $extension) {
+        $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_UNSUPPORTED_FORMAT"; Reason = "首版不支持 RAW（$extension）输入（见方案 §4.1）"; Probe = $null; TargetFormat = ""; ContainerFormat = $magic })
+        continue
     }
 
     $probe = Get-ImageProbe $item.File.FullName
@@ -820,7 +893,7 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             return $row
         }
 
-        # graphics + JPEG + 无水印变更 → 直通，不做无意义的重编码
+        # graphics + JPEG + 无像素变更 → 直通，不做无意义的重编码
         $needsRotate = ($probe.Orientation -ne 1)
         $resize = $null
         if ($MaxLongEdge -gt 0) {
