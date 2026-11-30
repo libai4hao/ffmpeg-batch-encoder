@@ -22,7 +22,8 @@ param(
     [ValidateSet("x265","amf-hevc")][string]$Encoder = "x265",
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1,
     [ValidateRange(0,86400)][int]$StallTimeoutSeconds = 600,
-    [ValidateRange(0,86400)][int]$VerifyTimeoutSeconds = 0
+    [ValidateRange(0,86400)][int]$VerifyTimeoutSeconds = 0,
+    [ValidateRange(0,86400)][int]$ProbeTimeoutSeconds = 120
 )
 $ErrorActionPreference = "Continue"
 if ($MaxHeight -notin @(0,720,1080,1440,2160)) { throw "MaxHeight 仅允许 0、720、1080、1440、2160。" }
@@ -70,6 +71,7 @@ foreach ($job in $jobs) {
     $params.ProgressRefreshSeconds = $ProgressRefreshSeconds
     $params.StallTimeoutSeconds = $StallTimeoutSeconds
     $params.VerifyTimeoutSeconds = $VerifyTimeoutSeconds
+    $params.ProbeTimeoutSeconds = $ProbeTimeoutSeconds
     $global:FFmpegBatchExitCode = 0
     try {
         & $main @params

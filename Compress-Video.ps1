@@ -27,6 +27,7 @@ param(
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1,
     [ValidateRange(0,86400)][int]$StallTimeoutSeconds = 600,
     [ValidateRange(0,86400)][int]$VerifyTimeoutSeconds = 0,
+    [ValidateRange(0,86400)][int]$ProbeTimeoutSeconds = 120,
     [switch]$ExitWithCode
 )
 
@@ -48,6 +49,10 @@ $script:Profiles = @{
 # Bump when audio mapping/fallback decisions change; stored in the sidecar so future policy
 # changes invalidate only outputs built under the older policy.
 $script:AudioPolicyVersion = "v2-channel-graded"
+# ffprobe is the only remaining native call without a watchdog by default: a spun-down USB disk,
+# a dying drive or a disconnected network share blocks the whole batch before the first log line.
+# 120 s is far above any normal local probe while still bounded; 0 restores the wait-forever behavior.
+$script:ProbeTimeoutSeconds = $ProbeTimeoutSeconds
 if ($CRF -le 0) { $CRF = [int]$script:Profiles[$Profile].CRF }
 if ($MaxHeight -notin @(0,720,1080,1440,2160)) { throw "MaxHeight 仅允许 0、720、1080、1440、2160。" }
 if ($MaxShortEdge -notin @(0,720,1080,1440,2160)) { throw "MaxShortEdge 仅允许 0、720、1080、1440、2160。" }
@@ -228,7 +233,7 @@ function Invoke-FfmpegWithProgress {
             while (-not $readTask.Wait(1000)) {
                 if ($StallTimeoutSeconds -gt 0 -and $stallClock.Elapsed.TotalSeconds -ge $StallTimeoutSeconds) {
                     Write-Log "FFmpeg 超过 $StallTimeoutSeconds 秒无进度输出（疑似挂起），终止进程：$DisplayName" "ERROR" "ffmpeg-stalled" @{ source=$DisplayName; index=$Index; total=$Total; stallTimeoutSeconds=$StallTimeoutSeconds; elapsedSeconds=[math]::Round($clock.Elapsed.TotalSeconds,1) }
-                    try { $process.Kill(); [void]$process.WaitForExit(10000) } catch {}
+                    try { $process.Kill($true); [void]$process.WaitForExit(10000) } catch { try { $process.Kill() } catch {} }
                     try {
                         $stalledStderr = $stderrTask.GetAwaiter().GetResult()
                         [IO.File]::WriteAllText($StderrLog, [string]$stalledStderr, ([System.Text.UTF8Encoding]::new($false)))
@@ -364,7 +369,14 @@ function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$L
 
 
 function Get-Probe([string]$Path) {
-    $result = Invoke-LoggedNative $script:FFprobe @("-v","error","-show_streams","-show_format","-of","json",$Path) $script:LogFile
+    # The timeout is what keeps a stuck source (bad disk, sleeping USB drive, dropped network
+    # share) from hanging the whole batch during the very first step of the pipeline. On timeout
+    # the process tree is killed and this becomes a per-file failure, so the batch moves on.
+    $result = Invoke-LoggedNative $script:FFprobe @("-v","error","-show_streams","-show_format","-of","json",$Path) $script:LogFile -TimeoutSeconds $script:ProbeTimeoutSeconds
+    if ($result.TimedOut) {
+        Write-Log "ffprobe 探测超时（$($script:ProbeTimeoutSeconds) 秒），已终止进程：$Path" "ERROR" "probe-timeout" @{ path=$Path; probeTimeoutSeconds=$script:ProbeTimeoutSeconds }
+        throw "ffprobe 探测超时（$($script:ProbeTimeoutSeconds) 秒）：源文件或所在磁盘/网络共享无响应，本文件未处理；可用 -ProbeTimeoutSeconds 调整阈值（0=关闭）"
+    }
     if ($result.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($result.Output)) {
         throw "ffprobe 无法读取文件：$Path"
     }
@@ -581,6 +593,62 @@ function Get-RelativeFilePath([System.IO.FileInfo]$File) {
 }
 
 
+function Get-OutputTarget([System.IO.FileInfo]$File) {
+    # Single source of truth for "which file does this source produce". The batch-level collision
+    # preflight and Invoke-One must derive the destination through this same function: if the two
+    # copies of the naming rule drift apart, the preflight silently stops protecting anything.
+    $nameInfo = Get-VideoNameInfo $File.Name
+    $base = if ($null -ne $nameInfo) { $nameInfo.Base } else { [IO.Path]::GetFileNameWithoutExtension($File.Name) }
+    $relative = Get-RelativeFilePath $File
+    $relativeDir = Split-Path -Parent $relative
+    $destDir = if ([string]::IsNullOrWhiteSpace($relativeDir)) { $script:OutputRoot } else { Join-Path $script:OutputRoot $relativeDir }
+    $sourceExt = if ($null -ne $nameInfo) { $nameInfo.Extension } else { $File.Extension.TrimStart('.').ToLowerInvariant() }
+    if ([string]::IsNullOrWhiteSpace($sourceExt)) { $sourceExt = "video" }
+    $outputBase = if ($sourceExt -eq "mp4") { $base + ".hevc" } else { $base + "." + $sourceExt }
+    $dest = Join-Path $destDir ($outputBase + ".mp4")
+    return [pscustomobject]@{
+        Base = $base
+        RelativePath = $relative
+        DestDir = $destDir
+        OutputBase = $outputBase
+        Dest = $dest
+        Temp = (Join-Path $destDir ($outputBase + ".partial.mp4"))
+        Manifest = ($dest + ".ffmpeg-batch.json")
+    }
+}
+
+
+function Assert-NoOutputCollision {
+    param([object[]]$Files)
+    # Different sources can map to the same destination: Get-VideoNameInfo drops a non-alphanumeric
+    # separator before the extension, so "demo.mp4" and "demo。mp4" (Chinese IME) both become
+    # "demo.hevc.mp4". Without this check the second file either fails after the first output exists,
+    # or - with -Overwrite - silently replaces it while both rows still report SUCCESS, leaving one
+    # output for two "archived" sources. Refuse the whole batch instead of inventing a renaming
+    # rule: the output tree must stay a 1:1 mirror of the input tree.
+    # Windows paths are case-insensitive, so compare with OrdinalIgnoreCase.
+    $seen = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $collisions = New-Object System.Collections.Generic.List[object]
+    foreach ($file in $Files) {
+        if ($null -eq $file) { continue }
+        $target = Get-OutputTarget $file
+        $key = [IO.Path]::GetFullPath($target.Dest)
+        $first = $null
+        if ($seen.TryGetValue($key, [ref]$first)) {
+            $collisions.Add([pscustomobject]@{ Output = $target.Dest; First = $first.FullName; Second = $file.FullName })
+        } else {
+            $seen[$key] = $file
+        }
+    }
+    if ($collisions.Count -eq 0) { return }
+    foreach ($collision in $collisions) {
+        Write-Log "输出路径冲突：$($collision.First) 与 $($collision.Second) 都会写到 $($collision.Output)" "ERROR" "output-path-collision" @{ output=$collision.Output; firstSource=$collision.First; secondSource=$collision.Second }
+    }
+    $details = ($collisions | Select-Object -First 10 | ForEach-Object { "$($_.First) / $($_.Second) -> $($_.Output)" }) -join "；"
+    throw "发现 $($collisions.Count) 组输出路径冲突，批次在编码前终止（不会自动改名，也不会用 -Overwrite 互相覆盖）：$details。请先重命名其中一个源文件再重跑。"
+}
+
+
 function Get-SizeMB([string]$Path) {
     if (Test-Path -LiteralPath $Path) { return [math]::Round((Get-Item -LiteralPath $Path).Length / 1MB, 2) }
     return 0.0
@@ -590,8 +658,9 @@ function Get-SizeMB([string]$Path) {
 function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $encodeTimer = $null
-    $nameInfo = Get-VideoNameInfo $File.Name
-    $base = if ($null -ne $nameInfo) { $nameInfo.Base } else { [IO.Path]::GetFileNameWithoutExtension($File.Name) }
+    # Same derivation as Assert-NoOutputCollision; do not duplicate the naming rule here.
+    $target = Get-OutputTarget $File
+    $base = $target.Base
     $dest = ""; $temp = ""; $fileLogPath = ""; $manifestPath = ""
     $outputMutex = $null; $ownsOutputMutex = $false
     $status = "FAILED"
@@ -607,7 +676,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
     $sourceCodec = ""; $pixelFormat = ""; $audioCount = 0; $subtitleCount = 0
     # Initialize every value consumed by finally/reporting: strict mode must not mask the original error.
     $rotation = 0.0; $displayWidth = 0; $displayHeight = 0; $displaySar = 1.0
-    $resolutionClass = ""; $outputResolutionClass = ""; $outputWidth = 0; $outputHeight = 0
+    $resolutionClass = ""; $outputResolutionClass = ""; $validationLevel = ""; $outputWidth = 0; $outputHeight = 0
+    $probeTimedOut = $false
     $bitDepth = 0; $chromaSubsampling = ""; $outputPixelFormat = ""; $outputProfile = ""
     $transfer = ""; $primaries = ""; $colorSpace = ""; $codecTag = ""; $rawBits = 0
     $transferTagDropped = $false
@@ -630,18 +700,14 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
         # Resolve/create per-source output paths inside the guarded block: an inaccessible output
         # subdirectory must be recorded as a per-file failure, not abort the whole batch.
-        $relative = Get-RelativeFilePath $File
-        $relativeDir = Split-Path -Parent $relative
-        $destDir = if ([string]::IsNullOrWhiteSpace($relativeDir)) { $script:OutputRoot } else { Join-Path $script:OutputRoot $relativeDir }
+        $relative = $target.RelativePath
+        $destDir = $target.DestDir
         [void][IO.Directory]::CreateDirectory($destDir)
-        $sourceExt = if ($null -ne $nameInfo) { $nameInfo.Extension } else { $File.Extension.TrimStart('.').ToLowerInvariant() }
-        if ([string]::IsNullOrWhiteSpace($sourceExt)) { $sourceExt = "video" }
-        $outputBase = if ($sourceExt -eq "mp4") { $base + ".hevc" } else { $base + "." + $sourceExt }
-        $dest = Join-Path $destDir ($outputBase + ".mp4")
-        $temp = Join-Path $destDir ($outputBase + ".partial.mp4")
+        $dest = $target.Dest
+        $temp = $target.Temp
         $fileLogName = ("{0:D5}_{1}.ffmpeg.log" -f $Index, ($base -replace '[^\w\.-]','_'))
         $fileLogPath = Join-Path $script:FfmpegLogDir $fileLogName
-        $manifestPath = $dest + ".ffmpeg-batch.json"
+        $manifestPath = $target.Manifest
 
 
         # A named mutex prevents two PowerShell processes from writing the same output/temp file.
@@ -777,10 +843,47 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                             $duration = $existingDuration
                             $width = [int](Get-ObjectField $existingManifest "sourceWidth" 0)
                             $height = [int](Get-ObjectField $existingManifest "sourceHeight" 0)
+                            $manifestDisplayWidth = [int](Get-ObjectField $existingManifest "sourceDisplayWidth" 0)
+                            $manifestDisplayHeight = [int](Get-ObjectField $existingManifest "sourceDisplayHeight" 0)
+                            if ($manifestDisplayWidth -gt 0 -and $manifestDisplayHeight -gt 0) {
+                                $displayWidth = $manifestDisplayWidth
+                                $displayHeight = $manifestDisplayHeight
+                                $rotation = Convert-ToInvariantDouble (Get-ObjectField $existingManifest "sourceRotation" 0)
+                            } else {
+                                # Legacy (V3.9 and older) manifest: re-probe the source rather than
+                                # substituting coded dimensions, otherwise an anamorphic 1280x720
+                                # SAR 2:1 output is reported as HD on resume but QHD on first encode.
+                                try {
+                                    $resumeProbe = Get-Probe $File.FullName
+                                    $resumeVideo = @((Get-ObjectField $resumeProbe "streams" @()) | Where-Object {
+                                        [string](Get-ObjectField $_ "codec_type" "") -eq "video" -and
+                                        [int](Get-ObjectField (Get-ObjectField $_ "disposition") "attached_pic" 0) -ne 1
+                                    } | Select-Object -First 1)
+                                    if ($resumeVideo.Count -gt 0) {
+                                        $resumeGeometry = Get-DisplayGeometry $resumeVideo[0]
+                                        $width = [int]$resumeGeometry.Width
+                                        $height = [int]$resumeGeometry.Height
+                                        $displayWidth = [int]$resumeGeometry.DisplayWidth
+                                        $displayHeight = [int]$resumeGeometry.DisplayHeight
+                                        $rotation = [double]$resumeGeometry.Rotation
+                                    }
+                                } catch {
+                                    Write-Log "旧清单缺少显示尺寸，重新探测源失败，暂按编码尺寸归类：$dest | $($_.Exception.Message)" "WARN" "resume-geometry-probe-failed" @{ source=$File.FullName; output=$dest }
+                                }
+                            }
+                            if ($displayWidth -le 0 -or $displayHeight -le 0) { $displayWidth = $width; $displayHeight = $height }
                             $outputWidth = $existingOutputWidth
                             $outputHeight = $existingOutputHeight
-                            $resolutionClass = Get-ResolutionClass $width $height
+                            $resolutionClass = Get-ResolutionClass $displayWidth $displayHeight
                             $outputResolutionClass = Get-ResolutionClass $outputWidth $outputHeight
+                            # Verification tier of the existing output: what was proven back then,
+                            # plus what was just proven now with -VerifyExistingDecode.
+                            $manifestFullDecode = Get-ObjectField $existingManifest "fullDecodeVerified" $null
+                            $validationLevel =
+                                if ($VerifyExistingDecode) { "FULL_DECODE" }
+                                elseif ($null -eq $manifestFullDecode) { "UNKNOWN" }
+                                elseif ([bool]$manifestFullDecode) { "FULL_DECODE" }
+                                else { "STRUCTURE_ONLY" }
                             if ($duration -gt 0) { $outBitrateMbps = [math]::Round(($outBytes * 8 / $duration) / 1000000, 3) }
                             $outputPixelFormat = $existingOutputPixFmt
                             $outputProfile = [string](Get-ObjectField $existingVideo[0] "profile" "")
@@ -789,7 +892,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                             $subtitleCount = $existingSubtitleCount
                             $status = "SKIPPED_EXISTS"
                             $skipReason = if ($VerifyExistingDecode) { "SOURCE_MANIFEST_AND_FULL_DECODE_MATCH" } else { "SOURCE_AND_ENCODING_MANIFEST_MATCH" }
-                            Write-Log "跳过（源文件指纹、输出结构及压制参数与清单一致）：$dest" "INFO" "file-skip" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; fullDecodeVerified=[bool]$VerifyExistingDecode }
+                            Write-Log "跳过（源文件指纹、输出结构及压制参数与清单一致）：$dest" "INFO" "file-skip" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; fullDecodeVerified=[bool]$VerifyExistingDecode; validationLevel=$validationLevel }
                         } else {
                             $status = "SKIPPED_INVALID_EXISTING"
                             $skipReason = if ($existingDecodeTimeout) { "EXISTING_OUTPUT_DECODE_VERIFY_TIMEOUT" } else { "EXISTING_OUTPUT_FULL_DECODE_FAILED" }
@@ -1075,7 +1178,11 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             $ffArgs.Add("-color_range"); $ffArgs.Add("pc")
         }
         if ($primaries -and $primaries -ne "unknown") { $ffArgs.Add("-color_primaries"); $ffArgs.Add($primaries) }
-        if ($transfer -and $transfer -ne "unknown") { $ffArgs.Add("-color_trc"); $ffArgs.Add($transfer) }
+        # When the transfer is unrepresentable the tag is dropped by design, so it must not be
+        # handed to libx265 through -color_trc either: FFmpeg copies AVCodecContext.color_trc into
+        # the x265 VUI request, which contradicts "drop the tag" and depends on the encoder build
+        # rejecting it. Validation below already accepts an unknown transfer in this case.
+        if ($transfer -and $transfer -ne "unknown" -and -not $transferTagDropped) { $ffArgs.Add("-color_trc"); $ffArgs.Add($transfer) }
         if ($colorSpace -and $colorSpace -ne "unknown") { $ffArgs.Add("-colorspace"); $ffArgs.Add($colorSpace) }
         foreach ($a in @("-fps_mode","passthrough","-max_muxing_queue_size","2048","-movflags","+faststart","-stats_period",[string]$ProgressRefreshSeconds,"-progress","pipe:1","-nostats",$temp)) { $ffArgs.Add([string]$a) }
 
@@ -1234,12 +1341,28 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             audioPolicyVersion = [string]$script:AudioPolicyVersion
             sourceWidth = $width
             sourceHeight = $height
+            # Display geometry is stored explicitly: coded dimensions alone cannot reproduce the
+            # resolution class of an anamorphic or rotated source (1280x720 SAR 2:1 is a 2560x720
+            # clip). Resume reads these back so run N and run N+1 report the same numbers.
+            sourceSar = [string](Get-ObjectField $v "sample_aspect_ratio" "1:1")
+            sourceRotation = [double][math]::Round([double]$rotation, 3)
+            sourceDisplayWidth = [int]$displayWidth
+            sourceDisplayHeight = [int]$displayHeight
+            sourceResolutionClass = [string]$resolutionClass
             outputWidth = $outputWidth
             outputHeight = $outputHeight
             bitDepth = $bitDepth
             outputBytes = [long]$outBytes
             ffmpegVersion = [string]$script:FFmpegVersion
             completedAt = (Get-Date).ToString("o")
+            # Verification tier. Older manifests have no such keys and are reported as UNKNOWN,
+            # never as "full decode passed": -NoDecodeVerify skips the full read by design, and the
+            # resume path must not upgrade that skip into a claim it cannot back.
+            validationVersion = 1
+            structureVerified = $true
+            fullDecodeVerified = (-not $NoDecodeVerify)
+            fullDecodeVerifiedAt = if ($NoDecodeVerify) { $null } else { (Get-Date).ToString("o") }
+            decodeVerifySkipped = [bool]$NoDecodeVerify
         }
         $manifestTemp = $manifestPath + ".partial"
         $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestTemp -Encoding UTF8
@@ -1247,10 +1370,16 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $outputVideoBitrate = Convert-ToInvariantDouble (Get-ObjectField $outVideo[0] "bit_rate")
         if ($outputVideoBitrate -gt 0) { $outVideoBitrateMbps = [math]::Round(($outputVideoBitrate / 1000000), 3) }
         $status = "SUCCESS"
-        Write-Log ("成功：{0} | {1:N2} MB -> {2:N2} MB | 缩减 {3:N2}% | 压缩比 {4}:1 | {5:N2} FPS | 实时倍速 {6:N2}x" -f $dest,$srcMB,$outMB,$reduction,$ratio,$encodeFPS,$realTimeFactor) "INFO" "file-success" @{ source=$File.FullName; output=$dest; status="SUCCESS"; index=$Index; total=$Total; resolutionClass=$resolutionClass; outputResolutionClass=$outputResolutionClass; width=$width; height=$height; outputWidth=$outputWidth; outputHeight=$outputHeight; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; framesEncoded=$encodedFrameCount; encodeFPS=$encodeFPS; realtimeFactor=$realTimeFactor; encodeSeconds=$encodeSeconds; ffmpegLog=$fileLogPath }
+        # SUCCESS with -NoDecodeVerify is a structured-only archive: the row and the manifest both
+        # say so, and the summary counts it apart from full-decode-verified outputs.
+        $validationLevel = if ($NoDecodeVerify) { "STRUCTURE_ONLY" } else { "FULL_DECODE" }
+        Write-Log ("成功：{0} | {1:N2} MB -> {2:N2} MB | 缩减 {3:N2}% | 压缩比 {4}:1 | {5:N2} FPS | 实时倍速 {6:N2}x | 验证={7}" -f $dest,$srcMB,$outMB,$reduction,$ratio,$encodeFPS,$realTimeFactor,$validationLevel) "INFO" "file-success" @{ source=$File.FullName; output=$dest; status="SUCCESS"; index=$Index; total=$Total; resolutionClass=$resolutionClass; outputResolutionClass=$outputResolutionClass; width=$width; height=$height; displayWidth=$displayWidth; displayHeight=$displayHeight; outputWidth=$outputWidth; outputHeight=$outputHeight; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; framesEncoded=$encodedFrameCount; encodeFPS=$encodeFPS; realtimeFactor=$realTimeFactor; encodeSeconds=$encodeSeconds; validationLevel=$validationLevel; ffmpegLog=$fileLogPath }
     }
     catch {
         $errorText = $_.Exception.Message
+        # A probe that timed out means the medium itself is not answering; re-probing it in the
+        # finally block for a resolution class would double the stall per file for nothing.
+        if ($errorText -match "ffprobe 探测超时") { $probeTimedOut = $true }
         Write-Log "失败：$($File.FullName) | $errorText" "ERROR" "file-failed" @{ source=$File.FullName; output=$dest; status="FAILED"; index=$Index; total=$Total; error=$errorText; ffmpegLog=$fileLogPath }
         if (-not $KeepFailedTemp -and $temp -and (Test-Path -LiteralPath $temp)) {
             Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
@@ -1267,7 +1396,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             try { $outputMutex.ReleaseMutex() } catch {}
         }
         if ($null -ne $outputMutex) { $outputMutex.Dispose() }
-        if ([string]::IsNullOrWhiteSpace($resolutionClass) -and $File.Exists) {
+        if ([string]::IsNullOrWhiteSpace($resolutionClass) -and $File.Exists -and -not $probeTimedOut) {
             # Untracked / old-manifest / invalid / locked outputs return before the source is
             # probed. Classify them here so the CSV row, summary.resolutionBreakdown.found and
             # Search-Logs -ResolutionClass do not silently miss these files.
@@ -1311,7 +1440,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             FramesEncoded = $encodedFrameCount; EncodeFPS = $encodeFPS; RealTimeFactor = $realTimeFactor
             EncodeSeconds = $encodeSeconds; TotalElapsedSeconds = [math]::Round($timer.Elapsed.TotalSeconds,1)
             ProjectedMinutesPerSourceHour = if ($realTimeFactor -gt 0) { [math]::Round(60 / $realTimeFactor,1) } else { 0 }
-            Status = $status; SkipReason = $skipReason; Error = $errorText
+            Status = $status; SkipReason = $skipReason; Error = $errorText; ValidationLevel = $validationLevel
             FFmpegLog = if ($fileLogPath -and (Test-Path -LiteralPath $fileLogPath)) { $fileLogPath } else { "" }
         })
         Save-Report
@@ -1328,7 +1457,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
 $ffmpegVersion = (& $script:FFmpeg -version 2>$null | Select-Object -First 1)
 $script:FFmpegVersion = [string]$ffmpegVersion
-Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | CRF=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads }
+Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | CRF=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads }
 $scanTimer = [Diagnostics.Stopwatch]::StartNew()
 $files = @(Get-VideoFiles -Path $resolvedInput -Recurse ([bool]$Recursive) -IsDirectory $inputIsDirectory | Sort-Object FullName)
 $scanTimer.Stop()
@@ -1341,6 +1470,9 @@ if ($files.Count -eq 0) {
 $totalSourceBytes = Get-SafeSum -Items $files -Property "Length"
 $script:PendingSourceBytes = [double]$totalSourceBytes
 Write-Log "扫描完成：发现 $($files.Count) 个视频文件，总计 $(Format-ByteSize $totalSourceBytes)，扫描耗时 $([math]::Round($scanTimer.Elapsed.TotalSeconds,1)) 秒" "INFO" "batch-scan" @{ fileCount=$files.Count; totalSourceBytes=$totalSourceBytes; scanSeconds=[math]::Round($scanTimer.Elapsed.TotalSeconds,2) }
+# Before any encoding: refuse a batch whose sources map onto the same output file. This runs even
+# with -Overwrite, because overwriting one archive with another is never the intended repair.
+Assert-NoOutputCollision -Files @($files)
 for ($i=0; $i -lt $files.Count; $i++) {
     $file = $files[$i]
     if (-not $NoProgress) { Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status ("准备文件 {0}/{1}：{2}" -f ($i+1),$files.Count,$file.Name) -PercentComplete (($i / [double]$files.Count) * 100) }
@@ -1382,6 +1514,13 @@ foreach ($className in @("SD_BELOW_720P","HD_720P_CLASS","FHD_1080P_CLASS","QHD_
     $resolutionSummary[$className] = [ordered]@{ found=$classRows.Count; success=$classSuccess.Count; verified=$classVerified.Count; failed=@($classRows | Where-Object { $_.Status -in @("FAILED","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count; skipped=@($classRows | Where-Object { $_.Status -like "SKIPPED*" -and $_.Status -notin @("SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count; sourceBytes=$classSourceBytes; outputBytes=$classOutputBytes; reductionPercent=if($classSourceBytes -gt 0){[math]::Round((1-($classOutputBytes/$classSourceBytes))*100,2)}else{0}; verifiedSourceBytes=$classVerifiedSourceBytes; verifiedOutputBytes=$classVerifiedOutputBytes; verifiedReductionPercent=if($classVerifiedSourceBytes -gt 0){[math]::Round((1-($classVerifiedOutputBytes/$classVerifiedSourceBytes))*100,2)}else{0} }
 }
 $verifiedReductionPercent = if ($verifiedSourceBytes -gt 0) { [math]::Round((1 - ($verifiedOutputBytes / $verifiedSourceBytes))*100,2) } else { 0 }
+# verifiedFileCount answers "how many outputs match their source" (structure + parameters).
+# It must not be read as "how many were fully decoded": -NoDecodeVerify, legacy manifests without
+# a verification tier and -VerifyExistingDecode all coexist in one batch. Keep the tiers apart.
+$fullDecodeVerifiedRows = @($verifiedRows | Where-Object { $_.ValidationLevel -eq "FULL_DECODE" })
+$structureOnlyRows = @($verifiedRows | Where-Object { $_.ValidationLevel -eq "STRUCTURE_ONLY" })
+$unknownValidationRows = @($verifiedRows | Where-Object { $_.ValidationLevel -ne "FULL_DECODE" -and $_.ValidationLevel -ne "STRUCTURE_ONLY" })
+$unverifiedRows = @($structureOnlyRows) + @($unknownValidationRows)
 $summary = [ordered]@{
     runId = $script:RunId
     startedAt = $script:RunStarted.ToString("o")
@@ -1399,6 +1538,7 @@ $summary = [ordered]@{
     x265FrameThreads = $X265FrameThreads
     stallTimeoutSeconds = $StallTimeoutSeconds
     verifyTimeoutSeconds = $VerifyTimeoutSeconds
+    probeTimeoutSeconds = $ProbeTimeoutSeconds
     filesFound = $files.Count
     success = $success
     failed = $failed
@@ -1407,6 +1547,15 @@ $summary = [ordered]@{
     successfulSourceBytes = $successfulSourceBytes
     outputTotalBytes = $outputBytesAll
     verifiedFileCount = $verifiedRows.Count
+    manifestMatchedFileCount = $verifiedRows.Count
+    fullDecodeVerifiedFileCount = $fullDecodeVerifiedRows.Count
+    structureOnlyFileCount = $structureOnlyRows.Count
+    unverifiedFileCount = $unverifiedRows.Count
+    validationBreakdown = [ordered]@{
+        fullDecode = $fullDecodeVerifiedRows.Count
+        structureOnly = $structureOnlyRows.Count
+        unknown = $unknownValidationRows.Count
+    }
     verifiedSourceBytes = $verifiedSourceBytes
     verifiedOutputBytes = $verifiedOutputBytes
     verifiedSourceMB = [math]::Round($verifiedSourceBytes / 1MB,2)
@@ -1424,7 +1573,7 @@ $summary = [ordered]@{
     events = $script:EventsFile
 }
 $summary | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:SummaryFile -Encoding UTF8
-Write-Log "批次结束 | 发现=$($files.Count) 成功=$success 失败=$failed 跳过=$skipped | 新编码输出=$(Format-ByteSize $outputBytesAll) | 已验证输出=$(Format-ByteSize $verifiedOutputBytes) | 已验证压缩率=$verifiedReductionPercent% | 报告=$script:CsvFile" "INFO" "batch-finish" @{ filesFound=$files.Count; success=$success; failed=$failed; skipped=$skipped; encodedOutputBytes=$outputBytesAll; verifiedOutputBytes=$verifiedOutputBytes; verifiedSourceBytes=$verifiedSourceBytes; summary=$script:SummaryFile; report=$script:CsvFile }
+Write-Log "批次结束 | 发现=$($files.Count) 成功=$success 失败=$failed 跳过=$skipped | 新编码输出=$(Format-ByteSize $outputBytesAll) | 已验证输出=$(Format-ByteSize $verifiedOutputBytes) | 已验证压缩率=$verifiedReductionPercent% | 完整解码验证=$($fullDecodeVerifiedRows.Count)/$($verifiedRows.Count)（仅结构 $($structureOnlyRows.Count)，等级未知 $($unknownValidationRows.Count)） | 报告=$script:CsvFile" "INFO" "batch-finish" @{ filesFound=$files.Count; success=$success; failed=$failed; skipped=$skipped; encodedOutputBytes=$outputBytesAll; verifiedOutputBytes=$verifiedOutputBytes; verifiedSourceBytes=$verifiedSourceBytes; verifiedFileCount=$verifiedRows.Count; fullDecodeVerifiedFileCount=$fullDecodeVerifiedRows.Count; structureOnlyFileCount=$structureOnlyRows.Count; unknownValidationFileCount=$unknownValidationRows.Count; summary=$script:SummaryFile; report=$script:CsvFile }
 Write-Host "`n日志：$script:LogFile"
 Write-Host "事件：$script:EventsFile"
 Write-Host "CSV 报告：$script:CsvFile"

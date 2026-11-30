@@ -1,5 +1,18 @@
 ﻿# Changelog
 
+## V3.10.0 — 归档完整性收口（输出碰撞、验证等级、探测超时、基准看门狗）
+
+- **输出路径碰撞预检（P1）**：`demo.mp4` 与 `demo。mp4`（中文输入法全角句点）都会解析成 `demo`，都映射到 `demo.hevc.mp4`。此前第二个文件要么在已有目标后失败，要么在 `-Overwrite` 下把第一个输出覆盖掉，而两行记录都可能是 SUCCESS。现在抽出 `Get-OutputTarget` 作为唯一的输出路径推导入口，批次扫描后、编码前用 `OrdinalIgnoreCase` 做全批次冲突预检（`Assert-NoOutputCollision`）：发现冲突即写 `output-path-collision` 事件并终止整批，**不自动改名、`-Overwrite` 也不放行**。输出目录与输入目录保持 1:1 镜像。
+- **清单验证等级（P1）**：新清单写入 `validationVersion`/`structureVerified`/`fullDecodeVerified`/`fullDecodeVerifiedAt`/`decodeVerifySkipped`，CSV 增 `ValidationLevel` 列（`FULL_DECODE` / `STRUCTURE_ONLY` / `UNKNOWN`），续跑时按“清单记录 + 本次 `-VerifyExistingDecode`”判定等级；`-NoDecodeVerify` 产生的输出永远是 `STRUCTURE_ONLY`，续跑不会把它升级成“完整解码通过”。`kitVersion` 仍为 `3.8`，旧清单缺字段按 `UNKNOWN` 兼容。
+- **汇总统计拆分（P1）**：summary 新增 `manifestMatchedFileCount`、`fullDecodeVerifiedFileCount`、`structureOnlyFileCount`、`unverifiedFileCount`、`validationBreakdown`；`verifiedFileCount` 保留原语义（清单与结构匹配数），不再被误读为“全部完整解码过”。`batch-finish` 日志与事件同步记录三个等级的数量。
+- **续跑显示尺寸（P2）**：清单新增 `sourceSar`/`sourceRotation`/`sourceDisplayWidth`/`sourceDisplayHeight`/`sourceResolutionClass`。续跑优先读显示尺寸，旧清单缺字段时重新探测源文件而不是拿编码尺寸顶替——1280×720 SAR 2:1 首次编码归 QHD 档，续跑现在也归 QHD 档，CSV 的 `DisplayWidth/DisplayHeight` 不再为 0；探测失败时退回编码尺寸并记 `resume-geometry-probe-failed`。
+- **gamma22/gamma28 参数一致（P2）**：主脚本与 Benchmark 在 `transferTagDropped` 时不再添加 `-color_trc`。此前只从 `-x265-params` 里去掉了 transfer，FFmpeg 仍会把 `AVCodecContext.color_trc` 交给 x265 VUI，与“丢弃标签”的声明矛盾，且依赖编码器自行拒绝。实测 ffprobe 把这两个值报告为等价名 `bt470m`/`bt470bg`（libx265 接受），因此正常素材的标签照常透传，只有按旧名报告的容器才走丢弃分支。
+- **`-ProbeTimeoutSeconds`（P2，默认 120，0=关闭）**：ffprobe 探测从此有超时，坏盘/休眠移动硬盘/掉线网络共享不会再让整批卡在第一步。超时终止进程树，该文件记 `FAILED`、事件 `probe-timeout`，批次继续；探测已超时的文件不再在收尾阶段重复探测一次（坏盘上每文件少等一个阈值）。`Run-NightBatch.ps1` 透传到三个子批次。
+- **Benchmark 挂起看门狗（P2）**：基准脚本的进度读取从阻塞 `ReadLine()` 改为 `ReadLineAsync()` + 1 秒切片，新增 `-StallTimeoutSeconds`（默认 600，0=关闭，必须 ≥3×刷新周期）。挂起时终止进程树、记 `benchmark-stalled`、删除半成品样片并抛出；`Invoke-BenchCaptured` 也支持超时（用于探测），失败时清理残留样片。
+- **其他**：主脚本看门狗改用 `Kill($true)` 终止进程树，与 `Invoke-LoggedNative` 的清理策略一致；`batch-start` 事件与 summary 记录 `probeTimeoutSeconds`。
+- **测试**：`Test-Regression.ps1` 扩到 12 步，新增 gamma 2.2（bt470m）标签端到端透传、SAR 2:1 显示尺寸、续跑与首次编码的显示尺寸/分类/输出尺寸/验证等级一致、旧清单缺显示字段时重新探测、`-NoDecodeVerify` 的等级与汇总口径、`demo.mp4` 与 `demo。mp4` 在带/不带 `-Overwrite` 时都被整批拒绝；新增 `Test-Probe-Timeout.ps1`（永不返回的 ffprobe 桩）与 `Test-Benchmark-Stall.ps1`（只输出一行进度后挂起的 ffmpeg 桩）。本轮在 Windows 11 + pwsh 7.6.4 + FFmpeg 2026-11-11 上实跑通过：`Test-Regression`、`Test-Probe-Timeout`、`Test-Benchmark-Stall`。
+- **不变项**：CRF、preset、x265 AQ/psy-rd、pools/frame-threads、AMF QP、音频/字幕映射、HDR 保护性跳过、原子发布、`kitVersion=3.8`、`-MaxHeight`/`-MaxShortEdge` 语义均未改动。
+
 ## V3.9.0 — 竖屏短边预算、HEVC 跳过顺序与解码验证超时
 
 - **新增 `-MaxShortEdge 720|1080|1440|2160`**：按旋转后显示尺寸的短边限制缩放，横屏与竖屏得到同一像素预算。此前只有 `-MaxHeight`，卡的是高度，手机竖拍 4K（2160×3840）会被压成 606×1080（0.65 MP），而横拍 4K 得到 1920×1080（2.07 MP），同一批素材像素量差 3 倍。现在竖屏 4K 得到 1080×1920。与 `-MaxHeight` 互斥，同时给出启动即报错；不放大低分辨率源、奇数尺寸与 SAR 归一规则不变。`Run-NightBatch.ps1` 透传该参数。

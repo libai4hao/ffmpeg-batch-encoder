@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.9.0
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.10.0
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。
@@ -8,11 +8,13 @@
 - `Compress-Video.ps1`：批量编码、保护性跳过、验证、CSV 统计
 - `Benchmark-Profile.ps1`：用你的真实素材测出实际 FPS、实时倍速和每小时源视频耗时
 - `Test-Environment.ps1`：检查 FFmpeg、FFprobe、libx265、AMF、`-progress pipe:1`、`-fps_mode` 和 `-stats_period`
-- `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/竖屏 4K/4K HEVC/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR 样片，回归检查缩放、色彩识别、Main10、解码、断点恢复、被跳过文件的分辨率分类、CSV BOM、清单参数哈希、`-MaxShortEdge` 竖屏像素预算、`-SkipExistingHEVC` 不再吞掉缩放，以及 FFmpeg 版本/输入目录变化后仍能复用已验证输出
+- `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/竖屏 4K/4K HEVC/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR/gamma 2.2 标签样片，回归检查缩放、色彩识别与透传、Main10、解码、断点恢复、被跳过文件的分辨率分类、CSV BOM、清单参数哈希与验证等级、`-MaxShortEdge` 竖屏像素预算、`-SkipExistingHEVC` 不再吞掉缩放、FFmpeg 版本/输入目录变化后仍能复用已验证输出、续跑显示尺寸与首次编码一致、`-NoDecodeVerify` 不被伪装成完整解码，以及 `demo.mp4` 与 `demo。mp4` 的输出路径冲突被整批拒绝
 - `Test-Audio-Subtitles-Rotation.ps1`：回归检查音轨直拷/FLAC→ALAC/float PCM→AAC 的码率、SRT→mov_text、旋转 90° 的输出尺寸
 - `Test-Filename-Punctuation.ps1`：回归检查中文标点/全角扩展名分隔符、MTS/MPEG/3GP 等扩展名，以及带空格/中文/标点（含 `[ ]`）的目录和嵌套目录能被扫描、正常输出、覆盖发布且不产生 `..mp4`
 - `Test-Benchmark-Profile.ps1`：回归检查 Benchmark 的旋转显示尺寸、MaxHeight、短样片剩余时长、实际帧数/FPS、非 4:2:0 输入保护性拒绝
 - `Test-Verify-Timeout.ps1`：构建"只挂起全解码、其余转发真实 FFmpeg"的桩，回归检查解码验证超时终止、`FAILED` 记录、超时事件、输出未发布与进程清理
+- `Test-Probe-Timeout.ps1`：构建永不返回的 ffprobe 桩，回归检查探测超时终止、每个文件 `FAILED`/`probe-timeout`、批次继续处理其余文件、无输出残留
+- `Test-Benchmark-Stall.ps1`：构建只输出一行进度后挂起的 ffmpeg 桩，回归检查 Benchmark 的阈值校验、超时终止、`benchmark-stalled` 事件、半成品与进程清理
 - `Run-NightBatch.ps1`：按实拍、电影、MMD 顺序运行整夜批次
 - `START-NIGHT-BATCH.example.ps1`：夜间批次启动脚本模板
 - `Search-Logs.ps1`：按文件名、关键词、级别、状态、预设、时间范围检索日志和 CSV
@@ -23,7 +25,7 @@
 - `docs/CODE-MAP.md`：代码地图——分区表、单文件流水线、数据结构、状态枚举、参数落点、测试地图与改动触点
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `CHANGELOG.md`：版本变更记录
-- `docs/REVIEW-HISTORY.md`：审查记录合并版——V3.8 到 V3.9.0 的每轮发现、处理与仍然开放的已知限制
+- `docs/REVIEW-HISTORY.md`：审查记录合并版——V3.8 到 V3.10.0 的每轮发现、处理与仍然开放的已知限制
 
 ## 1. 自动分辨率识别与默认编码标准
 
@@ -140,6 +142,12 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 # 解码验证超时（V3.9，需要 dotnet SDK；桩只挂起 -f null 全解码，其余转给真实 FFmpeg）：
 .\Test-Verify-Timeout.ps1
+
+# 探测超时（V3.10，需要 dotnet SDK；桩是永不返回的 ffprobe）：
+.\Test-Probe-Timeout.ps1
+
+# Benchmark 挂起看门狗（V3.10，需要 dotnet SDK；桩只打一行进度就挂住）：
+.\Test-Benchmark-Stall.ps1
 ```
 
 测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、被跳过文件仍有 ResolutionClass、CSV UTF-8 BOM、新清单的 encoderParamHash/audioPolicyVersion、完整解码、第二次运行清单匹配，以及“FFmpeg 版本变化 + 输入目录移动”后仍识别 8 个已验证输出。`Test-Audio-Subtitles-Rotation.ps1` 另外覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声约 192k、单声道约 128k）、SRT→mov_text、旋转 90° 输出 240×320。`Test-Filename-Punctuation.ps1` 覆盖 `。mp4`/`．mp4`/中文标点 + 正常 `.mp4`、空格直接接 `mp4`、MTS/MPEG/3GP 扩展名、带 `[ ]` 的输入/输出/嵌套目录，以及 `-Overwrite` 二次发布，共 11 个文件。`Test-Benchmark-Profile.ps1` 覆盖旋转 90° 后限高到 1080p 的输出尺寸、短样片自动回退起点及按剩余时长截取、FFmpeg 实际帧数/FPS 报告、4:2:2 输入拒绝。V3.8.7 已在 RX 6650 XT 主机上把这四个集成测试和 AMF 主脚本/基准实跑全部执行通过；测试仍只代表当前 Windows/FFmpeg/驱动组合，换驱动或换 FFmpeg 构建后建议重跑。
@@ -258,6 +266,19 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 .\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -StallTimeoutSeconds 0
 ```
 
+### 探测超时（V3.10）
+
+`-ProbeTimeoutSeconds`（默认 120，0=关闭）给编码前那次 ffprobe 探测加了上限。坏盘、休眠后没醒的移动硬盘、掉线的网络共享会让 ffprobe 永远不返回，以前整批在第一条日志之后就卡住；现在超过阈值即终止进程树，该文件记 `FAILED`、事件 `probe-timeout`，批次继续处理后面的文件。超时的文件不会再用一次探测去补分辨率分类，避免坏盘上每个文件交两倍等待时间。
+
+```powershell
+# 默认 120 秒；慢速网络盘放宽，或用 0 恢复无限等待
+.\Compress-Video.ps1 -InputPath "\\NAS\Videos" -OutputPath "D:\Encoded" -ProbeTimeoutSeconds 600
+```
+
+### 输出路径冲突预检（V3.10）
+
+因为中文输入法常把扩展名前的分隔符打成全角标点，脚本会把点号以外的分隔符也当成扩展名边界，于是 `demo.mp4` 与 `demo。mp4` 都会解析成 `demo`，都映射到同一个 `demo.hevc.mp4`。批次开始前会用与正式处理完全相同的路径生成函数做一次全批次预检（不区分大小写），发现冲突直接终止整批并写出 `output-path-collision` 事件，**不会自动改名，也不会用 `-Overwrite` 让两个源互相覆盖**。请重命名其中一个源文件后重跑。
+
 ### AMD AMF 快速编码
 
 ```powershell
@@ -280,7 +301,7 @@ V3.9 起该开关只在**确实无事可做**时生效：源已是 HEVC 且不�
 .\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -Profile live -Overwrite -Recursive
 ```
 
-默认已有目标必须同时满足 FFprobe 可读、旁置来源清单匹配、输出字节数/尺寸/位深/时长结构一致才会标记 `SKIPPED_EXISTS`。这里的“验证”是来源/清单/容器结构匹配，不代表每次续跑都会重新完整解码；完整解码只在新输出发布前默认执行，既有输出需加 `-VerifyExistingDecode` 才会重新完整读取。清单中的 FFmpeg 版本与源文件绝对路径只作为来源记录、不参与匹配：升级 FFmpeg、移动输入目录或改盘符/目录名都不会作废已验证输出（版本不一致会在批次日志里记录一次）；源文件用文件名、字节数和最后修改时间识别（改名源文件会被判为 stale）。新清单还会记录 `encoderParamHash`（x265 参数串或 AMF QP 组合的 SHA-256）和 `audioPolicyVersion`：以后修改 aq-mode/psy-rd 或音频回退策略会让旧输出变成 `SKIPPED_STALE_EXISTING`；V3.8.3 及更旧的清单没有这两个字段时按“未记录”兼容，不会被作废。V3.7 及更旧版本的清单会标记为过期，需要显式 `-Overwrite` 重新建立 V3.8 清单；没有清单的旧版输出会标记 `SKIPPED_UNTRACKED_EXISTING`；源/参数不匹配会标记 `SKIPPED_STALE_EXISTING`；损坏或结构与 V3.8 清单不一致会标记 `SKIPPED_INVALID_EXISTING`。这些需处理状态会使批次返回非零；使用 `-Overwrite` 明确重新压制。对单个无清单输出，也可以只删除该文件后重跑，避免整批重压。覆盖前先验证新临时文件，并在发布新输出前删除旧清单，避免中断后旧清单错误绑定新文件。
+默认已有目标必须同时满足 FFprobe 可读、旁置来源清单匹配、输出字节数/尺寸/位深/时长结构一致才会标记 `SKIPPED_EXISTS`。这里的“验证”是来源/清单/容器结构匹配，不代表每次续跑都会重新完整解码；完整解码只在新输出发布前默认执行，既有输出需加 `-VerifyExistingDecode` 才会重新完整读取。清单从 V3.10 起用 `validationVersion`/`structureVerified`/`fullDecodeVerified`/`fullDecodeVerifiedAt`/`decodeVerifySkipped` 记录**验证等级**，CSV 的 `ValidationLevel` 列为 `FULL_DECODE` / `STRUCTURE_ONLY` / `UNKNOWN`（旧清单没有这些字段即 `UNKNOWN`）；`-NoDecodeVerify` 产生的输出永远是 `STRUCTURE_ONLY`，续跑不会把它改写成完整解码通过。汇总里 `verifiedFileCount` 仍是“清单与结构匹配”的数量，另有 `fullDecodeVerifiedFileCount`、`structureOnlyFileCount`、`unverifiedFileCount` 与 `validationBreakdown` 分开计数。清单中的 FFmpeg 版本与源文件绝对路径只作为来源记录、不参与匹配：升级 FFmpeg、移动输入目录或改盘符/目录名都不会作废已验证输出（版本不一致会在批次日志里记录一次）；源文件用文件名、字节数和最后修改时间识别（改名源文件会被判为 stale）。新清单还会记录 `encoderParamHash`（x265 参数串或 AMF QP 组合的 SHA-256）和 `audioPolicyVersion`：以后修改 aq-mode/psy-rd 或音频回退策略会让旧输出变成 `SKIPPED_STALE_EXISTING`；V3.8.3 及更旧的清单没有这两个字段时按“未记录”兼容，不会被作废。V3.7 及更旧版本的清单会标记为过期，需要显式 `-Overwrite` 重新建立 V3.8 清单；没有清单的旧版输出会标记 `SKIPPED_UNTRACKED_EXISTING`；源/参数不匹配会标记 `SKIPPED_STALE_EXISTING`；损坏或结构与 V3.8 清单不一致会标记 `SKIPPED_INVALID_EXISTING`。这些需处理状态会使批次返回非零；使用 `-Overwrite` 明确重新压制。对单个无清单输出，也可以只删除该文件后重跑，避免整批重压。覆盖前先验证新临时文件，并在发布新输出前删除旧清单，避免中断后旧清单错误绑定新文件。
 
 ## 5. 自动检测、分辨率策略与保护措施
 
@@ -398,6 +419,7 @@ D:\Encoded\Movies\
 - 中断后，已经完成的输出会保留；重新运行时只有“输出可读且来源清单与源文件文件名/大小/最后修改时间、压制参数和输出字节数一致”的文件才会自动跳过。来源清单为旁置 `*.ffmpeg-batch.json` 文件；这是元数据指纹，不是源文件内容哈希。清单里的 FFmpeg 版本和绝对路径只记录不比对，升级 FFmpeg 或移动输入目录不会让已验证输出失效；但重命名源文件会被判为 stale。
 - 旧版输出没有来源清单时会记为 `SKIPPED_UNTRACKED_EXISTING`，参数或源文件发生变化时记为 `SKIPPED_STALE_EXISTING`；损坏/结构不匹配记为 `SKIPPED_INVALID_EXISTING`。这些状态会让批次返回非零，避免把旧输出误认为本次任务成功。确认需要重压时使用 `-Overwrite`。恢复粒度是文件级：未完成的当前文件会从头重压，不支持从某一帧继续编码。
 - 同一输出目标使用机器级（`Global\`）命名 Mutex 防止多个 PowerShell 实例同时写相同临时文件，任务计划程序与交互会话都能互斥；被另一实例占用的文件会记为 `SKIPPED_LOCKED`。没有 `SeCreateGlobalPrivilege` 的受限账号会退回登录会话级 `Local\` 并记录警告，此时跨会话仍不互斥，建议不要同时运行多个任务。
+- 批次开始前会做输出路径冲突预检（V3.10）：两个不同源文件映射到同一个输出（例如 `demo.mp4` 与 `demo。mp4`）时整批拒绝执行，事件 `output-path-collision`，不加 `-Overwrite` 或加了都一样，不会自动改名。
 - 失败时默认删除临时文件；`-KeepFailedTemp` 可保留排错现场。
 - 源文件不会删除或覆盖。
 - `-NoDecodeVerify` 可跳过新输出的完整解码验证，但不建议用于重要收藏素材。`-VerifyExistingDecode` 可在断点重跑时对已匹配的既有输出再做一次完整解码检查；它会额外读取所有跳过文件，耗时可能很长。
@@ -419,6 +441,9 @@ D:\Encoded\Movies\
 - [ ] 实拍检查运动、头发、暗部噪点；电影检查颗粒、暗部、渐变；MMD 检查轮廓、头发、粒子、透明效果和色带
 - [ ] CSV 的 FPS、实时倍速、体积缩减和耗时合理
 - [ ] 再次运行能根据旁置来源清单跳过已完成文件；变更源文件或参数能提示 stale/untracked
+- [ ] 续跑行的 `DisplayWidth/DisplayHeight`、`ResolutionClass` 与首次编码一致（非方形 SAR / 旋转素材尤其要核）
+- [ ] `-NoDecodeVerify` 的输出在 CSV 标 `STRUCTURE_ONLY`，summary 的 `fullDecodeVerifiedFileCount` 不计入它
+- [ ] 输出目录里不存在两个源文件映射到同一个目标（碰撞预检会整批拒绝）
 - [ ] 多个批处理进程不会同时写同一个输出目标；失败临时文件不会成为正式输出
 
 建议 CRF 试压：实拍 21/22/23，电影 20/21/22，MMD 19/20/21。选肉眼不能稳定区分源片的最高 CRF，而不是机械追求最大的压缩比。
@@ -434,12 +459,13 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.9）
+## 已知限制（V3.10）
 
 - **Windows PowerShell 5.1 不支持**：已实测 `2>`/`2>>` 在 `Stop` 下会把 FFmpeg/FFprobe 的 stderr 变成终止性异常并留下空日志，因此所有核心脚本加 `#Requires -Version 7.0`。如确实需要 5.1，必须先把所有原生命令改成 `ProcessStartInfo` 捕获（见 `docs/REVIEW-HISTORY.md` 的 V3.8.3 一节）。
-- **看门狗与解码验证是两个独立超时**：`-StallTimeoutSeconds`（默认 600）只覆盖编码阶段的 stdout 静默；`-VerifyTimeoutSeconds`（V3.9，默认 0=关闭）覆盖新输出发布前的完整解码，超时按 `FAILED` 记事件 `decode-verify-timeout` 且不提交输出；`-VerifyExistingDecode` 时既有输出的复核同样受它约束（事件 `existing-decode-verify-timeout`）。**ffprobe 探测仍无超时**，`+faststart` 重写大文件期间的静默仍需靠 `-StallTimeoutSeconds` 覆盖。
+- **三段超时各管一段，互不替代**：`-StallTimeoutSeconds`（默认 600）只覆盖编码阶段的 stdout 静默；`-VerifyTimeoutSeconds`（V3.9，默认 0=关闭）覆盖新输出发布前的完整解码，超时按 `FAILED` 记事件 `decode-verify-timeout` 且不提交输出；`-ProbeTimeoutSeconds`（V3.10，默认 120）覆盖 ffprobe 探测，超时记 `probe-timeout` 并继续后续文件。`+faststart` 重写大文件期间的静默仍需靠 `-StallTimeoutSeconds` 覆盖。
+- **验证等级不等于“所有输出都完整解码过”**：`-NoDecodeVerify` 产生的输出、以及 V3.9 及更旧清单没有验证字段的输出，只有结构验证。报表用 CSV 的 `ValidationLevel` 与 summary 的 `unverifiedFileCount` 明确标出，需要补齐时加 `-VerifyExistingDecode` 复核。
 - **隔行检测只看 `field_order`**：tt/bb/tb/bt 直接跳过；unknown 按逐行处理并告警，不做 idet 深度探测，标错场序的素材仍可能压出梳状条纹。
-- **gamma22/gamma28 的 transfer 会丢失**：libx265 不接受这两个名称，输出 VUI 标记为 unknown（日志告警），其余像素/色域参数照常保留。
+- **gamma22/gamma28 的 transfer 会丢失**：libx265 不接受这两个名称，V3.10 起脚本连 `-color_trc` 一起不传（此前只从 `-x265-params` 去掉，标签仍会经 `-color_trc` 传回），输出 VUI 标为 unknown 并告警。注意 ffprobe 通常把这两个值报告成等价名 `bt470m`/`bt470bg`，而这两个名称可以正常写入 VUI——真正会丢标签的只有少数仍按旧名报告的容器。
 - **续跑 ETA 启动阶段偏保守**：批次开始时所有未访问文件都计入待处理字节，其中包含马上会被跳过的已验证输出；随着文件被访问会快速扣除，因此第一个文件阶段的 ETA 偏高，随后收敛。首个成功编码完成前仍显示未知。
 - **AMF 已实机验证，但质量口径未对齐**：RX 6650 XT + FFmpeg `2026-11-11` 上 `-qp_i`/`-qp_p` 组合实跑通过（主脚本与基准脚本），6 秒 640×360 SDR 样片约 441–455 FPS。AMF 的 CQP 数值与 x265 CRF 不等价，同数字不代表同质量/同体积，按内容 A/B 才能定 QP。
 - 真实 HDR 素材仍缺少实机验证；VFR 素材已在 V3.8.8 端到端验证（111 分钟 VFR 录屏，时间戳 passthrough、时长校验、完整解码与续跑均通过）。`profiles.json` 只是文档化参数清单，不是运行时配置。

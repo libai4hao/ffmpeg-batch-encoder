@@ -1,6 +1,6 @@
 # 审查记录（合并版）
 
-本文合并自原仓库根目录的 `CODE-REVIEW.md`、`REVIEW-V3.8.6.md`、`CONSISTENCY-AUDIT.md`，并补入 V3.9.0 一轮，按时间线排列。三份原文件已删除，需要逐字对照旧版时用 git 历史（例如 `git log --all -- CODE-REVIEW.md`）。正文里出现的「CODE-REVIEW」「CONSISTENCY-AUDIT」等旧名，指的就是本文对应章节。
+本文合并自原仓库根目录的 `CODE-REVIEW.md`、`REVIEW-V3.8.6.md`、`CONSISTENCY-AUDIT.md`，并补入 V3.9.0 与 V3.10.0 两轮，按时间线排列。三份原文件已删除，需要逐字对照旧版时用 git 历史（例如 `git log --all -- CODE-REVIEW.md`）。正文里出现的「CODE-REVIEW」「CONSISTENCY-AUDIT」等旧名，指的就是本文对应章节。
 
 阅读提示：原始记录中的行号、版本号、测试步骤编号都是当轮的实测快照，只用于说明当时的定位与结论，不要当现值用。当前行为以 `README.md` 和 `docs/CODE-MAP.md` 为准。
 
@@ -17,21 +17,24 @@
 | V3.8.6 | 发布包复核 | Benchmark 与主脚本口径不一致、短片样片边界、时长容差过松 | 已修；新增 `Test-Benchmark-Profile.ps1` |
 | V3.8.7 | 目标主机实机复核（Win11 + pwsh 7.6.4 + RX 6650 XT） | AMF 路径跑通、未探测源文件的跳过行几何缺失、Environment 误报 AMF | 已修；`Get-DisplayGeometry` 复用 |
 | V3.9.0 | 第三方 review pack（设计级） | 6 项 P0/P1 全部已在源码实现，非缺陷；真正要修 3 项 | `-MaxShortEdge`、HEVC 跳过顺序、解码验证超时 |
+| V3.10.0 | 第三方包审查 9 条（P1×2/P2×4/P3×3） + 本机实跑复核 | 9 条全部成立（P3-7/8 属结构性建议）；gamma22 前提有误 | 6 项 P1/P2 修复 + 2 个新测试；P3-7/8 进路线图 |
 
-## 2. 仍开放的问题（截至 V3.9.0）
+## 2. 仍开放的问题（截至 V3.10.0）
 
 尚未关闭，已进 `docs/PROJECT-PLAN.md` 路线图或列为已知限制：
 
 1. **AMF 质量口径未对齐**：CQP 与 x265 CRF 不可按数字互换，缺同内容 A/B 曲线。
 2. **profile psy-rd 待确认**：live 走 x265 默认 2.0、movie 1.0、mmd 1.5，是否重排属调参决策。
-3. **ffprobe 探测无超时**：V3.9 只给全解码加了超时，探测阶段遇坏盘仍会卡住整批。
-4. **隔行只按 `field_order`**：未做 `idet` 深探测，标错场序的素材仍可能被当逐行。
-5. **源指纹非内容哈希**：大小 + mtime 相同但内容变化识别不出。
-6. **续跑 ETA 启动阶段偏保守**：未访问的待处理文件先计入。
-7. **HDR 判定依赖元数据**：transfer/primaries/side data 被剥净或错标时无法识别。
-8. **只支持 PowerShell 7**：5.1 明确不支持（见 V3.8.3 实测）。
-9. **MP4/HEVC 非全设备兼容**：部分设备需 HEVC 扩展或不支持 Main10。
-10. **Benchmark 口径**：仅代表 SDR 8-bit 4:2:0 视频通道，不代表 Main10、音频/字幕或整机吞吐。
+3. **Profile 定义三处副本**：主脚本、Benchmark、profiles.json 各一份，缺一致性回归测试。
+4. **AMF 报表字段**：AMF 行的 `CRF` 列实际是 QP 目标，缺 `rateControl`/`qualityTarget`/`qpI`/`qpP`。
+5. **隔行只按 `field_order`**：未做 `idet` 深探测，标错场序的素材仍可能被当逐行。
+6. **源指纹非内容哈希**：大小 + mtime 相同但内容变化识别不出。
+7. **续跑 ETA 启动阶段偏保守**：未访问的待处理文件先计入。
+8. **HDR 判定依赖元数据**：transfer/primaries/side data 被剥净或错标时无法识别。
+9. **只支持 PowerShell 7**：5.1 明确不支持（见 V3.8.3 实测）。
+10. **MP4/HEVC 非全设备兼容**：部分设备需 HEVC 扩展或不支持 Main10。
+11. **Benchmark 口径**：仅代表 SDR 8-bit 4:2:0 视频通道，不代表 Main10、音频/字幕或整机吞吐。
+12. **旧清单验证等级不可追溯**：V3.10 之前的输出永远是 `UNKNOWN`，要 `FULL_DECODE` 需重跑或 `-VerifyExistingDecode`。
 
 已关闭（历史记录里曾列为限制）：
 
@@ -39,6 +42,11 @@
 - 全解码验证无超时 → V3.9.0 用 `-VerifyTimeoutSeconds` 解决。
 - 竖屏素材被 `-MaxHeight` 压到 606×1080 → V3.9.0 新增 `-MaxShortEdge`。
 - `-SkipExistingHEVC` 吞掉必需的下采样 → V3.9.0 调整判定顺序。
+- ffprobe 探测无超时 → V3.10.0 用 `-ProbeTimeoutSeconds` 解决。
+- 两个源文件映射到同一输出 → V3.10.0 批次级碰撞预检整批拒绝。
+- 「已验证」被读成「都完整解码过」→ V3.10.0 验证等级三态 + 汇总拆分。
+- 续跑显示尺寸归零、分类掉档 → V3.10.0 清单存显示几何并回填。
+- Benchmark 无挂起看门狗 → V3.10.0 异步读 + `-StallTimeoutSeconds`。
 
 ## 3. V3.8 → V3.8.7（Code Review 原始记录）
 
@@ -434,6 +442,50 @@ RX 6650 XT 的 AMF 设备初始化与实际编码、长时间负载、温度/功
 3. **`-VerifyTimeoutSeconds`**：全解码验证支持超时，超时杀进程树、记 `decode-verify-timeout`、不发布。
 
 实测：竖屏短边 1080 输出 1080×1920（DAR 9:16、SAR 1:1）；4K HEVC + 限高 1080 + `-SkipExistingHEVC` 重压到 1920×1080；无缩放时仍跳过；旧清单删掉 `maxShortEdge` 字段仍判 `SKIPPED_EXISTS`；全解码挂起桩 5 秒被终止、无输出发布、无残留进程。`Test-Regression.ps1` 9 步全过，新增 `Test-Verify-Timeout.ps1`。
+
+## 6. V3.10.0 归档完整性复核（第三方报告 9 条的核对与落地）
+
+第三份第三方报告（针对 V3.9.0 的 ZIP 包）给出 1 项 P1×2、P2×4、P3×3，并建议下一轮只做"P1/P2 缺陷修复 + 回归测试"。报告自称"审查环境没有 PowerShell 7，未执行任何测试"——本机有 pwsh 7.6.4 与 FFmpeg `2026-11-11`，因此这一轮的定位是：先核对报告结论，再**在本机实跑**把结论和修复一起验掉。
+
+| 编号 | 报告结论 | 源码核对 | 处理 |
+|---|---|---|---|
+| P1-1 | `demo.mp4` 与 `demo。mp4` 输出同名，`-Overwrite` 会互相覆盖且都记 SUCCESS | 成立。`Get-VideoNameInfo` 剥掉扩展名前的非字母数字分隔符，原代码无批次级预检 | 已修（`Get-OutputTarget` + `Assert-NoOutputCollision`） |
+| P1-2 | 未记录是否做过完整解码，`verifiedFileCount` 把两类混计 | 成立。清单无 validation 字段 | 已修（验证等级五字段 + `ValidationLevel` + 汇总拆分） |
+| P2-3 | `gamma22/gamma28` 声称丢弃标签，却仍无条件加 `-color_trc` | 成立（主脚本与 Benchmark 都有） | 已修；同时推翻报告的隐含前提，见下 |
+| P2-4 | 续跑只读 `sourceWidth/Height` 算分类，显示尺寸为 0 | 成立。清单不存 SAR/旋转/显示尺寸 | 已修（几何五字段 + 旧清单重探测） |
+| P2-5 | Benchmark 用阻塞 `ReadLine()`，无看门狗 | 成立 | 已修（异步读 + `-StallTimeoutSeconds`） |
+| P2-6 | `Get-Probe` 未传 `-TimeoutSeconds` | 成立 | 已修（`-ProbeTimeoutSeconds`，默认 120） |
+| P3-7 | Profile 参数在主脚本、Benchmark、profiles.json 三处 | 成立，属重复而非错误 | 未改代码，写入路线图（优先加一致性测试，不拆单文件） |
+| P3-8 | AMF 行用 CRF 列承载 QP 目标 | 成立，文档已说明不可比 | 未改字段（兼容性优先），写入路线图 |
+| P3-9 | 看门狗用 `Kill()` 而非 `Kill($true)` | 成立 | 已修 |
+
+### 报告前提有误的一处：gamma22/gamma28
+
+实测结论与报告的假设不同，值得记下来，免得下一轮又被"补一次 transfer"绕回去：
+
+- `ffprobe` 从不输出字面 `gamma22`/`gamma28`。FFmpeg 把 transfer 值 4 命名为 `bt470m`（gamma 2.2）、5 命名为 `bt470bg`（gamma 2.8）。
+- `-color_trc gamma22` 会被 libx264/libx265 静默丢弃（输出 `color_transfer=unknown`）；`-vf setparams=color_trc=gamma22` 直接报 `Undefined constant`；只有数值写法 `setparams=…:color_trc=4` 能写出 `bt470m`，libx265 也接受 `transfer=bt470m`、`colorprim=bt470bg`，端到端可以完整透传。
+- 因此原来的 `gamma22/gamma28` 分支是**防御性代码**（只对仍按旧名报告的容器生效），"声称丢弃却仍传回"的矛盾真实存在但影响面比报告描述的小。修复方式是把 `-color_trc` 一并跳过，而不是反过来去掉 x265 的白名单。
+
+### 本轮 6 项代码修复
+
+1. **输出路径碰撞预检**：单文件命名规则收敛到 `Get-OutputTarget`，`Invoke-One` 与预检共用；扫描后、编码前用 `OrdinalIgnoreCase` 查重，冲突即写 `output-path-collision` 并终止整批，不自动改名、`-Overwrite` 也不放行。
+2. **清单验证等级**：`validationVersion=1`、`structureVerified`、`fullDecodeVerified`、`fullDecodeVerifiedAt`、`decodeVerifySkipped`；CSV 加 `ValidationLevel`；summary 加 `manifestMatchedFileCount`/`fullDecodeVerifiedFileCount`/`structureOnlyFileCount`/`unverifiedFileCount`/`validationBreakdown`；`batch-finish` 与事件同步。`kitVersion` 仍 `3.8`，旧清单缺字段判 `UNKNOWN`。
+3. **续跑显示几何**：清单加 `sourceSar`/`sourceRotation`/`sourceDisplayWidth`/`sourceDisplayHeight`/`sourceResolutionClass`；续跑优先读，缺字段则重新 `Get-Probe` 源文件并 `Get-DisplayGeometry` 回填，探测失败记 `resume-geometry-probe-failed` 后回落编码尺寸。分类改用显示尺寸。
+4. **gamma 参数一致**：`transferTagDropped` 时不再添加 `-color_trc`（主脚本与 Benchmark 同步）。
+5. **探测超时**：`-ProbeTimeoutSeconds`（默认 120，0=关闭）经 `Invoke-LoggedNative -TimeoutSeconds` 生效；超时杀进程树、记 `probe-timeout`、本文件 FAILED、批次继续；已超时的文件不再在收尾分类阶段重复探测（坏盘实测把 2 文件用例从 13 秒降到 6.7 秒）。
+6. **Benchmark 看门狗与清理**：`ReadLineAsync()` + 1 秒切片 + `-StallTimeoutSeconds`（默认 600，须 ≥3×刷新周期）；超时杀进程树、记 `benchmark-stalled`、删半成品样片并抛出；`Invoke-BenchCaptured` 也支持超时，失败分支清理残留。主脚本看门狗一并改为 `Kill($true)`。
+
+### 本机实测（Windows 11 + pwsh 7.6.4 + FFmpeg 2026-11-11）
+
+- `Test-Regression.ps1` 12 步全过（`[全部通过] …`）。关键新断言：SAR 2:1 的 1280×720 首次编码显示 2560×720/QHD，续跑 CSV 的 `DisplayWidth/DisplayHeight`、`ResolutionClass`、`OutputWidth` 与首次逐字段一致，删掉清单几何五字段后仍算 2560/QHD；`-NoDecodeVerify` 批次清单 `fullDecodeVerified=false`/`decodeVerifySkipped=true`，summary `full=0/structure=2/unverified=2`，续跑仍为 `STRUCTURE_ONLY`；`demo.mp4` + `demo。mp4` 在带与不带 `-Overwrite` 时都被整批拒绝、输出目录 0 个 mp4、事件里两条 `output-path-collision`；gamma 2.2 素材（`bt470m`）端到端输出 `color_transfer=bt470m`。
+- `Test-Probe-Timeout.ps1`：永不返回的 `ffprobe` 桩，`-ProbeTimeoutSeconds 3` 下每文件 FAILED、`probe-timeout`、无输出、无残留进程（6.7 秒）。
+- `Test-Benchmark-Stall.ps1`：只打一行进度就挂起的 `ffmpeg` 桩，约 3 秒终止、`benchmark-stalled`、无 `bench-*.mp4`、无残留进程（3.5 秒）。
+- 全量 `.ps1` 通过 `Parser::ParseFile` 语法检查（0 错误）、UTF-8 BOM 检查。FFmpeg `-color_trc gamma22` 与 `setparams=color_trc=gamma22` 两种写法的失败、以及 `setparams=color_trc=4` 的成功，都是本轮在真实 FFmpeg 上跑出来的，不是推断。
+
+### 仍未做
+
+报告 P3-7、P3-8 按建议留给下一轮（Profile 一致性测试、AMF `rateControl`/`qualityTarget`/`qpI`/`qpP` 字段）。另外报告未提、但维护时该记住的一条：`validationVersion=1` 不会追溯升级旧清单，旧输出永远是 `UNKNOWN`——想要 `FULL_DECODE` 必须重跑一次或显式 `-VerifyExistingDecode`。
 
 ## 附录 A：V3.8.1 一致性核验（61 项断言）
 

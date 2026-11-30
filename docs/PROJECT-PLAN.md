@@ -64,6 +64,12 @@ MP4 + `+faststart`（网络盘/移动端播放在意首帧），`-map_metadata 0
 
 `kitVersion` 保持 `3.8` 不随包版本走：已有已验证输出在升级后仍应免检复用；只有真正影响输出的字段变化才让它失效（V3.9 的 `maxShortEdge` 缺省按 0 读，即为此设计）。
 
+清单自 V3.10 起记录**验证等级**（`validationVersion`、`structureVerified`、`fullDecodeVerified`、`fullDecodeVerifiedAt`、`decodeVerifySkipped`），CSV 对应 `ValidationLevel` 列，只有三态：`FULL_DECODE`（本机确实完整解码过）/ `STRUCTURE_ONLY`（只用 `-NoDecodeVerify` 做了结构校验）/ `UNKNOWN`（旧清单没有这个字段）。续跑按"清单记录 + 本次是否 `-VerifyExistingDecode`"判定等级，`STRUCTURE_ONLY` 不会被续跑升格成 `FULL_DECODE`；summary 分开统计 `manifestMatchedFileCount`、`fullDecodeVerifiedFileCount`、`structureOnlyFileCount`、`unverifiedFileCount`，`verifiedFileCount` 只表示"清单与结构匹配"，不能读成"全部完整解码过"。
+
+清单同时记录显示几何（`sourceSar`/`sourceRotation`/`sourceDisplayWidth`/`sourceDisplayHeight`/`sourceResolutionClass`），续跑直接复用，缺字段的旧清单重新探测源文件——绝不拿编码尺寸冒充显示尺寸，否则 SAR 2:1 的 1280×720 首次按 2560×720 归 QHD、续跑却掉到 HD。
+
+输出路径只由一个函数（`Get-OutputTarget`）推导，批次在编码前做全批次冲突预检：`demo.mp4` 与 `demo。mp4` 都落到 `demo.hevc.mp4` 时整批拒绝，`-Overwrite` 也不放行，不自动改名。宁可让用户改一次文件名，也不能让一个源文件的输出覆盖另一个源文件的归档结果。
+
 ### 3.7 可观性
 
 三件产物一次批次生成：CSV（一行一文件，供 Excel/脚本消费）、JSONL 事件（带 event 名与结构化 data，供排查）、summary JSON（批次汇总）。日志写入用 `-LiteralPath`，输出目录含 `[` `]` 全角标点也不会炸。
@@ -76,7 +82,7 @@ MP4 + `+faststart`（网络盘/移动端播放在意首帧），`-map_metadata 0
 2. **全解码**：`-xerror -f null` 把输出完整读一遍，捕获坏帧与截断。
 3. **可选复核**：`-VerifyExistingDecode` 对"本可跳过"的既有输出再做一次全解码，防静默损坏（网盘/坏盘）。
 
-两个超时各管一段，互不替代：`-StallTimeoutSeconds` 管编码期 stdout 静默；`-VerifyTimeoutSeconds` 管全解码。默认分别 600 秒与 0（关闭）。ffprobe 探测仍无超时，属于已知限制。
+三段超时各管一段，互不替代：`-ProbeTimeoutSeconds` 管 ffprobe 探测（默认 120 秒，坏盘/掉线网络共享不再卡住整批）、`-StallTimeoutSeconds` 管编码期 stdout 静默（默认 600 秒）、`-VerifyTimeoutSeconds` 管全解码（默认 0=关闭）。三者都可以设 0 关闭；Benchmark 有独立的 `-StallTimeoutSeconds`/`-ProbeTimeoutSeconds`。
 
 ## 5. 非功能约束
 
@@ -97,16 +103,20 @@ MP4 + `+faststart`（网络盘/移动端播放在意首帧），`-map_metadata 0
 | V3.8.5 | 路径兼容 | 中文标点/全角分隔符/`[]` 目录 |
 | V3.8.7 | AMF 与报表 | AMF 实机验证、跳过行分类补齐 |
 | V3.8.8 | 稳定性 | 挂起看门狗、磁盘预检、日志 `-LiteralPath` |
-| **V3.9.0** | **归档口径修正** | `-MaxShortEdge` 竖屏预算、HEVC 跳过顺序、解码验证超时 |
+| V3.9.0 | 归档口径修正 | `-MaxShortEdge` 竖屏预算、HEVC 跳过顺序、解码验证超时 |
+| **V3.10.0** | **归档完整性收口** | 输出路径碰撞预检、清单验证等级、续跑显示几何、探测超时、Benchmark 看门狗 |
 
 更早的版本见 `CHANGELOG.md`；每个版本的验收都要求：`Test-Regression.ps1` 全过 + 相关单项测试 + 至少一次真实素材端到端（含中断续跑）。
 
 ## 7. 路线图（按价值排序，未排期）
 
 1. **VMAF/SSIM 旁路脚本**：抽样算质量分，回答"CRF 20 与 22 差多少"，不回写主流程。（V3.9 方案里的 3.4，未实施）
-2. **ffprobe 超时**：探测阶段目前无超时，坏盘会卡住整批；做法同 `Invoke-LoggedNative` 的 `-TimeoutSeconds`。
-3. **HDR 只读标注**：不改画面，只在 CSV/manifest 标出 HDR 类型与峰值亮度，便于后续人工挑选工具链。
-4. **AMF 质量对齐**：CQP 与 x265 CRF 目前不可比，需要固定片源做质量-码率曲线。
+2. **HDR 只读标注**：不改画面，只在 CSV/manifest 标出 HDR 类型与峰值亮度，便于后续人工挑选工具链。
+3. **AMF 质量对齐**：CQP 与 x265 CRF 目前不可比，需要固定片源做质量-码率曲线。
+4. **AMF 报表字段**：`rateControl`/`qualityTarget`/`qpI`/`qpP` 替代 AMF 行里的 CRF 列（保留旧列做兼容），免得后期分析把 QP 当成 CRF。
+5. **Profile 单点定义**：主脚本、Benchmark、`profiles.json` 各有一份参数；优先加一致性回归测试，不拆单文件。
+
+~~ffprobe 超时~~：V3.10.0 已用 `-ProbeTimeoutSeconds` 关闭（探测、编码、全解码三段各有超时）。
 
 已完成：三份历史审查（`CODE-REVIEW.md`、`REVIEW-V3.8.6.md`、`CONSISTENCY-AUDIT.md`）合并为 `docs/REVIEW-HISTORY.md`，仓库根目录只保留使用手册与策略说明。
 

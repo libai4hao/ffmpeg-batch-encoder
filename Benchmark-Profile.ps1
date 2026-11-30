@@ -14,12 +14,19 @@ param(
     [ValidateRange(1,16)][int]$X265FrameThreads = 2,
     [switch]$KeepSamples,
     [switch]$NoProgress,
-    [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1
+    [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1,
+    [ValidateRange(0,86400)][int]$StallTimeoutSeconds = 600,
+    [ValidateRange(0,86400)][int]$ProbeTimeoutSeconds = 120
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
+# The benchmark drives FFmpeg through the same progress pipe as the main script, so it needs the
+# same watchdog: without it a hung encoder blocks ReadLine() and the finally cleanup never runs.
+if ($StallTimeoutSeconds -gt 0 -and $StallTimeoutSeconds -lt ($ProgressRefreshSeconds * 3)) {
+    throw "StallTimeoutSeconds（$StallTimeoutSeconds）必须至少为 ProgressRefreshSeconds（$ProgressRefreshSeconds）的 3 倍，否则正常进度刷新间隔会被误判为挂起；设为 0 可关闭看门狗。"
+}
 $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 $ffprobe = (Get-Command ffprobe -ErrorAction Stop).Source
 if (-not (Test-Path -LiteralPath $InputFile -PathType Leaf)) { throw "样片不存在：$InputFile" }
@@ -58,7 +65,7 @@ function Convert-ToInvariantDouble($Value, [double]$Default = 0.0) {
     return $parsed
 }
 
-function Invoke-BenchCaptured([string]$FilePath, [string[]]$Arguments, [string]$LogPath) {
+function Invoke-BenchCaptured([string]$FilePath, [string[]]$Arguments, [string]$LogPath, [int]$TimeoutSeconds = 0) {
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $FilePath
     foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add([string]$argument) }
@@ -74,9 +81,16 @@ function Invoke-BenchCaptured([string]$FilePath, [string[]]$Arguments, [string]$
         if (-not $process.Start()) { throw "无法启动进程：$FilePath" }
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
+        # Wait before draining: ReadToEndAsync only completes at EOF, so a hung ffprobe would block
+        # the read forever and never reach the timeout branch.
+        if ($TimeoutSeconds -gt 0 -and -not $process.WaitForExit([int]($TimeoutSeconds * 1000))) {
+            try { $process.Kill($true) } catch { try { $process.Kill() } catch {} }
+            [void]$process.WaitForExit(10000)
+            throw "ffprobe/ffmpeg 探测超过 $TimeoutSeconds 秒无响应，已终止进程：$FilePath"
+        }
+        if (-not $process.HasExited) { $process.WaitForExit() }
         $stdout = $stdoutTask.GetAwaiter().GetResult()
         $stderr = $stderrTask.GetAwaiter().GetResult()
-        $process.WaitForExit()
         if (-not [string]::IsNullOrEmpty($stderr) -and -not [string]::IsNullOrWhiteSpace($LogPath)) {
             Add-Content -LiteralPath $LogPath -Value $stderr -Encoding UTF8
         }
@@ -115,8 +129,8 @@ function Format-Clock([double]$Seconds) {
     return ("{0:D2}:{1:D2}:{2:D2}" -f [int][math]::Floor($ts.TotalHours),$ts.Minutes,$ts.Seconds)
 }
 
-Write-BenchLog "基准测试开始 | $InputFile | Profile=$Profile | Encoder=$Encoder | Preset=$Preset | x265 pools=$X265Pools frameThreads=$X265FrameThreads | Sample=$SampleSeconds sec | Start=$Start" "INFO" "benchmark-start" @{ outputDirectory=$OutputDirectory; ffmpeg=$ffmpeg; ffprobe=$ffprobe; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds }
-$probeResult = Invoke-BenchCaptured $ffprobe @("-v","error","-show_streams","-show_format","-of","json",$InputFile) $logFile
+Write-BenchLog "基准测试开始 | $InputFile | Profile=$Profile | Encoder=$Encoder | Preset=$Preset | x265 pools=$X265Pools frameThreads=$X265FrameThreads | Sample=$SampleSeconds sec | Start=$Start | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" })" "INFO" "benchmark-start" @{ outputDirectory=$OutputDirectory; ffmpeg=$ffmpeg; ffprobe=$ffprobe; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds }
+$probeResult = Invoke-BenchCaptured $ffprobe @("-v","error","-show_streams","-show_format","-of","json",$InputFile) $logFile -TimeoutSeconds $ProbeTimeoutSeconds
 $raw = if ($probeResult.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($probeResult.Output)) { $probeResult.Output | ConvertFrom-Json } else { $null }
 if ($probeResult.ExitCode -ne 0 -or -not $raw) { throw "FFprobe 无法读取输入样片。详见 $logFile" }
 $v = @((Get-Field $raw "streams" @()) | Where-Object { [string](Get-Field $_ "codec_type" "") -eq "video" -and [int](Get-Field (Get-Field $_ "disposition") "attached_pic" 0) -ne 1 } | Select-Object -First 1)
@@ -151,6 +165,13 @@ if (($transfer -in @("smpte2084","arib-std-b67")) -or $hasHdrSideData -or $isDol
 }
 if ($primaries -eq "bt2020" -and $transfer -notin $knownSdrTransfers) {
     throw "BT.2020 primaries 缺少可确认的 SDR transfer（当前 transfer=$transfer）；为避免把 HDR/未知色彩误作 SDR，拒绝测速。"
+}
+# Mirror Compress-Video: an unrepresentable transfer is dropped in the x265 params AND must not be
+# handed over through -color_trc either, otherwise the tag comes back in through AVCodecContext.
+$unrepresentableTransfers = @("gamma22","gamma28")
+$transferTagDropped = $transfer -in $unrepresentableTransfers
+if ($transferTagDropped) {
+    Write-BenchLog "源色 transfer=$transfer 无法写入 HEVC VUI，基准输出将不带 transfer 标签：$InputFile" "WARN" "color-transfer-not-representable" @{ transfer=$transfer; encoder=$Encoder }
 }
 
 $duration = [double](Convert-ToInvariantDouble (Get-Field (Get-Field $raw "format") "duration" ""))
@@ -244,7 +265,7 @@ foreach ($name in $testProfiles) {
         $ffArgs.Add("-color_range"); $ffArgs.Add("pc")
     }
     if ($primaries -and $primaries -ne "unknown") { $ffArgs.Add("-color_primaries"); $ffArgs.Add($primaries) }
-    if ($transfer -and $transfer -ne "unknown") { $ffArgs.Add("-color_trc"); $ffArgs.Add($transfer) }
+    if ($transfer -and $transfer -ne "unknown" -and -not $transferTagDropped) { $ffArgs.Add("-color_trc"); $ffArgs.Add($transfer) }
     if ($sourceColorSpace -and $sourceColorSpace -ne "unknown") { $ffArgs.Add("-colorspace"); $ffArgs.Add($sourceColorSpace) }
     if ($scaleFilter) { $ffArgs.Add("-vf"); $ffArgs.Add($scaleFilter) }
     foreach ($a in @("-movflags","+faststart","-stats_period",[string]$ProgressRefreshSeconds,"-progress","pipe:1","-nostats",$out)) { $ffArgs.Add([string]$a) }
@@ -273,7 +294,24 @@ foreach ($name in $testProfiles) {
         if (-not $process.Start()) { throw "无法启动 FFmpeg 基准进程" }
         $processStarted = $true
         $stderrTask = $process.StandardError.ReadToEndAsync()
-        while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
+        # Timed async read instead of a blocking ReadLine(): a hung encoder used to block here
+        # forever, so the finally-based cleanup never ran.
+        $stallClock = [Diagnostics.Stopwatch]::StartNew()
+        $readTask = $process.StandardOutput.ReadLineAsync()
+        while ($true) {
+            while (-not $readTask.Wait(1000)) {
+                if ($StallTimeoutSeconds -gt 0 -and $stallClock.Elapsed.TotalSeconds -ge $StallTimeoutSeconds) {
+                    Write-BenchLog "FFmpeg 基准编码超过 $StallTimeoutSeconds 秒无进度输出（疑似挂起），终止进程：$name" "ERROR" "benchmark-stalled" @{ profile=$name; stallTimeoutSeconds=$StallTimeoutSeconds; elapsedSeconds=[math]::Round($sw.Elapsed.TotalSeconds,1); output=$out }
+                    try { $process.Kill($true); [void]$process.WaitForExit(10000) } catch { try { $process.Kill() } catch {} }
+                    if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }
+                    if (Test-Path -LiteralPath $stderrLog) { Add-Content -LiteralPath $stderrLog -Value "benchmark stalled: no progress output for $StallTimeoutSeconds s" -Encoding UTF8 }
+                    throw "FFmpeg 基准编码超过 $StallTimeoutSeconds 秒没有任何进度输出（疑似挂起），已终止进程：$name。可用 -StallTimeoutSeconds 调整阈值（0=关闭）。"
+                }
+            }
+            $line = $readTask.GetAwaiter().GetResult()
+            if ($null -eq $line) { break }
+            $stallClock.Restart()
+            $readTask = $process.StandardOutput.ReadLineAsync()
             $line = [string]$line
             if ($line -match '^([^=]+)=(.*)$') {
                 $lastState[$Matches[1]] = $Matches[2]
@@ -304,8 +342,7 @@ foreach ($name in $testProfiles) {
         }
         $stderr = $stderrTask.GetAwaiter().GetResult()
         $process.WaitForExit()
-        $exitCode = $process.ExitCode
-    } finally {
+        $exitCode = $process.ExitCode    } finally {
         # Do not leave a child FFmpeg process running when Ctrl+C or a read/log error aborts the benchmark.
         if ($processStarted -and -not $process.HasExited) {
             try { $process.Kill($true) } catch { try { $process.Kill() } catch {} }
@@ -326,6 +363,9 @@ foreach ($name in $testProfiles) {
     if ($exitCode -ne 0 -or -not (Test-Path -LiteralPath $out)) {
         $tail = if (Test-Path -LiteralPath $stderrLog) { (Get-Content -LiteralPath $stderrLog -Tail 25 -ErrorAction SilentlyContinue) -join " | " } else { "无 stderr 日志" }
         Write-BenchLog "基准编码失败：$name | exit=$exitCode | $tail" "ERROR" "benchmark-profile-failed" @{ profile=$name; exitCode=$exitCode; stderrLog=$stderrLog }
+        # A failed encode leaves a truncated sample behind; it would otherwise be counted on the
+        # next run of the same output directory as a real benchmark artefact.
+        if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }
         throw "基准编码失败：$name。详见 $stderrLog"
     }
 
