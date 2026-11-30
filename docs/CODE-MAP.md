@@ -4,6 +4,8 @@
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
+§1–§9 全部描述**现有视频代码**。§10 是图片流水线的目标地图（计划项，相关文件尚不存在），实施规格在 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。
+
 ## 1. 仓库结构与调用关系
 
 ```
@@ -14,6 +16,12 @@ Search-Logs.ps1           日志查询：读 JSONL 事件与 CSV，按状态/事
 profiles.json             参数参考（CRF/AQ/psy 的说明性副本，运行时以脚本内 $script:Profiles 为准；与两处脚本定义的一致性由 Test-Profile-Consistency.ps1 检查）
 Test-*.ps1                10 个集成/回归测试，见 §7
 docs/                     方案、代码地图与审查记录（PROJECT-PLAN / CODE-MAP / REVIEW-HISTORY）
+
+[计划，尚未存在 —— 见 §10]
+Compress-Image.ps1        图片主脚本：单图 / 单目录 / 多目录
+Run-ImageBatch.ps1        图片批次编排
+image-profiles.json       图片 Profile 唯一运行时配置（不是说明副本）
+Test-Image-*.ps1          图片环境/回归/元数据/格式安全/路径/超时测试
 ```
 
 调用关系是单向的：
@@ -27,6 +35,12 @@ Run-NightBatch ──► Compress-Video ──► ffmpeg / ffprobe
 Benchmark-Profile ──► ffmpeg / ffprobe（独立，不写归档目录）
 Search-Logs       ──► 只读 _logs/
 Test-*            ──► 调 Compress-Video / Benchmark-Profile 或自建 FFmpeg 桩
+
+[计划]
+Run-ImageBatch ─ ─► Compress-Image ─ ─► vips / vipsheader
+                                      ├─► 输出：源格式或显式目标格式 + *.image-batch.json
+                                      └─► _logs/：report-image-*.csv、events-image-*.jsonl、summary-image-*.json、vips-*.log
+Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 ```
 
 ## 2. `Compress-Video.ps1` 分区表
@@ -192,3 +206,87 @@ V3.10 的两类改动可以作为另外两个模板：
 3. 11→12 步（1200–1464）—— 为什么不会产出坏文件。
 4. 主流程（1467–1595）—— 批次怎么记账、碰撞预检在哪一步。
 5. `Get-DisplayGeometry`（478）与 `Get-OutputTarget`（596）—— 只有遇到旋转/非方形像素、或要改输出命名时再回来读。
+
+## 10. 图片流水线目标代码地图（计划项，不代表已存在）
+
+完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不抽公共模块、不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家。
+
+### 10.1 `Compress-Image.ps1` 分区
+
+| 分区 | 职责 | 关键要求 |
+|---|---|---|
+| 参数与环境 | `param`、`#Requires -Version 7.0`、StrictMode、vips/vipsheader 解析 | `-InputPath string[]`；依赖缺失立即失败，不自动下载 |
+| 配置 | 读 `image-profiles.json`、白名单校验键名 | 唯一运行时真值；未知键直接失败，不静默忽略 |
+| 路径与输入 | 多输入根规范化、枚举、相对路径、`-InputName` 标签 | 全 `-LiteralPath`；不跟随 reparse point；输出不得嵌在输入根内 |
+| 目标预检 | `Get-ImageOutputTarget` 一次算齐最终/partial/manifest 路径 + 全批次冲突 | `OrdinalIgnoreCase`；`-Overwrite` 不豁免碰撞 |
+| 进程执行 | `ProcessStartInfo.ArgumentList`、双流异步读、`-FileTimeoutSeconds`、`Kill($true)` | 禁止 `Invoke-Expression` / `cmd /c` 拼串 |
+| 探测 | 格式、宽高、页数、方向、Alpha、ICC、位深 | 以实际解码信息为准；动画/多页/未知先跳过 |
+| 策略 | photo/graphics × 目标格式 × 缩放 × 元数据 × 背景色 | 不默认缩放/转格式/去元数据；特殊输入拒绝而非降级 |
+| 编码 | 两段式：转正 →（flatten）→（缩放）→ 保存到 `*.partial.<ext>` | 中间 `.v` 同目录、统一命名、失败必清 |
+| 校验 | header/格式/尺寸/页数/Alpha/ICC/方向 + 全图求值（`--vips-fatal`） | 只读 header 不算验证 |
+| 发布与记账 | 源指纹复查 → 原子替换 → manifest 原子写 → CSV/JSONL/summary | 验证前不碰最终目标；源只读 |
+
+### 10.2 关键函数边界
+
+- `Resolve-VipsTools`：发现并校验 `vips.exe` / `vipsheader.exe`（同目录）、版本、格式能力。
+- `Get-ImageInputFiles`：多根展开、去重、过滤 `_logs` 与 `*.partial.*`。
+- `Get-ImageRootMap`：给每个输入根分配唯一输出标签，重复即报错。
+- `Get-ImageProbe`：一次探测拿全字段（页数/方向/Alpha/ICC/位深），供门禁与签名复用。
+- `Test-ImageFormatAllowed`：按支持矩阵判定，返回状态而非布尔（要能区分"不支持"与"多页"）。
+- `Get-ImageOutputTarget`：最终路径、partial 路径、manifest 路径的唯一推导入口。
+- `Assert-NoImageCollision`：编码前全批次查重，冲突即终止整批。
+- `Get-ImagePolicy`：profile + CLI 覆盖合并，产出实际参数与 `signature`。
+- `Invoke-VipsNative`：参数数组、双流、超时、进程树清理、退出码归一。
+- `Invoke-ImageTransform`：两段式变换，返回中间产物清单供清理。
+- `Test-ImageOutput`：结构 + 元数据 + 全图求值，逐项返回。
+- `Test-ImageSourceUnchanged` / `Publish-ImageOutput` / `Read-ImageManifest` / `Write-ImageManifest`。
+- `Write-ImageEvent` / `Save-ImageReport` / `Save-ImageSummary`。
+
+### 10.3 与视频的一致项 / 差异项
+
+| 项 | 视频 | 图片 | 是否一致 |
+|---|---|---|---|
+| 入口 | `Compress-Video.ps1` | `Compress-Image.ps1` | 各自独立 |
+| 日志 | `report-*.csv` / `events-*.jsonl` / `summary-*.json` / `ffmpeg-*.log` | `report-image-*.csv` / `events-image-*.jsonl` / `summary-image-*.json` / `vips-*.log` | 外形一致、前缀分家 |
+| 清单 | `<out>.ffmpeg-batch.json`，`kitVersion=3.8` | `<out>.image-batch.json`，`schemaVersion=1` | 独立 |
+| 状态 | 11 个 `SKIPPED_*` + `FAILED` | 13 个（含 `SKIPPED_NOT_SMALLER` 等） | 命名风格一致 |
+| 退出码 | 0 / 1 / 2（2 = 无输入） | 0 / 1 / 2（2 = 无候选 + 前置失败） | 一致 |
+| 超时 | 探测 120 / 挂起 600 / 全解码 0 | 单文件 600（一个进程管全部阶段） | 语义一致、粒度不同 |
+| 互斥 | 逐输出目录 | 批次级（输出根） | 粒度不同，理由见规格 §11.2 |
+| Profile 真值 | 三处副本 + 一致性测试 | `image-profiles.json` 单点 | 图片更严 |
+
+### 10.4 `Search-Logs.ps1` 的触点
+
+三处硬编码必须改，否则图片日志直接 `throw` 或渲染成空字段：
+
+1. `$script:StatusChoices`（第 23–27 行附近）加图片状态。
+2. `-Profile` 校验（第 36 行）加 `photo` / `graphics`。
+3. CSV 行详情串（第 115 行附近）先读 `MediaType`，再选视频模板或图片模板。
+
+另加 `-MediaType video|image`、`-IncludeFFmpegLogs` 兼容 `*.vips.log`。旧事件没有 `mediaType` 时按 `video` 处理，历史日志不得变成 malformed。
+
+### 10.5 图片测试地图（计划）
+
+| 测试 | 边界 |
+|---|---|
+| `Test-Image-Environment.ps1` | vips/vipsheader 版本与路径、逐格式 loader、`--vips-fatal` 是否生效 |
+| `Test-Image-Regression.ps1` | 单图/批量/多目录/递归、profile×格式、续跑五态、退出码、变大规则 |
+| `Test-Image-Metadata.ps1` | Orientation 1–8、ICC（sRGB/P3/CMYK）、EXIF/XMP、Alpha、StripAll |
+| `Test-Image-Format-Safety.ps1` | GIF/APNG/动画 WebP/多页 TIFF、伪装扩展名、截断与零字节 |
+| `Test-Image-Filename.ps1` | 中文、空格、`[]`、全角标点、大小写冲突、多根标签 |
+| `Test-Image-Timeout.ps1` | 永不退出的 vips 桩、进程树终止、临时文件清理 |
+| `Test-Media-Contract.ps1` | 两个主脚本的状态枚举/CSV 列/日志命名/退出码一致（静态，无需 FFmpeg 或 vips） |
+
+### 10.6 实现顺序与红线
+
+顺序：Phase 0 能力验证 → 单图 → 批量/多根/预检 → 续跑与验证 → 日志与 `Search-Logs` → 编排与文档 → 基准。
+
+红线（违反任一条即不算完成）：
+
+1. 源文件不写、不删、不改名；没有任何 `Remove-Item`/`Move-Item` 指向源。
+2. 最终目标只在验证通过后被替换；失败只留 partial（或按开关保留并标记）。
+3. 预检与正式处理必须调用同一个路径推导函数。
+4. 动画/多页不确定时跳过，不"取第一帧"。
+5. 未指定背景色的透明图转 JPEG 必须拒绝。
+6. 图片 manifest 不复用 `kitVersion=3.8`，不冒充"已完整解码"。
+

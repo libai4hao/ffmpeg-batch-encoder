@@ -19,6 +19,7 @@
 | V3.9.0 | 第三方 review pack（设计级） | 6 项 P0/P1 全部已在源码实现，非缺陷；真正要修 3 项 | `-MaxShortEdge`、HEVC 跳过顺序、解码验证超时 |
 | V3.10.0 | 第三方包审查 9 条（P1×2/P2×4/P3×3） + 本机实跑复核 | 9 条全部成立（P3-7/8 属结构性建议）；gamma22 前提有误 | 6 项 P1/P2 修复 + 2 个新测试；P3-7/8 顺延 |
 | V3.10.1 | 上轮顺延项 | AMF 行把 QP 装在 CRF 列、Profile 三处副本无测试 | 报表四列 + `Test-Profile-Consistency.ps1`，回归 14 步 |
+| 文档轮（无代码） | 第三方图片子系统方案包（基于 V3.9.0 快照） | 方案方向成立；16 处会导致实现错误或文档回退的问题 | 方案按 V3.10.1 重写；PROJECT-PLAN/CODE-MAP/README 增量更新，见 §8 |
 
 ## 2. 仍开放的问题（截至 V3.10.1）
 
@@ -509,6 +510,59 @@ V3.10.0 收官时按报告建议把 P3-7/P3-8 留到下一轮。这两项都不�
 **顺带做的小事。** `file-start`/`batch-start` 的 `CRF=` 文案在 AMF 下改成 `QP(目标)=`/`QP=`，避免日志正文与 CSV 含义相反；`docs/CODE-MAP.md` 把 `-CRF` 标为双语义参数。
 
 **仍未做：** VMAF/SSIM、HDR 只读标注、AMF 质量曲线（需要固定片源做质量-码率 A/B，不是代码问题）。
+
+## 8. 图片子系统方案复核（第三方方案包，V3.10.1 基线）
+
+第三方交付了一个图片压缩子系统的方案包（`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` + 改写的 `PROJECT-PLAN.md`/`CODE-MAP.md`/`REVIEW-HISTORY.md`），基线与源码快照是 **V3.9.0**。本轮不复核"方案好不好"这种口味问题，只复核三类可判定的问题：**补丁会不会把仓库改坏**、**技术断言是否成立**、**契约是否与现有代码对得上**。
+
+复核手段：`git diff --no-index` 逐文件比对；读 `Compress-Video.ps1`/`Search-Logs.ps1` 源码核实行号与参数；查 libvips 官方 GitHub Releases API 与 8.18 API 文档；下载 `libvips v8.18.8` 的 `tools/vips.c`、`libvips/iofuncs/init.c`、`threadpool.c` 核对命令行选项与环境变量。
+
+### 8.1 补丁本身：三份文档里有两份是回退
+
+| 文件 | 结论 |
+|---|---|
+| `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` | 唯一有新增价值的部分，方向成立；但技术事实有 16 处需要修（§8.2） |
+| `docs/PROJECT-PLAN.md` | **回退**。基于 V3.9.0 重写，会删掉 V3.10.0/3.10.1 的验证等级、碰撞预检、探测超时、显示几何、里程碑与路线图更新 |
+| `docs/CODE-MAP.md` | **回退**。行号基准回到 1435 行，§2 分区表与 §3 流水线表整体倒退，新增的图片地图混在正文里容易被读成"已存在" |
+| `docs/REVIEW-HISTORY.md` | **过期副本**。559 行，缺 V3.10.0 与 V3.10.1 两节（现为 634 行），且未新增任何图片相关内容 |
+
+处理：不整包覆盖。以当前 V3.10.1 文档为底，把图片内容**增量**并入（`PROJECT-PLAN.md` §10、`CODE-MAP.md` §10），方案文档按 V3.10.1 重写。
+
+顺带修掉一处本来就存在的文档漂移：`PROJECT-PLAN.md` 表头写着"当前版本 V3.9.0"，而代码与 `VERSION.txt` 已是 V3.10.1。
+
+### 8.2 技术断言：16 处，按后果排序
+
+完整清单在方案 §0，这里只记会直接产生坏数据的几条。
+
+| # | 断言 | 核对结果 | 后果 |
+|---|---|---|---|
+| 1 | "转 JPEG 未指定背景色必须拒绝"（方案写对了，但没写怎么实现） | `jpegsave` 文档："The image is automatically converted to RGB, Monochrome or CMYK before saving" —— **四通道输入会被静默丢 alpha**，不报错 | 透明素材压成黑底且无人察觉。必须在保存前显式 `flatten` |
+| 2 | "通过 `--vips-concurrency` 或 `VIPS_CONCURRENCY` 控制线程" | `VIPS_CONCURRENCY` 在 v8.18.8 的 `tools/vips.c`、`iofuncs/init.c`、`threadpool.c` 里都不存在；实际是全局选项 `--vips-concurrency`（注册于 `init.c` 的 `option_entries`）与上限环境变量 `VIPS_MAX_THREADS` | 线程限制静默失效，低负载承诺变成空话 |
+| 3 | "完整解码可评估 `vips avg`" | 读全图 ≠ 解码错误会让进程失败；libvips 默认把损坏数据当 warning 继续 | 截断 JPEG 被当"验证通过"。需配 `--vips-fatal`（官方语义 "abort on first error or warning"）并用截断样本验证 |
+| 4 | Profile JSON 里 `"png": {"lossless": true}` | `pngsave` 无 `lossless` 参数（PNG 恒无损）；`palette=true` 还要求编译时启用 libimagequant | 实现者会去找一个不存在的开关 |
+| 5 | "8.18.8 是最新稳定版，8.19.0-rc4 是预发布" | Releases API：**v8.19.0 已于 2026-11-30 11:41 UTC 转正式版**，rc4 于 11-28 | 定稿当天就过期。改为锁 8.18.8 + 升级条件，不写"最新" |
+| 6 | 编码一次 `vips` 调用直接产出 `*.partial.webp` | `vips` CLI 无管道；转正 + 合成 + 缩放 + 保存需要多段，中间 `.v` 文件会落在同目录 | 临时文件无人清理、磁盘被吃满、预检漏判残留 |
+| 7 | 默认"不变大才发布" | 与显式 `-TargetFormat PNG`（JPEG→PNG 必然变大）直接冲突 | 用户明确要求换格式，工具却拒绝发布 |
+| 8 | 空批次退出码"实现前再定" | 视频侧早已是 `batch-empty` → exit 2，`Run-NightBatch` 视为不计失败 | 编排脚本要写两套判断 |
+| 9 | `-FileTimeoutSeconds` 默认 0 | 视频侧对可能永不返回的原生进程一律给默认超时 | 一个卡住的 vips 挂死整批 |
+| 10 | manifest 提到 `imagePolicyVersion`，schema 里没有 | 键缺失 | 实现者各写各的，续跑签名不可比 |
+| 11 | 只写"禁止视频与图片共用输出目录" | 没规定图片自己的互斥 | 两个图片批次并发互相覆盖清单 |
+| 12 | "通过契约测试保持行为一致" | 文件规划里没有这个测试 | 约定必然漂移 |
+| 13 | `Search-Logs` "按字段存在性处理" | 三处硬编码：状态白名单、`-Profile` 只认 live/movie/mmd、CSV 详情串是视频专用模板 | `-Profile photo` 直接 `throw`，图片行渲染成空字段 |
+
+其余 3 处（`vipsheader -a` 可能倒出 MB 级 blob、web/all 构建选择、"archive"档与两档方案的重叠）在方案里写成了 Phase 0 的验证项或直接决策，不再单列。
+
+### 8.3 本机没有验证的部分
+
+本机（Win11 + pwsh 7.6.4）**没有安装 libvips**，`vips`/`vipsheader` 均不在 PATH，因此：
+
+- 方案里所有 libvips 行为均为**文档与源码级核对**，不是实测结论；文档已明确标注"Phase 0 必须实测"，没有把未验证的能力写成"已支持"。
+- 本轮不产出任何图片代码。理由与仓库既有纪律一致：`Test-Image-Environment.ps1` 都没有跑过的脚本，不该以"已实现"的身份进仓库。
+- 已有的 ffmpeg/ffprobe 与全部视频测试未受影响，本轮无代码改动，不需要重跑回归。
+
+### 8.4 结论
+
+方案值得做，架构判断（两条流水线共享约定、不共享编码、不先抽公共模块）与本仓库 V3.10.1 的实际取舍一致，可以作为实施依据；但必须按 V3.10.1 重写文档、修掉 §8.2 的断言，并从 Phase 0 的实测开始，而不是直接写 `Compress-Image.ps1`。
 
 ## 附录 A：V3.8.1 一致性核验（61 项断言）
 

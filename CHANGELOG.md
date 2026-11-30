@@ -1,5 +1,16 @@
 ﻿# Changelog
 
+## 未发布 — 图片子系统方案（仅文档，无代码变更）
+
+- **新增 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`**：图片压缩子系统的实施规格（独立 `Compress-Image.ps1`、libvips 8.18.8、静态 JPEG/PNG/WebP、photo/graphics 两档、五态续跑、独立 `imagePolicyVersion`）。文档明确标注"尚未实施"，仓库内仍无图片脚本、未引入 libvips。
+- **方案按 V3.10.1 基线复核**：初稿基于 V3.9.0 快照（1435 行主脚本），会漏掉 V3.10 的碰撞预检、验证等级、三段超时与 Benchmark 看门狗。修订点共 16 项，逐条记在方案 §0，其中会直接导致实现错误的几条：`jpegsave` 保存前自动转 RGB/Mono/CMYK 会**静默丢 alpha**（必须显式 `flatten`）；`VIPS_CONCURRENCY` 环境变量不存在（实际是 `--vips-concurrency` 与 `VIPS_MAX_THREADS`）；`pngsave` 没有 `lossless` 参数；`vips avg` 读全图不等于解码错误会让进程失败（要配 `--vips-fatal`）；显式 `-TargetFormat` 与"不变大才发布"的规则冲突。
+- **版本事实更正**：libvips v8.19.0 已于 2026-11-30 11:41 UTC 转为正式版，初稿"8.18.8 是最新稳定版"当天即失效。方案改为锁定 8.18.8（发布不到 12 小时的正式版不进锁），并写清升级条件与复核入口，不再写"最新稳定版"这类会过期的断言。
+- **`docs/PROJECT-PLAN.md`**：改为"媒体归档压缩"的双流水线边界（新增 §10 架构约束），补图片路线图与文档职责；同时修正表头遗留的"当前版本 V3.9.0"（代码早已是 V3.10.1）。
+- **`docs/CODE-MAP.md`**：新增 §10 图片目标代码地图（分区、函数边界、与视频的一致项/差异项、`Search-Logs.ps1` 三处硬编码触点、测试地图、红线），§1–§9 视频内容不动。
+- **`docs/REVIEW-HISTORY.md`**：新增 §8，记录本轮对第三方方案包的复核结论与处理。
+- **`README.md`**：目录补两份文档；已知限制新增"本版本不含图片压缩"，避免用户误以为主脚本能顺带处理图片。
+- **不变项**：`Compress-Video.ps1`、`Benchmark-Profile.ps1`、`Run-NightBatch.ps1`、`Search-Logs.ps1`、`profiles.json`、全部测试与 `VERSION.txt` 均未改动；`kitVersion=3.8`、编码参数、报表字段、退出码语义不变。不需要重压任何已验证输出。
+
 ## V3.10.1 — 质量口径分列与 Profile 一致性
 
 - **AMF 报表字段（P3-8）**：CSV 新增 `RateControl`、`QualityTarget`、`QpI`、`QpP`。x265 行是 `RateControl=CRF`、`QualityTarget` 等于 CRF 值、`QpI/QpP` 为空；AMF 行是 `RateControl=CQP`、`QualityTarget` 等于 QP 基准、`QpI/QpP` 是实际传给 `-qp_i`/`-qp_p` 的值（`Min(51,CRF)` 与 `Min(51,CRF+2)`）。`CRF` 列保留为兼容列，语义收窄为"质量目标参数"，不再暗示 AMF 的 QP 与 x265 的 CRF 可比。
