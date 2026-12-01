@@ -151,7 +151,8 @@ $script:ImageExtensions = @(
     ".jpg",".jpeg",".jpe",".jfif",".png",".webp",".gif",".tif",".tiff",
     ".bmp",".heic",".heif",".avif",".jxl",".tga",".psd",".svg",".pdf",".dng"
 )
-$script:SupportedSourceFormats = @("JPEG","PNG","WebP")
+# TIFF 是 Phase 5 的第一个输入格式：只作为"源"支持，输出仍是 JPEG/PNG/WebP 三选一。
+$script:SupportedSourceFormats = @("JPEG","PNG","WebP","TIFF")
 
 # 有可靠魔数、且我们确实会处理的格式：这些扩展名读不出魔数只能是文件坏了。
 # 其余扩展名（tga/psd/svg/dng…）本来就不支持，读不出魔数不能报"可能已损坏"。
@@ -732,8 +733,11 @@ function Get-LongEdge([int]$Width, [int]$Height) {
 # 输出映射与碰撞预检：Get-ImageOutputTarget 是唯一推导入口。
 # ---------------------------------------------------------------------------
 function Get-ImageTargetFormat([string]$SourceFormat, [string]$Requested) {
-    if ($Requested -eq "Source") { return $SourceFormat }
-    return $Requested
+    if ($Requested -ne "Source") { return $Requested }
+    # TIFF 没有对应的输出档（不做 tiffsave）：默认落到 PNG，无损且能保 alpha。
+    # 要别的格式就显式给 -TargetFormat JPEG/PNG/WebP。
+    if ($SourceFormat -eq "TIFF") { return "PNG" }
+    return $SourceFormat
 }
 
 function Get-OutputExtension([string]$ImageFormat) {
