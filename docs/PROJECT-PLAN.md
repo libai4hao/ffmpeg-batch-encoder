@@ -2,7 +2,7 @@
 
 本文是这套工具的**设计说明**：为什么这样切分、每条策略守什么底线、下一步往哪走。使用方式、参数、示例见根目录 `README.md`；分辨率数字见 `Resolution-Guide.md`；代码结构见 `docs/CODE-MAP.md`。
 
-当前代码版本 V3.10.1，配套 FFmpeg 2026-11-11 实测。**图片压缩子系统已过方案评审与 Phase 0 引擎验证，Phase 1 核心流水线（`Compress-Image.ps1`）已落地**——只做静态图批量压缩，无清单与续跑；实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`，本文 §10 只写架构约束。
+当前代码版本 V3.11.0，配套 FFmpeg 2026-11-11 实测。**图片压缩子系统已交付到 Phase 3 + 受限并发**：`Compress-Image.ps1` 支持静态图批量压缩、清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers` 默认 1（串行）可按需并发；实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`，本文 §10 只写架构约束。
 
 ## 1. 目标与边界
 
@@ -112,11 +112,12 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 | V3.8.8 | 稳定性 | 挂起看门狗、磁盘预检、日志 `-LiteralPath` |
 | V3.9.0 | 归档口径修正 | `-MaxShortEdge` 竖屏预算、HEVC 跳过顺序、解码验证超时 |
 | V3.10.0 | 归档完整性收口 | 输出路径碰撞预检、清单验证等级、续跑显示几何、探测超时、Benchmark 看门狗 |
-| **V3.10.1** | **报表口径与一致性** | AMF 质量目标分列（`RateControl`/`QualityTarget`/`QpI`/`QpP`）、Profile 三处一致性测试 |
+| V3.10.1 | 报表口径与一致性 | AMF 质量目标分列（`RateControl`/`QualityTarget`/`QpI`/`QpP`）、Profile 三处一致性测试 |
+| **V3.11.0** | **图片子系统落地** | 独立 `Compress-Image.ps1`（清单/五态续跑/完整解码验证/报表）、`Search-Logs -MediaType`、28 项静态契约、默认串行的 `-MaxWorkers` 受限并发 |
 
 更早的版本见 `CHANGELOG.md`；每个版本的验收都要求：`Test-Regression.ps1` 全过 + 相关单项测试 + 至少一次真实素材端到端（含中断续跑）。
 
-**未发布**：图片压缩子系统（`Compress-Image.ps1` 起始的独立流水线）。方案于 2026-11-30 定稿并在 V3.10.1 基线上复核，Phase 0 引擎验证与 Phase 1 核心流水线均已完成（2026-12-01），实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §13。首版范围是静态 JPEG/PNG/WebP，不改变任何视频行为，不加公共模块。Phase 2/3 已交付清单、五态续跑、完整解码验证、CSV/summary 与 `Search-Logs -MediaType`，并新增默认关闭的 `-MaxWorkers` 受限并发；仍未交付的是基准脚本、格式扩展与 5 个自动化回归脚本。
+**V3.11.0 交付**：图片压缩子系统（`Compress-Image.ps1` 起始的独立流水线）。方案于 2026-11-30 定稿并在 V3.10.1 基线上复核，Phase 0 引擎验证、Phase 1 核心流水线、Phase 2 清单与续跑、Phase 3 检索扩展与契约校验均已完成（2026-12-01），实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §13。首版范围是静态 JPEG/PNG/WebP，不改变任何视频行为，不加公共模块。并发默认关闭（`-MaxWorkers 1`），显式开启后受 CPU/内存/文件数三层限流；仍未交付的是基准脚本、格式扩展与 5 个自动化回归脚本。
 
 ## 7. 路线图（按价值排序，未排期）
 
@@ -145,9 +146,9 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 | `README.md` | 使用手册：参数、示例、已知限制、故障处理 | 使用者 |
 | `Resolution-Guide.md` | 分辨率策略与档位换算 | 调参的人 |
 | `docs/PROJECT-PLAN.md` | 本文：设计意图、边界、路线图 | 维护者 |
-| `docs/CODE-MAP.md` | 视频代码结构、流水线落点、改动触点；§10 为图片流水线代码地图（Phase 1 现状 + 手工验证矩阵） | 改代码的人 |
+| `docs/CODE-MAP.md` | 视频代码结构、流水线落点、改动触点；§10 为图片流水线代码地图（Phase 2/3 + 并发 + 手工验证矩阵） | 改代码的人 |
 | `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` | 图片子系统实施规格：引擎事实、CLI、格式策略、manifest、验证、阶段与验收 | 图片实现者 / Code Agent |
-| `docs/REVIEW-HISTORY.md` | 审查记录合并版：V3.8 → V3.10.1 每轮发现、处理、仍开放的限制；§8 为图片方案复核 | 追溯决策的人 |
+| `docs/REVIEW-HISTORY.md` | 审查记录合并版：V3.8 → V3.11.0 每轮发现、处理、仍开放的限制；§8 为图片方案复核与实现期自查 | 追溯决策的人 |
 | `CHANGELOG.md` / `VERSION.txt` | 变更日志与一致性声明 | 升级前核对 |
 
 ## 9. 变更规则

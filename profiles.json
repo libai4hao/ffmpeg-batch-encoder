@@ -182,7 +182,13 @@
   },
   "parallel_output_protection": "machine-wide Global\\ named Mutex per output path, falling back to Local\\ when the account lacks SeCreateGlobalPrivilege (logged as a warning)",
   "code_review": {
-    "version": "3.10.1",
+    "version": "3.11.0",
+    "v3_11": [
+      "image subsystem released as a separate pipeline: Compress-Image.ps1 (static JPEG/PNG/WebP, photo/graphics profiles from image-profiles.json), <output>.image-batch.json sidecars with a policy signature, five-state resume, pre-publish full decode verify, CSV/summary reports, output-root named mutex",
+      "Search-Logs.ps1 gains -MediaType all/video/image with split status/profile whitelists and per-media CSV detail templates; video output unchanged when omitted",
+      "Compress-Image.ps1 -MaxWorkers (default 1 = serial) runs pwsh worker children with one libvips thread each at BelowNormal priority; effective concurrency capped by min(8, cores-1), 45% of free physical memory and the candidate count",
+      "Test-Media-Contract.ps1 asserts 28 static contracts across both pipelines; no video encoding parameter, kitVersion or manifest field changed"
+    ],
     "changes": [
       "recognise video suffixes after full-width Chinese punctuation or spaces used as an extension separator (video。mp4 / video．mp4 / video mp4), where FileInfo.Extension is empty",
       "scan, output base and source extension share Get-VideoNameInfo; output is name.hevc.mp4 instead of name.mp4..mp4",

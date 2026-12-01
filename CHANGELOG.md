@@ -1,6 +1,6 @@
 ﻿# Changelog
 
-## 未发布 — 图片子系统：Phase 2 清单与五态续跑 + Phase 3 检索扩展与契约校验 + 受限并发（视频代码无变更）
+## V3.11.0 — 图片子系统：Phase 2 清单与五态续跑 + Phase 3 检索扩展与契约校验 + 受限并发（2026-12-01，视频代码无变更）
 
 - **新增 `-MaxWorkers`：进程级并发，默认 1 保持不变（严格串行）**。`Compress-Image.ps1` 1527 → 约 1870 行。父进程照旧扫描/探测/预检，然后把"真正要处理"的条目写成 `jobs-image-<runId>.json`，起 N 个 `pwsh -File Compress-Image.ps1 -WorkerJobsFile ... -WorkerIndex i -WorkerCount n -WorkerResultFile ... -RunIdOverride <runId>-w<i>` 子进程，各自只处理 `(序号-1) % N -eq i` 的切片，回写 `worker-image-<runId>-w<i>.json`；父进程合并行、按原始顺序写权威 CSV/summary 并算退出码。子进程不写 CSV/summary（否则 `Search-Logs` 会把同一文件统计两遍）。
 - **三层限流，任一层生效都记事件**：CPU 上限 `min(8, 逻辑核 - 1)`（`workers-cpu-capped`）；内存上限按"本批最大一张图 宽×高×通道×位深×8 + 96 MB"估单 worker 峰值，只允许吃掉空闲物理内存的 45%（`workers-memory-capped`，读不到空闲内存时记 `workers-memory-unknown` 并只按 CPU 上限走）；并发数不超过候选张数。实测在 16 逻辑核、9.78 GB 空闲的机器上 `-MaxWorkers 16` 被削到 8（CPU）再削到 6（内存），summary 与事件都写明原因。
