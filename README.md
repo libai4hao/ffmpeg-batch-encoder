@@ -39,6 +39,8 @@
 - `Test-Image-Tiff.ps1`：TIFF 作为输入格式——单页 8 位/灰度/alpha/CMYK/16 位默认落 PNG 且位深与通道符合预期、多页整份跳过、显式 `-TargetFormat JPEG` 仍受 alpha 底色规则约束、`.TIFF` 大小写与"TIFF 扩展名 + JPEG 内容"的伪装，21 项断言
 - `Test-Image-Bmp.ps1`：BMP 作为输入格式——手写 1/8/24/32 位 BITMAPINFOHEADER，验证默认落 PNG、正负高度两种行序产出逐字节相同、32 位 alpha 值与 `HasAlpha`、显式 JPEG 的底色约束与 `.BMP` 伪装，17 项断言
 - `Test-Image-Heif-Avif.ps1`：AVIF 输入（默认落 JPEG 并如实记 `LargerThanSource`、带 alpha 不给底色时逐文件 `FAILED`、显式 PNG 保 4 band alpha）与 HEIC 的明确拒绝（`ftyp heic/heif` 容器保持 `SKIPPED_UNSUPPORTED_FORMAT`），并校验"产物比源大"写出了可检索的 `file-output-larger-than-source` 事件，16 项断言
+- `Benchmark-Image-Profile.ps1`：图片侧基准——按 `Profile × TargetFormat × Quality × MaxLongEdge` 矩阵逐格跑真实流水线，量压缩率、耗时、vips 峰值内存、FFmpeg PSNR/SSIM，输出 CSV + JSON + Markdown（Phase 4 交付，用法见 §9）
+- `Test-Image-Benchmark.ps1`：基准脚本自身的冒烟回归——报告行数/列名/压缩率自洽、`-NoQualityMetric` 降级、`run-*` 清理，14 项断言
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `CHANGELOG.md`：版本变更记录
 - `docs/REVIEW-HISTORY.md`：审查记录合并版——V3.8 到 V3.11.0 的每轮发现、处理与仍然开放的已知限制；§8 是图片方案复核
@@ -588,7 +590,7 @@ D:\Encoded\Movies\
 
 并发时 `_logs` 下会多出 `jobs-image-<runId>.json`（分片作业）、`worker-image-<runId>-w<i>.json`（分片结果）和 `...-w<i>.console.log`；worker 自己的日志/事件仍按 `-image-` 命名，`Search-Logs.ps1 -MediaType image` 照样搜得到。
 
-**回归**：上面这些行为由八个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、截断、伪装扩展名，16 项）、`Test-Image-Filename.ps1`（怪文件名，10 项）、`Test-Image-Metadata.ps1`（灰度/CMYK/alpha/方向/相机标签，11 项）、`Test-Image-Timeout.ps1`（悬挂 vips 桩，8 项）、`Test-Image-Tiff.ps1`（TIFF 输入，21 项）、`Test-Image-Bmp.ps1`（BMP 输入，17 项）、`Test-Image-Heif-Avif.ps1`（AVIF 输入 / HEIC 拒绝 / 变大事件，16 项）：
+**回归**：上面这些行为由九个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、截断、伪装扩展名，16 项）、`Test-Image-Filename.ps1`（怪文件名，10 项）、`Test-Image-Metadata.ps1`（灰度/CMYK/alpha/方向/相机标签，11 项）、`Test-Image-Timeout.ps1`（悬挂 vips 桩，8 项）、`Test-Image-Tiff.ps1`（TIFF 输入，21 项）、`Test-Image-Bmp.ps1`（BMP 输入，17 项）、`Test-Image-Heif-Avif.ps1`（AVIF 输入 / HEIC 拒绝 / 变大事件，16 项）、`Test-Image-Benchmark.ps1`（基准报告，14 项）：
 
 ```powershell
 .\Test-Image-Regression.ps1 -VipsPath "D:\Tools\vips\bin"
@@ -599,9 +601,19 @@ D:\Encoded\Movies\
 .\Test-Image-Tiff.ps1 -VipsPath "D:\Tools\vips\bin"
 .\Test-Image-Bmp.ps1 -VipsPath "D:\Tools\vips\bin"
 .\Test-Image-Heif-Avif.ps1 -VipsPath "D:\Tools\vips\bin"
+.\Test-Image-Benchmark.ps1 -VipsPath "D:\Tools\vips\bin"
 ```
 
-退出码 0 表示全 PASS（八个脚本合计 134 项，逐条打印期望值/实际值，一分钟内跑完），1 表示有 FAIL 或环境不可用。`-KeepArtifacts` 保留工作目录（默认成功后清理）；`Test-Image-Regression.ps1` 另有 `-SkipConcurrency` 跳过并发那一组。
+退出码 0 表示全 PASS（九个脚本合计 148 项，逐条打印期望值/实际值，两分钟内跑完），1 表示有 FAIL 或环境不可用。`-KeepArtifacts` 保留工作目录（默认成功后清理）；`Test-Image-Regression.ps1` 另有 `-SkipConcurrency` 跳过并发那一组。
+
+**调参用基准，不要凭手感改默认值**：换 `image-profiles.json` 的 Q、或者想验证某个缩放档，先跑
+
+```powershell
+.\Benchmark-Image-Profile.ps1 -InputPath "D:\Photos\人物" -Quality 75,80,85,88,92 -MaxLongEdge 0,2560
+.\Benchmark-Image-Profile.ps1 -InputPath "D:\Photos\人物" -TargetFormat Source,WebP -Quality 82
+```
+
+它按矩阵逐格跑真实流水线（格式推导、alpha 守卫、不变大不发布、完整解码验证全都生效），量压缩率、耗时、vips 峰值内存，有 FFmpeg 时再算 PSNR/SSIM，输出 CSV + JSON + Markdown 三份报告；`-SampleLimit` 控制样本数，`-NoQualityMetric` 只量体积与耗时，默认跑完清掉产物只留报告。2026-12-01 三张 16MP 手机照片的实测结果与结论见 `docs/IMAGE-QUALITY-BENCHMARK.md`。
 
 **还没做**：`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）；ICC/XMP/IPTC 保真（16 位位深已由 `Test-Image-Tiff.ps1` 覆盖：16 位 TIFF → 16 位 PNG）。静态契约由 `Test-Media-Contract.ps1` 把关。
 

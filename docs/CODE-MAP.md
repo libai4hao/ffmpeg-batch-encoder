@@ -17,11 +17,12 @@ profiles.json             参数参考（CRF/AQ/psy 的说明性副本，运行�
 Test-*.ps1                10 个集成/回归测试，见 §7
 docs/                     方案、代码地图与审查记录（PROJECT-PLAN / CODE-MAP / REVIEW-HISTORY）
 
-[计划，尚未存在 —— 见 §10]
-Compress-Image.ps1        图片主脚本：单图 / 单目录 / 多目录
-Run-ImageBatch.ps1        图片批次编排
-image-profiles.json       图片 Profile 唯一运行时配置（不是说明副本）
-Test-Image-*.ps1          图片环境/回归/元数据/格式安全/路径/超时/TIFF/BMP/AVIF 测试
+[图片流水线 —— 详细地图见 §10]
+Compress-Image.ps1            图片主脚本：单图 / 单目录 / 多目录（已交付）
+Benchmark-Image-Profile.ps1   图片基准：矩阵跑真实流水线 + PSNR/SSIM + 峰值内存（已交付）
+Run-ImageBatch.ps1            图片批次编排（暂不做，-InputPath 已支持多根）
+image-profiles.json           图片 Profile 唯一运行时配置（不是说明副本）
+Test-Image-*.ps1              图片环境/回归/元数据/格式安全/路径/超时/TIFF/BMP/AVIF/基准 测试
 ```
 
 调用关系是单向的：
@@ -211,7 +212,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不抽公共模块、不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家。
 
-**实现状态（Phase 2 / Phase 3 / 受限并发均已交付）**：`Compress-Image.ps1` 约 1979 行、40 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 28 项断言并把 10.4 的触点与并发限流变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（16 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（11 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（16 项）均于 2026-12-01 交付，首轮全绿，合计 134 项。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
+**实现状态（Phase 2 / Phase 3 / Phase 4 / 受限并发 / Phase 5 部分均已交付）**：`Compress-Image.ps1` 约 1979 行、40 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 28 项断言并把 10.4 的触点与并发限流变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（16 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（11 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（16 项）、`Test-Image-Benchmark.ps1`（14 项）均于 2026-12-01 交付，首轮全绿，合计 148 项。Phase 4 已交付：`Benchmark-Image-Profile.ps1`（矩阵跑真实流水线 + PSNR/SSIM + 峰值内存采样，输出 CSV/JSON/Markdown），首轮结果在 `docs/IMAGE-QUALITY-BENCHMARK.md`。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
 
 ### 10.1 `Compress-Image.ps1` 分区
 
@@ -282,7 +283,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 ### 10.5 图片测试地图
 
-> `Test-Image-Environment.ps1`（Phase 0）、`Test-Media-Contract.ps1`（Phase 3）与五个专项脚本（Regression / Format-Safety / Filename / Metadata / Timeout / Tiff）均已交付；`Compress-Image.ps1` 的 Phase 2/3 行为既由回归脚本覆盖，也在 10.7 有手工矩阵。Phase 4（基准）与 Phase 5 其余格式（HEIC，构建阻断 / JXL / RAW）仍是计划项。
+> `Test-Image-Environment.ps1`（Phase 0）、`Test-Media-Contract.ps1`（Phase 3）与八个专项脚本（Regression / Format-Safety / Filename / Metadata / Timeout / Tiff / Bmp / Heif-Avif）以及 `Test-Image-Benchmark.ps1`（Phase 4）均已交付；`Compress-Image.ps1` 的 Phase 2/3 行为既由回归脚本覆盖，也在 10.7 有手工矩阵。Phase 4 的基准脚本已交付（结果见 `docs/IMAGE-QUALITY-BENCHMARK.md`）；Phase 5 只剩 JXL（写端不支持 alpha，见 FORMAT-POLICY §4.9）与 RAW（未验证、不计划实现）。
 
 | 测试 | 边界 | 状态 |
 |---|---|---|
@@ -295,6 +296,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | `Test-Image-Tiff.ps1` | 单页 TIFF（8 位 RGB / 灰度 / alpha / CMYK / 16 位）默认落 PNG 且位深·通道·interpretation 符合预期、不回写 `.tif`、多页 `SKIPPED_ANIMATED_OR_MULTIPAGE` 且不出首页、显式 `-TargetFormat JPEG` 受 alpha 底色规则约束、`.TIFF` 大小写与 TIFF 扩展名伪装 JPEG | 已交付（21 项，2026-12-01 全绿） |
 | `Test-Image-Bmp.ps1` | 手写 1/8/24/32 位 BITMAPINFOHEADER：默认落 PNG 且统一 8 位 srgb、正负 `biHeight` 两种行序产出 SHA-256 相同、32 位 alpha 保留（4 band + `HasAlpha` + alpha 均值 159.5）、1 位调色板展开为 RGB、显式 `-TargetFormat JPEG` 受 alpha 底色规则约束、`.BMP` 大小写与 BMP 扩展名伪装 JPEG | 已交付（17 项，2026-12-01 全绿） |
 | `Test-Image-Heif-Avif.ps1` | AVIF 默认落 JPEG（含 `LargerThanSource` 如实记录与 `file-output-larger-than-source` WARN 事件）、带 alpha 不给底色时逐文件 `FAILED` 且 0 产物、给白底转 JPEG、显式 PNG 保 4 band alpha、`ftyp heic/heif` 容器保持 `SKIPPED_UNSUPPORTED_FORMAT`、PNG 内容伪装 `.avif` | 已交付（16 项，2026-12-01 全绿） |
+| `Test-Image-Benchmark.ps1` | 基准脚本冒烟：三份报告落地、CSV 行数=格数、必需列齐全、压缩率与字节数自洽（±0.02）、每格文件数、JSON 汇总字段、Markdown 表头与变体行、FFmpeg 缺失时降级 SKIP、`-NoQualityMetric` 全 SKIP 且不写画质值、`run-*` 默认清理而报告保留 | 已交付（14 项，2026-12-01 全绿） |
 | `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（28 项，当前 27 PASS / 1 WARN） |
 
 ### 10.6 实现顺序与红线

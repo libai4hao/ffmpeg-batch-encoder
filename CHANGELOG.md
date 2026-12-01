@@ -1,5 +1,14 @@
 ﻿# Changelog
 
+## 未发布 — Phase 4 基准脚本 + 真机照片实测 + JXL/RAW 能力探测（2026-12-01，视频代码无变更）
+
+- **新增 `Benchmark-Image-Profile.ps1`（Phase 4 交付）**：把"换参数值不值"从手工跑批固化成一条命令。按 `Profile × TargetFormat × Quality × MaxLongEdge` 矩阵逐格调用真实 `Compress-Image.ps1`（格式推导、alpha 守卫、不变大不发布、完整解码验证全部生效），读回流水线自己的 CSV，再用 FFmpeg `psnr`/`ssim` 算画质（尺寸不同时先 lanczos 缩到产物尺寸），同时每 80 ms 采样 `vips.exe` 工作集取峰值。输出 CSV（逐格）+ JSON（汇总）+ Markdown（可直接贴文档）。矩阵维度接受 `-Quality 75,85` 与 `-Quality 75 85` 两种写法——pwsh `-File` 会把 "75,85" 解析成整数 7585，必须自己拆。默认跑完删掉 `run-*` 产物只留报告。踩到两个 PowerShell 坑：局部 `$rows` 会覆盖 `$script:Rows`（大小写不敏感，报 "Collection was of a fixed size"）；`[ordered]@{}` 里不能直接塞 `if` 表达式或 `List[T]`（报 "Argument types do not match"），要先算成变量 / `.ToArray()`。
+- **新增 `Test-Image-Benchmark.ps1`（14 项）**：把基准报告本身当被测对象——三份报告落地、CSV 行数=格数、必需列齐全、压缩率与字节数自洽（±0.02）、每格文件数、JSON 汇总字段、Markdown 表头与变体行、FFmpeg 缺失时降级 SKIP、`-NoQualityMetric` 全 SKIP 且不写画质值、`run-*` 默认清理而报告保留。
+- **新增 `docs/IMAGE-QUALITY-BENCHMARK.md`（Phase 4 产出）**：3 张 16MP 手机照片跑 10 格质量/缩放矩阵 + 3 格格式对比，含测量口径、数据表和六条结论。关键数字：Q85 默认 −75.2%（4.60 MB）、Q80 −79.9%、Q75 −82.9%；Q92 原尺寸 9.21 MB 但 PSNR 50.38 dB；WebP Q82 体积 1.85 MB（JPEG Q82 的 46%）而 PSNR 打平，代价是耗时 2.6 倍、峰值内存 3.3 倍且文字/二维码肉眼发糊；显式 PNG 74.35 MB（源的 4 倍）。另一条实测：原尺寸 16 MP 单进程峰值 46–51 MB，缩放档 69–74 MB，WebP 编码器 145 MB——现有并发内存估算对 WebP 会低估约 2 倍，已记为待办。
+- **JXL 能力探测（结论：写端可用但不支持 alpha）**：`jxlsave` 对 1/3 band 正常，`--Q`、`--Q 90`、`--lossless` 都通过；`--lossless` 回读与源 **逐像素一致**（FFmpeg PSNR=∞）；**4 band 一律 `jxlsave: JxlEncoderSetBasicInfo error`、exit=1**（有损无损相同），所以将来放开 JXL 输出时，带透明源只能走 PNG 或显式拒绝，不能声称"JXL 保 alpha"。`jxlload` 自产自读正常。记入 `docs/IMAGE-FORMAT-POLICY.md` §3.1/§3.2/§4.9。
+- **RAW 能力探测（结论：不实现）**：`dcrawload` 已注册且扩展名覆盖 3fr/arw/cr2/cr3/dng/nef/orf/raf/rw2 等，但本机无真实相机文件，**能否解出像素未验证**；即便能解，RAW 还要求决定去马赛克位深、色彩矩阵、白平衡与曝光补偿由谁定、落 16-bit 还是 8-bit——这些都会改像素值，和"不替用户做隐性决策"的原则冲突。建议路径是外部转 16-bit TIFF（本工具已支持作为输入）再压。
+- **文档**：README 文件清单与 §9 增加基准脚本用法与九脚本 148 项；`docs/CODE-MAP.md` 文件清单、§10.5 表（新增 Benchmark 行）、项数与实现状态同步；`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` 状态行、§13 目录树、Phase 4 段改为已交付。
+
 ## 未发布 — 真机照片实测反馈：变大事件 + 相机标签断言（2026-12-01，视频代码无变更）
 
 - **新增 `file-output-larger-than-source` WARN 事件（产品代码变更）**：显式 `-TargetFormat` 换格式时产物可以比源大（同格式重压有 `SKIPPED_NOT_SMALLER` 拦着，换格式则是设计允许），此前只有 CSV 的 `LargerThanSource` 布尔列和清单字段，控制台那句"已记录在事件流"其实只写在 `file-success` 的 payload 里，没法按事件名筛。现在每个比源大的产物单独写一条事件（带 `source/sourceBytes/outputBytes`），`Search-Logs.ps1 -MediaType image` 能直接捞。起因：3 张 16MP 手机 JPEG 走 `-TargetFormat PNG` 后从 18.58 MB 涨到 74.3 MB（400%），而整批退出码仍是 0，只有一处黄色提示。

@@ -1,6 +1,6 @@
 # 图片压缩子系统工程方案
 
-> 状态：**方案已定稿；Phase 0（引擎能力验证）、Phase 1（核心流水线）、Phase 2（清单/续跑/验证/报表）、Phase 3（检索扩展与契约校验）、受限并发（`-MaxWorkers`）、Phase 5 的 TIFF/BMP/AVIF 输入已完成、HEIC 判定为构建阻断（2026-12-01），已随 **V3.13.0** 定版**。已存在：`Test-Image-Environment.ps1`、`Compress-Image.ps1`、`image-profiles.json`、`Test-Media-Contract.ps1`，`Search-Logs.ps1` 已支持 `-MediaType`。本文其余章节仍是 Phase 4–5（基准、格式扩展）与编排脚本的目标规格，**不要因为写了就以为已经实现**。
+> 状态：**方案已定稿；Phase 0（引擎能力验证）、Phase 1（核心流水线）、Phase 2（清单/续跑/验证/报表）、Phase 3（检索扩展与契约校验）、受限并发（`-MaxWorkers`）、Phase 4（基准脚本 `Benchmark-Image-Profile.ps1` + `docs/IMAGE-QUALITY-BENCHMARK.md`）、Phase 5 的 TIFF/BMP/AVIF 输入已完成、HEIC 判定为构建阻断（2026-12-01），已随 **V3.13.0** 定版**。已存在：`Test-Image-Environment.ps1`、`Compress-Image.ps1`、`image-profiles.json`、`Test-Media-Contract.ps1`、`Benchmark-Image-Profile.ps1`，`Search-Logs.ps1` 已支持 `-MediaType`。JXL 与 RAW 的能力边界已实测并记录在 `docs/IMAGE-FORMAT-POLICY.md` §4.9（JXL 写端不支持 alpha，RAW 未验证且不计划实现）。本文其余章节是 Phase 5 剩余格式与编排脚本的目标规格，**不要因为写了就以为已经实现**。
 > 基线代码：`ffmpeg-batch-encoder` **V3.10.1**（`Compress-Video.ps1` 1595 行；`kitVersion=3.8`）。
 > 目标平台：Windows 11 x64、PowerShell 7（5.1 明确不支持）。
 > 主引擎：libvips **8.18.8** Windows x64 预编译包（版本策略见 §3.1）。
@@ -97,7 +97,7 @@ Media Batch Encoder（仓库现有定位的扩展）
 │   └── ffmpeg · ffprobe · HEVC MP4 · kitVersion 3.8
 │
 ├── 图片流水线（Phase 2 已落地）
-│   ├── Compress-Image.ps1（已交付） / Benchmark-Image-Profile.ps1（Phase 4） / Run-ImageBatch.ps1（暂不做，多根已由 -InputPath 支持）
+│   ├── Compress-Image.ps1（已交付） / Benchmark-Image-Profile.ps1（Phase 4 已交付） / Run-ImageBatch.ps1（暂不做，多根已由 -InputPath 支持）
 │   └── vips · vipsheader · JPEG/PNG/WebP · imagePolicyVersion 1 · manifest schemaVersion 1
 │
 └── 共享约定（先统一契约，不先统一代码）
@@ -138,7 +138,7 @@ Media Batch Encoder（仓库现有定位的扩展）
 
 1. 目标版本正式发布 ≥ 2 周，且 `build-win64-mxe` 有同版本 x64 资产。
 2. `Test-Image-Environment.ps1` 在目标版本上全格式通过。
-3. `Test-Image-Regression.ps1`（已交付，12 组 / 35 项）+ `Test-Image-Metadata.ps1`（计划）全绿，且抽样比对新旧版本输出字节/像素差异（记录到 `docs/IMAGE-QUALITY-BENCHMARK.md`）。
+3. `Test-Image-Regression.ps1`（已交付，12 组 / 35 项）+ `Test-Image-Metadata.ps1`（已交付，11 项）全绿，且抽样比对新旧版本输出字节/像素差异（记录到 `docs/IMAGE-QUALITY-BENCHMARK.md`）。
 4. manifest 里 `engine.version` 变化不自动让旧输出失效——只有像素或字节口径改变才升 `imagePolicyVersion`。
 
 官方资料：<https://www.libvips.org/install.html> · <https://github.com/libvips/libvips/releases/tag/v8.18.8> · <https://github.com/libvips/build-win64-mxe/releases/tag/v8.18.8>
@@ -715,15 +715,16 @@ ffmpeg-batch-encoder/
 ├── Test-Image-Tiff.ps1                已交付：TIFF 输入（单页位深/通道、多页跳过、显式目标、伪装扩展名，21 项）
 ├── Test-Image-Bmp.ps1                 已交付：BMP 输入（1/8/24/32 位、行序等价、alpha 保留、伪装扩展名，17 项）
 ├── Test-Image-Heif-Avif.ps1           已交付：AVIF 输入（默认 JPEG、alpha 守卫、显式 PNG）+ HEIC 明确拒绝 + 变大事件（16 项）
+├── Test-Image-Benchmark.ps1           已交付：基准报告自洽（行数/列名/压缩率/降级/清理，14 项）
 ├── Test-Media-Contract.ps1            已交付（Phase 3）：两条流水线与检索入口的静态契约（28 项，含并发 7 项）
-├── Benchmark-Image-Profile.ps1        Phase 4：固定样本压缩率/耗时/内存
+├── Benchmark-Image-Profile.ps1        已交付（Phase 4）：Profile×格式×质量×长边矩阵 → 压缩率/耗时/峰值内存/PSNR/SSIM → CSV+JSON+MD
 │
 └── docs/
     ├── PROJECT-PLAN.md                已更新：媒体范围与图片边界
     ├── CODE-MAP.md                    已更新：视频地图 + 图片代码地图（§10）
     ├── IMAGE-COMPRESSION-PROJECT-PLAN.md   本文
     ├── IMAGE-FORMAT-POLICY.md         已交付：Phase 0 能力矩阵与实测记录
-    ├── IMAGE-QUALITY-BENCHMARK.md     Phase 4 产出：样本、参数、结果
+    ├── IMAGE-QUALITY-BENCHMARK.md     已交付（Phase 4）：16MP 手机照片实测（质量扫描、格式对比、六条结论）
     └── REVIEW-HISTORY.md              追加实现期审查记录
 ```
 
@@ -825,7 +826,7 @@ manifest schema 1（含签名与验证分项）→ 五态续跑与 `-Overwrite` 
 
 ### Phase 4：基准与调参
 
-`Benchmark-Image-Profile.ps1`（读同一份 `image-profiles.json`）→ 人像/风景/截图/透明 PNG/噪点照片样本 → 压缩率、耗时、峰值内存、变大数量 → 人眼并排评估 → 才允许改默认值。交付 `docs/IMAGE-QUALITY-BENCHMARK.md`。
+**已交付（2026-12-01）**：`Benchmark-Image-Profile.ps1` 读同一份 `image-profiles.json`，按 `Profile × TargetFormat × Quality × MaxLongEdge` 矩阵逐格跑真实流水线，量压缩率、整格耗时、逐文件耗时、vips 峰值内存（80 ms 采样）、FFmpeg PSNR/SSIM，输出 CSV + JSON + Markdown；`Test-Image-Benchmark.ps1`（14 项）把报告本身当成被测对象。首轮用三张 16MP 手机照片实测：Q85 默认 −75.2%、Q80 −79.9%、Q75 −82.9%；WebP Q82 体积只有 JPEG Q82 的 46%，但耗时 2.6 倍、峰值内存 3.3 倍，且文字/二维码肉眼发糊。结论与数据在 `docs/IMAGE-QUALITY-BENCHMARK.md`，人眼并排评估仍是改默认值前的最后一步。
 
 ### Phase 5：格式扩展（可选，独立 PR）
 

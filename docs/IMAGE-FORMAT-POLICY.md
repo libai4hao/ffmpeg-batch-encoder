@@ -44,10 +44,10 @@
 | GIF | `gifload` | 动画 `n-pages=5`、`loop=0`、`delay` 齐备 | 只接受静态帧 |
 | TIFF | `tiffload` | 多页 `n-pages=2` 可读 | 只接受单页 |
 | AVIF | `heifload` | 可读（自产自读通过；带 alpha 读到 4 band，`--compression av1` 写出） | Phase 5 已交付：只作为源，默认落 JPEG |
-| JPEG XL | `jxlload` | 存在 | Phase 5 |
+| JPEG XL | `jxlload` | **实测可读**：`jxlload` 注册，自产 `.jxl` 回读为 `640x480 uchar, 3 bands, srgb`；灰度、有损/无损都能读 | Phase 5 待做（读端无阻碍） |
 | PDF | `pdfload` | 存在（poppler） | Phase 5，首版拒绝 |
 | SVG | `svgload` | 存在（rsvg） | Phase 5，首版拒绝 |
-| RAW | `dcrawload` | 存在 | 不做 |
+| RAW | `dcrawload` | 注册且扩展名覆盖 3fr/ari/arw/cr2/cr3/dng/nef/orf/raf/rw2 等；**无真实相机文件，未验证能否解出像素** | 不做（要独立的色彩与输出策略） |
 | JP2K / OpenEXR / UltraHDR | 各自 loader | 存在 | 不做 |
 | ImageMagick 兜底 | `magickload` | 存在，`priority=-100`（最后兜底） | **不要依赖**：它是"任何扩展名都能被打开"的来源，会让格式白名单失效 |
 
@@ -62,7 +62,7 @@
 | TIFF | `tiffsave` | 可用（`--page-height` 可造多页） | 不写 |
 | AVIF | `heifsave` 到 `.avif` | **可用**（Q 50 self round-trip 通过） | Phase 5 |
 | HEIC | `heifsave` 到 `.heic` | **不可用：`heifsave: Unsupported compression`，exit=1**（`bin` 里只有 `libaom.dll`，没有 HEVC 编码器） | 不做 |
-| JXL | `jxlsave` | 可用 | Phase 5 |
+| JXL | `jxlsave` | **可用但带 alpha 写不出**：3 band / 1 band 正常（默认 `--Q`、`--Q 90`、`--lossless` 均通过），`--lossless` 回读与源**逐像素相同**（FFmpeg PSNR=∞）；**4 band 一律 `jxlsave: JxlEncoderSetBasicInfo error`，exit=1**（有损与无损都一样） | Phase 5 待做（写端只支持不透明图） |
 | PDF / SVG / RAW | 无 saver | — | 不做 |
 
 **HEIC 既不能读也不能写**——V3.13 复核推翻了早先"HEIC 只读"的结论：`bin` 里只有 `libaom.dll`，没有 HEVC 解码插件 `libde265`，用 libheif 官方 `examples/example.heic`（1280×854）实测：
@@ -199,6 +199,35 @@ APNG 的实测细节：源文件含 `acTL`（1 个）与 `fcTL`（5 个），`vi
 - 单图耗时**不受线程数影响**（该构建在本机没有可见的并行收益），线程数只抬高内存。
 - 吞吐只能靠**多进程**：`-MaxWorkers` 开进程扇出，每个子进程 `--vips-concurrency 1`（同时避免与视频批次抢满 CPU）。
 - 启动开销 28.6 ms/进程：单文件两段式（2–3 次调用）约 60–90 ms 固定成本，对上千张小图是可接受的；若将来批量化要压这部分，再考虑 libvips 的 batch 模式，首版不做。
+
+### 4.9 JXL 与 RAW 的实测边界（2026-12-01）
+
+Phase 5 剩这两种，动工前先把能测的都测了。命令全部在临时目录跑，样本现场合成。
+
+**JPEG XL：写端可用，但写不出 alpha。**
+
+```text
+vips jxlsave rgb.v a.jxl                  → OK，640x480 三通道，64 KB
+vips jxlsave rgb.v b.jxl --Q 90           → OK，115 KB
+vips jxlsave rgb.v c.jxl --lossless       → OK，245 KB
+vips copy b.jxl b.png                     → OK，jxlload 回读正常
+vips jxlsave rgba.v alpha.jxl --Q 90      → jxlsave: JxlEncoderSetBasicInfo error，exit=1
+vips jxlsave rgba.v alpha_ll.jxl --lossless → 同上，exit=1
+```
+
+- 无损档的回读与源**逐像素一致**（FFmpeg `psnr` 报 `average:inf`），这是它相对 JPEG 的核心价值。
+- 4 band（带 alpha）**有损与无损都写不出**，报 `JxlEncoderSetBasicInfo error`。也就是说把 JXL 加成输出格式时，带透明源必须走"PNG 或显式拒绝"两条路之一，不能声称"JXL 保 alpha"。读端能否读带 alpha 的 JXL 目前无法验证（造不出样本）。
+- 3 band 与 1 band（灰度）都能写；`--Q` 与 `--lossless` 都在，不存在"只有一种模式"的限制。
+
+**RAW：loader 在，样本没有，等于未验证。**
+
+```text
+vips -l dcrawload → 注册，覆盖 3fr/ari/arw/cap/cr2/cr3/crw/dcr/dng/erf/fff/iiq/k25/kdc/mrw/nef/nrw/orf/pef/raf/rw2/srw/x3f
+```
+
+- 本机没有任何相机 RAW 文件，也没有可用的合成手段（DNG 是带 TIFF 结构的容器，但丢一个假文件进去只会验证"报错是否合理"，不证明能解码）。
+- 即便能解码，RAW 也不是"换个 loader"的事：需要决定去马赛克后的位深（10/12/14/16）、色彩矩阵（相机原生 → sRGB/ProPhoto）、白平衡与曝光补偿由谁定、输出落 16-bit TIFF 还是 PNG。这些都会改变像素值，属于"必须显式给策略"的决策，和本工具"不替用户做隐性决策"的原则直接冲突。
+- 结论：RAW 不进入 Phase 5 的实现范围；需要时先外部转成 16-bit TIFF（本工具已支持作为输入）再压，这条路径现在就能跑。
 
 ---
 
