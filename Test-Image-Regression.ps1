@@ -173,32 +173,13 @@ function New-RgbaPng {
     }
 }
 
-# 本机 libvips 构建没有 bmpsave，这里手写 24 位 BMP：BMP 只是"明确不支持"的
-# 样本，能过魔数判定（'BM'）即可，像素内容无所谓。
-function New-BmpSample {
-    param([string]$Path, [int]$Width = 32, [int]$Height = 24)
-    $rowBytes = [int]([math]::Floor(($Width * 3 + 3) / 4) * 4)
-    $pixelBytes = $rowBytes * $Height
-    $size = 14 + 40 + $pixelBytes
-    $bytes = New-Object byte[] $size
-    $bytes[0] = 0x42; $bytes[1] = 0x4D
-    [BitConverter]::GetBytes([int]$size).CopyTo($bytes, 2)
-    [BitConverter]::GetBytes([int](14 + 40)).CopyTo($bytes, 10)
-    [BitConverter]::GetBytes([int]40).CopyTo($bytes, 14)
-    [BitConverter]::GetBytes([int]$Width).CopyTo($bytes, 18)
-    [BitConverter]::GetBytes([int]$Height).CopyTo($bytes, 22)
-    [BitConverter]::GetBytes([int16]1).CopyTo($bytes, 26)
-    [BitConverter]::GetBytes([int16]24).CopyTo($bytes, 28)
-    [BitConverter]::GetBytes([int]$pixelBytes).CopyTo($bytes, 34)
-    for ($y = 0; $y -lt $Height; $y++) {
-        for ($x = 0; $x -lt $Width; $x++) {
-            $offset = 54 + $rowBytes * $y + $x * 3
-            $value = [byte](($x * 7 + $y * 11) % 256)
-            $bytes[$offset] = $value
-            $bytes[$offset + 1] = $value
-            $bytes[$offset + 2] = $value
-        }
-    }
+# BMP 在 V3.13 起也是受支持的输入格式了，这里改用 PSD（只有魔数 '8BPS'，内容无所谓）
+# 作为"认识但不支持"的样本。
+function New-PsdSample {
+    param([string]$Path, [int]$Size = 256)
+    $bytes = New-Object byte[] $Size
+    $bytes[0] = 0x38; $bytes[1] = 0x42; $bytes[2] = 0x50; $bytes[3] = 0x53   # '8BPS'
+    $bytes[4] = 0; $bytes[5] = 1                                             # version 1
     [IO.File]::WriteAllBytes($Path, $bytes)
 }
 function New-TiffSample {
@@ -430,7 +411,7 @@ try {
         $src = Join-Path $dir "src"
         $out = Join-Path $dir "out"
         New-NoiseJpeg (Join-Path $src "ok.jpg") 800 600
-        New-BmpSample (Join-Path $src "scan.bmp")
+        New-PsdSample (Join-Path $src "scan.psd")
         New-RgbaPng (Join-Path $src "really.png") 400 300
         Copy-Item -LiteralPath (Join-Path $src "really.png") -Destination (Join-Path $src "fake.jpg")
 
@@ -438,15 +419,15 @@ try {
         $rows = Get-ReportRows $out
         Test-StatusSet "格式门禁" $rows @{
             "ok.jpg"     = "SUCCESS"
-            "scan.bmp"   = "SKIPPED_UNSUPPORTED_FORMAT"
+            "scan.psd"   = "SKIPPED_UNSUPPORTED_FORMAT"
             "fake.jpg"   = "SKIPPED_FORMAT_MISMATCH"
         }
         # 噪声 PNG 在 compression 6 下本来就可能压不小，这里只关心它被正常处理（没被 alpha/格式挡住）。
         $pngStatus = ($rows | Where-Object File -eq "really.png").Status
         $pngHandled = $pngStatus -in @("SUCCESS", "SKIPPED_NOT_SMALLER")
         Add-Result "格式门禁" "带 alpha 的 PNG 正常处理" "SUCCESS 或 SKIPPED_NOT_SMALLER" "$pngStatus" $(if ($pngHandled) { "PASS" } else { "FAIL" })
-        $bmpOutput = Test-Path -LiteralPath (Join-Path $out "scan.bmp")
-        Add-Result "格式门禁" "不支持的格式不落产物" "scan.bmp 无输出" $(if ($bmpOutput) { "存在输出" } else { "无输出" }) $(if (-not $bmpOutput) { "PASS" } else { "FAIL" })
+        $psdOutput = Test-Path -LiteralPath (Join-Path $out "scan.psd")
+        Add-Result "格式门禁" "不支持的格式不落产物" "scan.psd 无输出" $(if ($psdOutput) { "存在输出" } else { "无输出" }) $(if (-not $psdOutput) { "PASS" } else { "FAIL" })
         Add-Result "格式门禁" "退出码" "0（跳过不算失败）" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
     }
 
