@@ -17,6 +17,7 @@ param(
     [ValidateRange(0,51)][int]$CRF = 0,
     [ValidateSet("ultrafast","superfast","veryfast","faster","fast","medium","slow","slower","veryslow")][string]$Preset = "slow",
     [switch]$SkipExistingHEVC,
+    [switch]$ExcludeAmbiguousExtensions,
     [ValidateRange(1,32)][int]$X265Pools = 8,
     [ValidateRange(1,16)][int]$X265FrameThreads = 2,
     [ValidateSet("x265","amf-hevc")][string]$Encoder = "x265",
@@ -68,6 +69,7 @@ foreach ($job in $jobs) {
     if ($Overwrite) { $params.Overwrite = $true }
     if ($KeepFailedTemp) { $params.KeepFailedTemp = $true }
     if ($SkipExistingHEVC) { $params.SkipExistingHEVC = $true }
+    if ($ExcludeAmbiguousExtensions) { $params.ExcludeAmbiguousExtensions = $true }
     $params.ProgressRefreshSeconds = $ProgressRefreshSeconds
     $params.StallTimeoutSeconds = $StallTimeoutSeconds
     $params.VerifyTimeoutSeconds = $VerifyTimeoutSeconds

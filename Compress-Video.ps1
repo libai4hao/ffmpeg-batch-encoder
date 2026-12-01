@@ -18,6 +18,7 @@ param(
     [switch]$Overwrite,
     [switch]$KeepFailedTemp,
     [switch]$SkipExistingHEVC,
+    [switch]$ExcludeAmbiguousExtensions,
     [ValidateRange(0,2160)][int]$MaxHeight = 0,
     [ValidateRange(0,2160)][int]$MaxShortEdge = 0,
     [ValidateRange(1,32)][int]$X265Pools = 8,
@@ -49,6 +50,11 @@ $script:Profiles = @{
 # Bump when audio mapping/fallback decisions change; stored in the sidecar so future policy
 # changes invalidate only outputs built under the older policy.
 $script:AudioPolicyVersion = "v2-channel-graded"
+# .ts and .mts are also TypeScript source extensions, and .mpe is claimed by some editors as well.
+# They stay scannable by default so -Recursive over a media library never silent-drops real
+# recordings; -ExcludeAmbiguousExtensions turns exactly these three off when the input tree is a
+# code checkout (an explicitly named file is still processed, see Get-VideoFiles).
+$script:AmbiguousExtensions = @("ts","mts","mpe")
 # ffprobe is the only remaining native call without a watchdog by default: a spun-down USB disk,
 # a dying drive or a disconnected network share blocks the whole batch before the first log line.
 # 120 s is far above any normal local probe while still bounded; 0 restores the wait-forever behavior.
@@ -556,6 +562,7 @@ function Get-VideoNameInfo([string]$Name) {
             return [pscustomobject]@{
                 Base = $Name.Substring(0, $Name.Length - $ext.Length)
                 Extension = $ext.Substring(1).ToLowerInvariant()
+                Ambiguous = ($script:AmbiguousExtensions -contains $ext.Substring(1).ToLowerInvariant())
             }
         }
     }
@@ -569,6 +576,7 @@ function Get-VideoNameInfo([string]$Name) {
         return [pscustomobject]@{
             Base = $prefix.Substring(0, $prefix.Length - 1)
             Extension = $token.ToLowerInvariant()
+            Ambiguous = ($script:AmbiguousExtensions -contains $token.ToLowerInvariant())
         }
     }
     return $null
@@ -576,10 +584,22 @@ function Get-VideoNameInfo([string]$Name) {
 
 
 function Get-VideoFiles([string]$Path, [bool]$Recurse, [bool]$IsDirectory) {
+    # An explicitly named file is always processed: -ExcludeAmbiguousExtensions is a scanning
+    # filter for directory trees, not a veto on what the caller just pointed at.
     if (-not $IsDirectory) { return ,(Get-Item -LiteralPath $Path) }
-    $items = Get-ChildItem -LiteralPath $Path -File -Recurse:$Recurse |
-        Where-Object { $null -ne (Get-VideoNameInfo $_.Name) } |
-        Where-Object { -not (Is-UnderPath $_.FullName $script:OutputRoot) }
+    $items = New-Object System.Collections.Generic.List[object]
+    $ambiguous = New-Object System.Collections.Generic.List[object]
+    foreach ($item in (Get-ChildItem -LiteralPath $Path -File -Recurse:$Recurse)) {
+        $nameInfo = Get-VideoNameInfo $item.Name
+        if ($null -eq $nameInfo) { continue }
+        if ($ExcludeAmbiguousExtensions -and $nameInfo.Ambiguous) { $ambiguous.Add($item); continue }
+        if (Is-UnderPath $item.FullName $script:OutputRoot) { continue }
+        $items.Add($item)
+    }
+    if ($ambiguous.Count -gt 0) {
+        $sample = (@($ambiguous | Select-Object -First 10 | ForEach-Object { $_.FullName }) -join "；")
+        Write-Log "按 -ExcludeAmbiguousExtensions 跳过 $($ambiguous.Count) 个歧义扩展名文件（ts/mts/mpe，可能是 TypeScript 源码或 MPEG-TS）：$sample$(if ($ambiguous.Count -gt 10) { ' …' } else { '' })" "WARN" "ambiguous-extensions-excluded" @{ count=$ambiguous.Count; extensions="ts,mts,mpe"; sample=$sample }
+    }
     return $items
 }
 

@@ -1,5 +1,10 @@
 ﻿# Changelog
 
+## 未发布 — 扫描阶段的歧义扩展名开关（2026-12-01）
+
+- **新增 `-ExcludeAmbiguousExtensions`（switch，默认关闭）**：`.ts`、`.mts`、`.mpe` 同时是 TypeScript/文本扩展名，`-Recursive` 扫代码目录时这些文件会走到 ffprobe 并以 `FAILED` 收尾，把批次退出码拖到 1。开关打开后在扫描阶段直接排除这三个，并写一条 `ambiguous-extensions-excluded` WARN 事件（数量 + 前 10 个路径）。默认关闭是为了不静默丢掉真实录像（AVCHD 的 `.mts`），显式把单个文件传给 `-InputPath` 时不受开关影响。`Run-NightBatch.ps1` 同步透传。
+- 实现位置：`$script:AmbiguousExtensions`（单一真值）+ `Get-VideoNameInfo` 返回 `Ambiguous` 标记 + `Get-VideoFiles` 过滤。实测：320×180 样片配 `app.ts`/`mod.mts`/`notes.mpe` 三个文本文件，默认 4 个文件全部进入处理、3 个 `FAILED`、exit 1；加开关后只处理 `clip.mp4`、exit 0；显式指定 `app.ts` 仍按显式意图处理。`Test-Filename-Punctuation.ps1` 11/11 通过（该回归本来就覆盖 `.mts`）。
+
 ## V3.14.0 — Phase 4 基准脚本、真机照片实测与 JXL/RAW 探测（2026-12-01，视频代码无变更）
 
 - **新增 `Benchmark-Image-Profile.ps1`（Phase 4 交付）**：把"换参数值不值"从手工跑批固化成一条命令。按 `Profile × TargetFormat × Quality × MaxLongEdge` 矩阵逐格调用真实 `Compress-Image.ps1`（格式推导、alpha 守卫、不变大不发布、完整解码验证全部生效），读回流水线自己的 CSV，再用 FFmpeg `psnr`/`ssim` 算画质（尺寸不同时先 lanczos 缩到产物尺寸），同时每 80 ms 采样 `vips.exe` 工作集取峰值。输出 CSV（逐格）+ JSON（汇总）+ Markdown（可直接贴文档）。矩阵维度接受 `-Quality 75,85` 与 `-Quality 75 85` 两种写法——pwsh `-File` 会把 "75,85" 解析成整数 7585，必须自己拆。默认跑完删掉 `run-*` 产物只留报告。踩到两个 PowerShell 坑：局部 `$rows` 会覆盖 `$script:Rows`（大小写不敏感，报 "Collection was of a fixed size"）；`[ordered]@{}` 里不能直接塞 `if` 表达式或 `List[T]`（报 "Argument types do not match"），要先算成变量 / `.ToArray()`。

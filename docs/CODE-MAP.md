@@ -149,6 +149,7 @@ V3.10 新增/常用事件：`probe-timeout`（ffprobe 超时，本文件 `FAILED
 | `-MaxHeight` | `ValidateRange(0,2160)`，且只允许 0/720/1080/1440/2160 | 分辨率决策 | 是（`maxHeight`） | 是 |
 | `-MaxShortEdge` | 同上；与 `-MaxHeight` 互斥 | 分辨率决策 | 是（`maxShortEdge`） | 是 |
 | `-SkipExistingHEVC` | switch | 分辨率决策之后 | 否 | 否 |
+| `-ExcludeAmbiguousExtensions` | switch，默认关 | 扫描（`Get-VideoFiles`）：排除 ts/mts/mpe；显式单文件不走该过滤 | 否 | 事件 `ambiguous-extensions-excluded` |
 | `-X265Pools` / `-X265FrameThreads` | `ValidateRange(1,32)` / `(1,16)` | `-x265-params`，并入 `encoderParamHash` | 是 | 是 |
 | `-ProgressRefreshSeconds` | `ValidateRange(1,60)` | 进度刷新；同时决定看门狗下限 | 否 | 否 |
 | `-StallTimeoutSeconds` | `ValidateRange(0,86400)`，须为 0 或 ≥3×`ProgressRefreshSeconds` | `Invoke-FfmpegWithProgress` 内的看门狗判定 | 否 | summary + `batch-start` |
