@@ -6,6 +6,7 @@
 - **`Benchmark-Image-Profile.ps1` 新增 `-AlphaBackground` 并透传**：流水线在 `-TargetFormat JPEG` 下强制要求显式底色，基准脚本原先不传，导致所有 JPEG 格必然 0 张 / exit 1（首轮报告因此只有 Source/WebP 格）。现在 `-AlphaBackground "255 255 255"` 可让 JPEG 格正常测。
 - **`Benchmark-Image-Profile.ps1` 明确"一次只测一个输入根"**：子进程用 `pwsh -File` 启动，`-File` 不做参数解析，多值数组参数只吃第一个值，其余会被当成位置参数硬绑到后面的参数（实测绑到 `-MaxLongEdge` 抛类型转换）；拼成逗号串也不行（`-File` 不拆逗号，整个串被当成一个不存在的路径）。现在传多个根时只测第一个并给 WARN。要测多个根就分开调用，或合并到同一父目录配 `-Recursive`。
 - 回归：`Test-Image-Benchmark.ps1` 14/14 通过。
+- **新增 `docs/USAGE.md`（使用文档）**：面向使用者的操作手册——环境门禁（含"vips 不在 PATH 时 `-VipsPath` 连 `-WhatIf` 都要给"、用 `VIPS_HOME` 一次配好）、视频干跑与分辨率选型、夜间批次配置优先级、图片按内容选 Profile/格式的指引表、结果查看与 `Search-Logs` 常用查询、状态含义表（哪些要动手）、中断与续跑、退出码与计划任务、排错速查表、改默认值的正确姿势、交付前验收清单。所有示例命令均在本机实跑核对过（`-WhatIf` 输出 `PLANNED`、检索命中、基准脚本参数）。README 目录已加索引。
 
 ## 未发布 — 图片侧待办复核：WebP 并发内存系数（2026-12-01）
 
