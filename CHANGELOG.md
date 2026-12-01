@@ -1,5 +1,11 @@
 ﻿# Changelog
 
+## 未发布 — 图片侧待办复核：WebP 并发内存系数（2026-12-01）
+
+- **推翻「WebP 并发内存被低估约 2 倍」的结论**：原判断是从"WebP 单进程 145.6 MB vs JPEG 43.5 MB"的编码器占用比推出来的，没有和估算公式本身对比。用同一张 15.9 MP 手机照片直接采样 `vips.exe` 工作集复核，`Get-EffectiveWorkerCount` 的"8 × 像素字节 + 96 MB"口径对两种格式都偏保守 2.3–7.9 倍：1 MP JPEG 15 MB / 1 MP WebP 52 MB / 15.9 MP WebP 136 MB（估算分别 118、118、460 MB）；15.9 MP WebP 4 并发合计峰值 414 MB（估算 1842 MB），且合计仅单进程的 3 倍，说明 worker 之间有共享页、不线性叠加。"96 MB 固定开销"对 WebP 也够（1 MP 实测 52 MB 在 96 MB 之内）。**结论：不加 per-worker 系数、不改公式**；WebP 的真实代价是耗时（约 2.6 倍）和文字边缘发糊，不是内存。
+- 文档同步：README 的并发内存条目改写为实测表 + 结论；`docs/IMAGE-QUALITY-BENCHMARK.md` 结论 6 修正 WebP 峰值为 136 MB，删掉该条待办，新增「复核记录」小节（含可复现的测量方法与 `pwsh -File` 传 `-AlphaBackground` 会被重新分词这个坑）。
+- 顺带说明：`-MaxWorkers 4` 跑 WebP 时未触发 `workers-memory-capped`（本机 32 GB、空闲 4.3 GB，allowed=4），请求 8 会被削到 4 并写 WARN，行为符合预期。
+
 ## 未发布 — 扫描阶段的歧义扩展名开关（2026-12-01）
 
 - **新增 `-ExcludeAmbiguousExtensions`（switch，默认关闭）**：`.ts`、`.mts`、`.mpe` 同时是 TypeScript/文本扩展名，`-Recursive` 扫代码目录时这些文件会走到 ffprobe 并以 `FAILED` 收尾，把批次退出码拖到 1。开关打开后在扫描阶段直接排除这三个，并写一条 `ambiguous-extensions-excluded` WARN 事件（数量 + 前 10 个路径）。默认关闭是为了不静默丢掉真实录像（AVCHD 的 `.mts`），显式把单个文件传给 `-InputPath` 时不受开关影响。`Run-NightBatch.ps1` 同步透传。
