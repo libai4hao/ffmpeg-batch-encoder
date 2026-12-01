@@ -14,6 +14,9 @@
 - **P2 结果对象 + 任务配置化**：`Compress-Video.ps1` 正常结束 `return` 一个 `kind="batch-summary"` 的对象（含 `success`/`failed`/`skipped`/`aborted`/`exitCode`/日志路径），`$global:FFmpegBatchExitCode` 照旧写；`Run-NightBatch.ps1` 改为读 `night-batch.json`（`-ConfigPath`，示例见 `night-batch.example.json`），支持任意任务子集与逐任务 `output`，三个 `-XxxInput` 参数保留为回退路径（显式参数优先于默认配置文件，避免旧快捷方式被静默改变）。
 - **P3 小项**：`MaxHeight`/`MaxShortEdge` 在 `Compress-Video.ps1`、`Run-NightBatch.ps1`、`Benchmark-Profile.ps1` 统一改为 `[ValidateSet(0,720,1080,1440,2160)]`，删掉三处手写 `-notin` 校验；清单版本字面量集中到 `$script:ManifestSchemaVersion`（4 处）；编码进程与 ffprobe/验证进程启动后设 `BelowNormal` 优先级；11 处裸 `catch {}` 收敛为 `Write-SwallowedException`（DEBUG 事件 `swallowed-exception`，自身不会抛），仅启动阶段设置控制台编码那处保留（那时 `Write-Log` 还未定义）。
 - 回归：`Test-Regression.ps1` 14/14、`Test-Media-Contract.ps1` 27 PASS/1 WARN（唯一 WARN 仍是历史状态 `SKIPPED_HDR_OR_10BIT`）、`Test-Filename-Punctuation.ps1` 11/11、`Test-Audio-Subtitles-Rotation.ps1` 5/5、`Test-Profile-Consistency.ps1`、`Test-Stall-Watchdog.ps1`、`Test-Verify-Timeout.ps1`、`Test-Probe-Timeout.ps1`、`Test-Benchmark-Stall.ps1` 全部通过。
+- **重构：`Invoke-One` 拆出四个函数**（806 行 → 约 300 行）。`New-FfmpegArgs`（参数装配 + 色彩标签丢弃判定）、`Test-ExistingOutput`（续跑四态 + 可复用指标）、`Test-OutputMatchesPlan`（结构校验 + 全解码验证）、`Publish-Output`（源未变复查 → 删旧清单 → 替换/移动）。都是纯搬移，行为不变，回归 14/14 保持通过。调用方用 `Set-Variable` 回填原有 22 个指标变量，避免同时改上百处引用。
+- **新增 `-Plan` 干跑**：扫描、续跑判定、探测、门禁全部照跑，到分辨率决策后早返回：每个文件记 `Status = PLANNED`（`skipReason` 为 `ENCODE_WITH_SCALE` / `ENCODE_AS_IS`），写 `plan-decision` 事件（输出尺寸、类别、缩放表达式、音轨/字幕数），不启动 ffmpeg、不建 `.partial`、不写清单。`PLANNED` 计入 `skipped` 不计失败，退出码 0，summary 带 `plan: true`；`Search-Logs.ps1` 两侧状态集与契约测试的状态字面量正则同步（图片侧本来就有 `PLANNED` 预检状态，这次一并登记）。实测：6 秒 720p 样片 `-MaxHeight 720 -Plan`，输出目录 0 文件、CSV 一行 `PLANNED`、exit 0。
+- 说明：报告里第 5 个待拆函数 `Get-EncodePlan` 未抽。`-Plan` 现在直接复用 `Invoke-One` 里已经算好的决策变量早返回，不再需要独立入口；真抽出它会连带 6 个早退出口和那 22 个指标快照一起搬，收益低、风险高，等做状态文件/TUI 时再按那时的产出契约拆。
 
 ## V3.14.0 — Phase 4 基准脚本、真机照片实测与 JXL/RAW 探测（2026-12-01，视频代码无变更）
 

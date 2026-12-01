@@ -117,7 +117,7 @@ function Get-StatusLiterals([string]$Path) {
     $ast = Get-Ast $Path
     $values = New-Object System.Collections.Generic.List[string]
     foreach ($node in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true)) {
-        if ($node.Value -cmatch '^(SUCCESS|FAILED|ABORTED|SKIPPED_[A-Z0-9_]+)$') { $values.Add($node.Value) }
+        if ($node.Value -cmatch '^(SUCCESS|FAILED|ABORTED|PLANNED|SKIPPED_[A-Z0-9_]+)$') { $values.Add($node.Value) }
     }
     return $values.ToArray() | Select-Object -Unique
 }

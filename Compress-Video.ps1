@@ -18,6 +18,9 @@ param(
     [switch]$Overwrite,
     [switch]$KeepFailedTemp,
     [switch]$SkipExistingHEVC,
+    # Dry run: decide skip/scale/encode per file and report it, without starting ffmpeg or writing
+    # anything. Rows are Status=PLANNED, counted as skipped, exit code stays 0.
+    [switch]$Plan,
     [switch]$ExcludeAmbiguousExtensions,
     [ValidateSet(0,720,1080,1440,2160)][int]$MaxHeight = 0,
     [ValidateSet(0,720,1080,1440,2160)][int]$MaxShortEdge = 0,
@@ -1486,6 +1489,15 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             # 1440x1080 SAR 4:3 source whose display aspect is 16:9. Explicit dimensions avoid it.
             $scaleFilter = "scale=w=${outputWidth}:h=${outputHeight}:flags=lanczos,setsar=1"
         }
+        if ($Plan) {
+            # Dry run (-Plan): every decision up to this point is exactly what a real run would make
+            # (skips already returned above), so reporting here is enough — no temp file, no encode.
+            $status = "PLANNED"
+            $skipReason = if ($needScale) { "ENCODE_WITH_SCALE" } else { "ENCODE_AS_IS" }
+            $planAction = if ($needScale) { "缩放后编码" } else { "原尺寸编码" }
+            Write-Log ("干跑（-Plan）：{0} | {1} -> {2} | {3}x{4}（{5}）-> {6}x{7}（{8}）| {9} | CRF={10} Preset={11}" -f $File.FullName,$base,$dest,$width,$height,$resolutionClass,$outputWidth,$outputHeight,$outputResolutionClass,$planAction,$CRF,$Preset) "INFO" "plan-decision" @{ source=$File.FullName; output=$dest; status=$status; resolutionClass=$resolutionClass; outputResolutionClass=$outputResolutionClass; outputWidth=$outputWidth; outputHeight=$outputHeight; needScale=[bool]$needScale; scaleFilter=$(if ($needScale) { $scaleFilter } else { "" }); bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceCodec=$sourceCodec; audioCount=$audioCount; subtitleCount=$subtitleCount; crf=$CRF; preset=$Preset; encoder=$Encoder }
+            return
+        }
         # Fail fast before a potentially multi-hour encode when the output volume cannot hold the
         # result: CRF output can legitimately exceed the source size (see larger-than-source
         # warning) and +faststart rewrites the file again. Require at least the source size free.
@@ -1713,9 +1725,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         Save-Report
         if ($status -eq "ABORTED") {
             Write-Log "文件处理被中断（未提交输出）：$($File.FullName)" "WARN" "file-aborted" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; reason="interrupted" }
-        } elseif ($status -ne "SUCCESS" -and $status -notlike "SKIPPED*") {
+        } elseif ($status -ne "SUCCESS" -and $status -notlike "SKIPPED*" -and $status -ne "PLANNED") {
             Write-Log "文件结束状态：$status | $($File.FullName)" "ERROR" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; error=$errorText }
-        } elseif ($status -like "SKIPPED*") {
+        } elseif ($status -like "SKIPPED*" -or $status -eq "PLANNED") {
             Write-Log "文件结束状态：$status | $($File.FullName)" "INFO" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; reason=$skipReason }
         } else {
             Write-Log "文件处理完成：$($File.FullName)" "INFO" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total }
@@ -1765,7 +1777,7 @@ try {
     Save-Report
     $success = @($script:Rows | Where-Object Status -eq "SUCCESS").Count
     $failed = @($script:Rows | Where-Object { $_.Status -in @("FAILED","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
-    $skipped = @($script:Rows | Where-Object { $_.Status -like "SKIPPED*" -and $_.Status -notin @("SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
+    $skipped = @($script:Rows | Where-Object { ($_.Status -like "SKIPPED*" -or $_.Status -eq "PLANNED") -and $_.Status -notin @("SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
     $successfulRows = @($script:Rows | Where-Object Status -eq "SUCCESS")
     $verifiedRows = @($script:Rows | Where-Object { $_.Status -in @("SUCCESS","SKIPPED_EXISTS") })
     $sourceBytesAll = [double](Get-SafeSum -Items @($script:Rows.ToArray()) -Property "SourceBytes")
@@ -1800,6 +1812,7 @@ try {
         finishedAt = (Get-Date).ToString("o")
         elapsedSeconds = [math]::Round($batchElapsed.TotalSeconds,2)
         aborted = $false
+        plan = [bool]$Plan
         input = $resolvedInput
         output = $script:OutputRoot
         profile = $Profile
@@ -1911,6 +1924,7 @@ return [pscustomobject]@{
     failed = $failed
     skipped = $skipped
     aborted = $false
+    plan = [bool]$Plan
     exitCode = $global:FFmpegBatchExitCode
     summaryFile = $script:SummaryFile
     report = $script:CsvFile

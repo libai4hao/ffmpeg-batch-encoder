@@ -272,6 +272,16 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 按 Ctrl+C 中断时，当前文件记为 `ABORTED`（不是 `FAILED`）、它的 `.partial` 临时文件会被删除、`summary-*.json` 仍会以 `aborted: true` 落盘并带上已处理行数；`ABORTED` 和 `SKIPPED_NOT_MEDIA` 都不计入"失败/需处理"。`-KeepFailedTemp` 只对真正的失败保留临时文件。
 
+### 干跑：先看清会做什么（`-Plan`）
+
+不确定一批素材会不会被缩放、会不会被跳过，先跑 `-Plan`。它走完扫描、续跑判定、探测和全部门禁，对每个文件只输出决策，不启动 ffmpeg、不写任何产物：
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos\Mixed" -OutputPath "D:\Encoded\Mixed-1080p" -Profile movie -MaxHeight 1080 -Recursive -Plan
+```
+
+每个文件记一行 `Status = PLANNED`，`SkipReason` 是 `ENCODE_WITH_SCALE` / `ENCODE_AS_IS`，事件流里有 `plan-decision`（含输出尺寸、分辨率类别、缩放表达式、音轨/字幕数）；原本就会跳过的文件（`SKIPPED_EXISTS`、HDR 等）照旧给真实状态。`PLANNED` 计入 `skipped`、不计入失败，退出码保持 0，summary 里 `plan: true`。可以把它当成"这批要跑多久/会不会改分辨率"的预演，也是启动向导里预览那一步的现成接口。
+
 ### 自定义 CRF / preset
 
 ```powershell
@@ -454,7 +464,7 @@ D:\Encoded\Movies\
 - `-MediaType all/video/image`：按文件名里的 `-image-` 标记分流两条流水线（`events-image-*`、`report-image-*`、`batch-image-*` 归图片，其余归视频）。选具体类型时 `-Status` 与 `-Profile` 的可选值也收窄到那一条流水线
 - `-Profile`：视频 `live/movie/mmd`，图片 `photo/graphics`（`-MediaType all` 时四值都可用）
 - `-ResolutionClass`：SD_BELOW_720P / HD_720P_CLASS / FHD_1080P_CLASS / QHD_1440P_CLASS / UHD_4K_PLUS_CLASS；Report 读取 CSV 的 `ResolutionClass` 列，Event 读取 JSONL 的 `resolutionClass`，旧日志没有该字段时匹配不到（图片侧没有分辨率分档，这一项对图片记录恒不命中）
-- `-Status`：视频侧 SUCCESS、FAILED、ABORTED、SKIPPED_EXISTS、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING、SKIPPED_HDR、SKIPPED_AMBIGUOUS_BT2020、SKIPPED_UNSUPPORTED_FORMAT、SKIPPED_AMF_10BIT、SKIPPED_INTERLACED、SKIPPED_EXISTING_HEVC、SKIPPED_LOCKED、SKIPPED_NOT_MEDIA（旧日志的 SKIPPED_HDR_OR_10BIT 仍可检索）；图片侧在此之外还有 SKIPPED_ANIMATED_OR_MULTIPAGE、SKIPPED_FORMAT_MISMATCH、SKIPPED_POLICY_PASSTHROUGH、SKIPPED_NOT_SMALLER
+- `-Status`：视频侧 SUCCESS、FAILED、ABORTED、PLANNED、SKIPPED_EXISTS、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING、SKIPPED_HDR、SKIPPED_AMBIGUOUS_BT2020、SKIPPED_UNSUPPORTED_FORMAT、SKIPPED_AMF_10BIT、SKIPPED_INTERLACED、SKIPPED_EXISTING_HEVC、SKIPPED_LOCKED、SKIPPED_NOT_MEDIA（旧日志的 SKIPPED_HDR_OR_10BIT 仍可检索）；图片侧在此之外还有 SKIPPED_ANIMATED_OR_MULTIPAGE、SKIPPED_FORMAT_MISMATCH、SKIPPED_POLICY_PASSTHROUGH、SKIPPED_NOT_SMALLER（PLANNED 两侧都有）
 - `-RecordType`：Event（JSONL 事件）、Report（CSV 逐文件报告）、TextLog（无 JSONL 的旧主日志）、FFmpegDiagnostic、VipsDiagnostic（libvips 每文件日志，随 `-IncludeFFmpegLogs` 一起扫）、MalformedEvent
 
 `-FailuresOnly` 与两条流水线的“失败/需处理”口径一致：FAILED、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING 都会命中。JSONL 事件和 CSV 文件报告会以不同 `RecordType` 展示；旧版本没有 JSONL 的批次会回退检索旧 `.log`。图片 CSV 与视频 CSV 的列不同，`Search-Logs.ps1` 按文件名分流后用各自的模板拼 `Details`（视频是 codec/码率/速度，图片是目标格式/尺寸/验证等级）。

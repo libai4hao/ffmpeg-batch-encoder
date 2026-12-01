@@ -1,6 +1,6 @@
 ﻿# 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.11.0**（视频侧代码未变，行号同 V3.10.1），`Compress-Video.ps1` 共 1595 行。改代码后行号会漂移，定位时以函数名和注释标记为准，不要直接跳行。
+行号基准：**V3.11.0**（视频侧代码未变，行号同 V3.10.1），`Compress-Video.ps1` 共 1933 行。改代码后行号会漂移，定位时以函数名和注释标记为准，不要直接跳行。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
@@ -9,7 +9,7 @@
 ## 1. 仓库结构与调用关系
 
 ```
-Compress-Video.ps1        主脚本：一个文件 = 一条流水线（1595 行，唯一有编码逻辑的地方）
+Compress-Video.ps1        主脚本：一个文件 = 一条流水线（1933 行，唯一有编码逻辑的地方）
 Run-NightBatch.ps1        批次编排：读 night-batch.json（或三个 -XxxInput 参数）串行调用主脚本
 Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比速度/体积，不改归档产物
 Search-Logs.ps1           日志查询：读 JSONL 事件与 CSV，按状态/事件名/文件过滤
@@ -46,7 +46,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 
 ## 2. `Compress-Video.ps1` 分区表
 
-全文件当前 1615 行。下表**不写行号**：脚本每次改动都会整体移位（V3.14 之后加一个开关就漂了 20 行），用「起始锚点」列的原文去搜比记数字可靠；§3 的步骤号同理。
+全文件当前 1933 行。下表**不写行号**：脚本每次改动都会整体移位（V3.14 之后加一个开关就漂了 20 行），用「起始锚点」列的原文去搜比记数字可靠；§3 的步骤号同理。
 
 | 区块 | 起始锚点（搜这段原文） | 作用 |
 |---|---|---|
@@ -56,6 +56,10 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 | 记账 | `function Write-Log` | `Write-Log`（JSONL 事件）、`Write-SwallowedException`（把 `catch {}` 里的清理失败记成 DEBUG，自身不会抛）、`Save-Report`（CSV，UTF-8 BOM，原子写） |
 | 电源 | `function Enter-KeepAwake` | `Enter-KeepAwake`/`Exit-KeepAwake`：P/Invoke `SetThreadExecutionState(ES_CONTINUOUS\|ES_SYSTEM_REQUIRED)`，批次结束或中断时恢复 |
 | 格式化 | `function Format-Clock` | `Format-Clock`、`Quote-WindowsArgument`（含空格/引号参数的 Windows 规则） |
+| 参数装配 | `function New-FfmpegArgs` | `New-FfmpegArgs`：流映射、音轨/字幕代号策略、色彩标签（transfer 不可表示时丢弃）、x265/AMF 参数 → 返回参数表 + `transferTagDropped` + `sourceColorRange`；不调用 ffmpeg |
+| 续跑判定 | `function Test-ExistingOutput` | `Test-ExistingOutput`：既有输出四态 + 可复用指标（清单里的几何/体积/验证等级），返回 `Status`/`SkipReason`/`Metrics` |
+| 输出校验 | `function Test-OutputMatchesPlan` | `Test-OutputMatchesPlan`：结构比对 + 全解码验证，不符即抛；返回输出探测结果 |
+| 发布 | `function Publish-Output` | `Publish-Output`：发布前复查源未变 → 删旧清单 → `Replace`/`Move` → 返回发布后体积 |
 | 编码执行 | `function Invoke-FfmpegWithProgress` | `Invoke-FfmpegWithProgress`：异步读 `-progress`、看门狗（`Kill($true)` 终止进程树）、ETA、Ctrl+C |
 | 通用进程 | `function Invoke-LoggedNative` | `Invoke-LoggedNative`：`ProcessStartInfo` 捕获双流、`-TimeoutSeconds`、`TimedOut` 标记 |
 | 探测与指纹 | `function Get-Probe` | `Get-Probe`（带探测超时）、`Get-ObjectField`、SHA256、`Get-EncoderParamSignature`、尺寸/字节格式化、AAC 回退码率 |
@@ -111,7 +115,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 
 V3.10 新增/常用事件：`probe-timeout`（ffprobe 超时，本文件 `FAILED`）、`output-path-collision`（一对源文件映射到同一输出）、`resume-geometry-probe-failed`（旧清单缺几何字段且重新探测失败，回落编码尺寸并告警）、`ambiguous-extensions-excluded`（开了 `-ExcludeAmbiguousExtensions`，扫描阶段跳过了 ts/mts/mpe，payload 带 `count` 与前 10 个 `sample`）、`file-success`/`file-skip` 的 `validationLevel` 字段。Benchmark 侧有 `benchmark-stalled`（定义在 `Benchmark-Profile.ps1`，日志同样写在 `_logs/`）。
 
-V3.15 新增：`keep-awake-on` / `keep-awake-off`（防休眠请求与恢复）、`keep-awake-failed`（系统拒绝，批次仍会跑但可能被空闲睡眠挂起）、`file-skip-not-media`（ffprobe 判定不是媒体，`SKIPPED_NOT_MEDIA`）、`file-aborted`（Ctrl+C 中断本文件）、`batch-aborted`（批次被中断，补写的 summary 带 `aborted: true`）、`swallowed-exception`（原先裸 `catch {}` 吞掉的清理异常，DEBUG 级，payload 带 `context` / `error`）。
+V3.15 新增：`keep-awake-on` / `keep-awake-off`（防休眠请求与恢复）、`keep-awake-failed`（系统拒绝，批次仍会跑但可能被空闲睡眠挂起）、`file-skip-not-media`（ffprobe 判定不是媒体，`SKIPPED_NOT_MEDIA`）、`file-aborted`（Ctrl+C 中断本文件）、`batch-aborted`（批次被中断，补写的 summary 带 `aborted: true`）、`swallowed-exception`（原先裸 `catch {}` 吞掉的清理异常，DEBUG 级，payload 带 `context` / `error`）、`plan-decision`（`-Plan` 干跑的单文件决策：输出尺寸、类别、缩放表达式、音轨/字幕数）。
 
 ## 5. 状态与跳过原因
 
@@ -135,6 +139,7 @@ V3.15 新增：`keep-awake-on` / `keep-awake-off`（防休眠请求与恢复）�
 | `SKIPPED_INTERLACED` | `INTERLACED_SOURCE: field_order=…` | 步 8 | 隔行源 |
 | `SKIPPED_EXISTING_HEVC` | `SOURCE_ALREADY_HEVC_NO_SCALE` | 步 9 | V3.9：已是 HEVC 且无需缩放 |
 | `SKIPPED_NOT_MEDIA` | `not-media` | 步 4 | 扩展名像视频但 ffprobe 判定不是媒体；跳过不计失败 |
+| `PLANNED` | `ENCODE_WITH_SCALE` / `ENCODE_AS_IS` | 步 9 之后 | `-Plan` 干跑：只出决策不编码；计入 skipped，不计失败 |
 | `ABORTED` | `interrupted` | finally | Ctrl+C 中断本文件：未提交输出、临时文件已删；不是编码失败 |
 | `FAILED` | — | 任意步 | 任何异常；`Error` 列给原因 |
 
@@ -156,6 +161,7 @@ V3.15 新增：`keep-awake-on` / `keep-awake-off`（防休眠请求与恢复）�
 | `-MaxHeight` | `[ValidateSet(0,720,1080,1440,2160)]`（绑定期即拒绝其他值） | 分辨率决策 | 是（`maxHeight`） | 是 |
 | `-MaxShortEdge` | 同上；与 `-MaxHeight` 互斥（互相冲突时抛错） | 分辨率决策 | 是（`maxShortEdge`） | 是 |
 | `-SkipExistingHEVC` | switch | 分辨率决策之后 | 否 | 否 |
+| `-Plan` | switch | 分辨率决策之后、磁盘预检之前：打印决策并 `return`，不建临时文件、不调 ffmpeg | 否 | 否（summary `plan`、事件 `plan-decision`） |
 | `-ExcludeAmbiguousExtensions` | switch，默认关 | 扫描（`Get-VideoFiles`）：排除 ts/mts/mpe；显式单文件不走该过滤 | 否 | 事件 `ambiguous-extensions-excluded` |
 | `-X265Pools` / `-X265FrameThreads` | `ValidateRange(1,32)` / `(1,16)` | `-x265-params`，并入 `encoderParamHash` | 是 | 是 |
 | `-ProgressRefreshSeconds` | `ValidateRange(1,60)` | 进度刷新；同时决定看门狗下限 | 否 | 否 |
