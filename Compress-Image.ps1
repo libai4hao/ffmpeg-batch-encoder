@@ -1461,6 +1461,11 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             Write-Log "跳过（未变小）：$($item.RelativePath) $(Format-ByteSize $sourceLengthBefore) -> $(Format-ByteSize $outputLength)" "WARN" "file-skipped-not-smaller" @{ source=$item.File.FullName; sourceBytes=$sourceLengthBefore; outputBytes=$outputLength }
             return $row
         }
+        if ($row.LargerThanSource) {
+            # 显式换格式时比源大是允许的（例如 16MP JPEG 转 PNG 会到 3-4 倍），但必须有可检索的事件，
+            # 否则一批"转 PNG"能把归档目录撑大几倍而只有 CSV 里一个布尔列能看出来。
+            Write-Log "产物比源大：$($item.RelativePath) $(Format-ByteSize $sourceLengthBefore) -> $(Format-ByteSize $outputLength)（显式格式转换，已发布）" "WARN" "file-output-larger-than-source" @{ source=$item.File.FullName; sourceBytes=$sourceLengthBefore; outputBytes=$outputLength }
+        }
 
         # 源在编码期间被改动 → 不发布（长度/mtime 先查，便宜；内容哈希已在清单里）
         $item.File.Refresh()

@@ -264,6 +264,17 @@ function Get-Row {
     return ($Rows | Where-Object File -eq $Name | Select-Object -First 1)
 }
 
+function Get-EventNames {
+    # 读该输出根最新一次批次的事件流，返回事件名列表（用于断言"可检索的 warn 事件"确实写出）。
+    param([string]$OutDir)
+    $logDir = Join-Path $OutDir "_logs"
+    if (-not (Test-Path -LiteralPath $logDir)) { return @() }
+    $file = Get-ChildItem -LiteralPath $logDir -Filter "events-image-*.jsonl" -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime | Select-Object -Last 1
+    if (-not $file) { return @() }
+    return @(Get-Content -LiteralPath $file.FullName -Encoding UTF8 | Where-Object { $_.Trim() } | ForEach-Object { ($_ | ConvertFrom-Json).event })
+}
+
 # ---------------------------------------------------------------------------
 # 环境准备
 # ---------------------------------------------------------------------------
@@ -319,6 +330,11 @@ try {
             # Q60 的 AVIF 转 Q85 JPEG 通常会变大，报表必须如实记 LargerThanSource 而不是沉默
             $larger = if ($row) { [string]$row.LargerThanSource } else { "(无记录)" }
             Add-Result "AVIF 默认落 JPEG" "变大如实记录" "LargerThanSource=True" $larger $(if ($larger -eq "True") { "PASS" } else { "FAIL" })
+
+            # 只有 CSV 里的布尔列不够：事件流里必须有可检索的 WARN，否则"转 PNG 把归档撑大几倍"没人会去看列
+            $events = @(Get-EventNames $out)
+            $largerEvents = @($events | Where-Object { $_ -eq "file-output-larger-than-source" }).Count
+            Add-Result "AVIF 默认落 JPEG" "变大事件可检索" "file-output-larger-than-source 出现 1 次" "$largerEvents 次" $(if ($largerEvents -eq 1) { "PASS" } else { "FAIL" })
             Add-Result "AVIF 默认落 JPEG" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
         }
     }

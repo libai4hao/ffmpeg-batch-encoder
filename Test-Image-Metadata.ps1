@@ -136,6 +136,14 @@ function Remove-TempFile([string]$Path) {
     if (Test-Path -LiteralPath $windowsPath) { Remove-Item -LiteralPath $windowsPath -Force }
 }
 
+function Get-FieldValue {
+    # vipsheader -a 的字符串字段带注解：HUAWEI (HUAWEI, ASCII, 7 components, 7 bytes)。
+    # 断言比的是值本身，取第一个 " (" 之前的部分。
+    param([hashtable]$Fields, [string]$Key)
+    if (-not $Fields.ContainsKey($Key)) { return $null }
+    return (($Fields[$Key] -split " \(")[0]).Trim()
+}
+
 function Get-HeaderFields {
     # vipsheader -a 的 "key: value" 行解析成哈希表；只取用得到的几个字段。
     param([string]$Path)
@@ -164,14 +172,52 @@ function New-RgbBase {
 }
 
 function Add-ExifOrientation {
-    # 往 JPEG 的 SOI 之后插一个 APP1/Exif 段，只带 IFD0 一项 Orientation。
-    # 手工构造的原因：libvips 命令行没有"写 EXIF 方向"的入口，而这一段恰好是 autorot 的输入。
-    param([string]$SourcePath, [string]$TargetPath, [int]$Orientation = 6)
+    # 往 JPEG 的 SOI 之后插一个 APP1/Exif 段，只带 IFD0（Orientation，可选相机标签）。
+    # 手工构造的原因：libvips 命令行没有"写 EXIF"的入口，而这一段恰好是 autorot 的输入。
+    # -WithCameraTags 额外写 Make/Model/DateTime，用来验证"重编码不丢相机元数据"
+    # （2026-12-01 用三张真机手机照片实测：重编码前后 vipsheader -a 的 79 个字段完全一致）。
+    param([string]$SourcePath, [string]$TargetPath, [int]$Orientation = 6, [switch]$WithCameraTags)
 
-    $jpeg = [IO.File]::ReadAllBytes($SourcePath)
+    $tags = if ($WithCameraTags) {
+        [ordered]@{
+            Make     = [Text.Encoding]::ASCII.GetBytes("HUAWEI" + [char]0)
+            Model    = [Text.Encoding]::ASCII.GetBytes("COR-AL10" + [char]0)
+            DateTime = [Text.Encoding]::ASCII.GetBytes("2022:06:08 08:06:03" + [char]0)
+        }
+    } else { $null }
+    $entryCount = if ($WithCameraTags) { 4 } else { 1 }
+    $dataStart = 8 + 2 + (12 * $entryCount) + 4
+
+    $data = New-Object System.Collections.Generic.List[byte]
+    $offsets = @{}
+    if ($WithCameraTags) {
+        foreach ($name in $tags.Keys) {
+            $offsets[$name] = $dataStart + $data.Count
+            $data.AddRange($tags[$name])
+        }
+    }
+
     $tiff = New-Object System.Collections.Generic.List[byte]
-    $tiff.AddRange([byte[]](0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00))   # II*\0 + IFD0 偏移 8 + 条目数 1
-    $tiff.AddRange([byte[]](0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, [byte]$Orientation, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00))
+    $tiff.AddRange([byte[]](0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00))
+    $tiff.Add([byte]$entryCount)
+    $tiff.Add([byte]0x00)
+
+    # TIFF 要求条目按 tag 升序：Make(0x010F) / Model(0x0110) / Orientation(0x0112) / DateTime(0x0132)
+    $writeEntry = {
+        param([int]$Tag, [int]$Type, [long]$Count, [long]$Value)
+        $tiff.Add([byte]($Tag -band 0xFF)); $tiff.Add([byte](($Tag -shr 8) -band 0xFF))
+        $tiff.Add([byte]$Type); $tiff.Add([byte]0x00)
+        for ($i = 0; $i -lt 4; $i++) { $tiff.Add([byte](($Count -shr (8 * $i)) -band 0xFF)) }
+        for ($i = 0; $i -lt 4; $i++) { $tiff.Add([byte](($Value -shr (8 * $i)) -band 0xFF)) }
+    }
+    if ($WithCameraTags) {
+        & $writeEntry 0x010F 2 $tags.Make.Length $offsets.Make
+        & $writeEntry 0x0110 2 $tags.Model.Length $offsets.Model
+    }
+    & $writeEntry 0x0112 3 1 ([long]$Orientation)
+    if ($WithCameraTags) { & $writeEntry 0x0132 2 $tags.DateTime.Length $offsets.DateTime }
+    $tiff.AddRange([byte[]](0x00, 0x00, 0x00, 0x00))          # next IFD = 0
+    $tiff.AddRange($data.ToArray())
 
     $payload = New-Object System.Collections.Generic.List[byte]
     $payload.AddRange([Text.Encoding]::ASCII.GetBytes("Exif"))
@@ -183,6 +229,7 @@ function Add-ExifOrientation {
     $app1.AddRange([byte[]]@(0xFF, 0xE1, [byte](($length -shr 8) -band 0xFF), [byte]($length -band 0xFF)))
     $app1.AddRange($payload.ToArray())
 
+    $jpeg = [IO.File]::ReadAllBytes($SourcePath)
     $composed = New-Object System.Collections.Generic.List[byte]
     $composed.AddRange([byte[]]@($jpeg[0], $jpeg[1]))          # SOI
     $composed.AddRange($app1.ToArray())
@@ -303,9 +350,16 @@ try {
         $plain = Join-Path $tmp "plain.jpg"
         Invoke-Vips @("jpegsave", $base.Rgb, (ConvertTo-VipsPath $plain), "--Q", "100") | Out-Null
         Add-ExifOrientation -SourcePath $plain -TargetPath (Join-Path $src "rot6.jpg") -Orientation 6
+        # 手机照片的常态：IFD0 里同时有 Make/Model/DateTime 和方向。真机实测这三项在重编码后原样保留，
+        # 这里固化成断言，避免以后换 jpegsave 参数（例如加 --strip）时静默丢相机信息。
+        Add-ExifOrientation -SourcePath $plain -TargetPath (Join-Path $src "camera.jpg") -Orientation 6 -WithCameraTags
 
         $sourceHeader = Get-HeaderFields (Join-Path $src "rot6.jpg")
         Add-Result "EXIF 方向" "样本带 Orientation=6" "orientation=6" "orientation=$(if ($sourceHeader.ContainsKey('orientation')) { $sourceHeader['orientation'] } else { '-' })" $(if ($sourceHeader.ContainsKey('orientation') -and $sourceHeader['orientation'] -eq "6") { "PASS" } else { "FAIL" })
+
+        $srcCamera = Get-HeaderFields (Join-Path $src "camera.jpg")
+        $srcTagsOk = (Get-FieldValue $srcCamera "exif-ifd0-Make") -eq "HUAWEI" -and (Get-FieldValue $srcCamera "exif-ifd0-Model") -eq "COR-AL10" -and (Get-FieldValue $srcCamera "exif-ifd0-DateTime") -eq "2022:06:08 08:06:03"
+        Add-Result "EXIF 方向" "样本带相机标签" "Make=HUAWEI / Model=COR-AL10 / DateTime=2022:06:08 08:06:03" "Make=$(Get-FieldValue $srcCamera 'exif-ifd0-Make') / Model=$(Get-FieldValue $srcCamera 'exif-ifd0-Model') / DateTime=$(Get-FieldValue $srcCamera 'exif-ifd0-DateTime')" $(if ($srcTagsOk) { "PASS" } else { "FAIL" })
 
         $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
@@ -319,6 +373,11 @@ try {
         $outHeader = Get-HeaderFields (Join-Path $out "rot6.jpg")
         $normalized = $outHeader.ContainsKey("orientation") -and $outHeader["orientation"] -eq "1"
         Add-Result "EXIF 方向" "产物方向归一为 1" "orientation=1" "orientation=$(if ($outHeader.ContainsKey('orientation')) { $outHeader['orientation'] } else { '(无)' })" $(if ($normalized) { "PASS" } else { "FAIL" })
+
+        $outCamera = Get-HeaderFields (Join-Path $out "camera.jpg")
+        $kept = @("Make", "Model", "DateTime") | ForEach-Object { "exif-ifd0-$_" } | Where-Object { $outCamera.ContainsKey($_) }
+        $tagsOk = (Get-FieldValue $outCamera "exif-ifd0-Make") -eq "HUAWEI" -and (Get-FieldValue $outCamera "exif-ifd0-Model") -eq "COR-AL10" -and (Get-FieldValue $outCamera "exif-ifd0-DateTime") -eq "2022:06:08 08:06:03"
+        Add-Result "EXIF 方向" "重编码保留相机标签" "Make/Model/DateTime 三项原样保留" "$($kept.Count)/3 项（Make=$(Get-FieldValue $outCamera 'exif-ifd0-Make') / Model=$(Get-FieldValue $outCamera 'exif-ifd0-Model') / DateTime=$(Get-FieldValue $outCamera 'exif-ifd0-DateTime')）" $(if ($tagsOk) { "PASS" } else { "FAIL" })
         Add-Result "EXIF 方向" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
     }
 } finally {
