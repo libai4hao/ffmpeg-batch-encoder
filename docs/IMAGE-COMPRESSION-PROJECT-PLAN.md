@@ -138,7 +138,7 @@ Media Batch Encoder（仓库现有定位的扩展）
 
 1. 目标版本正式发布 ≥ 2 周，且 `build-win64-mxe` 有同版本 x64 资产。
 2. `Test-Image-Environment.ps1` 在目标版本上全格式通过。
-3. `Test-Image-Regression.ps1` + `Test-Image-Metadata.ps1` 全绿，且抽样比对新旧版本输出字节/像素差异（记录到 `docs/IMAGE-QUALITY-BENCHMARK.md`）。
+3. `Test-Image-Regression.ps1`（已交付，12 组 / 35 项）+ `Test-Image-Metadata.ps1`（计划）全绿，且抽样比对新旧版本输出字节/像素差异（记录到 `docs/IMAGE-QUALITY-BENCHMARK.md`）。
 4. manifest 里 `engine.version` 变化不自动让旧输出失效——只有像素或字节口径改变才升 `imagePolicyVersion`。
 
 官方资料：<https://www.libvips.org/install.html> · <https://github.com/libvips/libvips/releases/tag/v8.18.8> · <https://github.com/libvips/build-win64-mxe/releases/tag/v8.18.8>
@@ -706,12 +706,12 @@ ffmpeg-batch-encoder/
 ├── Run-ImageBatch.ps1                 暂不做：`-InputPath` 已支持多根，独立编排脚本冗余，等真有跨根策略再说
 ├── image-profiles.json                已交付：唯一运行时图片 Profile
 ├── Test-Image-Environment.ps1         已交付：vips/vipsheader 版本与格式能力（Phase 0 门禁）
-├── Test-Image-Regression.ps1          计划：单图/批量/多目录/续跑/退出码（续跑五态已手工验证）
+├── Test-Image-Regression.ps1          已交付：12 组 / 35 项端到端回归（报表、续跑五态、源指纹、格式门禁、碰撞、WhatIf、alpha、缩放、验证等级、并发一致）
 ├── Test-Image-Metadata.ps1            计划：EXIF/ICC/Orientation/Alpha/位深
 ├── Test-Image-Format-Safety.ps1       计划：动画/多页/伪装扩展名/损坏文件
 ├── Test-Image-Filename.ps1            计划：中文/空格/[]/全角/大小写冲突
 ├── Test-Image-Timeout.ps1             计划：永不退出的 vips 桩
-├── Test-Media-Contract.ps1            已交付（Phase 3）：两条流水线与检索入口的静态契约（21 项）
+├── Test-Media-Contract.ps1            已交付（Phase 3）：两条流水线与检索入口的静态契约（28 项，含并发 7 项）
 ├── Benchmark-Image-Profile.ps1        Phase 4：固定样本压缩率/耗时/内存
 │
 └── docs/

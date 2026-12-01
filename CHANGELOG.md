@@ -1,5 +1,11 @@
 ﻿# Changelog
 
+## 未发布 — 图片端到端回归脚本（2026-12-01，产品代码无变更）
+
+- **新增 `Test-Image-Regression.ps1`**（约 590 行，`#Requires -Version 7.0`，UTF-8 BOM + CRLF）：把 `docs/CODE-MAP.md` §10.7 的手工验证矩阵固化成 12 组、35 项断言的可重跑用例，全部使用现场合成的样本（`gaussnoise` + `bandjoin`），不依赖 FFmpeg、不碰视频侧。覆盖：批量与报表（产物/清单 6 件、summary 计数、`OutputBytes<SourceBytes` + `FULL_DECODE`）、幂等续跑（全 `SKIPPED_EXISTS` 且产物字节不变）、源指纹（只改 mtime 仍复用；同长度中段改字节判 `SKIPPED_STALE_EXISTING` 且 exit 1）、既有产物三态（删清单 `UNTRACKED`、截断产物 `INVALID`、exit 1）、graphics 直通（`SKIPPED_POLICY_PASSTHROUGH`、0 产物、exit 0）、格式门禁（`scan.tif` → `UNSUPPORTED`、内容与扩展名不符 → `FORMAT_MISMATCH`、正常 jpg/png 处理）、输出碰撞（`same.jpg`+`same.png` 同转 PNG → 整批拒绝且无产物）、空目录 exit 2 与 `-WhatIf` 不产图片、透明 PNG 转 JPEG（不给 `-AlphaBackground` 拒绝、给了成功且 `bands=3`）、`-MaxLongEdge 800`（2400×1600 → 800×533，600×400 不放大）、验证等级（`-NoDecodeVerify` → CSV `STRUCTURE_ONLY`、`-VerifyExistingDecode` 后升 `FULL_DECODE`）、并发一致性（串行 vs `-MaxWorkers 2` 产物 SHA-256 相同、CSV 行序 c1..c4、`effectiveWorkers>=2`、worker console 日志落盘）。
+- **首轮实跑 18 PASS / 12 FAIL，四处成因已修**：① `Invoke-Compress` 在 `Dispose()` 之后读 `$process.ExitCode`，拿到的全是空值（约 7 条退出码断言假失败）——改为 Dispose 前取；② `pngsave` 不接受 `[interpretation=srgb]`（`no property named 'interpretation'`），生成带 alpha 的 PNG 改为 `bandjoin_const` → `colourspace ... srgb` → `copy` 不带上限属性；③ `-WhatIf` 会照常建 `_logs` 并写日志/CSV，断言从"0 个文件"改成"0 个图片产物 + 0 个非日志文件"；④ 噪声 PNG 在 compression 6 下可能压不小，`really.png` 的期望从 `SUCCESS` 放宽为 `SUCCESS` / `SKIPPED_NOT_SMALLER`（这条管线本来就允许"不变大才发布"）。修后 35 项全 PASS、exit 0，临时工作目录成功即删。
+- **文档同步**：README 文件清单与 §9 增加回归脚本入口与用法；`docs/CODE-MAP.md` §10.5 测试地图把该脚本从"计划"改为"已交付"并写明边界；`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §13 目录树与 Phase 4 前置条件同步。仍未做：`Test-Image-Metadata/Format-Safety/Filename/Timeout.ps1`、`Benchmark-Image-Profile.ps1`（Phase 4）、Phase 5 格式扩展（TIFF/BMP/HEIC/AVIF/RAW）。
+
 ## V3.11.0 — 图片子系统：Phase 2 清单与五态续跑 + Phase 3 检索扩展与契约校验 + 受限并发（2026-12-01，视频代码无变更）
 
 - **新增 `-MaxWorkers`：进程级并发，默认 1 保持不变（严格串行）**。`Compress-Image.ps1` 1527 → 约 1870 行。父进程照旧扫描/探测/预检，然后把"真正要处理"的条目写成 `jobs-image-<runId>.json`，起 N 个 `pwsh -File Compress-Image.ps1 -WorkerJobsFile ... -WorkerIndex i -WorkerCount n -WorkerResultFile ... -RunIdOverride <runId>-w<i>` 子进程，各自只处理 `(序号-1) % N -eq i` 的切片，回写 `worker-image-<runId>-w<i>.json`；父进程合并行、按原始顺序写权威 CSV/summary 并算退出码。子进程不写 CSV/summary（否则 `Search-Logs` 会把同一文件统计两遍）。

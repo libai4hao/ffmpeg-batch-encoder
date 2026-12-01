@@ -211,7 +211,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不抽公共模块、不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家。
 
-**实现状态（Phase 2 / Phase 3 / 受限并发均已交付）**：`Compress-Image.ps1` 约 1890 行、39 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 28 项断言并把 10.4 的触点与并发限流变成可执行断言。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）与 5 个自动化回归脚本（`Test-Image-Regression/Metadata/Format-Safety/Filename/Timeout`）。
+**实现状态（Phase 2 / Phase 3 / 受限并发均已交付）**：`Compress-Image.ps1` 约 1890 行、39 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 28 项断言并把 10.4 的触点与并发限流变成可执行断言。`Test-Image-Regression.ps1` 于 2026-12-01 交付（12 组用例 / 35 项断言，首轮 35 PASS / 0 FAIL）。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）与 4 个专项回归脚本（`Test-Image-Metadata/Format-Safety/Filename/Timeout`）。
 
 ### 10.1 `Compress-Image.ps1` 分区
 
@@ -281,12 +281,12 @@ V3.10 的两类改动可以作为另外两个模板：
 
 ### 10.5 图片测试地图
 
-> `Test-Image-Environment.ps1`（Phase 0）与 `Test-Media-Contract.ps1`（Phase 3）已交付；`Compress-Image.ps1` 的 Phase 2 行为已用实机矩阵验证（见 10.7），其余脚本仍是计划项。
+> `Test-Image-Environment.ps1`（Phase 0）、`Test-Media-Contract.ps1`（Phase 3）与 `Test-Image-Regression.ps1`（端到端回归）已交付；`Compress-Image.ps1` 的 Phase 2/3 行为既由回归脚本覆盖，也在 10.7 有手工矩阵，其余四个专项脚本仍是计划项。
 
 | 测试 | 边界 | 状态 |
 |---|---|---|
 | `Test-Image-Environment.ps1` | 版本与路径同目录、逐格式 loader/saver、`jpegsave` 丢 alpha、`flatten`、`keep=all/none/默认`、`copy` 的 keep 语法、`autorot` 1–8、`n-pages` 三态与 APNG、`--vips-fatal` 退出码、尾随垃圾不误杀、CMYK、16-bit、线程 vs 进程并发、峰值内存 | 已交付 |
-| `Test-Image-Regression.ps1` | 单图/批量/多目录/递归、profile×格式、续跑五态、退出码、变大规则 | 计划（续跑五态已手工验证，见 10.7） |
+| `Test-Image-Regression.ps1` | 批量与报表、幂等续跑、源指纹（只改 mtime / 同长度篡改）、既有产物三态、graphics 直通、格式门禁（TIFF、伪装扩展名）、输出碰撞整批拒绝、空目录与 `-WhatIf`、透明转 JPEG、`-MaxLongEdge`、验证等级升级、串行 vs `-MaxWorkers 2` 逐字节一致 | 已交付（12 组 / 35 项，2026-12-01 首轮 35 PASS / 0 FAIL，pwsh 7） |
 | `Test-Image-Metadata.ps1` | Orientation 1–8、ICC（sRGB/P3/CMYK）、EXIF/XMP、Alpha、StripAll | 计划 |
 | `Test-Image-Format-Safety.ps1` | GIF/APNG/动画 WebP/多页 TIFF、伪装扩展名、截断与零字节 | 计划 |
 | `Test-Image-Filename.ps1` | 中文、空格、`[]`、全角标点、大小写冲突、多根标签 | 计划 |
