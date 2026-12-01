@@ -182,8 +182,13 @@
   },
   "parallel_output_protection": "machine-wide Global\\ named Mutex per output path, falling back to Local\\ when the account lacks SeCreateGlobalPrivilege (logged as a warning)",
   "code_review": {
-    "version": "3.11.0",
-    "v3_11": [
+    "version": "3.12.0",
+    "v3_12": [
+      "Compress-Image.ps1 -RequireCompleteFile (default off): structural end-marker check over the last <=64 KB (JPEG FF D9 / PNG IEND / WebP RIFF length / GIF 0x3B); truncated source is FAILED and publishes nothing",
+      "TIFF accepted as an image input (Phase 5): -TargetFormat Source maps TIFF to PNG, no tiffsave writer; single page 8-bit/gray/alpha/CMYK/16-bit supported, multi-page skipped as a whole",
+      "image regression suite now six scripts and 99 assertions (Regression 35, Format-Safety 16, Filename 10, Metadata 9, Timeout 8, Tiff 21); unsupported-format sample moved from TIFF to a hand-written BMP",
+      "no video encoding parameter, profile value, kitVersion or manifest field changed"
+    ],    "v3_11": [
       "image subsystem released as a separate pipeline: Compress-Image.ps1 (static JPEG/PNG/WebP, photo/graphics profiles from image-profiles.json), <output>.image-batch.json sidecars with a policy signature, five-state resume, pre-publish full decode verify, CSV/summary reports, output-root named mutex",
       "Search-Logs.ps1 gains -MediaType all/video/image with split status/profile whitelists and per-media CSV detail templates; video output unchanged when omitted",
       "Compress-Image.ps1 -MaxWorkers (default 1 = serial) runs pwsh worker children with one libvips thread each at BelowNormal priority; effective concurrency capped by min(8, cores-1), 45% of free physical memory and the candidate count",

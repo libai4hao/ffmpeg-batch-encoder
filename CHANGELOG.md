@@ -1,6 +1,6 @@
 ﻿# Changelog
 
-## 未发布 — 图片完整性开关 + TIFF 输入 + 回归脚本六件套（2026-12-01）
+## V3.12.0 — 图片完整性开关 + TIFF 输入 + 回归脚本六件套（2026-12-01，视频代码无变更）
 
 - **新增 `-RequireCompleteFile`（默认关，产品代码变更）**：编码前检查源文件的结构完整性——只读文件尾部（最多 64 KB）找结束标记：JPEG `FF D9`、PNG `IEND`、WebP 的 RIFF 声明长度必须与实际一致、GIF `0x3B`；缺失即判 `FAILED`（原因写明"文件被截断"）、不产出、计入退出码 1。起因是 `Test-Image-Format-Safety.ps1` 实测发现：截断到 60% 的 JPEG 会被 libvips 容错解码（缺的区域补灰），产物还能通过 `--vips-fatal avg` 完整解码验证，归档里就会静默出现"能读但下半截是灰的"图。默认保持关闭是为了不改变既有归档行为；做归档建议常开。已实测：`trunc.jpg`/`trunc.png` 判 `FAILED` 且无产物，EOI 之后追加 300 字节垃圾的 `tail.jpg` 仍 `SUCCESS`，`-MaxWorkers 2` 下行为与串行一致（检查在父进程预检阶段完成，分片不受影响）。新增 5 项断言（`Test-Image-Format-Safety.ps1` 11 → 16 项）。
 - **新增 TIFF 输入支持（Phase 5 首个格式，产品代码变更）**：`SupportedSourceFormats` 加入 `TIFF`；`Get-ImageTargetFormat` 改为先在 `-TargetFormat` 非 `Source` 时直接返回显式值，只有 `Source` + TIFF 才映射到 `PNG`——不做 `tiffsave`，PNG 无损且能保 alpha，也避免为第二个写端再验一遍契约。8.18.8 实测（6 个现场合成样本，`-Profile photo`）：8 位 RGB → `uchar/srgb`、灰度 → 1 band `b-w`、带 alpha → 4 band `srgb` 且报表 `HasAlpha=True`、16 位 → `ushort/rgb16`（位深未截断，8.18.8 的 `pngsave` 在 TIFF 路径下确实写得出 16 位 PNG）、CMYK → 3 band `srgb`（`pngsave` 不收 CMYK，libvips 自动转，已记入 README 已知限制）、两页 TIFF → `SKIPPED_ANIMATED_OR_MULTIPAGE` 且 0 产物。显式 `-TargetFormat JPEG` 仍走原有的"带透明必须给 `-AlphaBackground`"硬规则（不给我 → exit 1、无产物；给 `"255 255 255"` → `SUCCESS`、3 band `srgb`）。
