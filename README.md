@@ -32,10 +32,11 @@
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
 - `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流），28 项断言、秒级完成、不调用 ffmpeg/libvips
 - `Test-Image-Regression.ps1`：图片流水线端到端回归——12 组用例、35 项断言，样本现场合成（`gaussnoise` + `bandjoin`），不依赖 FFmpeg；覆盖报表字段、幂等续跑、源指纹、既有产物三态、graphics 直通、格式门禁、输出碰撞、`-WhatIf`、透明转 JPEG、缩放、验证等级与串行/并发逐字节一致
-- `Test-Image-Format-Safety.ps1`：动图/多页（GIF、动画 WebP、注入 acTL 的 APNG）整体跳过、零字节与截断不产半成品、尾部垃圾仍可完整解码、伪装扩展名在编码前拦下，11 项断言
+- `Test-Image-Format-Safety.ps1`：动图/多页（GIF、动画 WebP、注入 acTL 的 APNG）整体跳过、零字节与截断不产半成品、尾部垃圾仍可完整解码、伪装扩展名在编码前拦下，16 项断言（含 `-RequireCompleteFile` 的 5 项）
 - `Test-Image-Filename.ps1`：中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录/全角句点伪扩展名，10 项断言（含怪文件名的幂等续跑）
 - `Test-Image-Metadata.ps1`：灰度保持 1 band、CMYK 不自动转 sRGB、alpha 保留且报表标 `HasAlpha`、EXIF Orientation=6 被 autorot 摆正并归一为 1，9 项断言
 - `Test-Image-Timeout.ps1`：用 csc 现编 vips 桩模拟挂死，验证每文件超时终止、批次不中断、不留半成品与孤儿进程，8 项断言
+- `Test-Image-Tiff.ps1`：TIFF 作为输入格式——单页 8 位/灰度/alpha/CMYK/16 位默认落 PNG 且位深与通道符合预期、多页整份跳过、显式 `-TargetFormat JPEG` 仍受 alpha 底色规则约束、`.TIFF` 大小写与"TIFF 扩展名 + JPEG 内容"的伪装，21 项断言
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `CHANGELOG.md`：版本变更记录
 - `docs/REVIEW-HISTORY.md`：审查记录合并版——V3.8 到 V3.11.0 的每轮发现、处理与仍然开放的已知限制；§8 是图片方案复核
@@ -527,13 +528,14 @@ D:\Encoded\Movies\
 
 处理规则（决定了它为什么"跳过"而不是"硬压"）：
 
-- **格式靠魔数认，扩展名只做初筛**：扫描的白名单里除了 `jpg/jpeg/jpe/jfif/png/webp`，还包含 `gif/tif/tiff/bmp/heic/heif/avif/jxl/tga/psd/svg/pdf/dng`——这些"认识但不支持"的格式会得到明确的 `SKIPPED_UNSUPPORTED_FORMAT`，而不是被静默忽略；只有**本来会处理的格式**（上面 10 个有可靠魔数的）读不出文件头才记 `FAILED`（视为损坏）。`fake.jpg` 实际是 PNG 会被拦成 `SKIPPED_FORMAT_MISMATCH`。
+- **格式靠魔数认，扩展名只做初筛**：扫描的白名单里除了 `jpg/jpeg/jpe/jfif/png/webp/tif/tiff`，还包含 `gif/bmp/heic/heif/avif/jxl/tga/psd/svg/pdf/dng`——后者这些"认识但不支持"的格式会得到明确的 `SKIPPED_UNSUPPORTED_FORMAT`，而不是被静默忽略；只有**本来会处理的格式**（上面 10 个有可靠魔数的）读不出文件头才记 `FAILED`（视为损坏）。`fake.jpg` 实际是 PNG 会被拦成 `SKIPPED_FORMAT_MISMATCH`。
 - **动画一律整帧跳过**：GIF 按 `n-pages` 判断；APNG 必须自己扫 `acTL`，因为 libvips 完全看不见这个块，转存会静默丢帧且退出码是 0。状态 `SKIPPED_ANIMATED_OR_MULTIPAGE`。注意**单帧 GIF 也不处理**（GIF 不在首版支持矩阵里），会报 `SKIPPED_UNSUPPORTED_FORMAT`。
 - **同格式重压不变小就不发布**：源已经很省时（截图转 PNG）产物可能更大，记 `SKIPPED_NOT_SMALLER` 并保留源文件；显式 `-TargetFormat` 换格式不受这条限制，但会在事件里记 `LargerThanSource`。
 - **旋转与缩放**：有 EXIF orientation 时先摆正（`autorot`），输出 orientation 归一为 1、像素已实际旋转；`-MaxLongEdge` 只缩不放，`-Size force` 语义不受短边限制。
 - **元数据保留**：保存用 `keep=all`，ICC 与 EXIF 随输出带走（实测 3144 字节 ICC 注入样本，产物仍带同长度 profile）。色彩不做转换，CMYK JPEG 由 libvips 朴素转 sRGB（与显式 `colourspace` 同像素值，不经 ICC）。
 - **输出结构镜像输入**：`-Recursive` 时子目录原样重建；多根输入的叶子目录同名、或同一批里 `a.jpg` 与 `a.png` 都转 PNG 这类目标撞车，会在编码前整批拒绝（`-Overwrite` 也不放行）。
-- 首版**不支持 TIFF / BMP / HEIC / AVIF / JXL / PDF / PSD / SVG / TGA / RAW 输入**（统一 `SKIPPED_UNSUPPORTED_FORMAT`，不送进 libvips）；也不做 HEIC 写入（该构建 `Unsupported compression`）。要处理这些格式请先用别的工具转成 JPEG/PNG/WebP。
+- **TIFF 只作为源支持**：`-TargetFormat Source` 时 TIFF 统一落 PNG（不做 `tiffsave`，无损且能保 alpha）；单页 8 位 RGB、灰度、带 alpha、CMYK 与 16 位都能读，alpha 保留（PNG 输出 4 band、报表 `HasAlpha=True`）、16 位仍写成 16 位 PNG；CMYK 会被 `pngsave` 自动转 sRGB（与 CMYK JPEG 保留 4 band 的行为不同，见已知限制）。多页 TIFF 按 `n-pages` 整份 `SKIPPED_ANIMATED_OR_MULTIPAGE`，绝不只取首页。要别的目标就显式给 `-TargetFormat JPEG|PNG|WebP`，带透明转 JPEG 仍必须 `-AlphaBackground`。
+- **仍未支持 BMP / HEIC / AVIF / JXL / PDF / PSD / SVG / TGA / RAW 输入**（统一 `SKIPPED_UNSUPPORTED_FORMAT`，不送进 libvips）；也不做 HEIC 写入（该构建 `Unsupported compression`）。要处理这些格式请先用别的工具转成 JPEG/PNG/WebP。
 
 日志与视频侧同构，每类文件名都插了 `image` 标记：
 
@@ -580,7 +582,7 @@ D:\Encoded\Movies\
 
 并发时 `_logs` 下会多出 `jobs-image-<runId>.json`（分片作业）、`worker-image-<runId>-w<i>.json`（分片结果）和 `...-w<i>.console.log`；worker 自己的日志/事件仍按 `-image-` 命名，`Search-Logs.ps1 -MediaType image` 照样搜得到。
 
-**回归**：上面这些行为由五个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、截断、伪装扩展名，16 项）、`Test-Image-Filename.ps1`（怪文件名，10 项）、`Test-Image-Metadata.ps1`（灰度/CMYK/alpha/方向，9 项）、`Test-Image-Timeout.ps1`（悬挂 vips 桩，8 项）：
+**回归**：上面这些行为由六个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、截断、伪装扩展名，16 项）、`Test-Image-Filename.ps1`（怪文件名，10 项）、`Test-Image-Metadata.ps1`（灰度/CMYK/alpha/方向，9 项）、`Test-Image-Timeout.ps1`（悬挂 vips 桩，8 项）、`Test-Image-Tiff.ps1`（TIFF 输入，21 项）：
 
 ```powershell
 .\Test-Image-Regression.ps1 -VipsPath "D:\Tools\vips\bin"
@@ -588,11 +590,12 @@ D:\Encoded\Movies\
 .\Test-Image-Filename.ps1 -VipsPath "D:\Tools\vips\bin"
 .\Test-Image-Metadata.ps1 -VipsPath "D:\Tools\vips\bin"
 .\Test-Image-Timeout.ps1
+.\Test-Image-Tiff.ps1 -VipsPath "D:\Tools\vips\bin"
 ```
 
-退出码 0 表示全 PASS（五个脚本合计 78 项，逐条打印期望值/实际值，一分钟内跑完），1 表示有 FAIL 或环境不可用。`-KeepArtifacts` 保留工作目录（默认成功后清理）；`Test-Image-Regression.ps1` 另有 `-SkipConcurrency` 跳过并发那一组。
+退出码 0 表示全 PASS（六个脚本合计 99 项，逐条打印期望值/实际值，一分钟内跑完），1 表示有 FAIL 或环境不可用。`-KeepArtifacts` 保留工作目录（默认成功后清理）；`Test-Image-Regression.ps1` 另有 `-SkipConcurrency` 跳过并发那一组。
 
-**还没做**：`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）；ICC/XMP/IPTC 保真与 16-bit 样本（本机 `pngsave` 会把 ushort 写成 uchar，造不出 16-bit PNG）。静态契约由 `Test-Media-Contract.ps1` 把关。
+**还没做**：`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）；ICC/XMP/IPTC 保真（16 位位深已由 `Test-Image-Tiff.ps1` 覆盖：16 位 TIFF → 16 位 PNG）。静态契约由 `Test-Media-Contract.ps1` 把关。
 
 ## 退出码与计划任务
 
@@ -615,6 +618,6 @@ D:\Encoded\Movies\
 - **AMF 已实机验证，但质量口径未对齐**：RX 6650 XT + FFmpeg `2026-11-11` 上 `-qp_i`/`-qp_p` 组合实跑通过（主脚本与基准脚本），6 秒 640×360 SDR 样片约 441–455 FPS。AMF 的 CQP 数值与 x265 CRF 不等价，同数字不代表同质量/同体积，按内容 A/B 才能定 QP。报表已把码控模式与质量目标分列（`RateControl`/`QualityTarget`/`QpI`/`QpP`），所以 CSV 里 AMF 行不会再被读成 x265 的 CRF。
 - 真实 HDR 素材仍缺少实机验证；VFR 素材已在 V3.8.8 端到端验证（111 分钟 VFR 录屏，时间戳 passthrough、时长校验、完整解码与续跑均通过）。`profiles.json` 只是文档化参数清单，不是运行时配置；它与两处脚本定义的一致性由 `Test-Profile-Consistency.ps1` 保证（`Test-Regression.ps1` 第 14 步也会跑）。
 - **截断/损坏源文件会被时长校验拒绝**：容器声明时长与实际可解码内容不符时（如下载不完整的 MP4），编码能完成但输出时长校验会判 FAILED，不发布截断输出；这是设计行为，请修复或重新获取源文件。
-- **CMYK 源不会被自动转成 sRGB**：4 band `cmyk` 的 JPEG 按原色彩空间输出（实测 `bands=4 / interpretation=cmyk`）。这样做不引入二次色彩转换损失，但很多手机看图软件对 CMYK JPEG 支持一般；需要 sRGB 的话先自行转换，别指望图片流水线代劳。
+- **CMYK JPEG 不会被自动转成 sRGB**：4 band `cmyk` 的 JPEG 按原色彩空间输出（实测 `bands=4 / interpretation=cmyk`）。这样做不引入二次色彩转换损失，但很多手机看图软件对 CMYK JPEG 支持一般；需要 sRGB 的话先自行转换，别指望图片流水线代劳。**CMYK TIFF 是例外**：TIFF 默认落 PNG，而 `pngsave` 不接受 CMYK，libvips 会自动转 sRGB（实测 3 band `srgb`），这意味着走 TIFF 路径时会做一次朴素色彩转换。
 - **图片侧截断源默认被容错解码**：截断的 JPEG/PNG 在 libvips 里可能"能解"，产物会通过完整解码验证并正常发布；要拦这类源请加 `-RequireCompleteFile`（见 §9）。这不是解码器的缺陷，而是容错策略，默认关掉是为了不改变既有归档行为。
-- **图片子系统到 Phase 2（并发可选、默认串行）**：`Compress-Image.ps1` 有清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers N` 可起 worker 子进程并发，默认 1 仍严格串行，有效并发被 CPU/内存/文件数三层上限约束（见 §9）。图片侧不做 TIFF/BMP/HEIC/AVIF/JXL/PDF/PSD/SVG/TGA/RAW 输入，HEIC 只读不写。清单里记了源与 libvips 的绝对路径（运行期需要），跨机器拷归档目录时这些字段只记录、不参与续跑判定。并发状态下 worker 被强杀会留下该片的 `.partial`/`.tmp` 临时文件（不会发布、也不会写清单），下次续跑按 `SKIPPED_UNTRACKED_EXISTING` 或重压处理。
+- **图片子系统到 Phase 2（并发可选、默认串行）**：`Compress-Image.ps1` 有清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers N` 可起 worker 子进程并发，默认 1 仍严格串行，有效并发被 CPU/内存/文件数三层上限约束（见 §9）。图片侧 TIFF 只作为源支持（默认落 PNG，多页整份跳过），BMP/HEIC/AVIF/JXL/PDF/PSD/SVG/TGA/RAW 输入仍不支持，HEIC 只读不写。清单里记了源与 libvips 的绝对路径（运行期需要），跨机器拷归档目录时这些字段只记录、不参与续跑判定。并发状态下 worker 被强杀会留下该片的 `.partial`/`.tmp` 临时文件（不会发布、也不会写清单），下次续跑按 `SKIPPED_UNTRACKED_EXISTING` 或重压处理。

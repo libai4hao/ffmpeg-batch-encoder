@@ -1,6 +1,6 @@
 # 图片压缩子系统工程方案
 
-> 状态：**方案已定稿；Phase 0（引擎能力验证）、Phase 1（核心流水线）、Phase 2（清单/续跑/验证/报表）、Phase 3（检索扩展与契约校验）、受限并发（`-MaxWorkers`）已完成（2026-12-01）**。已存在：`Test-Image-Environment.ps1`、`Compress-Image.ps1`、`image-profiles.json`、`Test-Media-Contract.ps1`，`Search-Logs.ps1` 已支持 `-MediaType`。本文其余章节仍是 Phase 4–5（基准、格式扩展）与编排脚本的目标规格，**不要因为写了就以为已经实现**。
+> 状态：**方案已定稿；Phase 0（引擎能力验证）、Phase 1（核心流水线）、Phase 2（清单/续跑/验证/报表）、Phase 3（检索扩展与契约校验）、受限并发（`-MaxWorkers`）、Phase 5 首个格式 TIFF（仅作为输入）已完成（2026-12-01）**。已存在：`Test-Image-Environment.ps1`、`Compress-Image.ps1`、`image-profiles.json`、`Test-Media-Contract.ps1`，`Search-Logs.ps1` 已支持 `-MediaType`。本文其余章节仍是 Phase 4–5（基准、格式扩展）与编排脚本的目标规格，**不要因为写了就以为已经实现**。
 > 基线代码：`ffmpeg-batch-encoder` **V3.10.1**（`Compress-Video.ps1` 1595 行；`kitVersion=3.8`）。
 > 目标平台：Windows 11 x64、PowerShell 7（5.1 明确不支持）。
 > 主引擎：libvips **8.18.8** Windows x64 预编译包（版本策略见 §3.1）。
@@ -227,7 +227,7 @@ Media Batch Encoder（仓库现有定位的扩展）
 | GIF | **显式跳过** | 动画风险；不得只取第一帧 |
 | APNG | **显式跳过** | 同上 |
 | 动画 WebP | **显式跳过** | 多帧必须整体处理，首版不做 |
-| TIFF | 暂不支持 | 单页/多页需分开验证，不默认取第一页 |
+| TIFF | **支持输入（Phase 5 已交付）** | 单页 8/16-bit、灰度、alpha、CMYK 均支持，`-TargetFormat Source` 统一落 PNG（不做 `tiffsave`）；多页按 `n-pages` 整份 `SKIPPED_ANIMATED_OR_MULTIPAGE`，绝不只取第一页 |
 | BMP | 暂不支持 | 后续扩展 |
 | HEIC/HEIF/AVIF | 暂不支持 | 需验证解码器、编码器、色彩与构建组合 |
 | RAW/DNG | 暂不支持 | 相机 RAW 需独立色彩与输出策略 |
@@ -708,9 +708,10 @@ ffmpeg-batch-encoder/
 ├── Test-Image-Environment.ps1         已交付：vips/vipsheader 版本与格式能力（Phase 0 门禁）
 ├── Test-Image-Regression.ps1          已交付：12 组 / 35 项端到端回归（报表、续跑五态、源指纹、格式门禁、碰撞、WhatIf、alpha、缩放、验证等级、并发一致）
 ├── Test-Image-Metadata.ps1            已交付：灰度/CMYK/alpha/EXIF 方向（9 项；ICC/16-bit 待素材）
-├── Test-Image-Format-Safety.ps1       已交付：动画/多页/伪装扩展名/损坏与截断（11 项）
+├── Test-Image-Format-Safety.ps1       已交付：动画/多页/伪装扩展名/损坏与截断/完整性开关（16 项）
 ├── Test-Image-Filename.ps1            已交付：中文/空格/[]/%/大写扩展名/全角伪扩展名（10 项）
 ├── Test-Image-Timeout.ps1             已交付：csc 现编 vips 桩 + 每文件超时（8 项）
+├── Test-Image-Tiff.ps1                已交付：TIFF 输入（单页位深/通道、多页跳过、显式目标、伪装扩展名，21 项）
 ├── Test-Media-Contract.ps1            已交付（Phase 3）：两条流水线与检索入口的静态契约（28 项，含并发 7 项）
 ├── Benchmark-Image-Profile.ps1        Phase 4：固定样本压缩率/耗时/内存
 │
@@ -826,6 +827,8 @@ manifest schema 1（含签名与验证分项）→ 五态续跑与 `-Overwrite` 
 ### Phase 5：格式扩展（可选，独立 PR）
 
 TIFF → BMP → HEIC/HEIF → AVIF → RAW。每种格式都要"Windows 构建能力检查 + 格式策略 + 样本 + 回归"，不能因为上游支持就认为当前构建支持。
+
+**TIFF 已交付（2026-12-01）**：`SupportedSourceFormats` 加 `TIFF`；`Get-ImageTargetFormat` 在 `-TargetFormat Source` 时把 TIFF 映射到 PNG（无损、保 alpha，且不用为生成端再验一遍 `tiffsave`）；`-TargetFormat JPEG|PNG|WebP` 仍可显式指定。8.18.8 实测：8 位 RGB → `uchar/srgb`、灰度 → 1 band `b-w`、带 alpha → 4 band `srgb`（报表 `HasAlpha=True`）、16 位 → `ushort/rgb16`（位深未截断）、CMYK → 3 band `srgb`（`pngsave` 不收 CMYK，libvips 自动转，已记入 README 已知限制）、两页 TIFF → 整份跳过。回归见 `Test-Image-Tiff.ps1`（21 项）。
 
 ---
 
