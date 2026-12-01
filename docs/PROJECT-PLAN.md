@@ -8,12 +8,12 @@
 
 目标：把一个装满录屏、手机视频、番剧、MMD 的目录，收敛成"体积可控、能长期存、随时能播"的 HEVC MP4 归档，且**中断可续、失败不污染、源文件永不丢**。
 
-扩展目标（Phase 1 已落地，续跑与报表待 Phase 2/3）：增加一条独立的图片压缩流水线，支持单张、单目录、多目录的静态 JPEG/PNG/WebP 压缩。视频与图片共享批处理约定（日志命名、状态风格、退出码、原子发布），**不共享编码流水线**；规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。
+扩展目标（Phase 1/2/3 与受限并发均已落地）：增加一条独立的图片压缩流水线，支持单张、单目录、多目录的静态 JPEG/PNG/WebP 压缩。视频与图片共享批处理约定（日志命名、状态风格、退出码、原子发布），**不共享编码流水线**；规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。
 
 明确的边界：
 
 - 不做媒体库管理（不刮削、不整理剧集、不建索引），不做播放器。文件名与目录结构原样映射到输出。
-- 不做转码农场：一次一批、单任务串行，不追求吞吐。图片侧同样是文件级串行，libvips 线程单独限制。
+- 不做转码农场：一次一批，不追求吞吐。视频侧单任务串行（x265 线程池吃满 CPU）；图片侧默认也是文件级串行，只在显式 `-MaxWorkers N` 时起受限的 worker 子进程，每 worker 单 libvips 线程。
 - 图片与视频各有独立主脚本、独立清单、独立验证方式；首版不为复用抽公共模块（理由见 §10）。
 - 图片首版不处理动图、多页图、RAW、PDF、SVG、HDR/UltraHDR，不自动清除 GPS，不自动缩放或转换格式。
 - 不做 HDR→SDR：HDR / Dolby Vision / BT.2020 标签不全的源一律隔离，交人工。
@@ -94,7 +94,7 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 ## 5. 非功能约束
 
 - **只支持 PowerShell 7**：5.1 在 `Stop` 下会把原生命令 stderr 变成终止性异常（已实测），所有脚本加 `#Requires -Version 7.0`；`.ps1` 统一 UTF-8 带 BOM，语法保持 5.1 可解析，便于排查。
-- **单任务串行 + 输出目录互斥锁**：同机并发跑同一输出目录会互相踩清单，用命名 mutex 挡住，撞锁记 `SKIPPED_LOCKED`。
+- **输出根互斥 + 可选受限并发**：同机并发跑同一输出目录会互相踩清单，用命名 mutex 挡住，撞锁记 `SKIPPED_LOCKED`。图片侧可显式 `-MaxWorkers N` 起 worker 子进程并发，父进程持锁、有效并发受 CPU/内存/文件数三层上限约束；视频侧仍串行。
 - **低负载优先**：x265 `pools`/`frame-threads` 可调，默认 8/2；输出盘要求至少等于源大小的剩余空间（CRF 可能比源大，`+faststart` 还要重写一次）。
 - **路径安全**：全程 `-LiteralPath`，中文、空格、`[]`、全角标点都走集成测试覆盖。
 
@@ -116,7 +116,7 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 
 更早的版本见 `CHANGELOG.md`；每个版本的验收都要求：`Test-Regression.ps1` 全过 + 相关单项测试 + 至少一次真实素材端到端（含中断续跑）。
 
-**未发布**：图片压缩子系统（`Compress-Image.ps1` 起始的独立流水线）。方案于 2026-11-30 定稿并在 V3.10.1 基线上复核，Phase 0 引擎验证与 Phase 1 核心流水线均已完成（2026-12-01），实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §13。首版范围是静态 JPEG/PNG/WebP，不改变任何视频行为，不加公共模块；**尚无清单、续跑、CSV/summary 与并发**，重复跑只靠 `SKIPPED_EXISTS`。
+**未发布**：图片压缩子系统（`Compress-Image.ps1` 起始的独立流水线）。方案于 2026-11-30 定稿并在 V3.10.1 基线上复核，Phase 0 引擎验证与 Phase 1 核心流水线均已完成（2026-12-01），实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §13。首版范围是静态 JPEG/PNG/WebP，不改变任何视频行为，不加公共模块。Phase 2/3 已交付清单、五态续跑、完整解码验证、CSV/summary 与 `Search-Logs -MediaType`，并新增默认关闭的 `-MaxWorkers` 受限并发；仍未交付的是基准脚本、格式扩展与 5 个自动化回归脚本。
 
 ## 7. 路线图（按价值排序，未排期）
 
@@ -136,7 +136,7 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 
 已完成：三份历史审查（`CODE-REVIEW.md`、`REVIEW-V3.8.6.md`、`CONSISTENCY-AUDIT.md`）合并为 `docs/REVIEW-HISTORY.md`，仓库根目录只保留使用手册与策略说明。
 
-明确不做：HDR→SDR 自动转码、多任务并发、GUI、容器化。
+明确不做：HDR→SDR 自动转码、转码农场式的多任务并发（图片侧只有显式 `-MaxWorkers` 的受限并发）、GUI、容器化。
 
 ## 8. 文档职责
 
@@ -167,6 +167,6 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 5. **默认不改像素语义**：保留源格式、原始尺寸、ICC 与 EXIF；转格式、缩放、清元数据都要显式参数。透明图转 JPEG 必须显式给背景色，且由 `flatten` 实现（`jpegsave` 会静默丢 alpha）。✅ 已遵守（`-AlphaBackground` 未给则启动即报错）。
 6. **清单与策略版本独立**：`<output>.image-batch.json` + `schemaVersion`/`imagePolicyVersion`，绝不复用视频 `kitVersion=3.8`。✅ 已遵守（schemaVersion=1，`policySignature` 覆盖会改变产物字节的决策）。
 7. **日志外形一致、内容分家**：`batch-image-*` / `events-image-*` / `report-image-*` / `summary-image-*` / `vips-*`；`Search-Logs` 用 `-MediaType` 同时容得下两类报告（图片 CSV 与视频 CSV 列模板分开）。✅ 已遵守。
-8. **资源口径**：文件级串行，`--vips-concurrency` 不设（Phase 0 实测单图 1 vs 8 线程无收益），不启用 GPU，不与视频夜间批次共用输出根。✅ 已遵守。
+8. **资源口径**：默认文件级串行；并发必须显式 `-MaxWorkers N`，且每 worker 单 libvips 线程、优先级 BelowNormal、有效并发受 `min(8, 逻辑核-1)` 与空闲内存 45% 限制（Phase 0 实测单图 1 vs 8 线程无收益）；不启用 GPU，不与视频夜间批次共用输出根。✅ 已遵守。
 9. **先验证再实现**：Phase 0（方向、ICC、Alpha、页数、全解码）不通过，不写主脚本；细节以 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` 为准。✅ 已遵守。
-10. **不提前宣布支持**：只写已交付的能力。当前对外口径是"静态图批量压缩可用，清单/五态续跑/完整解码验证/报表已交付；进程级并发与格式扩展未交付"，`SKIPPED_EXISTS` 只在清单、源指纹、策略签名、产物结构全部对得上时才出现。✅ 已遵守。
+10. **不提前宣布支持**：只写已交付的能力。当前对外口径是"静态图批量压缩可用，清单/五态续跑/完整解码验证/报表与受限并发（默认串行）已交付；基准、格式扩展与自动化回归未交付"，`SKIPPED_EXISTS` 只在清单、源指纹、策略签名、产物结构全部对得上时才出现。✅ 已遵守。

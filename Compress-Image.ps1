@@ -57,6 +57,19 @@
     解码失败判 SKIPPED_INVALID_EXISTING 并计入需关注项；通过则刷新清单里的验证等级与时间戳。
     用途：对归档做定期体检，能发现"字节数没变但内容被就地改坏"的产物。
 
+.PARAMETER MaxWorkers
+    同时处理文件的 worker 进程数。默认 1（串行）。大于 1 时启动独立的 pwsh 子进程，每个子进程
+    一次只处理一个文件、只开 1 个 libvips 线程，并把进程优先级降到 BelowNormal。
+
+    取值会被三层限制削下来，任何一层生效都会在日志里记一条事件：
+      1. CPU：不超过 min(8, 逻辑核数 - 1)，给系统和父进程留余量；
+      2. 内存：按本批最大一张图的像素数估算单 worker 峰值（约 8 倍像素字节），只允许用掉
+         空闲物理内存的 45%；
+      3. 文件数：不超过本批真正要处理的文件数。
+
+    这不是"越多越快"的开关：图片压缩是 CPU + 磁盘密集，实测 4 进程 2.8x，再往上收益递减
+    而峰值内存线性增长。想压满机器前先看日志里的 workers-* 事件。
+
 .EXAMPLE
     .\Compress-Image.ps1 -InputPath "D:\photos\2026" -OutputPath "D:\photos-encoded" -Profile photo
 
@@ -80,9 +93,17 @@ param(
     [switch]$WhatIf,
     [switch]$NoDecodeVerify,
     [switch]$VerifyExistingDecode,
+    [ValidateRange(1,16)][int]$MaxWorkers = 1,
     [string]$VipsPath = "",
     [ValidateRange(1,1800)][int]$FileTimeoutSeconds = 600,
-    [switch]$ExitWithCode
+    [switch]$ExitWithCode,
+    # 内部参数：-MaxWorkers > 1 时父进程用它们拉起子进程，不供手工调用。
+    [string]$WorkerJobsFile = "",
+    [ValidateRange(0,63)][int]$WorkerIndex = -1,
+    [ValidateRange(0,64)][int]$WorkerCount = 0,
+    [string]$WorkerResultFile = "",
+    [string]$RunIdOverride = "",
+    [ValidateRange(0,2147483647)][int]$WorkerParentPid = 0
 )
 
 
@@ -243,6 +264,32 @@ $documentPolicy = [string](Get-ObjectField $profileDocument "policyVersion" "")
 if (-not [string]::IsNullOrWhiteSpace($documentPolicy)) { $script:ImagePolicyVersion = $documentPolicy }
 
 # ---------------------------------------------------------------------------
+# worker 模式：-MaxWorkers > 1 时由父进程拉起，只处理属于自己切片的那批文件。
+# 子进程不扫描、不探测、不抢输出根互斥量（父进程已经在整批期间持锁），
+# 也不写权威 CSV/summary——那些由父进程合并后统一写。
+# ---------------------------------------------------------------------------
+$script:VipsConcurrency = 0
+$workerJob = $null
+$script:WorkerMode = $false
+if (-not [string]::IsNullOrWhiteSpace($WorkerJobsFile)) {
+    if ($WorkerIndex -lt 0 -or $WorkerCount -lt 1) { throw "worker 模式缺少 -WorkerIndex / -WorkerCount。" }
+    if (-not (Test-Path -LiteralPath $WorkerJobsFile)) { throw "worker 作业文件不存在：$WorkerJobsFile" }
+    $workerJob = [IO.File]::ReadAllText($WorkerJobsFile, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
+    $script:WorkerMode = $true
+    $OutputPath = [string]$workerJob.settings.outputRoot
+    $Profile = [string]$workerJob.settings.profile
+    $MaxLongEdge = [int]$workerJob.settings.maxLongEdge
+    $AlphaBackground = [string]$workerJob.settings.alphaBackground
+    $Overwrite = [bool]$workerJob.settings.overwrite
+    $KeepFailedTemp = [bool]$workerJob.settings.keepFailedTemp
+    $NoDecodeVerify = [bool]$workerJob.settings.noDecodeVerify
+    $VerifyExistingDecode = [bool]$workerJob.settings.verifyExistingDecode
+    $FileTimeoutSeconds = [int]$workerJob.settings.fileTimeoutSeconds
+    # 并发靠进程数而不是线程数：每个 worker 只给 libvips 1 个线程（Phase 0 实测单图多线程无收益）。
+    $script:VipsConcurrency = 1
+}
+
+# ---------------------------------------------------------------------------
 # 输出根与日志
 # ---------------------------------------------------------------------------
 $script:InputSpecs = New-Object System.Collections.Generic.List[object]
@@ -289,35 +336,40 @@ foreach ($spec in $script:InputSpecs) {
 
 $logDir = Join-Path $script:OutputRoot "_logs"
 [void][IO.Directory]::CreateDirectory($logDir)
-$script:RunId = (Get-Date -Format "yyyyMMdd-HHmmss-fff") + "-" + ([guid]::NewGuid().ToString("N").Substring(0,8))
+$script:RunId = if ([string]::IsNullOrWhiteSpace($RunIdOverride)) { (Get-Date -Format "yyyyMMdd-HHmmss-fff") + "-" + ([guid]::NewGuid().ToString("N").Substring(0,8)) } else { $RunIdOverride }
 $script:RunStarted = Get-Date
 $script:LogFile = Join-Path $logDir ("batch-image-" + $script:RunId + ".log")
 $script:EventsFile = Join-Path $logDir ("events-image-" + $script:RunId + ".jsonl")
-$script:CsvFile = Join-Path $logDir ("report-image-" + $script:RunId + ".csv")
+$script:CsvFile = if ($script:WorkerMode) { "" } else { Join-Path $logDir ("report-image-" + $script:RunId + ".csv") }
 $script:SummaryFile = Join-Path $logDir ("summary-image-" + $script:RunId + ".json")
 $script:VipsLogDir = Join-Path $logDir ("vips-" + $script:RunId)
 [void][IO.Directory]::CreateDirectory($script:VipsLogDir)
 $script:Rows = New-Object System.Collections.Generic.List[object]
 $script:CsvEncoding = New-Object Text.UTF8Encoding($true)
 $csvHeader = "File,Status,Reason,Profile,TargetFormat,SourceBytes,OutputBytes,ReductionPercent,SourceWidth,SourceHeight,OutputWidth,OutputHeight,HasAlpha,Orientation,ValidationLevel,LargerThanSource,ElapsedSeconds,SourceSha256,Source,Dest,Manifest,VipsLog,CompletedAt"
-[IO.File]::WriteAllText($script:CsvFile, $csvHeader + "`r`n", $script:CsvEncoding)
+if (-not $script:WorkerMode) { [IO.File]::WriteAllText($script:CsvFile, $csvHeader + "`r`n", $script:CsvEncoding) }
 
 # 输出根级别的进程互斥：同一输出目录不允许两个实例同时写（视频侧是逐目录锁）。
 # 命名空间只在"创建 Global 对象本身失败"（权限/命名空间不可用）时降级到 Local；
 # Global 创建成功但 WaitOne 拿不到，说明确实有另一个实例，必须判 LOCKED——不能降级到 Local 蒙混过去。
 $script:Mutex = $null
 $script:MutexAcquired = $false
-$mutexSuffix = (Get-StringSha256 $script:OutputRoot).Substring(0, 32)
-foreach ($scope in @("Global", "Local")) {
-    $mutexName = "{0}\ffmpeg-batch-encoder-image-{1}" -f $scope, $mutexSuffix
-    try {
-        $script:Mutex = New-Object Threading.Mutex($false, $mutexName)
-    } catch {
-        $script:Mutex = $null
-        continue
+if (-not $script:WorkerMode) {
+    $mutexSuffix = (Get-StringSha256 $script:OutputRoot).Substring(0, 32)
+    foreach ($scope in @("Global", "Local")) {
+        $mutexName = "{0}\ffmpeg-batch-encoder-image-{1}" -f $scope, $mutexSuffix
+        try {
+            $script:Mutex = New-Object Threading.Mutex($false, $mutexName)
+        } catch {
+            $script:Mutex = $null
+            continue
+        }
+        if ($script:Mutex.WaitOne(0)) { $script:MutexAcquired = $true }
+        break
     }
-    if ($script:Mutex.WaitOne(0)) { $script:MutexAcquired = $true }
-    break
+} else {
+    # 父进程整批期间持锁，子进程不再抢；抢了必然失败，会把整批误判成 SKIPPED_LOCKED。
+    $script:MutexAcquired = $true
 }
 
 # 策略签名：与"会不会改变产物字节"的决策绑定，用于续跑判定。
@@ -349,6 +401,8 @@ function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "
 function Invoke-VipsNative([string[]]$Arguments, [string]$LogPath, [int]$TimeoutSeconds = 0) {
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $script:Vips
+    # worker 模式强制单线程：并发靠进程数，不靠线程数（多线程只会同时抬高内存与 CPU 争抢）。
+    if ($script:VipsConcurrency -gt 0) { [void]$psi.ArgumentList.Add("--vips-concurrency=$($script:VipsConcurrency)") }
     foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add([string]$argument) }
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
@@ -656,8 +710,33 @@ function Assert-NoOutputCollision([object[]]$Items) {
 }
 
 # ---------------------------------------------------------------------------
-# 扫描
+# 扫描（worker 模式下改为读父进程给的作业清单，不重新扫描/探测）
 # ---------------------------------------------------------------------------
+if ($null -ne $workerJob) {
+    $items = New-Object System.Collections.Generic.List[object]
+    $work = New-Object System.Collections.Generic.List[object]
+    foreach ($jobEntry in $workerJob.entries) {
+        $file = Get-Item -LiteralPath ([string]$jobEntry.source) -ErrorAction Stop
+        $item = [pscustomobject]@{
+            File         = $file
+            RelativePath = [string]$jobEntry.relativePath
+            Label        = [string]$jobEntry.label
+            RootPath     = [string]$jobEntry.rootPath
+        }
+        # Get-ImageOutputTarget 读的是 Item.TargetFormat（扫描时才 Add-Member 上去的），这里补上。
+        $item | Add-Member -NotePropertyName TargetFormat -NotePropertyValue ([string]$jobEntry.targetFormat) -Force
+        $work.Add([pscustomobject]@{
+            Item            = $item
+            Status          = [string]$jobEntry.status
+            Reason          = [string]$jobEntry.reason
+            Probe           = $jobEntry.probe
+            TargetFormat    = [string]$jobEntry.targetFormat
+            ContainerFormat = [string]$jobEntry.containerFormat
+            Sequence        = [int]$jobEntry.sequence
+        })
+    }
+    $planned = @($work | Where-Object { [string]::IsNullOrEmpty($_.Status) })
+} else {
 $useLabel = $script:InputSpecs.Count -gt 1
 $labelSeen = @{}
 $items = New-Object System.Collections.Generic.List[object]
@@ -829,6 +908,18 @@ if ($WhatIf) {
     $global:ImageBatchExitCode = 0
     if ($ExitWithCode) { exit $global:ImageBatchExitCode }
     return
+}
+}
+
+# worker 模式：只保留自己那一片（按文件序号对 worker 数取模）。
+if ($null -ne $workerJob) {
+    $slice = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in $work) {
+        $sequence = if ($null -ne $entry.PSObject.Properties["Sequence"]) { [int]$entry.Sequence } else { 0 }
+        if ($sequence -gt 0 -and ((($sequence - 1) % $WorkerCount) -eq $WorkerIndex)) { $slice.Add($entry) }
+    }
+    $work = $slice
+    $planned = @($work | Where-Object { [string]::IsNullOrEmpty($_.Status) })
 }
 
 # ---------------------------------------------------------------------------
@@ -1376,7 +1467,238 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
 }
 
 # ---------------------------------------------------------------------------
-# 主循环（串行；进程级并发留给 Phase 4 的 -MaxWorkers）
+# 并发：-MaxWorkers > 1 时用 worker 子进程跑（worker 模式自身不再分叉）
+# 设计约束：并发是"允许同时压几张"，不是"能压多快"。三层限流 + 进程级隔离，
+# 目的是让机器在跑批时仍然可用、且不会因为峰值内存被系统杀掉。
+# ---------------------------------------------------------------------------
+function Get-EffectiveWorkerCount([int]$Requested, [object[]]$Entries) {
+    $cores = [Environment]::ProcessorCount
+    $coreCap = [math]::Max(1, [math]::Min(8, $cores - 1))
+    $count = [math]::Min($Requested, $coreCap)
+    if ($count -lt $Requested) {
+        Write-Log "并发数被 CPU 上限削减：请求 $Requested，实际 $count（逻辑核 $cores，硬上限 $coreCap）" "WARN" "workers-cpu-capped" @{ requested = $Requested; effective = $count; cores = $cores }
+    }
+
+    # 单 worker 峰值 ≈ 解码 + 变换 + 保存 ≈ 8 倍像素字节（经验系数，偏保守），加 96MB 进程开销。
+    $maxPeak = 0L
+    foreach ($entry in $Entries) {
+        if ($null -eq $entry.Probe) { continue }
+        $pixels = [double]$entry.Probe.Width * [double]$entry.Probe.Height
+        if ($pixels -le 0) { continue }
+        $bands = if ($entry.Probe.Bands -gt 0) { [int]$entry.Probe.Bands } else { 4 }
+        $sampleBytes = switch ([string]$entry.Probe.BandFormat) {
+            "ushort" { 2 } "short" { 2 }
+            "uint" { 4 } "int" { 4 } "float" { 4 }
+            "double" { 8 }
+            default { 1 }
+        }
+        $peak = [long]($pixels * $bands * $sampleBytes * 8) + [long](96MB)
+        if ($peak -gt $maxPeak) { $maxPeak = $peak }
+    }
+    if ($maxPeak -le 0) { $maxPeak = [long](512MB) }
+
+    $freeBytes = 0L
+    try {
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+        $freeBytes = [long]$os.FreePhysicalMemory * 1024L
+    } catch {
+        Write-Log "读不到空闲物理内存（$($_.Exception.Message)），并发数按 CPU 上限 $count 执行" "WARN" "workers-memory-unknown" @{ effective = $count }
+    }
+    if ($freeBytes -gt 0) {
+        # 只允许用掉 45% 空闲内存：留出系统、杀毒扫描和其它程序的余量。
+        $allowed = [int][math]::Floor(([double]$freeBytes * 0.45) / [double]$maxPeak)
+        if ($allowed -lt 1) { $allowed = 1 }
+        if ($allowed -lt $count) {
+            Write-Log ("并发数被内存上限削减：{0} -> {1}（单 worker 峰值约 {2}，空闲 {3}）" -f $count, $allowed, (Format-ByteSize $maxPeak), (Format-ByteSize $freeBytes)) "WARN" "workers-memory-capped" @{ requested = $count; effective = $allowed; peakBytes = $maxPeak; freeBytes = $freeBytes }
+            $count = $allowed
+        }
+    }
+    return [math]::Max(1, $count)
+}
+
+function Invoke-ImageWorkerBatch {
+    param(
+        [object[]]$Work,
+        [int]$WorkerCount,
+        [string]$LogDir
+    )
+
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $selfExe = (Get-Process -Id $PID).Path
+    $jobFile = Join-Path $LogDir ("jobs-image-" + $script:RunId + ".json")
+
+    # 只有"真的要做"的条目才进作业文件；预检已排除的由父进程就地出行，省一次进程调度。
+    $jobEntries = New-Object System.Collections.Generic.List[object]
+    $sequenceOf = @{}
+    $index = 0
+    foreach ($entry in $Work) {
+        $index++
+        $sequenceOf[[string]$entry.Item.File.FullName] = $index
+        if (-not [string]::IsNullOrEmpty($entry.Status)) { continue }
+        $jobEntries.Add([ordered]@{
+            sequence        = $index
+            source          = $entry.Item.File.FullName
+            relativePath    = $entry.Item.RelativePath
+            label           = $entry.Item.Label
+            rootPath        = $entry.Item.RootPath
+            targetFormat    = [string]$entry.TargetFormat
+            containerFormat = [string]$entry.ContainerFormat
+            status          = ""
+            reason          = ""
+            probe           = $entry.Probe
+        })
+    }
+
+    $payload = [ordered]@{
+        schemaVersion = 1
+        runId         = $script:RunId
+        settings      = [ordered]@{
+            outputRoot         = $script:OutputRoot
+            profile            = $Profile
+            maxLongEdge        = $MaxLongEdge
+            alphaBackground    = $AlphaBackground
+            overwrite          = [bool]$Overwrite
+            keepFailedTemp     = [bool]$KeepFailedTemp
+            noDecodeVerify     = [bool]$NoDecodeVerify
+            verifyExistingDecode = [bool]$VerifyExistingDecode
+            fileTimeoutSeconds = $FileTimeoutSeconds
+        }
+        # 必须 ToArray：对 List[object]（元素是字典/PSCustomObject）用 @() 会在
+        # PSEnumerableBinder 里抛 Argument types do not match，这是 PowerShell 的绑定缺陷。
+        entries       = $jobEntries.ToArray()
+    }
+    [IO.File]::WriteAllText($jobFile, ($payload | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+
+    $processes = New-Object System.Collections.Generic.List[object]
+    try {
+        for ($i = 0; $i -lt $WorkerCount; $i++) {
+            $resultFile = Join-Path $LogDir ("worker-image-" + $script:RunId + "-w$i.json")
+            if (Test-Path -LiteralPath $resultFile) { Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue }
+            $psi = [Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $selfExe
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.WorkingDirectory = $PSScriptRoot
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            foreach ($argument in @(
+                "-NoLogo", "-NoProfile", "-NonInteractive",
+                "-ExecutionPolicy", "Bypass",
+                "-File", $PSCommandPath,
+                "-InputPath", $script:InputSpecs[0].Path,
+                "-OutputPath", $script:OutputRoot,
+                "-WorkerJobsFile", $jobFile,
+                "-WorkerIndex", $i,
+                "-WorkerCount", $WorkerCount,
+                "-WorkerResultFile", $resultFile,
+                "-WorkerParentPid", $PID,
+                "-RunIdOverride", ($script:RunId + "-w$i")
+            )) { [void]$psi.ArgumentList.Add([string]$argument) }
+            # 子进程不继承父进程的 -VipsPath，必须显式传下去（否则会去默认路径找不到 vips）。
+            if (-not [string]::IsNullOrWhiteSpace($VipsPath)) {
+                [void]$psi.ArgumentList.Add("-VipsPath")
+                [void]$psi.ArgumentList.Add($VipsPath)
+            }
+            if ($ExitWithCode) { [void]$psi.ArgumentList.Add("-ExitWithCode") }
+
+            $process = [Diagnostics.Process]::new()
+            $process.StartInfo = $psi
+            [void]$process.Start()
+            try { $process.PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch {}
+            Write-Log "worker $i 已启动（PID $($process.Id)，优先级 BelowNormal）" "INFO" "worker-started" @{ workerIndex = $i; pid = $process.Id }
+            $processes.Add([pscustomobject]@{
+                Index      = $i
+                Process    = $process
+                ResultFile = $resultFile
+                StdOut     = $process.StandardOutput.ReadToEndAsync()
+                StdErr     = $process.StandardError.ReadToEndAsync()
+            })
+        }
+
+        $rows = @{}
+        foreach ($slot in $processes) {
+            $slot.Process.WaitForExit()
+            $outText = ""
+            $errText = ""
+            try { $outText = $slot.StdOut.GetAwaiter().GetResult() } catch {}
+            try { $errText = $slot.StdErr.GetAwaiter().GetResult() } catch {}
+            $consoleFile = Join-Path $LogDir ("worker-image-" + $script:RunId + "-w$($slot.Index).console.log")
+            [IO.File]::WriteAllText($consoleFile, ($outText + $errText), [Text.UTF8Encoding]::new($true))
+
+            if (Test-Path -LiteralPath $slot.ResultFile) {
+                try {
+                    $result = [IO.File]::ReadAllText($slot.ResultFile, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
+                    $adopted = 0
+                    foreach ($row in $result.rows) {
+                        # 行本身不带序号（New-Row 不知道自己在第几个），按源路径回查父进程的序号。
+                        $key = [string]$row.Source
+                        if ($sequenceOf.ContainsKey($key)) { $rows[[int]$sequenceOf[$key]] = $row; $adopted++ }
+                        else { Write-Log "worker $($slot.Index) 回传了未知文件的行：$key" "WARN" "worker-row-unknown" @{ workerIndex = $slot.Index; source = $key; status = $row.Status } }
+                    }
+                    Write-Log "worker $($slot.Index) 完成：$($result.rowCount) 行，采纳 $adopted（退出码 $($slot.Process.ExitCode)）" "INFO" "worker-finished" @{ workerIndex = $slot.Index; rowCount = $result.rowCount; adopted = $adopted; exitCode = $slot.Process.ExitCode }
+                } catch {
+                    Write-Log "worker $($slot.Index) 结果文件无法解析：$($_.Exception.Message)" "ERROR" "worker-result-unreadable" @{ workerIndex = $slot.Index; resultFile = $slot.ResultFile }
+                }
+            } else {
+                Write-Log "worker $($slot.Index) 没有产出结果文件（退出码 $($slot.Process.ExitCode)），其分片按 FAILED 记账：$consoleFile" "ERROR" "worker-no-result" @{ workerIndex = $slot.Index; exitCode = $slot.Process.ExitCode; consoleLog = $consoleFile }
+            }
+        }
+    } finally {
+        foreach ($slot in $processes) {
+            if (-not $slot.Process.HasExited) {
+                try { $slot.Process.Kill($true) } catch {}
+                Write-Log "worker $($slot.Index) 未正常退出，已强制结束" "WARN" "worker-killed" @{ workerIndex = $slot.Index }
+            }
+            $slot.Process.Dispose()
+        }
+    }
+
+    # 按原始顺序出行：预检跳过的父进程本地生成，其余取 worker 结果，缺的补 FAILED（绝不丢行）。
+    $ordered = New-Object System.Collections.Generic.List[object]
+    $index = 0
+    foreach ($entry in $Work) {
+        $index++
+        if (-not [string]::IsNullOrEmpty($entry.Status)) {
+            $row = New-Row $entry.Item $entry.Status $entry.Reason
+            if ($null -ne $entry.Probe) {
+                $row.SourceWidth = $entry.Probe.Width
+                $row.SourceHeight = $entry.Probe.Height
+                $row.HasAlpha = $entry.Probe.HasAlpha
+                $row.Orientation = $entry.Probe.Orientation
+            }
+            $row.CompletedAt = (Get-Date).ToString("o")
+            $ordered.Add($row)
+            Write-Log ("跳过 [{0}/{1}] {2}：{3}" -f $index, $Work.Count, $entry.Item.RelativePath, $entry.Reason) "WARN" "file-skipped" @{ source = $entry.Item.File.FullName; status = $entry.Status }
+            continue
+        }
+        if ($rows.ContainsKey($index)) {
+            $ordered.Add($rows[$index])
+            continue
+        }
+        $row = New-Row $entry.Item "FAILED" "worker 进程未产出该文件的结果（可能被强制结束或崩溃），详见批次日志 _logs\worker-image-*.console.log"
+        if ($null -ne $entry.Probe) {
+            $row.SourceWidth = $entry.Probe.Width
+            $row.SourceHeight = $entry.Probe.Height
+            $row.HasAlpha = $entry.Probe.HasAlpha
+            $row.Orientation = $entry.Probe.Orientation
+        }
+        $row.CompletedAt = (Get-Date).ToString("o")
+        $ordered.Add($row)
+        Write-Log "worker 未回传结果，按 FAILED 记账：$($entry.Item.File.FullName)" "ERROR" "worker-row-missing" @{ source = $entry.Item.File.FullName }
+    }
+
+    Write-Log ("并发批结束：worker {0}，文件 {1}，耗时 {2:N1}s" -f $WorkerCount, $Work.Count, $sw.Elapsed.TotalSeconds) "INFO" "worker-batch-finished" @{ workers = $WorkerCount; files = $Work.Count; elapsedSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 1) }
+    return $ordered.ToArray()
+}
+
+$effectiveWorkers = 1
+if ($MaxWorkers -gt 1 -and -not $script:WorkerMode) {
+    $effectiveWorkers = Get-EffectiveWorkerCount -Requested $MaxWorkers -Entries $planned
+    if ($effectiveWorkers -gt $planned.Count) { $effectiveWorkers = [math]::Max(1, $planned.Count) }
+}
+
+# ---------------------------------------------------------------------------
+# 主循环
 # ---------------------------------------------------------------------------
 $index = 0
 $totalPlanned = $planned.Count
@@ -1396,8 +1718,15 @@ if (-not $script:MutexAcquired) {
         Add-CsvRow $row
         Write-Log "跳过（输出根被占用）：$($entry.Item.RelativePath)" "WARN" "file-skipped-locked" @{ source = $entry.Item.File.FullName; status = "SKIPPED_LOCKED" }
     }
-} else {
+} elseif ($effectiveWorkers -le 1) {
     foreach ($entry in $work) {
+        # 父进程没了就停：不留孤儿进程继续写输出根（那时已经没有人持锁了）。
+        if ($script:WorkerMode -and $WorkerParentPid -gt 0) {
+            if (-not (Get-Process -Id $WorkerParentPid -ErrorAction SilentlyContinue)) {
+                Write-Log "父进程已退出，worker 主动停止" "ERROR" "worker-parent-gone" @{ workerIndex = $WorkerIndex; parentPid = $WorkerParentPid }
+                exit 1
+            }
+        }
         $index++
         if (-not [string]::IsNullOrEmpty($entry.Status)) {
             $row = New-Row $entry.Item $entry.Status $entry.Reason
@@ -1419,6 +1748,35 @@ if (-not $script:MutexAcquired) {
         $script:Rows.Add($row)
         Add-CsvRow $row
     }
+} else {
+    Write-Host ("并发模式：{0} 个 worker 进程（每个单线程、优先级 BelowNormal）" -f $effectiveWorkers) -ForegroundColor Cyan
+    Write-Log ("并发模式启动：worker {0}/{1}，候选 {2}" -f $effectiveWorkers, $MaxWorkers, $planned.Count) "INFO" "worker-batch-start" @{ effective = $effectiveWorkers; requested = $MaxWorkers; planned = $planned.Count }
+    # 传 ToArray：直接把 List[object] 绑到 [object[]] 参数会触发 PSEnumerableBinder 的
+    # "Argument types do not match"（元素是 PSCustomObject 时的已知绑定缺陷）。
+    $workerRows = Invoke-ImageWorkerBatch -Work $work.ToArray() -WorkerCount $effectiveWorkers -LogDir $logDir
+    foreach ($row in $workerRows) {
+        $script:Rows.Add($row)
+        Add-CsvRow $row
+    }
+}
+
+# worker 模式：把本分片的行交回父进程，不写权威 CSV/summary（父进程合并后统一写）。
+if ($script:WorkerMode) {
+    $resultPayload = [ordered]@{
+        schemaVersion = 1
+        runId         = $script:RunId
+        workerIndex   = $WorkerIndex
+        workerCount   = $WorkerCount
+        rowCount      = $script:Rows.Count
+        rows          = $script:Rows.ToArray()
+    }
+    if (-not [string]::IsNullOrWhiteSpace($WorkerResultFile)) {
+        $tmpResult = $WorkerResultFile + ".tmp"
+        [IO.File]::WriteAllText($tmpResult, ($resultPayload | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+        Move-Item -LiteralPath $tmpResult -Destination $WorkerResultFile -Force
+    }
+    Write-Host ("worker {0}/{1} 完成：{2} 个文件" -f $WorkerIndex, $WorkerCount, $script:Rows.Count) -ForegroundColor Cyan
+    exit 0
 }
 
 # ---------------------------------------------------------------------------
@@ -1480,6 +1838,8 @@ $summaryRecord = [ordered]@{
     statusBreakdown      = $statusBreakdown
     validationBreakdown  = $validationBreakdown
     elapsedSeconds       = [math]::Round($batchElapsed.TotalSeconds, 2)
+    maxWorkers           = $MaxWorkers
+    effectiveWorkers     = $effectiveWorkers
     log                  = $script:LogFile
     events               = $script:EventsFile
     csv                  = $script:CsvFile
@@ -1506,6 +1866,8 @@ Write-Log ("批次结束 | 候选={0} 成功={1} 跳过={2} 失败={3} | 输出=
     fullDecodeVerified = $validationBreakdown["FULL_DECODE"]
     structureOnly = $validationBreakdown["STRUCTURE_ONLY"]
     elapsedSeconds = [math]::Round($batchElapsed.TotalSeconds, 2)
+    maxWorkers = $MaxWorkers
+    effectiveWorkers = $effectiveWorkers
     log = $script:LogFile
     events = $script:EventsFile
     csv = $script:CsvFile

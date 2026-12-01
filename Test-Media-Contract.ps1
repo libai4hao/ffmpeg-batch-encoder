@@ -291,7 +291,9 @@ foreach ($pair in @(
 # ----------------------------------------------
 # 8. Profile 白名单三处一致
 # ----------------------------------------------
-$imageProfileKeys = @((Get-Content -LiteralPath $imageProfilesFile -Raw | ConvertFrom-Json).profiles.PSObject.Properties.Name)
+# 必须显式指定编码：image-profiles.json 有意不带 BOM，5.1 的 Get-Content -Raw 会按 ANSI 解码，
+# 中文注释被解成乱码后 JSON 解析失败（7 默认 UTF-8，所以只在 5.1 上暴露）。
+$imageProfileKeys = @((Get-Content -LiteralPath $imageProfilesFile -Raw -Encoding UTF8 | ConvertFrom-Json).profiles.PSObject.Properties.Name)
 $searchImageProfiles = @(Get-ArrayLiteralValues $searchScript '$script:ImageProfiles')
 
 $profileParamMatch = [regex]::Match($imageText, '\[ValidateSet\((?<list>[^)]*)\)\]\[string\]\$Profile')
@@ -304,6 +306,35 @@ Add-Result "Profile" "图片 -Profile 与 image-profiles.json 一致" "键集合
 
 $profileWhitelistDiff = Compare-Set $imageProfileKeys $searchImageProfiles
 Add-Result "Profile" "检索入口的图片 Profile 白名单同步" "键集合相同" $(if ($profileWhitelistDiff.Missing.Count -eq 0 -and $profileWhitelistDiff.Extra.Count -eq 0) { "相同（$($searchImageProfiles -join '/')）" } else { "JSON 独有：$($profileWhitelistDiff.Missing -join '/')；白名单独有：$($profileWhitelistDiff.Extra -join '/')" }) $(if ($profileWhitelistDiff.Missing.Count -eq 0 -and $profileWhitelistDiff.Extra.Count -eq 0) { "PASS" } else { "FAIL" })
+
+# ----------------------------------------------
+# 9. 并发契约（-MaxWorkers）
+# ----------------------------------------------
+# 并发是"允许同时压几张"的限流开关，不是提速承诺。这里守的是三条：
+# 默认必须串行（不改变既有语义）、必须有三层上限、worker 不能被父进程的互斥量误伤。
+$maxWorkersMatch = [regex]::Match($imageText, '\[ValidateRange\(1,16\)\]\[int\]\$MaxWorkers = (?<default>\d+)')
+$maxWorkersOk = $maxWorkersMatch.Success -and $maxWorkersMatch.Groups['default'].Value -eq '1'
+Add-Result "并发" "-MaxWorkers 默认串行" "ValidateRange(1,16)，默认 1" $(if ($maxWorkersMatch.Success) { "默认 $($maxWorkersMatch.Groups['default'].Value)" } else { "未找到参数声明" }) $(if ($maxWorkersOk) { "PASS" } else { "FAIL" })
+
+$workerParams = @('$WorkerJobsFile', '$WorkerIndex', '$WorkerCount', '$WorkerResultFile', '$RunIdOverride', '$WorkerParentPid')
+$missingWorkerParams = @($workerParams | Where-Object { $imageText -notmatch [regex]::Escape($_) })
+Add-Result "并发" "worker 内部参数齐全" "6 个参数都在" $(if ($missingWorkerParams.Count -eq 0) { "6/6" } else { "缺：$($missingWorkerParams -join '、')" }) $(if ($missingWorkerParams.Count -eq 0) { "PASS" } else { "FAIL" })
+
+$hasCoreCap = $imageText -match '\[math\]::Min\(8, \$cores - 1\)'
+Add-Result "并发" "CPU 硬上限" "min(8, 逻辑核 - 1)" $(if ($hasCoreCap) { "已限制" } else { "未见硬上限" }) $(if ($hasCoreCap) { "PASS" } else { "FAIL" })
+
+$hasMemoryCap = ($imageText -match 'FreePhysicalMemory') -and ($imageText -match '0\.45')
+Add-Result "并发" "内存上限" "按空闲物理内存 45% 折算 worker 数" $(if ($hasMemoryCap) { "已限制" } else { "未见内存折算" }) $(if ($hasMemoryCap) { "PASS" } else { "FAIL" })
+
+$hasBelowNormal = $imageText -match 'BelowNormal'
+$hasVipsConcurrency = $imageText -match '--vips-concurrency='
+Add-Result "并发" "子进程降优先级 + 单 vips 线程" "BelowNormal 且 --vips-concurrency" $(if ($hasBelowNormal -and $hasVipsConcurrency) { "两者都在" } else { "BelowNormal=$hasBelowNormal；--vips-concurrency=$hasVipsConcurrency" }) $(if ($hasBelowNormal -and $hasVipsConcurrency) { "PASS" } else { "FAIL" })
+
+$hasWorkerMutexSkip = ($imageText -match 'if \(-not \$script:WorkerMode\)') -and ($imageText -match '\$script:MutexAcquired = \$true')
+Add-Result "并发" "worker 不抢输出根互斥量" "worker 模式直接视为已持锁" $(if ($hasWorkerMutexSkip) { "已跳过" } else { "未跳过（会被父进程判 SKIPPED_LOCKED）" }) $(if ($hasWorkerMutexSkip) { "PASS" } else { "FAIL" })
+
+$hasParentWatch = ($imageText -match 'worker-parent-gone')
+Add-Result "并发" "父进程消失时 worker 自停" "每个文件前检查父进程存活" $(if ($hasParentWatch) { "已检查" } else { "未见检查" }) $(if ($hasParentWatch) { "PASS" } else { "FAIL" })
 
 # ----------------------------------------------
 # 汇总

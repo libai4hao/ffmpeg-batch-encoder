@@ -1,6 +1,6 @@
 # 图片压缩子系统工程方案
 
-> 状态：**方案已定稿；Phase 0（引擎能力验证）、Phase 1（核心流水线）、Phase 2（清单/续跑/验证/报表）、Phase 3（检索扩展与契约校验）已完成（2026-12-01）**。已存在：`Test-Image-Environment.ps1`、`Compress-Image.ps1`、`image-profiles.json`、`Test-Media-Contract.ps1`，`Search-Logs.ps1` 已支持 `-MediaType`。本文其余章节仍是 Phase 4–5（基准、格式扩展）与并发/编排的目标规格，**不要因为写了就以为已经实现**。
+> 状态：**方案已定稿；Phase 0（引擎能力验证）、Phase 1（核心流水线）、Phase 2（清单/续跑/验证/报表）、Phase 3（检索扩展与契约校验）、受限并发（`-MaxWorkers`）已完成（2026-12-01）**。已存在：`Test-Image-Environment.ps1`、`Compress-Image.ps1`、`image-profiles.json`、`Test-Media-Contract.ps1`，`Search-Logs.ps1` 已支持 `-MediaType`。本文其余章节仍是 Phase 4–5（基准、格式扩展）与编排脚本的目标规格，**不要因为写了就以为已经实现**。
 > 基线代码：`ffmpeg-batch-encoder` **V3.10.1**（`Compress-Video.ps1` 1595 行；`kitVersion=3.8`）。
 > 目标平台：Windows 11 x64、PowerShell 7（5.1 明确不支持）。
 > 主引擎：libvips **8.18.8** Windows x64 预编译包（版本策略见 §3.1）。
@@ -669,18 +669,19 @@ Phase 0 实测推翻了两条初稿假设，这里是修正后的模型：
 | 单进程峰值内存 6 MP / 24 MP | 24.6 MB / 32.3 MB（c=1） | 内存占用低，多进程可行 |
 | 单次 `vips.exe` 启动开销 | 28.6 ms | 两段式每文件固定成本 60–90 ms |
 
-模型：
+模型（**已按此实现**，落地细节以 `README.md` §9 为准）：
 
-- **进程级并发**：`-MaxWorkers` 控制同时运行的 `vips.exe` 数。首版默认 2（低负载档），上限 `min(4, 逻辑核 / 4)`，允许用户显式调高。
-- **每子进程 `--vips-concurrency 1`**：既然线程无收益，就不必让它抢核；这也让"与视频夜间批次错开时段"的调度更好预测。
+- **进程级并发**：`-MaxWorkers` 控制同时运行的 worker 子进程数（每个 worker 一次只处理一个文件、只起一个 `vips.exe`）。**默认 1，即原串行语义**——并发是显式选择的加速手段，不是默认行为。
+- **三层限流，先削后用**：① CPU 上限 `min(8, 逻辑核 - 1)`，给系统和父进程留余量（16 核机器最多 8）；② 内存上限按"本批最大一张图 宽×高×通道×位深×8 + 96 MB"估单 worker 峰值，只允许吃掉空闲物理内存的 45%；③ 并发数不超过候选张数。任何一层生效都写 `workers-cpu-capped` / `workers-memory-capped` 事件，summary 记 `maxWorkers` 与 `effectiveWorkers`，让"为什么只跑了 6 个"事后可查。
+- **每 worker `--vips-concurrency 1`**：既然线程无收益，就不必让它抢核，也把单进程峰值内存压到最低。
+- **worker 优先级 `BelowNormal`**：跑批时前台仍可用；不采用"每 N 个文件留空档"（低负载取向靠限流与优先级实现，空档会让批次时长不可预测）。
 - 文件内的两段/三段调用保持串行（阶段之间有数据依赖），并发发生在文件之间。
-- 低负载档的动机是这台机器的历史故障："长时间满载后意外断电"。图片批次默认不拉满，且每完成 N 个文件留一个空档（与视频夜间批次同一取向）。
-- 进度显示不伪造像素百分比：只报"已完成/总数、当前文件、已耗时、批次 ETA"；单张大图只有开始/结束阶段事件。
+- 进度显示不伪造像素百分比：只报"已完成/总数、当前文件、已耗时、批次 ETA"；单张大图只有开始/结束阶段事件。并发时进度与行记录由父进程按原始顺序合并输出，worker 不写 CSV/summary。
 
 ### 11.2 互斥
 
-- 批次开始时取**输出根**级命名 mutex：`Global\ImageBatch-<输出根规范化路径的 SHA-256 前 16 位>`，`Global\` 创建失败回落 `Local\`。
-- 撞锁 → 整批拒绝（`SKIPPED_LOCKED` + exit 2），不逐文件重试。
+- 批次开始时取**输出根**级命名 mutex：`Global\ffmpeg-batch-encoder-image-<输出根规范化路径的 SHA-256 前 32 位>`，只有"创建 Global 对象本身失败"才回落 `Local\`（抢不到 ≠ 创建失败，降级会让锁形同虚设）。
+- 撞锁 → 整批拒绝（`SKIPPED_LOCKED` + exit 0：这是"没做事"，不是"做错了"），不逐文件重试。并发时锁由父进程持有，worker 子进程不参与抢锁（否则会被自己的父进程判成 `SKIPPED_LOCKED`）。
 - 与视频的差异要写清：视频是"逐输出目录"加锁（单文件可能跑几小时，锁粒度必须细），图片单文件是秒级，批次级锁更简单且不会留下半锁状态。
 - 禁止图片批次与视频批次共用同一输出根：manifest 语义不同，混放会让两边的续跑判断都变脏。预检阶段发现输出根下已有 `*.ffmpeg-batch.json` → 直接拒绝并提示换目录。
 
@@ -771,7 +772,7 @@ ffmpeg-batch-encoder/
 2. **没有 `Get-ImagePolicy` 签名合并**：Phase 1 不做 manifest，签名无处落地；`imagePolicyVersion` 只作为常量与 `batch-start` 事件字段存在。（**Phase 2 已补**：`Get-PolicyDescriptor` / `Get-PolicySignature` 落地，见下。）
 3. **没有 `--vips-fatal` 全图求值**：Phase 1 的验证只到结构层。（**Phase 2 已补**：发布前 `Invoke-FullDecodeVerify` 整幅解码，失败整份不落地。）
 4. **`-AlphaBackground` 语法是 `"R G B"`**（三个 0–255 整数），不是十六进制；`-TargetFormat JPEG` 且未给底色时**启动即抛错**，比规格要求的"运行到该文件才拒绝"更早。
-5. **并发保持 1**：规格 §11.1 的进程级并发（`-MaxWorkers`）未实现，`--vips-concurrency` 也不传——Phase 0 实测单图多线程无收益，Phase 1 先保证正确性。
+5. **并发保持 1**：规格 §11.1 的进程级并发（`-MaxWorkers`）未实现，`--vips-concurrency` 也不传——Phase 0 实测单图多线程无收益，Phase 1 先保证正确性。（**后来的并发实现已补**：见本节之后「并发（`-MaxWorkers`）」；默认仍是 1，串行语义不变。）
 
 验收结果：单图/单目录/多目录/递归/碰撞/续跑语义（`SKIPPED_EXISTS` + `-Overwrite`）/透明转 JPEG/缩放/graphics 三格式/ICC 与 EXIF 保留/超时终止/空输入 exit 2 全部实机通过；结果逐项记在 `docs/CODE-MAP.md` §10.7。
 
@@ -799,7 +800,24 @@ manifest schema 1（含签名与验证分项）→ 五态续跑与 `-Overwrite` 
 
 `Run-ImageBatch.ps1` **决定不做**：`-InputPath` 已接受多根、`-InputName` 已能分层，独立编排脚本只会把参数透传一遍再多一层失败面。真需要跨根策略（不同 profile 跑不同根）时再按需加，而不是先占个文件名。
 
-`Test-Media-Contract.ps1` 用 AST 静态读取三份脚本 + 两份 profile JSON，断言 21 项契约（日志命名、状态白名单、需处理集合、退出码、清单后缀、报告列、profile 三方一致）。当前 PASS 20 / WARN 1（`SKIPPED_HDR_OR_10BIT` 是历史状态）/ FAIL 0。
+`Test-Media-Contract.ps1` 用 AST 静态读取三份脚本 + 两份 profile JSON，断言 28 项契约（日志命名、状态白名单、需处理集合、退出码、清单后缀、报告列、profile 三方一致，以及并发参数与三层限流）。当前 PASS 27 / WARN 1（`SKIPPED_HDR_OR_10BIT` 是历史状态）/ FAIL 0。
+
+顺带修掉契约脚本在 Windows PowerShell 5.1 上的一个真缺陷：读 `image-profiles.json` 用 `Get-Content -Raw` 未指定编码，而该文件有意无 BOM，5.1 按 ANSI 解码后中文 `note` 变乱码、`ConvertFrom-Json` 直接抛错（7 默认 UTF-8，只在 5.1 暴露）。现显式 `-Encoding UTF8`，两个运行时都是 28 项、exit 0。
+
+### 并发（`-MaxWorkers`）— **已完成（2026-12-01）**
+
+规格 §11.1 落地形态，按"先限流再并发"实现：
+
+| 设计点 | 实际形态 |
+|---|---|
+| 并发载体 | 父进程扫描/预检后写 `jobs-image-<runId>.json`，起 N 个 `pwsh -File Compress-Image.ps1 -WorkerJobsFile ...` 子进程；每个 worker 只处理 `(序号-1) % N -eq i` 的切片，回写 `worker-image-<runId>-w<i>.json` |
+| 默认值 | `-MaxWorkers 1`（ValidateRange 1..16），默认严格串行，行为与之前完全一致 |
+| 三层限流 | CPU `min(8, 逻辑核-1)`；内存按"最大图峰值 ≈ 宽×高×通道×位深×8 + 96 MB"占空闲物理内存 45%；不超过候选张数。削减记 `workers-cpu-capped` / `workers-memory-capped` / `workers-memory-unknown` |
+| 资源隔离 | 每 worker `--vips-concurrency=1`（`$script:VipsConcurrency=1`）、进程优先级 `BelowNormal`、`CreateNoWindow`、stdout/stderr 落 `worker-image-<runId>-w<i>.console.log` |
+| 锁与账本 | 父进程整批持有输出根互斥量；worker 不抢锁、不写 CSV/summary、不做续跑判定（判定仍在父进程），只写自己的日志/事件/结果 JSON |
+| 失败处理 | worker 无结果 → 其切片按 `FAILED` 记账（原因指向 console log）；父进程 `finally` 对残留子进程 `Kill($true)`；worker 每个文件前查 `-WorkerParentPid`，父进程消失即 `exit 1`，不留孤儿写输出根 |
+
+实测：8 张 24 MP 图串行 4.4 s / 4 进程 3.3 s，产物 SHA-256 与串行逐字节相同；16 核 9.78 GB 空闲机器上 `-MaxWorkers 16` 被削到 6；强杀 worker → 该片 FAILED、exit 1；强杀父进程 → 6 s 内无残留 worker；并发期间第二实例整批 `SKIPPED_LOCKED`、exit 0。
 
 ### Phase 4：基准与调参
 

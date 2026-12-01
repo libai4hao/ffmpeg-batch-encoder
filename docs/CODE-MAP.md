@@ -211,7 +211,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不抽公共模块、不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家。
 
-**实现状态（Phase 2 已交付，Phase 3 已交付）**：`Compress-Image.ps1` 约 1520 行、36 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付并把 10.4 的触点变成可执行断言。仍未做的是进程级 `-MaxWorkers` 并发（当前严格串行、每进程单线程）与 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
+**实现状态（Phase 2 / Phase 3 / 受限并发均已交付）**：`Compress-Image.ps1` 约 1890 行、39 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 28 项断言并把 10.4 的触点与并发限流变成可执行断言。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）与 5 个自动化回归脚本（`Test-Image-Regression/Metadata/Format-Safety/Filename/Timeout`）。
 
 ### 10.1 `Compress-Image.ps1` 分区
 
@@ -228,7 +228,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | 校验 | 已交付 | 结构层：回读容器魔数、位深（同格式时）、尺寸、页数、alpha；完整层：`vips --vips-fatal avg` 整幅解码（发布前，`-NoDecodeVerify` 可跳）；续跑复用另有结构复核与可选的 `-VerifyExistingDecode` |
 | 续跑 | 已交付 | `Get-ResumeDecision` 五态：untracked / stale / invalid / exists / 继续处理；判定依据 = 清单 schemaVersion → 策略签名 → 源长度 + mtime +（必要时）SHA-256 → 产物结构 |
 | 发布与记账 | 已交付 | 完整解码通过后 `Move` 发布 → 写清单（`.tmp` → `Move`）→ 文本日志 + JSONL 事件 + CSV 行 + summary |
-| 并发 | 未做 | 输出根级命名互斥量只防"两个实例互相踩"，不提供并行；串行处理，每进程单线程 |
+| 并发 | 已交付（默认串行） | 两层含义分开看：① **互斥**——输出根级命名互斥量防"两个实例互相踩"，抢不到整批 `SKIPPED_LOCKED`；② **并发**——`-MaxWorkers N` 起 worker 子进程处理切片，默认 1 即原串行语义。父进程持锁、只做扫描/分片/合并/出报表；子进程不扫目录、不探测、不抢互斥量、每进程单线程 vips、优先级 `BelowNormal`；有效并发受 `min(8, 逻辑核-1)`、空闲内存 45%、候选张数三层约束，削减写 `workers-*` 事件 |
 
 ### 10.2 关键函数边界（实际函数名）
 
@@ -247,6 +247,7 @@ V3.10 的两类改动可以作为另外两个模板：
 - `Get-JpegPassthrough`：读 `image-profiles.json` 的 `jpeg.passthrough`（graphics 档用）。
 - Phase 2 新增件：`Get-FileSha256`、`Get-PolicyDescriptor` / `Get-PolicySignature`（对"会改变产物字节"的决策做规范串哈希）、`Get-ManifestPath` / `Read-ImageManifest` / `Write-ImageManifest`、`Test-OutputStructure`、`Test-ImageSourceUnchanged`、`Invoke-FullDecodeVerify`、`ConvertTo-CsvField` / `Add-CsvRow`、`Get-ResumeDecision`。
 - `New-Row` / `Remove-TempArtifacts` / `Invoke-OneImage`：行记录、临时文件清理、单文件流水线。
+- 并发新增件：`Get-EffectiveWorkerCount`（三层限流，返回真正生效的 worker 数，削减时写 `workers-cpu-capped`/`workers-memory-capped`）、`Invoke-ImageWorkerBatch`（写 `jobs-image-*.json` → 起 N 个 `pwsh -File` 子进程 → 收集 `worker-image-*-w<i>.json` → 按原顺序合并行，缺行补 `FAILED`）。内部参数 `-WorkerJobsFile`/`-WorkerIndex`/`-WorkerCount`/`-WorkerResultFile`/`-RunIdOverride`/`-WorkerParentPid` 只由父进程传，不供手工调用；`$script:WorkerMode` 与全局开关 `if (-not $script:WorkerMode)` 决定是否抢互斥量、是否写 CSV/summary。
 - `Write-Log`：文本日志 + JSONL 事件双写，事件名与视频侧同风格（`batch-start`/`file-success`/`file-skipped`/`file-skipped-exists`/`file-skipped-existing-state`/`file-skipped-locked`/`file-failed`/`batch-finish`）。
 
 清单字段（`<产物>.image-batch.json`，`schemaVersion=1`）：`imagePolicyVersion`、`policySignature`、`profile`、`policy{...}`、`source{fullPath,length,lastWriteTimeUtc,sha256}`、`output{fileName,length,width,height,format,bandFormat,hasAlpha,pages}`、`verification{structureVerified,fullDecodeVerified,fullDecodeVerifiedAt,decodeVerifySkipped}`、`tool{vipsVersion,vipsPath}`、`runId`、`createdAt`。**改动这里要同时改 `Get-ResumeDecision` 与 `Read-ImageManifest`，否则旧清单会被当成 untracked。**
@@ -264,6 +265,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | 退出变量 | `$global:FFmpegBatchExitCode` / `-ExitWithCode` | `$global:ImageBatchExitCode` / `-ExitWithCode` | 同机制、不同变量名，可同会话串跑 |
 | 超时 | 探测 120 / 挂起 600 / 全解码 0 | 单文件 600（`-FileTimeoutSeconds`，一个进程管全部阶段） | 语义一致、粒度不同 |
 | 互斥 | 逐输出目录 | 输出根级命名互斥量（`Global\` 抢不到 → `SKIPPED_LOCKED`；仅创建失败才降级 `Local\`） | 粒度不同，语义一致 |
+| 并发 | 无（一次一个文件，靠 x265 线程池吃满 CPU） | `-MaxWorkers N` 起 worker 子进程，默认 1 = 串行；每 worker 单 vips 线程、`BelowNormal` | 图片侧独有（x265 已是多线程，再加进程并发收益低且峰值内存不可控） |
 | Profile 真值 | 三处副本 + 一致性测试 | `image-profiles.json` 单点，脚本启动即读 | 图片更严 |
 | 验证等级 | `FULL_DECODE` / `STRUCTURE_ONLY` / `UNKNOWN` | 同三档，字段名也相同 | 一致 |
 
@@ -289,7 +291,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | `Test-Image-Format-Safety.ps1` | GIF/APNG/动画 WebP/多页 TIFF、伪装扩展名、截断与零字节 | 计划 |
 | `Test-Image-Filename.ps1` | 中文、空格、`[]`、全角标点、大小写冲突、多根标签 | 计划 |
 | `Test-Image-Timeout.ps1` | 永不退出的 vips 桩、进程树终止、临时文件清理 | 计划（Phase 1 已用"大图 + 1 秒超时"手工验证同一路径） |
-| `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（21 项，当前 20 PASS / 1 WARN） |
+| `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（28 项，当前 27 PASS / 1 WARN） |
 
 ### 10.6 实现顺序与红线
 
@@ -347,4 +349,17 @@ Phase 2 追加的续跑与记账项：
 | `-Overwrite` | 已有产物 + 该开关 | 无条件重压，`SUCCESS` 并刷新清单 |
 | 输出根被占 | 另一进程持有同名 Global 互斥量 | 整批 `SKIPPED_LOCKED`、exit=0，不写任何产物 |
 | 互斥量释放后 | 占用进程退出后再跑 | 正常处理（验证过不会"降级 Local 蒙混过去"） |
+
+并发（`-MaxWorkers`）追加项：
+
+| 场景 | 操作 | 期望 / 实测 |
+|---|---|---|
+| 串行 vs 并行一致性 | 8 张 24MP JPEG，`-MaxWorkers 1` 与 `4` 各跑一次（不同输出根） | 耗时 4.4 s / 3.3 s；8 份产物 SHA-256 逐字节相同；CSV 行序与串行一致 |
+| 三层限流 | 16 逻辑核、9.78 GB 空闲，`-MaxWorkers 16` | 先被 CPU 削到 8（`workers-cpu-capped`），再被内存削到 6（`workers-memory-capped`）；summary 记 `maxWorkers=16`、`effectiveWorkers=6` |
+| 多根 + 标签并发 | `-InputPath A,B -InputName albumA,albumB -MaxWorkers 2` | 按标签落 `albumA\`/`albumB\`，两 worker 各自处理的文件不串位 |
+| 预检跳过项 | 混入 `photo.bmp`（不支持） | 由父进程就地出行 `SKIPPED_UNSUPPORTED_FORMAT`，不占 worker |
+| 并发续跑 | 对并发产物原样重跑 | 全部 `SKIPPED_EXISTS`、exit=0（续跑判定仍在父进程做完，worker 只收"真要处理"的条目） |
+| worker 被强杀 | 运行中 `Stop-Process` 杀掉一个 worker | 该片 4 行按 `FAILED` 记账（原因指向 `worker-image-*-w<i>.console.log`）、其余 4 行 SUCCESS、exit=1 |
+| 父进程被强杀 | 运行中杀掉父 pwsh | 6 s 后无残留 worker（子进程每文件前查父 PID，消失即 `exit 1`） |
+| 并发期间第二实例 | 第一批并发运行中，对同一输出根再起一批 | 第二批整批 `SKIPPED_LOCKED`、exit=0（父进程持锁，worker 不参与抢锁） |
 

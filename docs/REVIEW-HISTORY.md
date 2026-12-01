@@ -616,6 +616,27 @@ README 里写的"续跑"很容易做成"看起来跳过、实际没验证"。这
 
 Phase 2 实机矩阵（12 个场景）见 `docs/CODE-MAP.md` §10.7；契约测试结果 PASS 20 / WARN 1（`SKIPPED_HDR_OR_10BIT` 是历史状态）/ FAIL 0。
 
+### 8.8 并发（`-MaxWorkers`）实现期自查（2026-12-01）
+
+用户的要求是"并发要做限制，防止卡死卡掉系统"，所以这轮的验收标准不是"跑得更快"，而是"**并发永远不越过上限、失败永远不丢行**"。落地过程中踩到四个问题，其中前两个是 PowerShell 层面的坑，与业务无关，但都会以"整批全灭"的形式出现：
+
+| 问题 | 现象 | 根因 | 修法 |
+|---|---|---|---|
+| 参数绑定崩在启动瞬间 | `& script -MaxWorkers 4` 立刻抛 `System.ArgumentException: Argument types do not match`，堆栈指向 `PSEnumerableBinder` / `PSToObjectArrayBinder` | PowerShell 把 `List[object]`（元素是 `PSCustomObject` 或 `OrderedDictionary`）绑到 `[object[]]` 参数、或对这类 list 用 `@()` 包一层时，`MaybeDebase` 会构造类型不匹配的条件表达式而抛错。`-Work @($work)` 与 payload 里 `entries = @($jobEntries)`、`rows = @($script:Rows)` 都中招 | 一律改为 `.ToArray()`；实测改用后立即正常。判据：凡是把泛型 List 交给参数或塞进哈希表字面量，都用 `ToArray()` |
+| worker 结果全部对不上号 | 8 个文件 8 行 `FAILED`，但 4 份 `worker-*.json` 里全是 SUCCESS | 用 `$row.Sequence` 做主键，但 `New-Row` 产出的行里没有 `Sequence` 字段，`$rows[[int]$null]` 全落到 0 号键 | 父进程建 `源全路径 → 序号` 映射，按 `row.Source` 回查；查不到的行记 `worker-row-unknown` 事件而不是静默丢弃 |
+| 子进程找不到 vips | worker 一启动就抛"找不到 vips.exe" | `-VipsPath` 是父进程参数，子进程不继承 | 拉子进程时显式续传 `-VipsPath`；同理校验其它路径类参数都要显式传 |
+| 契约脚本在 5.1 上解析 JSON 失败 | `ConvertFrom-Json` 抛 `ArgumentException`，只在 Windows PowerShell 5.1 出现 | `image-profiles.json` 有意无 BOM，`Get-Content -Raw` 在 5.1 默认按 ANSI 解码，中文 `note` 变乱码后 JSON 解析失败；7 默认 UTF-8，故只在 5.1 暴露 | 显式 `-Encoding UTF8`；这条顺便说明"两个运行时都要跑"不是形式主义 |
+
+并发侧的验收矩阵（8 项）见 `docs/CODE-MAP.md` §10.7 末表，关键结论：
+
+- **产物一致性**：8 张 24 MP 图，串行与 4 workers 的 8 份产物 SHA-256 逐字节相同、CSV 行序一致。并发不改变编码结果，只改变调度。
+- **限流生效且可解释**：16 逻辑核、9.78 GB 空闲，`-MaxWorkers 16` 先被 CPU 上限削到 8、再被内存折算削到 6；事件里带 `requested/effective/peakBytes/freeBytes`，summary 记 `maxWorkers`/`effectiveWorkers`。
+- **不丢行**：强杀一个 worker → 它那片的 4 行按 `FAILED` 记账（原因指向 `worker-image-*-w<i>.console.log`），另 4 行 SUCCESS，exit 1；不会出现"少了几行没人知道"。
+- **不留孤儿**：强杀父进程 → 6 s 内 worker 全部退出（每个文件前比对 `-WorkerParentPid`）；父进程 `finally` 里还会对存活子进程 `Kill($true)`。
+- **锁语义不变**：并发期间对同一输出根再起一批，第二批整批 `SKIPPED_LOCKED`、exit 0——worker 不参与抢锁，所以不会被自己的父进程误判。
+
+契约测试同步扩到 28 项（新增 7 条并发断言），pwsh 7 与 5.1 都是 PASS 27 / WARN 1 / FAIL 0。
+
 ## 附录 A：V3.8.1 一致性核验（61 项断言）
 
 核验日期：2026-11-28

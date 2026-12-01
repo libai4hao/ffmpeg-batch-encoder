@@ -30,7 +30,7 @@
 - `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`：图片压缩子系统实施规格——方案已定稿、Phase 0/1/2 已落地（`Compress-Image.ps1` 清单、续跑、报表）
 - `docs/IMAGE-FORMAT-POLICY.md`：libvips 8.18.8 能力矩阵与保存契约实测记录（丢 alpha、APNG 不可见、`--vips-fatal` 退出码等）
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
-- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单），秒级完成、不调用 ffmpeg/libvips
+- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流），28 项断言、秒级完成、不调用 ffmpeg/libvips
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `CHANGELOG.md`：版本变更记录
 - `docs/REVIEW-HISTORY.md`：审查记录合并版——V3.8 到 V3.10.1 的每轮发现、处理与仍然开放的已知限制；§8 是图片方案复核
@@ -558,7 +558,22 @@ D:\Encoded\Movies\
 
 同一输出根不允许两个实例同时写（命名互斥量 `Global\ffmpeg-batch-encoder-image-<路径哈希>`，权限不足时降级 `Local\`）：抢不到就把整批记 `SKIPPED_LOCKED`，不猜也不并发写。
 
-**还没做**：进程级 `-MaxWorkers` 并发（当前严格串行、每进程单线程）、`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）、`Test-Image-Regression.ps1`（完整回归矩阵仍靠手工跑）。其余契约有 `Test-Media-Contract.ps1` 静态把关。
+**并发与限流**：默认严格串行（`-MaxWorkers 1`）。要提速时给 `-MaxWorkers N`，起的是**独立的 pwsh worker 子进程**，父进程只负责扫描、分片、合并与出报表——所以并发度是进程数，不是线程数。
+
+```powershell
+# 4 个 worker；实际生效数会被 CPU/内存/文件数三层上限削减，日志里会写明为什么被削
+.\Compress-Image.ps1 -InputPath "D:\Photos\2026-11" -OutputPath "D:\Archive\2026-11" -Profile photo -MaxWorkers 4
+```
+
+- 子进程复用同一份脚本（内部参数 `-WorkerJobsFile`），不重扫目录、不重新探测、**不抢输出根互斥量**（抢了必然失败，会把整批误判成 `SKIPPED_LOCKED`）；
+- 每个 worker 只开 **1 个 libvips 线程**（Phase 0 实测单图多线程无收益，只会同时抬高内存峰值），进程优先级降到 **BelowNormal**，跑批时前台仍然可用；
+- 三层限流，任何一层生效都记事件（`workers-cpu-capped` / `workers-memory-capped`）：CPU `min(8, 逻辑核 - 1)`；内存按"本批最大一张图 宽×高×通道×位深×8 + 96 MB"估单 worker 峰值，只允许吃掉空闲物理内存的 45%；并发数不超过真正要处理的张数；
+- 8 张 24MP 图实测：串行 4.4 s，4 进程 3.3 s（含固定启动开销约 1.2 s），产物与串行**逐字节相同**；
+- worker 崩溃或被杀时它那片文件不丢：缺失的行按 `FAILED` 记账、退出码 1，原因指向 `worker-image-<runId>-w<i>.console.log`；父进程被中断时子进程发现父 PID 消失会自行退出，不留孤儿进程。
+
+并发时 `_logs` 下会多出 `jobs-image-<runId>.json`（分片作业）、`worker-image-<runId>-w<i>.json`（分片结果）和 `...-w<i>.console.log`；worker 自己的日志/事件仍按 `-image-` 命名，`Search-Logs.ps1 -MediaType image` 照样搜得到。
+
+**还没做**：`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）、`Test-Image-Regression.ps1`（完整回归矩阵仍靠手工跑）。其余契约有 `Test-Media-Contract.ps1` 静态把关。
 
 ## 退出码与计划任务
 
@@ -581,4 +596,4 @@ D:\Encoded\Movies\
 - **AMF 已实机验证，但质量口径未对齐**：RX 6650 XT + FFmpeg `2026-11-11` 上 `-qp_i`/`-qp_p` 组合实跑通过（主脚本与基准脚本），6 秒 640×360 SDR 样片约 441–455 FPS。AMF 的 CQP 数值与 x265 CRF 不等价，同数字不代表同质量/同体积，按内容 A/B 才能定 QP。报表已把码控模式与质量目标分列（`RateControl`/`QualityTarget`/`QpI`/`QpP`），所以 CSV 里 AMF 行不会再被读成 x265 的 CRF。
 - 真实 HDR 素材仍缺少实机验证；VFR 素材已在 V3.8.8 端到端验证（111 分钟 VFR 录屏，时间戳 passthrough、时长校验、完整解码与续跑均通过）。`profiles.json` 只是文档化参数清单，不是运行时配置；它与两处脚本定义的一致性由 `Test-Profile-Consistency.ps1` 保证（`Test-Regression.ps1` 第 14 步也会跑）。
 - **截断/损坏源文件会被时长校验拒绝**：容器声明时长与实际可解码内容不符时（如下载不完整的 MP4），编码能完成但输出时长校验会判 FAILED，不发布截断输出；这是设计行为，请修复或重新获取源文件。
-- **图片子系统到 Phase 2（无并发）**：`Compress-Image.ps1` 有清单与五态续跑、完整解码验证、CSV/summary 报表，但仍是**严格串行**（每进程单线程，没有 `-MaxWorkers`）。图片侧不做 TIFF/BMP/HEIC/AVIF/JXL/PDF/PSD/SVG/TGA/RAW 输入，HEIC 只读不写。清单里记了源与 libvips 的绝对路径（运行期需要），跨机器拷归档目录时这些字段只记录、不参与续跑判定。
+- **图片子系统到 Phase 2（并发可选、默认串行）**：`Compress-Image.ps1` 有清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers N` 可起 worker 子进程并发，默认 1 仍严格串行，有效并发被 CPU/内存/文件数三层上限约束（见 §9）。图片侧不做 TIFF/BMP/HEIC/AVIF/JXL/PDF/PSD/SVG/TGA/RAW 输入，HEIC 只读不写。清单里记了源与 libvips 的绝对路径（运行期需要），跨机器拷归档目录时这些字段只记录、不参与续跑判定。并发状态下 worker 被强杀会留下该片的 `.partial`/`.tmp` 临时文件（不会发布、也不会写清单），下次续跑按 `SKIPPED_UNTRACKED_EXISTING` 或重压处理。
