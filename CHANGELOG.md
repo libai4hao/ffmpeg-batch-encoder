@@ -1,5 +1,12 @@
 ﻿# Changelog
 
+## 未发布 — 图片内容分类复核与基准脚本两处可用性修复（2026-12-01）
+
+- **内容分类实测（实拍 / UI 截图 / 噪点 / 半透明四类）**：`Benchmark-Image-Profile.ps1` 逐类跑 JPEG Q80/85/92、WebP Q82、PNG(photo vs graphics)。关键数字：UI 截图转 JPEG **体积反而涨 51–118%**（PSNR 却有 57–69 dB，说明不是画质问题是格式选错），同图 `graphics` PNG 无损 −66%、WebP Q82 只剩 5.7 KB；噪点类 JPEG Q85 只到 3.41 MB 且 PSNR 29.4 dB，PNG 只省 15%；半透明源 WebP −58%、PSNR 53 dB，JPEG 需底色且画质指标失效；实拍 Q80/Q85/Q92 = −64%/−57%/−16%，与首轮一致。**决定：不新增 profile、不做内容自动侦测**（自动判"截图还是照片"属隐性决策，判错就静默用错档），改为在 README 给"按内容选 Profile/格式"的指引表。完整表格与口径见 `docs/IMAGE-QUALITY-BENCHMARK.md` 新增的「内容分类复核」节。
+- **`Benchmark-Image-Profile.ps1` 新增 `-AlphaBackground` 并透传**：流水线在 `-TargetFormat JPEG` 下强制要求显式底色，基准脚本原先不传，导致所有 JPEG 格必然 0 张 / exit 1（首轮报告因此只有 Source/WebP 格）。现在 `-AlphaBackground "255 255 255"` 可让 JPEG 格正常测。
+- **`Benchmark-Image-Profile.ps1` 明确"一次只测一个输入根"**：子进程用 `pwsh -File` 启动，`-File` 不做参数解析，多值数组参数只吃第一个值，其余会被当成位置参数硬绑到后面的参数（实测绑到 `-MaxLongEdge` 抛类型转换）；拼成逗号串也不行（`-File` 不拆逗号，整个串被当成一个不存在的路径）。现在传多个根时只测第一个并给 WARN。要测多个根就分开调用，或合并到同一父目录配 `-Recursive`。
+- 回归：`Test-Image-Benchmark.ps1` 14/14 通过。
+
 ## 未发布 — 图片侧待办复核：WebP 并发内存系数（2026-12-01）
 
 - **推翻「WebP 并发内存被低估约 2 倍」的结论**：原判断是从"WebP 单进程 145.6 MB vs JPEG 43.5 MB"的编码器占用比推出来的，没有和估算公式本身对比。用同一张 15.9 MP 手机照片直接采样 `vips.exe` 工作集复核，`Get-EffectiveWorkerCount` 的"8 × 像素字节 + 96 MB"口径对两种格式都偏保守 2.3–7.9 倍：1 MP JPEG 15 MB / 1 MP WebP 52 MB / 15.9 MP WebP 136 MB（估算分别 118、118、460 MB）；15.9 MP WebP 4 并发合计峰值 414 MB（估算 1842 MB），且合计仅单进程的 3 倍，说明 worker 之间有共享页、不线性叠加。"96 MB 固定开销"对 WebP 也够（1 MP 实测 52 MB 在 96 MB 之内）。**结论：不加 per-worker 系数、不改公式**；WebP 的真实代价是耗时（约 2.6 倍）和文字边缘发糊，不是内存。

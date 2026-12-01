@@ -59,6 +59,10 @@
 .EXAMPLE
     .\Benchmark-Image-Profile.ps1 -InputPath "D:\Photos\人物" -Quality 85 -MaxLongEdge 0,2560,1920 -TargetFormat Source,WebP
 
+.EXAMPLE
+    # 测 JPEG 输出必须给底色，否则流水线的 alpha 守卫会让这一格 0 张、exit 1
+    .\Benchmark-Image-Profile.ps1 -InputPath "D:\Photos\截图" -Profile graphics -TargetFormat JPEG -AlphaBackground "255 255 255"
+
 .NOTES
     退出码：0 全部格子跑完（个别格子失败会在报告里标出并计入 exit 1）；1 有格子失败或环境不可用；2 样本为 0。
 #>
@@ -76,6 +80,9 @@ param(
     [ValidateRange(0, 100000)][int]$SampleLimit = 0,
     [switch]$NoQualityMetric,
     [switch]$KeepOutputs,
+    # 只有目标格是 JPEG 时才需要（流水线在 -TargetFormat JPEG 下强制要求显式底色）。
+    # 不传时 JPEG 格会 exit 1，报告里会显示 0 张——这是流水线的显式决策，不是基准脚本坏了。
+    [string]$AlphaBackground = "",
     [string]$CsvPath = "",
     [string]$JsonPath = "",
     [string]$MarkdownPath = "",
@@ -95,6 +102,10 @@ $script:VipsHeader = ""
 $script:FFmpeg = ""
 $script:Rows = New-Object System.Collections.Generic.List[object]
 $script:Started = Get-Date
+if ($InputPath.Count -gt 1) {
+    Write-Warning ("一次只能测一个输入根（子进程用 pwsh -File 启动，多值数组参数传不过去），本次只测：{0}。其余请分开调用。" -f $InputPath[0])
+    $InputPath = @($InputPath[0])
+}
 
 # ---------------------------------------------------------------------------
 # 基础工具
@@ -359,11 +370,16 @@ foreach ($cell in $matrix) {
     $outDir = Join-Path (Join-Path $WorkRoot ("run-{0:d2}" -f $index)) "out"
     if (-not (Test-Path -LiteralPath $outDir)) { [void][IO.Directory]::CreateDirectory($outDir) }
 
-    $arguments = @("-InputPath") + $InputPath + @("-OutputPath", $outDir, "-Profile", $cell.Profile, "-VipsPath", $script:Vips)
+    # 一次只能测一个输入根：子进程是 pwsh -File 启动的，-File 不做参数解析，
+    # 多值数组参数只吃第一个值，其余会被当成位置参数硬绑到后面的参数上（实测绑到 -MaxLongEdge 报转换失败）；
+    # 拼成逗号串也不行（-File 不拆逗号，整个串被当成一个不存在的路径）。
+    # 要测多个根，就分多次调用，或把它们放在同一个父目录下用 -Recursive。
+    $arguments = @("-InputPath", $InputPath[0]) + @("-OutputPath", $outDir, "-Profile", $cell.Profile, "-VipsPath", $script:Vips)
     if ($cell.TargetFormat -ne "Source") { $arguments += @("-TargetFormat", $cell.TargetFormat) }
     if ($cell.Quality -gt 0) { $arguments += @("-Quality", [string]$cell.Quality) }
     if ($cell.MaxLongEdge -gt 0) { $arguments += @("-MaxLongEdge", [string]$cell.MaxLongEdge) }
     if ($Recursive) { $arguments += "-Recursive" }
+    if (-not [string]::IsNullOrWhiteSpace($AlphaBackground)) { $arguments += @("-AlphaBackground", $AlphaBackground) }
     $arguments += "-ExitWithCode"
 
     Write-Host ("[{0}/{1}] {2}" -f $index, $matrix.Count, $cellName) -ForegroundColor Cyan -NoNewline

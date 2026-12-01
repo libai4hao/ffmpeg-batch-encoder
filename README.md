@@ -642,7 +642,13 @@ D:\Encoded\Movies\
 .\Benchmark-Image-Profile.ps1 -InputPath "D:\Photos\人物" -TargetFormat Source,WebP -Quality 82
 ```
 
-它按矩阵逐格跑真实流水线（格式推导、alpha 守卫、不变大不发布、完整解码验证全都生效），量压缩率、耗时、vips 峰值内存，有 FFmpeg 时再算 PSNR/SSIM，输出 CSV + JSON + Markdown 三份报告；`-SampleLimit` 控制样本数，`-NoQualityMetric` 只量体积与耗时，默认跑完清掉产物只留报告。2026-12-01 三张 16MP 手机照片的实测结果与结论见 `docs/IMAGE-QUALITY-BENCHMARK.md`。
+它按矩阵逐格跑真实流水线（格式推导、alpha 守卫、不变大不发布、完整解码验证全都生效），量压缩率、耗时、vips 峰值内存，有 FFmpeg 时再算 PSNR/SSIM，输出 CSV + JSON + Markdown 三份报告；`-SampleLimit` 控制样本数，`-NoQualityMetric` 只量体积与耗时，默认跑完清掉产物只留报告。2026-12-01 的实测结果与结论见 `docs/IMAGE-QUALITY-BENCHMARK.md`（首轮 3 张 16MP 手机照片 + 补跑的内容分类矩阵）。
+
+两个使用限制：**一次只测一个输入根**（子进程用 `pwsh -File` 启动，多值数组参数传不进去，传多个时只测第一个并给 WARN，其余请分开调用，或把根目录合并到同一父目录配 `-Recursive`）；**目标格是 JPEG 时必须给 `-AlphaBackground`**（流水线在 `-TargetFormat JPEG` 下强制要求显式底色，不给的话该格 0 张、exit 1，报告里会如实标出）。
+
+```powershell
+.\Benchmark-Image-Profile.ps1 -InputPath "D:\Shots" -TargetFormat JPEG -AlphaBackground "255 255 255"
+```
 
 **还没做**：`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）；ICC/XMP/IPTC 保真（16 位位深已由 `Test-Image-Tiff.ps1` 覆盖：16 位 TIFF → 16 位 PNG）。静态契约由 `Test-Media-Contract.ps1` 把关。
 
@@ -672,7 +678,16 @@ D:\Encoded\Movies\
 - **HEIC 在本构建完全不可读**：头能读、像素读不出（缺 `libde265` HEVC 解码插件），HEIC 仍按 `SKIPPED_UNSUPPORTED_FORMAT` 拒绝而不是尝试后失败；换构建或先转码才能处理。
 - **图片侧截断源默认被容错解码**：截断的 JPEG/PNG 在 libvips 里可能"能解"，产物会通过完整解码验证并正常发布；要拦这类源请加 `-RequireCompleteFile`（见 §9）。这不是解码器的缺陷，而是容错策略，默认关掉是为了不改变既有归档行为。
 - **图片子系统已到 Phase 4（并发可选、默认串行）**：`Compress-Image.ps1` 有清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers N` 可起 worker 子进程并发，默认 1 仍严格串行，有效并发被 CPU/内存/文件数三层上限约束（见 §9）。`Benchmark-Image-Profile.ps1` 把"换参数值不值"固化成一条命令，但结论只对测过的素材成立（见下一条）。图片侧 TIFF/BMP/AVIF 只作为源支持（TIFF、BMP 默认落 PNG，TIFF 多页整份跳过；AVIF 默认落 JPEG），HEIC 因构建缺 `libde265` 读不出像素、JXL/PDF/PSD/SVG/TGA/RAW 输入仍不支持。BMP 读入依赖构建里的 ImageMagick 委托（`magickload`）。清单里记了源与 libvips 的绝对路径（运行期需要），跨机器拷归档目录时这些字段只记录、不参与续跑判定。并发状态下 worker 被强杀会留下该片的 `.partial`/`.tmp` 临时文件（不会发布、也不会写清单），下次续跑按 `SKIPPED_UNTRACKED_EXISTING` 或重压处理。
-- **基准数据只代表一类素材**：`docs/IMAGE-QUALITY-BENCHMARK.md` 的首轮结论来自 3 张 16MP 手机人像/告示照片（Q85 −75.2%，Q80 −79.9%，Q75 −82.9%，PSNR/SSIM 随档位变化见文档）。风景、截图、透明 PNG、高噪点夜景这四类还没跑，"默认档"因此保持 Q85 不动；换成自己素材重跑 `Benchmark-Image-Profile.ps1` 得到的数字才是可用的。
+- **按内容选档，不要一套参数吃所有素材**：`docs/IMAGE-QUALITY-BENCHMARK.md` 里有首轮 3 张 16MP 照片的曲线，也有 2026-12-01 补跑的"实拍 / 截图 / 噪点 / 半透明"四类矩阵。实测最直接的结论是格式比质量更关键：
+
+  | 内容 | 建议 | 实测依据 |
+  | --- | --- | --- |
+  | 实拍照片（人像、风景、生活照） | `-Profile photo`（JPEG Q85）；想更小用 `-TargetFormat WebP -Quality 82` | Q80/Q85/Q92 = −64%/−57%/−16%，PSNR 43.9/44.6/49.3 dB；WebP Q82 只有 JPEG Q85 的 36% 体积，PSNR 差 0.75 dB，耗时 1.4 倍 |
+  | 截图、UI、线稿、带文字海报 | `-Profile graphics`（PNG compression 9） | 合成 UI 截图：JPEG 反而**变大 51–118%**；PNG 无损且 −66%，WebP Q82 只剩 5.7 KB |
+  | 需要透明 | `-Profile graphics` 保 PNG，或 `photo + WebP` | WebP 保 alpha、−58%、PSNR 53 dB；JPEG 必须先给 `-AlphaBackground`，画质指标失效 |
+  | 高噪点夜景 | 提高质量档（Q90 以上）或干脆不压 | JPEG Q85 只省 68% 但 PSNR 掉到 29 dB，PNG 只省 15% |
+
+  工具**不自动判断内容**：截图和照片的边界靠文件名猜不准，判错就是静默用错档，所以保持 photo/graphics 两档由你选。默认值仍是 Q85 不动；换自己的素材重跑 `Benchmark-Image-Profile.ps1` 得到的数字才是可用的。
 - **WebP 的并发内存系数不需要单独提（原"低估"结论已实测推翻）**：早先只看"WebP 单进程 145 MB vs JPEG 46 MB"，据此推断并发估算会低估占用。2026-12-01 用同一张 15.9 MP 手机照片直接采样 `vips.exe` 工作集复核，结论相反——`Get-EffectiveWorkerCount` 的"8 × 像素字节 + 96 MB"口径对两种格式都偏保守 2–8 倍：
 
   | 场景 | 实测单进程峰值 | 现有估算 |

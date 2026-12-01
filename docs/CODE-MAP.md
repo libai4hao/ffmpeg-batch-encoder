@@ -19,7 +19,7 @@ docs/                     方案、代码地图与审查记录（PROJECT-PLAN / 
 
 [图片流水线 —— 详细地图见 §10]
 Compress-Image.ps1            图片主脚本：单图 / 单目录 / 多目录（已交付）
-Benchmark-Image-Profile.ps1   图片基准：矩阵跑真实流水线 + PSNR/SSIM + 峰值内存（已交付）
+Benchmark-Image-Profile.ps1   图片基准：矩阵跑真实流水线 + PSNR/SSIM + 峰值内存（已交付；一次只测一个输入根，JPEG 格需 -AlphaBackground）
 Run-ImageBatch.ps1            图片批次编排（暂不做，-InputPath 已支持多根）
 image-profiles.json           图片 Profile 唯一运行时配置（不是说明副本）
 Test-Image-*.ps1              图片环境/回归/元数据/格式安全/路径/超时/TIFF/BMP/AVIF/基准 测试
