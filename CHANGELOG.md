@@ -1,6 +1,6 @@
 ﻿# Changelog
 
-## 未发布 — Phase 4 基准脚本 + 真机照片实测 + JXL/RAW 能力探测（2026-12-01，视频代码无变更）
+## V3.14.0 — Phase 4 基准脚本、真机照片实测与 JXL/RAW 探测（2026-12-01，视频代码无变更）
 
 - **新增 `Benchmark-Image-Profile.ps1`（Phase 4 交付）**：把"换参数值不值"从手工跑批固化成一条命令。按 `Profile × TargetFormat × Quality × MaxLongEdge` 矩阵逐格调用真实 `Compress-Image.ps1`（格式推导、alpha 守卫、不变大不发布、完整解码验证全部生效），读回流水线自己的 CSV，再用 FFmpeg `psnr`/`ssim` 算画质（尺寸不同时先 lanczos 缩到产物尺寸），同时每 80 ms 采样 `vips.exe` 工作集取峰值。输出 CSV（逐格）+ JSON（汇总）+ Markdown（可直接贴文档）。矩阵维度接受 `-Quality 75,85` 与 `-Quality 75 85` 两种写法——pwsh `-File` 会把 "75,85" 解析成整数 7585，必须自己拆。默认跑完删掉 `run-*` 产物只留报告。踩到两个 PowerShell 坑：局部 `$rows` 会覆盖 `$script:Rows`（大小写不敏感，报 "Collection was of a fixed size"）；`[ordered]@{}` 里不能直接塞 `if` 表达式或 `List[T]`（报 "Argument types do not match"），要先算成变量 / `.ToArray()`。
 - **新增 `Test-Image-Benchmark.ps1`（14 项）**：把基准报告本身当被测对象——三份报告落地、CSV 行数=格数、必需列齐全、压缩率与字节数自洽（±0.02）、每格文件数、JSON 汇总字段、Markdown 表头与变体行、FFmpeg 缺失时降级 SKIP、`-NoQualityMetric` 全 SKIP 且不写画质值、`run-*` 默认清理而报告保留。
@@ -9,13 +9,13 @@
 - **RAW 能力探测（结论：不实现）**：`dcrawload` 已注册且扩展名覆盖 3fr/arw/cr2/cr3/dng/nef/orf/raf/rw2 等，但本机无真实相机文件，**能否解出像素未验证**；即便能解，RAW 还要求决定去马赛克位深、色彩矩阵、白平衡与曝光补偿由谁定、落 16-bit 还是 8-bit——这些都会改像素值，和"不替用户做隐性决策"的原则冲突。建议路径是外部转 16-bit TIFF（本工具已支持作为输入）再压。
 - **文档**：README 文件清单与 §9 增加基准脚本用法与九脚本 148 项；`docs/CODE-MAP.md` 文件清单、§10.5 表（新增 Benchmark 行）、项数与实现状态同步；`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` 状态行、§13 目录树、Phase 4 段改为已交付。
 
-## 未发布 — 真机照片实测反馈：变大事件 + 相机标签断言（2026-12-01，视频代码无变更）
+### 真机照片实测反馈：变大事件 + 相机标签断言（2026-12-01，视频代码无变更）
 
 - **新增 `file-output-larger-than-source` WARN 事件（产品代码变更）**：显式 `-TargetFormat` 换格式时产物可以比源大（同格式重压有 `SKIPPED_NOT_SMALLER` 拦着，换格式则是设计允许），此前只有 CSV 的 `LargerThanSource` 布尔列和清单字段，控制台那句"已记录在事件流"其实只写在 `file-success` 的 payload 里，没法按事件名筛。现在每个比源大的产物单独写一条事件（带 `source/sourceBytes/outputBytes`），`Search-Logs.ps1 -MediaType image` 能直接捞。起因：3 张 16MP 手机 JPEG 走 `-TargetFormat PNG` 后从 18.58 MB 涨到 74.3 MB（400%），而整批退出码仍是 0，只有一处黄色提示。
 - **`Test-Image-Metadata.ps1` 增加"重编码保留相机标签"（9 → 11 项）**：真机照片实测 `vipsheader -a` 的 79 个字段在重编码前后完全一致，这个行为此前没有任何断言保护——换个 `jpegsave` 参数（例如将来的 `--strip`）就会静默丢掉 Make/Model/DateTime。现在 `Add-ExifOrientation` 增加 `-WithCameraTags`，手工写一个 4 条目的 IFD0（Make `0x010F` / Model `0x0110` / Orientation `0x0112` / DateTime `0x0132`，按 tag 升序、ASCII 走数据区偏移），断言源样本带这三项、产物原样保留。踩到一个坑：`vipsheader -a` 的字符串字段带注解（`HUAWEI (HUAWEI, ASCII, 7 components, 7 bytes)`），直接 `-eq "HUAWEI"` 会假失败，新增 `Get-FieldValue` 在第一个 `" ("` 前截断后再比。
 - **`Test-Image-Heif-Avif.ps1` 增加"变大事件可检索"（15 → 16 项）**：AVIF 默认落 JPEG 的用例本来就断言 `LargerThanSource=True`，现在再断言事件流里 `file-output-larger-than-source` 恰好出现 1 次（新增 `Get-EventNames` 读最新 `events-image-*.jsonl`）。
 - **真机照片实测（3 张 Huawei 3456×4608 竖拍，共 18.58 MB）**：`-Profile photo` 默认 Q85 串行整批 2.7 s，落到 4.60 MB（−75.2%），PSNR 47.0 / 47.7 / 42.6 dB；Q75 3.18 MB（−82.9%，告示文字与二维码仍清晰可扫）、Q80 3.74 MB、Q88 5.90 MB、Q92 9.21 MB（PSNR 51–52 dB）、`-MaxLongEdge 2560` 1.59 MB（1920×2560）、`-MaxLongEdge 1920` 0.98 MB、WebP Q82 1.85 MB（PSNR 不输 JPEG，但文字/二维码肉眼发糊）。元数据零损失：79 个字段全等，orientation 0（无效值）→ 1。数据与结论文进 `Performance-Estimates.md` §8，README §9 加一条实测条目。
-- **仍未做**：Phase 5 的 JXL 与 RAW、Phase 4 的 `Benchmark-Image-Profile.ps1`（本轮数据来自手工跑批 + ffmpeg `psnr`/`ssim`，不是脚本化基准）。
+- **当时仍未做（已在本次发布补齐）**：Phase 4 的 `Benchmark-Image-Profile.ps1` 与 Phase 5 的 JXL 已在本期交付/探测完毕，见上。
 
 ## V3.13.0 — BMP 与 AVIF 输入 + alpha 推导守卫（2026-12-01，视频代码无变更）
 

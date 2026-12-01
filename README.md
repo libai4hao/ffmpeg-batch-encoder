@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.13.0
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.14.0
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。
@@ -627,7 +627,7 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.13.0）
+## 已知限制（V3.14.0）
 
 - **Windows PowerShell 5.1 不支持**：已实测 `2>`/`2>>` 在 `Stop` 下会把 FFmpeg/FFprobe 的 stderr 变成终止性异常并留下空日志，因此所有核心脚本加 `#Requires -Version 7.0`。如确实需要 5.1，必须先把所有原生命令改成 `ProcessStartInfo` 捕获（见 `docs/REVIEW-HISTORY.md` 的 V3.8.3 一节）。
 - **三段超时各管一段，互不替代**：`-StallTimeoutSeconds`（默认 600）只覆盖编码阶段的 stdout 静默；`-VerifyTimeoutSeconds`（V3.9，默认 0=关闭）覆盖新输出发布前的完整解码，超时按 `FAILED` 记事件 `decode-verify-timeout` 且不提交输出；`-ProbeTimeoutSeconds`（V3.10，默认 120）覆盖 ffprobe 探测，超时记 `probe-timeout` 并继续后续文件。`+faststart` 重写大文件期间的静默仍需靠 `-StallTimeoutSeconds` 覆盖。
@@ -642,4 +642,7 @@ D:\Encoded\Movies\
 - **AVIF 转 JPEG 有代际损失**：AVIF 源是有损的，默认落 JPEG 会再编码一次（photo Q85），像素不是原样保留；要无损请显式 `-TargetFormat PNG`，代价是体积成倍上涨（实测 95 KB → 387 KB）。
 - **HEIC 在本构建完全不可读**：头能读、像素读不出（缺 `libde265` HEVC 解码插件），HEIC 仍按 `SKIPPED_UNSUPPORTED_FORMAT` 拒绝而不是尝试后失败；换构建或先转码才能处理。
 - **图片侧截断源默认被容错解码**：截断的 JPEG/PNG 在 libvips 里可能"能解"，产物会通过完整解码验证并正常发布；要拦这类源请加 `-RequireCompleteFile`（见 §9）。这不是解码器的缺陷，而是容错策略，默认关掉是为了不改变既有归档行为。
-- **图片子系统到了 Phase 2/3/5-TIFF/BMP/AVIF（并发可选、默认串行）**：`Compress-Image.ps1` 有清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers N` 可起 worker 子进程并发，默认 1 仍严格串行，有效并发被 CPU/内存/文件数三层上限约束（见 §9）。图片侧 TIFF/BMP/AVIF 只作为源支持（TIFF、BMP 默认落 PNG，TIFF 多页整份跳过；AVIF 默认落 JPEG），HEIC 因构建缺 `libde265` 读不出像素、JXL/PDF/PSD/SVG/TGA/RAW 输入仍不支持。BMP 读入依赖构建里的 ImageMagick 委托（`magickload`）。清单里记了源与 libvips 的绝对路径（运行期需要），跨机器拷归档目录时这些字段只记录、不参与续跑判定。并发状态下 worker 被强杀会留下该片的 `.partial`/`.tmp` 临时文件（不会发布、也不会写清单），下次续跑按 `SKIPPED_UNTRACKED_EXISTING` 或重压处理。
+- **图片子系统已到 Phase 4（并发可选、默认串行）**：`Compress-Image.ps1` 有清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers N` 可起 worker 子进程并发，默认 1 仍严格串行，有效并发被 CPU/内存/文件数三层上限约束（见 §9）。`Benchmark-Image-Profile.ps1` 把"换参数值不值"固化成一条命令，但结论只对测过的素材成立（见下一条）。图片侧 TIFF/BMP/AVIF 只作为源支持（TIFF、BMP 默认落 PNG，TIFF 多页整份跳过；AVIF 默认落 JPEG），HEIC 因构建缺 `libde265` 读不出像素、JXL/PDF/PSD/SVG/TGA/RAW 输入仍不支持。BMP 读入依赖构建里的 ImageMagick 委托（`magickload`）。清单里记了源与 libvips 的绝对路径（运行期需要），跨机器拷归档目录时这些字段只记录、不参与续跑判定。并发状态下 worker 被强杀会留下该片的 `.partial`/`.tmp` 临时文件（不会发布、也不会写清单），下次续跑按 `SKIPPED_UNTRACKED_EXISTING` 或重压处理。
+- **基准数据只代表一类素材**：`docs/IMAGE-QUALITY-BENCHMARK.md` 的首轮结论来自 3 张 16MP 手机人像/告示照片（Q85 −75.2%，Q80 −79.9%，Q75 −82.9%，PSNR/SSIM 随档位变化见文档）。风景、截图、透明 PNG、高噪点夜景这四类还没跑，"默认档"因此保持 Q85 不动；换成自己素材重跑 `Benchmark-Image-Profile.ps1` 得到的数字才是可用的。
+- **WebP 的并发内存系数偏低**：实测单进程 WebP 编码峰值约 145 MB，是 JPEG（46–51 MB）的近 3 倍，而现有并发内存估算按 JPEG 量级推算，`-MaxWorkers` 跑 WebP 时会低估占用；在低内存机器上跑 WebP 批量请手动把并发压到 2 以内。
+- **JXL 写端不支持透明**：`jxlsave` 对 1/3 band 正常（`--lossless` 回读与源逐像素一致），但 4 band 一律报 `JxlEncoderSetBasicInfo error`，所以将来即使放开 JXL 输出也不能承诺保 alpha；当前 JXL 既不作为输入也不作为输出。RAW 同理不在范围内——`dcrawload` 虽注册，但真机文件未验证，且去马赛克/白平衡/色彩矩阵由谁决定没有共识，建议外部转 16-bit TIFF（本工具已支持）再压。

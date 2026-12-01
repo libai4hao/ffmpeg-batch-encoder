@@ -1,6 +1,6 @@
 # 图片压缩子系统工程方案
 
-> 状态：**方案已定稿；Phase 0（引擎能力验证）、Phase 1（核心流水线）、Phase 2（清单/续跑/验证/报表）、Phase 3（检索扩展与契约校验）、受限并发（`-MaxWorkers`）、Phase 4（基准脚本 `Benchmark-Image-Profile.ps1` + `docs/IMAGE-QUALITY-BENCHMARK.md`）、Phase 5 的 TIFF/BMP/AVIF 输入已完成、HEIC 判定为构建阻断（2026-12-01），已随 **V3.13.0** 定版**。已存在：`Test-Image-Environment.ps1`、`Compress-Image.ps1`、`image-profiles.json`、`Test-Media-Contract.ps1`、`Benchmark-Image-Profile.ps1`，`Search-Logs.ps1` 已支持 `-MediaType`。JXL 与 RAW 的能力边界已实测并记录在 `docs/IMAGE-FORMAT-POLICY.md` §4.9（JXL 写端不支持 alpha，RAW 未验证且不计划实现）。本文其余章节是 Phase 5 剩余格式与编排脚本的目标规格，**不要因为写了就以为已经实现**。
+> 状态：**方案已定稿；Phase 0（引擎能力验证）、Phase 1（核心流水线）、Phase 2（清单/续跑/验证/报表）、Phase 3（检索扩展与契约校验）、受限并发（`-MaxWorkers`）、Phase 4（基准脚本 `Benchmark-Image-Profile.ps1` + `docs/IMAGE-QUALITY-BENCHMARK.md`）、Phase 5 的 TIFF/BMP/AVIF 输入已完成、HEIC 判定为构建阻断（2026-12-01），已随 **V3.13.0** 定版，Phase 4 随 **V3.14.0** 定版（2026-12-01）**。已存在：`Test-Image-Environment.ps1`、`Compress-Image.ps1`、`image-profiles.json`、`Test-Media-Contract.ps1`、`Benchmark-Image-Profile.ps1`，`Search-Logs.ps1` 已支持 `-MediaType`。JXL 与 RAW 的能力边界已实测并记录在 `docs/IMAGE-FORMAT-POLICY.md` §4.9（JXL 写端不支持 alpha，RAW 未验证且不计划实现）。本文其余章节是 Phase 5 剩余格式与编排脚本的目标规格，**不要因为写了就以为已经实现**。
 > 基线代码：`ffmpeg-batch-encoder` **V3.10.1**（`Compress-Video.ps1` 1595 行；`kitVersion=3.8`）。
 > 目标平台：Windows 11 x64、PowerShell 7（5.1 明确不支持）。
 > 主引擎：libvips **8.18.8** Windows x64 预编译包（版本策略见 §3.1）。
