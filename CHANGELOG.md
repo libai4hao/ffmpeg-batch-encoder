@@ -1,5 +1,13 @@
 ﻿# Changelog
 
+## 未发布 — 真机照片实测反馈：变大事件 + 相机标签断言（2026-12-01，视频代码无变更）
+
+- **新增 `file-output-larger-than-source` WARN 事件（产品代码变更）**：显式 `-TargetFormat` 换格式时产物可以比源大（同格式重压有 `SKIPPED_NOT_SMALLER` 拦着，换格式则是设计允许），此前只有 CSV 的 `LargerThanSource` 布尔列和清单字段，控制台那句"已记录在事件流"其实只写在 `file-success` 的 payload 里，没法按事件名筛。现在每个比源大的产物单独写一条事件（带 `source/sourceBytes/outputBytes`），`Search-Logs.ps1 -MediaType image` 能直接捞。起因：3 张 16MP 手机 JPEG 走 `-TargetFormat PNG` 后从 18.58 MB 涨到 74.3 MB（400%），而整批退出码仍是 0，只有一处黄色提示。
+- **`Test-Image-Metadata.ps1` 增加"重编码保留相机标签"（9 → 11 项）**：真机照片实测 `vipsheader -a` 的 79 个字段在重编码前后完全一致，这个行为此前没有任何断言保护——换个 `jpegsave` 参数（例如将来的 `--strip`）就会静默丢掉 Make/Model/DateTime。现在 `Add-ExifOrientation` 增加 `-WithCameraTags`，手工写一个 4 条目的 IFD0（Make `0x010F` / Model `0x0110` / Orientation `0x0112` / DateTime `0x0132`，按 tag 升序、ASCII 走数据区偏移），断言源样本带这三项、产物原样保留。踩到一个坑：`vipsheader -a` 的字符串字段带注解（`HUAWEI (HUAWEI, ASCII, 7 components, 7 bytes)`），直接 `-eq "HUAWEI"` 会假失败，新增 `Get-FieldValue` 在第一个 `" ("` 前截断后再比。
+- **`Test-Image-Heif-Avif.ps1` 增加"变大事件可检索"（15 → 16 项）**：AVIF 默认落 JPEG 的用例本来就断言 `LargerThanSource=True`，现在再断言事件流里 `file-output-larger-than-source` 恰好出现 1 次（新增 `Get-EventNames` 读最新 `events-image-*.jsonl`）。
+- **真机照片实测（3 张 Huawei 3456×4608 竖拍，共 18.58 MB）**：`-Profile photo` 默认 Q85 串行整批 2.7 s，落到 4.60 MB（−75.2%），PSNR 47.0 / 47.7 / 42.6 dB；Q75 3.18 MB（−82.9%，告示文字与二维码仍清晰可扫）、Q80 3.74 MB、Q88 5.90 MB、Q92 9.21 MB（PSNR 51–52 dB）、`-MaxLongEdge 2560` 1.59 MB（1920×2560）、`-MaxLongEdge 1920` 0.98 MB、WebP Q82 1.85 MB（PSNR 不输 JPEG，但文字/二维码肉眼发糊）。元数据零损失：79 个字段全等，orientation 0（无效值）→ 1。数据与结论文进 `Performance-Estimates.md` §8，README §9 加一条实测条目。
+- **仍未做**：Phase 5 的 JXL 与 RAW、Phase 4 的 `Benchmark-Image-Profile.ps1`（本轮数据来自手工跑批 + ffmpeg `psnr`/`ssim`，不是脚本化基准）。
+
 ## V3.13.0 — BMP 与 AVIF 输入 + alpha 推导守卫（2026-12-01，视频代码无变更）
 
 - **BMP 作为输入格式**：`SupportedSourceFormats` 加 `BMP`并从 `DefinitelyUnsupportedFormats` 移除；`Get-ImageTargetFormat` 与 TIFF 共用同一条映射（`-TargetFormat Source` → PNG，不加 `bmpsave` 写端）。8.18.8 实测：24 位真彩 → 3 band `uchar/srgb`、8 位调色板 → 3 band `srgb`、1 位调色板 → 3 band `srgb`、32 位带 alpha → 4 band `srgb` 且报表 `HasAlpha=True`（左半 255 / 右半 64，产物 alpha 均值 159.5）、负 `biHeight` 与正 `biHeight` 存同一张图产出逐字节相同的 PNG（行序由加载器归一）。**注意实现前提**：本机读 BMP 走 `magickload`（ImageMagick 委托），既没有 `bmpload` 也没有 `bmpsave`；换 libvips 构建时若不带 ImageMagick，BMP 会在探测阶段记 `FAILED`，原因里能看到 `magickload`。

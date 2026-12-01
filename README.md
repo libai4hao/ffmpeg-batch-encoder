@@ -34,11 +34,11 @@
 - `Test-Image-Regression.ps1`：图片流水线端到端回归——12 组用例、35 项断言，样本现场合成（`gaussnoise` + `bandjoin`），不依赖 FFmpeg；覆盖报表字段、幂等续跑、源指纹、既有产物三态、graphics 直通、格式门禁、输出碰撞、`-WhatIf`、透明转 JPEG、缩放、验证等级与串行/并发逐字节一致
 - `Test-Image-Format-Safety.ps1`：动图/多页（GIF、动画 WebP、注入 acTL 的 APNG）整体跳过、零字节与截断不产半成品、尾部垃圾仍可完整解码、伪装扩展名在编码前拦下，16 项断言（含 `-RequireCompleteFile` 的 5 项）
 - `Test-Image-Filename.ps1`：中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录/全角句点伪扩展名，10 项断言（含怪文件名的幂等续跑）
-- `Test-Image-Metadata.ps1`：灰度保持 1 band、CMYK 不自动转 sRGB、alpha 保留且报表标 `HasAlpha`、EXIF Orientation=6 被 autorot 摆正并归一为 1，9 项断言
+- `Test-Image-Metadata.ps1`：灰度保持 1 band、CMYK 不自动转 sRGB、alpha 保留且报表标 `HasAlpha`、EXIF Orientation=6 被 autorot 摆正并归一为 1、重编码后相机标签（Make/Model/DateTime）原样保留，11 项断言
 - `Test-Image-Timeout.ps1`：用 csc 现编 vips 桩模拟挂死，验证每文件超时终止、批次不中断、不留半成品与孤儿进程，8 项断言
 - `Test-Image-Tiff.ps1`：TIFF 作为输入格式——单页 8 位/灰度/alpha/CMYK/16 位默认落 PNG 且位深与通道符合预期、多页整份跳过、显式 `-TargetFormat JPEG` 仍受 alpha 底色规则约束、`.TIFF` 大小写与"TIFF 扩展名 + JPEG 内容"的伪装，21 项断言
 - `Test-Image-Bmp.ps1`：BMP 作为输入格式——手写 1/8/24/32 位 BITMAPINFOHEADER，验证默认落 PNG、正负高度两种行序产出逐字节相同、32 位 alpha 值与 `HasAlpha`、显式 JPEG 的底色约束与 `.BMP` 伪装，17 项断言
-- `Test-Image-Heif-Avif.ps1`：AVIF 输入（默认落 JPEG 并如实记 `LargerThanSource`、带 alpha 不给底色时逐文件 `FAILED`、显式 PNG 保 4 band alpha）与 HEIC 的明确拒绝（`ftyp heic/heif` 容器保持 `SKIPPED_UNSUPPORTED_FORMAT`），15 项断言
+- `Test-Image-Heif-Avif.ps1`：AVIF 输入（默认落 JPEG 并如实记 `LargerThanSource`、带 alpha 不给底色时逐文件 `FAILED`、显式 PNG 保 4 band alpha）与 HEIC 的明确拒绝（`ftyp heic/heif` 容器保持 `SKIPPED_UNSUPPORTED_FORMAT`），并校验"产物比源大"写出了可检索的 `file-output-larger-than-source` 事件，16 项断言
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `CHANGELOG.md`：版本变更记录
 - `docs/REVIEW-HISTORY.md`：审查记录合并版——V3.8 到 V3.11.0 的每轮发现、处理与仍然开放的已知限制；§8 是图片方案复核
@@ -532,7 +532,7 @@ D:\Encoded\Movies\
 
 - **格式靠魔数认，扩展名只做初筛**：扫描的白名单里除了 `jpg/jpeg/jpe/jfif/png/webp/tif/tiff/bmp/avif`，还包含 `gif/heic/heif/jxl/tga/psd/svg/pdf/dng`——后者这些"认识但不支持"的格式会得到明确的 `SKIPPED_UNSUPPORTED_FORMAT`，而不是被静默忽略；只有**本来会处理的格式**（上面 10 个有可靠魔数的）读不出文件头才记 `FAILED`（视为损坏）。`fake.jpg` 实际是 PNG 会被拦成 `SKIPPED_FORMAT_MISMATCH`。
 - **动画一律整帧跳过**：GIF 按 `n-pages` 判断；APNG 必须自己扫 `acTL`，因为 libvips 完全看不见这个块，转存会静默丢帧且退出码是 0。状态 `SKIPPED_ANIMATED_OR_MULTIPAGE`。注意**单帧 GIF 也不处理**（GIF 不在首版支持矩阵里），会报 `SKIPPED_UNSUPPORTED_FORMAT`。
-- **同格式重压不变小就不发布**：源已经很省时（截图转 PNG）产物可能更大，记 `SKIPPED_NOT_SMALLER` 并保留源文件；显式 `-TargetFormat` 换格式不受这条限制，但会在事件里记 `LargerThanSource`。
+- **同格式重压不变小就不发布**：源已经很省时（截图转 PNG）产物可能更大，记 `SKIPPED_NOT_SMALLER` 并保留源文件；显式 `-TargetFormat` 换格式不受这条限制，但每个"产物比源大"的文件都会写一条 `file-output-larger-than-source` 的 WARN 事件（`LargerThanSource` 同时留在 CSV 列与清单里），用 `Search-Logs.ps1 -MediaType image` 能直接捞出来。
 - **旋转与缩放**：有 EXIF orientation 时先摆正（`autorot`），输出 orientation 归一为 1、像素已实际旋转；`-MaxLongEdge` 只缩不放，`-Size force` 语义不受短边限制。
 - **元数据保留**：保存用 `keep=all`，ICC 与 EXIF 随输出带走（实测 3144 字节 ICC 注入样本，产物仍带同长度 profile）。色彩不做转换，CMYK JPEG 由 libvips 朴素转 sRGB（与显式 `colourspace` 同像素值，不经 ICC）。
 - **输出结构镜像输入**：`-Recursive` 时子目录原样重建；多根输入的叶子目录同名、或同一批里 `a.jpg` 与 `a.png` 都转 PNG 这类目标撞车，会在编码前整批拒绝（`-Overwrite` 也不放行）。
@@ -541,6 +541,7 @@ D:\Encoded\Movies\
 - **AVIF 也作为源支持，但默认落 JPEG**：AVIF 是有损源且这条流水线没有无损写端（`heifsave` 默认的 HEVC 在本机构建直接 `Unsupported compression`），落 PNG 会把 95 KB 撑到 387 KB 却不增加信息，所以 `-TargetFormat Source` 对 AVIF 映射到 **JPEG**（报表照实记 `LargerThanSource`）。要保住解码后的像素就显式 `-TargetFormat PNG`，带 alpha 的 AVIF 这时保留 4 band。带 alpha 的 AVIF 走 JPEG 时必须给 `-AlphaBackground`——目标格式由源推导出来时启动期那条校验不会触发，改由**逐文件守卫**判 `FAILED`（原因写明缺底色），不会再让 `flatten` 悄悄退成黑底。
 - **HEIC（HEVC 编码）在本机构建读不了**：`bin` 里只有 `libaom.dll`，没有 HEVC 解码插件 `libde265`——`vipsheader` 能读文件头（1280×854），但一旦解码像素就报 `Support for this compression format has not been built in: HEVC`，`magickload` 同样 `NoDecodeDelegateForThisImageFormat`。所以 HEIC 仍记 `SKIPPED_UNSUPPORTED_FORMAT`、不送进引擎；要处理 HEIC 得换带 `libde265` 的构建或先转码。实测证据在 `docs/IMAGE-FORMAT-POLICY.md` §3.1。
 - **仍未支持 JXL / PDF / PSD / SVG / TGA / RAW 输入**（统一 `SKIPPED_UNSUPPORTED_FORMAT`，不送进 libvips）。要处理这些格式请先用别的工具转成 JPEG/PNG/WebP。
+- **真机照片实测（16MP 手机 JPEG，2026-12-01）**：3 张 3456×4608 竖拍照片，`-Profile photo` 默认 Q85、串行 2.7 s，18.58 MB → 4.60 MB（−75.2%），PSNR 42.6–47.7 dB；收益按内容差异很大——人像 7.36 → 1.24 MB，而"告示牌 + 二维码"这类高频文字照片只到 4.78 → 2.26 MB。**Q75 已经肉眼无损地保住告示文字与二维码**，Q85 留了余量；`-TargetFormat PNG` 会把 16MP 照片撑到源的 3.3–5.6 倍（显式要求才会做，且逐文件写 `file-output-larger-than-source`）；WebP Q82 体积约为 JPEG Q85 的 40%、PSNR 甚至更高，但在文字/二维码上肉眼可见发糊，所以 `photo` profile 仍以 JPEG 为默认。EXIF 79 个字段重编码前后完全一致（Make/Model/DateTime/曝光参数都在），orientation 归一为 1。完整对照表见 `Performance-Estimates.md`。
 
 日志与视频侧同构，每类文件名都插了 `image` 标记：
 
@@ -587,7 +588,7 @@ D:\Encoded\Movies\
 
 并发时 `_logs` 下会多出 `jobs-image-<runId>.json`（分片作业）、`worker-image-<runId>-w<i>.json`（分片结果）和 `...-w<i>.console.log`；worker 自己的日志/事件仍按 `-image-` 命名，`Search-Logs.ps1 -MediaType image` 照样搜得到。
 
-**回归**：上面这些行为由八个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、截断、伪装扩展名，16 项）、`Test-Image-Filename.ps1`（怪文件名，10 项）、`Test-Image-Metadata.ps1`（灰度/CMYK/alpha/方向，9 项）、`Test-Image-Timeout.ps1`（悬挂 vips 桩，8 项）、`Test-Image-Tiff.ps1`（TIFF 输入，21 项）、`Test-Image-Bmp.ps1`（BMP 输入，17 项）、`Test-Image-Heif-Avif.ps1`（AVIF 输入 / HEIC 拒绝，15 项）：
+**回归**：上面这些行为由八个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、截断、伪装扩展名，16 项）、`Test-Image-Filename.ps1`（怪文件名，10 项）、`Test-Image-Metadata.ps1`（灰度/CMYK/alpha/方向/相机标签，11 项）、`Test-Image-Timeout.ps1`（悬挂 vips 桩，8 项）、`Test-Image-Tiff.ps1`（TIFF 输入，21 项）、`Test-Image-Bmp.ps1`（BMP 输入，17 项）、`Test-Image-Heif-Avif.ps1`（AVIF 输入 / HEIC 拒绝 / 变大事件，16 项）：
 
 ```powershell
 .\Test-Image-Regression.ps1 -VipsPath "D:\Tools\vips\bin"
@@ -600,7 +601,7 @@ D:\Encoded\Movies\
 .\Test-Image-Heif-Avif.ps1 -VipsPath "D:\Tools\vips\bin"
 ```
 
-退出码 0 表示全 PASS（八个脚本合计 131 项，逐条打印期望值/实际值，一分钟内跑完），1 表示有 FAIL 或环境不可用。`-KeepArtifacts` 保留工作目录（默认成功后清理）；`Test-Image-Regression.ps1` 另有 `-SkipConcurrency` 跳过并发那一组。
+退出码 0 表示全 PASS（八个脚本合计 134 项，逐条打印期望值/实际值，一分钟内跑完），1 表示有 FAIL 或环境不可用。`-KeepArtifacts` 保留工作目录（默认成功后清理）；`Test-Image-Regression.ps1` 另有 `-SkipConcurrency` 跳过并发那一组。
 
 **还没做**：`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）；ICC/XMP/IPTC 保真（16 位位深已由 `Test-Image-Tiff.ps1` 覆盖：16 位 TIFF → 16 位 PNG）。静态契约由 `Test-Media-Contract.ps1` 把关。
 

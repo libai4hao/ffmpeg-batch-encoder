@@ -211,7 +211,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不抽公共模块、不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家。
 
-**实现状态（Phase 2 / Phase 3 / 受限并发均已交付）**：`Compress-Image.ps1` 约 1979 行、40 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 28 项断言并把 10.4 的触点与并发限流变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（16 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（9 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（15 项）均于 2026-12-01 交付，首轮全绿，合计 131 项。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
+**实现状态（Phase 2 / Phase 3 / 受限并发均已交付）**：`Compress-Image.ps1` 约 1979 行、40 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 28 项断言并把 10.4 的触点与并发限流变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（16 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（11 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（16 项）均于 2026-12-01 交付，首轮全绿，合计 134 项。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
 
 ### 10.1 `Compress-Image.ps1` 分区
 
@@ -249,7 +249,7 @@ V3.10 的两类改动可以作为另外两个模板：
 - Phase 2 新增件：`Get-FileSha256`、`Get-PolicyDescriptor` / `Get-PolicySignature`（对"会改变产物字节"的决策做规范串哈希）、`Get-ManifestPath` / `Read-ImageManifest` / `Write-ImageManifest`、`Test-OutputStructure`、`Test-ImageSourceUnchanged`、`Invoke-FullDecodeVerify`、`ConvertTo-CsvField` / `Add-CsvRow`、`Get-ResumeDecision`。
 - `New-Row` / `Remove-TempArtifacts` / `Invoke-OneImage`：行记录、临时文件清理、单文件流水线。
 - 并发新增件：`Get-EffectiveWorkerCount`（三层限流，返回真正生效的 worker 数，削减时写 `workers-cpu-capped`/`workers-memory-capped`）、`Invoke-ImageWorkerBatch`（写 `jobs-image-*.json` → 起 N 个 `pwsh -File` 子进程 → 收集 `worker-image-*-w<i>.json` → 按原顺序合并行，缺行补 `FAILED`）。内部参数 `-WorkerJobsFile`/`-WorkerIndex`/`-WorkerCount`/`-WorkerResultFile`/`-RunIdOverride`/`-WorkerParentPid` 只由父进程传，不供手工调用；`$script:WorkerMode` 与全局开关 `if (-not $script:WorkerMode)` 决定是否抢互斥量、是否写 CSV/summary。
-- `Write-Log`：文本日志 + JSONL 事件双写，事件名与视频侧同风格（`batch-start`/`file-success`/`file-skipped`/`file-skipped-exists`/`file-skipped-existing-state`/`file-skipped-locked`/`file-failed`/`batch-finish`）。
+- `Write-Log`：文本日志 + JSONL 事件双写，事件名与视频侧同风格（`batch-start`/`file-success`/`file-skipped`/`file-skipped-exists`/`file-skipped-existing-state`/`file-skipped-locked`/`file-failed`/`file-skipped-not-smaller`/`file-output-larger-than-source`/`file-failed-alpha-background`/`batch-finish`）。
 
 清单字段（`<产物>.image-batch.json`，`schemaVersion=1`）：`imagePolicyVersion`、`policySignature`、`profile`、`policy{...}`、`source{fullPath,length,lastWriteTimeUtc,sha256}`、`output{fileName,length,width,height,format,bandFormat,hasAlpha,pages}`、`verification{structureVerified,fullDecodeVerified,fullDecodeVerifiedAt,decodeVerifySkipped}`、`tool{vipsVersion,vipsPath}`、`runId`、`createdAt`。**改动这里要同时改 `Get-ResumeDecision` 与 `Read-ImageManifest`，否则旧清单会被当成 untracked。**
 
@@ -288,13 +288,13 @@ V3.10 的两类改动可以作为另外两个模板：
 |---|---|---|
 | `Test-Image-Environment.ps1` | 版本与路径同目录、逐格式 loader/saver、`jpegsave` 丢 alpha、`flatten`、`keep=all/none/默认`、`copy` 的 keep 语法、`autorot` 1–8、`n-pages` 三态与 APNG、`--vips-fatal` 退出码、尾随垃圾不误杀、CMYK、16-bit、线程 vs 进程并发、峰值内存 | 已交付 |
 | `Test-Image-Regression.ps1` | 批量与报表、幂等续跑、源指纹（只改 mtime / 同长度篡改）、既有产物三态、graphics 直通、格式门禁（TIFF、伪装扩展名）、输出碰撞整批拒绝、空目录与 `-WhatIf`、透明转 JPEG、`-MaxLongEdge`、验证等级升级、串行 vs `-MaxWorkers 2` 逐字节一致 | 已交付（12 组 / 35 项，2026-12-01 首轮 35 PASS / 0 FAIL，pwsh 7） |
-| `Test-Image-Metadata.ps1` | 灰度保持 1 band `b-w`、CMYK 保持 4 band（不自动转 sRGB）、alpha 保留且报表 `HasAlpha=True`、EXIF Orientation=6 被 autorot 摆正（宽高互换）并归一为 1 | 已交付（9 项，2026-12-01 全绿；ICC/XMP/16-bit 待真实素材） |
+| `Test-Image-Metadata.ps1` | 灰度保持 1 band `b-w`、CMYK 保持 4 band（不自动转 sRGB）、alpha 保留且报表 `HasAlpha=True`、EXIF Orientation=6 被 autorot 摆正（宽高互换）并归一为 1、重编码后 IFD0 的 Make/Model/DateTime 原样保留 | 已交付（11 项，2026-12-01 全绿；ICC/XMP/16-bit 待真实素材） |
 | `Test-Image-Format-Safety.ps1` | GIF/APNG/动画 WebP 整体跳过、零字节判 FAILED 且无产物、截断文件结论与产物一致、尾部垃圾仍 `FULL_DECODE`、伪装扩展名判 `SKIPPED_FORMAT_MISMATCH`、`-RequireCompleteFile` 打开后截断源 `FAILED` 且无产物 | 已交付（16 项，2026-12-01 全绿） |
 | `Test-Image-Filename.ps1` | 中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录均 `SUCCESS` 且基名不变形、大写扩展名落小写、全角句点伪扩展名不算候选（exit 2）、怪文件名幂等续跑 | 已交付（10 项，2026-12-01 全绿） |
 | `Test-Image-Timeout.ps1` | 用 csc 现编 vips/vipsheader 桩（非 `--version` 调用睡 10 分钟）：每文件超时、批次不中断、无产物、无 `.partial`、无孤儿进程、总耗时按 `-FileTimeoutSeconds` | 已交付（8 项，2026-12-01 全绿） |
 | `Test-Image-Tiff.ps1` | 单页 TIFF（8 位 RGB / 灰度 / alpha / CMYK / 16 位）默认落 PNG 且位深·通道·interpretation 符合预期、不回写 `.tif`、多页 `SKIPPED_ANIMATED_OR_MULTIPAGE` 且不出首页、显式 `-TargetFormat JPEG` 受 alpha 底色规则约束、`.TIFF` 大小写与 TIFF 扩展名伪装 JPEG | 已交付（21 项，2026-12-01 全绿） |
 | `Test-Image-Bmp.ps1` | 手写 1/8/24/32 位 BITMAPINFOHEADER：默认落 PNG 且统一 8 位 srgb、正负 `biHeight` 两种行序产出 SHA-256 相同、32 位 alpha 保留（4 band + `HasAlpha` + alpha 均值 159.5）、1 位调色板展开为 RGB、显式 `-TargetFormat JPEG` 受 alpha 底色规则约束、`.BMP` 大小写与 BMP 扩展名伪装 JPEG | 已交付（17 项，2026-12-01 全绿） |
-| `Test-Image-Heif-Avif.ps1` | AVIF 默认落 JPEG（含 `LargerThanSource` 如实记录）、带 alpha 不给底色时逐文件 `FAILED` 且 0 产物、给白底转 JPEG、显式 PNG 保 4 band alpha、`ftyp heic/heif` 容器保持 `SKIPPED_UNSUPPORTED_FORMAT`、PNG 内容伪装 `.avif` | 已交付（15 项，2026-12-01 全绿） |
+| `Test-Image-Heif-Avif.ps1` | AVIF 默认落 JPEG（含 `LargerThanSource` 如实记录与 `file-output-larger-than-source` WARN 事件）、带 alpha 不给底色时逐文件 `FAILED` 且 0 产物、给白底转 JPEG、显式 PNG 保 4 band alpha、`ftyp heic/heif` 容器保持 `SKIPPED_UNSUPPORTED_FORMAT`、PNG 内容伪装 `.avif` | 已交付（16 项，2026-12-01 全绿） |
 | `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（28 项，当前 27 PASS / 1 WARN） |
 
 ### 10.6 实现顺序与红线
