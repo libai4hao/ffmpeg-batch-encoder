@@ -557,6 +557,8 @@ D:\Encoded\Movies\
 
 **完整解码验证**：产物先以 `.partial` 写着，结构回读 + 源指纹复核之后，再用 `vips --vips-fatal avg` 整幅解码一遍，通过才 rename 成正式文件——所以归档里不会出现"能读头、解不动"的图。`-NoDecodeVerify` 跳过这一步（清单记 `STRUCTURE_ONLY`，续跑不把它当已验证）；`-VerifyExistingDecode` 对**本次复用的每个产物**重做一次完整解码（即使清单里已记过 `FULL_DECODE`），解不动就判 `SKIPPED_INVALID_EXISTING`——用来给归档做定期体检，能发现"字节数没变但内容被就地改坏"的产物。
 
+**源文件完整性**：默认不检查源文件是否被截断——libvips 会把截断的 JPEG 容错解码（缺的区域补灰），产物还能通过完整解码验证，于是归档里会出现"能读、但下半截是灰的"图。做归档时建议加 `-RequireCompleteFile`：编码前只看源文件尾部的结束标记（JPEG 的 `FF D9`、PNG 的 `IEND`、WebP 的 RIFF 声明长度、GIF 的 `0x3B`），缺失就判 `FAILED` 且不产出；EOI 之后带厂商私有段或尾部垃圾的仍照常放行。代价是每个候选多读一次文件尾部（最多 64 KB），大批量下可以忽略。
+
 退出码：`0` 无失败/无"需处理"（各类明确跳过、`SKIPPED_LOCKED` 都算正常）、`1` 有 `FAILED` 或三种 "EXISTING" 状态、`2` 没有找到输入图片；默认写 `$global:ImageBatchExitCode`，加 `-ExitWithCode` 才真正 `exit`（便于在同一会话里串多个批次）。参数、依赖或路径错误属于启动期错误，表现为抛异常、退出码 `1`，不会走到 `2`。单文件超时由 `-FileTimeoutSeconds`（默认 600）控制，超时终止进程树、不发布半成品；失败时临时文件默认删除，加 `-KeepFailedTemp` 保留现场（日志会记 `failed-temp-kept`）。
 
 同一输出根不允许两个实例同时写（命名互斥量 `Global\ffmpeg-batch-encoder-image-<路径哈希>`，权限不足时降级 `Local\`）：抢不到就把整批记 `SKIPPED_LOCKED`，不猜也不并发写。
@@ -609,4 +611,5 @@ D:\Encoded\Movies\
 - **AMF 已实机验证，但质量口径未对齐**：RX 6650 XT + FFmpeg `2026-11-11` 上 `-qp_i`/`-qp_p` 组合实跑通过（主脚本与基准脚本），6 秒 640×360 SDR 样片约 441–455 FPS。AMF 的 CQP 数值与 x265 CRF 不等价，同数字不代表同质量/同体积，按内容 A/B 才能定 QP。报表已把码控模式与质量目标分列（`RateControl`/`QualityTarget`/`QpI`/`QpP`），所以 CSV 里 AMF 行不会再被读成 x265 的 CRF。
 - 真实 HDR 素材仍缺少实机验证；VFR 素材已在 V3.8.8 端到端验证（111 分钟 VFR 录屏，时间戳 passthrough、时长校验、完整解码与续跑均通过）。`profiles.json` 只是文档化参数清单，不是运行时配置；它与两处脚本定义的一致性由 `Test-Profile-Consistency.ps1` 保证（`Test-Regression.ps1` 第 14 步也会跑）。
 - **截断/损坏源文件会被时长校验拒绝**：容器声明时长与实际可解码内容不符时（如下载不完整的 MP4），编码能完成但输出时长校验会判 FAILED，不发布截断输出；这是设计行为，请修复或重新获取源文件。
+- **图片侧截断源默认被容错解码**：截断的 JPEG/PNG 在 libvips 里可能"能解"，产物会通过完整解码验证并正常发布；要拦这类源请加 `-RequireCompleteFile`（见 §9）。这不是解码器的缺陷，而是容错策略，默认关掉是为了不改变既有归档行为。
 - **图片子系统到 Phase 2（并发可选、默认串行）**：`Compress-Image.ps1` 有清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers N` 可起 worker 子进程并发，默认 1 仍严格串行，有效并发被 CPU/内存/文件数三层上限约束（见 §9）。图片侧不做 TIFF/BMP/HEIC/AVIF/JXL/PDF/PSD/SVG/TGA/RAW 输入，HEIC 只读不写。清单里记了源与 libvips 的绝对路径（运行期需要），跨机器拷归档目录时这些字段只记录、不参与续跑判定。并发状态下 worker 被强杀会留下该片的 `.partial`/`.tmp` 临时文件（不会发布、也不会写清单），下次续跑按 `SKIPPED_UNTRACKED_EXISTING` 或重压处理。

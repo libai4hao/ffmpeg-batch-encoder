@@ -385,6 +385,35 @@ try {
 
         Add-Result "损坏与截断" "存在 FAILED 时退出码为 1" "1" "$($run.ExitCode)" $(if ($run.ExitCode -eq 1) { "PASS" } else { "FAIL" })
     }
+    # =======================================================================
+    # 用例 4：-RequireCompleteFile 把"结构性截断"提前拦住
+    # =======================================================================
+    Test-Case "完整性开关" {
+        $dir = Join-Path $WorkRoot "damaged"
+        $src = Join-Path $dir "src"
+        $outStrict = Join-Path $dir "out-strict"
+        $outLoose = Join-Path $dir "out-loose"
+        [void][IO.Directory]::CreateDirectory($outStrict)
+        [void][IO.Directory]::CreateDirectory($outLoose)
+
+        # 不带开关：与历史行为一致，截断的 JPEG 被 libvips 容错解码后照常发布。
+        $null = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outLoose, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $looseTrunc = (Get-ReportRows $outLoose) | Where-Object File -eq "trunc.jpg"
+        Add-Result "完整性开关" "默认不启用（兼容旧行为）" "trunc.jpg 非 FAILED" "$(if ($looseTrunc) { $looseTrunc.Status } else { '(无记录)' })" $(if ($looseTrunc -and $looseTrunc.Status -ne "FAILED") { "PASS" } else { "FAIL" })
+
+        # 打开开关：截断源直接 FAILED、不落产物、exit 1；尾部带垃圾但结束标记齐全的仍然放行。
+        $strict = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outStrict, "-Profile", "photo", "-RequireCompleteFile", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $rows = Get-ReportRows $outStrict
+        $strictTrunc = $rows | Where-Object File -eq "trunc.jpg"
+        $truncStatus = if ($strictTrunc) { [string]$strictTrunc.Status } else { "(无记录)" }
+        $truncReason = if ($strictTrunc) { [string]$strictTrunc.Reason } else { "" }
+        $truncOutput = Test-Path -LiteralPath (Join-Path $outStrict "trunc.jpg")
+        Add-Result "完整性开关" "截断源判 FAILED" "FAILED 且原因含'截断'" "$truncStatus / $truncReason" $(if ($truncStatus -eq "FAILED" -and $truncReason -like "*截断*") { "PASS" } else { "FAIL" })
+        Add-Result "完整性开关" "截断源不落产物" "无 trunc.jpg 输出" $(if ($truncOutput) { "存在输出" } else { "无输出" }) $(if (-not $truncOutput) { "PASS" } else { "FAIL" })
+        $strictTail = ($rows | Where-Object File -eq "tail.jpg").Status
+        Add-Result "完整性开关" "EOI 完好的尾部垃圾仍放行" "tail.jpg=SUCCESS" "tail.jpg=$strictTail" $(if ($strictTail -eq "SUCCESS") { "PASS" } else { "FAIL" })
+        Add-Result "完整性开关" "退出码" "1（有 FAILED）" "$($strict.ExitCode)" $(if ($strict.ExitCode -eq 1) { "PASS" } else { "FAIL" })
+    }
 
     # =======================================================================
     # 用例 3：扩展名与真实内容不符，必须在编码前拦下

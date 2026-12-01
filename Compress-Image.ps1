@@ -52,6 +52,12 @@
     跳过发布前的完整解码（vips --vips-fatal avg）。产物只做结构验证，清单记 STRUCTURE_ONLY；
     续跑不会把它当成"完整解码通过"。
 
+.PARAMETER RequireCompleteFile
+    结构性完整性检查：编码前先看源文件尾部该有的结束标记（JPEG 的 FF D9、PNG 的 IEND、WebP 的
+    RIFF 长度、GIF 的 0x3B），缺失即判 FAILED、不产出。默认关闭以保持历史行为——libvips 会把
+    截断的 JPEG 容错解码（缺的区域补灰）并顺利通过完整解码验证，归档里就会出现"能读但下半截
+    是灰的"图。做归档时建议打开。
+
 .PARAMETER VerifyExistingDecode
     对本次续跑复用的每个既有产物强制重做一次完整解码（即使清单里已经记过 FULL_DECODE）。
     解码失败判 SKIPPED_INVALID_EXISTING 并计入需关注项；通过则刷新清单里的验证等级与时间戳。
@@ -93,6 +99,7 @@ param(
     [switch]$WhatIf,
     [switch]$NoDecodeVerify,
     [switch]$VerifyExistingDecode,
+    [switch]$RequireCompleteFile,
     [ValidateRange(1,16)][int]$MaxWorkers = 1,
     [string]$VipsPath = "",
     [ValidateRange(1,1800)][int]$FileTimeoutSeconds = 600,
@@ -553,6 +560,76 @@ function Get-MagicFormat([string]$Path) {
     }
 }
 
+function Test-SourceFileComplete {
+    # 结构性完整性检查：只看"文件尾部该有的结束标记在不在"，不解码。
+    # 起因：截断到 60% 的 JPEG 会被 libvips 容错解码（缺的区域补灰），产物能过完整解码验证，
+    # 于是归档里会静默出现"能读但下半截是灰的"图。默认不启用（保持历史行为），
+    # 用 -RequireCompleteFile 显式打开后，这类源直接判 FAILED，不进编码。
+    param([string]$Path, [string]$Magic)
+
+    $tailSize = 65536
+    $tail = $null
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        try {
+            $length = [int][math]::Min($tailSize, $stream.Length)
+            $stream.Seek(-$length, [IO.SeekOrigin]::End) | Out-Null
+            $tail = New-Object byte[] $length
+            $read = 0
+            while ($read -lt $length) {
+                $n = $stream.Read($tail, $read, $length - $read)
+                if ($n -le 0) { break }
+                $read += $n
+            }
+        } finally {
+            $stream.Dispose()
+        }
+    } catch {
+        return [pscustomobject]@{ Complete = $true; Reason = "" }   # 读不动就不在这里拦，交给后面的探测
+    }
+
+    switch ($Magic) {
+        "JPEG" {
+            # JPEG 以 FF D9 结束；有的写入器会在 EOI 后追加字节（缩略图、厂商私有段），所以扫尾部而不是只看最后两字节。
+            for ($i = $tail.Length - 2; $i -ge 0; $i--) {
+                if ($tail[$i] -eq 0xFF -and $tail[$i + 1] -eq 0xD9) {
+                    return [pscustomobject]@{ Complete = $true; Reason = "" }
+                }
+            }
+            return [pscustomobject]@{ Complete = $false; Reason = "缺少 JPEG 结束标记（FF D9），文件被截断" }
+        }
+        "PNG" {
+            $text = [Text.Encoding]::GetEncoding(28591).GetString($tail)
+            if ($text.Contains("IEND")) { return [pscustomobject]@{ Complete = $true; Reason = "" } }
+            return [pscustomobject]@{ Complete = $false; Reason = "缺少 PNG IEND 块，文件被截断" }
+        }
+        "WebP" {
+            # RIFF 头里的长度必须与实际文件长度一致（+8 字节头）；不一致说明写到一半断了。
+            $stream = [IO.File]::OpenRead($Path)
+            try {
+                $header = New-Object byte[] 8
+                $read = $stream.Read($header, 0, 8)
+                $declared = if ($read -eq 8) { [BitConverter]::ToUInt32($header, 4) } else { 0 }
+                $actual = [int64]$stream.Length
+            } finally {
+                $stream.Dispose()
+            }
+            if ($declared -gt 0 -and ($declared + 8) -eq $actual) { return [pscustomobject]@{ Complete = $true; Reason = "" } }
+            return [pscustomobject]@{ Complete = $false; Reason = "RIFF 声明长度与实际不符（声明 $declared、实际 $($actual - 8)），文件被截断" }
+        }
+        "GIF" {
+            # GIF 以 0x3B 结尾；尾部垃圾在真实素材里不罕见，所以扫尾部而不是只看最后一字节。
+            for ($i = $tail.Length - 1; $i -ge 0; $i--) {
+                if ($tail[$i] -eq 0x3B) { return [pscustomobject]@{ Complete = $true; Reason = "" } }
+            }
+            return [pscustomobject]@{ Complete = $false; Reason = "缺少 GIF 结束符（0x3B），文件被截断" }
+        }
+        default {
+            return [pscustomobject]@{ Complete = $true; Reason = "" }
+        }
+    }
+}
+
 function Test-PngHasAnimationControl([string]$Path) {
     # APNG 的 acTL 出现在第一个 IDAT 之前；8 KB 足够覆盖任何正常 PNG 的头部块。
     # libvips 8.18.8 完全看不到这个块（n-pages 缺失、转存丢帧），只能自己扫。
@@ -878,6 +955,13 @@ foreach ($item in $items) {
     if ($script:SupportedSourceFormats -notcontains $magic) {
         $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_UNSUPPORTED_FORMAT"; Reason = "首版不支持 $magic 输入（见方案 §4.1）"; Probe = $probe; TargetFormat = ""; ContainerFormat = $magic })
         continue
+    }
+    if ($RequireCompleteFile) {
+        $complete = Test-SourceFileComplete $item.File.FullName $magic
+        if (-not $complete.Complete) {
+            $work.Add([pscustomobject]@{ Item = $item; Status = "FAILED"; Reason = $complete.Reason; Probe = $probe; TargetFormat = ""; ContainerFormat = $magic })
+            continue
+        }
     }
 
     # 变量名不能叫 $targetFormat：PowerShell 变量名大小写不敏感，会直接改写参数 $TargetFormat，
