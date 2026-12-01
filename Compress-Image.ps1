@@ -151,8 +151,9 @@ $script:ImageExtensions = @(
     ".jpg",".jpeg",".jpe",".jfif",".png",".webp",".gif",".tif",".tiff",
     ".bmp",".heic",".heif",".avif",".jxl",".tga",".psd",".svg",".pdf",".dng"
 )
-# TIFF 与 BMP 是 Phase 5 落地的输入格式：只作为"源"支持，输出仍是 JPEG/PNG/WebP 三选一。
-$script:SupportedSourceFormats = @("JPEG","PNG","WebP","TIFF","BMP")
+# TIFF / BMP / AVIF 是 Phase 5 落地的输入格式：只作为"源"支持，输出仍是 JPEG/PNG/WebP 三选一。
+# HEIC（HEVC 编码）不在其中：本机 libheif 没有 HEVC 解码插件（libde265），读不出像素。
+$script:SupportedSourceFormats = @("JPEG","PNG","WebP","TIFF","BMP","AVIF")
 
 # 有可靠魔数、且我们确实会处理的格式：这些扩展名读不出魔数只能是文件坏了。
 # 其余扩展名（tga/psd/svg/dng…）本来就不支持，读不出魔数不能报"可能已损坏"。
@@ -163,7 +164,7 @@ $script:SignatureCheckedExtensions = @(
 
 # 首版明确不支持、且没有"多帧"概念的容器：直接判 SKIPPED_UNSUPPORTED_FORMAT，
 # 不送进 libvips（PDF 会去调 ghostscript、DNG 会去调 dcraw，失败信息对用户没有意义）。
-$script:DefinitelyUnsupportedFormats = @("HEIC","AVIF","ISOBMFF","JXL","PDF","PSD","SVG","TGA")
+$script:DefinitelyUnsupportedFormats = @("HEIC","ISOBMFF","JXL","PDF","PSD","SVG","TGA")
 # RAW 家族与 TIFF 共魔数，靠扩展名提前挡掉，避免 dcraw 的加载器差异进入判定。
 $script:UnsupportedRawExtensions = @(".dng",".cr2",".cr3",".nef",".arw",".raf",".orf",".rw2",".pef",".srw")
 
@@ -737,6 +738,9 @@ function Get-ImageTargetFormat([string]$SourceFormat, [string]$Requested) {
     # TIFF/BMP 没有对应的输出档（不做 tiffsave/bmpsave，何况 BMP 也不适合当归档格式）：
     # 默认落到 PNG，无损；要别的格式就显式给 -TargetFormat JPEG/PNG/WebP。
     if ($SourceFormat -in @("TIFF","BMP")) { return "PNG" }
+    # AVIF 是有损源且没有可用的无损写端：默认落 JPEG（体量可控），
+    # 想保住解码后的像素就显式 -TargetFormat PNG（会显著变大，报表记 LargerThanSource）。
+    if ($SourceFormat -eq "AVIF") { return "JPEG" }
     return $SourceFormat
 }
 
@@ -1350,6 +1354,16 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             $row.Status = "SKIPPED_POLICY_PASSTHROUGH"
             $row.Reason = "graphics 档的 JPEG 直通策略：不改像素、不重编码，因此不产出新文件"
             Write-Log "跳过（JPEG 直通）：$($item.RelativePath)" "INFO" "file-skipped-passthrough" @{ source=$item.File.FullName }
+            return $row
+        }
+
+        # 目标格式是"由源推导"出来的 JPEG（例如 AVIF 默认落 JPEG）时，启动期那条
+        # "-TargetFormat JPEG 必须给 -AlphaBackground" 的校验不会触发，而 flatten 拿空
+        # 底色会退成 libvips 默认黑底——正是工具明确拒绝的隐性决策。这里按文件拦下。
+        if ($Entry.TargetFormat -eq "JPEG" -and $probe.HasAlpha -and [string]::IsNullOrWhiteSpace($AlphaBackground)) {
+            $row.Status = "FAILED"
+            $row.Reason = "源带透明区且目标为 JPEG，但未给 -AlphaBackground：合成底色不能由工具默认决定"
+            Write-Log "失败（缺 -AlphaBackground）：$($item.RelativePath)" "ERROR" "file-failed-alpha-background" @{ source=$item.File.FullName; targetFormat=$Entry.TargetFormat }
             return $row
         }
 
