@@ -21,7 +21,7 @@ docs/                     方案、代码地图与审查记录（PROJECT-PLAN / 
 Compress-Image.ps1        图片主脚本：单图 / 单目录 / 多目录
 Run-ImageBatch.ps1        图片批次编排
 image-profiles.json       图片 Profile 唯一运行时配置（不是说明副本）
-Test-Image-*.ps1          图片环境/回归/元数据/格式安全/路径/超时/TIFF/BMP 测试
+Test-Image-*.ps1          图片环境/回归/元数据/格式安全/路径/超时/TIFF/BMP/AVIF 测试
 ```
 
 调用关系是单向的：
@@ -211,7 +211,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不抽公共模块、不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家。
 
-**实现状态（Phase 2 / Phase 3 / 受限并发均已交付）**：`Compress-Image.ps1` 约 1979 行、40 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 28 项断言并把 10.4 的触点与并发限流变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（16 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（9 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）均于 2026-12-01 交付，首轮全绿，合计 116 项。Phase 5 已开工：TIFF 与 BMP 作为输入格式落地（`SupportedSourceFormats` 含两者，`Get-ImageTargetFormat` 在 `Source` 时把它们映射到 PNG）。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
+**实现状态（Phase 2 / Phase 3 / 受限并发均已交付）**：`Compress-Image.ps1` 约 1979 行、40 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 28 项断言并把 10.4 的触点与并发限流变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（16 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（9 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（15 项）均于 2026-12-01 交付，首轮全绿，合计 131 项。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
 
 ### 10.1 `Compress-Image.ps1` 分区
 
@@ -222,7 +222,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | 路径与输入 | 已交付 | 多输入根规范化、枚举、相对路径、`-InputName` 标签（数量必须与 `-InputPath` 一致）；递归用 `Get-ChildItem -File` 不穿符号链接目录；扫描时排除 `_logs`、`*.partial.*`、`*.image-batch.json`；输出根与输入根互相嵌套时启动即拒绝 |
 | 目标预检 | 已交付 | `Get-ImageOutputTarget` 一次算齐最终/临时路径；`Assert-NoOutputCollision` 编码前全批次查重（`OrdinalIgnoreCase`，`-Overwrite` 不豁免） |
 | 进程执行 | 已交付 | `ProcessStartInfo.ArgumentList`、双流异步读、`-FileTimeoutSeconds`、超时 `Kill($true)`；禁止 `Invoke-Expression` / `cmd /c` 拼串 |
-| 探测 | 已交付 | 门禁顺序：魔数 → "明确不支持"清单（BMP/HEIC/AVIF/JXL/PDF/PSD/SVG/TGA 与 RAW 扩展名，不送引擎）→ `vipsheader -a` 拿全字段（宽高/页数/orientation/band/interpretation/位深/ICC）→ `n-pages`/`acTL` →（`-RequireCompleteFile` 时）尾部结束标记 → 支持矩阵。容器格式由 `Get-MagicFormat` 判（含 PSD、SVG 文本嗅探、TGA 尾部签名），扩展名只做初筛 |
+| 探测 | 已交付 | 门禁顺序：魔数 → "明确不支持"清单（HEIC/ISOBMFF/JXL/PDF/PSD/SVG/TGA 与 RAW 扩展名，不送引擎；TIFF/BMP/AVIF 已改为支持输入）→ `vipsheader -a` 拿全字段（宽高/页数/orientation/band/interpretation/位深/ICC）→ `n-pages`/`acTL` →（`-RequireCompleteFile` 时）尾部结束标记 → 支持矩阵。容器格式由 `Get-MagicFormat` 判（含 PSD、SVG 文本嗅探、TGA 尾部签名），扩展名只做初筛 |
 | 策略 | 已交付 | photo/graphics × 目标格式 × 缩放 × 元数据 × 背景色；不默认缩放/转格式/去元数据；特殊输入拒绝而非降级 |
 | 编码 | 已交付 | 单进程多段：autorot →（flatten）→（thumbnail 缩放）→ 保存到 `.partial`；中间文件同目录、失败必清 |
 | 校验 | 已交付 | 结构层：回读容器魔数、位深（同格式时）、尺寸、页数、alpha；完整层：`vips --vips-fatal avg` 整幅解码（发布前，`-NoDecodeVerify` 可跳）；续跑复用另有结构复核与可选的 `-VerifyExistingDecode` |
@@ -241,7 +241,7 @@ V3.10 的两类改动可以作为另外两个模板：
 - `Get-ImageProbe`：一次 `vipsheader -a` 解析全字段（宽高/页数/orientation/bands/interpretation/BandFormat/ICC），`-a` 对 blob 只写"N bytes of binary data"。
 - `Get-AlphaFromHeader`：由 interpretation + bands 判 alpha（该版本无 `srgba`，4 band + srgb 即带 alpha）。
 - `Convert-EnumToken`：把 `((VipsBandFormat) VIPS_FORMAT_USHORT)` 归一成 `ushort`。
-- `Get-ImageTargetFormat` / `Get-OutputExtension`：源格式 + `-TargetFormat` → 实际输出格式与扩展名。`-TargetFormat Source` 时 TIFF/BMP 例外地映射到 PNG（不做 `tiffsave`/`bmpsave`），其余格式原样返回（**不要把结果赋值给与参数同名的变量**，PowerShell 大小写不敏感，会覆盖参数）。
+- `Get-ImageTargetFormat` / `Get-OutputExtension`：源格式 + `-TargetFormat` → 实际输出格式与扩展名。`-TargetFormat Source` 时 TIFF/BMP 例外地映射到 PNG（不做 `tiffsave`/`bmpsave`）、AVIF 映射到 JPEG（有损源，落 PNG 会暴涨），其余格式原样返回（**不要把结果赋值给与参数同名的变量**，PowerShell 大小写不敏感，会覆盖参数）。
 - `Get-ImageOutputTarget`：最终路径与临时路径的唯一推导入口。
 - `Assert-NoOutputCollision`：编码前全批次 `OrdinalIgnoreCase` 查重，冲突即终止整批。
 - `Get-SaveArguments`：按格式产出保存器参数（`--keep all`、Q/compression/effort/lossless/exact）。
@@ -282,7 +282,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 ### 10.5 图片测试地图
 
-> `Test-Image-Environment.ps1`（Phase 0）、`Test-Media-Contract.ps1`（Phase 3）与五个专项脚本（Regression / Format-Safety / Filename / Metadata / Timeout / Tiff）均已交付；`Compress-Image.ps1` 的 Phase 2/3 行为既由回归脚本覆盖，也在 10.7 有手工矩阵。Phase 4（基准）与 Phase 5 其余格式（HEIC / AVIF / RAW）仍是计划项。
+> `Test-Image-Environment.ps1`（Phase 0）、`Test-Media-Contract.ps1`（Phase 3）与五个专项脚本（Regression / Format-Safety / Filename / Metadata / Timeout / Tiff）均已交付；`Compress-Image.ps1` 的 Phase 2/3 行为既由回归脚本覆盖，也在 10.7 有手工矩阵。Phase 4（基准）与 Phase 5 其余格式（HEIC，构建阻断 / JXL / RAW）仍是计划项。
 
 | 测试 | 边界 | 状态 |
 |---|---|---|
@@ -294,6 +294,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | `Test-Image-Timeout.ps1` | 用 csc 现编 vips/vipsheader 桩（非 `--version` 调用睡 10 分钟）：每文件超时、批次不中断、无产物、无 `.partial`、无孤儿进程、总耗时按 `-FileTimeoutSeconds` | 已交付（8 项，2026-12-01 全绿） |
 | `Test-Image-Tiff.ps1` | 单页 TIFF（8 位 RGB / 灰度 / alpha / CMYK / 16 位）默认落 PNG 且位深·通道·interpretation 符合预期、不回写 `.tif`、多页 `SKIPPED_ANIMATED_OR_MULTIPAGE` 且不出首页、显式 `-TargetFormat JPEG` 受 alpha 底色规则约束、`.TIFF` 大小写与 TIFF 扩展名伪装 JPEG | 已交付（21 项，2026-12-01 全绿） |
 | `Test-Image-Bmp.ps1` | 手写 1/8/24/32 位 BITMAPINFOHEADER：默认落 PNG 且统一 8 位 srgb、正负 `biHeight` 两种行序产出 SHA-256 相同、32 位 alpha 保留（4 band + `HasAlpha` + alpha 均值 159.5）、1 位调色板展开为 RGB、显式 `-TargetFormat JPEG` 受 alpha 底色规则约束、`.BMP` 大小写与 BMP 扩展名伪装 JPEG | 已交付（17 项，2026-12-01 全绿） |
+| `Test-Image-Heif-Avif.ps1` | AVIF 默认落 JPEG（含 `LargerThanSource` 如实记录）、带 alpha 不给底色时逐文件 `FAILED` 且 0 产物、给白底转 JPEG、显式 PNG 保 4 band alpha、`ftyp heic/heif` 容器保持 `SKIPPED_UNSUPPORTED_FORMAT`、PNG 内容伪装 `.avif` | 已交付（15 项，2026-12-01 全绿） |
 | `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（28 项，当前 27 PASS / 1 WARN） |
 
 ### 10.6 实现顺序与红线

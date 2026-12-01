@@ -43,7 +43,7 @@
 | WebP | `webpload` | 静态与动画均可读，动画 `n-pages=5` | 主输入 |
 | GIF | `gifload` | 动画 `n-pages=5`、`loop=0`、`delay` 齐备 | 只接受静态帧 |
 | TIFF | `tiffload` | 多页 `n-pages=2` 可读 | 只接受单页 |
-| HEIF / AVIF | `heifload` | 可读（AVIF 自产自读验证通过） | 首版只读不写 |
+| AVIF | `heifload` | 可读（自产自读通过；带 alpha 读到 4 band，`--compression av1` 写出） | Phase 5 已交付：只作为源，默认落 JPEG |
 | JPEG XL | `jxlload` | 存在 | Phase 5 |
 | PDF | `pdfload` | 存在（poppler） | Phase 5，首版拒绝 |
 | SVG | `svgload` | 存在（rsvg） | Phase 5，首版拒绝 |
@@ -61,11 +61,20 @@
 | GIF | `gifsave` | 可用 | 不写 |
 | TIFF | `tiffsave` | 可用（`--page-height` 可造多页） | 不写 |
 | AVIF | `heifsave` 到 `.avif` | **可用**（Q 50 self round-trip 通过） | Phase 5 |
-| HEIC | `heifsave` 到 `.heic` | **不可用：`heifsave: Unsupported compression`，exit=1** | 不做 |
+| HEIC | `heifsave` 到 `.heic` | **不可用：`heifsave: Unsupported compression`，exit=1**（`bin` 里只有 `libaom.dll`，没有 HEVC 编码器） | 不做 |
 | JXL | `jxlsave` | 可用 | Phase 5 |
 | PDF / SVG / RAW | 无 saver | — | 不做 |
 
-**HEIC 只能读不能写**是构建层的编解码许可限制，不是配置问题；任何"把 HEIC 当输出格式"的需求在首版直接拒绝，不要写成 TODO。
+**HEIC 既不能读也不能写**——V3.13 复核推翻了早先"HEIC 只读"的结论：`bin` 里只有 `libaom.dll`，没有 HEVC 解码插件 `libde265`，用 libheif 官方 `examples/example.heic`（1280×854）实测：
+
+```text
+vipsheader example.heic        → 1280x854 uchar, 3 bands, srgb, heifload   （只读文件头，能过）
+vips copy example.heic out.v   → heif: Support for this compression format has not been built in: HEVC
+                                 (a suitable decoder plugin is libde265) (11.6003)，exit=1
+vips magickload example.heic   → Magick: NoDecodeDelegateForThisImageFormat，exit=1
+```
+
+也就是说**头能读、像素读不出**：真把 HEIC 送进流水线只会得到一片 tiled 解码警告 + FAILED。所以 HEIC 继续留在 `DefinitelyUnsupportedFormats` 里记 `SKIPPED_UNSUPPORTED_FORMAT`（不送引擎），任何"把 HEIC 当输入/输出"的需求都要先换构建或先转码，不要写成 TODO。
 
 ---
 
