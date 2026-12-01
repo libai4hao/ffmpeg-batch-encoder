@@ -182,7 +182,15 @@
   },
   "parallel_output_protection": "machine-wide Global\\ named Mutex per output path, falling back to Local\\ when the account lacks SeCreateGlobalPrivilege (logged as a warning)",
   "code_review": {
-    "version": "3.12.0",
+    "version": "3.13.0",
+    "v3_13": [
+      "BMP accepted as an image input (Phase 5): -TargetFormat Source maps BMP to PNG through the TIFF branch, no bmpsave writer; 24-bit/8-bit palette/1-bit palette/32-bit alpha all decode (palette expands to 3 bands srgb, 32-bit keeps 4 bands); this build reads BMP via magickload",
+      "AVIF accepted as an image input (Phase 5): -TargetFormat Source maps AVIF to JPEG (lossy source, no lossless writer), explicit -TargetFormat PNG keeps alpha as 4 bands",
+      "per-file alpha guard on derived targets: a JPEG target with an alpha source and no -AlphaBackground is FAILED with event file-failed-alpha-background instead of flattening onto libvips' default black",
+      "HEIC stays unsupported and refused as SKIPPED_UNSUPPORTED_FORMAT: libheif example.heic fails to decode (no libde265 HEVC plugin in this build) and magickload has no delegate",
+      "image regression suite now eight scripts and 131 assertions (Regression 35, Format-Safety 16, Filename 10, Metadata 9, Timeout 8, Tiff 21, Bmp 17, HeifAvif 15); unsupported-format sample moved from BMP to a hand-written PSD",
+      "no video encoding parameter, profile value, kitVersion or manifest field changed"
+    ],
     "v3_12": [
       "Compress-Image.ps1 -RequireCompleteFile (default off): structural end-marker check over the last <=64 KB (JPEG FF D9 / PNG IEND / WebP RIFF length / GIF 0x3B); truncated source is FAILED and publishes nothing",
       "TIFF accepted as an image input (Phase 5): -TargetFormat Source maps TIFF to PNG, no tiffsave writer; single page 8-bit/gray/alpha/CMYK/16-bit supported, multi-page skipped as a whole",
