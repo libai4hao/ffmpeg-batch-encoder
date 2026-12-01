@@ -1,0 +1,8 @@
+{
+  "outputRoot": "D:\\Encoded",
+  "jobs": [
+    { "name": "Live", "input": "D:\\Videos\\Live", "profile": "live" },
+    { "name": "Movies", "input": "D:\\Videos\\Movies", "profile": "movie" },
+    { "name": "MMD", "input": "D:\\Videos\\MMD", "profile": "mmd" }
+  ]
+}

@@ -10,7 +10,7 @@
 
 ```
 Compress-Video.ps1        主脚本：一个文件 = 一条流水线（1595 行，唯一有编码逻辑的地方）
-Run-NightBatch.ps1        批次编排：live / movie / mmd 三组任务，串行调用主脚本
+Run-NightBatch.ps1        批次编排：读 night-batch.json（或三个 -XxxInput 参数）串行调用主脚本
 Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比速度/体积，不改归档产物
 Search-Logs.ps1           日志查询：读 JSONL 事件与 CSV，按状态/事件名/文件过滤
 profiles.json             参数参考（CRF/AQ/psy 的说明性副本，运行时以脚本内 $script:Profiles 为准；与两处脚本定义的一致性由 Test-Profile-Consistency.ps1 检查）
@@ -53,7 +53,8 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 | `param` | `[CmdletBinding()]` | 全部 CLI 参数，含 `-MaxShortEdge`、`-StallTimeoutSeconds`、`-VerifyTimeoutSeconds`、`-ProbeTimeoutSeconds`、`-ExcludeAmbiguousExtensions` |
 | 环境与校验 | `Set-StrictMode -Version Latest` | StrictMode、UTF-8 控制台、ffmpeg/ffprobe 解析、profile 表（live/movie/mmd）、尺寸参数互斥与三段超时阈值校验、`$script:ProbeTimeoutSeconds` |
 | 路径与运行态 | `function Normalize-FullPath` | `Normalize-FullPath`、`$script:RunId`、CSV 行容器、ETA 状态 |
-| 记账 | `function Write-Log` | `Write-Log`（JSONL 事件）、`Save-Report`（CSV，UTF-8 BOM，原子写） |
+| 记账 | `function Write-Log` | `Write-Log`（JSONL 事件）、`Write-SwallowedException`（把 `catch {}` 里的清理失败记成 DEBUG，自身不会抛）、`Save-Report`（CSV，UTF-8 BOM，原子写） |
+| 电源 | `function Enter-KeepAwake` | `Enter-KeepAwake`/`Exit-KeepAwake`：P/Invoke `SetThreadExecutionState(ES_CONTINUOUS\|ES_SYSTEM_REQUIRED)`，批次结束或中断时恢复 |
 | 格式化 | `function Format-Clock` | `Format-Clock`、`Quote-WindowsArgument`（含空格/引号参数的 Windows 规则） |
 | 编码执行 | `function Invoke-FfmpegWithProgress` | `Invoke-FfmpegWithProgress`：异步读 `-progress`、看门狗（`Kill($true)` 终止进程树）、ETA、Ctrl+C |
 | 通用进程 | `function Invoke-LoggedNative` | `Invoke-LoggedNative`：`ProcessStartInfo` 捕获双流、`-TimeoutSeconds`、`TimedOut` 标记 |
@@ -61,7 +62,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 | 分辨率几何 | `function Get-ResolutionClass` | `Get-ResolutionClass`、`Get-DisplayGeometry`（旋转/SAR/显示尺寸） |
 | 路径与文件枚举 | `function Convert-Fraction` | `Convert-Fraction`、`Is-UnderPath`、`Get-VideoNameInfo`、`Get-VideoFiles`、相对路径、`Get-OutputTarget`（输出路径唯一真源）、`Assert-NoOutputCollision`（批次级冲突预检）、大小 |
 | **`Invoke-One`** | `function Invoke-One` | 单文件全流程，见 §3 |
-| 批次主流程 | `$ffmpegVersion = (& $script:FFmpeg -version` | 输出根校验 → `ffmpeg -version` → `batch-start` → 扫描 → **碰撞预检**（`Assert-NoOutputCollision` 调用）→ `for` 循环 → 分等级汇总 → 退出码 |
+| 批次主流程 | `$ffmpegVersion = (& $script:FFmpeg -version` | 输出根校验 → `ffmpeg -version` → `batch-start` → 取防休眠锁（`Enter-KeepAwake`）→ 扫描 → **碰撞预检**（`Assert-NoOutputCollision` 调用）→ `try { for 循环 → 分等级汇总 → 写 summary } finally { 未写 summary 时按 `aborted: true` 补写 }` → 退出码 → 返回 `kind="batch-summary"` 结果对象 |
 
 ## 3. `Invoke-One` 流水线（单文件 12 步）
 
@@ -70,7 +71,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 | 1 | `$sourceLastWriteUtcTicks = [long]$File.LastWriteTimeUtc.Ticks` | `Get-OutputTarget` 一次算齐 `dest` / `temp` / `manifestPath`（与碰撞预检同一个函数，不再有第二份命名规则），源指纹（大小 + mtime ticks） | 源在扫描后消失 → `FAILED` |
 | 2 | `$mutexName = "Global\FFmpegBatch_" + $destHash` | 取输出目录命名 mutex（创建失败退 `Local\`），读已有清单与结构 | 撞锁 → `SKIPPED_LOCKED` |
 | 3 | `if ((Test-Path -LiteralPath $dest) -and -not $Overwrite) {` | 既有输出四态判定；续跑几何优先读清单的 `sourceDisplayWidth/Height`，旧清单缺字段则 `Get-Probe` 重新算显示尺寸（`$resumeProbe`），`-VerifyExistingDecode` 可复核全解码 | `SKIPPED_EXISTS` / `SKIPPED_STALE_EXISTING` / `SKIPPED_INVALID_EXISTING` / `SKIPPED_UNTRACKED_EXISTING` |
-| 4 | `$probe = Get-Probe $File.FullName` | `Get-Probe`（受 `-ProbeTimeoutSeconds` 约束），取主视频流与格式时长 | 探测超时/失败 → `FAILED`（事件 `probe-timeout`） |
+| 4 | `$probe = Get-Probe $File.FullName` | `Get-Probe`（受 `-ProbeTimeoutSeconds` 约束），取主视频流与格式时长 | 探测超时/读不了 → `FAILED`（事件 `probe-timeout`）；ffprobe 报不是媒体 → `SKIPPED_NOT_MEDIA` |
 | 5 | `$textSubtitleCodecs = @(` | 流分类：音频、文本字幕、位图字幕、附件、data；逐类记录丢弃原因 | 仅记录，不中断 |
 | 6 | `$looksHDR = $hasHdrTransfer -or $hasHdrSideData -or $isDolbyVision` | HDR / DV / BT.2020 门禁 | `SKIPPED_HDR` / `SKIPPED_AMBIGUOUS_BT2020` |
 | 7 | `if ($pixelFormat -in @("yuv420p","yuvj420p","nv12")) {` | 位深与像素格式 → Main/Main10/AMF 门禁 | `SKIPPED_UNSUPPORTED_FORMAT` / `SKIPPED_AMF_10BIT` |
@@ -110,6 +111,8 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 
 V3.10 新增/常用事件：`probe-timeout`（ffprobe 超时，本文件 `FAILED`）、`output-path-collision`（一对源文件映射到同一输出）、`resume-geometry-probe-failed`（旧清单缺几何字段且重新探测失败，回落编码尺寸并告警）、`ambiguous-extensions-excluded`（开了 `-ExcludeAmbiguousExtensions`，扫描阶段跳过了 ts/mts/mpe，payload 带 `count` 与前 10 个 `sample`）、`file-success`/`file-skip` 的 `validationLevel` 字段。Benchmark 侧有 `benchmark-stalled`（定义在 `Benchmark-Profile.ps1`，日志同样写在 `_logs/`）。
 
+V3.15 新增：`keep-awake-on` / `keep-awake-off`（防休眠请求与恢复）、`keep-awake-failed`（系统拒绝，批次仍会跑但可能被空闲睡眠挂起）、`file-skip-not-media`（ffprobe 判定不是媒体，`SKIPPED_NOT_MEDIA`）、`file-aborted`（Ctrl+C 中断本文件）、`batch-aborted`（批次被中断，补写的 summary 带 `aborted: true`）、`swallowed-exception`（原先裸 `catch {}` 吞掉的清理异常，DEBUG 级，payload 带 `context` / `error`）。
+
 ## 5. 状态与跳过原因
 
 | Status | SkipReason | 触发步骤（§3） | 含义 |
@@ -131,11 +134,13 @@ V3.10 新增/常用事件：`probe-timeout`（ffprobe 超时，本文件 `FAILED
 | `SKIPPED_UNSUPPORTED_FORMAT` | `UNSUPPORTED_PIXEL_FORMAT_OR_CHROMA` | 步 7 | 4:2:2 / 4:4:4 / 12-bit |
 | `SKIPPED_INTERLACED` | `INTERLACED_SOURCE: field_order=…` | 步 8 | 隔行源 |
 | `SKIPPED_EXISTING_HEVC` | `SOURCE_ALREADY_HEVC_NO_SCALE` | 步 9 | V3.9：已是 HEVC 且无需缩放 |
+| `SKIPPED_NOT_MEDIA` | `not-media` | 步 4 | 扩展名像视频但 ffprobe 判定不是媒体；跳过不计失败 |
+| `ABORTED` | `interrupted` | finally | Ctrl+C 中断本文件：未提交输出、临时文件已删；不是编码失败 |
 | `FAILED` | — | 任意步 | 任何异常；`Error` 列给原因 |
 
 行号故意不写：`Invoke-One` 每次改动都会移位，步骤号与 §3 表一一对应，比行号耐用。
 
-退出码：`0` 全成功，`1` 有失败或需处理项（`FAILED` / `SKIPPED_INVALID_EXISTING` / `SKIPPED_STALE_EXISTING` / `SKIPPED_UNTRACKED_EXISTING` 都计入），`2` 没找到输入视频（`batch-empty`）；路径/参数前置校验是直接抛异常终止，不走退出码。只有 `-ExitWithCode` 才真正 `exit`。
+退出码：`0` 全成功，`1` 有失败或需处理项（`FAILED` / `SKIPPED_INVALID_EXISTING` / `SKIPPED_STALE_EXISTING` / `SKIPPED_UNTRACKED_EXISTING` 都计入；`ABORTED`、`SKIPPED_NOT_MEDIA` 及其他 `SKIPPED_*` 不计入），`2` 没找到输入视频（`batch-empty`）；路径/参数前置校验是直接抛异常终止，不走退出码。只有 `-ExitWithCode` 才真正 `exit`。正常结束还会 `return` 一个 `kind = "batch-summary"` 的结果对象（`runId`/`filesFound`/`success`/`failed`/`skipped`/`aborted`/`exitCode`/日志路径），`$global:FFmpegBatchExitCode` 仍然照常写，供旧调用方使用。
 
 两条与状态正交的信息：
 
@@ -148,8 +153,8 @@ V3.10 新增/常用事件：`probe-timeout`（ffprobe 超时，本文件 `FAILED
 |---|---|---|---|---|
 | `-InputPath` / `-OutputPath` | 磁盘根目录必须显式给 `-OutputPath`；输出≠输入、也不能是输入父目录 | 路径解析段 | 否 | summary `input`/`output` |
 | `-Profile` / `-Encoder` / `-CRF` / `-Preset` | 内置表 / ValidateSet / `ValidateRange(0,51)`（0=用 profile 值） | 参数装配段 | 是 | 是 |
-| `-MaxHeight` | `ValidateRange(0,2160)`，且只允许 0/720/1080/1440/2160 | 分辨率决策 | 是（`maxHeight`） | 是 |
-| `-MaxShortEdge` | 同上；与 `-MaxHeight` 互斥 | 分辨率决策 | 是（`maxShortEdge`） | 是 |
+| `-MaxHeight` | `[ValidateSet(0,720,1080,1440,2160)]`（绑定期即拒绝其他值） | 分辨率决策 | 是（`maxHeight`） | 是 |
+| `-MaxShortEdge` | 同上；与 `-MaxHeight` 互斥（互相冲突时抛错） | 分辨率决策 | 是（`maxShortEdge`） | 是 |
 | `-SkipExistingHEVC` | switch | 分辨率决策之后 | 否 | 否 |
 | `-ExcludeAmbiguousExtensions` | switch，默认关 | 扫描（`Get-VideoFiles`）：排除 ts/mts/mpe；显式单文件不走该过滤 | 否 | 事件 `ambiguous-extensions-excluded` |
 | `-X265Pools` / `-X265FrameThreads` | `ValidateRange(1,32)` / `(1,16)` | `-x265-params`，并入 `encoderParamHash` | 是 | 是 |

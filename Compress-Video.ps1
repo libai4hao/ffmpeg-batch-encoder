@@ -19,8 +19,8 @@ param(
     [switch]$KeepFailedTemp,
     [switch]$SkipExistingHEVC,
     [switch]$ExcludeAmbiguousExtensions,
-    [ValidateRange(0,2160)][int]$MaxHeight = 0,
-    [ValidateRange(0,2160)][int]$MaxShortEdge = 0,
+    [ValidateSet(0,720,1080,1440,2160)][int]$MaxHeight = 0,
+    [ValidateSet(0,720,1080,1440,2160)][int]$MaxShortEdge = 0,
     [ValidateRange(1,32)][int]$X265Pools = 8,
     [ValidateRange(1,16)][int]$X265FrameThreads = 2,
     [switch]$NoProgress,
@@ -55,13 +55,15 @@ $script:AudioPolicyVersion = "v2-channel-graded"
 # recordings; -ExcludeAmbiguousExtensions turns exactly these three off when the input tree is a
 # code checkout (an explicitly named file is still processed, see Get-VideoFiles).
 $script:AmbiguousExtensions = @("ts","mts","mpe")
+# Sidecar schema version. Bump only when the sidecar's shape or semantics change; every read and
+# write below must go through this variable, otherwise one renamed literal silently turns every
+# archived output into SKIPPED_STALE_EXISTING.
+$script:ManifestSchemaVersion = "3.8"
 # ffprobe is the only remaining native call without a watchdog by default: a spun-down USB disk,
 # a dying drive or a disconnected network share blocks the whole batch before the first log line.
 # 120 s is far above any normal local probe while still bounded; 0 restores the wait-forever behavior.
 $script:ProbeTimeoutSeconds = $ProbeTimeoutSeconds
 if ($CRF -le 0) { $CRF = [int]$script:Profiles[$Profile].CRF }
-if ($MaxHeight -notin @(0,720,1080,1440,2160)) { throw "MaxHeight 仅允许 0、720、1080、1440、2160。" }
-if ($MaxShortEdge -notin @(0,720,1080,1440,2160)) { throw "MaxShortEdge 仅允许 0、720、1080、1440、2160。" }
 if ($MaxShortEdge -gt 0 -and $MaxHeight -gt 0) {
     throw "MaxShortEdge 与 MaxHeight 不能同时指定：前者按短边限制（横屏与竖屏像素预算一致），后者按高度限制（保留旧行为）。请只保留一个。"
 }
@@ -126,6 +128,11 @@ $script:PendingSourceBytes = 0.0
 $script:EncodedSourceBytesTotal = 0.0
 $script:EncodedSecondsTotal = 0.0
 $script:FfmpegVersionDriftLogged = $false
+# Set once the normal summary is on disk; the batch loop's finally uses it to decide whether an
+# interrupted run still needs an aborted summary.
+$script:SummaryWritten = $false
+# True while the sleep-block request is held; released on the normal and the interrupted path.
+$script:KeepAwake = $false
 
 
 function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "log", [hashtable]$Data = $null) {
@@ -146,6 +153,47 @@ function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "
     }
     if ($Data) { foreach ($key in $Data.Keys) { $record[$key] = $Data[$key] } }
     Add-Content -LiteralPath $script:EventsFile -Value ($record | ConvertTo-Json -Compress -Depth 8) -Encoding UTF8
+}
+
+
+function Write-SwallowedException([string]$Context, [string]$Message) {
+    # A bare `catch {}` hides cleanup/diagnostic failures. Record them at DEBUG, but never let the
+    # recording itself throw out of a catch/finally block (that would abort the remaining cleanup).
+    try { Write-Log "已忽略异常（$Context）：$Message" "DEBUG" "swallowed-exception" @{ context=$Context; error=$Message } } catch {}
+}
+
+
+function Enter-KeepAwake {
+    # Windows idle sleep does not look at CPU load, so an overnight batch on a normal power plan is
+    # suspended mid-file and the encode silently dies. ES_SYSTEM_REQUIRED only blocks system sleep
+    # (the display may still turn off) and is released when this process exits. Called from the
+    # engine rather than the wrapper so every entry point (scheduler, single file, wrapper) is covered.
+    try {
+        if (-not ("FbeNative.Power" -as [type])) {
+            Add-Type -Namespace "FbeNative" -Name "Power" -MemberDefinition '[DllImport("kernel32.dll", SetLastError = true)] public static extern uint SetThreadExecutionState(uint esFlags);'
+        }
+        # ES_CONTINUOUS (0x80000000) keeps the request in effect until it is explicitly reset;
+        # ES_SYSTEM_REQUIRED (0x1) is the "system needs to stay awake" part.
+        $requested = [FbeNative.Power]::SetThreadExecutionState([uint32]"0x80000001")
+        if ($requested -eq 0) {
+            Write-Log "防休眠请求被系统拒绝（SetThreadExecutionState 返回 0）；整夜批次可能被空闲睡眠挂起，建议把电源计划的“睡眠”设为从不" "WARN" "keep-awake-failed" @{}
+            return $false
+        }
+        Write-Log "已请求禁止系统休眠（ES_CONTINUOUS|ES_SYSTEM_REQUIRED），批次结束后恢复" "INFO" "keep-awake-on" @{}
+        return $true
+    } catch {
+        Write-SwallowedException "keep-awake" $_.Exception.Message
+        return $false
+    }
+}
+
+
+function Exit-KeepAwake([bool]$Active) {
+    if (-not $Active) { return }
+    try {
+        [void][FbeNative.Power]::SetThreadExecutionState([uint32]"0x80000000")
+        Write-Log "已恢复系统默认休眠策略" "INFO" "keep-awake-off" @{}
+    } catch { Write-SwallowedException "keep-awake-restore" $_.Exception.Message }
 }
 
 
@@ -213,8 +261,8 @@ function Invoke-FfmpegWithProgress {
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    try { $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
-    try { $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8 } catch {}
+    try { $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8 } catch { Write-SwallowedException "pipe-encoding-stdout" $_.Exception.Message }
+    try { $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8 } catch { Write-SwallowedException "pipe-encoding-stderr" $_.Exception.Message }
 
 
     $process = New-Object System.Diagnostics.Process
@@ -226,6 +274,9 @@ function Invoke-FfmpegWithProgress {
     $stderr = ""
     try {
         if (-not $process.Start()) { throw "无法启动 FFmpeg 进程" }
+        # BelowNormal keeps a multi-hour encode from starving the desktop. x265 already caps its
+        # thread pool, so this only lowers the scheduling class; failing to set it is cosmetic.
+        try { $process.PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch { Write-SwallowedException "set-ffmpeg-priority" $_.Exception.Message }
         # Drain stderr asynchronously while reading progress from stdout to avoid pipe deadlocks.
         $stderrTask = $process.StandardError.ReadToEndAsync()
         # Read stdout through a timed async wait instead of a blocking ReadLine: a hung FFmpeg
@@ -239,11 +290,11 @@ function Invoke-FfmpegWithProgress {
             while (-not $readTask.Wait(1000)) {
                 if ($StallTimeoutSeconds -gt 0 -and $stallClock.Elapsed.TotalSeconds -ge $StallTimeoutSeconds) {
                     Write-Log "FFmpeg 超过 $StallTimeoutSeconds 秒无进度输出（疑似挂起），终止进程：$DisplayName" "ERROR" "ffmpeg-stalled" @{ source=$DisplayName; index=$Index; total=$Total; stallTimeoutSeconds=$StallTimeoutSeconds; elapsedSeconds=[math]::Round($clock.Elapsed.TotalSeconds,1) }
-                    try { $process.Kill($true); [void]$process.WaitForExit(10000) } catch { try { $process.Kill() } catch {} }
+                    try { $process.Kill($true); [void]$process.WaitForExit(10000) } catch { try { $process.Kill() } catch { Write-SwallowedException "kill-stalled-ffmpeg" $_.Exception.Message } }
                     try {
                         $stalledStderr = $stderrTask.GetAwaiter().GetResult()
                         [IO.File]::WriteAllText($StderrLog, [string]$stalledStderr, ([System.Text.UTF8Encoding]::new($false)))
-                    } catch {}
+                    } catch { Write-SwallowedException "write-stalled-stderr" $_.Exception.Message }
                     throw "FFmpeg 超过 $StallTimeoutSeconds 秒没有任何进度输出（疑似挂起），已终止进程。stderr 日志：$StderrLog。可用 -StallTimeoutSeconds 调整阈值（0=关闭）；+faststart 重写大文件期间同样没有进度输出，阈值需覆盖该阶段。"
                 }
             }
@@ -324,7 +375,7 @@ function Invoke-FfmpegWithProgress {
                     $process.Kill()
                     $process.WaitForExit()
                 }
-            } catch {}
+            } catch { Write-SwallowedException "kill-ffmpeg-on-exit" $_.Exception.Message }
             $process.Dispose()
         }
     }
@@ -345,19 +396,22 @@ function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$L
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch {}
-    try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch {}
+    try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch { Write-SwallowedException "pipe-encoding-stdout" $_.Exception.Message }
+    try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch { Write-SwallowedException "pipe-encoding-stderr" $_.Exception.Message }
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $psi
     $timedOut = $false
     try {
         if (-not $process.Start()) { throw "无法启动进程：$FilePath" }
+        # probee/verify are short-lived but a stalled disk can make them long; BelowNormal keeps
+        # them out of the way of foreground work without changing their correctness.
+        try { $process.PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch { Write-SwallowedException "set-native-priority" $_.Exception.Message }
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
         if ($TimeoutSeconds -gt 0) {
             if (-not $process.WaitForExit([int]($TimeoutSeconds * 1000))) {
                 $timedOut = $true
-                try { $process.Kill($true) } catch { try { $process.Kill() } catch {} }
+                try { $process.Kill($true) } catch { try { $process.Kill() } catch { Write-SwallowedException "kill-timed-out-native" $_.Exception.Message } }
                 [void]$process.WaitForExit(10000)
             }
         }
@@ -384,6 +438,12 @@ function Get-Probe([string]$Path) {
         throw "ffprobe 探测超时（$($script:ProbeTimeoutSeconds) 秒）：源文件或所在磁盘/网络共享无响应，本文件未处理；可用 -ProbeTimeoutSeconds 调整阈值（0=关闭）"
     }
     if ($result.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($result.Output)) {
+        # A .ts/.mpe that turned out to be source code or a truncated download is "not media",
+        # not "the encoder failed". Keeping the two apart stops -Recursive scans of a code tree
+        # from flooding the report with FAILED rows and flipping the batch exit code.
+        if ([string]$result.Error -match 'Invalid data found when processing input|moov atom not found|Unknown input format|does not contain any stream') {
+            throw "ffprobe 不是媒体文件：$Path"
+        }
         throw "ffprobe 无法读取文件：$Path"
     }
     return ($result.Output | ConvertFrom-Json)
@@ -698,6 +758,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
     $rotation = 0.0; $displayWidth = 0; $displayHeight = 0; $displaySar = 1.0
     $resolutionClass = ""; $outputResolutionClass = ""; $validationLevel = ""; $outputWidth = 0; $outputHeight = 0
     $probeTimedOut = $false
+    $catchRan = $false
     $bitDepth = 0; $chromaSubsampling = ""; $outputPixelFormat = ""; $outputProfile = ""
     $transfer = ""; $primaries = ""; $colorSpace = ""; $codecTag = ""; $rawBits = 0
     $transferTagDropped = $false
@@ -802,7 +863,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                     $manifestAudioPolicy = [string](Get-ObjectField $existingManifest "audioPolicyVersion" "")
                     $manifestMatches =
                         $outputStructureMatches -and
-                        ([string](Get-ObjectField $existingManifest "kitVersion" "") -eq "3.8") -and
+                        ([string](Get-ObjectField $existingManifest "kitVersion" "") -eq $script:ManifestSchemaVersion) -and
                         ([IO.Path]::GetFileName([string](Get-ObjectField $existingManifest "source" "")) -eq [string]$File.Name) -and
                         ([long](Get-ObjectField $existingManifest "sourceBytes" -1) -eq [long]$sourceCurrentBytes) -and
                         ([long](Get-ObjectField $existingManifest "sourceLastWriteUtcTicks" -1) -eq [long]$sourceTicks) -and
@@ -828,10 +889,10 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                             $script:FfmpegVersionDriftLogged = $true
                         }
                     }
-                    if ([string](Get-ObjectField $existingManifest "kitVersion" "") -ne "3.8") {
+                    if ([string](Get-ObjectField $existingManifest "kitVersion" "") -ne $script:ManifestSchemaVersion) {
                         $status = "SKIPPED_STALE_EXISTING"
                         $skipReason = "OUTPUT_MANIFEST_VERSION_REQUIRES_REVALIDATION"
-                        Write-Log "已有输出来源清单来自旧版本；需要使用 -Overwrite 重新压制并建立 V3.8 清单：$dest" "WARN" "file-skip-old-manifest" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
+                        Write-Log "已有输出来源清单来自旧版本；需要使用 -Overwrite 重新压制并建立 V$($script:ManifestSchemaVersion) 清单：$dest" "WARN" "file-skip-old-manifest" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
                     } elseif (-not $outputStructureMatches) {
                         $status = "SKIPPED_INVALID_EXISTING"
                         $skipReason = "OUTPUT_STRUCTURE_DOES_NOT_MATCH_PROVENANCE_SIDECAR"
@@ -1339,7 +1400,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         }
         if ($duration -gt 0) { $outBitrateMbps = [math]::Round(($outBytes * 8 / $duration) / 1000000, 3) }
         $manifest = [ordered]@{
-            kitVersion = "3.8"
+            kitVersion = $script:ManifestSchemaVersion
             source = $File.FullName
             sourceBytes = [long]$sourceBytes
             sourceLastWriteUtcTicks = [long]$sourceLastWriteUtcTicks
@@ -1396,18 +1457,39 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         Write-Log ("成功：{0} | {1:N2} MB -> {2:N2} MB | 缩减 {3:N2}% | 压缩比 {4}:1 | {5:N2} FPS | 实时倍速 {6:N2}x | 验证={7}" -f $dest,$srcMB,$outMB,$reduction,$ratio,$encodeFPS,$realTimeFactor,$validationLevel) "INFO" "file-success" @{ source=$File.FullName; output=$dest; status="SUCCESS"; index=$Index; total=$Total; resolutionClass=$resolutionClass; outputResolutionClass=$outputResolutionClass; width=$width; height=$height; displayWidth=$displayWidth; displayHeight=$displayHeight; outputWidth=$outputWidth; outputHeight=$outputHeight; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; framesEncoded=$encodedFrameCount; encodeFPS=$encodeFPS; realtimeFactor=$realTimeFactor; encodeSeconds=$encodeSeconds; validationLevel=$validationLevel; ffmpegLog=$fileLogPath }
     }
     catch {
+        $catchRan = $true
         $errorText = $_.Exception.Message
         # A probe that timed out means the medium itself is not answering; re-probing it in the
         # finally block for a resolution class would double the stall per file for nothing.
         if ($errorText -match "ffprobe 探测超时") { $probeTimedOut = $true }
-        Write-Log "失败：$($File.FullName) | $errorText" "ERROR" "file-failed" @{ source=$File.FullName; output=$dest; status="FAILED"; index=$Index; total=$Total; error=$errorText; ffmpegLog=$fileLogPath }
-        if (-not $KeepFailedTemp -and $temp -and (Test-Path -LiteralPath $temp)) {
-            Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+        if ($errorText -like "ffprobe 不是媒体文件*") {
+            # Ambiguous extensions (.ts/.mpe) and broken downloads land here: it is a skip, not a
+            # failure, so the batch exit code stays 0 for a directory that merely contains non-media.
+            $status = "SKIPPED_NOT_MEDIA"
+            $skipReason = "not-media"
+            Write-Log "跳过（不是媒体文件）：$($File.FullName)" "WARN" "file-skip-not-media" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; error=$errorText }
+        } else {
+            Write-Log "失败：$($File.FullName) | $errorText" "ERROR" "file-failed" @{ source=$File.FullName; output=$dest; status="FAILED"; index=$Index; total=$Total; error=$errorText; ffmpegLog=$fileLogPath }
         }
     }
     finally {
         $timer.Stop()
         $script:CompletedFileElapsedSeconds += $timer.Elapsed.TotalSeconds
+        # Ctrl+C stops the pipeline: the catch body never runs, but this finally does. Only a status
+        # that is still the initial FAILED (skip paths assign their own SKIPPED_*, success assigns
+        # SUCCESS, and a real failure always went through catch) can be an interruption. Without this
+        # branch such a file was recorded as FAILED with an empty Error and left its .partial behind.
+        if ($status -eq "FAILED" -and -not $catchRan) {
+            $status = "ABORTED"
+            $skipReason = "interrupted"
+        }
+        # Temp cleanup lives here, not in catch: it must also cover the ABORTED path. -KeepFailedTemp
+        # still keeps the artifact for post-mortem, and a published SUCCESS has already moved it.
+        if ($status -ne "SUCCESS" -and -not $KeepFailedTemp -and $temp) {
+            if ([IO.File]::Exists($temp)) {
+                try { [IO.File]::Delete($temp) } catch { Write-SwallowedException "delete-partial-temp" $_.Exception.Message }
+            }
+        }
         if ($status -eq "SUCCESS" -and $encodeSeconds -gt 0 -and $sourceBytes -gt 0) {
             $script:EncodedSourceBytesTotal += $sourceBytes
             $script:EncodedSecondsTotal += $encodeSeconds
@@ -1416,7 +1498,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             try { $outputMutex.ReleaseMutex() } catch {}
         }
         if ($null -ne $outputMutex) { $outputMutex.Dispose() }
-        if ([string]::IsNullOrWhiteSpace($resolutionClass) -and $File.Exists -and -not $probeTimedOut) {
+        if ([string]::IsNullOrWhiteSpace($resolutionClass) -and $File.Exists -and -not $probeTimedOut -and $status -notin @("ABORTED","SKIPPED_NOT_MEDIA")) {
             # Untracked / old-manifest / invalid / locked outputs return before the source is
             # probed. Classify them here so the CSV row, summary.resolutionBreakdown.found and
             # Search-Logs -ResolutionClass do not silently miss these files.
@@ -1473,7 +1555,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             FFmpegLog = if ($fileLogPath -and (Test-Path -LiteralPath $fileLogPath)) { $fileLogPath } else { "" }
         })
         Save-Report
-        if ($status -ne "SUCCESS" -and $status -notlike "SKIPPED*") {
+        if ($status -eq "ABORTED") {
+            Write-Log "文件处理被中断（未提交输出）：$($File.FullName)" "WARN" "file-aborted" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; reason="interrupted" }
+        } elseif ($status -ne "SUCCESS" -and $status -notlike "SKIPPED*") {
             Write-Log "文件结束状态：$status | $($File.FullName)" "ERROR" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; error=$errorText }
         } elseif ($status -like "SKIPPED*") {
             Write-Log "文件结束状态：$status | $($File.FullName)" "INFO" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; reason=$skipReason }
@@ -1487,6 +1571,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 $ffmpegVersion = (& $script:FFmpeg -version 2>$null | Select-Object -First 1)
 $script:FFmpegVersion = [string]$ffmpegVersion
 Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | $(if ($Encoder -eq "amf-hevc") { "QP(目标)" } else { "CRF" })=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads }
+$script:KeepAwake = Enter-KeepAwake
 $scanTimer = [Diagnostics.Stopwatch]::StartNew()
 $files = @(Get-VideoFiles -Path $resolvedInput -Recurse ([bool]$Recursive) -IsDirectory $inputIsDirectory | Sort-Object FullName)
 $scanTimer.Stop()
@@ -1494,7 +1579,7 @@ if ($files.Count -eq 0) {
     Write-Log "没有找到支持的视频文件。" "WARN" "batch-empty" @{ input=$resolvedInput }
     $global:FFmpegBatchExitCode = 2
     if ($ExitWithCode) { exit 2 }
-    return
+    return [pscustomobject]@{ kind="batch-summary"; runId=$script:RunId; filesFound=0; success=0; failed=0; skipped=0; aborted=$false; exitCode=2; summaryFile=$script:SummaryFile; report=$script:CsvFile; log=$script:LogFile; events=$script:EventsFile; output=$script:OutputRoot }
 }
 $totalSourceBytes = Get-SafeSum -Items $files -Property "Length"
 $script:PendingSourceBytes = [double]$totalSourceBytes
@@ -1502,114 +1587,178 @@ Write-Log "扫描完成：发现 $($files.Count) 个视频文件，总计 $(Form
 # Before any encoding: refuse a batch whose sources map onto the same output file. This runs even
 # with -Overwrite, because overwriting one archive with another is never the intended repair.
 Assert-NoOutputCollision -Files @($files)
-for ($i=0; $i -lt $files.Count; $i++) {
-    $file = $files[$i]
-    if (-not $NoProgress) { Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status ("准备文件 {0}/{1}：{2}" -f ($i+1),$files.Count,$file.Name) -PercentComplete (($i / [double]$files.Count) * 100) }
-    Invoke-One -File $file -Index ($i+1) -Total $files.Count
-    $done = $i + 1
+# The loop and the summary run inside try/finally so an operator Ctrl+C still leaves a summary
+# behind: the stop aborts the loop and every statement after it, but this finally still runs.
+try {
+    for ($i=0; $i -lt $files.Count; $i++) {
+        $file = $files[$i]
+        if (-not $NoProgress) { Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status ("准备文件 {0}/{1}：{2}" -f ($i+1),$files.Count,$file.Name) -PercentComplete (($i / [double]$files.Count) * 100) }
+        Invoke-One -File $file -Index ($i+1) -Total $files.Count
+        $done = $i + 1
+        if (-not $NoProgress) {
+            Write-Progress -Id 2 -ParentId 1 -Activity "当前文件" -Completed -ErrorAction SilentlyContinue
+            $displayFailed = @($script:Rows | Where-Object { $_.Status -in @("FAILED","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
+            $displaySkipped = @($script:Rows | Where-Object { $_.Status -like "SKIPPED*" -and $_.Status -notin @("SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
+            Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status ("已处理 {0}/{1} | 成功 {2} | 失败/需处理 {3} | 跳过 {4}" -f $done,$files.Count,@($script:Rows | Where-Object Status -eq "SUCCESS").Count,$displayFailed,$displaySkipped) -PercentComplete (($done / [double]$files.Count) * 100)
+        }
+    }
     if (-not $NoProgress) {
-        Write-Progress -Id 2 -ParentId 1 -Activity "当前文件" -Completed -ErrorAction SilentlyContinue
-        $displayFailed = @($script:Rows | Where-Object { $_.Status -in @("FAILED","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
-        $displaySkipped = @($script:Rows | Where-Object { $_.Status -like "SKIPPED*" -and $_.Status -notin @("SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
-        Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status ("已处理 {0}/{1} | 成功 {2} | 失败/需处理 {3} | 跳过 {4}" -f $done,$files.Count,@($script:Rows | Where-Object Status -eq "SUCCESS").Count,$displayFailed,$displaySkipped) -PercentComplete (($done / [double]$files.Count) * 100)
+        Write-Progress -Id 2 -Activity "当前文件" -Completed -ErrorAction SilentlyContinue
+        Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Completed -ErrorAction SilentlyContinue
+    }
+    Save-Report
+    $success = @($script:Rows | Where-Object Status -eq "SUCCESS").Count
+    $failed = @($script:Rows | Where-Object { $_.Status -in @("FAILED","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
+    $skipped = @($script:Rows | Where-Object { $_.Status -like "SKIPPED*" -and $_.Status -notin @("SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
+    $successfulRows = @($script:Rows | Where-Object Status -eq "SUCCESS")
+    $verifiedRows = @($script:Rows | Where-Object { $_.Status -in @("SUCCESS","SKIPPED_EXISTS") })
+    $sourceBytesAll = [double](Get-SafeSum -Items @($script:Rows.ToArray()) -Property "SourceBytes")
+    $successfulSourceBytes = [double](Get-SafeSum -Items $successfulRows -Property "SourceBytes")
+    $outputBytesAll = [double](Get-SafeSum -Items $successfulRows -Property "OutputBytes")
+    $verifiedSourceBytes = [double](Get-SafeSum -Items $verifiedRows -Property "SourceBytes")
+    $verifiedOutputBytes = [double](Get-SafeSum -Items $verifiedRows -Property "OutputBytes")
+    $totalEncodeSeconds = [double](Get-SafeSum -Items @($script:Rows.ToArray()) -Property "EncodeSeconds")
+    $batchElapsed = (Get-Date) - $script:RunStarted
+    $resolutionSummary = @{}
+    foreach ($className in @("SD_BELOW_720P","HD_720P_CLASS","FHD_1080P_CLASS","QHD_1440P_CLASS","UHD_4K_PLUS_CLASS")) {
+        $classRows = @($script:Rows | Where-Object { $_.ResolutionClass -eq $className })
+        $classSuccess = @($classRows | Where-Object Status -eq "SUCCESS")
+        $classSourceBytes = [double](Get-SafeSum -Items $classSuccess -Property "SourceBytes")
+        $classOutputBytes = [double](Get-SafeSum -Items $classSuccess -Property "OutputBytes")
+        $classVerified = @($classRows | Where-Object { $_.Status -in @("SUCCESS","SKIPPED_EXISTS") })
+        $classVerifiedSourceBytes = [double](Get-SafeSum -Items $classVerified -Property "SourceBytes")
+        $classVerifiedOutputBytes = [double](Get-SafeSum -Items $classVerified -Property "OutputBytes")
+        $resolutionSummary[$className] = [ordered]@{ found=$classRows.Count; success=$classSuccess.Count; verified=$classVerified.Count; failed=@($classRows | Where-Object { $_.Status -in @("FAILED","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count; skipped=@($classRows | Where-Object { $_.Status -like "SKIPPED*" -and $_.Status -notin @("SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count; sourceBytes=$classSourceBytes; outputBytes=$classOutputBytes; reductionPercent=if($classSourceBytes -gt 0){[math]::Round((1-($classOutputBytes/$classSourceBytes))*100,2)}else{0}; verifiedSourceBytes=$classVerifiedSourceBytes; verifiedOutputBytes=$classVerifiedOutputBytes; verifiedReductionPercent=if($classVerifiedSourceBytes -gt 0){[math]::Round((1-($classVerifiedOutputBytes/$classVerifiedSourceBytes))*100,2)}else{0} }
+    }
+    $verifiedReductionPercent = if ($verifiedSourceBytes -gt 0) { [math]::Round((1 - ($verifiedOutputBytes / $verifiedSourceBytes))*100,2) } else { 0 }
+    # verifiedFileCount answers "how many outputs match their source" (structure + parameters).
+    # It must not be read as "how many were fully decoded": -NoDecodeVerify, legacy manifests without
+    # a verification tier and -VerifyExistingDecode all coexist in one batch. Keep the tiers apart.
+    $fullDecodeVerifiedRows = @($verifiedRows | Where-Object { $_.ValidationLevel -eq "FULL_DECODE" })
+    $structureOnlyRows = @($verifiedRows | Where-Object { $_.ValidationLevel -eq "STRUCTURE_ONLY" })
+    $unknownValidationRows = @($verifiedRows | Where-Object { $_.ValidationLevel -ne "FULL_DECODE" -and $_.ValidationLevel -ne "STRUCTURE_ONLY" })
+    $unverifiedRows = @($structureOnlyRows) + @($unknownValidationRows)
+    $summary = [ordered]@{
+        runId = $script:RunId
+        startedAt = $script:RunStarted.ToString("o")
+        finishedAt = (Get-Date).ToString("o")
+        elapsedSeconds = [math]::Round($batchElapsed.TotalSeconds,2)
+        aborted = $false
+        input = $resolvedInput
+        output = $script:OutputRoot
+        profile = $Profile
+        encoder = $Encoder
+        crf = $CRF
+        rateControl = if ($Encoder -eq "amf-hevc") { "CQP" } else { "CRF" }
+        qualityTarget = $CRF
+        preset = $Preset
+        maxHeight = $MaxHeight
+        maxShortEdge = $MaxShortEdge
+        x265Pools = $X265Pools
+        x265FrameThreads = $X265FrameThreads
+        stallTimeoutSeconds = $StallTimeoutSeconds
+        verifyTimeoutSeconds = $VerifyTimeoutSeconds
+        probeTimeoutSeconds = $ProbeTimeoutSeconds
+        filesFound = $files.Count
+        success = $success
+        failed = $failed
+        skipped = $skipped
+        allInputBytes = $sourceBytesAll
+        successfulSourceBytes = $successfulSourceBytes
+        outputTotalBytes = $outputBytesAll
+        verifiedFileCount = $verifiedRows.Count
+        manifestMatchedFileCount = $verifiedRows.Count
+        fullDecodeVerifiedFileCount = $fullDecodeVerifiedRows.Count
+        structureOnlyFileCount = $structureOnlyRows.Count
+        unverifiedFileCount = $unverifiedRows.Count
+        validationBreakdown = [ordered]@{
+            fullDecode = $fullDecodeVerifiedRows.Count
+            structureOnly = $structureOnlyRows.Count
+            unknown = $unknownValidationRows.Count
+        }
+        verifiedSourceBytes = $verifiedSourceBytes
+        verifiedOutputBytes = $verifiedOutputBytes
+        verifiedSourceMB = [math]::Round($verifiedSourceBytes / 1MB,2)
+        verifiedOutputMB = [math]::Round($verifiedOutputBytes / 1MB,2)
+        verifiedReductionPercent = $verifiedReductionPercent
+        largerOutputCount = @($successfulRows | Where-Object { $_.LargerThanSource }).Count
+        resolutionBreakdown = $resolutionSummary
+        sourceTotalMB = [math]::Round($sourceBytesAll / 1MB,2)
+        successfulSourceMB = [math]::Round($successfulSourceBytes / 1MB,2)
+        outputTotalMB = [math]::Round($outputBytesAll / 1MB,2)
+        reductionPercentSuccessfulOnly = if ($successfulSourceBytes -gt 0) { [math]::Round((1 - ($outputBytesAll / $successfulSourceBytes))*100,2) } else { 0 }
+        totalEncodeSeconds = [math]::Round($totalEncodeSeconds,2)
+        report = $script:CsvFile
+        log = $script:LogFile
+        events = $script:EventsFile
+    }
+    $summary | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:SummaryFile -Encoding UTF8
+    $script:SummaryWritten = $true
+    Write-Log "批次结束 | 发现=$($files.Count) 成功=$success 失败=$failed 跳过=$skipped | 新编码输出=$(Format-ByteSize $outputBytesAll) | 已验证输出=$(Format-ByteSize $verifiedOutputBytes) | 已验证压缩率=$verifiedReductionPercent% | 完整解码验证=$($fullDecodeVerifiedRows.Count)/$($verifiedRows.Count)（仅结构 $($structureOnlyRows.Count)，等级未知 $($unknownValidationRows.Count)） | 报告=$script:CsvFile" "INFO" "batch-finish" @{ filesFound=$files.Count; success=$success; failed=$failed; skipped=$skipped; encodedOutputBytes=$outputBytesAll; verifiedOutputBytes=$verifiedOutputBytes; verifiedSourceBytes=$verifiedSourceBytes; verifiedFileCount=$verifiedRows.Count; fullDecodeVerifiedFileCount=$fullDecodeVerifiedRows.Count; structureOnlyFileCount=$structureOnlyRows.Count; unknownValidationFileCount=$unknownValidationRows.Count; summary=$script:SummaryFile; report=$script:CsvFile }
+} finally {
+    if (-not $script:SummaryWritten) {
+        # Reached only when the loop was interrupted (Ctrl+C) or a terminating error escaped it.
+        # Counts are recomputed from the rows already collected instead of reusing the normal path:
+        # those variables may not exist yet, and strict mode would turn this cleanup into a new error.
+        $abortedTotal = 0; $abortedSuccess = 0; $abortedFailed = 0; $abortedSkipped = 0; $abortedInterrupted = 0
+        foreach ($row in $script:Rows) {
+            $abortedTotal++
+            $rowStatus = [string]$row.Status
+            if ($rowStatus -eq "SUCCESS") { $abortedSuccess++ }
+            elseif ($rowStatus -eq "ABORTED") { $abortedInterrupted++ }
+            elseif ($rowStatus -like "SKIPPED*" -and $rowStatus -notin @("SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING")) { $abortedSkipped++ }
+            else { $abortedFailed++ }
+        }
+        $abortedSummary = [ordered]@{
+            runId = $script:RunId
+            startedAt = $script:RunStarted.ToString("o")
+            finishedAt = (Get-Date).ToString("o")
+            elapsedSeconds = [math]::Round(((Get-Date) - $script:RunStarted).TotalSeconds,2)
+            input = $resolvedInput
+            output = $script:OutputRoot
+            profile = $Profile
+            encoder = $Encoder
+            crf = $CRF
+            aborted = $true
+            rowsWritten = $abortedTotal
+            success = $abortedSuccess
+            failed = $abortedFailed
+            skipped = $abortedSkipped
+            interrupted = $abortedInterrupted
+            report = $script:CsvFile
+            log = $script:LogFile
+            events = $script:EventsFile
+        }
+        $abortedSummary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:SummaryFile -Encoding UTF8
+        Exit-KeepAwake $script:KeepAwake
+        $global:FFmpegBatchExitCode = 1
+        Write-Log "批次被中断 | 已写入 $abortedTotal 行（成功=$abortedSuccess 失败=$abortedFailed 跳过=$abortedSkipped 中断=$abortedInterrupted）| 汇总已按 aborted 落盘：$script:SummaryFile" "WARN" "batch-aborted" @{ rowsWritten=$abortedTotal; success=$abortedSuccess; failed=$abortedFailed; skipped=$abortedSkipped; interrupted=$abortedInterrupted; summary=$script:SummaryFile }
     }
 }
-if (-not $NoProgress) {
-    Write-Progress -Id 2 -Activity "当前文件" -Completed -ErrorAction SilentlyContinue
-    Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Completed -ErrorAction SilentlyContinue
-}
-Save-Report
-$success = @($script:Rows | Where-Object Status -eq "SUCCESS").Count
-$failed = @($script:Rows | Where-Object { $_.Status -in @("FAILED","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
-$skipped = @($script:Rows | Where-Object { $_.Status -like "SKIPPED*" -and $_.Status -notin @("SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
-$successfulRows = @($script:Rows | Where-Object Status -eq "SUCCESS")
-$verifiedRows = @($script:Rows | Where-Object { $_.Status -in @("SUCCESS","SKIPPED_EXISTS") })
-$sourceBytesAll = [double](Get-SafeSum -Items @($script:Rows.ToArray()) -Property "SourceBytes")
-$successfulSourceBytes = [double](Get-SafeSum -Items $successfulRows -Property "SourceBytes")
-$outputBytesAll = [double](Get-SafeSum -Items $successfulRows -Property "OutputBytes")
-$verifiedSourceBytes = [double](Get-SafeSum -Items $verifiedRows -Property "SourceBytes")
-$verifiedOutputBytes = [double](Get-SafeSum -Items $verifiedRows -Property "OutputBytes")
-$totalEncodeSeconds = [double](Get-SafeSum -Items @($script:Rows.ToArray()) -Property "EncodeSeconds")
-$batchElapsed = (Get-Date) - $script:RunStarted
-$resolutionSummary = @{}
-foreach ($className in @("SD_BELOW_720P","HD_720P_CLASS","FHD_1080P_CLASS","QHD_1440P_CLASS","UHD_4K_PLUS_CLASS")) {
-    $classRows = @($script:Rows | Where-Object { $_.ResolutionClass -eq $className })
-    $classSuccess = @($classRows | Where-Object Status -eq "SUCCESS")
-    $classSourceBytes = [double](Get-SafeSum -Items $classSuccess -Property "SourceBytes")
-    $classOutputBytes = [double](Get-SafeSum -Items $classSuccess -Property "OutputBytes")
-    $classVerified = @($classRows | Where-Object { $_.Status -in @("SUCCESS","SKIPPED_EXISTS") })
-    $classVerifiedSourceBytes = [double](Get-SafeSum -Items $classVerified -Property "SourceBytes")
-    $classVerifiedOutputBytes = [double](Get-SafeSum -Items $classVerified -Property "OutputBytes")
-    $resolutionSummary[$className] = [ordered]@{ found=$classRows.Count; success=$classSuccess.Count; verified=$classVerified.Count; failed=@($classRows | Where-Object { $_.Status -in @("FAILED","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count; skipped=@($classRows | Where-Object { $_.Status -like "SKIPPED*" -and $_.Status -notin @("SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count; sourceBytes=$classSourceBytes; outputBytes=$classOutputBytes; reductionPercent=if($classSourceBytes -gt 0){[math]::Round((1-($classOutputBytes/$classSourceBytes))*100,2)}else{0}; verifiedSourceBytes=$classVerifiedSourceBytes; verifiedOutputBytes=$classVerifiedOutputBytes; verifiedReductionPercent=if($classVerifiedSourceBytes -gt 0){[math]::Round((1-($classVerifiedOutputBytes/$classVerifiedSourceBytes))*100,2)}else{0} }
-}
-$verifiedReductionPercent = if ($verifiedSourceBytes -gt 0) { [math]::Round((1 - ($verifiedOutputBytes / $verifiedSourceBytes))*100,2) } else { 0 }
-# verifiedFileCount answers "how many outputs match their source" (structure + parameters).
-# It must not be read as "how many were fully decoded": -NoDecodeVerify, legacy manifests without
-# a verification tier and -VerifyExistingDecode all coexist in one batch. Keep the tiers apart.
-$fullDecodeVerifiedRows = @($verifiedRows | Where-Object { $_.ValidationLevel -eq "FULL_DECODE" })
-$structureOnlyRows = @($verifiedRows | Where-Object { $_.ValidationLevel -eq "STRUCTURE_ONLY" })
-$unknownValidationRows = @($verifiedRows | Where-Object { $_.ValidationLevel -ne "FULL_DECODE" -and $_.ValidationLevel -ne "STRUCTURE_ONLY" })
-$unverifiedRows = @($structureOnlyRows) + @($unknownValidationRows)
-$summary = [ordered]@{
-    runId = $script:RunId
-    startedAt = $script:RunStarted.ToString("o")
-    finishedAt = (Get-Date).ToString("o")
-    elapsedSeconds = [math]::Round($batchElapsed.TotalSeconds,2)
-    input = $resolvedInput
-    output = $script:OutputRoot
-    profile = $Profile
-    encoder = $Encoder
-    crf = $CRF
-    rateControl = if ($Encoder -eq "amf-hevc") { "CQP" } else { "CRF" }
-    qualityTarget = $CRF
-    preset = $Preset
-    maxHeight = $MaxHeight
-    maxShortEdge = $MaxShortEdge
-    x265Pools = $X265Pools
-    x265FrameThreads = $X265FrameThreads
-    stallTimeoutSeconds = $StallTimeoutSeconds
-    verifyTimeoutSeconds = $VerifyTimeoutSeconds
-    probeTimeoutSeconds = $ProbeTimeoutSeconds
-    filesFound = $files.Count
-    success = $success
-    failed = $failed
-    skipped = $skipped
-    allInputBytes = $sourceBytesAll
-    successfulSourceBytes = $successfulSourceBytes
-    outputTotalBytes = $outputBytesAll
-    verifiedFileCount = $verifiedRows.Count
-    manifestMatchedFileCount = $verifiedRows.Count
-    fullDecodeVerifiedFileCount = $fullDecodeVerifiedRows.Count
-    structureOnlyFileCount = $structureOnlyRows.Count
-    unverifiedFileCount = $unverifiedRows.Count
-    validationBreakdown = [ordered]@{
-        fullDecode = $fullDecodeVerifiedRows.Count
-        structureOnly = $structureOnlyRows.Count
-        unknown = $unknownValidationRows.Count
-    }
-    verifiedSourceBytes = $verifiedSourceBytes
-    verifiedOutputBytes = $verifiedOutputBytes
-    verifiedSourceMB = [math]::Round($verifiedSourceBytes / 1MB,2)
-    verifiedOutputMB = [math]::Round($verifiedOutputBytes / 1MB,2)
-    verifiedReductionPercent = $verifiedReductionPercent
-    largerOutputCount = @($successfulRows | Where-Object { $_.LargerThanSource }).Count
-    resolutionBreakdown = $resolutionSummary
-    sourceTotalMB = [math]::Round($sourceBytesAll / 1MB,2)
-    successfulSourceMB = [math]::Round($successfulSourceBytes / 1MB,2)
-    outputTotalMB = [math]::Round($outputBytesAll / 1MB,2)
-    reductionPercentSuccessfulOnly = if ($successfulSourceBytes -gt 0) { [math]::Round((1 - ($outputBytesAll / $successfulSourceBytes))*100,2) } else { 0 }
-    totalEncodeSeconds = [math]::Round($totalEncodeSeconds,2)
-    report = $script:CsvFile
-    log = $script:LogFile
-    events = $script:EventsFile
-}
-$summary | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:SummaryFile -Encoding UTF8
-Write-Log "批次结束 | 发现=$($files.Count) 成功=$success 失败=$failed 跳过=$skipped | 新编码输出=$(Format-ByteSize $outputBytesAll) | 已验证输出=$(Format-ByteSize $verifiedOutputBytes) | 已验证压缩率=$verifiedReductionPercent% | 完整解码验证=$($fullDecodeVerifiedRows.Count)/$($verifiedRows.Count)（仅结构 $($structureOnlyRows.Count)，等级未知 $($unknownValidationRows.Count)） | 报告=$script:CsvFile" "INFO" "batch-finish" @{ filesFound=$files.Count; success=$success; failed=$failed; skipped=$skipped; encodedOutputBytes=$outputBytesAll; verifiedOutputBytes=$verifiedOutputBytes; verifiedSourceBytes=$verifiedSourceBytes; verifiedFileCount=$verifiedRows.Count; fullDecodeVerifiedFileCount=$fullDecodeVerifiedRows.Count; structureOnlyFileCount=$structureOnlyRows.Count; unknownValidationFileCount=$unknownValidationRows.Count; summary=$script:SummaryFile; report=$script:CsvFile }
+
 Write-Host "`n日志：$script:LogFile"
 Write-Host "事件：$script:EventsFile"
 Write-Host "CSV 报告：$script:CsvFile"
 Write-Host "汇总：$script:SummaryFile"
 Write-Host "FFmpeg 详细日志：$script:FfmpegLogDir"
 $global:FFmpegBatchExitCode = if ($failed -gt 0) { 1 } else { 0 }
+Exit-KeepAwake $script:KeepAwake
 if ($ExitWithCode) { exit $global:FFmpegBatchExitCode }
-return
+# The caller (Run-NightBatch, a future status UI) gets the numbers as data instead of reaching into
+# $global:FFmpegBatchExitCode. `kind` marks the object so stray pipeline output cannot be mistaken
+# for the batch result; the global is still set for old callers and for -ExitWithCode.
+return [pscustomobject]@{
+    kind = "batch-summary"
+    runId = $script:RunId
+    filesFound = $files.Count
+    success = $success
+    failed = $failed
+    skipped = $skipped
+    aborted = $false
+    exitCode = $global:FFmpegBatchExitCode
+    summaryFile = $script:SummaryFile
+    report = $script:CsvFile
+    log = $script:LogFile
+    events = $script:EventsFile
+    output = $script:OutputRoot
+}

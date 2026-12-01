@@ -2,9 +2,13 @@
 
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory=$true)][string]$LiveInput,
-    [Parameter(Mandatory=$true)][string]$MovieInput,
-    [Parameter(Mandatory=$true)][string]$MmdInput,
+    # Job list source. When night-batch.json exists next to this script it is used automatically;
+    # -ConfigPath points at a different file. Without a config file the three legacy -XxxInput
+    # parameters below are used instead, so existing shortcuts keep working.
+    [string]$ConfigPath = (Join-Path $PSScriptRoot "night-batch.json"),
+    [string]$LiveInput,
+    [string]$MovieInput,
+    [string]$MmdInput,
     [string]$OutputRoot = "D:\Encoded",
     [switch]$Recursive,
     [switch]$NoDecodeVerify,
@@ -12,8 +16,8 @@ param(
     [switch]$VerifyExistingDecode,
     [switch]$Overwrite,
     [switch]$KeepFailedTemp,
-    [ValidateRange(0,2160)][int]$MaxHeight = 0,
-    [ValidateRange(0,2160)][int]$MaxShortEdge = 0,
+    [ValidateSet(0,720,1080,1440,2160)][int]$MaxHeight = 0,
+    [ValidateSet(0,720,1080,1440,2160)][int]$MaxShortEdge = 0,
     [ValidateRange(0,51)][int]$CRF = 0,
     [ValidateSet("ultrafast","superfast","veryfast","faster","fast","medium","slow","slower","veryslow")][string]$Preset = "slow",
     [switch]$SkipExistingHEVC,
@@ -27,18 +31,50 @@ param(
     [ValidateRange(0,86400)][int]$ProbeTimeoutSeconds = 120
 )
 $ErrorActionPreference = "Continue"
-if ($MaxHeight -notin @(0,720,1080,1440,2160)) { throw "MaxHeight 仅允许 0、720、1080、1440、2160。" }
-if ($MaxShortEdge -notin @(0,720,1080,1440,2160)) { throw "MaxShortEdge 仅允许 0、720、1080、1440、2160。" }
 if ($MaxShortEdge -gt 0 -and $MaxHeight -gt 0) { throw "MaxShortEdge 与 MaxHeight 不能同时指定。" }
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $main = Join-Path $here "Compress-Video.ps1"
 if (-not (Test-Path -LiteralPath $main)) { throw "找不到主程序：$main" }
 [void][IO.Directory]::CreateDirectory($OutputRoot)
-$jobs = @(
-    @{ Name="Live"; Input=$LiveInput; Profile="live" },
-    @{ Name="Movies"; Input=$MovieInput; Profile="movie" },
-    @{ Name="MMD"; Input=$MmdInput; Profile="mmd" }
-)
+
+# Jobs are data, not three hard-coded parameters: a config file can run any subset of the
+# categories (or four of them), and per-job output paths stay visible in one place. Precedence:
+# an explicit -ConfigPath wins; otherwise night-batch.json is used only when no -XxxInput was given,
+# so an existing shortcut/START script keeps working even after a config file appears next to it.
+$jobs = @()
+$useConfig = $PSBoundParameters.ContainsKey("ConfigPath") -or
+    ([string]::IsNullOrWhiteSpace($LiveInput) -and [string]::IsNullOrWhiteSpace($MovieInput) -and [string]::IsNullOrWhiteSpace($MmdInput))
+if ($useConfig -and (Test-Path -LiteralPath $ConfigPath)) {
+    $config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($config.PSObject.Properties["outputRoot"] -and -not [string]::IsNullOrWhiteSpace([string]$config.outputRoot)) {
+        $OutputRoot = [string]$config.outputRoot
+        [void][IO.Directory]::CreateDirectory($OutputRoot)
+    }
+    $configJobs = @($config.jobs)
+    if ($configJobs.Count -eq 0) { throw "配置文件里没有任何批次任务（jobs 为空）：$ConfigPath" }
+    foreach ($configJob in $configJobs) {
+        $jobName = [string]$configJob.name
+        $jobInput = [string]$configJob.input
+        $jobProfile = [string]$configJob.profile
+        if ([string]::IsNullOrWhiteSpace($jobName) -or [string]::IsNullOrWhiteSpace($jobInput) -or [string]::IsNullOrWhiteSpace($jobProfile)) {
+            throw "配置文件的每个任务都需要 name、input、profile 三个字段：$ConfigPath"
+        }
+        $jobs += @{ Name = $jobName; Input = $jobInput; Profile = $jobProfile; Output = [string]$configJob.output }
+    }
+    Write-Host "批次任务来自配置文件：$ConfigPath（$($jobs.Count) 个）"
+} else {
+    if ($PSBoundParameters.ContainsKey("ConfigPath")) { throw "找不到配置文件：$ConfigPath" }
+    if ([string]::IsNullOrWhiteSpace($LiveInput) -and [string]::IsNullOrWhiteSpace($MovieInput) -and [string]::IsNullOrWhiteSpace($MmdInput)) {
+        throw "没有找到配置文件 $ConfigPath，也没有通过 -LiveInput/-MovieInput/-MmdInput 指定任何输入目录。"
+    }
+    foreach ($legacyJob in @(
+        @{ Name="Live"; Input=$LiveInput; Profile="live" },
+        @{ Name="Movies"; Input=$MovieInput; Profile="movie" },
+        @{ Name="MMD"; Input=$MmdInput; Profile="mmd" })) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$legacyJob.Input)) { $jobs += $legacyJob }
+    }
+}
+
 $failedBatches = 0
 $emptyBatches = 0
 $missingInputs = 0
@@ -48,7 +84,7 @@ foreach ($job in $jobs) {
         $missingInputs++
         continue
     }
-    $out = Join-Path $OutputRoot $job.Name
+    $out = if (-not [string]::IsNullOrWhiteSpace([string]$job.Output)) { [string]$job.Output } else { Join-Path $OutputRoot $job.Name }
     Write-Host "`n===== $($job.Name) / $($job.Profile) | Encoder=$Encoder | CRF=$(if ($CRF -gt 0) { $CRF } else { 'profile-default' }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | pools=$X265Pools frameThreads=$X265FrameThreads ====="
     $params = @{
         InputPath = $job.Input
@@ -76,11 +112,15 @@ foreach ($job in $jobs) {
     $params.ProbeTimeoutSeconds = $ProbeTimeoutSeconds
     $global:FFmpegBatchExitCode = 0
     try {
-        & $main @params
-        if ($global:FFmpegBatchExitCode -eq 2) {
+        # The engine returns its counts as an object; the global is still read as a fallback so a
+        # -ExitWithCode run (which exits instead of returning) keeps its old meaning here.
+        $batchOutput = @(& $main @params)
+        $batchResult = $batchOutput | Where-Object { $null -ne $_ -and $_.PSObject.Properties["kind"] -and $_.kind -eq "batch-summary" } | Select-Object -Last 1
+        $batchExitCode = if ($null -ne $batchResult) { [int]$batchResult.exitCode } else { [int]$global:FFmpegBatchExitCode }
+        if ($batchExitCode -eq 2) {
             Write-Warning "批次未发现视频文件，不计为失败：$($job.Name)（$($job.Input)）"
             $emptyBatches++
-        } elseif ($global:FFmpegBatchExitCode -ne 0) {
+        } elseif ($batchExitCode -ne 0) {
             $failedBatches++
         }
     } catch {

@@ -113,11 +113,11 @@ function Get-ArrayLiteralValues([string]$Path, [string]$VariableName) {
 }
 
 function Get-StatusLiterals([string]$Path) {
-    # 脚本里出现的状态字面量：SKIPPED_* / SUCCESS / FAILED。
+    # 脚本里出现的状态字面量：SKIPPED_* / SUCCESS / FAILED / ABORTED（Ctrl+C 中断）。
     $ast = Get-Ast $Path
     $values = New-Object System.Collections.Generic.List[string]
     foreach ($node in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true)) {
-        if ($node.Value -cmatch '^(SUCCESS|FAILED|SKIPPED_[A-Z0-9_]+)$') { $values.Add($node.Value) }
+        if ($node.Value -cmatch '^(SUCCESS|FAILED|ABORTED|SKIPPED_[A-Z0-9_]+)$') { $values.Add($node.Value) }
     }
     return $values.ToArray() | Select-Object -Unique
 }

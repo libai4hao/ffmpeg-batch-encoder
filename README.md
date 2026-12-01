@@ -67,6 +67,7 @@
 | 4:2:2、4:4:4、12-bit 或未知像素格式 | — | 保护性跳过，避免隐式色度/位深损失 |
 | 隔行视频（field_order 为 tt/bb/tb/bt） | — | 保护性跳过，需单独制定去隔行策略 |
 | field_order 为 unknown/缺失 | — | 按逐行处理并在日志里告警；疑似隔行需先人工去隔行 |
+| 扩展名像视频但 ffprobe 判定不是媒体（代码文件 `.ts`、截断下载的 `.mpe` 等） | — | `SKIPPED_NOT_MEDIA`，跳过但不计入失败，退出码不受影响 |
 
 ### 多分辨率预估
 
@@ -251,7 +252,25 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 .\Run-NightBatch.ps1 -LiveInput "D:\Videos\Live" -MovieInput "D:\Videos\Movies" -MmdInput "D:\Videos\MMD" -OutputRoot "D:\Encoded" -Recursive -NoProgress
 ```
 
-该脚本按实拍、电影、MMD 顺序串行处理，不会同时启动三个 x265 任务争抢 CPU；任一批次失败会在最后返回非零退出码。`-Preset`、`-CRF`、`-SkipExistingHEVC`、`-ExcludeAmbiguousExtensions`、`-MaxHeight`/`-MaxShortEdge`、`-X265Pools`/`-X265FrameThreads` 以及三个超时（`-StallTimeoutSeconds`/`-VerifyTimeoutSeconds`/`-ProbeTimeoutSeconds`）都会透传给三个子批次（例如 `-Preset medium -CRF 23 -SkipExistingHEVC`）；某个输入目录里没有视频文件时只记为空批次警告，不计为失败。计划任务必须调用 `pwsh.exe`（PowerShell 7），不要用 `powershell.exe`。
+任务列表也可以放进配置文件：把 `night-batch.example.json` 复制成 `night-batch.json`（与脚本同目录）并改路径，脚本会优先读它，只跑其中列出的批次（可以是任意子集，也可以多于三类）：
+
+```json
+{
+  "outputRoot": "D:\\Encoded",
+  "jobs": [
+    { "name": "Movies", "input": "D:\\Videos\\Movies", "profile": "movie" },
+    { "name": "Live",   "input": "D:\\Videos\\Live",   "profile": "live" }
+  ]
+}
+```
+
+每个任务必须有 `name`、`input`、`profile`；可选 `output` 覆盖该批次的输出目录（缺省是 `<outputRoot>\<name>`）。用 `-ConfigPath` 指向别的配置文件；配置文件不存在、又没有给 `-LiveInput/-MovieInput/-MmdInput` 时会直接报错，不会静默跑空批次。
+
+该脚本按配置顺序串行处理，不会同时启动多个 x265 任务争抢 CPU；任一批次失败会在最后返回非零退出码。`-Preset`、`-CRF`、`-SkipExistingHEVC`、`-ExcludeAmbiguousExtensions`、`-MaxHeight`/`-MaxShortEdge`、`-X265Pools`/`-X265FrameThreads` 以及三个超时（`-StallTimeoutSeconds`/`-VerifyTimeoutSeconds`/`-ProbeTimeoutSeconds`）都会透传给每个子批次（例如 `-Preset medium -CRF 23 -SkipExistingHEVC`）；某个输入目录里没有视频文件时只记为空批次警告，不计为失败。计划任务必须调用 `pwsh.exe`（PowerShell 7），不要用 `powershell.exe`。
+
+整批运行期间，主脚本会请求 `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)` 阻止系统空闲睡眠（只挡睡眠，不挡关屏），批次结束或进程退出时自动恢复；被系统拒绝时记 `keep-awake-failed` 警告。Windows 的空闲睡眠不看 CPU 负载，所以这一步对无人值守的整夜批次是必需的。
+
+按 Ctrl+C 中断时，当前文件记为 `ABORTED`（不是 `FAILED`）、它的 `.partial` 临时文件会被删除、`summary-*.json` 仍会以 `aborted: true` 落盘并带上已处理行数；`ABORTED` 和 `SKIPPED_NOT_MEDIA` 都不计入"失败/需处理"。`-KeepFailedTemp` 只对真正的失败保留临时文件。
 
 ### 自定义 CRF / preset
 
@@ -435,7 +454,7 @@ D:\Encoded\Movies\
 - `-MediaType all/video/image`：按文件名里的 `-image-` 标记分流两条流水线（`events-image-*`、`report-image-*`、`batch-image-*` 归图片，其余归视频）。选具体类型时 `-Status` 与 `-Profile` 的可选值也收窄到那一条流水线
 - `-Profile`：视频 `live/movie/mmd`，图片 `photo/graphics`（`-MediaType all` 时四值都可用）
 - `-ResolutionClass`：SD_BELOW_720P / HD_720P_CLASS / FHD_1080P_CLASS / QHD_1440P_CLASS / UHD_4K_PLUS_CLASS；Report 读取 CSV 的 `ResolutionClass` 列，Event 读取 JSONL 的 `resolutionClass`，旧日志没有该字段时匹配不到（图片侧没有分辨率分档，这一项对图片记录恒不命中）
-- `-Status`：视频侧 SUCCESS、FAILED、SKIPPED_EXISTS、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING、SKIPPED_HDR、SKIPPED_AMBIGUOUS_BT2020、SKIPPED_UNSUPPORTED_FORMAT、SKIPPED_AMF_10BIT、SKIPPED_INTERLACED、SKIPPED_EXISTING_HEVC、SKIPPED_LOCKED（旧日志的 SKIPPED_HDR_OR_10BIT 仍可检索）；图片侧在此之外还有 SKIPPED_ANIMATED_OR_MULTIPAGE、SKIPPED_FORMAT_MISMATCH、SKIPPED_POLICY_PASSTHROUGH、SKIPPED_NOT_SMALLER
+- `-Status`：视频侧 SUCCESS、FAILED、ABORTED、SKIPPED_EXISTS、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING、SKIPPED_HDR、SKIPPED_AMBIGUOUS_BT2020、SKIPPED_UNSUPPORTED_FORMAT、SKIPPED_AMF_10BIT、SKIPPED_INTERLACED、SKIPPED_EXISTING_HEVC、SKIPPED_LOCKED、SKIPPED_NOT_MEDIA（旧日志的 SKIPPED_HDR_OR_10BIT 仍可检索）；图片侧在此之外还有 SKIPPED_ANIMATED_OR_MULTIPAGE、SKIPPED_FORMAT_MISMATCH、SKIPPED_POLICY_PASSTHROUGH、SKIPPED_NOT_SMALLER
 - `-RecordType`：Event（JSONL 事件）、Report（CSV 逐文件报告）、TextLog（无 JSONL 的旧主日志）、FFmpegDiagnostic、VipsDiagnostic（libvips 每文件日志，随 `-IncludeFFmpegLogs` 一起扫）、MalformedEvent
 
 `-FailuresOnly` 与两条流水线的“失败/需处理”口径一致：FAILED、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING 都会命中。JSONL 事件和 CSV 文件报告会以不同 `RecordType` 展示；旧版本没有 JSONL 的批次会回退检索旧 `.log`。图片 CSV 与视频 CSV 的列不同，`Search-Logs.ps1` 按文件名分流后用各自的模板拼 `Details`（视频是 codec/码率/速度，图片是目标格式/尺寸/验证等级）。
@@ -619,7 +638,7 @@ D:\Encoded\Movies\
 
 ## 退出码与计划任务
 
-单独运行 `Compress-Video.ps1` 时，默认把批次退出状态保存在 `$global:FFmpegBatchExitCode`，便于 `Run-NightBatch.ps1` 在同一 PowerShell 会话中汇总。若要让单文件批处理直接向调用进程返回真实退出码（0 成功、1 有失败/需处理输出、2 没有找到输入视频），增加 `-ExitWithCode`：
+单独运行 `Compress-Video.ps1` 时，默认把批次退出状态保存在 `$global:FFmpegBatchExitCode`，同时在返回值里给出一个 `kind = "batch-summary"` 的结果对象（`runId`/`filesFound`/`success`/`failed`/`skipped`/`aborted`/`exitCode`/日志路径），调用方不必再读全局变量。若要让单文件批处理直接向调用进程返回真实退出码（0 成功、1 有失败/需处理输出、2 没有找到输入视频），增加 `-ExitWithCode`：
 
 ```powershell
 .\Compress-Video.ps1 -InputPath "D:\Videos\Movies" -OutputPath "D:\Encoded\Movies" -Profile movie -Recursive -ExitWithCode

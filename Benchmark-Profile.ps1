@@ -9,7 +9,7 @@ param(
     [ValidateRange(1,86400)][int]$SampleSeconds = 180,
     [string]$Start = "00:05:00",
     [string]$OutputDirectory = ".\benchmark-results",
-    [ValidateRange(0,2160)][int]$MaxHeight = 0,
+    [ValidateSet(0,720,1080,1440,2160)][int]$MaxHeight = 0,
     [ValidateRange(1,32)][int]$X265Pools = 8,
     [ValidateRange(1,16)][int]$X265FrameThreads = 2,
     [switch]$KeepSamples,
@@ -30,7 +30,6 @@ if ($StallTimeoutSeconds -gt 0 -and $StallTimeoutSeconds -lt ($ProgressRefreshSe
 $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 $ffprobe = (Get-Command ffprobe -ErrorAction Stop).Source
 if (-not (Test-Path -LiteralPath $InputFile -PathType Leaf)) { throw "样片不存在：$InputFile" }
-if ($MaxHeight -notin @(0,720,1080,1440,2160)) { throw "MaxHeight 仅允许 0、720、1080、1440、2160。" }
 [void][IO.Directory]::CreateDirectory($OutputDirectory)
 $OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).Path
 $InputFile = (Resolve-Path -LiteralPath $InputFile).Path
