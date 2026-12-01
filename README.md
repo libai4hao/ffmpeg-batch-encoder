@@ -251,7 +251,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 .\Run-NightBatch.ps1 -LiveInput "D:\Videos\Live" -MovieInput "D:\Videos\Movies" -MmdInput "D:\Videos\MMD" -OutputRoot "D:\Encoded" -Recursive -NoProgress
 ```
 
-该脚本按实拍、电影、MMD 顺序串行处理，不会同时启动三个 x265 任务争抢 CPU；任一批次失败会在最后返回非零退出码。`-Preset`、`-CRF`、`-SkipExistingHEVC`、`-MaxHeight`/`-MaxShortEdge`、`-X265Pools`/`-X265FrameThreads` 以及三个超时（`-StallTimeoutSeconds`/`-VerifyTimeoutSeconds`/`-ProbeTimeoutSeconds`）都会透传给三个子批次（例如 `-Preset medium -CRF 23 -SkipExistingHEVC`）；某个输入目录里没有视频文件时只记为空批次警告，不计为失败。计划任务必须调用 `pwsh.exe`（PowerShell 7），不要用 `powershell.exe`。
+该脚本按实拍、电影、MMD 顺序串行处理，不会同时启动三个 x265 任务争抢 CPU；任一批次失败会在最后返回非零退出码。`-Preset`、`-CRF`、`-SkipExistingHEVC`、`-ExcludeAmbiguousExtensions`、`-MaxHeight`/`-MaxShortEdge`、`-X265Pools`/`-X265FrameThreads` 以及三个超时（`-StallTimeoutSeconds`/`-VerifyTimeoutSeconds`/`-ProbeTimeoutSeconds`）都会透传给三个子批次（例如 `-Preset medium -CRF 23 -SkipExistingHEVC`）；某个输入目录里没有视频文件时只记为空批次警告，不计为失败。计划任务必须调用 `pwsh.exe`（PowerShell 7），不要用 `powershell.exe`。
 
 ### 自定义 CRF / preset
 

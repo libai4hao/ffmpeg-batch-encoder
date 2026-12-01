@@ -4,6 +4,7 @@
 
 - **新增 `-ExcludeAmbiguousExtensions`（switch，默认关闭）**：`.ts`、`.mts`、`.mpe` 同时是 TypeScript/文本扩展名，`-Recursive` 扫代码目录时这些文件会走到 ffprobe 并以 `FAILED` 收尾，把批次退出码拖到 1。开关打开后在扫描阶段直接排除这三个，并写一条 `ambiguous-extensions-excluded` WARN 事件（数量 + 前 10 个路径）。默认关闭是为了不静默丢掉真实录像（AVCHD 的 `.mts`），显式把单个文件传给 `-InputPath` 时不受开关影响。`Run-NightBatch.ps1` 同步透传。
 - 实现位置：`$script:AmbiguousExtensions`（单一真值）+ `Get-VideoNameInfo` 返回 `Ambiguous` 标记 + `Get-VideoFiles` 过滤。实测：320×180 样片配 `app.ts`/`mod.mts`/`notes.mpe` 三个文本文件，默认 4 个文件全部进入处理、3 个 `FAILED`、exit 1；加开关后只处理 `clip.mp4`、exit 0；显式指定 `app.ts` 仍按显式意图处理。`Test-Filename-Punctuation.ps1` 11/11 通过（该回归本来就覆盖 `.mts`）。
+- **文档：`docs/CODE-MAP.md` 的 §2/§3/§4/§9 不再写行号**，改为「起始锚点」（可直接搜索的代码原文，27 个锚点已逐个校验存在于 `Compress-Video.ps1`），只保留 `Compress-Video.ps1` 当前 1615 行这一个数字。起因：本次改动净增 20 行，§2/§3/§4/§9 约 30 处数字全部失效，而每改一次代码都会重演。同时同步 README §Run-NightBatch 透传列表补 `-ExcludeAmbiguousExtensions`、§4.4 事件清单补 `ambiguous-extensions-excluded`、§10.2 的 `Compress-Image.ps1` 行数（1979 → 1996）。
 
 ## V3.14.0 — Phase 4 基准脚本、真机照片实测与 JXL/RAW 探测（2026-12-01，视频代码无变更）
 
