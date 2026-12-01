@@ -1,5 +1,11 @@
 ﻿# Changelog
 
+## 未发布 — BMP 输入（Phase 5 第二个格式）
+
+- **BMP 作为输入格式**：`SupportedSourceFormats` 加 `BMP`并从 `DefinitelyUnsupportedFormats` 移除；`Get-ImageTargetFormat` 与 TIFF 共用同一条映射（`-TargetFormat Source` → PNG，不加 `bmpsave` 写端）。8.18.8 实测：24 位真彩 → 3 band `uchar/srgb`、8 位调色板 → 3 band `srgb`、1 位调色板 → 3 band `srgb`、32 位带 alpha → 4 band `srgb` 且报表 `HasAlpha=True`（左半 255 / 右半 64，产物 alpha 均值 159.5）、负 `biHeight` 与正 `biHeight` 存同一张图产出逐字节相同的 PNG（行序由加载器归一）。**注意实现前提**：本机读 BMP 走 `magickload`（ImageMagick 委托），既没有 `bmpload` 也没有 `bmpsave`；换 libvips 构建时若不带 ImageMagick，BMP 会在探测阶段记 `FAILED`，原因里能看到 `magickload`。
+- **新增 `Test-Image-Bmp.ps1`**（17 项断言，3 组用例）：单页落 PNG（5 个样本全 `SUCCESS`、`TargetFormat` 全 `PNG`、5 个 `.png` 产物、不回写 `.bmp`、top-down 与 bottom-up 产物 SHA-256 相同、24 位 3 band srgb、1 位展开 3 band、32 位 4 band + `HasAlpha`、alpha 均值 159.5、exit 0）、显式目标格式（不给底色 exit 1 且 0 产物 + 输出含 `-AlphaBackground`、给白底 `SUCCESS` 且 JPEG 3 band srgb）、扩展名与魔数（`upper.BMP` → `upper.png`、BMP 扩展名装 JPEG 内容 → `SKIPPED_FORMAT_MISMATCH`）。首轮 15 PASS / 1 FAIL，成因是测试里局部变量 `$band` 与 `[int]$Band` 参数同名（PowerShell 大小写不敏感）导致路径被写进整型参数，改名 `$bandFile` 后 17/17 全绿。
+- **`Test-Image-Regression.ps1` 的不支持格式样本再从 BMP 换成 PSD**：BMP 升级为支持输入后 `scan.bmp` 的 `SKIPPED_UNSUPPORTED_FORMAT` 断言失效；改用只有魔数 `8BPS` 的最小 PSD 文件（256 字节，version=1），继续覆盖"认识但不支持"这条路径。回归仍是 12 组 / 35 项全绿。
+- **文档同步**：README 文件清单与 §9 增加 BMP 段落（位深矩阵、alpha、行序、`magickload` 依赖）与七个回归脚本入口（合计 116 项）；`docs/CODE-MAP.md` §10.2/§10.5/§10.7 同步；`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §4.1 矩阵 BMP 改"支持输入"、§13 目录树与 Phase 5 段标为已交付。
 ## V3.12.0 — 图片完整性开关 + TIFF 输入 + 回归脚本六件套（2026-12-01，视频代码无变更）
 
 - **新增 `-RequireCompleteFile`（默认关，产品代码变更）**：编码前检查源文件的结构完整性——只读文件尾部（最多 64 KB）找结束标记：JPEG `FF D9`、PNG `IEND`、WebP 的 RIFF 声明长度必须与实际一致、GIF `0x3B`；缺失即判 `FAILED`（原因写明"文件被截断"）、不产出、计入退出码 1。起因是 `Test-Image-Format-Safety.ps1` 实测发现：截断到 60% 的 JPEG 会被 libvips 容错解码（缺的区域补灰），产物还能通过 `--vips-fatal avg` 完整解码验证，归档里就会静默出现"能读但下半截是灰的"图。默认保持关闭是为了不改变既有归档行为；做归档建议常开。已实测：`trunc.jpg`/`trunc.png` 判 `FAILED` 且无产物，EOI 之后追加 300 字节垃圾的 `tail.jpg` 仍 `SUCCESS`，`-MaxWorkers 2` 下行为与串行一致（检查在父进程预检阶段完成，分片不受影响）。新增 5 项断言（`Test-Image-Format-Safety.ps1` 11 → 16 项）。
