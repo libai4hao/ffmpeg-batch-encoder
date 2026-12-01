@@ -1,0 +1,341 @@
+﻿#Requires -Version 7.0
+
+<#
+.SYNOPSIS
+    图片元数据/色彩通道回归：灰度、CMYK、alpha、EXIF 方向。
+
+.DESCRIPTION
+    对应 docs/CODE-MAP.md §10.5 的 Test-Image-Metadata 条目。用 libvips 现场合成样本，断言
+    "不该改的东西没被改"：
+
+    1. 灰度 JPEG 输出仍是 1 band `b-w`——不被悄悄转成 RGB（体积会翻三倍）；
+    2. CMYK JPEG 输出仍是 4 band `cmyk`——当前策略不自动转 sRGB（已写进 README 已知限制）；
+    3. 带 alpha 的 PNG 输出 4 band `srgb`，报表 `HasAlpha=True`；
+    4. EXIF Orientation=6 的源被 `autorot` 摆正（640×480 → 480×640），报表 `Orientation=6`，
+       产物里的 orientation 归一成 1。
+
+    不覆盖：ICC 配置文件保真（x264 式的"字节级比对"需要真实带 ICC 的样片）、XMP/IPTC、16-bit。
+    本机 libvips 8.18.8 的 `pngsave` 会把 ushort 写成 uchar，造不出 16-bit PNG 样本，这一项等
+    Phase 5 有真实素材再补。
+
+.PARAMETER VipsPath
+    libvips 的 bin 目录或 vips.exe 路径。缺省按 VIPS_HOME 与 PATH 查找。
+
+.PARAMETER WorkRoot
+    工作目录。缺省为 %TEMP%\imgmeta-<时间戳>，跑完自动删除。
+
+.PARAMETER KeepArtifacts
+    保留工作目录（排查失败用）。
+
+.EXAMPLE
+    .\Test-Image-Metadata.ps1 -VipsPath "D:\Tools\vips\bin"
+#>
+[CmdletBinding()]
+param(
+    [string]$VipsPath = "",
+    [string]$WorkRoot = "",
+    [switch]$KeepArtifacts
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$script:RepoRoot = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
+$script:CompressScript = Join-Path $script:RepoRoot "Compress-Image.ps1"
+$script:Results = New-Object System.Collections.ArrayList
+$script:Vips = $null
+$script:VipsHeader = $null
+$script:Pwsh = (Get-Process -Id $PID).Path
+
+if (-not (Test-Path -LiteralPath $script:CompressScript)) { throw "缺少主脚本：$script:CompressScript" }
+
+# ---------------------------------------------------------------------------
+# 结果记录
+# ---------------------------------------------------------------------------
+function Add-Result {
+    param(
+        [string]$Area,
+        [string]$Check,
+        [string]$Expected,
+        [string]$Actual,
+        [string]$Verdict   # PASS / FAIL / SKIP
+    )
+    $null = $script:Results.Add([pscustomobject]@{
+        Area     = $Area
+        Check    = $Check
+        Expected = $Expected
+        Actual   = $Actual
+        Verdict  = $Verdict
+    })
+    $color = switch ($Verdict) { "PASS" { "Green" } "FAIL" { "Red" } default { "Gray" } }
+    Write-Host ("[{0}] {1} / {2} => {3}" -f $Verdict, $Area, $Check, $Actual) -ForegroundColor $color
+}
+
+function Test-Case {
+    param([string]$Name, [scriptblock]$Body)
+
+    Write-Host ""
+    Write-Host "--- $Name ---" -ForegroundColor Cyan
+    try {
+        & $Body
+    } catch {
+        Add-Result $Name "用例执行" "正常完成" "抛错：$($_.Exception.Message)" "FAIL"
+    }
+}
+
+# ---------------------------------------------------------------------------
+# libvips 解析与调用（路径统一转正斜杠：vips 的命令行解析会把反斜杠当转义符）
+# ---------------------------------------------------------------------------
+function Resolve-VipsTool {
+    param([string]$ExplicitPath)
+
+    $candidate = ""
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        if (Test-Path -LiteralPath $ExplicitPath -PathType Container) {
+            $candidate = Join-Path $ExplicitPath "vips.exe"
+        } else {
+            $candidate = $ExplicitPath
+        }
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:VIPS_HOME)) {
+        foreach ($relative in @("bin\vips.exe", "vips.exe")) {
+            $probe = Join-Path $env:VIPS_HOME $relative
+            if (Test-Path -LiteralPath $probe -PathType Leaf) { $candidate = $probe; break }
+        }
+    }
+    if (-not $candidate) {
+        $command = Get-Command "vips.exe" -ErrorAction SilentlyContinue
+        if ($command) { $candidate = $command.Source }
+    }
+    if (-not $candidate -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+        throw "找不到 vips.exe。请用 -VipsPath 指定 bin 目录或 vips.exe。"
+    }
+    $header = Join-Path (Split-Path -Parent $candidate) "vipsheader.exe"
+    if (-not (Test-Path -LiteralPath $header -PathType Leaf)) { throw "vipsheader.exe 必须与 vips.exe 同目录：$header" }
+
+    $script:Vips = (Resolve-Path -LiteralPath $candidate).ProviderPath
+    $script:VipsHeader = (Resolve-Path -LiteralPath $header).ProviderPath
+}
+
+function Invoke-Vips {
+    param([string[]]$Arguments, [switch]$AllowFailure)
+
+    $text = & $script:Vips @Arguments 2>&1
+    $code = $LASTEXITCODE
+    if ($code -ne 0 -and -not $AllowFailure) {
+        throw ("vips {0} 失败（退出码 {1}）：{2}" -f ($Arguments -join ' '), $code, ((@($text) -join "`n").Trim()))
+    }
+    return [pscustomobject]@{ ExitCode = $code; Text = (@($text) -join "`n").Trim() }
+}
+
+function ConvertTo-VipsPath([string]$Path) {
+    return ($Path -replace '\\', '/')
+}
+
+function Remove-TempFile([string]$Path) {
+    $windowsPath = $Path -replace '/', '\'
+    if (Test-Path -LiteralPath $windowsPath) { Remove-Item -LiteralPath $windowsPath -Force }
+}
+
+function Get-HeaderFields {
+    # vipsheader -a 的 "key: value" 行解析成哈希表；只取用得到的几个字段。
+    param([string]$Path)
+    $text = (& $script:VipsHeader "-a" $Path 2>&1 | Out-String)
+    $fields = @{}
+    foreach ($line in ($text -split "`r?`n")) {
+        if ($line -match '^([A-Za-z0-9_\-]+):\s?(.*)$') {
+            if (-not $fields.ContainsKey($Matches[1])) { $fields[$Matches[1]] = $Matches[2] }
+        }
+    }
+    return $fields
+}
+
+# ---------------------------------------------------------------------------
+# 样本生成
+# ---------------------------------------------------------------------------
+function New-RgbBase {
+    # 轻噪声 3 band uchar，作为灰度/CMYK/alpha 三种派生的共同底片。
+    param([string]$WorkDir, [int]$Width = 640, [int]$Height = 480)
+
+    $gray = ConvertTo-VipsPath (Join-Path $WorkDir "base-gray.v")
+    $rgb = ConvertTo-VipsPath (Join-Path $WorkDir "base-rgb.v")
+    Invoke-Vips @("gaussnoise", $gray, "$Width", "$Height", "--mean", "128", "--sigma", "18") | Out-Null
+    Invoke-Vips @("bandjoin", "$gray $gray $gray", $rgb) | Out-Null
+    return [pscustomobject]@{ Gray = $gray; Rgb = $rgb }
+}
+
+function Add-ExifOrientation {
+    # 往 JPEG 的 SOI 之后插一个 APP1/Exif 段，只带 IFD0 一项 Orientation。
+    # 手工构造的原因：libvips 命令行没有"写 EXIF 方向"的入口，而这一段恰好是 autorot 的输入。
+    param([string]$SourcePath, [string]$TargetPath, [int]$Orientation = 6)
+
+    $jpeg = [IO.File]::ReadAllBytes($SourcePath)
+    $tiff = New-Object System.Collections.Generic.List[byte]
+    $tiff.AddRange([byte[]](0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00))   # II*\0 + IFD0 偏移 8 + 条目数 1
+    $tiff.AddRange([byte[]](0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, [byte]$Orientation, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00))
+
+    $payload = New-Object System.Collections.Generic.List[byte]
+    $payload.AddRange([Text.Encoding]::ASCII.GetBytes("Exif"))
+    $payload.AddRange([byte[]](0, 0))
+    $payload.AddRange($tiff.ToArray())
+
+    $length = $payload.Count + 2
+    $app1 = New-Object System.Collections.Generic.List[byte]
+    $app1.AddRange([byte[]]@(0xFF, 0xE1, [byte](($length -shr 8) -band 0xFF), [byte]($length -band 0xFF)))
+    $app1.AddRange($payload.ToArray())
+
+    $composed = New-Object System.Collections.Generic.List[byte]
+    $composed.AddRange([byte[]]@($jpeg[0], $jpeg[1]))          # SOI
+    $composed.AddRange($app1.ToArray())
+    $composed.AddRange([byte[]]$jpeg[2..($jpeg.Length - 1)])
+    [IO.File]::WriteAllBytes($TargetPath, $composed.ToArray())
+}
+
+# ---------------------------------------------------------------------------
+# 调用主脚本与读取结果
+# ---------------------------------------------------------------------------
+function Invoke-Compress {
+    param([string[]]$Arguments)
+
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $script:Pwsh
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    foreach ($argument in (@("-NoProfile", "-NonInteractive", "-File", $script:CompressScript) + $Arguments)) {
+        [void]$psi.ArgumentList.Add([string]$argument)
+    }
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $psi
+    [void]$process.Start()
+    $outTask = $process.StandardOutput.ReadToEndAsync()
+    $errTask = $process.StandardError.ReadToEndAsync()
+    $process.WaitForExit()
+    $text = ($outTask.GetAwaiter().GetResult() + $errTask.GetAwaiter().GetResult())
+    # 必须在 Dispose 之前取：Dispose 之后 ExitCode 读不到（会变成空值，退出码断言假失败）。
+    $code = $process.ExitCode
+    $process.Dispose()
+    return [pscustomobject]@{ ExitCode = $code; Output = $text }
+}
+
+function Get-ReportRows {
+    param([string]$OutDir)
+    $logDir = Join-Path $OutDir "_logs"
+    if (-not (Test-Path -LiteralPath $logDir)) { return @() }
+    $report = Get-ChildItem -LiteralPath $logDir -Filter "report-image-*.csv" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime | Select-Object -Last 1
+    if (-not $report) { return @() }
+    return @(Import-Csv -LiteralPath $report.FullName)
+}
+
+# ---------------------------------------------------------------------------
+# 环境准备
+# ---------------------------------------------------------------------------
+Resolve-VipsTool $VipsPath
+$version = (& $script:Vips --version 2>&1 | Select-Object -First 1).Trim()
+Write-Host "仓库：$script:RepoRoot" -ForegroundColor Cyan
+Write-Host "libvips：$version（$script:Vips）" -ForegroundColor Cyan
+
+if ([string]::IsNullOrWhiteSpace($WorkRoot)) {
+    if ([string]::IsNullOrWhiteSpace($env:TEMP)) { throw "TEMP 为空，请用 -WorkRoot 显式指定工作目录。" }
+    $WorkRoot = Join-Path $env:TEMP ("imgmeta-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+}
+if (-not (Test-Path -LiteralPath $WorkRoot)) { [void][IO.Directory]::CreateDirectory($WorkRoot) }
+$WorkRoot = (Resolve-Path -LiteralPath $WorkRoot).ProviderPath
+Write-Host "工作目录：$WorkRoot" -ForegroundColor Cyan
+
+function New-CaseDir([string]$Name) {
+    $dir = Join-Path $WorkRoot $Name
+    foreach ($child in @("src", "out", "tmp")) {
+        [void][IO.Directory]::CreateDirectory((Join-Path $dir $child))
+    }
+    return $dir
+}
+
+try {
+    # =======================================================================
+    # 用例 1：色彩通道与 alpha 保真
+    # =======================================================================
+    Test-Case "通道与 alpha" {
+        $dir = New-CaseDir "channels"
+        $src = Join-Path $dir "src"
+        $out = Join-Path $dir "out"
+        $tmp = Join-Path $dir "tmp"
+        $base = New-RgbBase $tmp
+
+        Invoke-Vips @("jpegsave", $base.Gray, (ConvertTo-VipsPath (Join-Path $src "gray.jpg")), "--Q", "100") | Out-Null
+        $cmyk = ConvertTo-VipsPath (Join-Path $tmp "cmyk.v")
+        Invoke-Vips @("colourspace", $base.Rgb, $cmyk, "cmyk") | Out-Null
+        Invoke-Vips @("jpegsave", $cmyk, (ConvertTo-VipsPath (Join-Path $src "cmyk.jpg")), "--Q", "100") | Out-Null
+        $rgba = ConvertTo-VipsPath (Join-Path $tmp "rgba.v")
+        Invoke-Vips @("bandjoin_const", $base.Rgb, $rgba, "128") | Out-Null
+        Invoke-Vips @("pngsave", $rgba, (ConvertTo-VipsPath (Join-Path $src "alpha.png")), "--compression", "1") | Out-Null
+
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $rows = Get-ReportRows $out
+
+        $grayHeader = Get-HeaderFields (Join-Path $out "gray.jpg")
+        $grayOk = $grayHeader.ContainsKey("bands") -and [int]$grayHeader["bands"] -eq 1 -and $grayHeader["interpretation"] -eq "b-w"
+        Add-Result "通道与 alpha" "灰度保持 1 band b-w" "bands=1 / b-w" "bands=$(if ($grayHeader.ContainsKey('bands')) { $grayHeader['bands'] } else { '-' }) / $(if ($grayHeader.ContainsKey('interpretation')) { $grayHeader['interpretation'] } else { '-' })" $(if ($grayOk) { "PASS" } else { "FAIL" })
+
+        $cmykHeader = Get-HeaderFields (Join-Path $out "cmyk.jpg")
+        $cmykOk = $cmykHeader.ContainsKey("bands") -and [int]$cmykHeader["bands"] -eq 4 -and $cmykHeader["interpretation"] -eq "cmyk"
+        Add-Result "通道与 alpha" "CMYK 保持 4 band cmyk" "bands=4 / cmyk（不自动转 sRGB）" "bands=$(if ($cmykHeader.ContainsKey('bands')) { $cmykHeader['bands'] } else { '-' }) / $(if ($cmykHeader.ContainsKey('interpretation')) { $cmykHeader['interpretation'] } else { '-' })" $(if ($cmykOk) { "PASS" } else { "FAIL" })
+
+        $alphaHeader = Get-HeaderFields (Join-Path $out "alpha.png")
+        $alphaRow = $rows | Where-Object File -eq "alpha.png"
+        $alphaOk = $alphaHeader.ContainsKey("bands") -and [int]$alphaHeader["bands"] -eq 4 -and
+            $alphaHeader["interpretation"] -eq "srgb" -and $alphaRow -and ([string]$alphaRow.HasAlpha -eq "True")
+        Add-Result "通道与 alpha" "alpha 保留且报表标 HasAlpha" "bands=4 / srgb / HasAlpha=True" "bands=$(if ($alphaHeader.ContainsKey('bands')) { $alphaHeader['bands'] } else { '-' }) / $(if ($alphaHeader.ContainsKey('interpretation')) { $alphaHeader['interpretation'] } else { '-' }) / HasAlpha=$(if ($alphaRow) { $alphaRow.HasAlpha } else { '-' })" $(if ($alphaOk) { "PASS" } else { "FAIL" })
+
+        Add-Result "通道与 alpha" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
+    }
+
+    # =======================================================================
+    # 用例 2：EXIF Orientation 被 autorot 摆正
+    # =======================================================================
+    Test-Case "EXIF 方向" {
+        $dir = New-CaseDir "orientation"
+        $src = Join-Path $dir "src"
+        $out = Join-Path $dir "out"
+        $tmp = Join-Path $dir "tmp"
+        $base = New-RgbBase $tmp
+
+        $plain = Join-Path $tmp "plain.jpg"
+        Invoke-Vips @("jpegsave", $base.Rgb, (ConvertTo-VipsPath $plain), "--Q", "100") | Out-Null
+        Add-ExifOrientation -SourcePath $plain -TargetPath (Join-Path $src "rot6.jpg") -Orientation 6
+
+        $sourceHeader = Get-HeaderFields (Join-Path $src "rot6.jpg")
+        Add-Result "EXIF 方向" "样本带 Orientation=6" "orientation=6" "orientation=$(if ($sourceHeader.ContainsKey('orientation')) { $sourceHeader['orientation'] } else { '-' })" $(if ($sourceHeader.ContainsKey('orientation') -and $sourceHeader['orientation'] -eq "6") { "PASS" } else { "FAIL" })
+
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $rows = Get-ReportRows $out
+        $row = $rows | Where-Object File -eq "rot6.jpg"
+        $rotated = $row -and ([int]$row.OutputWidth -eq 480) -and ([int]$row.OutputHeight -eq 640)
+        Add-Result "EXIF 方向" "autorot 把 640×480 摆成 480×640" "480x640" "$(if ($row) { "$($row.OutputWidth)x$($row.OutputHeight)" } else { '(无记录)' })" $(if ($rotated) { "PASS" } else { "FAIL" })
+
+        $reportOrientation = if ($row) { [string]$row.Orientation } else { "-" }
+        Add-Result "EXIF 方向" "报表记录源方向" "Orientation=6" "Orientation=$reportOrientation" $(if ($reportOrientation -eq "6") { "PASS" } else { "FAIL" })
+
+        $outHeader = Get-HeaderFields (Join-Path $out "rot6.jpg")
+        $normalized = $outHeader.ContainsKey("orientation") -and $outHeader["orientation"] -eq "1"
+        Add-Result "EXIF 方向" "产物方向归一为 1" "orientation=1" "orientation=$(if ($outHeader.ContainsKey('orientation')) { $outHeader['orientation'] } else { '(无)' })" $(if ($normalized) { "PASS" } else { "FAIL" })
+        Add-Result "EXIF 方向" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
+    }
+} finally {
+    $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count
+    $fail = @($script:Results | Where-Object Verdict -eq "FAIL").Count
+    $skip = @($script:Results | Where-Object Verdict -eq "SKIP").Count
+
+    Write-Host ""
+    $script:Results | Format-Table -AutoSize -Wrap Area, Check, Expected, Actual, Verdict | Out-String -Width 200 | Write-Host
+    Write-Host ("图片元数据：PASS {0} / FAIL {1} / SKIP {2}（共 {3} 项）" -f $pass, $fail, $skip, $script:Results.Count) -ForegroundColor $(if ($fail -gt 0) { "Red" } else { "Green" })
+
+    if ($KeepArtifacts) {
+        Write-Host "工作目录保留：$WorkRoot"
+    } elseif (Test-Path -LiteralPath $WorkRoot) {
+        try { Remove-Item -LiteralPath $WorkRoot -Recurse -Force } catch { Write-Host "清理工作目录失败：$($_.Exception.Message)" -ForegroundColor Yellow }
+    }
+}
+
+if (@($script:Results | Where-Object Verdict -eq "FAIL").Count -gt 0) { exit 1 }
+exit 0
