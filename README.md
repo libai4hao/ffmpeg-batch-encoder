@@ -32,6 +32,8 @@
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
 - `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流），28 项断言、秒级完成、不调用 ffmpeg/libvips
 - `Test-Image-Regression.ps1`：图片流水线端到端回归——12 组用例、35 项断言，样本现场合成（`gaussnoise` + `bandjoin`），不依赖 FFmpeg；覆盖报表字段、幂等续跑、源指纹、既有产物三态、graphics 直通、格式门禁、输出碰撞、`-WhatIf`、透明转 JPEG、缩放、验证等级与串行/并发逐字节一致
+- `Test-Image-Format-Safety.ps1`：动图/多页（GIF、动画 WebP、注入 acTL 的 APNG）整体跳过、零字节与截断不产半成品、尾部垃圾仍可完整解码、伪装扩展名在编码前拦下，11 项断言
+- `Test-Image-Filename.ps1`：中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录/全角句点伪扩展名，10 项断言（含怪文件名的幂等续跑）
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `CHANGELOG.md`：版本变更记录
 - `docs/REVIEW-HISTORY.md`：审查记录合并版——V3.8 到 V3.11.0 的每轮发现、处理与仍然开放的已知限制；§8 是图片方案复核
@@ -574,15 +576,17 @@ D:\Encoded\Movies\
 
 并发时 `_logs` 下会多出 `jobs-image-<runId>.json`（分片作业）、`worker-image-<runId>-w<i>.json`（分片结果）和 `...-w<i>.console.log`；worker 自己的日志/事件仍按 `-image-` 命名，`Search-Logs.ps1 -MediaType image` 照样搜得到。
 
-**回归**：上面这些行为由 `Test-Image-Regression.ps1` 固化成可重跑的端到端用例——12 组、35 项断言，样本全部现场合成，不需要 FFmpeg：
+**回归**：上面这些行为由三个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、伪装扩展名，11 项）、`Test-Image-Filename.ps1`（怪文件名，10 项）：
 
 ```powershell
 .\Test-Image-Regression.ps1 -VipsPath "D:\Tools\vips\bin"
+.\Test-Image-Format-Safety.ps1 -VipsPath "D:\Tools\vips\bin"
+.\Test-Image-Filename.ps1 -VipsPath "D:\Tools\vips\bin"
 ```
 
-退出码 0 表示 35 项全 PASS（实测约 40 秒），1 表示有 FAIL 或环境不可用（逐条打印期望值/实际值）；`-KeepArtifacts` 保留工作目录（默认成功后清理），`-SkipConcurrency` 跳过并发那一组。
+退出码 0 表示全 PASS（三个脚本合计 56 项，逐条打印期望值/实际值，几十秒跑完），1 表示有 FAIL 或环境不可用。`-KeepArtifacts` 保留工作目录（默认成功后清理）；`Test-Image-Regression.ps1` 另有 `-SkipConcurrency` 跳过并发那一组。
 
-**还没做**：`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）；`Test-Image-Metadata/Format-Safety/Filename/Timeout.ps1` 四个专项脚本仍是计划项。静态契约由 `Test-Media-Contract.ps1` 把关。
+**还没做**：`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）；`Test-Image-Metadata.ps1`（ICC/EXIF/Orientation/位深）与 `Test-Image-Timeout.ps1`（vips 桩）仍是计划项。静态契约由 `Test-Media-Contract.ps1` 把关。
 
 ## 退出码与计划任务
 

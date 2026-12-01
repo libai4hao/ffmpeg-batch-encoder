@@ -211,7 +211,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不抽公共模块、不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家。
 
-**实现状态（Phase 2 / Phase 3 / 受限并发均已交付）**：`Compress-Image.ps1` 约 1890 行、39 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 28 项断言并把 10.4 的触点与并发限流变成可执行断言。`Test-Image-Regression.ps1` 于 2026-12-01 交付（12 组用例 / 35 项断言，首轮 35 PASS / 0 FAIL）。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）与 4 个专项回归脚本（`Test-Image-Metadata/Format-Safety/Filename/Timeout`）。
+**实现状态（Phase 2 / Phase 3 / 受限并发均已交付）**：`Compress-Image.ps1` 约 1890 行、39 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 28 项断言并把 10.4 的触点与并发限流变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（11 项）、`Test-Image-Filename.ps1`（10 项）均于 2026-12-01 交付，首轮全绿。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）与 2 个专项脚本（`Test-Image-Metadata`、`Test-Image-Timeout`）。
 
 ### 10.1 `Compress-Image.ps1` 分区
 
@@ -288,8 +288,8 @@ V3.10 的两类改动可以作为另外两个模板：
 | `Test-Image-Environment.ps1` | 版本与路径同目录、逐格式 loader/saver、`jpegsave` 丢 alpha、`flatten`、`keep=all/none/默认`、`copy` 的 keep 语法、`autorot` 1–8、`n-pages` 三态与 APNG、`--vips-fatal` 退出码、尾随垃圾不误杀、CMYK、16-bit、线程 vs 进程并发、峰值内存 | 已交付 |
 | `Test-Image-Regression.ps1` | 批量与报表、幂等续跑、源指纹（只改 mtime / 同长度篡改）、既有产物三态、graphics 直通、格式门禁（TIFF、伪装扩展名）、输出碰撞整批拒绝、空目录与 `-WhatIf`、透明转 JPEG、`-MaxLongEdge`、验证等级升级、串行 vs `-MaxWorkers 2` 逐字节一致 | 已交付（12 组 / 35 项，2026-12-01 首轮 35 PASS / 0 FAIL，pwsh 7） |
 | `Test-Image-Metadata.ps1` | Orientation 1–8、ICC（sRGB/P3/CMYK）、EXIF/XMP、Alpha、StripAll | 计划 |
-| `Test-Image-Format-Safety.ps1` | GIF/APNG/动画 WebP/多页 TIFF、伪装扩展名、截断与零字节 | 计划 |
-| `Test-Image-Filename.ps1` | 中文、空格、`[]`、全角标点、大小写冲突、多根标签 | 计划 |
+| `Test-Image-Format-Safety.ps1` | GIF/APNG/动画 WebP 整体跳过、零字节判 FAILED 且无产物、截断文件结论与产物一致、尾部垃圾仍 `FULL_DECODE`、伪装扩展名判 `SKIPPED_FORMAT_MISMATCH` | 已交付（11 项，2026-12-01 全绿） |
+| `Test-Image-Filename.ps1` | 中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录均 `SUCCESS` 且基名不变形、大写扩展名落小写、全角句点伪扩展名不算候选（exit 2）、怪文件名幂等续跑 | 已交付（10 项，2026-12-01 全绿） |
 | `Test-Image-Timeout.ps1` | 永不退出的 vips 桩、进程树终止、临时文件清理 | 计划（Phase 1 已用"大图 + 1 秒超时"手工验证同一路径） |
 | `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（28 项，当前 27 PASS / 1 WARN） |
 

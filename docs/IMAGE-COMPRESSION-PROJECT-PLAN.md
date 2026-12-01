@@ -707,9 +707,9 @@ ffmpeg-batch-encoder/
 ├── image-profiles.json                已交付：唯一运行时图片 Profile
 ├── Test-Image-Environment.ps1         已交付：vips/vipsheader 版本与格式能力（Phase 0 门禁）
 ├── Test-Image-Regression.ps1          已交付：12 组 / 35 项端到端回归（报表、续跑五态、源指纹、格式门禁、碰撞、WhatIf、alpha、缩放、验证等级、并发一致）
-├── Test-Image-Metadata.ps1            计划：EXIF/ICC/Orientation/Alpha/位深
-├── Test-Image-Format-Safety.ps1       计划：动画/多页/伪装扩展名/损坏文件
-├── Test-Image-Filename.ps1            计划：中文/空格/[]/全角/大小写冲突
+├── Test-Image-Metadata.ps1            计划（下一批）：EXIF/ICC/Orientation/Alpha/位深
+├── Test-Image-Format-Safety.ps1       已交付：动画/多页/伪装扩展名/损坏与截断（11 项）
+├── Test-Image-Filename.ps1            已交付：中文/空格/[]/%/大写扩展名/全角伪扩展名（10 项）
 ├── Test-Image-Timeout.ps1             计划：永不退出的 vips 桩
 ├── Test-Media-Contract.ps1            已交付（Phase 3）：两条流水线与检索入口的静态契约（28 项，含并发 7 项）
 ├── Benchmark-Image-Profile.ps1        Phase 4：固定样本压缩率/耗时/内存
