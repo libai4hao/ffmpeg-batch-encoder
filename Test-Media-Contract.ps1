@@ -340,7 +340,12 @@ Add-Result "并发" "父进程消失时 worker 自停" "每个文件前检查父
 # profile 默认 Q，产物与串行不同，清单签名还与命令行参数不符（下一轮被判 STALE）。
 $hasQualityPayload = $imageText -match 'quality\s*=\s*\[int\]\$Quality'
 $hasQualityWorker = $imageText -match '\$Quality\s*=\s*\[int\]\$workerJob\.settings\.quality'
-Add-Result "并发" "policy 参数随作业下发" "settings 含 quality，且 worker 恢复 -Quality" "$(if ($hasQualityPayload) { "settings 有" } else { "settings 缺" }) / $(if ($hasQualityWorker) { "worker 恢复" } else { "worker 未恢复" })" $(if ($hasQualityPayload -and $hasQualityWorker) { "PASS" } else { "FAIL" })
+# 同理：发布门槛决定"发不发布"，父子不同步会让同一批 CSV 里同一策略出现两种状态。
+$hasGainPayload = $imageText -match 'minGainPercent\s*=\s*\[int\]\$MinGainPercent'
+$hasGainWorker = $imageText -match '\$MinGainPercent\s*=\s*\[int\]\$workerJob\.settings\.minGainPercent'
+$payloadOk = $hasQualityPayload -and $hasGainPayload
+$workerOk = $hasQualityWorker -and $hasGainWorker
+Add-Result "并发" "policy 参数随作业下发" "settings 含 quality + minGainPercent，且 worker 都恢复" "$(if ($hasQualityPayload) { "quality 有" } else { "quality 缺" })/$(if ($hasGainPayload) { "gain 有" } else { "gain 缺" }) / $(if ($hasQualityWorker) { "quality 恢复" } else { "quality 未恢复" })/$(if ($hasGainWorker) { "gain 恢复" } else { "gain 未恢复" })" $(if ($payloadOk -and $workerOk) { "PASS" } else { "FAIL" })
 
 # ----------------------------------------------
 # 汇总

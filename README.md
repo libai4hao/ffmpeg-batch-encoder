@@ -570,7 +570,7 @@ D:\Encoded\Movies\
 | `photo` | Q85 重编码 | compression 6 | Q82 + effort 4 | 照片、实拍，追求体积 |
 | `graphics` | 直通不重编码 | compression 9 | lossless + effort 6 | 截图、线稿、UI 图，避免色带与文字糊边 |
 
-`-Quality` 只在命令行临时覆盖 JPEG 的 `Q` 与 WebP 的 `Q`（`0` = 用 profile 值）；PNG 没有 Q，只有 `compression`。要长期改就改 JSON。`graphics` 档的 JPEG 直通只在"完全不用动像素"时生效——一旦要摆正、缩放或合成透明区，就会正常重编码（此时 `-Quality` 生效，默认 Q92）。
+`-Quality` 只在命令行临时覆盖 JPEG 的 `Q` 与 WebP 的 `Q`（`0` = 用 profile 值）；PNG 没有 Q，只有 `compression`。要长期改就改 JSON。`graphics` 档的 JPEG 直通只在"完全不用动像素"时生效——一旦要摆正、缩放或合成透明区，就会正常重编码（此时 `-Quality` 生效，默认 Q92）。`-MinGainPercent` 管"值不值得发布"（默认 3%，`0` 退回"变小就发"），与 `-Quality` 互不替代：调 Q 决定压多狠，门槛决定省这么点要不要留下。
 
 省略 `-OutputPath` 时输出到输入根的**同级目录** `encoded-images`（输入是磁盘根目录时必须显式给）。
 
@@ -596,6 +596,7 @@ D:\Encoded\Movies\
 - **格式靠魔数认，扩展名只做初筛**：扫描的白名单里除了 `jpg/jpeg/jpe/jfif/png/webp/tif/tiff/bmp/avif`，还包含 `gif/heic/heif/jxl/tga/psd/svg/pdf/dng`——后者这些"认识但不支持"的格式会得到明确的 `SKIPPED_UNSUPPORTED_FORMAT`，而不是被静默忽略；只有**本来会处理的格式**（上面 10 个有可靠魔数的）读不出文件头才记 `FAILED`（视为损坏）。`fake.jpg` 实际是 PNG 会被拦成 `SKIPPED_FORMAT_MISMATCH`。
 - **动画一律整帧跳过**：GIF 按 `n-pages` 判断；APNG 必须自己扫 `acTL`，因为 libvips 完全看不见这个块，转存会静默丢帧且退出码是 0。状态 `SKIPPED_ANIMATED_OR_MULTIPAGE`。注意**单帧 GIF 也不处理**（GIF 不在首版支持矩阵里），会报 `SKIPPED_UNSUPPORTED_FORMAT`。
 - **同格式重压不变小就不发布**：源已经很省时（截图转 PNG）产物可能更大，记 `SKIPPED_NOT_SMALLER` 并保留源文件；显式 `-TargetFormat` 换格式不受这条限制，但每个"产物比源大"的文件都会写一条 `file-output-larger-than-source` 的 WARN 事件（`LargerThanSource` 同时留在 CSV 列与清单里），用 `Search-Logs.ps1 -MediaType image` 能直接捞出来。
+- **收益不足门槛 `-MinGainPercent`（默认 3，0=关闭）**：同格式重压即使变小，省下的不到 3% 也不发布——用一次有损重编码换 0.6% 的体积是亏的（实测一批已压到极限的 42 MP 人像，Q78 只省 0.62% 且 PSNR 55 dB）。这类文件同样记 `SKIPPED_NOT_SMALLER`，`Reason` 里带实际收益与门槛，并写一条 `file-skipped-low-gain` 事件（含 `gainPercent`/`minGainPercent`）。显式换格式不参与这个门槛。
 - **旋转与缩放**：有 EXIF orientation 时先摆正（`autorot`），输出 orientation 归一为 1、像素已实际旋转；`-MaxLongEdge` 只缩不放，`-Size force` 语义不受短边限制。
 - **元数据保留**：保存用 `keep=all`，ICC 与 EXIF 随输出带走（实测 3144 字节 ICC 注入样本，产物仍带同长度 profile）。色彩不做转换，CMYK JPEG 由 libvips 朴素转 sRGB（与显式 `colourspace` 同像素值，不经 ICC）。
 - **输出结构镜像输入**：`-Recursive` 时子目录原样重建；多根输入的叶子目录同名、或同一批里 `a.jpg` 与 `a.png` 都转 PNG 这类目标撞车，会在编码前整批拒绝（`-Overwrite` 也不放行）。

@@ -1,5 +1,15 @@
 # Changelog
 
+## V3.15.3 — 图片最小收益门槛（2026-12-04）
+
+来源是 libvips 8.18.8 环境落地后对两批真实素材的实测：一批已压到极限的 42 MP 人像，28 张在默认 Q85 下全部 `SKIPPED_NOT_SMALLER`，压到 Q78 也只省 0.62%（PSNR 55 dB）——重编码换来的是一代有损损失，体积几乎没动。原实现只判"必须变小"，0.62% 也算赢，于是这种产物照样发布。
+
+- **新增 `-MinGainPercent`（默认 3，`0` 关闭）**：同格式重压缩即使变小，收益低于门槛也判 `SKIPPED_NOT_SMALLER` 并保留源文件。收益按 `(源字节 - 产物字节) / 源字节` 计算，写进 `Reason` 文本；同时发一条 `file-skipped-low-gain` 事件，带 `gainPercent` / `minGainPercent`，`Search-Logs.ps1 -MediaType image` 可直接捞出。
+- **只约束同格式重压缩**：显式 `-TargetFormat` 换格式是用户主动的格式决策，不受门槛限制，仍按原规则记 `LargerThanSource` 与 `file-output-larger-than-source`。
+- **并发同样生效**：作业文件新增 `settings.minGainPercent`，worker 恢复该值。漏下发就会重演 V3.15.2 的 `-Quality` 问题——父子进程按不同门槛判同一批，CSV 里同一策略出现两种状态。旧作业文件没有该键时保留脚本默认值，不把 `[int]$null = 0` 当成"关闭"。
+- **实测基线**：截图/图表样本（31 文件）默认档 26 成功 / 4 未变小 / 1 PDF 不支持，29.26 → 13.02 MB（55.5%），5 秒，4 worker 峰值 130 MB；libvips 单图线程 1 vs 8 为 0.98x，4 进程串并行 3.30x，印证"进程级并发、单 worker 1 线程"的既有设计。
+- **不改变**：编码参数、`image-profiles.json`、清单 schemaVersion（仍 1）与 kitVersion（仍 3.8）。产物字节完全由 `-Quality` / `-MaxLongEdge` / profile 决定，门槛只决定"发不发布"，因此不进 `policySignature`，不会让存量产物被判 `SKIPPED_STALE_EXISTING`。
+
 ## V3.15.2 — 并发质量参数与检索时间修正（2026-12-04）
 
 本轮来源是 2026-12-04 的整仓代码评审（报告见仓库外的评审目录），修的是"参数在并发路径上丢失"和"7.5+ 的 JSON 时间类型"两类静默问题。

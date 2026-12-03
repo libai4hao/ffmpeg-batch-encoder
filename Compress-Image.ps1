@@ -42,6 +42,12 @@
 .PARAMETER MaxLongEdge
     长边上限像素；0=不缩放。只缩不放。
 
+.PARAMETER MinGainPercent
+    同格式重压缩的最小收益门槛（百分比），默认 3，0=只要变小就发布（旧行为）。收益按
+    (源字节 - 产物字节) / 源字节 计算，达不到门槛就判 SKIPPED_NOT_SMALLER 不发布：
+    用一次有损重编码换 0.5% 的体积是无意义的账，还平白掉一代画质。
+    只约束同格式重压缩；显式换格式（-TargetFormat）不受此限。
+
 .PARAMETER AlphaBackground
     目标为 JPEG 时合成透明区用的底色，形如 "255 255 255"。源含 alpha 且转 JPEG 时必须显式给出。
 
@@ -92,6 +98,7 @@ param(
     [ValidateSet("Source","JPEG","PNG","WebP")][string]$TargetFormat = "Source",
     [ValidateRange(0,100)][int]$Quality = 0,
     [ValidateRange(0,10000)][int]$MaxLongEdge = 0,
+    [ValidateRange(0,100)][int]$MinGainPercent = 3,
     [string]$AlphaBackground = "",
     [string[]]$InputName = @(),
     [switch]$Recursive,
@@ -295,6 +302,11 @@ if (-not [string]::IsNullOrWhiteSpace($WorkerJobsFile)) {
     # 清单签名记成 quality=0，下一轮串行重跑同一参数被判 SKIPPED_STALE_EXISTING。
     $Quality = [int]$workerJob.settings.quality
     $MaxLongEdge = [int]$workerJob.settings.maxLongEdge
+    # 发布门槛也必须下发：worker 按自己的默认 3% 判，就会和父进程的 0（或 10）判出不同结果，
+    # 同一批 CSV 里同一策略出现两种状态。字段缺失（旧作业文件）时保留本脚本默认值。
+    if ($null -ne $workerJob.settings.PSObject.Properties['minGainPercent']) {
+        $MinGainPercent = [int]$workerJob.settings.minGainPercent
+    }
     $AlphaBackground = [string]$workerJob.settings.alphaBackground
     $Overwrite = [bool]$workerJob.settings.overwrite
     $KeepFailedTemp = [bool]$workerJob.settings.keepFailedTemp
@@ -1617,11 +1629,21 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
 
         # 体积规则（方案 §5.5）：同格式重压缩时才要求"不变大"；显式换格式豁免，但要如实记录。
         $row.LargerThanSource = ($outputLength -gt $sourceLengthBefore)
+        $gainPercent = if ($sourceLengthBefore -gt 0) { [math]::Round((1 - ($outputLength / [double]$sourceLengthBefore)) * 100, 2) } else { 0.0 }
         if ($sameFormat -and $outputLength -ge $sourceLengthBefore) {
             Remove-TempArtifacts $item $target
             $row.Status = "SKIPPED_NOT_SMALLER"
             $row.Reason = "同格式重压缩后没有变小（源 $(Format-ByteSize $sourceLengthBefore)，产物 $(Format-ByteSize $outputLength)），不发布"
             Write-Log "跳过（未变小）：$($item.RelativePath) $(Format-ByteSize $sourceLengthBefore) -> $(Format-ByteSize $outputLength)" "WARN" "file-skipped-not-smaller" @{ source=$item.File.FullName; sourceBytes=$sourceLengthBefore; outputBytes=$outputLength }
+            return $row
+        }
+        # 收益门槛：0.5% 的"变小"要用一代有损重编码去换，不划算。默认 3%，-MinGainPercent 0 关闭。
+        # 只约束同格式重压缩；显式换格式是用户主动的格式决策，不参与这个账。
+        if ($sameFormat -and $MinGainPercent -gt 0 -and $gainPercent -lt $MinGainPercent) {
+            Remove-TempArtifacts $item $target
+            $row.Status = "SKIPPED_NOT_SMALLER"
+            $row.Reason = "同格式重压缩收益不足（源 $(Format-ByteSize $sourceLengthBefore)，产物 $(Format-ByteSize $outputLength)，仅省 $gainPercent%，低于门槛 $MinGainPercent%），不发布"
+            Write-Log "跳过（收益不足）：$($item.RelativePath) 仅省 $gainPercent%（门槛 $MinGainPercent%）" "WARN" "file-skipped-low-gain" @{ source=$item.File.FullName; sourceBytes=$sourceLengthBefore; outputBytes=$outputLength; gainPercent=$gainPercent; minGainPercent=$MinGainPercent }
             return $row
         }
         if ($row.LargerThanSource) {
@@ -1841,6 +1863,7 @@ function Invoke-ImageWorkerBatch {
             # "串行与并发产物不同、清单签名也对不上"的静默分叉（-Quality 曾经就是这样丢的）。
             quality            = [int]$Quality
             maxLongEdge        = $MaxLongEdge
+            minGainPercent     = [int]$MinGainPercent
             alphaBackground    = $AlphaBackground
             overwrite          = [bool]$Overwrite
             keepFailedTemp     = [bool]$KeepFailedTemp
