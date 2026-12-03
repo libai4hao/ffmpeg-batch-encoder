@@ -2,7 +2,7 @@
 
 ## V3.15.1 — 旧清单指纹补写工具（2026-12-03）
 
-- **新增 `Repair-ResumeManifest.ps1`**：为 V3.14.0 及更早的清单补写内容指纹（视频 `sourceSha256`；图片 `source.lastWriteUtcTicks` + `source.sha256`），让升级后的 `hash` 续跑直接复用已验收产物，而不是把整个归档重压一遍。支持 `-WhatIf`、`-ReportPath` 逐条 CSV、`<清单>.bak-<时间戳>` 备份，并写入 `fingerprintBackfilledUtc` / `fingerprintBackfillSource` 审计字段。
+- **新增 `Repair-ResumeManifest.ps1`**：为 V3.14.0 及更早的清单补上缺失的指纹字段。真正需要它的是视频——旧视频清单从来不记内容哈希，`hash` 口径下必判 `MANIFEST_HAS_NO_SOURCE_SHA256` 重压，工具写 `sourceSha256`。图片旧清单本来就无条件记 `source.sha256`、也保留 ISO 时间串，实测用 `c14e584` 的脚本产出清单后由 V3.15.1 续跑即 `SKIPPED_EXISTS`、0 字节重压，工具对图片只补 `source.lastWriteUtcTicks` 与 `fingerprintMode` 口径标记。支持 `-WhatIf`、`-ReportPath` 逐条 CSV、`<清单>.bak-<时间戳>` 备份，并写入 `fingerprintBackfilledUtc` / `fingerprintBackfillSource` 审计字段。
 - **只补能证明同源的条目**：源大小、源 mtime（视频 ticks；图片 ticks 优先、旧清单回退 ISO 串）、产物大小三项必须都与清单一致，否则按 `SKIP_SOURCE_CHANGED` / `SKIP_OUTPUT_SIZE_MISMATCH` / `SKIP_SOURCE_CONTENT_CHANGED` 跳过且不改清单。清单是整体重写，所以"没改"能逐字节验证（测试里就是这么断言的）。"同大小同 mtime 但内容被换过"的源分辨不出来，等同 metadata 信任级别，文档明确要求先 `-WhatIf`。
 - **回归（补写）**：新增 `Test-Manifest-Migration.ps1`（21 项，真机 ffmpeg + libvips 8.18.8）：`-WhatIf` 不落盘、补写后 `SKIPPED_EXISTS` 且产物 mtime 不变、二次运行 `ALREADY_OK`、源变大 / mtime 变化 / 哈希不符三类拒绝且清单逐字节未变、图片侧同流程。`Test-Media-Contract`、`Test-Regression`、`Test-Image-Regression`、`Test-Resume-Fingerprint`、`Test-Stability-Bounds`、`Test-Profile-Consistency` 全部仍通过。编码参数、CRF、preset、清单 schemaVersion（仍 1）与 kitVersion（仍 3.8）不变。
 ## V3.15.0 — 续跑源指纹与稳定性边界（2026-12-03）

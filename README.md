@@ -342,7 +342,10 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 它只处理"源大小 + 修改时间 + 产物大小三项都与清单一致"的条目，其余按 `SKIP_SOURCE_CHANGED` / `SKIP_OUTPUT_SIZE_MISMATCH` / `SKIP_SOURCE_CONTENT_CHANGED` 跳过并且不改清单（清单是整体重写，所以"没改"可以逐字节验证）。改写前留 `<清单>.bak-<时间戳>` 备份，并写入 `fingerprintBackfilledUtc` / `fingerprintBackfillSource` 两个审计字段。
 
+真正需要它的是视频：V3.14 的视频清单没有 `sourceSha256`，不补就得重压。图片旧清单本来就带 `source.sha256` 和 ISO 时间串，实测用 `c14e584` 的脚本产出清单、再用 V3.15.1 续跑，直接 `SKIPPED_EXISTS`、0 字节重压；对图片而言补写只是把时间戳换成整数 ticks 并留下口径标记，可选。
+
 边界：它无法分辨"同大小、同 mtime、内容被换过"的源——那正是 metadata 口径的信任级别，所以建议先 `-WhatIf`。对应回归是 `Test-Manifest-Migration.ps1`（21 项）。
+
 ### 探测超时（V3.10）
 
 `-ProbeTimeoutSeconds`（默认 120，0=关闭）给编码前那次 ffprobe 探测加了上限。坏盘、休眠后没醒的移动硬盘、掉线的网络共享会让 ffprobe 永远不返回，以前整批在第一条日志之后就卡住；现在超过阈值即终止进程树，该文件记 `FAILED`、事件 `probe-timeout`，批次继续处理后面的文件。超时的文件不会再用一次探测去补分辨率分类，避免坏盘上每个文件交两倍等待时间。
@@ -692,7 +695,7 @@ D:\Encoded\Movies\
 ## 已知限制（V3.15.1）
 
 - **续跑默认读全量内容**：`-ResumeFingerprint hash`（默认）下每次续跑都会完整读一遍候选源算 SHA-256，本地盘是秒级（4 GB ≈ 3 秒，编码本身是分钟到小时级），但慢速网络盘上这一读会成为主要开销，那时可改 `-ResumeFingerprint metadata` 接受弱指纹（只信大小+mtime，遇到"同大小同 mtime 不同内容"会误复用）。
-- **旧清单要一次性补指纹（V3.15.1 给了工具）**：V3.14.0 及更早的清单没有 `sourceSha256`（图片没有 `lastWriteUtcTicks`），在 `hash` 口径下判 `SKIPPED_STALE_EXISTING` / `MANIFEST_HAS_NO_SOURCE_SHA256`。三条路：直接 `-Overwrite` 重压；跑一轮 `-ResumeFingerprint metadata`（新产出的清单才带哈希）；或用 `Repair-ResumeManifest.ps1` 把旧清单一次性补成 `hash` 口径而**不重压**。补写只认"源大小 + 修改时间 + 产物大小三项都与清单一致"的条目，其余跳过且不改清单；它分辨不出"同大小同 mtime 但内容被换过"的源，等同 metadata 信任级别，所以先 `-WhatIf` 看清单再实跑。图片侧清单仍是 `schemaVersion=1`，旧清单缺 ticks 时回退解析 ISO 串。
+- **旧视频清单要一次性补指纹（V3.15.1 给了工具）**：V3.14.0 的视频清单从来不记内容哈希，`hash` 口径下判 `SKIPPED_STALE_EXISTING` / `MANIFEST_HAS_NO_SOURCE_SHA256`。三条路：直接 `-Overwrite` 重压；跑一轮 `-ResumeFingerprint metadata`（新产出的清单才带哈希）；或用 `Repair-ResumeManifest.ps1` 把旧清单一次性补成 `hash` 口径而**不重压**。补写只认"源大小 + 修改时间 + 产物大小三项都与清单一致"的条目，其余跳过且不改清单；它分辨不出"同大小同 mtime 但内容被换过"的源，等同 metadata 信任级别，所以先 `-WhatIf` 看清单再实跑。**图片侧不需要补写**：V3.14 的图片清单本来就无条件写 `source.sha256`、也留着 `lastWriteTimeUtc` 的 ISO 串，升级后直接复用（实测 0 字节重压）；工具对图片只是补 `source.lastWriteUtcTicks` 和 `fingerprintMode` 口径标记。图片清单仍是 `schemaVersion=1`，缺 ticks 的旧清单回退解析 ISO 串。
 - **完整性门禁仍有覆盖盲区**：`-RequireCompleteFile` 只认 JPEG/PNG/WebP 的尾部结束标记，TIFF/BMP/AVIF 没有统一样式的结束标记，截断与否仍只能靠解码验证兜底；而且该开关默认关闭。
 - **进程"收不回来"按失败处理而不是重试**：所有进程等待都有上限（超时强杀、10 秒收敛），但若操作系统拒绝回收（不可中断状态），该文件按 `FAILED` 记账（事件 `process-kill-unreaped`），不会自动重试。
 - **Windows PowerShell 5.1 不支持**：已实测 `2>`/`2>>` 在 `Stop` 下会把 FFmpeg/FFprobe 的 stderr 变成终止性异常并留下空日志，因此所有核心脚本加 `#Requires -Version 7.0`。如确实需要 5.1，必须先把所有原生命令改成 `ProcessStartInfo` 捕获（见 `docs/REVIEW-HISTORY.md` 的 V3.8.3 一节）。
