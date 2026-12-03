@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
 给 V3.14.0 及更早的产物清单补写内容指纹，让 V3.15.0 的 hash 续跑不必把已有产物重压一遍。
@@ -124,12 +124,26 @@ function Set-ManifestField($Object, [string]$Name, $Value) {
     }
 }
 
+function Read-ManifestJson([string]$ManifestPath) {
+    # 保留原始字符串：PowerShell 7.5+ 的 ConvertFrom-Json 默认把 ISO 时间转成 DateTime，
+    # 再 ConvertTo-Json 会丢掉 .0000000 这类小数秒，等于擅自改写了清单里的无关字段。
+    # 用 -DateKind String（7.5+）让时间保持原串；7.4 及以下本来就返回字符串。
+    $raw = Get-Content -LiteralPath $ManifestPath -Raw
+    if ($PSVersionTable.PSVersion -ge [version]"7.5") {
+        return ($raw | ConvertFrom-Json -DateKind String)
+    }
+    return ($raw | ConvertFrom-Json)
+}
+
 function Write-ManifestFile([string]$ManifestPath, [object]$Record, [int]$Depth) {
     # 与主脚本写清单的口径保持一致：无 BOM、CRLF、缩进由 ConvertTo-Json 决定。
     $json = ($Record | ConvertTo-Json -Depth $Depth)
     $json = [regex]::Replace($json, "(?<!\r)\n", "`r`n")
     if (-not $json.EndsWith("`r`n")) { $json += "`r`n" }
-    [IO.File]::WriteAllText($ManifestPath, $json, (New-Object Text.UTF8Encoding($false)))
+    # 先写临时文件再原子替换：与两个主脚本一致，避免中途崩溃留下半截清单。
+    $tempPath = "$ManifestPath.partial"
+    [IO.File]::WriteAllText($tempPath, $json, (New-Object Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tempPath -Destination $ManifestPath -Force
 }
 
 function New-Row([string]$KindName, [string]$ManifestPath) {
@@ -166,7 +180,7 @@ function Repair-VideoManifest([string]$ManifestPath) {
         return Complete-Row $row "SKIP_OUTPUT_MISSING" "清单在，但产物文件不存在"
     }
 
-    $record = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+    $record = Read-ManifestJson $ManifestPath
     $schema = [string](Get-ObjectField $record "kitVersion" "")
     if ($schema -ne $videoSchemaVersion) {
         return Complete-Row $row "SKIP_OLD_SCHEMA" "清单 kitVersion=$schema，续跑本来就按旧版本重压"
@@ -190,7 +204,10 @@ function Repair-VideoManifest([string]$ManifestPath) {
 
     $recordedOutputBytes = [long](Get-ObjectField $record "outputBytes" -1)
     $outputInfo = Get-Item -LiteralPath $dest
-    if ($recordedOutputBytes -ge 0 -and $outputInfo.Length -ne $recordedOutputBytes) {
+    if ($recordedOutputBytes -lt 0) {
+        return Complete-Row $row "SKIP_OUTPUT_SIZE_UNKNOWN" "清单未记录产物大小，无法确认产物未被改动，不补写"
+    }
+    if ($outputInfo.Length -ne $recordedOutputBytes) {
         return Complete-Row $row "SKIP_OUTPUT_SIZE_MISMATCH" "产物大小不符（现在 $($outputInfo.Length)，清单 $recordedOutputBytes）"
     }
 
@@ -231,7 +248,7 @@ function Repair-ImageManifest([string]$ManifestPath) {
         return Complete-Row $row "SKIP_OUTPUT_MISSING" "清单在，但产物文件不存在"
     }
 
-    $record = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+    $record = Read-ManifestJson $ManifestPath
     $schema = 0
     [void][int]::TryParse([string](Get-ObjectField $record "schemaVersion" 0), [ref]$schema)
     if ($schema -ne $imageSchemaVersion) {
@@ -269,7 +286,10 @@ function Repair-ImageManifest([string]$ManifestPath) {
     $outputNode = Get-ObjectField $record "output" $null
     $recordedOutputLength = [long](Get-ObjectField $outputNode "length" -1)
     $outputInfo = Get-Item -LiteralPath $dest
-    if ($recordedOutputLength -ge 0 -and $outputInfo.Length -ne $recordedOutputLength) {
+    if ($recordedOutputLength -lt 0) {
+        return Complete-Row $row "SKIP_OUTPUT_SIZE_UNKNOWN" "清单未记录产物大小，无法确认产物未被改动，不补写"
+    }
+    if ($outputInfo.Length -ne $recordedOutputLength) {
         return Complete-Row $row "SKIP_OUTPUT_SIZE_MISMATCH" "产物大小不符（现在 $($outputInfo.Length)，清单 $recordedOutputLength）"
     }
 
@@ -347,7 +367,7 @@ foreach ($manifestPath in $targets) {
     }
 }
 
-$order = @("ADOPTED", "WOULD_ADOPT", "ALREADY_OK", "SKIP_SOURCE_CONTENT_CHANGED", "SKIP_SOURCE_CHANGED", "SKIP_OUTPUT_SIZE_MISMATCH", "SKIP_OUTPUT_MISSING", "SKIP_SOURCE_MISSING", "SKIP_NO_MTIME", "SKIP_NO_SOURCE_NODE", "SKIP_OLD_SCHEMA", "FAILED")
+$order = @("ADOPTED", "WOULD_ADOPT", "ALREADY_OK", "SKIP_SOURCE_CONTENT_CHANGED", "SKIP_SOURCE_CHANGED", "SKIP_OUTPUT_SIZE_MISMATCH", "SKIP_OUTPUT_SIZE_UNKNOWN", "SKIP_OUTPUT_MISSING", "SKIP_SOURCE_MISSING", "SKIP_NO_MTIME", "SKIP_NO_SOURCE_NODE", "SKIP_OLD_SCHEMA", "FAILED")
 foreach ($status in $order) {
     $group = @($results | Where-Object { $_.Status -eq $status })
     if ($group.Count -eq 0) { continue }
