@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.0
+#Requires -Version 7.0
 # 续跑源指纹回归：验证"同大小、同 mtime、内容不同"的源不会被复用。
 # 视频侧 3.14.0 之前只比 size+mtime，会把它误判成 SKIPPED_EXISTS；本测试先在真机上把这条路径
 # 钉死，再验证 -ResumeFingerprint metadata 是显式选择的弱口径（复用），以及旧清单（没有
@@ -41,6 +41,7 @@ $WorkDirectory = (Resolve-Path -LiteralPath $WorkDirectory).Path
 
 $failures = New-Object System.Collections.Generic.List[string]
 $testSucceeded = $false
+$skippedVips = $false
 function Add-Result([string]$Area, [string]$Name, [string]$Expected, [string]$Actual, [bool]$Pass) {
     $verdict = if ($Pass) { "PASS" } else { "FAIL" }
     $line = "{0,-8} {1,-6} {2,-28} 期望={3} 实测={4}" -f $verdict, $Area, $Name, $Expected, $Actual
@@ -130,7 +131,8 @@ try {
 
     # =======================================================================
     if ($null -eq $vipsExe) {
-        Write-Host "[4/5] 未找到 vips，跳过图片段（-VipsPath 可指定）……"
+        $skippedVips = $true
+        Write-Host "[4/5] 图片段未运行：未找到 vips（-VipsPath 可指定），本次回归不完整。" -ForegroundColor Yellow
         Write-Host "[5/5] 同上，跳过"
     } else {
         Write-Host "[4/5] 图片：hash 口径必须识别同大小同 mtime 的内容变化……"
@@ -167,6 +169,7 @@ try {
     if ($failures.Count -eq 0) {
         Write-Host ""
         Write-Host "续跑指纹回归：全部通过（$WorkDirectory）"
+        if ($skippedVips) { Write-Host "注意：图片段未运行，本次回归不完整（退出码 2）。" -ForegroundColor Yellow }
         $testSucceeded = $true
     } else {
         Write-Host ""
@@ -182,4 +185,5 @@ try {
 }
 
 if (-not $testSucceeded) { exit 1 }
+if ($skippedVips) { exit 2 }
 exit 0

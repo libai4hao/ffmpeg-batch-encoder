@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.0
+#Requires -Version 7.0
 <#
 .SYNOPSIS
     稳定性边界回归：防休眠请求的成对性、输出根互斥量的释放与接管、进程等待的有界性、
@@ -27,7 +27,8 @@
 #>
 param(
     [string]$VipsPath = $env:VIPS_PATH,
-    [string]$WorkDirectory = (Join-Path $env:TEMP ("ffmpeg-batch-stability-" + (Get-Date -Format "yyyyMMdd-HHmmss-fff")))
+    [string]$WorkDirectory = (Join-Path $env:TEMP ("ffmpeg-batch-stability-" + (Get-Date -Format "yyyyMMdd-HHmmss-fff"))),
+    [switch]$KeepWorkDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -95,7 +96,7 @@ try {
     $aEvents = Get-LatestEventText (Join-Path $aOut '_logs') 'events-*.jsonl'
     $aOn = ([regex]::Matches($aEvents, 'keep-awake-on')).Count
     $aOff = ([regex]::Matches($aEvents, 'keep-awake-off')).Count
-    Check '视频/空目录不留下未恢复的休眠请求' ($aOn -eq $aOff) "on=$aOn off=$aOff"
+    Check '视频/空目录不留下未恢复的休眠请求' (($aOn -eq 0) -and ($aOff -eq 0)) "on=$aOn off=$aOff"
     Check '视频/空目录仍正常收尾' ($aEvents -match 'batch-empty')
 
     # -----------------------------------------------------------------------
@@ -220,6 +221,11 @@ Start-Sleep -Seconds 120
 } finally {
     Write-Host ""
     Write-Host ("稳定性边界回归：PASS {0} / FAIL {1}（工作目录：{2}）" -f $pass, $fail, $WorkDirectory)
+    if (-not $KeepWorkDirectory -and $testSucceeded) {
+        Remove-Item -LiteralPath $WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue
+    } elseif (-not $testSucceeded) {
+        Write-Host "工作目录已保留：$WorkDirectory"
+    }
 }
 
 if (-not $testSucceeded) { exit 1 }

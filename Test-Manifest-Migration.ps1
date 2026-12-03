@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.0
+#Requires -Version 7.0
 # 旧清单指纹补写回归（V3.15.1）：Repair-ResumeManifest.ps1 的两条底线必须成立——
 #   1) 只补"大小 + 修改时间 + 产物大小都对得上"的条目，任一条不符就不许改清单；
 #   2) 补完之后 hash 续跑必须真的复用（SKIPPED_EXISTS、产物不被重写），而不是再重压一遍。
@@ -42,6 +42,7 @@ if (Test-Path -LiteralPath $WorkDirectory) {
 $WorkDirectory = (Resolve-Path -LiteralPath $WorkDirectory).Path
 
 $failures = New-Object System.Collections.Generic.List[string]
+$skippedVips = $false
 function Add-Result([string]$Area, [string]$Name, [string]$Expected, [string]$Actual, [bool]$Pass) {
     $verdict = if ($Pass) { "PASS" } else { "FAIL" }
     Write-Host ("{0,-8} {1,-6} {2,-34} 期望={3} 实测={4}" -f $verdict, $Area, $Name, $Expected, $Actual)
@@ -58,11 +59,12 @@ function Get-Row([string]$OutRoot, [string]$File) {
         } | Select-Object -First 1)
 }
 
-function Invoke-Repair([string]$Target, [string]$ReportCsv, [switch]$WhatIf) {
+function Invoke-Repair([string]$Target, [string]$ReportCsv, [switch]$WhatIf, [switch]$NoBackup) {
     # 用 -ReportPath 拿结构化结论，避免解析 Write-Host 的彩色输出。
     if (Test-Path -LiteralPath $ReportCsv) { Remove-Item -LiteralPath $ReportCsv -Force }
     $arguments = @("-NoProfile", "-File", $repairScript, "-Path", $Target, "-ReportPath", $ReportCsv)
     if ($WhatIf) { $arguments += "-WhatIf" }
+    if ($NoBackup) { $arguments += "-NoBackup" }
     & $pwshExe @arguments 2>&1 | Out-Null
     if (-not (Test-Path -LiteralPath $ReportCsv)) { throw "补写脚本没有生成报告：$ReportCsv" }
     return (Import-Csv -LiteralPath $ReportCsv | Select-Object -First 1)
@@ -158,9 +160,20 @@ try {
     Add-Result "视频" "源变大时跳过" "SKIP_SOURCE_CHANGED" $refused.Status ($refused.Status -eq "SKIP_SOURCE_CHANGED")
     Add-Result "视频" "跳过时清单未改" "字节一致" ("len=" + ([IO.File]::ReadAllText($manifest)).Length) ([IO.File]::ReadAllText($manifest) -eq $grownBefore)
 
+    # -NoBackup：能补写（ADOPTED），但不得留下 .bak-* 备份文件。
+    [IO.File]::WriteAllBytes($clip, $originalBytes)
+    (Get-Item -LiteralPath $clip).LastWriteTimeUtc = [datetime]::new($originalTicks, [System.DateTimeKind]::Utc)
+    Remove-FingerprintFields $manifest "Video"
+    Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($manifest)) -Filter "*.bak-*" -File | Remove-Item -Force
+    $noBackup = Invoke-Repair $v1Out (Join-Path $v1 "repair-nobackup.csv") -NoBackup
+    Add-Result "视频" "-NoBackup 仍补写" "ADOPTED" $noBackup.Status ($noBackup.Status -eq "ADOPTED")
+    $bakAfter = @(Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($manifest)) -Filter "*.bak-*" -File)
+    Add-Result "视频" "-NoBackup 不落备份" "0 个" ("$($bakAfter.Count) 个") ($bakAfter.Count -eq 0)
+
     # =====================================================================
     if ($null -eq $vipsExe) {
-        Write-Host "[4/6] 跳过图片段：没有 libvips（用 -VipsPath 指定）" -ForegroundColor Yellow
+        $skippedVips = $true
+        Write-Host "[4/6] 图片段未运行：缺少 libvips（-VipsPath 指定）。本次回归不完整，退出码 2。" -ForegroundColor Yellow
     } else {
         Write-Host "[4/6] 图片：metadata 口径旧清单补写后必须复用……"
         $i1 = Join-Path $WorkDirectory "image"
@@ -218,9 +231,11 @@ try {
     } else {
         Write-Host ""
         Write-Host ("补写工具回归：全部通过（{0}）" -f $WorkDirectory) -ForegroundColor Green
+        if ($skippedVips) { Write-Host "注意：图片段因缺少 libvips 未运行，本次回归不完整（退出码 2）。" -ForegroundColor Yellow }
     }
     if (-not $KeepWorkDirectory -and $failures.Count -eq 0 -and $script:completed) {
         Remove-Item -LiteralPath $WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 if ($failures.Count -gt 0) { exit 1 }
+if ($skippedVips) { exit 2 }
