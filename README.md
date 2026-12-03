@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.15.1
+# FFmpeg Multi-Resolution Batch Encoding Kit — V3.15.1
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -41,6 +41,8 @@
 - `Test-Image-Heif-Avif.ps1`：AVIF 输入（默认落 JPEG 并如实记 `LargerThanSource`、带 alpha 不给底色时逐文件 `FAILED`、显式 PNG 保 4 band alpha）与 HEIC 的明确拒绝（`ftyp heic/heif` 容器保持 `SKIPPED_UNSUPPORTED_FORMAT`），并校验"产物比源大"写出了可检索的 `file-output-larger-than-source` 事件，16 项断言
 - `Benchmark-Image-Profile.ps1`：图片侧基准——按 `Profile × TargetFormat × Quality × MaxLongEdge` 矩阵逐格跑真实流水线，量压缩率、耗时、vips 峰值内存、FFmpeg PSNR/SSIM，输出 CSV + JSON + Markdown（Phase 4 交付，用法见 §9）
 - `Test-Image-Benchmark.ps1`：基准脚本自身的冒烟回归——报告行数/列名/压缩率自洽、`-NoQualityMetric` 降级、`run-*` 清理，14 项断言
+- `Test-ConvertTo-UtcTicks.ps1`：用 AST 抽取 `Compress-Image.ps1` 的 `ConvertTo-UtcTicks` 做单测（null/ISO 串/DateTime/整数 ticks/空白串），6 项断言、秒级完成、不需要 FFmpeg 或 vips
+- `Test-RepairManifest-Roundtrip.ps1`：伪造 V3.14 图片清单跑 `Repair-ResumeManifest.ps1`，验证补写不改写既有 ISO 日期字段（`.0000000Z` 原样保留）、产物大小缺失时判 `SKIP_OUTPUT_SIZE_UNKNOWN` 且清单字节不变，7 项断言、不依赖 FFmpeg/vips
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `docs/USAGE.md`：**使用文档**——只讲怎么用（场景选型、干跑、按内容选档、结果查看、续跑、排错速查、验收清单），参数全表与设计取舍仍在本 README
 - `CHANGELOG.md`：版本变更记录
@@ -327,7 +329,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 - **休眠请求成对**：`SetThreadExecutionState` 的请求改为在受保护区内发出，恢复只由 `finally` 调一次（`Exit-KeepAwake` 幂等）。空输入、输出碰撞预检抛错、Ctrl+C、终止性错误都不会再把机器钉在"禁止休眠"状态。
 - **输出根互斥量**：图片流水线的 `ReleaseMutex` 从批次末尾挪进 `finally`，空输入 `return`、`-WhatIf`、预检抛错都不会再让那个输出根长期 `SKIPPED_LOCKED`。同时接管 `AbandonedMutexException`：上一个实例被强杀时互斥量是 abandoned 状态，`WaitOne` 抛异常但所有权已经转过来，现在按"已获得"继续并记 `mutex-abandoned-adopted`，不再整批判 `SKIPPED_LOCKED`。
 
-对应的回归脚本是 `Test-Stability-Bounds.ps1`（空目录、强杀接管、截断源、静态无界等待检查共 12 项）。
+对应的回归脚本是 `Test-Stability-Bounds.ps1`（空目录、强杀接管、截断源、静态无界等待检查共 12 项；缺 libvips 时图片相关用例自动跳过并以退出码 2 结束，可加 `-KeepWorkDirectory` 保留临时目录排查）。
 ### 旧清单补写（V3.15.1）
 
 从 V3.14.0 升上来时，已有产物的清单没有内容指纹，`hash` 口径下第一次续跑会判 stale、整库重压一遍。`Repair-ResumeManifest.ps1` 把这一步变成显式的一次性操作：
@@ -340,11 +342,11 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 .\Repair-ResumeManifest.ps1 -Path "D:\Encoded" -ReportPath ".\manifest-repair.csv"
 ```
 
-它只处理"源大小 + 修改时间 + 产物大小三项都与清单一致"的条目，其余按 `SKIP_SOURCE_CHANGED` / `SKIP_OUTPUT_SIZE_MISMATCH` / `SKIP_SOURCE_CONTENT_CHANGED` 跳过并且不改清单（清单是整体重写，所以"没改"可以逐字节验证）。改写前留 `<清单>.bak-<时间戳>` 备份，并写入 `fingerprintBackfilledUtc` / `fingerprintBackfillSource` 两个审计字段。
+它只处理"源大小 + 修改时间 + 产物大小三项都与清单一致"的条目，其余按 `SKIP_SOURCE_CHANGED` / `SKIP_OUTPUT_SIZE_MISMATCH` / `SKIP_OUTPUT_SIZE_UNKNOWN`（清单未记产物大小）/ `SKIP_SOURCE_CONTENT_CHANGED` 跳过并且不改清单（清单是整体重写，所以"没改"可以逐字节验证）。改写前留 `<清单>.bak-<时间戳>` 备份（`-NoBackup` 可关闭），并写入 `fingerprintBackfilledUtc` / `fingerprintBackfillSource` 两个审计字段。
 
 真正需要它的是视频：V3.14 的视频清单没有 `sourceSha256`，不补就得重压。图片旧清单本来就带 `source.sha256` 和 ISO 时间串，实测用 `c14e584` 的脚本产出清单、再用 V3.15.1 续跑，直接 `SKIPPED_EXISTS`、0 字节重压；对图片而言补写只是把时间戳换成整数 ticks 并留下口径标记，可选。
 
-边界：它无法分辨"同大小、同 mtime、内容被换过"的源——那正是 metadata 口径的信任级别，所以建议先 `-WhatIf`。对应回归是 `Test-Manifest-Migration.ps1`（21 项）。
+边界：它无法分辨"同大小、同 mtime、内容被换过"的源——那正是 metadata 口径的信任级别，所以建议先 `-WhatIf`。对应回归是 `Test-Manifest-Migration.ps1`（23 项；缺 libvips 时图片侧用例跳过并以退出码 2 结束，视频侧照常断言）。
 
 ### 探测超时（V3.10）
 

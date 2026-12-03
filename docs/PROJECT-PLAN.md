@@ -1,4 +1,4 @@
-﻿# 项目方案 — ffmpeg-batch-encoder
+# 项目方案 — ffmpeg-batch-encoder
 
 本文是这套工具的**设计说明**：为什么这样切分、每条策略守什么底线、下一步往哪走。使用方式、参数、示例见根目录 `README.md`；分辨率数字见 `Resolution-Guide.md`；代码结构见 `docs/CODE-MAP.md`。
 
@@ -24,7 +24,7 @@
 这套工具的使用频率是"每季度一次、跑一晚上"，不是常驻服务。因此：
 
 - 全部编排放在 `Compress-Video.ps1` 一个文件里，函数按阶段排列，读一遍就能跟完整条流水线；没有模块拆分、没有插件机制、没有配置中心。
-- 图片不挤进这条链路。视频主脚本已经 2047 行，图片的格式策略、元数据、像素管线、验证方式与视频全不同；往同一文件里加分支，等于同时抬高两边的审查与回归成本。图片单独一个 `Compress-Image.ps1`，只在"日志/清单/续跑/发布"这些**约定**上与视频对齐。
+- 图片不挤进这条链路。视频主脚本已经 2048 行，图片的格式策略、元数据、像素管线、验证方式与视频全不同；往同一文件里加分支，等于同时抬高两边的审查与回归成本。图片单独一个 `Compress-Image.ps1`，只在"日志/清单/续跑/发布"这些**约定**上与视频对齐。
 - 变更围绕"一个文件从源到归档"的顺序展开：探测 → 门禁 → 分辨率决策 → 组装 FFmpeg 参数 → 编码 → 校验 → 发布 → 记账。新增策略只在这条链上找落点。
 - 旁路脚本各自独立：批量任务编排（`Run-NightBatch.ps1`）、编码器基准（`Benchmark-Profile.ps1`）、日志查询（`Search-Logs.ps1`）、回归与集成测试（`Test-*.ps1`）。它们都调用主脚本或只读日志，不反向依赖。
 - 唯一的外部契约是三个产物：CSV 报表、JSONL 事件流、sidecar 清单。任何外部消费方只看这三样，主脚本内部可以自由重构。
@@ -118,7 +118,7 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 | V3.13.0 | 图片格式扩展 | BMP 与 AVIF 输入、派生目标格式的 alpha 门禁、HEIC 明确拒绝、回归扩到 8 个脚本 |
 | V3.14.0 | 图片质量基准 | `Benchmark-Image-Profile.ps1`（PSNR/SSIM/峰值内存）、`Test-Image-Benchmark.ps1`、`docs/IMAGE-QUALITY-BENCHMARK.md` |
 | V3.15.0 | 续跑源指纹与稳定性边界 | 默认 `-ResumeFingerprint hash`（视频清单补 `sourceSha256`、图片改按 ticks 比较时间戳）、异常出口统一回收（休眠请求/输出根互斥量/有界进程等待）、完整性门禁 fail-closed、`Test-Resume-Fingerprint.ps1` + `Test-Stability-Bounds.ps1` |
-| **V3.15.1** | **旧清单补写工具** | `Repair-ResumeManifest.ps1`（只补同源条目、`-WhatIf`、备份与审计字段）、`Test-Manifest-Migration.ps1`（21 项） |
+| **V3.15.1** | **旧清单补写工具** | `Repair-ResumeManifest.ps1`（只补同源条目、`-WhatIf`、备份与审计字段）、`Test-Manifest-Migration.ps1`（23 项） |
 
 更早的版本见 `CHANGELOG.md`；每个版本的验收都要求：`Test-Regression.ps1` 全过 + 相关单项测试 + 至少一次真实素材端到端（含中断续跑）。
 
