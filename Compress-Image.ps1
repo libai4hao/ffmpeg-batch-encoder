@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.0
+#Requires -Version 7.0
 # Windows PowerShell 5.1 is not supported (same reason as Compress-Video.ps1: native stderr
 # redirection under $ErrorActionPreference='Stop' is fatal on 5.1). See docs/REVIEW-HISTORY.md V3.8.3.
 
@@ -1279,6 +1279,9 @@ function ConvertTo-UtcTicks([object]$Value) {
     # ConvertFrom-Json 会把 ISO 8601 串自动转成 DateTime，7.0-7.4 不会。两种都必须还原成 ticks
     # 再比较；直接用 [string] 去比 ISO 串会得到随区域设置变化的格式，永远不相等。
     if ($null -eq $Value) { return [long]-1 }
+    # 清单把 lastWriteUtcTicks 写成 JSON 整数，PS 7.5+ 的 ConvertFrom-Json 读回成 Int64；
+    # 直接当作 ticks 返回，否则下面 [string] 化后 TryParse 会失败、丢掉整条时间戳。
+    if ($Value -is [long] -or $Value -is [int]) { return [long]$Value }
     if ($Value -is [datetime]) { return $Value.ToUniversalTime().Ticks }
     $text = [string]$Value
     if ([string]::IsNullOrWhiteSpace($text)) { return [long]-1 }
@@ -1834,10 +1837,13 @@ function Invoke-ImageWorkerBatch {
         }
 
         $rows = @{}
+        # 每个 worker 只分到 jobEntries 的一份；用分片大小（而非含预检跳过的 $Work 总数）推上限，
+        # 否则 MaxWorkers 倍地放大等待时长，卡死的 worker 要空等很久才被杀。
+        $perWorkerJobs = [int][math]::Ceiling($jobEntries.Count / [double][math]::Max(1, $WorkerCount))
         foreach ($slot in $processes) {
             # worker 自己按 -FileTimeoutSeconds 收尾，但卡在不可中断状态时同样收不回来：父进程给一个
             # 由"单文件超时 × 本分片候选数"推出的上限，超了就强杀并让该分片按 FAILED 记账。
-            $slotCeiling = [int][math]::Min([int]::MaxValue, ([double]$FileTimeoutSeconds * [double]$Work.Count + 600) * 1000)
+            $slotCeiling = [int][math]::Min([int]::MaxValue, ([double]$FileTimeoutSeconds * [double][math]::Max(1, $perWorkerJobs) + 600) * 1000)
             [void](Wait-ProcessExitBounded -Process $slot.Process -WaitMilliseconds $slotCeiling -Context "image-worker" -Data @{ workerIndex = $slot.Index; waitSeconds = [math]::Round($slotCeiling / 1000.0, 1) })
             # 收不回来的进程读 ExitCode 会抛异常，用一个哨兵值让下面的日志/记账继续走完。
             $slotExitCode = if ($slot.Process.HasExited) { $slot.Process.ExitCode } else { -1 }

@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.0
+#Requires -Version 7.0
 # Windows PowerShell 5.1 is not supported. Verified on 5.1: native stderr redirection
 # (2> / 2>>) under $ErrorActionPreference='Stop' turns any FFmpeg/FFprobe stderr line into
 # a terminating RemoteException and leaves the target log empty, which breaks ffprobe,
@@ -1211,7 +1211,8 @@ function Test-ExistingOutput {
                 } elseif ($manifestMatches -and -not $fingerprintMatches) {
                     $status = "SKIPPED_STALE_EXISTING"
                     $skipReason = $fingerprintReason
-                    Write-Log "目标文件与当前源文件的内容指纹不一致（大小与修改时间都相同，SHA-256 不同）；不会自动覆盖，使用 -Overwrite 重新压制：$dest" "WARN" "file-skip-content-changed" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total; fingerprintMode=$resumeFingerprint; reason=$fingerprintReason }
+                    $contentChangedHint = if ($fingerprintReason -eq "SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME") { "大小与修改时间都相同，SHA-256 不同" } else { "清单缺少源 SHA-256，无法证明是本源产物" }
+                    Write-Log "目标文件与当前源文件的内容指纹不一致（$contentChangedHint）；不会自动覆盖，使用 -Overwrite 重新压制：$dest" "WARN" "file-skip-content-changed" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total; fingerprintMode=$resumeFingerprint; reason=$fingerprintReason }
                 } elseif ($manifestMatches) {
                     $existingDecodePassed = $true
                     $existingDecodeTimeout = $false
@@ -1410,7 +1411,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         # encode finishes. Hashing here (after the skip decisions, before ffmpeg) also gives
         # Publish-Output a value to re-check, which is the only way to catch a same-size, same-mtime
         # rewrite happening mid-encode.
-        $sourceSha256 = if ($ResumeFingerprint -eq "hash") { Get-FileSha256 $File.FullName } else { "" }
+        $sourceSha256 = if (-not $Plan -and $ResumeFingerprint -eq "hash") { Get-FileSha256 $File.FullName } else { "" }
         $probe = Get-Probe $File.FullName
         $probeStreams = @(Get-ObjectField $probe "streams" @())
         $video = @($probeStreams | Where-Object {
