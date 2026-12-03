@@ -100,6 +100,9 @@ param(
     [switch]$NoDecodeVerify,
     [switch]$VerifyExistingDecode,
     [switch]$RequireCompleteFile,
+    # 续跑指纹：hash = 每次续跑都重算 SHA-256（大小与 mtime 相同也要比）；metadata = 只信 size+mtime，
+    # 仅在 mtime 变了时才用哈希区分"被 touch"与"内容改了"。模式写进清单、CSV 与 summary。
+    [ValidateSet("metadata","hash")][string]$ResumeFingerprint = "hash",
     [ValidateRange(1,16)][int]$MaxWorkers = 1,
     [string]$VipsPath = "",
     [ValidateRange(1,1800)][int]$FileTimeoutSeconds = 600,
@@ -355,7 +358,7 @@ $script:VipsLogDir = Join-Path $logDir ("vips-" + $script:RunId)
 [void][IO.Directory]::CreateDirectory($script:VipsLogDir)
 $script:Rows = New-Object System.Collections.Generic.List[object]
 $script:CsvEncoding = New-Object Text.UTF8Encoding($true)
-$csvHeader = "File,Status,Reason,Profile,TargetFormat,SourceBytes,OutputBytes,ReductionPercent,SourceWidth,SourceHeight,OutputWidth,OutputHeight,HasAlpha,Orientation,ValidationLevel,LargerThanSource,ElapsedSeconds,SourceSha256,Source,Dest,Manifest,VipsLog,CompletedAt"
+$csvHeader = "File,Status,Reason,Profile,TargetFormat,SourceBytes,OutputBytes,ReductionPercent,SourceWidth,SourceHeight,OutputWidth,OutputHeight,HasAlpha,Orientation,ValidationLevel,LargerThanSource,ElapsedSeconds,SourceSha256,FingerprintMode,Source,Dest,Manifest,VipsLog,CompletedAt"
 if (-not $script:WorkerMode) { [IO.File]::WriteAllText($script:CsvFile, $csvHeader + "`r`n", $script:CsvEncoding) }
 
 # 输出根级别的进程互斥：同一输出目录不允许两个实例同时写（视频侧是逐目录锁）。
@@ -893,6 +896,7 @@ Write-Log "批次开始 | 输入=$($InputPath -join '; ') 输出=$($script:Outpu
     recursive = [bool]$Recursive
     overwrite = [bool]$Overwrite
     maxLongEdge = $MaxLongEdge
+    resumeFingerprint = $ResumeFingerprint
 }
 
 $work = New-Object System.Collections.Generic.List[object]
@@ -1168,7 +1172,7 @@ function Add-CsvRow([object]$Row) {
         $Row.SourceBytes, $Row.OutputBytes, $Row.ReductionPercent,
         $Row.SourceWidth, $Row.SourceHeight, $Row.OutputWidth, $Row.OutputHeight,
         $Row.HasAlpha, $Row.Orientation, $Row.ValidationLevel, $Row.LargerThanSource,
-        $Row.ElapsedSeconds, $Row.SourceSha256, $Row.Source, $Row.Dest, $Row.Manifest, $Row.VipsLog, $Row.CompletedAt
+        $Row.ElapsedSeconds, $Row.SourceSha256, $Row.FingerprintMode, $Row.Source, $Row.Dest, $Row.Manifest, $Row.VipsLog, $Row.CompletedAt
     )
     $line = (($fields | ForEach-Object { ConvertTo-CsvField $_ }) -join ",") + "`r`n"
     [IO.File]::AppendAllText($script:CsvFile, $line, $script:CsvEncoding)
@@ -1195,6 +1199,7 @@ function New-Row([object]$Item, [string]$Status, [string]$Reason) {
         Orientation = 1
         TargetFormat = ""
         SourceSha256 = ""
+        FingerprintMode = $ResumeFingerprint
         ValidationLevel = "UNKNOWN"
         LargerThanSource = $false
         ElapsedSeconds = 0.0
@@ -1205,6 +1210,21 @@ function New-Row([object]$Item, [string]$Status, [string]$Reason) {
 # ---------------------------------------------------------------------------
 # 单文件流水线
 # ---------------------------------------------------------------------------
+function ConvertTo-UtcTicks([object]$Value) {
+    # 清单里的时间读回来可能是字符串（原始形态），也可能是 DateTime——PowerShell 7.5 起
+    # ConvertFrom-Json 会把 ISO 8601 串自动转成 DateTime，7.0-7.4 不会。两种都必须还原成 ticks
+    # 再比较；直接用 [string] 去比 ISO 串会得到随区域设置变化的格式，永远不相等。
+    if ($null -eq $Value) { return [long]-1 }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime().Ticks }
+    $text = [string]$Value
+    if ([string]::IsNullOrWhiteSpace($text)) { return [long]-1 }
+    $parsed = [datetime]::MinValue
+    if ([datetime]::TryParse($text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) {
+        return $parsed.ToUniversalTime().Ticks
+    }
+    return [long]-1
+}
+
 function Get-ResumeDecision([string]$Dest, [string]$SourcePath, [string]$PolicySignature) {
     # Phase 2 五态续跑：没有清单 → untracked；清单在但策略/源/产物对不上 → stale/invalid；
     # 全对上 → exists（复用）。只有 -Overwrite 才无条件重压，调用方负责。
@@ -1227,16 +1247,28 @@ function Get-ResumeDecision([string]$Dest, [string]$SourcePath, [string]$PolicyS
     }
     $recordedLength = [long](Get-ObjectField $sourceNode "length" 0)
     $recordedSha = [string](Get-ObjectField $sourceNode "sha256" "")
-    $recordedWrite = [string](Get-ObjectField $sourceNode "lastWriteTimeUtc" "")
+    # ticks 优先；旧清单没有 ticks 时退回解析 lastWriteTimeUtc。两种都读不到就按"无法证明是本源的
+    # 产物"处理——不能拿 [string] 的格式化结果去比 ISO 串，那既丢精度又随区域设置变化。
+    $recordedTicks = ConvertTo-UtcTicks (Get-ObjectField $sourceNode "lastWriteUtcTicks" $null)
+    if ($recordedTicks -lt 0) { $recordedTicks = ConvertTo-UtcTicks (Get-ObjectField $sourceNode "lastWriteTimeUtc" $null) }
     $info = Get-Item -LiteralPath $SourcePath
     if ($info.Length -ne $recordedLength) {
         return [pscustomobject]@{ Status = "SKIPPED_STALE_EXISTING"; Reason = "源文件大小与清单不符（$($info.Length) vs $recordedLength）"; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
     }
-    if ($recordedWrite -ne $info.LastWriteTimeUtc.ToString("o")) {
-        # mtime 变了可能只是被复制或触碰过：用内容哈希区分"真的改了"与"只是时间戳变了"。
+    if ($recordedTicks -lt 0) {
+        return [pscustomobject]@{ Status = "SKIPPED_STALE_EXISTING"; Reason = "清单缺少可比较的源时间戳，无法证明是本源的产物；需 -Overwrite 重压"; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
+    }
+    $mtimeSame = ([long]$info.LastWriteTimeUtc.Ticks -eq [long]$recordedTicks)
+    # hash 模式：大小与 mtime 都相同也要比内容——复制、同步、备份还原都能让"旧产物对应新内容"。
+    # metadata 模式：只在 mtime 变了时才花一次哈希，用来区分"只是被 touch"与"内容真的改了"。
+    if ($ResumeFingerprint -eq "hash" -or -not $mtimeSame) {
+        if ([string]::IsNullOrEmpty($recordedSha)) {
+            return [pscustomobject]@{ Status = "SKIPPED_STALE_EXISTING"; Reason = "清单没有记录源的 SHA-256，无法验证内容；需 -Overwrite 重压"; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
+        }
         $currentSha = Get-FileSha256 $SourcePath
         if ($currentSha -ne $recordedSha) {
-            return [pscustomobject]@{ Status = "SKIPPED_STALE_EXISTING"; Reason = "源文件内容变了（mtime 与 SHA-256 均不同）；旧产物已失效"; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
+            $staleReason = if ($mtimeSame) { "源文件内容变了（大小与修改时间都没变，只有 SHA-256 不同）；旧产物已失效" } else { "源文件内容变了（mtime 与 SHA-256 均不同）；旧产物已失效" }
+            return [pscustomobject]@{ Status = "SKIPPED_STALE_EXISTING"; Reason = $staleReason; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
         }
     }
     $outputNode = Get-ObjectField $manifest "output" $null
@@ -1467,17 +1499,24 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             Write-Log "产物比源大：$($item.RelativePath) $(Format-ByteSize $sourceLengthBefore) -> $(Format-ByteSize $outputLength)（显式格式转换，已发布）" "WARN" "file-output-larger-than-source" @{ source=$item.File.FullName; sourceBytes=$sourceLengthBefore; outputBytes=$outputLength }
         }
 
-        # 源在编码期间被改动 → 不发布（长度/mtime 先查，便宜；内容哈希已在清单里）
+        # 源在编码期间被改动 → 不发布。长度/mtime 先查（便宜）；hash 模式下再比一次内容哈希，
+        # 因为"同大小、同 mtime、内容已换"正是 mtime 检查看不见的那一类。
         $item.File.Refresh()
+        $sourceChangedReason = ""
         if ($item.File.Length -ne $sourceLengthBefore -or $item.File.LastWriteTimeUtc.Ticks -ne $sourceWriteBefore) {
+            $sourceChangedReason = "源文件在处理期间被修改（大小或修改时间变了），已丢弃产物"
+        } elseif ($ResumeFingerprint -eq "hash" -and -not [string]::IsNullOrEmpty($sourceSha)) {
+            if ((Get-FileSha256 $item.File.FullName) -ne $sourceSha) {
+                $sourceChangedReason = "源文件在处理期间被修改（大小与修改时间没变，内容变了），已丢弃产物"
+            }
+        }
+        if (-not [string]::IsNullOrEmpty($sourceChangedReason)) {
             Remove-TempArtifacts $item $target
             $row.Status = "FAILED"
-            $row.Reason = "源文件在处理期间被修改，已丢弃产物"
-            Write-Log "源文件在处理期间变化：$($item.File.FullName)" "ERROR" "source-changed" @{ source=$item.File.FullName }
+            $row.Reason = $sourceChangedReason
+            Write-Log "源文件在处理期间变化：$($item.File.FullName)" "ERROR" "source-changed" @{ source=$item.File.FullName; reason=$sourceChangedReason }
             return $row
         }
-
-        # 完整解码验证：发布前做，失败则整份产物不落地（Phase 0 实测必须配 --vips-fatal）。
         $fullDecodeVerified = $false
         if ($NoDecodeVerify) {
             $row.ValidationLevel = "STRUCTURE_ONLY"
@@ -1496,6 +1535,8 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
         # 清单最后写：产物已落地，写清单失败只会让下次判成 untracked（可重压），不会丢产物。
         $manifestRecord = [ordered]@{
             schemaVersion      = $script:ManifestSchemaVersion
+            # 本清单的源指纹口径，便于续跑时审阅："hash" 表示 source.sha256 是本次真实内容哈希。
+            fingerprintMode    = [string]$ResumeFingerprint
             imagePolicyVersion = $script:ImagePolicyVersion
             policySignature    = $policySignature
             profile            = $Profile
@@ -1504,6 +1545,9 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
                 fullPath         = $item.File.FullName
                 length           = $sourceLengthBefore
                 lastWriteTimeUtc = $item.File.LastWriteTimeUtc.ToString("o")
+                # ticks 是续跑比较用的权威值：ISO 串会被 ConvertFrom-Json 按版本转成 DateTime，
+                # 读回来再格式化就成了随区域设置变化的短格式，不能用来做相等比较。
+                lastWriteUtcTicks = [long]$sourceWriteBefore
                 sha256           = $sourceSha
             }
             output             = [ordered]@{
@@ -1707,6 +1751,9 @@ function Invoke-ImageWorkerBatch {
                 [void]$psi.ArgumentList.Add($VipsPath)
             }
             if ($ExitWithCode) { [void]$psi.ArgumentList.Add("-ExitWithCode") }
+            # 指纹口径必须与父进程一致：否则并发批次里 worker 会按另一种口径判定续跑并写清单。
+            [void]$psi.ArgumentList.Add("-ResumeFingerprint")
+            [void]$psi.ArgumentList.Add($ResumeFingerprint)
 
             $process = [Diagnostics.Process]::new()
             $process.StartInfo = $psi
@@ -1947,6 +1994,7 @@ $summaryRecord = [ordered]@{
     elapsedSeconds       = [math]::Round($batchElapsed.TotalSeconds, 2)
     maxWorkers           = $MaxWorkers
     effectiveWorkers     = $effectiveWorkers
+    resumeFingerprint    = $ResumeFingerprint
     log                  = $script:LogFile
     events               = $script:EventsFile
     csv                  = $script:CsvFile

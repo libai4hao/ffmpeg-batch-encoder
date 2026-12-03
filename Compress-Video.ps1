@@ -18,6 +18,11 @@ param(
     [switch]$Overwrite,
     [switch]$KeepFailedTemp,
     [switch]$SkipExistingHEVC,
+    # Resume fingerprint. "hash" re-reads the source and compares SHA-256, so a replaced file that
+    # kept its size and mtime (copy, sync, backup restore, bulk rewrite) is still caught; "metadata"
+    # trusts size + mtime only and is meant for batches whose sources cannot change underneath the
+    # archive. The mode in force is written to the manifest and reported in the CSV and summary.
+    [ValidateSet("metadata","hash")][string]$ResumeFingerprint = "hash",
     # Dry run: decide skip/scale/encode per file and report it, without starting ffmpeg or writing
     # anything. Rows are Status=PLANNED, counted as skipped, exit code stays 0.
     [switch]$Plan,
@@ -469,6 +474,42 @@ function Get-StringSha256([string]$Text) {
 }
 
 
+function Get-FileSha256([string]$Path) {
+    # Streamed in 4 MB blocks: a multi-GB source must not be pulled into memory whole.
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        $buffer = New-Object byte[] (4MB)
+        $read = 0
+        while ($true) {
+            $read = $stream.Read($buffer, 0, $buffer.Length)
+            if ($read -le 0) { break }
+            [void]$sha.TransformBlock($buffer, 0, $read, $null, 0)
+        }
+        [void]$sha.TransformFinalBlock([byte[]]::new(0), 0, 0)
+        return ([BitConverter]::ToString($sha.Hash)).Replace("-","")
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $sha.Dispose()
+    }
+}
+
+$script:SourceFingerprintCache = @{}
+
+function Get-SourceFingerprint([IO.FileInfo]$File) {
+    # One hash per (file, size, ticks) per run: the resume check and the pre-publish re-check both
+    # ask for the same answer, and a 4 GB source must not be read twice. Keying on size + ticks
+    # means a file modified underneath us is re-hashed instead of serving a stale value.
+    $File.Refresh()
+    $key = "{0}|{1}|{2}" -f $File.FullName, $File.Length, $File.LastWriteTimeUtc.Ticks
+    if ($script:SourceFingerprintCache.ContainsKey($key)) { return $script:SourceFingerprintCache[$key] }
+    $hash = Get-FileSha256 $File.FullName
+    $script:SourceFingerprintCache[$key] = $hash
+    return $hash
+}
+
+
 function Get-EncoderParamSignature([string]$EncoderName, [int]$Pools, [int]$FrameThreads, [int]$Crf, [string]$ProfileName) {
     # Fingerprint the actual encoder options that are not already stored as scalar manifest fields.
     # Old manifests without this hash keep working; new ones become stale if aq-mode/psy-rd changes.
@@ -862,7 +903,8 @@ function Publish-Output {
         [string]$ManifestPath,
         [bool]$Overwrite,
         [long]$SourceBytes,
-        [long]$SourceLastWriteUtcTicks
+        [long]$SourceLastWriteUtcTicks,
+        [string]$SourceSha256 = ""
     )
     $temp = $Temp; $dest = $Dest; $manifestPath = $ManifestPath
     $sourceBytes = $SourceBytes; $sourceLastWriteUtcTicks = $SourceLastWriteUtcTicks
@@ -872,6 +914,13 @@ function Publish-Output {
         if (-not $File.Exists) { throw "源文件在压制期间被删除，拒绝发布输出：$($File.FullName)" }
         if ([long]$File.Length -ne [long]$sourceBytes -or [long]$File.LastWriteTimeUtc.Ticks -ne $sourceLastWriteUtcTicks) {
             throw "源文件在压制期间发生变化，拒绝发布可能不一致的输出：$($File.FullName)"
+        }
+        if (-not [string]::IsNullOrEmpty($SourceSha256)) {
+            # Size and mtime survive a rewrite; only the content hash proves the bytes we encoded are
+            # still the bytes on disk. Read fresh instead of using the run cache.
+            if ((Get-FileSha256 $File.FullName) -ne $SourceSha256) {
+                throw "源文件在压制期间内容发生变化（大小与修改时间未变），拒绝发布可能不一致的输出：$($File.FullName)"
+            }
         }
         if (Test-Path -LiteralPath $manifestPath) {
             Remove-Item -LiteralPath $manifestPath -Force
@@ -1020,11 +1069,13 @@ function Test-ExistingOutput {
         [string]$ManifestPath,
         [long]$SourceBytes,
         [string]$CurrentEncoderParamHash,
+        [string]$ResumeFingerprint = "hash",
         [int]$Index = 1,
         [int]$Total = 1
     )
     $dest = $Dest; $manifestPath = $ManifestPath; $sourceBytes = $SourceBytes
     $currentEncoderParamHash = $CurrentEncoderParamHash
+    $resumeFingerprint = $ResumeFingerprint
     $status = $null
     $skipReason = $null
     # StrictMode is on: every metric the caller may reuse is declared here so the collector below
@@ -1097,7 +1148,21 @@ function Test-ExistingOutput {
                     ([long](Get-ObjectField $existingManifest "outputBytes" -1) -eq [long]$expectedBytes)
                 # FFmpeg version and the absolute source folder are provenance only, not resume keys:
                 # upgrading FFmpeg or moving/renaming the input folder must not invalidate verified outputs.
-                # The output path is already derived from the relative source path; size + mtime identify the content.
+                # The output path is already derived from the relative source path; size + mtime identify
+                # the *file*, but only the content hash below identifies the *content*. A copy, sync or
+                # backup restore can replace a source and keep both size and mtime.
+                $fingerprintMatches = $true
+                $fingerprintReason = ""
+                if ($manifestMatches -and $resumeFingerprint -eq "hash") {
+                    $manifestSourceSha = [string](Get-ObjectField $existingManifest "sourceSha256" "")
+                    if ([string]::IsNullOrEmpty($manifestSourceSha)) {
+                        $fingerprintMatches = $false
+                        $fingerprintReason = "MANIFEST_HAS_NO_SOURCE_SHA256"
+                    } elseif ($manifestSourceSha -ne (Get-SourceFingerprint $File)) {
+                        $fingerprintMatches = $false
+                        $fingerprintReason = "SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME"
+                    }
+                }
                 $manifestFfmpegVersion = [string](Get-ObjectField $existingManifest "ffmpegVersion" "")
                 if ($manifestFfmpegVersion -ne [string]$script:FFmpegVersion) {
                     # Log the provenance drift once per batch; every other file would repeat it.
@@ -1114,6 +1179,10 @@ function Test-ExistingOutput {
                     $status = "SKIPPED_INVALID_EXISTING"
                     $skipReason = "OUTPUT_STRUCTURE_DOES_NOT_MATCH_PROVENANCE_SIDECAR"
                     Write-Log "目标文件可读取，但编码/尺寸/位深/时长/字节数与来源清单不一致；不会自动覆盖：$dest" "ERROR" "file-skip-invalid-structure" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
+                } elseif ($manifestMatches -and -not $fingerprintMatches) {
+                    $status = "SKIPPED_STALE_EXISTING"
+                    $skipReason = $fingerprintReason
+                    Write-Log "目标文件与当前源文件的内容指纹不一致（大小与修改时间都相同，SHA-256 不同）；不会自动覆盖，使用 -Overwrite 重新压制：$dest" "WARN" "file-skip-content-changed" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total; fingerprintMode=$resumeFingerprint; reason=$fingerprintReason }
                 } elseif ($manifestMatches) {
                     $existingDecodePassed = $true
                     $existingDecodeTimeout = $false
@@ -1299,7 +1368,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
 
         if ((Test-Path -LiteralPath $dest) -and -not $Overwrite) {
-            $existing = Test-ExistingOutput -File $File -Dest $dest -ManifestPath $manifestPath -SourceBytes ([long]$sourceBytes) -CurrentEncoderParamHash ([string]$currentEncoderParamHash) -Index $Index -Total $Total
+            $existing = Test-ExistingOutput -File $File -Dest $dest -ManifestPath $manifestPath -SourceBytes ([long]$sourceBytes) -CurrentEncoderParamHash ([string]$currentEncoderParamHash) -ResumeFingerprint $ResumeFingerprint -Index $Index -Total $Total
             if ($null -ne $existing.Status) { $status = $existing.Status }
             if ($null -ne $existing.SkipReason) { $skipReason = $existing.SkipReason }
             foreach ($metricName in $existing.Metrics.Keys) { Set-Variable -Name $metricName -Value $existing.Metrics[$metricName] }
@@ -1308,6 +1377,11 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
 
         Write-Log "开始：$($File.FullName) | Profile=$Profile | Encoder=$Encoder | $(if ($Encoder -eq "amf-hevc") { "QP" } else { "CRF" })=$CRF | Preset=$Preset | 文件 $Index/$Total" "INFO" "file-start" @{ source=$File.FullName; output=$dest; index=$Index; total=$Total; sourceBytes=$File.Length; rateControl=$(if ($Encoder -eq "amf-hevc") { "CQP" } else { "CRF" }); qualityTarget=$CRF }
+        # Bind the manifest to the bytes we are about to encode, not to whatever is on disk when the
+        # encode finishes. Hashing here (after the skip decisions, before ffmpeg) also gives
+        # Publish-Output a value to re-check, which is the only way to catch a same-size, same-mtime
+        # rewrite happening mid-encode.
+        $sourceSha256 = if ($ResumeFingerprint -eq "hash") { Get-FileSha256 $File.FullName } else { "" }
         $probe = Get-Probe $File.FullName
         $probeStreams = @(Get-ObjectField $probe "streams" @())
         $video = @($probeStreams | Where-Object {
@@ -1545,7 +1619,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $outSubtitleCount = $verify.SubtitleCount
 
 
-        $published = Publish-Output -File $File -Temp $temp -Dest $dest -ManifestPath $manifestPath -Overwrite ([bool]$Overwrite) -SourceBytes ([long]$sourceBytes) -SourceLastWriteUtcTicks ([long]$sourceLastWriteUtcTicks)
+        $published = Publish-Output -File $File -Temp $temp -Dest $dest -ManifestPath $manifestPath -Overwrite ([bool]$Overwrite) -SourceBytes ([long]$sourceBytes) -SourceLastWriteUtcTicks ([long]$sourceLastWriteUtcTicks) -SourceSha256 $sourceSha256
         $outBytes = $published.OutputBytes
         $outMB = $published.OutputMB
         if ($outBytes -gt 0 -and $sourceBytes -gt 0) {
@@ -1572,6 +1646,10 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             source = $File.FullName
             sourceBytes = [long]$sourceBytes
             sourceLastWriteUtcTicks = [long]$sourceLastWriteUtcTicks
+            # Empty in -ResumeFingerprint metadata mode: the manifest then says so through
+            # fingerprintMode, and a later hash-mode run treats the output as unverifiable.
+            sourceSha256 = [string]$sourceSha256
+            fingerprintMode = [string]$ResumeFingerprint
             profile = $Profile
             encoder = $Encoder
             crf = $CRF
@@ -1713,6 +1791,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             DurationSeconds = [math]::Round($duration,2); AudioTracks = $audioCount; TextSubtitleTracks = $subtitleCount
             SourceReportedBitrateMbps = $sourceVideoBitrateMbps; SourceBitrateBasis = $sourceBitrateBasis
             SourceBytes = $sourceBytes; OutputBytes = $outBytes
+            FingerprintMode = $ResumeFingerprint
             SourceMB = $srcMB; OutputMB = $outMB; OutputVideoBitrateMbps = $outVideoBitrateMbps
             OutputTotalBitrateMbps = $outBitrateMbps; ReductionPercent = $reduction; CompressionRatio = $ratio
             LargerThanSource = [bool]$largerThanSource
@@ -1738,7 +1817,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
 $ffmpegVersion = (& $script:FFmpeg -version 2>$null | Select-Object -First 1)
 $script:FFmpegVersion = [string]$ffmpegVersion
-Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | $(if ($Encoder -eq "amf-hevc") { "QP(目标)" } else { "CRF" })=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads }
+Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | $(if ($Encoder -eq "amf-hevc") { "QP(目标)" } else { "CRF" })=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; resumeFingerprint=$ResumeFingerprint }
 $script:KeepAwake = Enter-KeepAwake
 $scanTimer = [Diagnostics.Stopwatch]::StartNew()
 $files = @(Get-VideoFiles -Path $resolvedInput -Recurse ([bool]$Recursive) -IsDirectory $inputIsDirectory | Sort-Object FullName)
@@ -1825,6 +1904,7 @@ try {
         maxShortEdge = $MaxShortEdge
         x265Pools = $X265Pools
         x265FrameThreads = $X265FrameThreads
+        resumeFingerprint = $ResumeFingerprint
         stallTimeoutSeconds = $StallTimeoutSeconds
         verifyTimeoutSeconds = $VerifyTimeoutSeconds
         probeTimeoutSeconds = $ProbeTimeoutSeconds

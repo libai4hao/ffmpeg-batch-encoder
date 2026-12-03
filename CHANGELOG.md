@@ -1,5 +1,12 @@
 ﻿# Changelog
 
+## 未发布 — 续跑源指纹：视频侧补 SHA-256，图片侧修掉版本相关的时间戳比较（2026-12-03）
+
+- **视频**：清单新增 `sourceSha256`（4 MB 分块流式读取），续跑新增 `-ResumeFingerprint hash|metadata`（默认 `hash`）。此前只比文件名/字节数/mtime，源被复制、同步或备份还原成"同大小、同 mtime、不同内容"时会被判 `SKIPPED_EXISTS` 并复用旧产物；实机复现：翻转源 MP4 的内容字节、保持 175448 字节并还原 mtime，改前 `SKIPPED_EXISTS`，改后 `SKIPPED_STALE_EXISTING`。`Publish-Output` 发布前增加内容哈希复核，压到一半被同大小同 mtime 换掉也会拒绝发布。CSV 新增 `FingerprintMode` 列，summary 与 `batch-start` 事件新增 `resumeFingerprint`，清单写入 `fingerprintMode`。旧清单（无 `sourceSha256`）在 `hash` 口径下判 `SKIPPED_STALE_EXISTING` / `MANIFEST_HAS_NO_SOURCE_SHA256`，不静默复用；暂不重压可先用 `-ResumeFingerprint metadata` 跑一轮，新产物才带哈希。
+- **图片**：续跑的时间戳比较原先用 `[string]` 的格式化结果去比 ISO 串，而 PowerShell 7.5 起 `ConvertFrom-Json` 会把 ISO 串转成 `DateTime`（7.0–7.4 不会）。后果是 7.5+ 上比较恒不成立、每次续跑都对全部源重算 SHA-256，且日志把"mtime 完全相同"写成"mtime 与 SHA-256 均不同"；7.0–7.4 上比较成立，报告描述的风险（同大小同 mtime 的内容变化被复用）真实存在。现在清单写 `source.lastWriteUtcTicks`（ISO 串仍保留给人和旧代码），读回时 `DateTime`/字符串两种形态都还原成 ticks；`-ResumeFingerprint hash`（默认）下大小与 mtime 相同也要比哈希，`metadata` 下保持"只在 mtime 变化时才哈希"。旧清单没有 ticks 时按 ISO 解析回退，不会被整体作废。stale 理由区分"只有 SHA-256 不同"与"mtime 与 SHA-256 均不同"。
+- **并发**：worker 子进程显式继承 `-ResumeFingerprint`，避免父子口径不一致。
+- **回归**：新增 `Test-Resume-Fingerprint.ps1`（10 项断言，真机 ffmpeg + libvips 8.18.8）：视频 hash 模式同大小同 mtime 篡改必须 stale、metadata 模式复用、旧清单必须重压、图片同场景 stale 且理由指名内容、图片旧清单无 ticks 仍复用。`Test-Media-Contract` 27/28（1 条既有 WARN，与本次无关）、`Test-Image-Regression` 35/35、`Test-Regression` 全部通过。
+
 ## 未发布 — 图片内容分类复核与基准脚本两处可用性修复（2026-12-01）
 
 - **内容分类实测（实拍 / UI 截图 / 噪点 / 半透明四类）**：`Benchmark-Image-Profile.ps1` 逐类跑 JPEG Q80/85/92、WebP Q82、PNG(photo vs graphics)。关键数字：UI 截图转 JPEG **体积反而涨 51–118%**（PSNR 却有 57–69 dB，说明不是画质问题是格式选错），同图 `graphics` PNG 无损 −66%、WebP Q82 只剩 5.7 KB；噪点类 JPEG Q85 只到 3.41 MB 且 PSNR 29.4 dB，PNG 只省 15%；半透明源 WebP −58%、PSNR 53 dB，JPEG 需底色且画质指标失效；实拍 Q80/Q85/Q92 = −64%/−57%/−16%，与首轮一致。**决定：不新增 profile、不做内容自动侦测**（自动判"截图还是照片"属隐性决策，判错就静默用错档），改为在 README 给"按内容选 Profile/格式"的指引表。完整表格与口径见 `docs/IMAGE-QUALITY-BENCHMARK.md` 新增的「内容分类复核」节。
