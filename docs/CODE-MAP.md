@@ -1,20 +1,20 @@
 ﻿# 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.11.0**（视频侧代码未变，行号同 V3.10.1），`Compress-Video.ps1` 共 1933 行。改代码后行号会漂移，定位时以函数名和注释标记为准，不要直接跳行。
+行号基准：**V3.15.0**，`Compress-Video.ps1` 共 2047 行、36 个函数。改代码后行号会漂移，定位时以函数名和注释标记为准，不要直接跳行。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
-§1–§9 全部描述**现有视频代码**。§10 是图片流水线的目标地图（计划项，相关文件尚不存在），实施规格在 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。
+§1–§9 描述**视频代码**，§10 是图片流水线代码地图（Phase 5 部分格式已交付，状态见 §10.1），实施规格在 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。
 
 ## 1. 仓库结构与调用关系
 
 ```
-Compress-Video.ps1        主脚本：一个文件 = 一条流水线（1933 行，唯一有编码逻辑的地方）
+Compress-Video.ps1        主脚本：一个文件 = 一条流水线（2047 行，唯一有视频编码逻辑的地方）
 Run-NightBatch.ps1        批次编排：读 night-batch.json（或三个 -XxxInput 参数）串行调用主脚本
 Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比速度/体积，不改归档产物
 Search-Logs.ps1           日志查询：读 JSONL 事件与 CSV，按状态/事件名/文件过滤
 profiles.json             参数参考（CRF/AQ/psy 的说明性副本，运行时以脚本内 $script:Profiles 为准；与两处脚本定义的一致性由 Test-Profile-Consistency.ps1 检查）
-Test-*.ps1                10 个集成/回归测试，见 §7
+Test-*.ps1                23 个集成/回归测试（视频 10、图片 10、契约 1、跨流水线稳定性 2），见 §7 与 §10.5
 docs/                     方案、代码地图与审查记录（PROJECT-PLAN / CODE-MAP / REVIEW-HISTORY）
 
 [图片流水线 —— 详细地图见 §10]
@@ -37,7 +37,7 @@ Benchmark-Profile ──► ffmpeg / ffprobe（独立，不写归档目录）
 Search-Logs       ──► 只读 _logs/
 Test-*            ──► 调 Compress-Video / Benchmark-Profile 或自建 FFmpeg 桩
 
-[计划]
+[图片流水线]
 Run-ImageBatch ─ ─► Compress-Image ─ ─► vips / vipsheader
                                       ├─► 输出：源格式或显式目标格式 + *.image-batch.json
                                       └─► _logs/：report-image-*.csv、events-image-*.jsonl、summary-image-*.json、vips-*.log
@@ -46,7 +46,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 
 ## 2. `Compress-Video.ps1` 分区表
 
-全文件当前 1933 行。下表**不写行号**：脚本每次改动都会整体移位（V3.14 之后加一个开关就漂了 20 行），用「起始锚点」列的原文去搜比记数字可靠；§3 的步骤号同理。
+全文件当前 2047 行、36 个函数。下表**不写行号**：脚本每次改动都会整体移位（V3.14 之后加一个开关就漂了 20 行），用「起始锚点」列的原文去搜比记数字可靠；§3 的步骤号同理。
 
 | 区块 | 起始锚点（搜这段原文） | 作用 |
 |---|---|---|
@@ -66,15 +66,15 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 | 分辨率几何 | `function Get-ResolutionClass` | `Get-ResolutionClass`、`Get-DisplayGeometry`（旋转/SAR/显示尺寸） |
 | 路径与文件枚举 | `function Convert-Fraction` | `Convert-Fraction`、`Is-UnderPath`、`Get-VideoNameInfo`、`Get-VideoFiles`、相对路径、`Get-OutputTarget`（输出路径唯一真源）、`Assert-NoOutputCollision`（批次级冲突预检）、大小 |
 | **`Invoke-One`** | `function Invoke-One` | 单文件全流程，见 §3 |
-| 批次主流程 | `$ffmpegVersion = (& $script:FFmpeg -version` | 输出根校验 → `ffmpeg -version` → `batch-start` → 取防休眠锁（`Enter-KeepAwake`）→ 扫描 → **碰撞预检**（`Assert-NoOutputCollision` 调用）→ `try { for 循环 → 分等级汇总 → 写 summary } finally { 未写 summary 时按 `aborted: true` 补写 }` → 退出码 → 返回 `kind="batch-summary"` 结果对象 |
+| 批次主流程 | `$ffmpegVersion = (& $script:FFmpeg -version` | 输出根校验 → `ffmpeg -version` → `batch-start` → 扫描（此时还不持休眠请求）→ **碰撞预检**（`Assert-NoOutputCollision` 调用）→ `try { 取防休眠锁（`Enter-KeepAwake`）→ for 循环 → 分等级汇总 → 写 summary } finally { `Exit-KeepAwake`（唯一恢复点，幂等）→ 未写 summary 时按 `aborted: true` 补写 }` → 退出码 → 返回 `kind="batch-summary"` 结果对象 |
 
 ## 3. `Invoke-One` 流水线（单文件 12 步）
 
 | 步 | 起始锚点（搜这段原文） | 做什么 | 失败/跳过出口 |
 |---|---|---|---|
-| 1 | `$sourceLastWriteUtcTicks = [long]$File.LastWriteTimeUtc.Ticks` | `Get-OutputTarget` 一次算齐 `dest` / `temp` / `manifestPath`（与碰撞预检同一个函数，不再有第二份命名规则），源指纹（大小 + mtime ticks） | 源在扫描后消失 → `FAILED` |
+| 1 | `$sourceLastWriteUtcTicks = [long]$File.LastWriteTimeUtc.Ticks` | `Get-OutputTarget` 一次算齐 `dest` / `temp` / `manifestPath`（与碰撞预检同一个函数，不再有第二份命名规则），源指纹（大小 + mtime ticks + SHA-256；`-ResumeFingerprint` 默认 `hash`） | 源在扫描后消失 → `FAILED` |
 | 2 | `$mutexName = "Global\FFmpegBatch_" + $destHash` | 取输出目录命名 mutex（创建失败退 `Local\`），读已有清单与结构 | 撞锁 → `SKIPPED_LOCKED` |
-| 3 | `if ((Test-Path -LiteralPath $dest) -and -not $Overwrite) {` | 既有输出四态判定；续跑几何优先读清单的 `sourceDisplayWidth/Height`，旧清单缺字段则 `Get-Probe` 重新算显示尺寸（`$resumeProbe`），`-VerifyExistingDecode` 可复核全解码 | `SKIPPED_EXISTS` / `SKIPPED_STALE_EXISTING` / `SKIPPED_INVALID_EXISTING` / `SKIPPED_UNTRACKED_EXISTING` |
+| 3 | `if ((Test-Path -LiteralPath $dest) -and -not $Overwrite) {` | 既有输出四态判定（`hash` 口径下清单缺 `sourceSha256` 判 `MANIFEST_HAS_NO_SOURCE_SHA256`、同长同 mtime 但内容变了判 `SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME`）；续跑几何优先读清单的 `sourceDisplayWidth/Height`，旧清单缺字段则 `Get-Probe` 重新算显示尺寸（`$resumeProbe`），`-VerifyExistingDecode` 可复核全解码 | `SKIPPED_EXISTS` / `SKIPPED_STALE_EXISTING` / `SKIPPED_INVALID_EXISTING` / `SKIPPED_UNTRACKED_EXISTING` |
 | 4 | `$probe = Get-Probe $File.FullName` | `Get-Probe`（受 `-ProbeTimeoutSeconds` 约束），取主视频流与格式时长 | 探测超时/读不了 → `FAILED`（事件 `probe-timeout`）；ffprobe 报不是媒体 → `SKIPPED_NOT_MEDIA` |
 | 5 | `$textSubtitleCodecs = @(` | 流分类：音频、文本字幕、位图字幕、附件、data；逐类记录丢弃原因 | 仅记录，不中断 |
 | 6 | `$looksHDR = $hasHdrTransfer -or $hasHdrSideData -or $isDolbyVision` | HDR / DV / BT.2020 门禁 | `SKIPPED_HDR` / `SKIPPED_AMBIGUOUS_BT2020` |
@@ -83,7 +83,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 | 9 | `$outputWidth = $displayWidth` | **分辨率决策**：`-MaxShortEdge` → `-MaxHeight` → 奇偶/SAR 归一；随后 `-SkipExistingHEVC` 判定；按显示尺寸算类别 | `SKIPPED_EXISTING_HEVC` |
 | 10 | `$ffArgs = New-Object System.Collections.Generic.List[string]` | 组装 `ffargs`（`-map` 视频/音频/字幕、metadata/chapters、色彩标签——`transferTagDropped` 时不加 `-color_trc`、x265/AMF 参数、faststart、progress）并编码到 `temp` | 非零退出 → `FAILED`（详见 ffmpeg-*.log） |
 | 11 | `$outProbe = Get-Probe $temp` | 三级校验：结构比对（分辨率/编码/Profile/位深/色彩/range/时长/音轨数/字幕数）→ 全解码（受 `-VerifyTimeoutSeconds` 约束） | `FAILED`，temp 删除或按 `-KeepFailedTemp` 保留 |
-| 12 | `$File.Length -ne [long]$sourceBytes` | 源未变校验 → 原子发布（`Replace`/`Move`）→ 写清单（`$manifest`，含几何与验证等级）→ 追加 CSV 行（`$script:Rows.Add`，含 `ValidationLevel`）→ 释放 mutex | 发布失败 → `FAILED` |
+| 12 | `$File.Length -ne [long]$sourceBytes` | 源未变校验（大小/mtime + 发布前重算 SHA-256）→ 原子发布（`Replace`/`Move`）→ 写清单（`$manifest`，含几何、验证等级与指纹）→ 追加 CSV 行（`$script:Rows.Add`，含 `ValidationLevel`）→ 释放 mutex | 发布失败 → `FAILED` |
 
 关键不变量：**`temp` 是唯一写入目标**，发布前任何异常都不会产生最终文件名；**源文件只读**，全程没有 `Remove-Item` 指向源。
 
@@ -91,13 +91,13 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 
 ### 4.1 清单 `*.mp4.ffmpeg-batch.json`（§3 步 12 的 `$manifest`）
 
-`kitVersion`（固定 `3.8`）、`source`、`sourceBytes`、`sourceLastWriteUtcTicks`、`profile`、`encoder`、`crf`、`preset`、`maxHeight`、`maxShortEdge`、`outputDurationSeconds`、`outputCodec`、`outputProfile`、`outputPixelFormat`、`outputAudioCount`、`outputSubtitleCount`、`x265Pools`、`x265FrameThreads`、`encoderParamHash`、`audioPolicyVersion`、`sourceWidth/Height`、**`sourceSar`、`sourceRotation`、`sourceDisplayWidth/Height`、`sourceResolutionClass`**、`outputWidth/Height`、`bitDepth`、`outputBytes`、`ffmpegVersion`、`completedAt`、**`validationVersion`（=1）、`structureVerified`、`fullDecodeVerified`、`fullDecodeVerifiedAt`、`decodeVerifySkipped`**。
+`kitVersion`（固定 `3.8`）、`source`、`sourceBytes`、`sourceLastWriteUtcTicks`、**`sourceSha256`、`fingerprintMode`**、`profile`、`encoder`、`crf`、`preset`、`maxHeight`、`maxShortEdge`、`outputDurationSeconds`、`outputCodec`、`outputProfile`、`outputPixelFormat`、`outputAudioCount`、`outputSubtitleCount`、`x265Pools`、`x265FrameThreads`、`encoderParamHash`、`audioPolicyVersion`、`sourceWidth/Height`、**`sourceSar`、`sourceRotation`、`sourceDisplayWidth/Height`、`sourceResolutionClass`**、`outputWidth/Height`、`bitDepth`、`outputBytes`、`ffmpegVersion`、`completedAt`、**`validationVersion`（=1）、`structureVerified`、`fullDecodeVerified`、`fullDecodeVerifiedAt`、`decodeVerifySkipped`**。
 
 续跑判定读的就是这份文件；新增字段必须给缺省值，否则旧输出会被判 `SKIPPED_STALE_EXISTING`。验证相关的五个键全部是可选的：旧清单缺 `fullDecodeVerified` 时判 `UNKNOWN`，**不得**当成"完整解码通过"。几何五字段缺失时重新探测源文件（§3 步 3 的 `$resumeProbe`），而不是拿 `sourceWidth/Height` 冒充显示尺寸。
 
 ### 4.2 CSV 列（`$script:Rows.Add`）
 
-`CompletedAt`、`Source`、`Output`、`Profile`、`Encoder`、`CRF`、`Preset`、**`RateControl`、`QualityTarget`、`QpI`、`QpP`**、`SourceCodec`、`SourcePixelFormat`、`BitDepth`、`ChromaSubsampling`、`Width/Height`、`DisplayWidth/Height`、`OutputWidth/Height`、`ResolutionClass`、`OutputResolutionClass`、`MaxHeight`、`MaxShortEdge`、`ScaleFilter`、`FPS`、`DurationSeconds`、`AudioTracks`、`TextSubtitleTracks`、`SourceReportedBitrateMbps`、`SourceBitrateBasis`、`SourceBytes`、`OutputBytes`、`SourceMB`、`OutputMB`、`OutputVideoBitrateMbps`、`OutputTotalBitrateMbps`、`ReductionPercent`、`CompressionRatio`、`LargerThanSource`、`FramesEncoded`、`EncodeFPS`、`RealTimeFactor`、`EncodeSeconds`、`TotalElapsedSeconds`、`ProjectedMinutesPerSourceHour`、`Status`、`SkipReason`、`Error`、**`ValidationLevel`**、`FFmpegLog`。
+`CompletedAt`、`Source`、`Output`、`Profile`、`Encoder`、`CRF`、`Preset`、**`RateControl`、`QualityTarget`、`QpI`、`QpP`**、`SourceCodec`、`SourcePixelFormat`、`BitDepth`、`ChromaSubsampling`、`Width/Height`、`DisplayWidth/Height`、`OutputWidth/Height`、`ResolutionClass`、`OutputResolutionClass`、`MaxHeight`、`MaxShortEdge`、`ScaleFilter`、`FPS`、`DurationSeconds`、`AudioTracks`、`TextSubtitleTracks`、`SourceReportedBitrateMbps`、`SourceBitrateBasis`、`SourceBytes`、`OutputBytes`、`SourceMB`、`OutputMB`、`OutputVideoBitrateMbps`、`OutputTotalBitrateMbps`、`ReductionPercent`、`CompressionRatio`、`LargerThanSource`、`FramesEncoded`、`EncodeFPS`、`RealTimeFactor`、`EncodeSeconds`、`TotalElapsedSeconds`、`ProjectedMinutesPerSourceHour`、`Status`、`SkipReason`、`Error`、**`ValidationLevel`、`FingerprintMode`**、`FFmpegLog`。
 
 `Output` 只在 `SUCCESS` / `SKIPPED_EXISTS` 时填值，其余为空。`ValidationLevel` 只有 `FULL_DECODE` / `STRUCTURE_ONLY` / `UNKNOWN` 三值，`SUCCESS` 行也可以是 `STRUCTURE_ONLY`（`-NoDecodeVerify`），别按 `Status` 推断验证强度。
 
@@ -105,7 +105,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 
 ### 4.3 summary JSON（`$summary`）
 
-批次级：`runId`、起止时间、`elapsedSeconds`、输入输出根、编码参数（含 `rateControl`、`qualityTarget`、`maxShortEdge`、`stallTimeoutSeconds`、`verifyTimeoutSeconds`、`probeTimeoutSeconds`）、`filesFound/success/failed/skipped`、字节汇总、**`verifiedFileCount`（清单与结构匹配数，不是"完整解码数"）**、`manifestMatchedFileCount`、`fullDecodeVerifiedFileCount`、`structureOnlyFileCount`、`unverifiedFileCount`、`validationBreakdown{fullDecode,structureOnly,unknown}`、`resolutionBreakdown`、`report/log/events` 三个产物路径。
+批次级：`runId`、起止时间、`elapsedSeconds`、输入输出根、编码参数（含 `rateControl`、`qualityTarget`、`maxShortEdge`、`stallTimeoutSeconds`、`verifyTimeoutSeconds`、`probeTimeoutSeconds`、`resumeFingerprint`）、`filesFound/success/failed/skipped`、字节汇总、**`verifiedFileCount`（清单与结构匹配数，不是"完整解码数"）**、`manifestMatchedFileCount`、`fullDecodeVerifiedFileCount`、`structureOnlyFileCount`、`unverifiedFileCount`、`validationBreakdown{fullDecode,structureOnly,unknown}`、`resolutionBreakdown`、`report/log/events` 三个产物路径。
 
 `fullDecodeVerifiedFileCount` 才是"这台机器真的把输出完整解码过一遍"的数量；`verifiedFileCount` 与它不相等是正常现象。
 
@@ -117,6 +117,8 @@ V3.10 新增/常用事件：`probe-timeout`（ffprobe 超时，本文件 `FAILED
 
 V3.15 新增：`keep-awake-on` / `keep-awake-off`（防休眠请求与恢复）、`keep-awake-failed`（系统拒绝，批次仍会跑但可能被空闲睡眠挂起）、`file-skip-not-media`（ffprobe 判定不是媒体，`SKIPPED_NOT_MEDIA`）、`file-aborted`（Ctrl+C 中断本文件）、`batch-aborted`（批次被中断，补写的 summary 带 `aborted: true`）、`swallowed-exception`（原先裸 `catch {}` 吞掉的清理异常，DEBUG 级，payload 带 `context` / `error`）、`plan-decision`（`-Plan` 干跑的单文件决策：输出尺寸、类别、缩放表达式、音轨/字幕数）。
 
+V3.15 续跑与稳定性追加：`file-skip-content-changed`（`hash` 口径判 stale 的 WARN，payload 带 `reason`）、`process-kill-timeout`（进程等待到上限后强杀，`context` 说明是哪一处等待）、`process-kill-unreaped`（强杀后 10 秒仍未退出，该文件按 `FAILED` 记账）、`mutex-abandoned-adopted`（图片侧接管被强杀实例留下的 abandoned 输出根互斥量）。
+
 ## 5. 状态与跳过原因
 
 | Status | SkipReason | 触发步骤（§3） | 含义 |
@@ -125,6 +127,8 @@ V3.15 新增：`keep-awake-on` / `keep-awake-off`（防休眠请求与恢复）�
 | `SKIPPED_EXISTS` | `SOURCE_AND_ENCODING_MANIFEST_MATCH`（加 `-VerifyExistingDecode` 时为 `SOURCE_MANIFEST_AND_FULL_DECODE_MATCH`） | 步 3 | 源指纹 + 参数 + 结构全一致，零成本复用 |
 | `SKIPPED_STALE_EXISTING` | `SOURCE_OR_ENCODING_SETTINGS_CHANGED` | 步 3 | 参数或源变了，需 `-Overwrite` |
 | `SKIPPED_STALE_EXISTING` | `OUTPUT_MANIFEST_VERSION_REQUIRES_REVALIDATION` | 步 3 | 清单版本需重新验证 |
+| `SKIPPED_STALE_EXISTING` | `MANIFEST_HAS_NO_SOURCE_SHA256` | 步 3 | V3.15：`hash` 口径下旧清单没有 `sourceSha256`，需 `-Overwrite`，或先跑一轮 `-ResumeFingerprint metadata` |
+| `SKIPPED_STALE_EXISTING` | `SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME` | 步 3 | V3.15：大小与 mtime 都没变但 SHA-256 变了，旧产物不可复用 |
 | `SKIPPED_INVALID_EXISTING` | `OUTPUT_STRUCTURE_DOES_NOT_MATCH_PROVENANCE_SIDECAR` | 步 3 | 文件与清单对不上 |
 | `SKIPPED_INVALID_EXISTING` | `EXISTING_OUTPUT_FULL_DECODE_FAILED` | 步 3 | 复核解码失败 |
 | `SKIPPED_INVALID_EXISTING` | `EXISTING_OUTPUT_DECODE_VERIFY_TIMEOUT` | 步 3 | V3.9：复核解码超时 |
@@ -170,6 +174,7 @@ V3.15 新增：`keep-awake-on` / `keep-awake-off`（防休眠请求与恢复）�
 | `-VerifyTimeoutSeconds` | `ValidateRange(0,86400)`，默认 0=关闭 | 既有复核、新输出全解码 | 否 | summary + 事件 |
 | `-VerifyExistingDecode` | switch | 既有输出复核段 | 否 | summary 字段 `verifyExistingDecode` |
 | `-Overwrite` / `-KeepFailedTemp` | switch | 四态判定 / 失败清理；**不绕过输出碰撞预检** | 否 | 否 |
+| `-ResumeFingerprint` | `ValidateSet(metadata, hash)`，默认 `hash` | 续跑源指纹口径：`hash` 比对 `sourceSha256`，`metadata` 退回只信大小+mtime | 是（`fingerprintMode`） | 是（CSV `FingerprintMode`、summary `resumeFingerprint`、`batch-start` 事件） |
 | `-Recursive` / `-NoProgress` / `-NoDecodeVerify` | switch | 扫描 / 进度 / 结构校验（`NoDecodeVerify` 决定清单的 `fullDecodeVerified`） | `NoDecodeVerify` 结果进清单 | 是（`ValidationLevel`） |
 | `-ExitWithCode` | switch | 末尾 `exit`；默认只写 `$global:FFmpegBatchExitCode` | 否 | 否 |
 
@@ -188,6 +193,8 @@ V3.15 新增：`keep-awake-on` / `keep-awake-off`（防休眠请求与恢复）�
 | `Test-Benchmark-Profile.ps1` | 基准脚本的旋转/SAR 几何、限高、样片长度、帧数统计、4:2:2 安全拒绝 | 改 `Benchmark-Profile.ps1` |
 | `Test-Probe-Timeout.ps1`（V3.10） | 编译一个永不返回的 `ffprobe` 桩，验证 `-ProbeTimeoutSeconds 3` 时每文件 `FAILED` + `probe-timeout`、无输出、无残留进程 | 改 `Get-Probe` / `Invoke-LoggedNative` |
 | `Test-Benchmark-Stall.ps1`（V3.10） | `ffmpeg` 桩只打一行进度后挂起，验证阈值校验、约 3 秒终止、`benchmark-stalled`、无 `bench-*.mp4` 残留、无残留进程 | 改 `Benchmark-Profile.ps1` 的进度读取 |
+| `Test-Resume-Fingerprint.ps1`（V3.15） | 视频：同大小同 mtime 翻转内容必须 `SKIPPED_STALE_EXISTING`、清单含 64 位 `sourceSha256`、`metadata` 口径复用并写 `FingerprintMode`、旧清单判 `MANIFEST_HAS_NO_SOURCE_SHA256`；图片：同场景 stale 且理由写明"只有 SHA-256 不同"、旧清单无 `lastWriteUtcTicks` 仍复用 | 改续跑判定 |
+| `Test-Stability-Bounds.ps1`（V3.15） | 视频空目录不留悬空休眠请求、正常批次 `keep-awake-on/off` 成对；图片空目录后同根批次不 `SKIPPED_LOCKED`、强杀后接管 abandoned 互斥量并记 `mutex-abandoned-adopted`；`-RequireCompleteFile` 放行有效 JPEG/PNG/WebP、拦下截断 JPEG/PNG；两脚本静态无无界 `WaitForExit()` | 改互斥量/休眠/进程等待/完整性门禁 |
 | `Test-Profile-Consistency.ps1`（V3.10.1） | AST 静态提取 `$script:Profiles`（主脚本）与 `$profiles`（Benchmark），与 `profiles.json` 比对集合/CRF/x265 参数/描述，并校验两处 `-Profile` ValidateSet；无需 FFmpeg，约 1 秒 | 改任一 profile 定义 |
 
 四条测试自己会造 FFmpeg 桩（`Test-Stall-Watchdog`、`Test-Verify-Timeout`、`Test-Probe-Timeout`、`Test-Benchmark-Stall`），需要 dotnet SDK；缺 SDK 时自动跳过并告警。
@@ -226,7 +233,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不抽公共模块、不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家。
 
-**实现状态（Phase 2 / Phase 3 / Phase 4 / 受限并发 / Phase 5 部分均已交付）**：`Compress-Image.ps1` 约 1996 行、40 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 28 项断言并把 10.4 的触点与并发限流变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（16 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（11 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（16 项）、`Test-Image-Benchmark.ps1`（14 项）均于 2026-12-01 交付，首轮全绿，合计 148 项。Phase 4 已交付：`Benchmark-Image-Profile.ps1`（矩阵跑真实流水线 + PSNR/SSIM + 峰值内存采样，输出 CSV/JSON/Markdown），首轮结果在 `docs/IMAGE-QUALITY-BENCHMARK.md`。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
+**实现状态（Phase 2 / Phase 3 / Phase 4 / 受限并发 / Phase 5 部分均已交付）**：`Compress-Image.ps1` 2109 行、43 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 28 项断言并把 10.4 的触点与并发限流变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（16 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（11 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（16 项）、`Test-Image-Benchmark.ps1`（14 项）均于 2026-12-01 交付，首轮全绿，合计 148 项。Phase 4 已交付：`Benchmark-Image-Profile.ps1`（矩阵跑真实流水线 + PSNR/SSIM + 峰值内存采样，输出 CSV/JSON/Markdown），首轮结果在 `docs/IMAGE-QUALITY-BENCHMARK.md`。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
 
 ### 10.1 `Compress-Image.ps1` 分区
 
@@ -241,9 +248,9 @@ V3.10 的两类改动可以作为另外两个模板：
 | 策略 | 已交付 | photo/graphics × 目标格式 × 缩放 × 元数据 × 背景色；不默认缩放/转格式/去元数据；特殊输入拒绝而非降级 |
 | 编码 | 已交付 | 单进程多段：autorot →（flatten）→（thumbnail 缩放）→ 保存到 `.partial`；中间文件同目录、失败必清 |
 | 校验 | 已交付 | 结构层：回读容器魔数、位深（同格式时）、尺寸、页数、alpha；完整层：`vips --vips-fatal avg` 整幅解码（发布前，`-NoDecodeVerify` 可跳）；续跑复用另有结构复核与可选的 `-VerifyExistingDecode` |
-| 续跑 | 已交付 | `Get-ResumeDecision` 五态：untracked / stale / invalid / exists / 继续处理；判定依据 = 清单 schemaVersion → 策略签名 → 源长度 + mtime +（必要时）SHA-256 → 产物结构 |
+| 续跑 | 已交付 | `Get-ResumeDecision` 五态：untracked / stale / invalid / exists / 继续处理；判定依据 = 清单 schemaVersion → 策略签名 → 源长度 + mtime ticks（清单写 `source.lastWriteUtcTicks`；旧清单回退解析 ISO 串）+ SHA-256（`-ResumeFingerprint hash` 默认、`metadata` 为弱口径）→ 产物结构 |
 | 发布与记账 | 已交付 | 完整解码通过后 `Move` 发布 → 写清单（`.tmp` → `Move`）→ 文本日志 + JSONL 事件 + CSV 行 + summary |
-| 并发 | 已交付（默认串行） | 两层含义分开看：① **互斥**——输出根级命名互斥量防"两个实例互相踩"，抢不到整批 `SKIPPED_LOCKED`；② **并发**——`-MaxWorkers N` 起 worker 子进程处理切片，默认 1 即原串行语义。父进程持锁、只做扫描/分片/合并/出报表；子进程不扫目录、不探测、不抢互斥量、每进程单线程 vips、优先级 `BelowNormal`；有效并发受 `min(8, 逻辑核-1)`、空闲内存 45%、候选张数三层约束，削减写 `workers-*` 事件 |
+| 并发 | 已交付（默认串行） | 两层含义分开看：① **互斥**——输出根级命名互斥量防"两个实例互相踩"，抢不到整批 `SKIPPED_LOCKED`，`ReleaseMutex` 在批次主体的 `finally` 里执行（空输入、`-WhatIf`、预检抛错都会释放），并接管 `AbandonedMutexException`；② **并发**——`-MaxWorkers N` 起 worker 子进程处理切片，默认 1 即原串行语义。父进程持锁、只做扫描/分片/合并/出报表；子进程不扫目录、不探测、不抢互斥量、每进程单线程 vips、优先级 `BelowNormal`；有效并发受 `min(8, 逻辑核-1)`、空闲内存 45%、候选张数三层约束，削减写 `workers-*` 事件 |
 
 ### 10.2 关键函数边界（实际函数名）
 
@@ -252,7 +259,7 @@ V3.10 的两类改动可以作为另外两个模板：
 - `Get-MagicFormat`：按文件头魔数判容器格式（JPEG/PNG/WebP/GIF/TIFF/HEIF 族），扩展名只做初筛。
 - `Get-MagicFormat`：按文件头魔数判容器（JPEG/PNG/GIF/BMP/TIFF/WebP/JXL/ISO-BMFF(HEIC·AVIF)/PDF/PSD），外加 SVG 文本嗅探与 TGA 尾部 `TRUEVISION-XFILE` 签名；认不出来返回 `UNKNOWN`，由调用方区分"损坏"与"不支持"。
 - `Test-PngHasAnimationControl`：自己扫 PNG 的 `acTL` 块——libvips 对 APNG 完全不可见，这是唯一能拦住"静默丢帧"的手段。
-- `Test-SourceFileComplete`：`-RequireCompleteFile` 的落地实现，只读文件尾部（最多 64 KB）判结束标记：JPEG `FF D9`、PNG `IEND`、WebP RIFF 声明长度与实际一致、GIF `0x3B`。存在原因：截断的 JPEG 会被 libvips 容错解码（补灰）并通过完整解码验证。默认不调用，保持历史行为。
+- `Test-SourceFileComplete`：`-RequireCompleteFile` 的落地实现，只读文件尾部（最多 64 KB）判结束标记：JPEG `FF D9`、PNG `IEND` 连同固定 CRC `AE 42 60 82`（八个字节，避免 IDAT 里恰好出现 `IEND` 四字节）、WebP RIFF 声明长度与实际一致。尾部读不动按 fail-closed 判不完整（V3.15 之前是 fail-open）；GIF 的 `0x3B` 分支在 V3.15 删除（GIF 在格式白名单之前就被拦下，从来执行不到）。存在原因：截断的 JPEG 会被 libvips 容错解码（补灰）并通过完整解码验证。默认不调用，保持历史行为。
 - `Get-ImageProbe`：一次 `vipsheader -a` 解析全字段（宽高/页数/orientation/bands/interpretation/BandFormat/ICC），`-a` 对 blob 只写"N bytes of binary data"。
 - `Get-AlphaFromHeader`：由 interpretation + bands 判 alpha（该版本无 `srgba`，4 band + srgb 即带 alpha）。
 - `Convert-EnumToken`：把 `((VipsBandFormat) VIPS_FORMAT_USHORT)` 归一成 `ushort`。
@@ -266,7 +273,7 @@ V3.10 的两类改动可以作为另外两个模板：
 - 并发新增件：`Get-EffectiveWorkerCount`（三层限流，返回真正生效的 worker 数，削减时写 `workers-cpu-capped`/`workers-memory-capped`）、`Invoke-ImageWorkerBatch`（写 `jobs-image-*.json` → 起 N 个 `pwsh -File` 子进程 → 收集 `worker-image-*-w<i>.json` → 按原顺序合并行，缺行补 `FAILED`）。内部参数 `-WorkerJobsFile`/`-WorkerIndex`/`-WorkerCount`/`-WorkerResultFile`/`-RunIdOverride`/`-WorkerParentPid` 只由父进程传，不供手工调用；`$script:WorkerMode` 与全局开关 `if (-not $script:WorkerMode)` 决定是否抢互斥量、是否写 CSV/summary。
 - `Write-Log`：文本日志 + JSONL 事件双写，事件名与视频侧同风格（`batch-start`/`file-success`/`file-skipped`/`file-skipped-exists`/`file-skipped-existing-state`/`file-skipped-locked`/`file-failed`/`file-skipped-not-smaller`/`file-output-larger-than-source`/`file-failed-alpha-background`/`batch-finish`）。
 
-清单字段（`<产物>.image-batch.json`，`schemaVersion=1`）：`imagePolicyVersion`、`policySignature`、`profile`、`policy{...}`、`source{fullPath,length,lastWriteTimeUtc,sha256}`、`output{fileName,length,width,height,format,bandFormat,hasAlpha,pages}`、`verification{structureVerified,fullDecodeVerified,fullDecodeVerifiedAt,decodeVerifySkipped}`、`tool{vipsVersion,vipsPath}`、`runId`、`createdAt`。**改动这里要同时改 `Get-ResumeDecision` 与 `Read-ImageManifest`，否则旧清单会被当成 untracked。**
+清单字段（`<产物>.image-batch.json`，`schemaVersion=1`）：`imagePolicyVersion`、`policySignature`、`profile`、`policy{...}`、`source{fullPath,length,lastWriteTimeUtc,lastWriteUtcTicks,sha256}`、顶层 `fingerprintMode`、`output{fileName,length,width,height,format,bandFormat,hasAlpha,pages}`、`verification{structureVerified,fullDecodeVerified,fullDecodeVerifiedAt,decodeVerifySkipped}`、`tool{vipsVersion,vipsPath}`、`runId`、`createdAt`。**改动这里要同时改 `Get-ResumeDecision` 与 `Read-ImageManifest`，否则旧清单会被当成 untracked。**
 
 ### 10.3 与视频的一致项 / 差异项（按 Phase 2 实际形态）
 
@@ -311,6 +318,8 @@ V3.10 的两类改动可以作为另外两个模板：
 | `Test-Image-Bmp.ps1` | 手写 1/8/24/32 位 BITMAPINFOHEADER：默认落 PNG 且统一 8 位 srgb、正负 `biHeight` 两种行序产出 SHA-256 相同、32 位 alpha 保留（4 band + `HasAlpha` + alpha 均值 159.5）、1 位调色板展开为 RGB、显式 `-TargetFormat JPEG` 受 alpha 底色规则约束、`.BMP` 大小写与 BMP 扩展名伪装 JPEG | 已交付（17 项，2026-12-01 全绿） |
 | `Test-Image-Heif-Avif.ps1` | AVIF 默认落 JPEG（含 `LargerThanSource` 如实记录与 `file-output-larger-than-source` WARN 事件）、带 alpha 不给底色时逐文件 `FAILED` 且 0 产物、给白底转 JPEG、显式 PNG 保 4 band alpha、`ftyp heic/heif` 容器保持 `SKIPPED_UNSUPPORTED_FORMAT`、PNG 内容伪装 `.avif` | 已交付（16 项，2026-12-01 全绿） |
 | `Test-Image-Benchmark.ps1` | 基准脚本冒烟：三份报告落地、CSV 行数=格数、必需列齐全、压缩率与字节数自洽（±0.02）、每格文件数、JSON 汇总字段、Markdown 表头与变体行、FFmpeg 缺失时降级 SKIP、`-NoQualityMetric` 全 SKIP 且不写画质值、`run-*` 默认清理而报告保留 | 已交付（14 项，2026-12-01 全绿） |
+| `Test-Resume-Fingerprint.ps1` | 视频与图片两侧的续跑指纹口径（同长同 mtime 篡改、`metadata` 弱口径、旧清单兼容） | 已交付（10 项，2026-12-03 全绿） |
+| `Test-Stability-Bounds.ps1` | 空输入不悬空、强杀接管互斥量、完整性门禁 fail-closed、静态无界等待检查（跨两条流水线） | 已交付（12 项，2026-12-03 全绿） |
 | `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（28 项，当前 27 PASS / 1 WARN） |
 
 ### 10.6 实现顺序与红线
@@ -328,7 +337,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 ### 10.7 手工验证矩阵（Phase 1 + Phase 2）
 
-`Compress-Image.ps1` 尚无自动化回归脚本，以下矩阵是 2026-12-01 在 Windows + pwsh 7.6.4 + libvips 8.18.8 上逐项实跑的结果，改代码后照这张表重跑：
+图片侧自动化回归现已覆盖本表绝大部分场景（见 §10.5）；下表是 2026-12-01 在 Windows + pwsh 7.6.4 + libvips 8.18.8 上逐项实跑的手工基线，改代码后仍用于人工抽查：
 
 | 场景 | 样本 | 期望 / 实测 |
 |---|---|---|

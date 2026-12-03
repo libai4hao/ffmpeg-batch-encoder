@@ -1,8 +1,8 @@
-# 项目方案 — ffmpeg-batch-encoder
+﻿# 项目方案 — ffmpeg-batch-encoder
 
 本文是这套工具的**设计说明**：为什么这样切分、每条策略守什么底线、下一步往哪走。使用方式、参数、示例见根目录 `README.md`；分辨率数字见 `Resolution-Guide.md`；代码结构见 `docs/CODE-MAP.md`。
 
-当前代码版本 V3.11.0，配套 FFmpeg 2026-11-11 实测。**图片压缩子系统已交付到 Phase 3 + 受限并发**：`Compress-Image.ps1` 支持静态图批量压缩、清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers` 默认 1（串行）可按需并发；实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`，本文 §10 只写架构约束。
+当前代码版本 V3.15.0，配套 FFmpeg 2026-11-11 与 libvips 8.18.8 实测。**图片压缩子系统已交付到 Phase 5 的 TIFF/BMP/AVIF 输入 + 基准脚本 + 受限并发**：`Compress-Image.ps1` 支持静态图批量压缩、清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers` 默认 1（串行）可按需并发；`Benchmark-Image-Profile.ps1` 用真实流水线跑质量/体积/内存矩阵；实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`，本文 §10 只写架构约束。
 
 ## 1. 目标与边界
 
@@ -24,7 +24,7 @@
 这套工具的使用频率是"每季度一次、跑一晚上"，不是常驻服务。因此：
 
 - 全部编排放在 `Compress-Video.ps1` 一个文件里，函数按阶段排列，读一遍就能跟完整条流水线；没有模块拆分、没有插件机制、没有配置中心。
-- 图片不挤进这条链路。视频主脚本已经 1595 行，图片的格式策略、元数据、像素管线、验证方式与视频全不同；往同一文件里加分支，等于同时抬高两边的审查与回归成本。图片单独一个 `Compress-Image.ps1`，只在"日志/清单/续跑/发布"这些**约定**上与视频对齐。
+- 图片不挤进这条链路。视频主脚本已经 2047 行，图片的格式策略、元数据、像素管线、验证方式与视频全不同；往同一文件里加分支，等于同时抬高两边的审查与回归成本。图片单独一个 `Compress-Image.ps1`，只在"日志/清单/续跑/发布"这些**约定**上与视频对齐。
 - 变更围绕"一个文件从源到归档"的顺序展开：探测 → 门禁 → 分辨率决策 → 组装 FFmpeg 参数 → 编码 → 校验 → 发布 → 记账。新增策略只在这条链上找落点。
 - 旁路脚本各自独立：批量任务编排（`Run-NightBatch.ps1`）、编码器基准（`Benchmark-Profile.ps1`）、日志查询（`Search-Logs.ps1`）、回归与集成测试（`Test-*.ps1`）。它们都调用主脚本或只读日志，不反向依赖。
 - 唯一的外部契约是三个产物：CSV 报表、JSONL 事件流、sidecar 清单。任何外部消费方只看这三样，主脚本内部可以自由重构。
@@ -61,11 +61,11 @@ MP4 + `+faststart`（网络盘/移动端播放在意首帧），`-map_metadata 0
 
 ### 3.5 发布：先验证，再原子替换
 
-输出写在 `*.partial.mp4`，全部校验通过后才 `Replace/Move` 到最终名。发布前校验源文件仍在原样（大小 + mtime），防止"编码期间源被移动/改写"导致账实不符。源文件从不删除、从不改写。
+输出写在 `*.partial.mp4`，全部校验通过后才 `Replace/Move` 到最终名。发布前校验源文件仍在原样（大小 + mtime + SHA-256），防止"编码期间源被移动/改写"导致账实不符。源文件从不删除、从不改写。
 
 ### 3.6 续跑与记账
 
-每个输出旁边一份 `<输出名>.mp4.ffmpeg-batch.json` 清单，记录源指纹（大小 + mtime ticks）、编码参数哈希、输出结构、FFmpeg 版本、完成时间。重跑时按四态判定：`SKIPPED_EXISTS`（完全一致，零成本跳过）/ `SKIPPED_STALE_EXISTING`（参数或源变了）/ `SKIPPED_INVALID_EXISTING`（结构或解码不过）/ `SKIPPED_UNTRACKED_EXISTING`（有文件无清单，不认领）。
+每个输出旁边一份 `<输出名>.mp4.ffmpeg-batch.json` 清单，记录源指纹（大小 + mtime ticks + SHA-256）、编码参数哈希、输出结构、FFmpeg 版本、完成时间。指纹口径由 `-ResumeFingerprint` 决定（V3.15 起默认 `hash`，`metadata` 是"只信大小+mtime"的弱口径）：复制、同步、备份还原都可能让源"字节数相同、mtime 也被写回原值"，只有内容哈希能识别这类替换。重跑时按四态判定：`SKIPPED_EXISTS`（完全一致，零成本跳过）/ `SKIPPED_STALE_EXISTING`（参数或源变了）/ `SKIPPED_INVALID_EXISTING`（结构或解码不过）/ `SKIPPED_UNTRACKED_EXISTING`（有文件无清单，不认领）。
 
 `kitVersion` 保持 `3.8` 不随包版本走：已有已验证输出在升级后仍应免检复用；只有真正影响输出的字段变化才让它失效（V3.9 的 `maxShortEdge` 缺省按 0 读，即为此设计）。
 
@@ -94,7 +94,7 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 ## 5. 非功能约束
 
 - **只支持 PowerShell 7**：5.1 在 `Stop` 下会把原生命令 stderr 变成终止性异常（已实测），所有脚本加 `#Requires -Version 7.0`；`.ps1` 统一 UTF-8 带 BOM，语法保持 5.1 可解析，便于排查。
-- **输出根互斥 + 可选受限并发**：同机并发跑同一输出目录会互相踩清单，用命名 mutex 挡住，撞锁记 `SKIPPED_LOCKED`。图片侧可显式 `-MaxWorkers N` 起 worker 子进程并发，父进程持锁、有效并发受 CPU/内存/文件数三层上限约束；视频侧仍串行。
+- **输出根互斥 + 可选受限并发**：同机并发跑同一输出目录会互相踩清单，用命名 mutex 挡住，撞锁记 `SKIPPED_LOCKED`；互斥量在批次主体的 `finally` 里释放（空输入、`-WhatIf`、预检抛错都会走到），上一个实例被强杀留下的 abandoned 状态由下一个实例接管（`mutex-abandoned-adopted`），不会让输出根永久锁死。图片侧可显式 `-MaxWorkers N` 起 worker 子进程并发，父进程持锁、有效并发受 CPU/内存/文件数三层上限约束；视频侧仍串行。
 - **低负载优先**：x265 `pools`/`frame-threads` 可调，默认 8/2；输出盘要求至少等于源大小的剩余空间（CRF 可能比源大，`+faststart` 还要重写一次）。
 - **路径安全**：全程 `-LiteralPath`，中文、空格、`[]`、全角标点都走集成测试覆盖。
 
@@ -113,17 +113,21 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 | V3.9.0 | 归档口径修正 | `-MaxShortEdge` 竖屏预算、HEVC 跳过顺序、解码验证超时 |
 | V3.10.0 | 归档完整性收口 | 输出路径碰撞预检、清单验证等级、续跑显示几何、探测超时、Benchmark 看门狗 |
 | V3.10.1 | 报表口径与一致性 | AMF 质量目标分列（`RateControl`/`QualityTarget`/`QpI`/`QpP`）、Profile 三处一致性测试 |
-| **V3.11.0** | **图片子系统落地** | 独立 `Compress-Image.ps1`（清单/五态续跑/完整解码验证/报表）、`Search-Logs -MediaType`、28 项静态契约、默认串行的 `-MaxWorkers` 受限并发 |
+| V3.11.0 | 图片子系统落地 | 独立 `Compress-Image.ps1`（清单/五态续跑/完整解码验证/报表）、`Search-Logs -MediaType`、28 项静态契约、默认串行的 `-MaxWorkers` 受限并发 |
+| V3.12.0 | 图片归档完整性 | `-RequireCompleteFile`、TIFF 输入（含灰度/CMYK/16-bit）、三个专项回归脚本 |
+| V3.13.0 | 图片格式扩展 | BMP 与 AVIF 输入、派生目标格式的 alpha 门禁、HEIC 明确拒绝、回归扩到 8 个脚本 |
+| V3.14.0 | 图片质量基准 | `Benchmark-Image-Profile.ps1`（PSNR/SSIM/峰值内存）、`Test-Image-Benchmark.ps1`、`docs/IMAGE-QUALITY-BENCHMARK.md` |
+| **V3.15.0** | **续跑源指纹与稳定性边界** | 默认 `-ResumeFingerprint hash`（视频清单补 `sourceSha256`、图片改按 ticks 比较时间戳）、异常出口统一回收（休眠请求/输出根互斥量/有界进程等待）、完整性门禁 fail-closed、`Test-Resume-Fingerprint.ps1` + `Test-Stability-Bounds.ps1` |
 
 更早的版本见 `CHANGELOG.md`；每个版本的验收都要求：`Test-Regression.ps1` 全过 + 相关单项测试 + 至少一次真实素材端到端（含中断续跑）。
 
-**V3.11.0 交付**：图片压缩子系统（`Compress-Image.ps1` 起始的独立流水线）。方案于 2026-11-30 定稿并在 V3.10.1 基线上复核，Phase 0 引擎验证、Phase 1 核心流水线、Phase 2 清单与续跑、Phase 3 检索扩展与契约校验均已完成（2026-12-01），实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §13。首版范围是静态 JPEG/PNG/WebP，不改变任何视频行为，不加公共模块。并发默认关闭（`-MaxWorkers 1`），显式开启后受 CPU/内存/文件数三层限流；仍未交付的是基准脚本、格式扩展与 5 个自动化回归脚本。
+**V3.11.0 交付**：图片压缩子系统（`Compress-Image.ps1` 起始的独立流水线）。方案于 2026-11-30 定稿并在 V3.10.1 基线上复核，Phase 0 引擎验证、Phase 1 核心流水线、Phase 2 清单与续跑、Phase 3 检索扩展与契约校验均已完成（2026-12-01），实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §13。首版范围是静态 JPEG/PNG/WebP，不改变任何视频行为，不加公共模块。并发默认关闭（`-MaxWorkers 1`），显式开启后受 CPU/内存/文件数三层限流。当时未交付的基准脚本、格式扩展与自动化回归脚本已由 V3.12.0–V3.14.0 补齐（见上表），V3.15.0 再补上续跑指纹与稳定性边界。
 
 ## 7. 路线图（按价值排序，未排期）
 
 1. **VMAF/SSIM 旁路脚本**：抽样算质量分，回答"CRF 20 与 22 差多少"，不回写主流程。（V3.9 方案里的 3.4，未实施）
 2. ~~**图片子系统的 Phase 0（libvips 能力验证）**~~：**已完成（2026-11-30）**。8.18.8 上 28 项契约全部实测，产物是 `Test-Image-Environment.ps1` 与 `docs/IMAGE-FORMAT-POLICY.md`。
-   - ~~**Phase 1（核心流水线）**~~：**已完成（2026-12-01）**。产物是 `Compress-Image.ps1` + `image-profiles.json`，支持单图/单目录/多目录/递归、photo/graphics 两档、JPEG/PNG/WebP 互转、autorot、长边缩放、alpha 摆平、编码前碰撞预检、`-WhatIf` 与单文件超时。下一步是 Phase 2（清单 + 五态续跑 + CSV/summary + 完整解码验证）。
+   - ~~**Phase 1（核心流水线）**~~：**已完成（2026-12-01）**。产物是 `Compress-Image.ps1` + `image-profiles.json`，支持单图/单目录/多目录/递归、photo/graphics 两档、JPEG/PNG/WebP 互转、autorot、长边缩放、alpha 摆平、编码前碰撞预检、`-WhatIf` 与单文件超时。Phase 2–5 的后续部分（清单与续跑、日志与 `Search-Logs`、基准、格式扩展）均已交付，见 §6 里程碑表。
 3. **HDR 只读标注**：不改画面，只在 CSV/manifest 标出 HDR 类型与峰值亮度，便于后续人工挑选工具链。
 4. **AMF 质量对齐**：CQP 与 x265 CRF 目前不可比，需要固定片源做质量-码率曲线（报表字段已在 V3.10.1 分列，缺的是曲线本身）。
 
@@ -162,7 +166,7 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 ## 10. 图片扩展的架构约束（Phase 2/3 已落地）
 
 1. **独立入口**：图片处理只放在新增的 `Compress-Image.ps1`，不得把 JPEG/PNG/WebP 的参数与元数据判断塞进视频 `Invoke-One`。✅ 已遵守。
-2. **不抽公共模块**：首版不新增 `.psm1`；两边的行为一致性由 `Test-Media-Contract.ps1` 静态比对（同 `Test-Profile-Consistency.ps1` 的思路），而不是共享代码。✅ 已遵守（`Test-Media-Contract.ps1` 已交付，21 项）。
+2. **不抽公共模块**：首版不新增 `.psm1`；两边的行为一致性由 `Test-Media-Contract.ps1` 静态比对（同 `Test-Profile-Consistency.ps1` 的思路），而不是共享代码。✅ 已遵守（`Test-Media-Contract.ps1` 已交付，28 项）。
 3. **引擎锁定**：libvips 8.18.8 Windows x64 的 `x64-all` 构建。版本、loader 能力、`vipsheader` 是否存在必须由 `Test-Image-Environment.ps1` 实测，不信文档、不自动下载。✅ 已遵守（不自动下载，缺失即失败）。
 4. **格式保守**：首版只支持静态 JPEG/PNG/WebP；GIF/APNG/动画 WebP/多页 TIFF 显式跳过，绝不只取第一帧。✅ 已遵守（APNG 靠自扫 `acTL`）。
 5. **默认不改像素语义**：保留源格式、原始尺寸、ICC 与 EXIF；转格式、缩放、清元数据都要显式参数。透明图转 JPEG 必须显式给背景色，且由 `flatten` 实现（`jpegsave` 会静默丢 alpha）。✅ 已遵守（`-AlphaBackground` 未给则启动即报错）。
@@ -170,4 +174,4 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 7. **日志外形一致、内容分家**：`batch-image-*` / `events-image-*` / `report-image-*` / `summary-image-*` / `vips-*`；`Search-Logs` 用 `-MediaType` 同时容得下两类报告（图片 CSV 与视频 CSV 列模板分开）。✅ 已遵守。
 8. **资源口径**：默认文件级串行；并发必须显式 `-MaxWorkers N`，且每 worker 单 libvips 线程、优先级 BelowNormal、有效并发受 `min(8, 逻辑核-1)` 与空闲内存 45% 限制（Phase 0 实测单图 1 vs 8 线程无收益）；不启用 GPU，不与视频夜间批次共用输出根。✅ 已遵守。
 9. **先验证再实现**：Phase 0（方向、ICC、Alpha、页数、全解码）不通过，不写主脚本；细节以 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` 为准。✅ 已遵守。
-10. **不提前宣布支持**：只写已交付的能力。当前对外口径是"静态图批量压缩可用，清单/五态续跑/完整解码验证/报表与受限并发（默认串行）已交付；基准、格式扩展与自动化回归未交付"，`SKIPPED_EXISTS` 只在清单、源指纹、策略签名、产物结构全部对得上时才出现。✅ 已遵守。
+10. **不提前宣布支持**：只写已交付的能力。当前对外口径是"静态图批量压缩可用，清单/五态续跑/完整解码验证/报表、受限并发（默认串行）、基准脚本、TIFF/BMP/AVIF 输入与自动化回归均已交付；JXL 与 RAW 仍不支持"，`SKIPPED_EXISTS` 只在清单、源指纹、策略签名、产物结构全部对得上时才出现。✅ 已遵守。

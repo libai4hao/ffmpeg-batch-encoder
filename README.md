@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.14.0
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.15.0
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -674,8 +674,12 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.14.0）
+## 已知限制（V3.15.0）
 
+- **续跑默认读全量内容**：`-ResumeFingerprint hash`（默认）下每次续跑都会完整读一遍候选源算 SHA-256，本地盘是秒级（4 GB ≈ 3 秒，编码本身是分钟到小时级），但慢速网络盘上这一读会成为主要开销，那时可改 `-ResumeFingerprint metadata` 接受弱指纹（只信大小+mtime，遇到"同大小同 mtime 不同内容"会误复用）。
+- **旧视频清单需要一次性迁移**：V3.14.0 及更早的清单没有 `sourceSha256`，在 `hash` 口径下判 `SKIPPED_STALE_EXISTING` / `MANIFEST_HAS_NO_SOURCE_SHA256`。想重压就直接 `-Overwrite`；只想补指纹就先跑一轮 `-ResumeFingerprint metadata`，新产出的清单才带哈希。图片侧清单保持 `schemaVersion=1`、旧清单缺 `lastWriteUtcTicks` 时回退解析 ISO 串，既有图片产物无需重压。
+- **完整性门禁仍有覆盖盲区**：`-RequireCompleteFile` 只认 JPEG/PNG/WebP 的尾部结束标记，TIFF/BMP/AVIF 没有统一样式的结束标记，截断与否仍只能靠解码验证兜底；而且该开关默认关闭。
+- **进程"收不回来"按失败处理而不是重试**：所有进程等待都有上限（超时强杀、10 秒收敛），但若操作系统拒绝回收（不可中断状态），该文件按 `FAILED` 记账（事件 `process-kill-unreaped`），不会自动重试。
 - **Windows PowerShell 5.1 不支持**：已实测 `2>`/`2>>` 在 `Stop` 下会把 FFmpeg/FFprobe 的 stderr 变成终止性异常并留下空日志，因此所有核心脚本加 `#Requires -Version 7.0`。如确实需要 5.1，必须先把所有原生命令改成 `ProcessStartInfo` 捕获（见 `docs/REVIEW-HISTORY.md` 的 V3.8.3 一节）。
 - **三段超时各管一段，互不替代**：`-StallTimeoutSeconds`（默认 600）只覆盖编码阶段的 stdout 静默；`-VerifyTimeoutSeconds`（V3.9，默认 0=关闭）覆盖新输出发布前的完整解码，超时按 `FAILED` 记事件 `decode-verify-timeout` 且不提交输出；`-ProbeTimeoutSeconds`（V3.10，默认 120）覆盖 ffprobe 探测，超时记 `probe-timeout` 并继续后续文件。`+faststart` 重写大文件期间的静默仍需靠 `-StallTimeoutSeconds` 覆盖。
 - **验证等级不等于“所有输出都完整解码过”**：`-NoDecodeVerify` 产生的输出、以及 V3.9 及更旧清单没有验证字段的输出，只有结构验证。报表用 CSV 的 `ValidationLevel` 与 summary 的 `unverifiedFileCount` 明确标出，需要补齐时加 `-VerifyExistingDecode` 复核。
@@ -689,7 +693,7 @@ D:\Encoded\Movies\
 - **AVIF 转 JPEG 有代际损失**：AVIF 源是有损的，默认落 JPEG 会再编码一次（photo Q85），像素不是原样保留；要无损请显式 `-TargetFormat PNG`，代价是体积成倍上涨（实测 95 KB → 387 KB）。
 - **HEIC 在本构建完全不可读**：头能读、像素读不出（缺 `libde265` HEVC 解码插件），HEIC 仍按 `SKIPPED_UNSUPPORTED_FORMAT` 拒绝而不是尝试后失败；换构建或先转码才能处理。
 - **图片侧截断源默认被容错解码**：截断的 JPEG/PNG 在 libvips 里可能"能解"，产物会通过完整解码验证并正常发布；要拦这类源请加 `-RequireCompleteFile`（见 §9）。这不是解码器的缺陷，而是容错策略，默认关掉是为了不改变既有归档行为。
-- **图片子系统已到 Phase 4（并发可选、默认串行）**：`Compress-Image.ps1` 有清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers N` 可起 worker 子进程并发，默认 1 仍严格串行，有效并发被 CPU/内存/文件数三层上限约束（见 §9）。`Benchmark-Image-Profile.ps1` 把"换参数值不值"固化成一条命令，但结论只对测过的素材成立（见下一条）。图片侧 TIFF/BMP/AVIF 只作为源支持（TIFF、BMP 默认落 PNG，TIFF 多页整份跳过；AVIF 默认落 JPEG），HEIC 因构建缺 `libde265` 读不出像素、JXL/PDF/PSD/SVG/TGA/RAW 输入仍不支持。BMP 读入依赖构建里的 ImageMagick 委托（`magickload`）。清单里记了源与 libvips 的绝对路径（运行期需要），跨机器拷归档目录时这些字段只记录、不参与续跑判定。并发状态下 worker 被强杀会留下该片的 `.partial`/`.tmp` 临时文件（不会发布、也不会写清单），下次续跑按 `SKIPPED_UNTRACKED_EXISTING` 或重压处理。
+- **图片子系统已到 Phase 5（TIFF/BMP/AVIF 输入，并发可选、默认串行）**：`Compress-Image.ps1` 有清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers N` 可起 worker 子进程并发，默认 1 仍严格串行，有效并发被 CPU/内存/文件数三层上限约束（见 §9）。`Benchmark-Image-Profile.ps1` 把"换参数值不值"固化成一条命令，但结论只对测过的素材成立（见下一条）。图片侧 TIFF/BMP/AVIF 只作为源支持（TIFF、BMP 默认落 PNG，TIFF 多页整份跳过；AVIF 默认落 JPEG），HEIC 因构建缺 `libde265` 读不出像素、JXL/PDF/PSD/SVG/TGA/RAW 输入仍不支持。BMP 读入依赖构建里的 ImageMagick 委托（`magickload`）。清单里记了源与 libvips 的绝对路径（运行期需要），跨机器拷归档目录时这些字段只记录、不参与续跑判定。并发状态下 worker 被强杀会留下该片的 `.partial`/`.tmp` 临时文件（不会发布、也不会写清单），下次续跑按 `SKIPPED_UNTRACKED_EXISTING` 或重压处理。
 - **按内容选档，不要一套参数吃所有素材**：`docs/IMAGE-QUALITY-BENCHMARK.md` 里有首轮 3 张 16MP 照片的曲线，也有 2026-12-01 补跑的"实拍 / 截图 / 噪点 / 半透明"四类矩阵。实测最直接的结论是格式比质量更关键：
 
   | 内容 | 建议 | 实测依据 |

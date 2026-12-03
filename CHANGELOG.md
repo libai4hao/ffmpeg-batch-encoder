@@ -1,19 +1,17 @@
 ﻿# Changelog
 
-## 未发布 — 异常出口的资源回收：休眠请求、输出根互斥量、进程等待（2026-12-03）
+## V3.15.0 — 续跑源指纹与稳定性边界（2026-12-03）
 
 - **进程等待有界**：新增 `Wait-ProcessExitBounded`（等待超时 → 强杀进程树 → 10 秒收敛窗口 → 记 `process-kill-timeout` / `process-kill-unreaped` 并返回失败）。视频侧 3 处、图片侧 3 处裸 `WaitForExit()` 全部收口，只保留 `TimeoutSeconds = 0`（调用方显式不限时）分支的无上限等待；`Invoke-LoggedNative` / `Invoke-VipsNative` / `Invoke-VipsHeader` 在强杀后仍收不回来时直接抛错交给调用方，而不是去读一个会抛异常的 `ExitCode`。图片并发批次等待 worker 也加了由"单文件超时 × 候选数"推出的上限。
 - **视频防休眠**：`Enter-KeepAwake` 移进 `try`、恢复只在 `finally` 调一次（`Exit-KeepAwake` 幂等，删掉异常分支与正常分支里两处散落调用）。空输入时不再发出请求（on/off 都是 0，不留悬空状态），碰撞预检抛错、Ctrl+C、终止性错误都会走到恢复。
 - **图片输出根互斥量**：`ReleaseMutex` 从批次末尾挪进 `finally`，覆盖空输入 `return`、`-WhatIf`、预检/探测抛错、worker 的 `exit 0`；并接管 `AbandonedMutexException`（上一个实例被强杀时 `WaitOne` 抛异常但所有权已转移），记 `mutex-abandoned-adopted` 后按正常批次继续，不再让整个输出根长期 `SKIPPED_LOCKED`。
 - **完整性门禁 fail-closed**：`-RequireCompleteFile` 下源文件尾部读不动（权限、坏扇区、共享掉线）改判 `FAILED`，不再静默放行；PNG 从"尾部含 ASCII IEND"改为"IEND 连同固定 CRC `AE 42 60 82`"八字节匹配（IDAT 压缩流里出现 `IEND` 四字节不会再误判）；删除不可达的 GIF `0x3B` 分支（GIF 在格式白名单之前就被 `SKIPPED_UNSUPPORTED_FORMAT` 拦下）；TIFF/BMP/AVIF 无统一尾部标记，明确为已知边界。
-- **回归**：新增 `Test-Stability-Bounds.ps1`（12 项：空目录不悬空、正常批次成对、同根续跑不 LOCKED、强杀后接管、有效源放行 / 截断源拦截、两脚本静态无界等待检查），全部通过；`Test-Media-Contract` 27/28（1 条既有 WARN）、`Test-Resume-Fingerprint` 10/10、`Test-Regression`、`Test-Image-Regression` 35/35 仍全绿。
+- **回归（稳定性）**：新增 `Test-Stability-Bounds.ps1`（12 项：空目录不悬空、正常批次成对、同根续跑不 LOCKED、强杀后接管、有效源放行 / 截断源拦截、两脚本静态无界等待检查），全部通过；`Test-Media-Contract` 27/28（1 条既有 WARN）、`Test-Resume-Fingerprint` 10/10、`Test-Regression`、`Test-Image-Regression` 35/35 仍全绿。
 
-## 未发布 — 续跑源指纹：视频侧补 SHA-256，图片侧修掉版本相关的时间戳比较（2026-12-03）
-
-- **视频**：清单新增 `sourceSha256`（4 MB 分块流式读取），续跑新增 `-ResumeFingerprint hash|metadata`（默认 `hash`）。此前只比文件名/字节数/mtime，源被复制、同步或备份还原成"同大小、同 mtime、不同内容"时会被判 `SKIPPED_EXISTS` 并复用旧产物；实机复现：翻转源 MP4 的内容字节、保持 175448 字节并还原 mtime，改前 `SKIPPED_EXISTS`，改后 `SKIPPED_STALE_EXISTING`。`Publish-Output` 发布前增加内容哈希复核，压到一半被同大小同 mtime 换掉也会拒绝发布。CSV 新增 `FingerprintMode` 列，summary 与 `batch-start` 事件新增 `resumeFingerprint`，清单写入 `fingerprintMode`。旧清单（无 `sourceSha256`）在 `hash` 口径下判 `SKIPPED_STALE_EXISTING` / `MANIFEST_HAS_NO_SOURCE_SHA256`，不静默复用；暂不重压可先用 `-ResumeFingerprint metadata` 跑一轮，新产物才带哈希。
-- **图片**：续跑的时间戳比较原先用 `[string]` 的格式化结果去比 ISO 串，而 PowerShell 7.5 起 `ConvertFrom-Json` 会把 ISO 串转成 `DateTime`（7.0–7.4 不会）。后果是 7.5+ 上比较恒不成立、每次续跑都对全部源重算 SHA-256，且日志把"mtime 完全相同"写成"mtime 与 SHA-256 均不同"；7.0–7.4 上比较成立，报告描述的风险（同大小同 mtime 的内容变化被复用）真实存在。现在清单写 `source.lastWriteUtcTicks`（ISO 串仍保留给人和旧代码），读回时 `DateTime`/字符串两种形态都还原成 ticks；`-ResumeFingerprint hash`（默认）下大小与 mtime 相同也要比哈希，`metadata` 下保持"只在 mtime 变化时才哈希"。旧清单没有 ticks 时按 ISO 解析回退，不会被整体作废。stale 理由区分"只有 SHA-256 不同"与"mtime 与 SHA-256 均不同"。
-- **并发**：worker 子进程显式继承 `-ResumeFingerprint`，避免父子口径不一致。
-- **回归**：新增 `Test-Resume-Fingerprint.ps1`（10 项断言，真机 ffmpeg + libvips 8.18.8）：视频 hash 模式同大小同 mtime 篡改必须 stale、metadata 模式复用、旧清单必须重压、图片同场景 stale 且理由指名内容、图片旧清单无 ticks 仍复用。`Test-Media-Contract` 27/28（1 条既有 WARN，与本次无关）、`Test-Image-Regression` 35/35、`Test-Regression` 全部通过。
+- **续跑指纹 · 视频**：清单新增 `sourceSha256`（4 MB 分块流式读取），续跑新增 `-ResumeFingerprint hash|metadata`（默认 `hash`）。此前只比文件名/字节数/mtime，源被复制、同步或备份还原成"同大小、同 mtime、不同内容"时会被判 `SKIPPED_EXISTS` 并复用旧产物；实机复现：翻转源 MP4 的内容字节、保持 175448 字节并还原 mtime，改前 `SKIPPED_EXISTS`，改后 `SKIPPED_STALE_EXISTING`。`Publish-Output` 发布前增加内容哈希复核，压到一半被同大小同 mtime 换掉也会拒绝发布。CSV 新增 `FingerprintMode` 列，summary 与 `batch-start` 事件新增 `resumeFingerprint`，清单写入 `fingerprintMode`。旧清单（无 `sourceSha256`）在 `hash` 口径下判 `SKIPPED_STALE_EXISTING` / `MANIFEST_HAS_NO_SOURCE_SHA256`，不静默复用；暂不重压可先用 `-ResumeFingerprint metadata` 跑一轮，新产物才带哈希。
+- **续跑指纹 · 图片**：续跑的时间戳比较原先用 `[string]` 的格式化结果去比 ISO 串，而 PowerShell 7.5 起 `ConvertFrom-Json` 会把 ISO 串转成 `DateTime`（7.0–7.4 不会）。后果是 7.5+ 上比较恒不成立、每次续跑都对全部源重算 SHA-256，且日志把"mtime 完全相同"写成"mtime 与 SHA-256 均不同"；7.0–7.4 上比较成立，报告描述的风险（同大小同 mtime 的内容变化被复用）真实存在。现在清单写 `source.lastWriteUtcTicks`（ISO 串仍保留给人和旧代码），读回时 `DateTime`/字符串两种形态都还原成 ticks；`-ResumeFingerprint hash`（默认）下大小与 mtime 相同也要比哈希，`metadata` 下保持"只在 mtime 变化时才哈希"。旧清单没有 ticks 时按 ISO 解析回退，不会被整体作废。stale 理由区分"只有 SHA-256 不同"与"mtime 与 SHA-256 均不同"。
+- **续跑指纹 · 并发**：worker 子进程显式继承 `-ResumeFingerprint`，避免父子口径不一致。
+- **回归（指纹）**：新增 `Test-Resume-Fingerprint.ps1`（10 项断言，真机 ffmpeg + libvips 8.18.8）：视频 hash 模式同大小同 mtime 篡改必须 stale、metadata 模式复用、旧清单必须重压、图片同场景 stale 且理由指名内容、图片旧清单无 ticks 仍复用。`Test-Media-Contract` 27/28（1 条既有 WARN，与本次无关）、`Test-Image-Regression` 35/35、`Test-Regression` 全部通过。
 
 ## 未发布 — 图片内容分类复核与基准脚本两处可用性修复（2026-12-01）
 
