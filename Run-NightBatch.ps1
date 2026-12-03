@@ -9,7 +9,9 @@ param(
     [string]$LiveInput,
     [string]$MovieInput,
     [string]$MmdInput,
-    [string]$OutputRoot = "D:\Encoded",
+    # 公开仓库不写死盘符：默认落在脚本同级的 encoded 目录，真实归档根由 -OutputRoot 或
+    # night-batch.config.json 指定。
+    [string]$OutputRoot = (Join-Path $PSScriptRoot "encoded"),
     [switch]$Recursive,
     [switch]$NoDecodeVerify,
     [switch]$NoProgress,

@@ -1,5 +1,18 @@
 # Changelog
 
+## V3.15.2 — 并发质量参数与检索时间修正（2026-12-04）
+
+本轮来源是 2026-12-04 的整仓代码评审（报告见仓库外的评审目录），修的是"参数在并发路径上丢失"和"7.5+ 的 JSON 时间类型"两类静默问题。
+
+- **P1 · 图片并发丢失 `-Quality`**：`Invoke-ImageWorkerBatch` 的作业文件只带 9 个 `settings` 键，`quality` 不在其中，worker 也没有对应命令行参数，于是 `-MaxWorkers > 1` 时按 profile 默认 Q（JPEG 85 / WebP 82）产出，清单 `policy.quality` 却记 0。后果有三层：产物质量与命令行不符、清单自述与实际不符、下一轮串行重跑同一 `-Quality` 被全部判 `SKIPPED_STALE_EXISTING`。现在 `settings` 带 `quality`、worker 恢复该参数；`Test-Media-Contract` 新增"policy 参数随作业下发"断言（28→29 项中新增的一项），`Test-Image-Regression` 的串行/并发对比改用 `-Quality 70`，并新增 `policySignature` 与 `policy.quality` 一致性断言。
+- **P2 · `Search-Logs` 时间过滤偏 8 小时**：PowerShell 7.5 起 `ConvertFrom-Json` 把 ISO 串转成 `[datetime]`，旧实现再 `[string]` 化后用 InvariantCulture/RoundtripKind 解析，`Kind=Utc` 丢失，`-Since/-Until` 按本地时间比较。实测（UTC+8）两分钟前的事件被过滤掉；中文区域主机上解析直接失败、全部回退到文件 mtime。现在 `Convert-SearchTimestamp` 先识别 `[datetime]`，所有时间戳统一成 UTC 参与比较与排序，输出时 `ToLocalTime()` 显示本地时间；CSV 的 `CompletedAt` 同口径。
+- **P2 · vips 诊断日志被归为 video**：`*.vips.log` 文件名不含 `-image-`，`Get-LogMediaType` 落到默认值，`-MediaType image -IncludeFFmpegLogs` 查不到图片侧报错。现在按 `.vips.log` / `.ffmpeg.log` 后缀先行分流。
+- **P2 · 图片流水线补防休眠**：视频侧一直有 `SetThreadExecutionState`，图片侧没有，数万张的夜间批次会被 Windows 空闲睡眠挂起。现在两条流水线同一实现、同一事件名（`keep-awake-on/off/failed`），worker 子进程不重复请求，释放点统一在 `finally`。
+- **P2 · 视频目录模式禁止输出位于输入之内**：与图片侧对齐。单文件模式不递归扫描，仍允许输出到源文件同级的子目录；目录模式在启动时就拒绝，避免每轮完整遍历自己的产物树。
+- **P2 · 非 NTFS 覆盖回退**：`-Overwrite` 的 `[IO.File]::Replace` 在 exFAT/FAT32 移动硬盘与部分 SMB 共享上会抛 `PlatformNotSupportedException`。现在捕获后回退到 `Move-Item -Force` 覆盖，并记 `publish-replace-fallback`（回退路径非原子，事件里写明）。
+- **P3 清理**：`Get-SaveArguments` 删除从未使用的 `$HasAlpha`；APNG 判定改为解析 PNG chunk 头（不再在 8 KB 文本里 `Contains("acTL")`，`tEXt` 里出现这四个字符会误判）；CSV 被 Excel 独占时自动切到 `<csv>.fallback.csv` 并记 `csv-write-fallback`，不再中断整批；`Repair-ResumeManifest` 把 JSON `null` 的 `outputBytes` / `output.length` 判为 `SKIP_OUTPUT_SIZE_UNKNOWN`（原先 `[long]$null` = 0，会误报大小不符）；`Run-NightBatch` 默认输出根改为脚本同级 `.\encoded`，不再写死盘符；`-Plan` 不再创建输出子目录；图片 `-WhatIf` 文案改为"不产出图片、不改已有产物（`_logs` 照写）"。
+- **回归**：`Test-Media-Contract` 28 PASS / 1 WARN / 0 FAIL（29 项，WARN 仍是历史状态 `SKIPPED_HDR_OR_10BIT`）、`Test-ConvertTo-UtcTicks` 6/6、`Test-Profile-Consistency`、`Test-RepairManifest-Roundtrip` 7/7、`Test-Resume-Fingerprint` 视频段全绿（无 vips，图片段跳过、退出码 2）；2 秒 MP4 端到端实跑：首轮 `SUCCESS` 产出 + 清单，次轮 `SKIPPED_EXISTS`。编码参数、CRF、preset、清单 schemaVersion（仍 1）与 kitVersion（仍 3.8）不变。
+
 ## V3.15.1 — 旧清单指纹补写工具（2026-12-03）
 
 - **新增 `Repair-ResumeManifest.ps1`**：为 V3.14.0 及更早的清单补上缺失的指纹字段。真正需要它的是视频——旧视频清单从来不记内容哈希，`hash` 口径下必判 `MANIFEST_HAS_NO_SOURCE_SHA256` 重压，工具写 `sourceSha256`。图片旧清单本来就无条件记 `source.sha256`、也保留 ISO 时间串，实测用 `c14e584` 的脚本产出清单后由 V3.15.1 续跑即 `SKIPPED_EXISTS`、0 字节重压，工具对图片只补 `source.lastWriteUtcTicks` 与 `fingerprintMode` 口径标记。支持 `-WhatIf`、`-ReportPath` 逐条 CSV、`<清单>.bak-<时间戳>` 备份，并写入 `fingerprintBackfilledUtc` / `fingerprintBackfillSource` 审计字段。

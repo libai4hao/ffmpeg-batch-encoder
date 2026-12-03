@@ -291,6 +291,9 @@ if (-not [string]::IsNullOrWhiteSpace($WorkerJobsFile)) {
     $script:WorkerMode = $true
     $OutputPath = [string]$workerJob.settings.outputRoot
     $Profile = [string]$workerJob.settings.profile
+    # -Quality 会改变产物字节，也进 policySignature：不恢复它，worker 就会按 profile 默认 Q 产出，
+    # 清单签名记成 quality=0，下一轮串行重跑同一参数被判 SKIPPED_STALE_EXISTING。
+    $Quality = [int]$workerJob.settings.quality
     $MaxLongEdge = [int]$workerJob.settings.maxLongEdge
     $AlphaBackground = [string]$workerJob.settings.alphaBackground
     $Overwrite = [bool]$workerJob.settings.overwrite
@@ -421,6 +424,39 @@ function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "
 # abandoned 只可能在 Write-Log 定义之前被检测到（互斥量在启动期就获取），所以在这里补记一次。
 if ($script:MutexAbandoned) {
     Write-Log "输出根互斥量处于 abandoned 状态（上一个实例被强制终止），已接管并继续本批" "WARN" "mutex-abandoned-adopted" @{ mutex = $script:MutexName }
+}
+
+
+function Enter-KeepAwake {
+    # 与视频侧同一实现：Windows 的空闲睡眠不看 CPU 负载，图片归档批次同样会跑数小时，
+    # 无值守的整夜批次会被挂起在某个文件中间。ES_SYSTEM_REQUIRED 只挡睡眠，不挡关屏。
+    try {
+        if (-not ("FbeNative.Power" -as [type])) {
+            Add-Type -Namespace "FbeNative" -Name "Power" -MemberDefinition '[DllImport("kernel32.dll", SetLastError = true)] public static extern uint SetThreadExecutionState(uint esFlags);'
+        }
+        $requested = [FbeNative.Power]::SetThreadExecutionState([uint32]"0x80000001")
+        if ($requested -eq 0) {
+            Write-Log "防休眠请求被系统拒绝（SetThreadExecutionState 返回 0）；整夜批次可能被空闲睡眠挂起，建议把电源计划的“睡眠”设为从不" "WARN" "keep-awake-failed" @{}
+            return $false
+        }
+        Write-Log "已请求禁止系统休眠（ES_CONTINUOUS|ES_SYSTEM_REQUIRED），批次结束后恢复" "INFO" "keep-awake-on" @{}
+        return $true
+    } catch {
+        Write-Log "防休眠请求失败（已忽略）：$($_.Exception.Message)" "DEBUG" "swallowed-exception" @{ context = "keep-awake" }
+        return $false
+    }
+}
+
+
+function Exit-KeepAwake([bool]$Active) {
+    if (-not $Active) { return }
+    $script:KeepAwake = $false
+    try {
+        [void][FbeNative.Power]::SetThreadExecutionState([uint32]"0x80000000")
+        Write-Log "已恢复系统默认休眠策略" "INFO" "keep-awake-off" @{}
+    } catch {
+        Write-Log "恢复休眠策略失败（已忽略）：$($_.Exception.Message)" "DEBUG" "swallowed-exception" @{ context = "keep-awake-restore" }
+    }
 }
 
 
@@ -696,16 +732,29 @@ function Test-SourceFileComplete {
 }
 
 function Test-PngHasAnimationControl([string]$Path) {
-    # APNG 的 acTL 出现在第一个 IDAT 之前；8 KB 足够覆盖任何正常 PNG 的头部块。
-    # libvips 8.18.8 完全看不到这个块（n-pages 缺失、转存丢帧），只能自己扫。
+    # APNG 的 acTL 出现在第一个 IDAT 之前；按 PNG chunk 结构（长度 4 + 类型 4 + 数据 + CRC 4）
+    # 逐个类型判定，最多走到第一个 IDAT 就停。
+    # 不能像早期实现那样在 8 KB 文本里 Contains("acTL")：tEXt/iTXt 里出现这四个字符就会把普通
+    # PNG 误判成动图而整张跳过（libvips 8.18.8 看不到 acTL，只能自己扫）。
     $stream = $null
     try {
         $stream = [IO.File]::OpenRead($Path)
-        $length = [int][math]::Min(8192, $stream.Length)
-        $buffer = New-Object byte[] $length
-        [void]$stream.Read($buffer, 0, $length)
-        $text = [Text.Encoding]::GetEncoding(28591).GetString($buffer)
-        return $text.Contains("acTL")
+        $header = New-Object byte[] 8
+        if ($stream.Read($header, 0, 8) -ne 8) { return $false }
+        if ($header[0] -ne 0x89 -or $header[1] -ne 0x50 -or $header[2] -ne 0x4E -or $header[3] -ne 0x47) { return $false }
+        $offset = 8
+        while ($offset -lt 1048576) {
+            $chunkHeader = New-Object byte[] 8
+            if ($stream.Read($chunkHeader, 0, 8) -ne 8) { return $false }
+            $length = [System.Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($chunkHeader, 0))
+            $type = [Text.Encoding]::ASCII.GetString($chunkHeader, 4, 4)
+            if ($type -eq "acTL") { return $true }
+            if ($type -eq "IDAT" -or $type -eq "IEND") { return $false }
+            if ($length -lt 0 -or $length -gt 8388608) { return $false }
+            [void]$stream.Seek([int64]$length + 4, [IO.SeekOrigin]::Current)
+            $offset += 12 + $length
+        }
+        return $false
     } catch {
         return $false
     } finally {
@@ -864,6 +913,9 @@ function Assert-NoOutputCollision([object[]]$Items) {
 # worker 的 exit 0 都必须先释放输出根互斥量，否则那个输出根会被一个已经不存在的实例长期占用
 # （对外表现为后续批次一直 SKIPPED_LOCKED）。主体缩进保持不动，块边界由这两行注释标出。
 try {
+$script:KeepAwake = $false
+# 整批期间阻止系统空闲睡眠。worker 子进程不重复请求：父进程持锁期间一直有效，退出时统一释放。
+if (-not $script:WorkerMode) { $script:KeepAwake = Enter-KeepAwake }
 if ($null -ne $workerJob) {
     $items = New-Object System.Collections.Generic.List[object]
     $work = New-Object System.Collections.Generic.List[object]
@@ -1055,7 +1107,7 @@ if ($planned.Count -gt 0) { Assert-NoOutputCollision -Items @($planned | ForEach
 
 if ($WhatIf) {
     Write-Host ""
-    Write-Host "=== 预检清单（-WhatIf，不写任何文件）==="
+    Write-Host "=== 预检清单（-WhatIf：不产出图片、不改已有产物；_logs 里的运行日志照写）==="
     foreach ($entry in $work) {
         $target = if ([string]::IsNullOrEmpty($entry.Status)) { (Get-ImageOutputTarget $entry.Item).Dest } else { "-" }
         $state = if ([string]::IsNullOrEmpty($entry.Status)) { "PLANNED" } else { $entry.Status }
@@ -1085,7 +1137,7 @@ if ($null -ne $workerJob) {
 # ---------------------------------------------------------------------------
 # 保存参数：profile × 目标格式
 # ---------------------------------------------------------------------------
-function Get-SaveArguments([string]$ImageFormat, [string]$InputPathForSave, [string]$OutputPathForSave, [bool]$HasAlpha) {
+function Get-SaveArguments([string]$ImageFormat, [string]$InputPathForSave, [string]$OutputPathForSave) {
     $profileNode = Get-ObjectField $script:ActiveProfile $ImageFormat.ToLowerInvariant() $null
     if ($null -eq $profileNode) { throw "image-profiles.json 的 '$Profile' 缺少 '$($ImageFormat.ToLowerInvariant())' 节点。" }
     $arguments = New-Object System.Collections.Generic.List[string]
@@ -1239,7 +1291,19 @@ function Add-CsvRow([object]$Row) {
         $Row.ElapsedSeconds, $Row.SourceSha256, $Row.FingerprintMode, $Row.Source, $Row.Dest, $Row.Manifest, $Row.VipsLog, $Row.CompletedAt
     )
     $line = (($fields | ForEach-Object { ConvertTo-CsvField $_ }) -join ",") + "`r`n"
-    [IO.File]::AppendAllText($script:CsvFile, $line, $script:CsvEncoding)
+    try {
+        [IO.File]::AppendAllText($script:CsvFile, $line, $script:CsvEncoding)
+    } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+        # 本轮 CSV 被 Excel 之类的程序独占打开时，不能中断整批：切到并列的 fallback 文件，
+        # 新文件先写表头，事件里留下两个路径。
+        $fallback = "$($script:CsvFile).fallback.csv"
+        Write-Log "CSV 写入失败（可能被 Excel 独占打开），本批剩余行改写到 $fallback：$($_.Exception.Message)" "WARN" "csv-write-fallback" @{ csv = $script:CsvFile; fallback = $fallback }
+        $script:CsvFile = $fallback
+        if (-not (Test-Path -LiteralPath $fallback)) {
+            [IO.File]::WriteAllText($fallback, $csvHeader + "`r`n", $script:CsvEncoding)
+        }
+        [IO.File]::AppendAllText($script:CsvFile, $line, $script:CsvEncoding)
+    }
 }
 
 function New-Row([object]$Item, [string]$Status, [string]$Reason) {
@@ -1505,7 +1569,7 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             $current = $resized
         }
 
-        $saveArguments = Get-SaveArguments $Entry.TargetFormat $current $target.Partial $probe.HasAlpha
+        $saveArguments = Get-SaveArguments $Entry.TargetFormat $current $target.Partial
         $saveResult = Invoke-VipsNative $saveArguments $fileLog $FileTimeoutSeconds
         if ($saveResult.TimedOut) { throw "保存超时（$FileTimeoutSeconds 秒），已终止进程" }
         if ($saveResult.ExitCode -ne 0) { throw "保存失败（exit=$($saveResult.ExitCode)）：$(($saveResult.Error -split "`n")[0])" }
@@ -1773,6 +1837,9 @@ function Invoke-ImageWorkerBatch {
         settings      = [ordered]@{
             outputRoot         = $script:OutputRoot
             profile            = $Profile
+            # 凡是进入 policySignature 的决策都必须随作业文件下发；漏一个就会出现
+            # "串行与并发产物不同、清单签名也对不上"的静默分叉（-Quality 曾经就是这样丢的）。
+            quality            = [int]$Quality
             maxLongEdge        = $MaxLongEdge
             alphaBackground    = $AlphaBackground
             overwrite          = [bool]$Overwrite
@@ -2110,6 +2177,7 @@ $global:ImageBatchExitCode = if ($attentionCount -gt 0) { 1 } else { 0 }
 
 if ($ExitWithCode) { exit $global:ImageBatchExitCode }
 } finally {
-    # 唯一释放点：上面所有出口都经过这里。Release-OutputMutex 幂等，重复调用是空操作。
+    # 唯一释放点：上面所有出口都经过这里。Release-OutputMutex 与 Exit-KeepAwake 都幂等。
+    Exit-KeepAwake $script:KeepAwake
     Release-OutputMutex
 }

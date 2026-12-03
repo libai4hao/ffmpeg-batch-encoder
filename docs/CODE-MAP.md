@@ -1,6 +1,6 @@
 # 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.15.1（2026-12-03 评审修复后）**，`Compress-Video.ps1` 共 2048 行、36 个函数。改代码后行号会漂移，定位时以函数名和注释标记为准，不要直接跳行。
+行号基准：**V3.15.2（2026-12-04 评审修复后）**，`Compress-Video.ps1` 共 2079 行、36 个函数。改代码后行号会漂移，定位时以函数名和注释标记为准，不要直接跳行。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
@@ -9,7 +9,7 @@
 ## 1. 仓库结构与调用关系
 
 ```
-Compress-Video.ps1        主脚本：一个文件 = 一条流水线（2048 行，唯一有视频编码逻辑的地方）
+Compress-Video.ps1        主脚本：一个文件 = 一条流水线（2079 行，唯一有视频编码逻辑的地方）
 Run-NightBatch.ps1        批次编排：读 night-batch.json（或三个 -XxxInput 参数）串行调用主脚本
 Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比速度/体积，不改归档产物
 Search-Logs.ps1           日志查询：读 JSONL 事件与 CSV，按状态/事件名/文件过滤
@@ -47,7 +47,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 
 ## 2. `Compress-Video.ps1` 分区表
 
-全文件当前 2048 行、36 个函数。下表**不写行号**：脚本每次改动都会整体移位（V3.14 之后加一个开关就漂了 20 行），用「起始锚点」列的原文去搜比记数字可靠；§3 的步骤号同理。
+全文件当前 2079 行、36 个函数。下表**不写行号**：脚本每次改动都会整体移位（V3.14 之后加一个开关就漂了 20 行），用「起始锚点」列的原文去搜比记数字可靠；§3 的步骤号同理。
 
 | 区块 | 起始锚点（搜这段原文） | 作用 |
 |---|---|---|
@@ -237,7 +237,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不抽公共模块、不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家。
 
-**实现状态（Phase 2 / Phase 3 / Phase 4 / 受限并发 / Phase 5 部分均已交付）**：`Compress-Image.ps1` 2115 行、43 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 28 项断言并把 10.4 的触点与并发限流变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（16 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（11 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（16 项）、`Test-Image-Benchmark.ps1`（14 项）均于 2026-12-01 交付，首轮全绿，合计 148 项。Phase 4 已交付：`Benchmark-Image-Profile.ps1`（矩阵跑真实流水线 + PSNR/SSIM + 峰值内存采样，输出 CSV/JSON/Markdown），首轮结果在 `docs/IMAGE-QUALITY-BENCHMARK.md`。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
+**实现状态（Phase 2 / Phase 3 / Phase 4 / 受限并发 / Phase 5 部分均已交付）**：`Compress-Image.ps1` 2183 行、45 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发、与视频侧一致的防休眠都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 29 项断言并把 10.4 的触点、并发限流与 policy 参数透传变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（16 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（11 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（16 项）、`Test-Image-Benchmark.ps1`（14 项）均于 2026-12-01 交付，首轮全绿，合计 148 项。Phase 4 已交付：`Benchmark-Image-Profile.ps1`（矩阵跑真实流水线 + PSNR/SSIM + 峰值内存采样，输出 CSV/JSON/Markdown），首轮结果在 `docs/IMAGE-QUALITY-BENCHMARK.md`。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
 
 ### 10.1 `Compress-Image.ps1` 分区
 
@@ -325,7 +325,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | `Test-Resume-Fingerprint.ps1` | 视频与图片两侧的续跑指纹口径（同长同 mtime 篡改、`metadata` 弱口径、旧清单兼容） | 已交付（11 项，2026-12-03 全绿） |
 | `Test-Stability-Bounds.ps1` | 空输入不悬空、强杀接管互斥量、完整性门禁 fail-closed、静态无界等待检查（跨两条流水线） | 已交付（12 项，2026-12-03 全绿） |
 | `Test-Manifest-Migration.ps1` | 旧清单指纹补写工具的安全边界（只补同源条目、拒绝时零改动、补写后真复用） | 已交付（23 项，2026-12-03 全绿） |
-| `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（28 项，当前 27 PASS / 1 WARN） |
+| `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流 + policy 参数随作业下发（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（29 项，当前 28 PASS / 1 WARN） |
 
 ### 10.6 实现顺序与红线
 
@@ -392,7 +392,7 @@ Phase 2 追加的续跑与记账项：
 | 三层限流 | 16 逻辑核、9.78 GB 空闲，`-MaxWorkers 16` | 先被 CPU 削到 8（`workers-cpu-capped`），再被内存削到 6（`workers-memory-capped`）；summary 记 `maxWorkers=16`、`effectiveWorkers=6` |
 | 多根 + 标签并发 | `-InputPath A,B -InputName albumA,albumB -MaxWorkers 2` | 按标签落 `albumA\`/`albumB\`，两 worker 各自处理的文件不串位 |
 | 预检跳过项 | 混入 `photo.bmp`（不支持） | 由父进程就地出行 `SKIPPED_UNSUPPORTED_FORMAT`，不占 worker |
-| 并发续跑 | 对并发产物原样重跑 | 全部 `SKIPPED_EXISTS`、exit=0（续跑判定仍在父进程做完，worker 只收"真要处理"的条目） |
+| 并发续跑 | 对并发产物原样重跑 | 全部 `SKIPPED_EXISTS`、exit=0（父进程只做扫描、预检与格式推导，续跑判定在 worker 内逐文件执行） |
 | worker 被强杀 | 运行中 `Stop-Process` 杀掉一个 worker | 该片 4 行按 `FAILED` 记账（原因指向 `worker-image-*-w<i>.console.log`）、其余 4 行 SUCCESS、exit=1 |
 | 父进程被强杀 | 运行中杀掉父 pwsh | 6 s 后无残留 worker（子进程每文件前查父 PID，消失即 `exit 1`） |
 | 并发期间第二实例 | 第一批并发运行中，对同一输出根再起一批 | 第二批整批 `SKIPPED_LOCKED`、exit=0（父进程持锁，worker 不参与抢锁） |

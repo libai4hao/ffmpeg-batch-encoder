@@ -116,6 +116,12 @@ $outputPrefix = if ($script:OutputRoot.EndsWith([string][IO.Path]::DirectorySepa
 if ($inputPrefix.StartsWith($outputPrefix, [StringComparison]::OrdinalIgnoreCase)) {
     throw "输出目录不能是输入目录的父目录，否则可能混淆输入与输出文件：$script:OutputRoot"
 }
+# 目录模式下输出也不能位于输入之内：Get-VideoFiles 虽然会排除输出根下的文件，但每次扫描仍要
+# 完整遍历整个产物树（数万文件），而且这条规则与图片侧保持一致，运维不用记两套行为。
+# 单文件模式不受影响：那种模式不递归扫描，输出到源文件同级的子目录是常见用法。
+if ($inputIsDirectory -and $outputPrefix.StartsWith($inputPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "输出目录不能位于输入目录之内，否则扫描会把自己的产物树一起遍历；请把 -OutputPath 指到输入目录之外：$script:OutputRoot"
+}
 $logDir = Join-Path $script:OutputRoot "_logs"
 [void][IO.Directory]::CreateDirectory($logDir)
 $runId = (Get-Date -Format "yyyyMMdd-HHmmss-fff") + "-" + ([guid]::NewGuid().ToString("N").Substring(0,8))
@@ -230,10 +236,23 @@ function Save-Report {
         for ($rowIndex = $script:SavedRowCount; $rowIndex -lt $script:Rows.Count; $rowIndex++) {
             $pending.Add($script:Rows[$rowIndex])
         }
-        if (Test-Path -LiteralPath $script:CsvFile) {
-            $pending | Export-Csv -LiteralPath $script:CsvFile -NoTypeInformation -Encoding utf8BOM -Append
-        } else {
-            $pending | Export-Csv -LiteralPath $script:CsvFile -NoTypeInformation -Encoding utf8BOM
+        try {
+            if (Test-Path -LiteralPath $script:CsvFile) {
+                $pending | Export-Csv -LiteralPath $script:CsvFile -NoTypeInformation -Encoding utf8BOM -Append
+            } else {
+                $pending | Export-Csv -LiteralPath $script:CsvFile -NoTypeInformation -Encoding utf8BOM
+            }
+        } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            # 最常见的是运维把本轮 CSV 拖进 Excel 查看，Excel 会独占句柄。不能因此终止整批：
+            # 切到并列的 fallback 文件继续记录，事件里留下两个路径。
+            $fallback = "$($script:CsvFile).fallback.csv"
+            Write-Log "CSV 写入失败（可能被 Excel 独占打开），本批剩余行改写到 $fallback：$($_.Exception.Message)" "WARN" "csv-write-fallback" @{ csv = $script:CsvFile; fallback = $fallback }
+            $script:CsvFile = $fallback
+            if (Test-Path -LiteralPath $fallback) {
+                $pending | Export-Csv -LiteralPath $fallback -NoTypeInformation -Encoding utf8BOM -Append
+            } else {
+                $pending | Export-Csv -LiteralPath $fallback -NoTypeInformation -Encoding utf8BOM
+            }
         }
         $script:SavedRowCount = $script:Rows.Count
     }
@@ -955,9 +974,20 @@ function Publish-Output {
             Remove-Item -LiteralPath $manifestPath -Force
         }
         if (Test-Path -LiteralPath $dest) {
-            if ($Overwrite) { [IO.File]::Replace($temp, $dest, [NullString]::Value) }
+            if ($Overwrite) {
+                try {
+                    [IO.File]::Replace($temp, $dest, [NullString]::Value)
+                } catch [System.PlatformNotSupportedException], [System.IO.IOException], [System.UnauthorizedAccessException] {
+                    # ReplaceFile 只在 NTFS/ReFS 上可用：exFAT/FAT32 移动硬盘、部分 SMB 共享会直接拒绝，
+                    # 而 -OutputPath 指向这类卷是预期用法（磁盘空间检查对 UNC 也是显式放行的）。
+                    # 回退到覆盖式移动：非原子，进程若正好在此刻被杀会短暂缺目标文件，所以留事件。
+                    Write-Log "原子替换不可用（$($_.Exception.GetType().Name)），改用覆盖式移动：$dest" "WARN" "publish-replace-fallback" @{ output = $dest; error = $_.Exception.Message }
+                    Move-Item -LiteralPath $temp -Destination $dest -Force
+                }
+            }
             else { throw "目标文件已存在：$dest" }
-        } else {
+        }
+        else {
             Move-Item -LiteralPath $temp -Destination $dest
         }
         $outMB = Get-SizeMB $dest
@@ -1363,7 +1393,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         # subdirectory must be recorded as a per-file failure, not abort the whole batch.
         $relative = $target.RelativePath
         $destDir = $target.DestDir
-        [void][IO.Directory]::CreateDirectory($destDir)
+        # -Plan 是"只报告、不落盘"：不建输出子目录，避免干跑在归档树上留下空目录。
+        if (-not $Plan) { [void][IO.Directory]::CreateDirectory($destDir) }
         $dest = $target.Dest
         $temp = $target.Temp
         $fileLogName = ("{0:D5}_{1}.ffmpeg.log" -f $Index, ($base -replace '[^\w\.-]','_'))

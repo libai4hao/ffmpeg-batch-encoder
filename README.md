@@ -1,4 +1,4 @@
-# FFmpeg Multi-Resolution Batch Encoding Kit — V3.15.1
+# FFmpeg Multi-Resolution Batch Encoding Kit — V3.15.2
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -30,7 +30,7 @@
 - `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`：图片压缩子系统实施规格——方案已定稿、Phase 0/1/2 已落地（`Compress-Image.ps1` 清单、续跑、报表）
 - `docs/IMAGE-FORMAT-POLICY.md`：libvips 8.18.8 能力矩阵与保存契约实测记录（丢 alpha、APNG 不可见、`--vips-fatal` 退出码等）
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
-- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流），28 项断言、秒级完成、不调用 ffmpeg/libvips
+- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发），29 项断言、秒级完成、不调用 ffmpeg/libvips
 - `Test-Image-Regression.ps1`：图片流水线端到端回归——12 组用例、35 项断言，样本现场合成（`gaussnoise` + `bandjoin`），不依赖 FFmpeg；覆盖报表字段、幂等续跑、源指纹、既有产物三态、graphics 直通、格式门禁、输出碰撞、`-WhatIf`、透明转 JPEG、缩放、验证等级与串行/并发逐字节一致
 - `Test-Image-Format-Safety.ps1`：动图/多页（GIF、动画 WebP、注入 acTL 的 APNG）整体跳过、零字节与截断不产半成品、尾部垃圾仍可完整解码、伪装扩展名在编码前拦下，16 项断言（含 `-RequireCompleteFile` 的 5 项）
 - `Test-Image-Filename.ps1`：中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录/全角句点伪扩展名，10 项断言（含怪文件名的幂等续跑）
@@ -181,7 +181,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 ## 4. 批量压制
 
-省略 `-OutputPath` 时默认输出到输入路径上一级的 `encoded` 目录；输入是磁盘根目录时必须显式指定，且输出目录不能等于输入目录、也不能是输入目录的父目录。
+省略 `-OutputPath` 时默认输出到输入路径上一级的 `encoded` 目录；输入是磁盘根目录时必须显式指定，且输出目录不能等于输入目录、也不能是输入目录的父目录。目录模式（`-InputPath` 指向文件夹）下输出也不能位于输入目录之内，启动时直接拒绝——否则每轮扫描都要完整遍历自己的产物树；单文件模式不递归扫描，输出到源文件同级的子目录仍然允许。
 
 ### 实拍
 
@@ -271,7 +271,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 该脚本按配置顺序串行处理，不会同时启动多个 x265 任务争抢 CPU；任一批次失败会在最后返回非零退出码。`-Preset`、`-CRF`、`-SkipExistingHEVC`、`-ExcludeAmbiguousExtensions`、`-MaxHeight`/`-MaxShortEdge`、`-X265Pools`/`-X265FrameThreads` 以及三个超时（`-StallTimeoutSeconds`/`-VerifyTimeoutSeconds`/`-ProbeTimeoutSeconds`）都会透传给每个子批次（例如 `-Preset medium -CRF 23 -SkipExistingHEVC`）；某个输入目录里没有视频文件时只记为空批次警告，不计为失败。计划任务必须调用 `pwsh.exe`（PowerShell 7），不要用 `powershell.exe`。
 
-整批运行期间，主脚本会请求 `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)` 阻止系统空闲睡眠（只挡睡眠，不挡关屏），批次结束或进程退出时自动恢复；被系统拒绝时记 `keep-awake-failed` 警告。Windows 的空闲睡眠不看 CPU 负载，所以这一步对无人值守的整夜批次是必需的。
+整批运行期间，主脚本会请求 `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)` 阻止系统空闲睡眠（只挡睡眠，不挡关屏），批次结束或进程退出时自动恢复；被系统拒绝时记 `keep-awake-failed` 警告。Windows 的空闲睡眠不看 CPU 负载，所以这一步对无人值守的整夜批次是必需的。图片流水线（`Compress-Image.ps1`）从 V3.15.2 起是同一实现、同一组事件名，worker 子进程不重复请求。
 
 按 Ctrl+C 中断时，当前文件记为 `ABORTED`（不是 `FAILED`）、它的 `.partial` 临时文件会被删除、`summary-*.json` 仍会以 `aborted: true` 落盘并带上已处理行数；`ABORTED` 和 `SKIPPED_NOT_MEDIA` 都不计入"失败/需处理"。`-KeepFailedTemp` 只对真正的失败保留临时文件。
 
@@ -373,7 +373,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 .\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -Profile live -SkipExistingHEVC -Recursive
 ```
 
-默认不启用 `-SkipExistingHEVC`，因为高码率 HEVC 有时仍有体积优化空间；但对低码率 HEVC 建议先试压，不要盲目二次编码。
+默认不启用 `-SkipExistingHEVC`，因为高码率 HEVC 有时仍有体积优化空间；但对低码率 HEVC 建议先试压，不要盲目二次编码。`-SkipExistingHEVC` 与 `-Overwrite` 同时给出时，前者仍然生效：`-Overwrite` 只跳过续跑判定，不改变"已是 HEVC 且无需缩放就跳过"这条规则；要强制重压请去掉 `-SkipExistingHEVC`。
 
 V3.9 起该开关只在**确实无事可做**时生效：源已是 HEVC 且不需要缩放/SAR 归一才标记 `SKIPPED_EXISTING_HEVC`（原因 `SOURCE_ALREADY_HEVC_NO_SCALE`）。带 `-MaxHeight`/`-MaxShortEdge` 跑 4K HEVC 库时，需要下采样的文件会正常重压；此前跳过判定排在缩放计算之前，整个 4K HEVC 库会被原样跳过、一帧不缩。
 
@@ -493,7 +493,7 @@ D:\Encoded\Movies\
 检索保留你指定的根目录并递归扫描其所有下级 `_logs`，例如 `D:\Encoded` 同时包含根级 `_logs`、`Live\_logs`、`Movies\_logs` 和 `MMD\_logs` 时不会漏掉任何一类。支持的过滤参数：
 
 - `-Keyword`、`-Source`、`-Level INFO/WARN/ERROR/DEBUG`、`-Profile`、`-Since`/`-Until`、`-Last`（0 表示不限）、`-FailuresOnly`、`-IncludeFFmpegLogs`、`-ExportCsv`
-- `-MediaType all/video/image`：按文件名里的 `-image-` 标记分流两条流水线（`events-image-*`、`report-image-*`、`batch-image-*` 归图片，其余归视频）。选具体类型时 `-Status` 与 `-Profile` 的可选值也收窄到那一条流水线
+- `-MediaType all/video/image`：按文件名里的 `-image-` 标记分流两条流水线（`events-image-*`、`report-image-*`、`batch-image-*` 归图片，其余归视频）；逐文件诊断日志按后缀判定（`*.vips.log` 归图片、`*.ffmpeg.log` 归视频），所以 `-MediaType image -IncludeFFmpegLogs` 能查到 vips 报错。选具体类型时 `-Status` 与 `-Profile` 的可选值也收窄到那一条流水线
 - `-Profile`：视频 `live/movie/mmd`，图片 `photo/graphics`（`-MediaType all` 时四值都可用）
 - `-ResolutionClass`：SD_BELOW_720P / HD_720P_CLASS / FHD_1080P_CLASS / QHD_1440P_CLASS / UHD_4K_PLUS_CLASS；Report 读取 CSV 的 `ResolutionClass` 列，Event 读取 JSONL 的 `resolutionClass`，旧日志没有该字段时匹配不到（图片侧没有分辨率分档，这一项对图片记录恒不命中）
 - `-Status`：视频侧 SUCCESS、FAILED、ABORTED、PLANNED、SKIPPED_EXISTS、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING、SKIPPED_HDR、SKIPPED_AMBIGUOUS_BT2020、SKIPPED_UNSUPPORTED_FORMAT、SKIPPED_AMF_10BIT、SKIPPED_INTERLACED、SKIPPED_EXISTING_HEVC、SKIPPED_LOCKED、SKIPPED_NOT_MEDIA（旧日志的 SKIPPED_HDR_OR_10BIT 仍可检索）；图片侧在此之外还有 SKIPPED_ANIMATED_OR_MULTIPAGE、SKIPPED_FORMAT_MISMATCH、SKIPPED_POLICY_PASSTHROUGH、SKIPPED_NOT_SMALLER（PLANNED 两侧都有）
@@ -646,7 +646,8 @@ D:\Encoded\Movies\
 - 子进程复用同一份脚本（内部参数 `-WorkerJobsFile`），不重扫目录、不重新探测、**不抢输出根互斥量**（抢了必然失败，会把整批误判成 `SKIPPED_LOCKED`）；
 - 每个 worker 只开 **1 个 libvips 线程**（Phase 0 实测单图多线程无收益，只会同时抬高内存峰值），进程优先级降到 **BelowNormal**，跑批时前台仍然可用；
 - 三层限流，任何一层生效都记事件（`workers-cpu-capped` / `workers-memory-capped`）：CPU `min(8, 逻辑核 - 1)`；内存按"本批最大一张图 宽×高×通道×位深×8 + 96 MB"估单 worker 峰值，只允许吃掉空闲物理内存的 45%；并发数不超过真正要处理的张数；
-- 8 张 24MP 图实测：串行 4.4 s，4 进程 3.3 s（含固定启动开销约 1.2 s），产物与串行**逐字节相同**；
+- **所有进入 `policySignature` 的决策都随作业文件下发**（`profile` / `quality` / `maxLongEdge` / `alphaBackground`），worker 不重新取参数默认值。V3.15.2 之前 `quality` 漏传，`-MaxWorkers > 1` 时按 profile 默认 Q 产出、清单却记 `quality=0`，下一轮串行重跑会被判 `SKIPPED_STALE_EXISTING`；
+- 8 张 24MP 图实测：串行 4.4 s，4 进程 3.3 s（含固定启动开销约 1.2 s），`-Quality 70` 下产物与串行**逐字节相同**、`policySignature` 与 `policy.quality` 也一致；
 - worker 崩溃或被杀时它那片文件不丢：缺失的行按 `FAILED` 记账、退出码 1，原因指向 `worker-image-<runId>-w<i>.console.log`；父进程被中断时子进程发现父 PID 消失会自行退出，不留孤儿进程。
 
 并发时 `_logs` 下会多出 `jobs-image-<runId>.json`（分片作业）、`worker-image-<runId>-w<i>.json`（分片结果）和 `...-w<i>.console.log`；worker 自己的日志/事件仍按 `-image-` 命名，`Search-Logs.ps1 -MediaType image` 照样搜得到。

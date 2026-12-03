@@ -555,8 +555,11 @@ try {
             $outParallel = Join-Path $dir "out2"
             1..4 | ForEach-Object { New-NoiseJpeg (Join-Path $src "c$_.jpg") 1600 1200 }
 
-            $serial = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outSerial, "-Profile", "photo", "-VipsPath", $script:Vips, "-MaxWorkers", "1", "-ExitWithCode")
-            $parallel = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outParallel, "-Profile", "photo", "-VipsPath", $script:Vips, "-MaxWorkers", "2", "-ExitWithCode")
+            # -Quality 会进 policySignature：串行与并发必须用同一个值。V3.15.2 之前 worker 收不到
+            # -Quality，并发批次实际按 profile 默认 Q 产出、清单却记 quality=0，这里同时守住"字节相同"
+            # 与"签名相同"两件事。
+            $serial = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outSerial, "-Profile", "photo", "-Quality", "70", "-VipsPath", $script:Vips, "-MaxWorkers", "1", "-ExitWithCode")
+            $parallel = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outParallel, "-Profile", "photo", "-Quality", "70", "-VipsPath", $script:Vips, "-MaxWorkers", "2", "-ExitWithCode")
             Add-Result "并发一致性" "两次运行退出码" "0 / 0" "$($serial.ExitCode) / $($parallel.ExitCode)" $(if ($serial.ExitCode -eq 0 -and $parallel.ExitCode -eq 0) { "PASS" } else { "FAIL" })
 
             $diff = @()
@@ -567,6 +570,19 @@ try {
                 if ((Get-Sha256 $a) -ne (Get-Sha256 $b)) { $diff += "$name 字节不同" }
             }
             Add-Result "并发一致性" "产物逐字节相同" "4/4 相同" $(if ($diff.Count -eq 0) { "4/4 相同" } else { $diff -join "; " }) $(if ($diff.Count -eq 0) { "PASS" } else { "FAIL" })
+
+            # 清单必须与命令行参数一致：policySignature 相同，且 policy.quality 记录的是 70 而不是 0。
+            $manifestA = $null
+            $manifestB = $null
+            try { $manifestA = [IO.File]::ReadAllText((Join-Path $outSerial "c1.jpg.image-batch.json"), [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json } catch {}
+            try { $manifestB = [IO.File]::ReadAllText((Join-Path $outParallel "c1.jpg.image-batch.json"), [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json } catch {}
+            # StrictMode 下不能直接摸 $null 的属性，先拆成安全值再断言。
+            $sigA = if ($null -eq $manifestA) { "" } else { [string]$manifestA.policySignature }
+            $sigB = if ($null -eq $manifestB) { "" } else { [string]$manifestB.policySignature }
+            $qualityB = if ($null -eq $manifestB) { "" } else { [string]$manifestB.policy.quality }
+            $signatureSame = ($sigA -ne "" -and $sigA -eq $sigB)
+            $qualityRecorded = ($qualityB -eq "70")
+            Add-Result "并发一致性" "清单签名与 -Quality 一致" "签名相同且 policy.quality=70" $(if ($null -eq $manifestB) { "并行清单缺失" } else { "sig=$($sigA -eq $sigB) quality=$qualityB" }) $(if ($signatureSame -and $qualityRecorded) { "PASS" } else { "FAIL" })
 
             $rows = Get-ReportRows $outParallel
             $names = @($rows | ForEach-Object File)

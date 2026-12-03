@@ -202,7 +202,10 @@ function Repair-VideoManifest([string]$ManifestPath) {
         return Complete-Row $row "SKIP_SOURCE_CHANGED" "源修改时间不符（现在 $($source.LastWriteTimeUtc.Ticks)，清单 $recordedTicks）"
     }
 
-    $recordedOutputBytes = [long](Get-ObjectField $record "outputBytes" -1)
+    $recordedOutputBytesRaw = Get-ObjectField $record "outputBytes" $null
+    # ConvertFrom-Json 把 JSON null 读成 $null，[long]$null 会变成 0，从而被误判成"大小不符"。
+    # 缺字段和 null 都应当落到 SIZE_UNKNOWN（跳过），只有真实的负数才用同一个分支。
+    $recordedOutputBytes = if ($null -eq $recordedOutputBytesRaw -or [string]::IsNullOrWhiteSpace([string]$recordedOutputBytesRaw)) { -1 } else { [long]$recordedOutputBytesRaw }
     $outputInfo = Get-Item -LiteralPath $dest
     if ($recordedOutputBytes -lt 0) {
         return Complete-Row $row "SKIP_OUTPUT_SIZE_UNKNOWN" "清单未记录产物大小，无法确认产物未被改动，不补写"
@@ -284,7 +287,9 @@ function Repair-ImageManifest([string]$ManifestPath) {
     }
 
     $outputNode = Get-ObjectField $record "output" $null
-    $recordedOutputLength = [long](Get-ObjectField $outputNode "length" -1)
+    $recordedOutputLengthRaw = Get-ObjectField $outputNode "length" $null
+    # 同视频侧：JSON null 经 [long] 会变 0，不能让它伪装成"大小不符"。
+    $recordedOutputLength = if ($null -eq $recordedOutputLengthRaw -or [string]::IsNullOrWhiteSpace([string]$recordedOutputLengthRaw)) { -1 } else { [long]$recordedOutputLengthRaw }
     $outputInfo = Get-Item -LiteralPath $dest
     if ($recordedOutputLength -lt 0) {
         return Complete-Row $row "SKIP_OUTPUT_SIZE_UNKNOWN" "清单未记录产物大小，无法确认产物未被改动，不补写"

@@ -90,6 +90,10 @@ $resolvedRoot = (Resolve-Path -LiteralPath $Root).Path
 function Get-LogMediaType([string]$Path) {
     $leaf = [IO.Path]::GetFileName($Path)
     if ($leaf -match '(?i)-image-') { return "image" }
+    # 逐文件诊断日志按后缀分流：vips 只在图片侧，ffmpeg 只在视频侧。这两类文件名不含 -image-
+    # 标记，先判后缀，否则图片的 xxx.vips.log 会被底部默认值归成 video，-MediaType image 查不到。
+    if ($leaf -match '(?i)\.vips\.log$') { return "image" }
+    if ($leaf -match '(?i)\.ffmpeg\.log$') { return "video" }
     if ($leaf -match '(?i)-benchmark-') { return "video" }
     return "video"
 }
@@ -101,12 +105,29 @@ function Test-MediaTypeMatch([string]$Value) {
 
 $records = New-Object System.Collections.Generic.List[object]
 
-function Convert-SearchTimestamp([string]$Text, [datetime]$Fallback) {
+function Convert-SearchTimestamp($Text, [datetime]$Fallback) {
+    # 事件与报告里的时间戳是 ISO 8601（UTC），文本日志是本地墙上时间。PowerShell 7.5 起
+    # ConvertFrom-Json 会把 ISO 串直接转成 [datetime]，所以这里必须先认类型：先转 [string]
+    # 会按区域格式重排，InvariantCulture 解析后 Kind 变成 Unspecified，UTC 时间被当作
+    # 本地时间比较（UTC+8 下 -Since/-Until 整体偏 8 小时）。统一返回 UTC，显示时再转本地。
+    if ($Text -is [datetime]) { return ([datetime]$Text).ToUniversalTime() }
+    $text = if ($null -eq $Text) { "" } else { [string]$Text }
     $value = [datetime]::MinValue
-    if (-not [string]::IsNullOrWhiteSpace($Text) -and [datetime]::TryParse($Text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$value)) {
-        return $value
+    $parsed = $false
+    if (-not [string]::IsNullOrWhiteSpace($text)) {
+        $parsed = [datetime]::TryParse($text, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$value)
+        if (-not $parsed) {
+            # 文本日志与旧 CSV 可能是当前区域的短格式（例如 "2026/12/3 22:05:00"）。
+            $parsed = [datetime]::TryParse($text, [Globalization.CultureInfo]::CurrentCulture, [Globalization.DateTimeStyles]::AssumeLocal, [ref]$value)
+        }
     }
-    return $Fallback
+    if ($parsed) {
+        # 没有时区标记的按本地墙上时间解释（日志行就是本地时间）。
+        if ($value.Kind -eq [System.DateTimeKind]::Unspecified) { $value = [datetime]::SpecifyKind($value, [System.DateTimeKind]::Local) }
+        return $value.ToUniversalTime()
+    }
+    if ($Fallback.Kind -eq [System.DateTimeKind]::Unspecified) { return [datetime]::SpecifyKind($Fallback, [System.DateTimeKind]::Local).ToUniversalTime() }
+    return $Fallback.ToUniversalTime()
 }
 
 function Get-Field($Object, [string]$Name, $Default = "") {
@@ -144,7 +165,7 @@ foreach ($eventFile in $eventFiles) {
             }
             $detailText = if ($detailMap.Count -gt 0) { $detailMap | ConvertTo-Json -Compress -Depth 6 } else { "" }
             $records.Add([pscustomobject]@{
-                Timestamp = Convert-SearchTimestamp ([string](Get-Field $e "timestamp")) $logLastWriteTime
+                Timestamp = Convert-SearchTimestamp (Get-Field $e "timestamp") $logLastWriteTime
                 RecordType = "Event"
                 Event = [string](Get-Field $e "event")
                 Level = [string](Get-Field $e "level")
@@ -187,7 +208,7 @@ foreach ($eventFile in $eventFiles) {
             if (-not $rowReason) { $rowReason = [string](Get-Field $r "Reason") }
             $msg = if ($rowReason) { $rowReason } elseif ($isImageReport) { "压缩记录：$rowStatus" } else { "压制记录：$rowStatus" }
             $records.Add([pscustomobject]@{
-                Timestamp = Convert-SearchTimestamp ([string](Get-Field $r "CompletedAt")) $reportLastWriteTime
+                Timestamp = Convert-SearchTimestamp (Get-Field $r "CompletedAt") $reportLastWriteTime
                 RecordType = "Report"
                 Event = "report-row"
                 Level = if ($script:NeedsActionStatuses -contains $rowStatus) { "ERROR" } elseif ($rowStatus -like "SKIPPED*") { "WARN" } else { "INFO" }
@@ -287,14 +308,15 @@ $filtered = @($records | Where-Object {
     if ($Keyword -and -not (Test-LiteralContains $searchBlob $Keyword)) { return $false }
     $sourceBlob = [string]::Join(" ", @($r.Source,$r.Message))
     if ($Source -and -not (Test-LiteralContains $sourceBlob $Source)) { return $false }
-    if ($Level -and $r.Level -ne $Level) { return $false }
+    if ($Level -and $r.Level -ne $Level.ToUpperInvariant()) { return $false }
     if ($Status -and $r.Status -ne $Status.ToUpperInvariant()) { return $false }
-    if ($Profile -and $r.Profile -ne $Profile) { return $false }
+    if ($Profile -and $r.Profile -ne $Profile.ToLowerInvariant()) { return $false }
     if ($ResolutionClass -and $r.ResolutionClass -ne $ResolutionClass.ToUpperInvariant()) { return $false }
     if ($RecordType -and $r.RecordType -ne $RecordType) { return $false }
     if ($FailuresOnly -and $r.Level -ne "ERROR" -and $script:NeedsActionStatuses -notcontains $r.Status) { return $false }
-    if ($hasSince -and $r.Timestamp -lt $Since) { return $false }
-    if ($hasUntil -and $r.Timestamp -gt $Until) { return $false }
+    # 记录的时间戳统一是 UTC；把边界也换成 UTC 再比，避免 UTC+8 下整体偏 8 小时。
+    if ($hasSince -and $r.Timestamp -lt $Since.ToUniversalTime()) { return $false }
+    if ($hasUntil -and $r.Timestamp -gt $Until.ToUniversalTime()) { return $false }
     return $true
 })
 
@@ -308,7 +330,7 @@ if ($sorted.Count -eq 0) {
 } else {
     # 列清单动态拼：-MediaType all 时多一列 Media，便于一眼看出记录来自哪条流水线。
     $columns = [System.Collections.Generic.List[object]]::new()
-    $columns.Add(@{n="Time";e={$_.Timestamp.ToString("yyyy-MM-dd HH:mm:ss")}})
+    $columns.Add(@{n="Time";e={$_.Timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")}})
     if ($MediaType -eq "all") { $columns.Add(@{n="Media";e={$_.MediaType}}) }
     foreach ($name in @("RecordType","Event","Level","Status","Profile","Source","Message","Details")) { $columns.Add($name) }
     $sorted | Select-Object -Property $columns.ToArray() | Format-Table -Wrap -AutoSize

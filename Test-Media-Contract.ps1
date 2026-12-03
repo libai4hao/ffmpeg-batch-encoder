@@ -336,6 +336,12 @@ Add-Result "并发" "worker 不抢输出根互斥量" "worker 模式直接视为
 $hasParentWatch = ($imageText -match 'worker-parent-gone')
 Add-Result "并发" "父进程消失时 worker 自停" "每个文件前检查父进程存活" $(if ($hasParentWatch) { "已检查" } else { "未见检查" }) $(if ($hasParentWatch) { "PASS" } else { "FAIL" })
 
+# 凡是进入 policySignature 的决策都必须随作业文件下发。V3.15.x 曾漏掉 quality：worker 退回
+# profile 默认 Q，产物与串行不同，清单签名还与命令行参数不符（下一轮被判 STALE）。
+$hasQualityPayload = $imageText -match 'quality\s*=\s*\[int\]\$Quality'
+$hasQualityWorker = $imageText -match '\$Quality\s*=\s*\[int\]\$workerJob\.settings\.quality'
+Add-Result "并发" "policy 参数随作业下发" "settings 含 quality，且 worker 恢复 -Quality" "$(if ($hasQualityPayload) { "settings 有" } else { "settings 缺" }) / $(if ($hasQualityWorker) { "worker 恢复" } else { "worker 未恢复" })" $(if ($hasQualityPayload -and $hasQualityWorker) { "PASS" } else { "FAIL" })
+
 # ----------------------------------------------
 # 汇总
 # ----------------------------------------------
