@@ -2,7 +2,7 @@
 
 本文是这套工具的**设计说明**：为什么这样切分、每条策略守什么底线、下一步往哪走。使用方式、参数、示例见根目录 `README.md`；分辨率数字见 `Resolution-Guide.md`；代码结构见 `docs/CODE-MAP.md`。
 
-当前代码版本 V3.15.0，配套 FFmpeg 2026-11-11 与 libvips 8.18.8 实测。**图片压缩子系统已交付到 Phase 5 的 TIFF/BMP/AVIF 输入 + 基准脚本 + 受限并发**：`Compress-Image.ps1` 支持静态图批量压缩、清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers` 默认 1（串行）可按需并发；`Benchmark-Image-Profile.ps1` 用真实流水线跑质量/体积/内存矩阵；实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`，本文 §10 只写架构约束。
+当前代码版本 V3.15.1，配套 FFmpeg 2026-11-11 与 libvips 8.18.8 实测。**图片压缩子系统已交付到 Phase 5 的 TIFF/BMP/AVIF 输入 + 基准脚本 + 受限并发**：`Compress-Image.ps1` 支持静态图批量压缩、清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers` 默认 1（串行）可按需并发；`Benchmark-Image-Profile.ps1` 用真实流水线跑质量/体积/内存矩阵；实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`，本文 §10 只写架构约束。
 
 ## 1. 目标与边界
 
@@ -117,7 +117,8 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 | V3.12.0 | 图片归档完整性 | `-RequireCompleteFile`、TIFF 输入（含灰度/CMYK/16-bit）、三个专项回归脚本 |
 | V3.13.0 | 图片格式扩展 | BMP 与 AVIF 输入、派生目标格式的 alpha 门禁、HEIC 明确拒绝、回归扩到 8 个脚本 |
 | V3.14.0 | 图片质量基准 | `Benchmark-Image-Profile.ps1`（PSNR/SSIM/峰值内存）、`Test-Image-Benchmark.ps1`、`docs/IMAGE-QUALITY-BENCHMARK.md` |
-| **V3.15.0** | **续跑源指纹与稳定性边界** | 默认 `-ResumeFingerprint hash`（视频清单补 `sourceSha256`、图片改按 ticks 比较时间戳）、异常出口统一回收（休眠请求/输出根互斥量/有界进程等待）、完整性门禁 fail-closed、`Test-Resume-Fingerprint.ps1` + `Test-Stability-Bounds.ps1` |
+| V3.15.0 | 续跑源指纹与稳定性边界 | 默认 `-ResumeFingerprint hash`（视频清单补 `sourceSha256`、图片改按 ticks 比较时间戳）、异常出口统一回收（休眠请求/输出根互斥量/有界进程等待）、完整性门禁 fail-closed、`Test-Resume-Fingerprint.ps1` + `Test-Stability-Bounds.ps1` |
+| **V3.15.1** | **旧清单补写工具** | `Repair-ResumeManifest.ps1`（只补同源条目、`-WhatIf`、备份与审计字段）、`Test-Manifest-Migration.ps1`（21 项） |
 
 更早的版本见 `CHANGELOG.md`；每个版本的验收都要求：`Test-Regression.ps1` 全过 + 相关单项测试 + 至少一次真实素材端到端（含中断续跑）。
 

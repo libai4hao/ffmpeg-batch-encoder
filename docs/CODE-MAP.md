@@ -13,8 +13,9 @@ Compress-Video.ps1        主脚本：一个文件 = 一条流水线（2047 行�
 Run-NightBatch.ps1        批次编排：读 night-batch.json（或三个 -XxxInput 参数）串行调用主脚本
 Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比速度/体积，不改归档产物
 Search-Logs.ps1           日志查询：读 JSONL 事件与 CSV，按状态/事件名/文件过滤
+Repair-ResumeManifest.ps1 旧清单补写：给 V3.14 及更早清单补 sourceSha256 / lastWriteUtcTicks（支持 -WhatIf，改写前留备份）
 profiles.json             参数参考（CRF/AQ/psy 的说明性副本，运行时以脚本内 $script:Profiles 为准；与两处脚本定义的一致性由 Test-Profile-Consistency.ps1 检查）
-Test-*.ps1                23 个集成/回归测试（视频 10、图片 10、契约 1、跨流水线稳定性 2），见 §7 与 §10.5
+Test-*.ps1                24 个集成/回归测试（视频 10、图片 10、契约 1、跨流水线稳定性 2、清单补写 1），见 §7 与 §10.5
 docs/                     方案、代码地图与审查记录（PROJECT-PLAN / CODE-MAP / REVIEW-HISTORY）
 
 [图片流水线 —— 详细地图见 §10]
@@ -195,6 +196,7 @@ V3.15 续跑与稳定性追加：`file-skip-content-changed`（`hash` 口径判 
 | `Test-Benchmark-Stall.ps1`（V3.10） | `ffmpeg` 桩只打一行进度后挂起，验证阈值校验、约 3 秒终止、`benchmark-stalled`、无 `bench-*.mp4` 残留、无残留进程 | 改 `Benchmark-Profile.ps1` 的进度读取 |
 | `Test-Resume-Fingerprint.ps1`（V3.15） | 视频：同大小同 mtime 翻转内容必须 `SKIPPED_STALE_EXISTING`、清单含 64 位 `sourceSha256`、`metadata` 口径复用并写 `FingerprintMode`、旧清单判 `MANIFEST_HAS_NO_SOURCE_SHA256`；图片：同场景 stale 且理由写明"只有 SHA-256 不同"、旧清单无 `lastWriteUtcTicks` 仍复用 | 改续跑判定 |
 | `Test-Stability-Bounds.ps1`（V3.15） | 视频空目录不留悬空休眠请求、正常批次 `keep-awake-on/off` 成对；图片空目录后同根批次不 `SKIPPED_LOCKED`、强杀后接管 abandoned 互斥量并记 `mutex-abandoned-adopted`；`-RequireCompleteFile` 放行有效 JPEG/PNG/WebP、拦下截断 JPEG/PNG；两脚本静态无无界 `WaitForExit()` | 改互斥量/休眠/进程等待/完整性门禁 |
+| `Test-Manifest-Migration.ps1`（V3.15.1） | 旧清单补写：`-WhatIf` 不落盘、补写后 hash 续跑真复用（产物 mtime 不变）、二次运行幂等、源变大 / mtime 变化 / 哈希不符全部拒绝且清单逐字节未变、图片侧同流程 | 改补写工具或清单指纹字段 |
 | `Test-Profile-Consistency.ps1`（V3.10.1） | AST 静态提取 `$script:Profiles`（主脚本）与 `$profiles`（Benchmark），与 `profiles.json` 比对集合/CRF/x265 参数/描述，并校验两处 `-Profile` ValidateSet；无需 FFmpeg，约 1 秒 | 改任一 profile 定义 |
 
 四条测试自己会造 FFmpeg 桩（`Test-Stall-Watchdog`、`Test-Verify-Timeout`、`Test-Probe-Timeout`、`Test-Benchmark-Stall`），需要 dotnet SDK；缺 SDK 时自动跳过并告警。
@@ -320,6 +322,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | `Test-Image-Benchmark.ps1` | 基准脚本冒烟：三份报告落地、CSV 行数=格数、必需列齐全、压缩率与字节数自洽（±0.02）、每格文件数、JSON 汇总字段、Markdown 表头与变体行、FFmpeg 缺失时降级 SKIP、`-NoQualityMetric` 全 SKIP 且不写画质值、`run-*` 默认清理而报告保留 | 已交付（14 项，2026-12-01 全绿） |
 | `Test-Resume-Fingerprint.ps1` | 视频与图片两侧的续跑指纹口径（同长同 mtime 篡改、`metadata` 弱口径、旧清单兼容） | 已交付（10 项，2026-12-03 全绿） |
 | `Test-Stability-Bounds.ps1` | 空输入不悬空、强杀接管互斥量、完整性门禁 fail-closed、静态无界等待检查（跨两条流水线） | 已交付（12 项，2026-12-03 全绿） |
+| `Test-Manifest-Migration.ps1` | 旧清单指纹补写工具的安全边界（只补同源条目、拒绝时零改动、补写后真复用） | 已交付（21 项，2026-12-03 全绿） |
 | `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（28 项，当前 27 PASS / 1 WARN） |
 
 ### 10.6 实现顺序与红线

@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.15.0
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.15.1
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -328,6 +328,21 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 - **输出根互斥量**：图片流水线的 `ReleaseMutex` 从批次末尾挪进 `finally`，空输入 `return`、`-WhatIf`、预检抛错都不会再让那个输出根长期 `SKIPPED_LOCKED`。同时接管 `AbandonedMutexException`：上一个实例被强杀时互斥量是 abandoned 状态，`WaitOne` 抛异常但所有权已经转过来，现在按"已获得"继续并记 `mutex-abandoned-adopted`，不再整批判 `SKIPPED_LOCKED`。
 
 对应的回归脚本是 `Test-Stability-Bounds.ps1`（空目录、强杀接管、截断源、静态无界等待检查共 12 项）。
+### 旧清单补写（V3.15.1）
+
+从 V3.14.0 升上来时，已有产物的清单没有内容指纹，`hash` 口径下第一次续跑会判 stale、整库重压一遍。`Repair-ResumeManifest.ps1` 把这一步变成显式的一次性操作：
+
+```powershell
+# 先看会改哪些：只报 WOULD_ADOPT，不落盘
+.\Repair-ResumeManifest.ps1 -Path "D:\Encoded" -WhatIf
+
+# 确认后实际补写；逐条结论另存 CSV
+.\Repair-ResumeManifest.ps1 -Path "D:\Encoded" -ReportPath ".\manifest-repair.csv"
+```
+
+它只处理"源大小 + 修改时间 + 产物大小三项都与清单一致"的条目，其余按 `SKIP_SOURCE_CHANGED` / `SKIP_OUTPUT_SIZE_MISMATCH` / `SKIP_SOURCE_CONTENT_CHANGED` 跳过并且不改清单（清单是整体重写，所以"没改"可以逐字节验证）。改写前留 `<清单>.bak-<时间戳>` 备份，并写入 `fingerprintBackfilledUtc` / `fingerprintBackfillSource` 两个审计字段。
+
+边界：它无法分辨"同大小、同 mtime、内容被换过"的源——那正是 metadata 口径的信任级别，所以建议先 `-WhatIf`。对应回归是 `Test-Manifest-Migration.ps1`（21 项）。
 ### 探测超时（V3.10）
 
 `-ProbeTimeoutSeconds`（默认 120，0=关闭）给编码前那次 ffprobe 探测加了上限。坏盘、休眠后没醒的移动硬盘、掉线的网络共享会让 ffprobe 永远不返回，以前整批在第一条日志之后就卡住；现在超过阈值即终止进程树，该文件记 `FAILED`、事件 `probe-timeout`，批次继续处理后面的文件。超时的文件不会再用一次探测去补分辨率分类，避免坏盘上每个文件交两倍等待时间。
@@ -674,10 +689,10 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.15.0）
+## 已知限制（V3.15.1）
 
 - **续跑默认读全量内容**：`-ResumeFingerprint hash`（默认）下每次续跑都会完整读一遍候选源算 SHA-256，本地盘是秒级（4 GB ≈ 3 秒，编码本身是分钟到小时级），但慢速网络盘上这一读会成为主要开销，那时可改 `-ResumeFingerprint metadata` 接受弱指纹（只信大小+mtime，遇到"同大小同 mtime 不同内容"会误复用）。
-- **旧视频清单需要一次性迁移**：V3.14.0 及更早的清单没有 `sourceSha256`，在 `hash` 口径下判 `SKIPPED_STALE_EXISTING` / `MANIFEST_HAS_NO_SOURCE_SHA256`。想重压就直接 `-Overwrite`；只想补指纹就先跑一轮 `-ResumeFingerprint metadata`，新产出的清单才带哈希。图片侧清单保持 `schemaVersion=1`、旧清单缺 `lastWriteUtcTicks` 时回退解析 ISO 串，既有图片产物无需重压。
+- **旧清单要一次性补指纹（V3.15.1 给了工具）**：V3.14.0 及更早的清单没有 `sourceSha256`（图片没有 `lastWriteUtcTicks`），在 `hash` 口径下判 `SKIPPED_STALE_EXISTING` / `MANIFEST_HAS_NO_SOURCE_SHA256`。三条路：直接 `-Overwrite` 重压；跑一轮 `-ResumeFingerprint metadata`（新产出的清单才带哈希）；或用 `Repair-ResumeManifest.ps1` 把旧清单一次性补成 `hash` 口径而**不重压**。补写只认"源大小 + 修改时间 + 产物大小三项都与清单一致"的条目，其余跳过且不改清单；它分辨不出"同大小同 mtime 但内容被换过"的源，等同 metadata 信任级别，所以先 `-WhatIf` 看清单再实跑。图片侧清单仍是 `schemaVersion=1`，旧清单缺 ticks 时回退解析 ISO 串。
 - **完整性门禁仍有覆盖盲区**：`-RequireCompleteFile` 只认 JPEG/PNG/WebP 的尾部结束标记，TIFF/BMP/AVIF 没有统一样式的结束标记，截断与否仍只能靠解码验证兜底；而且该开关默认关闭。
 - **进程"收不回来"按失败处理而不是重试**：所有进程等待都有上限（超时强杀、10 秒收敛），但若操作系统拒绝回收（不可中断状态），该文件按 `FAILED` 记账（事件 `process-kill-unreaped`），不会自动重试。
 - **Windows PowerShell 5.1 不支持**：已实测 `2>`/`2>>` 在 `Stop` 下会把 FFmpeg/FFprobe 的 stderr 变成终止性异常并留下空日志，因此所有核心脚本加 `#Requires -Version 7.0`。如确实需要 5.1，必须先把所有原生命令改成 `ProcessStartInfo` 捕获（见 `docs/REVIEW-HISTORY.md` 的 V3.8.3 一节）。

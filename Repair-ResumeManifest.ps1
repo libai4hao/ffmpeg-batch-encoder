@@ -1,0 +1,379 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+给 V3.14.0 及更早的产物清单补写内容指纹，让 V3.15.0 的 hash 续跑不必把已有产物重压一遍。
+
+.DESCRIPTION
+V3.15.0 起两条流水线默认 -ResumeFingerprint hash。旧清单里没有 sourceSha256（图片清单还没有
+lastWriteUtcTicks），升级后第一次续跑会判 MANIFEST_HAS_NO_SOURCE_SHA256 / "清单缺少可比较的源
+时间戳"，把已经验收过的产物整体重压一次。本脚本只做这一件事：为清单补上缺的指纹字段。
+
+只有下面四条全部成立才写，任一条不符就跳过并给出理由：
+
+  1. 源的当前大小与清单记录一致；
+  2. 源的当前修改时间与清单记录一致（视频比 sourceLastWriteUtcTicks；图片 ticks 优先，旧清单回退
+     解析 source.lastWriteTimeUtc 的 ISO 串）；
+  3. 产物文件仍存在，且大小与清单记录一致；
+  4. 清单版本仍是当前脚本读得懂的版本（视频 kitVersion=3.8、图片 schemaVersion=1）。
+
+风险边界（务必先读）：大小与修改时间都没变、内容却被换过的源，本脚本分辨不出来——它会按"当前内容"
+重算 SHA-256 写进清单，等于把旧产物认成新内容的产物。这正是 -ResumeFingerprint metadata 的信任级别，
+只是显式做一次并留下审计字段。要绝对安全就不要跑本脚本，让续跑重压。所以默认建议先 -WhatIf 看清单。
+
+写入前会留 <清单>.bak-<时间戳> 备份（-NoBackup 可关）；新增字段 fingerprintBackfilledUtc 与
+fingerprintBackfillSource 记录"这个哈希是补写来的"，脚本本身不会去读它们。
+
+.PARAMETER Path
+要扫描的目录（递归）或单个清单文件。可传多个。
+
+.PARAMETER Kind
+Auto 按文件名后缀识别；Video 只处理 *.ffmpeg-batch.json；Image 只处理 *.image-batch.json。
+
+.PARAMETER NoBackup
+改写前不写备份文件。
+
+.PARAMETER ReportPath
+把逐条结果另存 CSV（UTF-8 带 BOM，Excel 直接打开）。
+
+.EXAMPLE
+pwsh -NoProfile -File .\Repair-ResumeManifest.ps1 -Path D:\archive\out -WhatIf
+
+.EXAMPLE
+pwsh -NoProfile -File .\Repair-ResumeManifest.ps1 -Path D:\archive\out -ReportPath .\manifest-repair.csv
+#>
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    [Parameter(Mandatory = $true, Position = 0)]
+    [string[]]$Path,
+
+    [ValidateSet("Auto", "Video", "Image")]
+    [string]$Kind = "Auto",
+
+    [switch]$NoBackup,
+
+    [string]$ReportPath = ""
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$videoSuffix = ".ffmpeg-batch.json"
+$imageSuffix = ".image-batch.json"
+$videoSchemaVersion = "3.8"
+$imageSchemaVersion = 1
+$stampUtc = (Get-Date).ToUniversalTime().ToString("o")
+$stampTag = Get-Date -Format "yyyyMMdd-HHmmss"
+
+function Get-FileSha256([string]$FilePath) {
+    # 与两个主脚本同一实现：4 MB 分块流式哈希，多 GB 的源不会整个读进内存。
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = [IO.File]::OpenRead($FilePath)
+        $buffer = New-Object byte[] (4MB)
+        $read = 0
+        while ($true) {
+            $read = $stream.Read($buffer, 0, $buffer.Length)
+            if ($read -le 0) { break }
+            [void]$sha.TransformBlock($buffer, 0, $read, $null, 0)
+        }
+        [void]$sha.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+        return ([BitConverter]::ToString($sha.Hash)).Replace("-", "")
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $sha.Dispose()
+    }
+}
+
+function ConvertTo-UtcTicks($Value) {
+    # -1 = 读不出可比时间。ISO 串在 PowerShell 7.5+ 读回来是 DateTime，5.1/7.0-7.4 是字符串，
+    # 两条路都要认，否则同一个清单在不同版本下结论不一致。
+    if ($null -eq $Value) { return [long]-1 }
+    if ($Value -is [datetime]) {
+        $dt = [datetime]$Value
+        if ($dt.Kind -eq [System.DateTimeKind]::Unspecified) { $dt = [datetime]::SpecifyKind($dt, [System.DateTimeKind]::Utc) }
+        return [long]$dt.ToUniversalTime().Ticks
+    }
+    if ($Value -is [long] -or $Value -is [int] -or $Value -is [double]) {
+        $number = [long]$Value
+        if ($number -gt 0) { return $number }
+        return [long]-1
+    }
+    $text = ([string]$Value).Trim()
+    if ([string]::IsNullOrWhiteSpace($text)) { return [long]-1 }
+    $parsed = [datetime]::MinValue
+    $styles = [Globalization.DateTimeStyles]::RoundtripKind
+    if ([datetime]::TryParse($text, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsed)) {
+        return [long]$parsed.ToUniversalTime().Ticks
+    }
+    return [long]-1
+}
+
+function Get-ObjectField($Object, [string]$Name, $Default = $null) {
+    if ($null -eq $Object) { return $Default }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $Default }
+    return $property.Value
+}
+
+function Set-ManifestField($Object, [string]$Name, $Value) {
+    if ($null -eq $Object.PSObject.Properties[$Name]) {
+        $Object | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
+    } else {
+        $Object.PSObject.Properties[$Name].Value = $Value
+    }
+}
+
+function Write-ManifestFile([string]$ManifestPath, [object]$Record, [int]$Depth) {
+    # 与主脚本写清单的口径保持一致：无 BOM、CRLF、缩进由 ConvertTo-Json 决定。
+    $json = ($Record | ConvertTo-Json -Depth $Depth)
+    $json = [regex]::Replace($json, "(?<!\r)\n", "`r`n")
+    if (-not $json.EndsWith("`r`n")) { $json += "`r`n" }
+    [IO.File]::WriteAllText($ManifestPath, $json, (New-Object Text.UTF8Encoding($false)))
+}
+
+function New-Row([string]$KindName, [string]$ManifestPath) {
+    return [ordered]@{
+        Kind       = $KindName
+        Status     = ""
+        Detail     = ""
+        Manifest   = $ManifestPath
+        Source     = ""
+        Output     = ""
+        Sha256     = ""
+        Adopted    = $false
+    }
+}
+
+function Complete-Row($Row, [string]$Status, [string]$Detail) {
+    $Row.Status = $Status
+    $Row.Detail = $Detail
+    return [pscustomobject]$Row
+}
+
+function Save-Backup([string]$ManifestPath) {
+    if ($NoBackup) { return "" }
+    $backup = "$ManifestPath.bak-$stampTag"
+    Copy-Item -LiteralPath $ManifestPath -Destination $backup -Force
+    return $backup
+}
+
+function Repair-VideoManifest([string]$ManifestPath) {
+    $row = New-Row "Video" $ManifestPath
+    $dest = $ManifestPath.Substring(0, $ManifestPath.Length - $videoSuffix.Length)
+    $row.Output = $dest
+    if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) {
+        return Complete-Row $row "SKIP_OUTPUT_MISSING" "清单在，但产物文件不存在"
+    }
+
+    $record = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+    $schema = [string](Get-ObjectField $record "kitVersion" "")
+    if ($schema -ne $videoSchemaVersion) {
+        return Complete-Row $row "SKIP_OLD_SCHEMA" "清单 kitVersion=$schema，续跑本来就按旧版本重压"
+    }
+
+    $sourcePath = [string](Get-ObjectField $record "source" "")
+    $row.Source = $sourcePath
+    if ([string]::IsNullOrWhiteSpace($sourcePath) -or -not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+        return Complete-Row $row "SKIP_SOURCE_MISSING" "清单记录的源文件不存在"
+    }
+
+    $source = Get-Item -LiteralPath $sourcePath
+    $recordedBytes = [long](Get-ObjectField $record "sourceBytes" -1)
+    $recordedTicks = [long](Get-ObjectField $record "sourceLastWriteUtcTicks" -1)
+    if ($source.Length -ne $recordedBytes) {
+        return Complete-Row $row "SKIP_SOURCE_CHANGED" "源大小不符（现在 $($source.Length)，清单 $recordedBytes）"
+    }
+    if ($recordedTicks -lt 0 -or $source.LastWriteTimeUtc.Ticks -ne $recordedTicks) {
+        return Complete-Row $row "SKIP_SOURCE_CHANGED" "源修改时间不符（现在 $($source.LastWriteTimeUtc.Ticks)，清单 $recordedTicks）"
+    }
+
+    $recordedOutputBytes = [long](Get-ObjectField $record "outputBytes" -1)
+    $outputInfo = Get-Item -LiteralPath $dest
+    if ($recordedOutputBytes -ge 0 -and $outputInfo.Length -ne $recordedOutputBytes) {
+        return Complete-Row $row "SKIP_OUTPUT_SIZE_MISMATCH" "产物大小不符（现在 $($outputInfo.Length)，清单 $recordedOutputBytes）"
+    }
+
+    $hash = Get-FileSha256 $sourcePath
+    $row.Sha256 = $hash
+    $recordedSha = [string](Get-ObjectField $record "sourceSha256" "")
+    $recordedMode = [string](Get-ObjectField $record "fingerprintMode" "")
+    if (-not [string]::IsNullOrEmpty($recordedSha)) {
+        if ($recordedSha -ne $hash) {
+            return Complete-Row $row "SKIP_SOURCE_CONTENT_CHANGED" "清单已有 SHA-256 且与当前源不同；旧产物确实失效，应重压"
+        }
+        if ($recordedMode -eq "hash") {
+            return Complete-Row $row "ALREADY_OK" "已记录内容指纹，无需改写"
+        }
+    }
+
+    if (-not $PSCmdlet.ShouldProcess($ManifestPath, "补写 sourceSha256/fingerprintMode")) {
+        return Complete-Row $row "WOULD_ADOPT" "符合补写条件（-WhatIf 未执行）"
+    }
+
+    $backup = Save-Backup $ManifestPath
+    Set-ManifestField $record "sourceSha256" $hash
+    Set-ManifestField $record "fingerprintMode" "hash"
+    Set-ManifestField $record "fingerprintBackfilledUtc" $stampUtc
+    Set-ManifestField $record "fingerprintBackfillSource" "Repair-ResumeManifest.ps1（按大小+修改时间认定同源）"
+    Write-ManifestFile $ManifestPath $record 5
+    $row.Adopted = $true
+    $detail = "已补写内容指纹"
+    if ($backup) { $detail += "；备份 $([IO.Path]::GetFileName($backup))" }
+    return Complete-Row $row "ADOPTED" $detail
+}
+
+function Repair-ImageManifest([string]$ManifestPath) {
+    $row = New-Row "Image" $ManifestPath
+    $dest = $ManifestPath.Substring(0, $ManifestPath.Length - $imageSuffix.Length)
+    $row.Output = $dest
+    if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) {
+        return Complete-Row $row "SKIP_OUTPUT_MISSING" "清单在，但产物文件不存在"
+    }
+
+    $record = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+    $schema = 0
+    [void][int]::TryParse([string](Get-ObjectField $record "schemaVersion" 0), [ref]$schema)
+    if ($schema -ne $imageSchemaVersion) {
+        return Complete-Row $row "SKIP_OLD_SCHEMA" "清单 schemaVersion=$schema，续跑本来就按未托管重压"
+    }
+
+    $sourceNode = Get-ObjectField $record "source" $null
+    if ($null -eq $sourceNode) {
+        return Complete-Row $row "SKIP_NO_SOURCE_NODE" "清单缺少 source 节点"
+    }
+    $sourcePath = [string](Get-ObjectField $sourceNode "fullPath" "")
+    $row.Source = $sourcePath
+    if ([string]::IsNullOrWhiteSpace($sourcePath) -or -not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+        return Complete-Row $row "SKIP_SOURCE_MISSING" "清单记录的源文件不存在"
+    }
+
+    $source = Get-Item -LiteralPath $sourcePath
+    $recordedLength = [long](Get-ObjectField $sourceNode "length" -1)
+    if ($source.Length -ne $recordedLength) {
+        return Complete-Row $row "SKIP_SOURCE_CHANGED" "源大小不符（现在 $($source.Length)，清单 $recordedLength）"
+    }
+    $recordedTicks = ConvertTo-UtcTicks (Get-ObjectField $sourceNode "lastWriteUtcTicks" $null)
+    $ticksSource = "ticks"
+    if ($recordedTicks -lt 0) {
+        $recordedTicks = ConvertTo-UtcTicks (Get-ObjectField $sourceNode "lastWriteTimeUtc" $null)
+        $ticksSource = "ISO"
+    }
+    if ($recordedTicks -lt 0) {
+        return Complete-Row $row "SKIP_NO_MTIME" "清单没有可比较的源时间戳"
+    }
+    if ($source.LastWriteTimeUtc.Ticks -ne $recordedTicks) {
+        return Complete-Row $row "SKIP_SOURCE_CHANGED" "源修改时间不符（现在 $($source.LastWriteTimeUtc.Ticks)，清单 $recordedTicks）"
+    }
+
+    $outputNode = Get-ObjectField $record "output" $null
+    $recordedOutputLength = [long](Get-ObjectField $outputNode "length" -1)
+    $outputInfo = Get-Item -LiteralPath $dest
+    if ($recordedOutputLength -ge 0 -and $outputInfo.Length -ne $recordedOutputLength) {
+        return Complete-Row $row "SKIP_OUTPUT_SIZE_MISMATCH" "产物大小不符（现在 $($outputInfo.Length)，清单 $recordedOutputLength）"
+    }
+
+    $hash = Get-FileSha256 $sourcePath
+    $row.Sha256 = $hash
+    $recordedSha = [string](Get-ObjectField $sourceNode "sha256" "")
+    $recordedMode = [string](Get-ObjectField $record "fingerprintMode" "")
+    if (-not [string]::IsNullOrEmpty($recordedSha)) {
+        if ($recordedSha -ne $hash) {
+            return Complete-Row $row "SKIP_SOURCE_CONTENT_CHANGED" "清单已有 SHA-256 且与当前源不同；旧产物确实失效，应重压"
+        }
+        if ($recordedMode -eq "hash" -and (Get-ObjectField $sourceNode "lastWriteUtcTicks" $null) -ne $null) {
+            return Complete-Row $row "ALREADY_OK" "已记录内容指纹与 ticks，无需改写"
+        }
+    }
+
+    if (-not $PSCmdlet.ShouldProcess($ManifestPath, "补写 source.lastWriteUtcTicks/sha256 与 fingerprintMode")) {
+        return Complete-Row $row "WOULD_ADOPT" "符合补写条件（-WhatIf 未执行）"
+    }
+
+    $backup = Save-Backup $ManifestPath
+    Set-ManifestField $sourceNode "lastWriteUtcTicks" ([long]$source.LastWriteTimeUtc.Ticks)
+    Set-ManifestField $sourceNode "sha256" $hash
+    Set-ManifestField $record "fingerprintMode" "hash"
+    Set-ManifestField $record "fingerprintBackfilledUtc" $stampUtc
+    Set-ManifestField $record "fingerprintBackfillSource" "Repair-ResumeManifest.ps1（按大小+修改时间认定同源，时间取自 $ticksSource）"
+    Write-ManifestFile $ManifestPath $record 8
+    $row.Adopted = $true
+    $detail = "已补写内容指纹（时间戳来源 $ticksSource）"
+    if ($backup) { $detail += "；备份 $([IO.Path]::GetFileName($backup))" }
+    return Complete-Row $row "ADOPTED" $detail
+}
+
+# ---------------------------------------------------------------------------
+# 入口：收集清单 -> 逐条判定 -> 汇总
+# ---------------------------------------------------------------------------
+$targets = New-Object System.Collections.Generic.List[string]
+foreach ($entry in $Path) {
+    if (-not (Test-Path -LiteralPath $entry)) { throw "路径不存在：$entry" }
+    $item = Get-Item -LiteralPath $entry
+    if ($item.PSIsContainer) {
+        foreach ($file in Get-ChildItem -LiteralPath $item.FullName -Recurse -File -ErrorAction SilentlyContinue) {
+            $name = $file.Name
+            if ($name.EndsWith($videoSuffix, [StringComparison]::OrdinalIgnoreCase)) {
+                if ($Kind -ne "Image") { $targets.Add($file.FullName) }
+            } elseif ($name.EndsWith($imageSuffix, [StringComparison]::OrdinalIgnoreCase)) {
+                if ($Kind -ne "Video") { $targets.Add($file.FullName) }
+            }
+        }
+    } elseif ($item.Name.EndsWith($videoSuffix, [StringComparison]::OrdinalIgnoreCase)) {
+        if ($Kind -ne "Image") { $targets.Add($item.FullName) }
+    } elseif ($item.Name.EndsWith($imageSuffix, [StringComparison]::OrdinalIgnoreCase)) {
+        if ($Kind -ne "Video") { $targets.Add($item.FullName) }
+    } else {
+        throw "不是本工具认识的清单文件（应以 $videoSuffix 或 $imageSuffix 结尾）：$($item.FullName)"
+    }
+}
+
+if ($targets.Count -eq 0) {
+    Write-Host "没有找到清单文件，什么都没做。" -ForegroundColor Yellow
+    return
+}
+
+$results = New-Object System.Collections.Generic.List[object]
+foreach ($manifestPath in $targets) {
+    try {
+        if ($manifestPath.EndsWith($videoSuffix, [StringComparison]::OrdinalIgnoreCase)) {
+            $results.Add((Repair-VideoManifest $manifestPath))
+        } else {
+            $results.Add((Repair-ImageManifest $manifestPath))
+        }
+    } catch {
+        $row = New-Row "Unknown" $manifestPath
+        $results.Add((Complete-Row $row "FAILED" $_.Exception.Message))
+    }
+}
+
+$order = @("ADOPTED", "WOULD_ADOPT", "ALREADY_OK", "SKIP_SOURCE_CONTENT_CHANGED", "SKIP_SOURCE_CHANGED", "SKIP_OUTPUT_SIZE_MISMATCH", "SKIP_OUTPUT_MISSING", "SKIP_SOURCE_MISSING", "SKIP_NO_MTIME", "SKIP_NO_SOURCE_NODE", "SKIP_OLD_SCHEMA", "FAILED")
+foreach ($status in $order) {
+    $group = @($results | Where-Object { $_.Status -eq $status })
+    if ($group.Count -eq 0) { continue }
+    foreach ($result in $group) {
+        $color = switch ($status) {
+            "ADOPTED" { "Green" }
+            "WOULD_ADOPT" { "Cyan" }
+            "FAILED" { "Red" }
+            default { if ($status -eq "ALREADY_OK") { "DarkGray" } else { "Yellow" } }
+        }
+        Write-Host ("[{0}] {1} | {2}" -f $status, $result.Manifest, $result.Detail) -ForegroundColor $color
+    }
+}
+
+$adopted = @($results | Where-Object { $_.Status -eq "ADOPTED" }).Count
+$would = @($results | Where-Object { $_.Status -eq "WOULD_ADOPT" }).Count
+$ok = @($results | Where-Object { $_.Status -eq "ALREADY_OK" }).Count
+$skipped = @($results | Where-Object { $_.Status -like "SKIP_*" }).Count
+$failed = @($results | Where-Object { $_.Status -eq "FAILED" }).Count
+Write-Host ""
+Write-Host ("清单 {0} 个：补写 {1}，-WhatIf 待补写 {2}，无需改动 {3}，跳过 {4}，失败 {5}" -f $results.Count, $adopted, $would, $ok, $skipped, $failed)
+
+if (-not [string]::IsNullOrWhiteSpace($ReportPath)) {
+    $csv = ($results | ConvertTo-Csv -NoTypeInformation) -join "`r`n"
+    [IO.File]::WriteAllText($ReportPath, $csv + "`r`n", (New-Object Text.UTF8Encoding($true)))
+    Write-Host "逐条结果：$ReportPath"
+}
+
+if ($failed -gt 0) { exit 1 }
