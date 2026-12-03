@@ -319,6 +319,15 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 .\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -StallTimeoutSeconds 0
 ```
 
+### 进程等待、休眠与互斥量（稳定性边界）
+
+异常出口上的资源回收以前有三处缺口，现在统一收进 `try/finally`：
+
+- **进程等待都有上限**：`Wait-ProcessExitBounded` 负责"进程该退却没退"——等待超时后强杀进程树、再给 10 秒收敛窗口，仍收不回来就记 `process-kill-timeout` / `process-kill-unreaped`，让该文件按 `FAILED` 记账，不再有裸 `WaitForExit()` 把整批挂死。唯一保留无上限等待的是 `TimeoutSeconds = 0` 的分支，那是调用方显式要求"不限时"（长解码验证）。
+- **休眠请求成对**：`SetThreadExecutionState` 的请求改为在受保护区内发出，恢复只由 `finally` 调一次（`Exit-KeepAwake` 幂等）。空输入、输出碰撞预检抛错、Ctrl+C、终止性错误都不会再把机器钉在"禁止休眠"状态。
+- **输出根互斥量**：图片流水线的 `ReleaseMutex` 从批次末尾挪进 `finally`，空输入 `return`、`-WhatIf`、预检抛错都不会再让那个输出根长期 `SKIPPED_LOCKED`。同时接管 `AbandonedMutexException`：上一个实例被强杀时互斥量是 abandoned 状态，`WaitOne` 抛异常但所有权已经转过来，现在按"已获得"继续并记 `mutex-abandoned-adopted`，不再整批判 `SKIPPED_LOCKED`。
+
+对应的回归脚本是 `Test-Stability-Bounds.ps1`（空目录、强杀接管、截断源、静态无界等待检查共 12 项）。
 ### 探测超时（V3.10）
 
 `-ProbeTimeoutSeconds`（默认 120，0=关闭）给编码前那次 ffprobe 探测加了上限。坏盘、休眠后没醒的移动硬盘、掉线的网络共享会让 ffprobe 永远不返回，以前整批在第一条日志之后就卡住；现在超过阈值即终止进程树，该文件记 `FAILED`、事件 `probe-timeout`，批次继续处理后面的文件。超时的文件不会再用一次探测去补分辨率分类，避免坏盘上每个文件交两倍等待时间。
@@ -601,11 +610,11 @@ D:\Encoded\Movies\
 
 **完整解码验证**：产物先以 `.partial` 写着，结构回读 + 源指纹复核之后，再用 `vips --vips-fatal avg` 整幅解码一遍，通过才 rename 成正式文件——所以归档里不会出现"能读头、解不动"的图。`-NoDecodeVerify` 跳过这一步（清单记 `STRUCTURE_ONLY`，续跑不把它当已验证）；`-VerifyExistingDecode` 对**本次复用的每个产物**重做一次完整解码（即使清单里已记过 `FULL_DECODE`），解不动就判 `SKIPPED_INVALID_EXISTING`——用来给归档做定期体检，能发现"字节数没变但内容被就地改坏"的产物。
 
-**源文件完整性**：默认不检查源文件是否被截断——libvips 会把截断的 JPEG 容错解码（缺的区域补灰），产物还能通过完整解码验证，于是归档里会出现"能读、但下半截是灰的"图。做归档时建议加 `-RequireCompleteFile`：编码前只看源文件尾部的结束标记（JPEG 的 `FF D9`、PNG 的 `IEND`、WebP 的 RIFF 声明长度、GIF 的 `0x3B`），缺失就判 `FAILED` 且不产出；EOI 之后带厂商私有段或尾部垃圾的仍照常放行。代价是每个候选多读一次文件尾部（最多 64 KB），大批量下可以忽略。
+**源文件完整性**：默认不检查源文件是否被截断——libvips 会把截断的 JPEG 容错解码（缺的区域补灰），产物还能通过完整解码验证，于是归档里会出现"能读、但下半截是灰的"图。做归档时建议加 `-RequireCompleteFile`：编码前只看源文件尾部的结束标记（JPEG 的 `FF D9`、PNG 的 `IEND` 连同固定 CRC `AE 42 60 82` 共八字节、WebP 的 RIFF 声明长度），缺失就判 `FAILED` 且不产出；EOI 之后带厂商私有段或尾部垃圾的仍照常放行。**尾部读不动也判 `FAILED`**（权限、坏扇区、网络共享掉线），门禁打开时不产出不可信的源——以前这个分支会静默放行。GIF 的 `0x3B` 检查已删除：GIF 不在支持格式里，编码前就按 `SKIPPED_UNSUPPORTED_FORMAT` 拦下，那段代码从来执行不到。代价是每个候选多读一次文件尾部（最多 64 KB），大批量下可以忽略。
 
 退出码：`0` 无失败/无"需处理"（各类明确跳过、`SKIPPED_LOCKED` 都算正常）、`1` 有 `FAILED` 或三种 "EXISTING" 状态、`2` 没有找到输入图片；默认写 `$global:ImageBatchExitCode`，加 `-ExitWithCode` 才真正 `exit`（便于在同一会话里串多个批次）。参数、依赖或路径错误属于启动期错误，表现为抛异常、退出码 `1`，不会走到 `2`。单文件超时由 `-FileTimeoutSeconds`（默认 600）控制，超时终止进程树、不发布半成品；失败时临时文件默认删除，加 `-KeepFailedTemp` 保留现场（日志会记 `failed-temp-kept`）。
 
-同一输出根不允许两个实例同时写（命名互斥量 `Global\ffmpeg-batch-encoder-image-<路径哈希>`，权限不足时降级 `Local\`）：抢不到就把整批记 `SKIPPED_LOCKED`，不猜也不并发写。
+同一输出根不允许两个实例同时写（命名互斥量 `Global\ffmpeg-batch-encoder-image-<路径哈希>`，权限不足时降级 `Local\`）：抢不到就把整批记 `SKIPPED_LOCKED`，不猜也不并发写；互斥量在脚本退出前必定释放（批次主体整体包在 `try/finally` 里），上一个实例被强杀留下 abandoned 状态时本次实例接管并记 `mutex-abandoned-adopted`。
 
 **并发与限流**：默认严格串行（`-MaxWorkers 1`）。要提速时给 `-MaxWorkers N`，起的是**独立的 pwsh worker 子进程**，父进程只负责扫描、分片、合并与出报表——所以并发度是进程数，不是线程数。
 

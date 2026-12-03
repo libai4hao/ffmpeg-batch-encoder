@@ -53,10 +53,11 @@
     续跑不会把它当成"完整解码通过"。
 
 .PARAMETER RequireCompleteFile
-    结构性完整性检查：编码前先看源文件尾部该有的结束标记（JPEG 的 FF D9、PNG 的 IEND、WebP 的
-    RIFF 长度、GIF 的 0x3B），缺失即判 FAILED、不产出。默认关闭以保持历史行为——libvips 会把
-    截断的 JPEG 容错解码（缺的区域补灰）并顺利通过完整解码验证，归档里就会出现"能读但下半截
-    是灰的"图。做归档时建议打开。
+    结构性完整性检查：编码前先看源文件尾部该有的结束标记（JPEG 的 FF D9、PNG 的 IEND+固定 CRC、
+    WebP 的 RIFF 声明长度），缺失即判 FAILED、不产出。源文件尾部读不动（权限、坏扇区、网络共享
+    掉线）同样判 FAILED——门禁打开时不产出不可信的源，而不是静默放过。默认关闭以保持历史行为——
+    libvips 会把截断的 JPEG 容错解码（缺的区域补灰）并顺利通过完整解码验证，归档里就会出现
+    "能读但下半截是灰的"图。做归档时建议打开。TIFF/BMP/AVIF 没有统一的尾部结束标记，不在检查范围内。
 
 .PARAMETER VerifyExistingDecode
     对本次续跑复用的每个既有产物强制重做一次完整解码（即使清单里已经记过 FULL_DECODE）。
@@ -366,6 +367,8 @@ if (-not $script:WorkerMode) { [IO.File]::WriteAllText($script:CsvFile, $csvHead
 # Global 创建成功但 WaitOne 拿不到，说明确实有另一个实例，必须判 LOCKED——不能降级到 Local 蒙混过去。
 $script:Mutex = $null
 $script:MutexAcquired = $false
+$script:MutexAbandoned = $false
+$script:MutexName = ""
 if (-not $script:WorkerMode) {
     $mutexSuffix = (Get-StringSha256 $script:OutputRoot).Substring(0, 32)
     foreach ($scope in @("Global", "Local")) {
@@ -376,7 +379,16 @@ if (-not $script:WorkerMode) {
             $script:Mutex = $null
             continue
         }
-        if ($script:Mutex.WaitOne(0)) { $script:MutexAcquired = $true }
+        $script:MutexName = $mutexName
+        try {
+            if ($script:Mutex.WaitOne(0)) { $script:MutexAcquired = $true }
+        } catch [System.Threading.AbandonedMutexException] {
+            # 上一个实例被强制终止（Ctrl+C、任务管理器、崩溃）时互斥量处于 abandoned 状态：WaitOne
+            # 会抛异常，但所有权已经交给本次调用。按"已获得"继续，否则这个输出根会永久 LOCKED，
+            # 运维上只能重启机器或等句柄被回收才能自愈。视频侧逐目录锁同样按这种方式处理。
+            $script:MutexAcquired = $true
+            $script:MutexAbandoned = $true
+        }
         break
     }
 } else {
@@ -406,6 +418,41 @@ function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "
     Add-Content -LiteralPath $script:EventsFile -Value ($record | ConvertTo-Json -Compress -Depth 8) -Encoding UTF8
 }
 
+# abandoned 只可能在 Write-Log 定义之前被检测到（互斥量在启动期就获取），所以在这里补记一次。
+if ($script:MutexAbandoned) {
+    Write-Log "输出根互斥量处于 abandoned 状态（上一个实例被强制终止），已接管并继续本批" "WARN" "mutex-abandoned-adopted" @{ mutex = $script:MutexName }
+}
+
+
+function Wait-ProcessExitBounded([Diagnostics.Process]$Process, [int]$WaitMilliseconds, [string]$Context, [hashtable]$Data = $null) {
+    # 裸 WaitForExit() 没有上限：子进程卡在不可中断状态（坏盘、休眠的 USB 盘、僵死的网络共享、
+    # 被挂起的驱动）时那一行永远不返回，整批停在原地且没有任何日志线索。所有等待都必须有天花板：
+    # 超时后强杀进程树、再给 10 秒收敛窗口；仍收不回来就返回 $false，由调用方改判失败。
+    if ($Process.HasExited) { return $true }
+    if ($Process.WaitForExit($WaitMilliseconds)) { return $true }
+    $eventData = @{ context = $Context; waitMilliseconds = $WaitMilliseconds }
+    if ($null -ne $Data) { foreach ($key in $Data.Keys) { $eventData[$key] = $Data[$key] } }
+    Write-Log "进程 $WaitMilliseconds 毫秒内未退出，强制终止（$Context）" "WARN" "process-kill-timeout" $eventData
+    try { $Process.Kill($true) } catch { try { $Process.Kill() } catch {} }
+    if ($Process.WaitForExit(10000)) { return $true }
+    Write-Log "强制终止后 10 秒仍未退出（$Context），放弃等待并交回调用方" "ERROR" "process-kill-unreaped" $eventData
+    return $false
+}
+
+
+function Release-OutputMutex {
+    # 幂等释放：只在真正持有锁时 Release，Dispose 之后把状态清掉，重复调用是空操作。
+    # 放在批次主体的 finally 里调用，任何出口（空输入、-WhatIf、预检抛错、Ctrl+C）都会走到。
+    if ($script:MutexAcquired -and $null -ne $script:Mutex) {
+        try { [void]$script:Mutex.ReleaseMutex() } catch {}
+    }
+    if ($null -ne $script:Mutex) {
+        try { $script:Mutex.Dispose() } catch {}
+        $script:Mutex = $null
+    }
+    $script:MutexAcquired = $false
+}
+
 # ---------------------------------------------------------------------------
 # 原生调用：ArgumentList + 双流捕获 + 进程树超时终止。
 # 不走 PowerShell 的 2>：输出目录里带 [ ] 时会被当通配符（视频侧踩过，见 REVIEW-HISTORY V3.8.5）。
@@ -432,11 +479,14 @@ function Invoke-VipsNative([string[]]$Arguments, [string]$LogPath, [int]$Timeout
         if ($TimeoutSeconds -gt 0) {
             if (-not $process.WaitForExit([int]($TimeoutSeconds * 1000))) {
                 $timedOut = $true
-                try { $process.Kill($true) } catch { try { $process.Kill() } catch {} }
-                [void]$process.WaitForExit(10000)
+                # Kill 之后也必须有时限：进程处于不可中断状态时，裸 WaitForExit() 会把整批挂死。
+                [void](Wait-ProcessExitBounded -Process $process -WaitMilliseconds 10000 -Context "vips-timeout-kill" -Data @{ command = ($Arguments -join " ") })
             }
+        } else {
+            # TimeoutSeconds = 0 是调用方明确要求"不限时"，保持历史语义。
+            $process.WaitForExit()
         }
-        if (-not $process.HasExited) { $process.WaitForExit() }
+        if (-not $process.HasExited) { throw "vips 进程在强制终止后仍未退出：$script:Vips" }
         $stdout = $stdoutTask.GetAwaiter().GetResult()
         $stderr = $stderrTask.GetAwaiter().GetResult()
         if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
@@ -471,11 +521,13 @@ function Invoke-VipsHeader([string[]]$Arguments, [int]$TimeoutSeconds = 60) {
         if ($TimeoutSeconds -gt 0) {
             if (-not $process.WaitForExit([int]($TimeoutSeconds * 1000))) {
                 $timedOut = $true
-                try { $process.Kill($true) } catch { try { $process.Kill() } catch {} }
-                [void]$process.WaitForExit(10000)
+                [void](Wait-ProcessExitBounded -Process $process -WaitMilliseconds 10000 -Context "vipsheader-timeout-kill" -Data @{ command = ($Arguments -join " ") })
             }
+        } else {
+            # TimeoutSeconds = 0 是调用方明确要求"不限时"，保持历史语义。
+            $process.WaitForExit()
         }
-        if (-not $process.HasExited) { $process.WaitForExit() }
+        if (-not $process.HasExited) { throw "vipsheader 进程在强制终止后仍未退出：$script:VipsHeader" }
         return [pscustomobject]@{
             ExitCode = $process.ExitCode
             Output = $stdoutTask.GetAwaiter().GetResult()
@@ -590,7 +642,10 @@ function Test-SourceFileComplete {
             $stream.Dispose()
         }
     } catch {
-        return [pscustomobject]@{ Complete = $true; Reason = "" }   # 读不动就不在这里拦，交给后面的探测
+        # fail-closed：打开 -RequireCompleteFile 就是"源不可信就不产出"。读不动（权限、坏扇区、
+        # 网络共享掉线、正被别的进程写）与"尾部没有结束标记"一样不可信，这里必须判不完整并写明原因。
+        # 历史实现在这个分支 return $true（fail-open），等于让门禁在最需要它的时候静默放过。
+        return [pscustomobject]@{ Complete = $false; Reason = "源文件尾部无法读取（$($_.Exception.Message)），按 -RequireCompleteFile 判为不完整" }
     }
 
     switch ($Magic) {
@@ -604,9 +659,17 @@ function Test-SourceFileComplete {
             return [pscustomobject]@{ Complete = $false; Reason = "缺少 JPEG 结束标记（FF D9），文件被截断" }
         }
         "PNG" {
-            $text = [Text.Encoding]::GetEncoding(28591).GetString($tail)
-            if ($text.Contains("IEND")) { return [pscustomobject]@{ Complete = $true; Reason = "" } }
-            return [pscustomobject]@{ Complete = $false; Reason = "缺少 PNG IEND 块，文件被截断" }
+            # 只找 ASCII "IEND" 会误判：IDAT 压缩流里可能恰好出现这四个字节。IEND 是长度 0 的块，
+            # 后面紧跟固定 CRC AE 42 60 82，所以按"IEND + CRC"这八个字节扫尾部，才算结构校验。
+            $signature = [byte[]](0x49,0x45,0x4E,0x44,0xAE,0x42,0x60,0x82)
+            for ($i = $tail.Length - $signature.Length; $i -ge 0; $i--) {
+                $hit = $true
+                for ($k = 0; $k -lt $signature.Length; $k++) {
+                    if ($tail[$i + $k] -ne $signature[$k]) { $hit = $false; break }
+                }
+                if ($hit) { return [pscustomobject]@{ Complete = $true; Reason = "" } }
+            }
+            return [pscustomobject]@{ Complete = $false; Reason = "缺少 PNG IEND 块（含固定 CRC），文件被截断" }
         }
         "WebP" {
             # RIFF 头里的长度必须与实际文件长度一致（+8 字节头）；不一致说明写到一半断了。
@@ -622,14 +685,11 @@ function Test-SourceFileComplete {
             if ($declared -gt 0 -and ($declared + 8) -eq $actual) { return [pscustomobject]@{ Complete = $true; Reason = "" } }
             return [pscustomobject]@{ Complete = $false; Reason = "RIFF 声明长度与实际不符（声明 $declared、实际 $($actual - 8)），文件被截断" }
         }
-        "GIF" {
-            # GIF 以 0x3B 结尾；尾部垃圾在真实素材里不罕见，所以扫尾部而不是只看最后一字节。
-            for ($i = $tail.Length - 1; $i -ge 0; $i--) {
-                if ($tail[$i] -eq 0x3B) { return [pscustomobject]@{ Complete = $true; Reason = "" } }
-            }
-            return [pscustomobject]@{ Complete = $false; Reason = "缺少 GIF 结束符（0x3B），文件被截断" }
-        }
+        # GIF 分支已删除：GIF 不在 SupportedSourceFormats 里，编码前就在"格式不支持"那一关被
+        # SKIPPED_UNSUPPORTED_FORMAT 拦下，这里的 0x3B 检查从来不可能执行到（V3.12.0 的覆盖声明是空转）。
         default {
+            # TIFF / BMP / AVIF 没有统一的尾部结束标记（TIFF 靠 IFD 链、BMP 靠头里的字节数字段），
+            # 不做结构校验是已知边界；这些格式的截断由后续 vips 探测/完整解码验证兜底。
             return [pscustomobject]@{ Complete = $true; Reason = "" }
         }
     }
@@ -800,6 +860,10 @@ function Assert-NoOutputCollision([object[]]$Items) {
 # ---------------------------------------------------------------------------
 # 扫描（worker 模式下改为读父进程给的作业清单，不重新扫描/探测）
 # ---------------------------------------------------------------------------
+# 从这里到脚本结束整体包在 try/finally 里：空输入 return、-WhatIf、碰撞预检抛错、Ctrl+C、
+# worker 的 exit 0 都必须先释放输出根互斥量，否则那个输出根会被一个已经不存在的实例长期占用
+# （对外表现为后续批次一直 SKIPPED_LOCKED）。主体缩进保持不动，块边界由这两行注释标出。
+try {
 if ($null -ne $workerJob) {
     $items = New-Object System.Collections.Generic.List[object]
     $work = New-Object System.Collections.Generic.List[object]
@@ -1771,7 +1835,12 @@ function Invoke-ImageWorkerBatch {
 
         $rows = @{}
         foreach ($slot in $processes) {
-            $slot.Process.WaitForExit()
+            # worker 自己按 -FileTimeoutSeconds 收尾，但卡在不可中断状态时同样收不回来：父进程给一个
+            # 由"单文件超时 × 本分片候选数"推出的上限，超了就强杀并让该分片按 FAILED 记账。
+            $slotCeiling = [int][math]::Min([int]::MaxValue, ([double]$FileTimeoutSeconds * [double]$Work.Count + 600) * 1000)
+            [void](Wait-ProcessExitBounded -Process $slot.Process -WaitMilliseconds $slotCeiling -Context "image-worker" -Data @{ workerIndex = $slot.Index; waitSeconds = [math]::Round($slotCeiling / 1000.0, 1) })
+            # 收不回来的进程读 ExitCode 会抛异常，用一个哨兵值让下面的日志/记账继续走完。
+            $slotExitCode = if ($slot.Process.HasExited) { $slot.Process.ExitCode } else { -1 }
             $outText = ""
             $errText = ""
             try { $outText = $slot.StdOut.GetAwaiter().GetResult() } catch {}
@@ -1789,12 +1858,12 @@ function Invoke-ImageWorkerBatch {
                         if ($sequenceOf.ContainsKey($key)) { $rows[[int]$sequenceOf[$key]] = $row; $adopted++ }
                         else { Write-Log "worker $($slot.Index) 回传了未知文件的行：$key" "WARN" "worker-row-unknown" @{ workerIndex = $slot.Index; source = $key; status = $row.Status } }
                     }
-                    Write-Log "worker $($slot.Index) 完成：$($result.rowCount) 行，采纳 $adopted（退出码 $($slot.Process.ExitCode)）" "INFO" "worker-finished" @{ workerIndex = $slot.Index; rowCount = $result.rowCount; adopted = $adopted; exitCode = $slot.Process.ExitCode }
+                    Write-Log "worker $($slot.Index) 完成：$($result.rowCount) 行，采纳 $adopted（退出码 $slotExitCode）" "INFO" "worker-finished" @{ workerIndex = $slot.Index; rowCount = $result.rowCount; adopted = $adopted; exitCode = $slotExitCode }
                 } catch {
                     Write-Log "worker $($slot.Index) 结果文件无法解析：$($_.Exception.Message)" "ERROR" "worker-result-unreadable" @{ workerIndex = $slot.Index; resultFile = $slot.ResultFile }
                 }
             } else {
-                Write-Log "worker $($slot.Index) 没有产出结果文件（退出码 $($slot.Process.ExitCode)），其分片按 FAILED 记账：$consoleFile" "ERROR" "worker-no-result" @{ workerIndex = $slot.Index; exitCode = $slot.Process.ExitCode; consoleLog = $consoleFile }
+                Write-Log "worker $($slot.Index) 没有产出结果文件（退出码 $slotExitCode），其分片按 FAILED 记账：$consoleFile" "ERROR" "worker-no-result" @{ workerIndex = $slot.Index; exitCode = $slotExitCode; consoleLog = $consoleFile }
             }
         }
     } finally {
@@ -2033,12 +2102,8 @@ Write-Log ("批次结束 | 候选={0} 成功={1} 跳过={2} 失败={3} | 输出=
 $attentionCount = @($script:Rows | Where-Object { $script:NeedsAttentionStatuses -contains $_.Status }).Count
 $global:ImageBatchExitCode = if ($attentionCount -gt 0) { 1 } else { 0 }
 
-if ($script:MutexAcquired -and $null -ne $script:Mutex) {
-    try { [void]$script:Mutex.ReleaseMutex() } catch {}
-}
-if ($null -ne $script:Mutex) {
-    try { $script:Mutex.Dispose() } catch {}
-    $script:Mutex = $null
-}
-
 if ($ExitWithCode) { exit $global:ImageBatchExitCode }
+} finally {
+    # 唯一释放点：上面所有出口都经过这里。Release-OutputMutex 幂等，重复调用是空操作。
+    Release-OutputMutex
+}

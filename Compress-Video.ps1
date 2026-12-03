@@ -198,10 +198,29 @@ function Enter-KeepAwake {
 
 function Exit-KeepAwake([bool]$Active) {
     if (-not $Active) { return }
+    # Idempotent: the flag is cleared before restoring so a second call cannot log the restore twice
+    # (and a restore attempted after the request already failed stays a no-op).
+    $script:KeepAwake = $false
     try {
         [void][FbeNative.Power]::SetThreadExecutionState([uint32]"0x80000000")
         Write-Log "已恢复系统默认休眠策略" "INFO" "keep-awake-off" @{}
     } catch { Write-SwallowedException "keep-awake-restore" $_.Exception.Message }
+}
+
+
+function Wait-ProcessExitBounded([Diagnostics.Process]$Process, [int]$WaitMilliseconds, [string]$Context, [hashtable]$Data = $null) {
+    # 裸 WaitForExit() 没有上限：子进程卡在不可中断状态（坏盘、休眠的 USB 盘、僵死的网络共享、
+    # 被挂起的驱动）时那一行永远不返回，整批停在原地且没有任何日志线索。所有等待都必须有天花板：
+    # 超时后强杀进程树、再给 10 秒收敛窗口；仍收不回来就返回 $false，由调用方改判失败。
+    if ($Process.HasExited) { return $true }
+    if ($Process.WaitForExit($WaitMilliseconds)) { return $true }
+    $eventData = @{ context = $Context; waitMilliseconds = $WaitMilliseconds }
+    if ($null -ne $Data) { foreach ($key in $Data.Keys) { $eventData[$key] = $Data[$key] } }
+    Write-Log "进程 $WaitMilliseconds 毫秒内未退出，强制终止（$Context）" "WARN" "process-kill-timeout" $eventData
+    try { $Process.Kill($true) } catch { try { $Process.Kill() } catch { Write-SwallowedException "process-kill-$Context" $_.Exception.Message } }
+    if ($Process.WaitForExit(10000)) { return $true }
+    Write-Log "强制终止后 10 秒仍未退出（$Context），放弃等待并交回调用方" "ERROR" "process-kill-unreaped" $eventData
+    return $false
 }
 
 
@@ -360,7 +379,11 @@ function Invoke-FfmpegWithProgress {
                 }
             }
         }
-        $process.WaitForExit()
+        # ReadLineAsync returning null only means stdout closed; ffmpeg can still hang while flushing
+        # the trailer. Bound the wait and never read ExitCode from a process that did not exit.
+        if (-not (Wait-ProcessExitBounded -Process $process -WaitMilliseconds 60000 -Context "ffmpeg-post-stdout" -Data @{ source=$DisplayName; index=$Index; total=$Total })) {
+            throw "FFmpeg 已停止输出但 60 秒内未退出，强制终止也无效：$DisplayName（stderr 日志：$StderrLog）。请检查该文件所在磁盘或网络共享。"
+        }
         $stderr = $stderrTask.GetAwaiter().GetResult()
         $exitCode = $process.ExitCode
         if (-not [string]::IsNullOrEmpty($stderr)) {
@@ -380,8 +403,8 @@ function Invoke-FfmpegWithProgress {
         if ($process) {
             try {
                 if (-not $process.HasExited) {
-                    $process.Kill()
-                    $process.WaitForExit()
+                    # 退出路径同样不能无期限等待：Kill 之后卡住的进程会把整批留在 finally 里。
+                    [void](Wait-ProcessExitBounded -Process $process -WaitMilliseconds 10000 -Context "ffmpeg-finally-kill" -Data @{ source=$DisplayName })
                 }
             } catch { Write-SwallowedException "kill-ffmpeg-on-exit" $_.Exception.Message }
             $process.Dispose()
@@ -419,11 +442,17 @@ function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$L
         if ($TimeoutSeconds -gt 0) {
             if (-not $process.WaitForExit([int]($TimeoutSeconds * 1000))) {
                 $timedOut = $true
-                try { $process.Kill($true) } catch { try { $process.Kill() } catch { Write-SwallowedException "kill-timed-out-native" $_.Exception.Message } }
-                [void]$process.WaitForExit(10000)
+                # Kill 之后也必须有时限：进程处于不可中断状态时，裸 WaitForExit() 会把调用方挂死。
+                [void](Wait-ProcessExitBounded -Process $process -WaitMilliseconds 10000 -Context "native-timeout-kill" -Data @{ file = $FilePath; timeoutSeconds = $TimeoutSeconds })
             }
+        } else {
+            # TimeoutSeconds = 0 是调用方明确要求"不限时"（长解码验证），保持历史语义。
+            $process.WaitForExit()
         }
-        if (-not $process.HasExited) { $process.WaitForExit() }
+        if (-not $process.HasExited) {
+            # 已经强杀过还是收不回来：读 ExitCode 只会抛一个看不出原因的错误，直接按失败交回调用方。
+            throw "进程在强制终止后仍未退出：$FilePath"
+        }
         $stdout = $stdoutTask.GetAwaiter().GetResult()
         $stderr = $stderrTask.GetAwaiter().GetResult()
         if (-not [string]::IsNullOrEmpty($stderr) -and -not [string]::IsNullOrWhiteSpace($LogPath)) {
@@ -1818,7 +1847,6 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 $ffmpegVersion = (& $script:FFmpeg -version 2>$null | Select-Object -First 1)
 $script:FFmpegVersion = [string]$ffmpegVersion
 Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | $(if ($Encoder -eq "amf-hevc") { "QP(目标)" } else { "CRF" })=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; resumeFingerprint=$ResumeFingerprint }
-$script:KeepAwake = Enter-KeepAwake
 $scanTimer = [Diagnostics.Stopwatch]::StartNew()
 $files = @(Get-VideoFiles -Path $resolvedInput -Recurse ([bool]$Recursive) -IsDirectory $inputIsDirectory | Sort-Object FullName)
 $scanTimer.Stop()
@@ -1836,6 +1864,10 @@ Write-Log "扫描完成：发现 $($files.Count) 个视频文件，总计 $(Form
 Assert-NoOutputCollision -Files @($files)
 # The loop and the summary run inside try/finally so an operator Ctrl+C still leaves a summary
 # behind: the stop aborts the loop and every statement after it, but this finally still runs.
+# The sleep request is made *inside* the protected region on purpose: the scan, the empty-input
+# exit and the output-collision pre-check all happen before it, so an early exit can no longer
+# leave the machine pinned awake, and there is exactly one restore call (in the finally below).
+$script:KeepAwake = Enter-KeepAwake
 try {
     for ($i=0; $i -lt $files.Count; $i++) {
         $file = $files[$i]
@@ -1945,6 +1977,9 @@ try {
     $script:SummaryWritten = $true
     Write-Log "批次结束 | 发现=$($files.Count) 成功=$success 失败=$failed 跳过=$skipped | 新编码输出=$(Format-ByteSize $outputBytesAll) | 已验证输出=$(Format-ByteSize $verifiedOutputBytes) | 已验证压缩率=$verifiedReductionPercent% | 完整解码验证=$($fullDecodeVerifiedRows.Count)/$($verifiedRows.Count)（仅结构 $($structureOnlyRows.Count)，等级未知 $($unknownValidationRows.Count)） | 报告=$script:CsvFile" "INFO" "batch-finish" @{ filesFound=$files.Count; success=$success; failed=$failed; skipped=$skipped; encodedOutputBytes=$outputBytesAll; verifiedOutputBytes=$verifiedOutputBytes; verifiedSourceBytes=$verifiedSourceBytes; verifiedFileCount=$verifiedRows.Count; fullDecodeVerifiedFileCount=$fullDecodeVerifiedRows.Count; structureOnlyFileCount=$structureOnlyRows.Count; unknownValidationFileCount=$unknownValidationRows.Count; summary=$script:SummaryFile; report=$script:CsvFile }
 } finally {
+    # Single restore point: normal end, empty input, collision pre-check, Ctrl+C and terminating
+    # errors all pass through here. Exit-KeepAwake is idempotent, so nothing double-restores.
+    Exit-KeepAwake $script:KeepAwake
     if (-not $script:SummaryWritten) {
         # Reached only when the loop was interrupted (Ctrl+C) or a terminating error escaped it.
         # Counts are recomputed from the rows already collected instead of reusing the normal path:
@@ -1979,7 +2014,6 @@ try {
             events = $script:EventsFile
         }
         $abortedSummary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:SummaryFile -Encoding UTF8
-        Exit-KeepAwake $script:KeepAwake
         $global:FFmpegBatchExitCode = 1
         Write-Log "批次被中断 | 已写入 $abortedTotal 行（成功=$abortedSuccess 失败=$abortedFailed 跳过=$abortedSkipped 中断=$abortedInterrupted）| 汇总已按 aborted 落盘：$script:SummaryFile" "WARN" "batch-aborted" @{ rowsWritten=$abortedTotal; success=$abortedSuccess; failed=$abortedFailed; skipped=$abortedSkipped; interrupted=$abortedInterrupted; summary=$script:SummaryFile }
     }
@@ -1991,7 +2025,6 @@ Write-Host "CSV 报告：$script:CsvFile"
 Write-Host "汇总：$script:SummaryFile"
 Write-Host "FFmpeg 详细日志：$script:FfmpegLogDir"
 $global:FFmpegBatchExitCode = if ($failed -gt 0) { 1 } else { 0 }
-Exit-KeepAwake $script:KeepAwake
 if ($ExitWithCode) { exit $global:FFmpegBatchExitCode }
 # The caller (Run-NightBatch, a future status UI) gets the numbers as data instead of reaching into
 # $global:FFmpegBatchExitCode. `kind` marks the object so stray pipeline output cannot be mistaken
