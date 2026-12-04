@@ -119,6 +119,16 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 | V3.14.0 | 图片质量基准 | `Benchmark-Image-Profile.ps1`（PSNR/SSIM/峰值内存）、`Test-Image-Benchmark.ps1`、`docs/IMAGE-QUALITY-BENCHMARK.md` |
 | V3.15.0 | 续跑源指纹与稳定性边界 | 默认 `-ResumeFingerprint hash`（视频清单补 `sourceSha256`、图片改按 ticks 比较时间戳）、异常出口统一回收（休眠请求/输出根互斥量/有界进程等待）、完整性门禁 fail-closed、`Test-Resume-Fingerprint.ps1` + `Test-Stability-Bounds.ps1` |
 | **V3.15.1** | **旧清单补写工具** | `Repair-ResumeManifest.ps1`（只补同源条目、`-WhatIf`、备份与审计字段）、`Test-Manifest-Migration.ps1`（23 项） |
+| V3.16.0 | 线程与温控 | `-DecoderThreads`/`-FilterThreads` 上限、AMF qvbr 档、夜间温控守护、基准矩阵冷却与档位自检 |
+| V3.16.1 | 视频最小收益门槛 | `-MinGainPercent`（默认 5）与图片侧对齐，事后判定、产物未发布即删 |
+| V3.16.2 | 补丁复核 | 基准测序、多路传感器温控、拒绝整文件覆盖的回归收口 |
+| V3.17.0 | GPU 优先与编码前 ETA | `-Encoder auto` 路由（SDR 8-bit→AMF、10-bit→x265）、采样 ETA、`-OutputMode source`、源目录碰撞预检 |
+| V3.17.1 | 日志与回退分类 | 关键决策行突出（`-Key`）、AMF 回退按失败原因分流、三条 P2 收口 |
+| V3.18.0 | 多点采样与 AMF 画质审计 | 三点中位数体积预估、AMF QP 档 VMAF 与体积对照（`-EstimateSamplePoints`） |
+| V3.18.1 | 代码-文档一致性修订 | 8 个脚本补 UTF-8 BOM、CODE-MAP 状态与参数表补齐 |
+| V3.18.2 | 一致性固化为测试 | `Test-Docs-Consistency.ps1`（17 项静态契约）、`.gitignore` 补 `.review/` |
+| V3.19.0 | 隔行探测、HDR10 直通、可选硬解 | `unknown` 场序三窗 `idet` 探测、HDR10 SEI 逐值重写、`-HardwareDecode d3d11va`/`-HardwareScale`（默认关）、`Performance-Estimates.md` 第 3/4 节实测重写 |
+| V3.20.0 | 预估口径与内容类型 VMAF | 采样启动开销先量后扣、采样点数按预计编码耗时占比决定、课程录屏与高动态短视频 VMAF 复核 |
 
 更早的版本见 `CHANGELOG.md`；每个版本的验收都要求：`Test-Regression.ps1` 全过 + 相关单项测试 + 至少一次真实素材端到端（含中断续跑）。
 
@@ -126,11 +136,11 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 
 ## 7. 路线图（按价值排序，未排期）
 
-1. **VMAF/SSIM 旁路脚本**：抽样算质量分，回答"CRF 20 与 22 差多少"，不回写主流程。（V3.9 方案里的 3.4，未实施）
+1. **VMAF/SSIM 旁路脚本**：抽样算质量分，回答"CRF 20 与 22 差多少"，不回写主流程。**部分覆盖**：质量数据已由 `Performance-Estimates.md` 第 9/14 节手工实测（AMF QP 档、录屏/短视频），但仍是一次性命令，没做成可复用脚本。
 2. ~~**图片子系统的 Phase 0（libvips 能力验证）**~~：**已完成（2026-11-30）**。8.18.8 上 28 项契约全部实测，产物是 `Test-Image-Environment.ps1` 与 `docs/IMAGE-FORMAT-POLICY.md`。
    - ~~**Phase 1（核心流水线）**~~：**已完成（2026-12-01）**。产物是 `Compress-Image.ps1` + `image-profiles.json`，支持单图/单目录/多目录/递归、photo/graphics 两档、JPEG/PNG/WebP 互转、autorot、长边缩放、alpha 摆平、编码前碰撞预检、`-WhatIf` 与单文件超时。Phase 2–5 的后续部分（清单与续跑、日志与 `Search-Logs`、基准、格式扩展）均已交付，见 §6 里程碑表。
-3. **HDR 只读标注**：不改画面，只在 CSV/manifest 标出 HDR 类型与峰值亮度，便于后续人工挑选工具链。
-4. **AMF 质量对齐**：CQP 与 x265 CRF 目前不可比，需要固定片源做质量-码率曲线（报表字段已在 V3.10.1 分列，缺的是曲线本身）。
+3. **HDR 只读标注**：不改画面，只在 CSV/manifest 标出 HDR 类型与峰值亮度。**已被 V3.19.0 超越**：HDR10 不只是标注，而是直通编码并重写 SEI；CSV 里仍缺 HDR 类型列，属剩余小项。
+4. **AMF 质量对齐**：CQP 与 x265 CRF 不可比，需要固定片源的质量-码率曲线。**基本完成**：V3.18.0 给了 5 个 QP 档的 VMAF/体积/码率，V3.20.0 补了课程录屏与高动态短视频两类内容，仍缺多片源统计曲线。
 
 图片子系统后续阶段（主流程 → 续跑与日志 → 批次编排 → 基准 → 格式扩展）不在此处重复，见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §13。
 
@@ -176,3 +186,4 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 8. **资源口径**：默认文件级串行；并发必须显式 `-MaxWorkers N`，且每 worker 单 libvips 线程、优先级 BelowNormal、有效并发受 `min(8, 逻辑核-1)` 与空闲内存 45% 限制（Phase 0 实测单图 1 vs 8 线程无收益）；不启用 GPU，不与视频夜间批次共用输出根。✅ 已遵守。
 9. **先验证再实现**：Phase 0（方向、ICC、Alpha、页数、全解码）不通过，不写主脚本；细节以 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` 为准。✅ 已遵守。
 10. **不提前宣布支持**：只写已交付的能力。当前对外口径是"静态图批量压缩可用，清单/五态续跑/完整解码验证/报表、受限并发（默认串行）、基准脚本、TIFF/BMP/AVIF 输入与自动化回归均已交付；JXL 与 RAW 仍不支持"，`SKIPPED_EXISTS` 只在清单、源指纹、策略签名、产物结构全部对得上时才出现。✅ 已遵守。
+

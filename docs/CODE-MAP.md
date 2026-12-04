@@ -157,7 +157,7 @@ V3.15 续跑与稳定性追加：`file-skip-content-changed`（`hash` 口径判 
 
 行号故意不写：`Invoke-One` 每次改动都会移位，步骤号与 §3 表一一对应，比行号耐用。
 
-V3.17.0 限制：当前版本启用的是 AMF 硬件编码；D3D11VA/AMF 硬件解码与 `vpp_amf` GPU 缩放尚未并入主管线，CPU `scale`/`bwdif` 仍可能参与处理。编码前 ETA 是短片头样本估计，复杂度变化会造成偏差；正式编码进度会动态修正。HDR/Dolby Vision 仍走保护性跳过路径。
+V3.20.0 现状：默认仍是 AMF 硬件编码 + CPU 解码/`scale`/`bwdif`；`-HardwareDecode d3d11va` 与 `-HardwareScale`（`vpp_amf`）已并入主管线但默认关闭——本机实测零拷贝与 GPU 缩放都慢于软解。需要 `bwdif` 的文件、h264/hevc/av1/vp9 之外的编码会逐文件退回软解（`hardware-decode-fallback`）。HDR10（PQ+BT.2020+10bit 4:2:0）直通 x265 Main10 并重写 mastering/CLL；HLG 与 Dolby Vision 仍保护性跳过。编码前 ETA 已扣除每次采样的启动开销，AMF 口径偏差约 +11%，x265 slow 仍偏乐观约 35%。
 
 退出码：`0` 全成功，`1` 有失败或需处理项（`FAILED` / `SKIPPED_INVALID_EXISTING` / `SKIPPED_STALE_EXISTING` / `SKIPPED_UNTRACKED_EXISTING` 都计入；`ABORTED`、`SKIPPED_NOT_MEDIA` 及其他 `SKIPPED_*` 不计入），`2` 没找到输入视频（`batch-empty`）；路径/参数前置校验是直接抛异常终止，不走退出码。只有 `-ExitWithCode` 才真正 `exit`。正常结束还会 `return` 一个 `kind = "batch-summary"` 的结果对象（`runId`/`filesFound`/`success`/`failed`/`skipped`/`aborted`/`exitCode`/日志路径），`$global:FFmpegBatchExitCode` 仍然照常写，供旧调用方使用。
 
@@ -428,6 +428,7 @@ Phase 2 追加的续跑与记账项：
 | worker 被强杀 | 运行中 `Stop-Process` 杀掉一个 worker | 该片 4 行按 `FAILED` 记账（原因指向 `worker-image-*-w<i>.console.log`）、其余 4 行 SUCCESS、exit=1 |
 | 父进程被强杀 | 运行中杀掉父 pwsh | 6 s 后无残留 worker（子进程每文件前查父 PID，消失即 `exit 1`） |
 | 并发期间第二实例 | 第一批并发运行中，对同一输出根再起一批 | 第二批整批 `SKIPPED_LOCKED`、exit=0（父进程持锁，worker 不参与抢锁） |
+
 
 
 

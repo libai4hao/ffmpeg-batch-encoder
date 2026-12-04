@@ -23,27 +23,31 @@
 | Phase 0（引擎实测） | 图片子系统开工前的 libvips 能力验证 | 28 项契约实测：2 条原有断言需改写，新发现 APNG 静默丢帧、HEIC 不可写、线程并发无收益 | 新增 `Test-Image-Environment.ps1` + `docs/IMAGE-FORMAT-POLICY.md`，见 §8.5 |
 | Phase 1（实现自查） | `Compress-Image.ps1` 首轮实机跑批 | 3 个自引入缺陷（位深/容器格式混判、局部变量覆盖参数、门禁顺序）；批次汇总"源"口径易误读 | 提交前修复，见 §8.6 |
 
-## 2. 仍开放的问题（截至 V3.10.1）
+## 2. 仍开放的问题（截至 V3.20.0）
 
 尚未关闭，已进 `docs/PROJECT-PLAN.md` 路线图或列为已知限制：
 
-1. **AMF 质量口径未对齐**：CQP 与 x265 CRF 不可按数字互换，报表虽已分列，仍缺同内容 A/B 曲线。
-2. **profile psy-rd 待确认**：live 走 x265 默认 2.0、movie 1.0、mmd 1.5，是否重排属调参决策。
-3. **隔行只按 `field_order`**：未做 `idet` 深探测，标错场序的素材仍可能被当逐行。
-4. **源指纹非内容哈希**：大小 + mtime 相同但内容变化识别不出。
-5. **续跑 ETA 启动阶段偏保守**：未访问的待处理文件先计入。
-6. **HDR 判定依赖元数据**：transfer/primaries/side data 被剥净或错标时无法识别。
-7. **只支持 PowerShell 7**：5.1 明确不支持（见 V3.8.3 实测）。
-8. **MP4/HEVC 非全设备兼容**：部分设备需 HEVC 扩展或不支持 Main10。
-9. **Benchmark 口径**：仅代表 SDR 8-bit 4:2:0 视频通道，不代表 Main10、音频/字幕或整机吞吐。
-10. **旧清单验证等级不可追溯**：V3.10 之前的输出永远是 `UNKNOWN`，要 `FULL_DECODE` 需重跑或 `-VerifyExistingDecode`。
-11. **profile 仍是三处副本**：一致性由测试保证，不是单一数据源；新增 profile 必须同步三处。
-12. **图片侧只到 Phase 1**：没有清单与五态续跑（`SKIPPED_EXISTS` 只判"目标存在"）、没有 CSV/summary、没有进程级并发、没有 `--vips-fatal` 全图求值；`Search-Logs` 也还不能检索图片日志。均在 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §13 的 Phase 2–3。
-
+1. **AMF 质量口径仍未成曲线**：V3.18.0 给了 5 个 QP 档的 VMAF/体积/码率，V3.20.0 补了课程录屏与高动态短视频两类内容，但仍是"几段样片"而不是多片源统计曲线。
+2. **profile psy-rd 待确认**：live 走 x265 默认 2.0、movie 1.0、mmd 1.5，是否重排属调参决策（未动）。
+3. **续跑 ETA 启动阶段偏高**：未访问的待处理文件先计入，其中包含马上会被跳过的已验证输出。
+4. **HDR 判定依赖元数据**：HDR10 直通靠 VUI + frame 级 side data，被剥净或错标时无法识别，会按 SDR 处理。
+5. **只支持 PowerShell 7**：5.1 明确不支持（见 V3.8.3 实测）。
+6. **MP4/HEVC 非全设备兼容**：部分设备需 HEVC 扩展或不支持 Main10。
+7. **Benchmark 口径**：仅代表 SDR 8-bit 4:2:0 视频通道，不代表 Main10、音频/字幕或整机吞吐。
+8. **旧清单验证等级不可追溯**：V3.10 之前的输出永远是 `UNKNOWN`，要 `FULL_DECODE` 需重跑或 `-VerifyExistingDecode`。
+9. **profile 仍是三处副本**：一致性由 `Test-Profile-Consistency.ps1` 保证，不是单一数据源；新增 profile 必须同步三处。
+10. **HDR 只放行 HDR10 一种形态**：PQ + BT.2020 + 10-bit 4:2:0 直通；Dolby Vision（RPU 无法直通）与 HLG（未实测）仍 `SKIPPED_HDR`。
+11. **硬解与 GPU 缩放默认关闭**：`-HardwareDecode d3d11va` / `-HardwareScale` 已实现，但本机背靠背实测全部慢于软解（见 `Performance-Estimates.md` §13），要等驱动或编码器改善后复测。
+12. **短片体积预估仍有 20% 以上偏差**：同一段番剧的 6 秒窗口差 5 倍，120 秒素材三点中位数仍在 −19%～−29%，5 分钟以内按 0.5–1.5 倍看。
+13. **x265 slow 的 ETA 偏乐观约 35%**：短窗口线程池表现好于整片，也可能不含最难场景；AMF 路径已收敛到 +11%～+12%。
+14. **libvips 未进 PATH**：图片侧要求 8.18.8 的 `bin` 在 PATH，或用 `-VipsPath` / `VIPS_HOME` 显式指定；测试不会自动下载。
 已关闭（历史记录里曾列为限制）：
 
 - 进度读取无看门狗 → V3.8.8 用 `ReadLineAsync` + `-StallTimeoutSeconds` 解决。
 - 全解码验证无超时 → V3.9.0 用 `-VerifyTimeoutSeconds` 解决。
+- 隔行只按 `field_order` 判定 → V3.19.0 用 `unknown` 场序的三窗 `idet` 探测解决（`-InterlaceProbeSeconds`）。
+- 源指纹非内容哈希 → V3.15.0 默认 `-ResumeFingerprint hash`（清单补 `sourceSha256`），`metadata` 模式仅保留给大库快速续跑。
+- 图片侧只到 Phase 1 → Phase 2（清单/五态续跑/CSV/summary）与 Phase 3（`Search-Logs -MediaType`/契约测试）已在 V3.11.0–V3.15.0 交付，13 个图片套件在 V3.20.0 复跑全绿。
 - 竖屏素材被 `-MaxHeight` 压到 606×1080 → V3.9.0 新增 `-MaxShortEdge`。
 - `-SkipExistingHEVC` 吞掉必需的下采样 → V3.9.0 调整判定顺序。
 - ffprobe 探测无超时 → V3.10.0 用 `-ProbeTimeoutSeconds` 解决。

@@ -1,6 +1,6 @@
-# FFmpeg Multi-Resolution Batch Encoding Kit — V3.20.0
+# FFmpeg Multi-Resolution Batch Encoding Kit — V3.20.1
 
-要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR/Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
+要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
 
 ## 目录
@@ -838,20 +838,20 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.20.0）
+## 已知限制（V3.20.1）
 
 - **温控只在文件之间生效**：批次只会停在文件边界，不会因为温度升高中断正在进行的编码——中断一个 40 分钟的 4K 文件是纯损失。单个文件本身就长到会过热时（例如一小时以上的 4K），要靠 `-DecoderThreads`/`-FilterThreads`/`-X265Pools` 降档，而不是靠守护。
 - **温控没有内置传感器**：Linux 上没有 LHM、Windows 上没装 HWiNFO/LHM 时读不到温度。默认只告警一次并继续跑，夜批要硬保护必须显式 `-ThermalRequireSensor`，同时确保探针命令真的能输出 JSON。
 - **`-vbaq` / `-preanalysis` 在本机是空操作**：两种 `-rc` 模式下输出逐字节相同（见 Performance-Estimates.md 第 8 节）。这不是本工程的 bug，是这套 FFmpeg + 6650 XT 的行为；换驱动或换 FFmpeg 版本后需要重测再用。
 - **AMF 的 qvbr 与 cqp 不能互比**：`-qvbr_quality_level` 与 `qp_i` 不是同一刻度，22 对 22 不代表同一质量；换档会让 `encoderParamHash` 变化，存量产物判 `SKIPPED_STALE_EXISTING` 属预期。
-- **AMF 编码不等于全程 GPU**：本版自动路由将 SDR 8-bit 4:2:0 交给 `hevc_amf`，但当前解码、`scale` 与 `bwdif` 仍可能由 CPU 执行；实机采样中 GPU `video codec` 引擎接近满载、CPU 仍占约 3–4 核，D3D11VA/AMF 硬件解码、硬件帧贯通与 `vpp_amf` 缩放仍需后续开发和真机验证。
+- **AMF 编码不等于全程 GPU**：自动路由把 SDR 8-bit 4:2:0 交给 `hevc_amf`，但解码、`scale` 与 `bwdif` 默认仍走 CPU——V3.19.0 起可以显式开 `-HardwareDecode d3d11va`（AMF 零拷贝）并加 `-HardwareScale` 用 `vpp_amf` 缩放，但**本机实测更慢**（1080p 9.6x vs 软解 13.3x），所以默认关闭。需要 `bwdif` 的文件和 h264/hevc/av1/vp9 之外的编码会逐文件退回软解。
 - **体积预估仍是外推**：三点中位数（10%/50%/90%）把长片误差压到 ±11%，但短片的 6 秒窗口彼此能差 5 倍（同一段番剧最静 0.23 MB、最动 1.16 MB），5 分钟以内仍可能偏 20% 以上。`-SkipIfEstimatedGainBelowThreshold` 因此保持默认关闭，最终以实测收益门槛为准。
 - **耗时预估已扣启动开销，但 x265 slow 仍偏乐观**：每个采样窗口先量出并扣除固定开销（AMF 端口径实测偏差已收敛到 +11%～+12%），x265 slow 由于短窗口线程池表现好于整片，仍会低估约 35%，按 ±40% 看待。正式编码进度会持续修正。
 - **`-Encoder auto` 不会重压已有的 x265 归档**：`auto` 是路由策略而不是强制重压策略，已按 x265 校验过的产物在 auto 下仍判 `SKIPPED_EXISTS`（否则 10-bit AMF 库会被反向重压）。要让整库改走 GPU，需要对该目录使用 `-Overwrite`；首次跨编码器复用时日志会写一条 `encoder-policy-reuse` 警告。
 - **`-OutputMode source` 的碰撞检查是整批级的**：源目录里若已有同名 `*.hevc.mp4` 且没有本工具清单，整批在编码前拒绝（不区分 `-Overwrite`），因为无法判断那是真源文件还是别处来的产物。
 - **基准与正式批次仍是两套代码路径**：`Invoke-Benchmark-Sweep.ps1` 调的是 `Benchmark-Profile.ps1`，音频/字幕/容器映射不参与，所以它给出的 FPS 与码率可以用于选档，但不能当作正式批次的吞吐保证。
 - **收益门槛是事后判定，不能省钱只省文件**：`-MinGainPercent` 要在成品编完并解码校验之后才知道赚不赚，所以被跳过的文件已经花掉了整段编码时间；它拦住的是"白压 + 源被替换成更大的有损产物"，不是拦编码。要避免白跑，先用 `-CRF 30` 之类试一小批（见 Performance-Estimates.md 第 9 节的 CRF 阶梯）。
-- **视频速度区间仍是 V3.8 数据**：换散热、换 FFmpeg 之后没有重测，第 3 节的 FPS 只能当量级参考；重测方法与命令见 Performance-Estimates.md 第 9 节。
+- **速度表是 2026-12-04 单机实测**：`Performance-Estimates.md` 第 3/4 节已用 V3.19.0 的 AMF 默认路径重测（番剧 16.2x / 网课 13.5x / 1080p50 实拍 8.1x），换散热、换驱动或换 FFmpeg 后需按第 10 节命令重测；同机温度与后台负载仍会带来 ±20% 波动。
 
 ## 已知限制（V3.15.1）
 
@@ -896,6 +896,8 @@ D:\Encoded\Movies\
 
   唯一可能偏紧的是"96 MB 固定开销"这一项对 WebP：1 MP 时实测 52 MB，仍在 96 MB 之内，像素项也无人超越。所以不需要按格式加系数，`-MaxWorkers` 跑 WebP 的安全边界不变（本机 32 GB、空闲 4.3 GB 时请求 4 直接放行，请求 8 会被内存上限削到 4 并写 `workers-memory-capped`）。真正的成本差异在**耗时**（约 2.6 倍），不在内存。
 - **JXL 写端不支持透明**：`jxlsave` 对 1/3 band 正常（`--lossless` 回读与源逐像素一致），但 4 band 一律报 `JxlEncoderSetBasicInfo error`，所以将来即使放开 JXL 输出也不能承诺保 alpha；当前 JXL 既不作为输入也不作为输出。RAW 同理不在范围内——`dcrawload` 虽注册，但真机文件未验证，且去马赛克/白平衡/色彩矩阵由谁决定没有共识，建议外部转 16-bit TIFF（本工具已支持）再压。
+
+
 
 
 

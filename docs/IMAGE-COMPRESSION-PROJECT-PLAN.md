@@ -1,7 +1,7 @@
 # 图片压缩子系统工程方案
 
 > 状态：**方案已定稿；Phase 0（引擎能力验证）、Phase 1（核心流水线）、Phase 2（清单/续跑/验证/报表）、Phase 3（检索扩展与契约校验）、受限并发（`-MaxWorkers`）、Phase 4（基准脚本 `Benchmark-Image-Profile.ps1` + `docs/IMAGE-QUALITY-BENCHMARK.md`）、Phase 5 的 TIFF/BMP/AVIF 输入已完成、HEIC 判定为构建阻断（2026-12-01），已随 **V3.13.0** 定版，Phase 4 随 **V3.14.0** 定版（2026-12-01）**。已存在：`Test-Image-Environment.ps1`、`Compress-Image.ps1`、`image-profiles.json`、`Test-Media-Contract.ps1`、`Benchmark-Image-Profile.ps1`，`Search-Logs.ps1` 已支持 `-MediaType`。JXL 与 RAW 的能力边界已实测并记录在 `docs/IMAGE-FORMAT-POLICY.md` §4.9（JXL 写端不支持 alpha，RAW 未验证且不计划实现）。本文其余章节是 Phase 5 剩余格式与编排脚本的目标规格，**不要因为写了就以为已经实现**。
-> 基线代码：`ffmpeg-batch-encoder` **V3.10.1**（`Compress-Video.ps1` 1595 行；`kitVersion=3.8`）。
+> 基线代码：定稿时的 `ffmpeg-batch-encoder` **V3.10.1**（`Compress-Video.ps1` 1595 行；`kitVersion=3.8`）。**复核基准（2026-12-04）**：仓库已到 **V3.20.0**，视频侧新增 GPU 优先路由、编码前 ETA、HDR10 直通、隔行探测与可选硬解；图片侧代码与清单 schema 未变（`schemaVersion=1`），13 个图片/混合套件在 V3.20.0 复跑全绿（`Test-Stability-Bounds`、`Test-Manifest-Migration`、`Test-Resume-Fingerprint` 含在内）。`kitVersion` 仍是 3.8，两条流水线的清单版本互不复用。
 > 目标平台：Windows 11 x64、PowerShell 7（5.1 明确不支持）。
 > 主引擎：libvips **8.18.8** Windows x64 预编译包（版本策略见 §3.1）。
 > Phase 0 实测结果见 `docs/IMAGE-FORMAT-POLICY.md`（28 项契约全部实机复现，含 5 条会被写错的关键事实）；Phase 1 的实际形态与偏差见 §13 的 Phase 1 小节。
@@ -927,3 +927,4 @@ TIFF → BMP → HEIC/HEIF → AVIF → RAW。每种格式都要"Windows 构建�
 ---
 
 **实施原则：先证明 libvips 在当前 Windows 构建上能正确处理方向、ICC、Alpha、页数与全解码，再写批处理主脚本；先保证不丢图、不覆盖、不误续跑，再追求更高压缩率。**
+
