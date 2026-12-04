@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 # Repair-ResumeManifest.ps1 的写盘回归（不依赖 ffmpeg / libvips）：
 #   1) 补写时除新增指纹字段外，其它字段（含带 .0000000 小数秒的 ISO 时间）必须原样保留——
 #      ConvertFrom-Json(7.5+ 默认转 DateTime) + ConvertTo-Json 会丢掉小数秒，等于擅自改了清单内容。

@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 # Interlace policy regression: field_order tt/bb/tb/bt must go through bwdif under the default
 # -InterlacePolicy auto, must be skipped under skip, and progressive sources must not gain a filter.
 # Requires PowerShell 7 and FFmpeg with libx264/libx265.

@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 # Unit test for the AMF→x265 fallback classifier. No FFmpeg, no batch: the rule is pure, so the
 # decision "is this failure worth retrying in x265" can be pinned without provoking a real AMF fault.
 # The failure mode this guards: a disk-full or unreadable-source error would otherwise be retried in

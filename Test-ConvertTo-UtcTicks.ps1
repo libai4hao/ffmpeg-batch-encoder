@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 # 单元回归：Compress-Image.ps1 的 ConvertTo-UtcTicks 必须同时吃下 数字 ticks / ISO 串 / DateTime。
 # 背景：清单把 source.lastWriteUtcTicks 写成 JSON 整数，PS 7.5+ 的 ConvertFrom-Json 会把它读回成
 # Int64。若函数没有数字分支，数字会被 [string] 化后 TryParse 失败 → -1，图片续跑的 ticks 比较形同虚设。

@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 # Windows PowerShell 5.1 is not supported (same reason as Compress-Video.ps1: native stderr
 # redirection under $ErrorActionPreference='Stop' is fatal on 5.1). See docs/REVIEW-HISTORY.md V3.8.3.
 

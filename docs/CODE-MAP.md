@@ -145,6 +145,8 @@ V3.15 续跑与稳定性追加：`file-skip-content-changed`（`hash` 口径判 
 | `SKIPPED_AMF_10BIT` | `AMF_10BIT_PATH_NOT_ENABLED_IN_THIS_KIT` | 步 7 | AMF 不支持 10-bit 路径 |
 | `SKIPPED_UNSUPPORTED_FORMAT` | `UNSUPPORTED_PIXEL_FORMAT_OR_CHROMA` | 步 7 | 4:2:2 / 4:4:4 / 12-bit |
 | `SKIPPED_INTERLACED` | `INTERLACED_SOURCE: field_order=…` | 步 8 | 仅 `-InterlacePolicy skip` 时跳过；默认 auto 使用 bwdif |
+| `SKIPPED_ESTIMATED_LOW_GAIN` | `SAMPLE_ESTIMATED_GAIN_BELOW_THRESHOLD: estimated=…% threshold=…%` | 步 9 之后（采样预估段） | V3.17.0：仅显式 `-SkipIfEstimatedGainBelowThreshold` 时，采样预告低于门槛就不启动完整编码 |
+| `SKIPPED_NOT_SMALLER` | `GAIN_BELOW_THRESHOLD: source=… output=… gain=…% threshold=…%` | 成品解码校验之后、发布之前 | V3.16.1：实测收益低于 `-MinGainPercent`（含变大），不发布、源文件字节不变；属保护性跳过，不进需处理状态 |
 | `SKIPPED_EXISTING_HEVC` | `SOURCE_ALREADY_HEVC_NO_SCALE` | 步 9 | V3.9：已是 HEVC 且无需缩放 |
 | `SKIPPED_NOT_MEDIA` | `not-media` | 步 4 | 扩展名像视频但 ffprobe 判定不是媒体；跳过不计失败 |
 | `PLANNED` | `ENCODE_WITH_SCALE` / `ENCODE_AS_IS` | 步 9 之后 | `-Plan` 干跑：只出决策不编码；计入 skipped，不计失败 |
@@ -169,6 +171,8 @@ V3.17.0 限制：当前版本启用的是 AMF 硬件编码；D3D11VA/AMF 硬件�
 | `-InputPath` / `-OutputPath` / `-OutputMode` | `OutputMode=external` 默认保持外部目录；`source` 输出到每个源文件同目录，且不允许同时指定 `-OutputPath` | 路径解析、`Get-OutputTarget`、碰撞预检 | 否 | summary、CSV、事件 |
 | `-Encoder` | 默认 `auto`：支持的 SDR 8-bit 4:2:0 优先 AMF；其他已支持路径按能力回退 x265；显式 `x265`/`amf-hevc` 可固定 | 逐文件编码器路由与 AMF 初始化回退 | 是（编码参数签名） | CSV、summary、batch-start、事件 |
 | `-EstimateSampleSeconds` | 默认 8 秒；0 关闭编码前试样估时 | 正式编码前试编码，并在主编码进度中持续修正 ETA | 否 | CSV 估时字段、`encode-time-estimate` 事件 |
+| `-AmfRateControl` / `-AmfQuality` / `-AmfQpI` / `-AmfQpP` / `-AmfVbaq` / `-AmfPreAnalysis` | `cqp`（默认）/`qvbr`；`balanced`（默认）/`speed`/`quality`；QP 24/26（`ValidateRange(0,51)`）；两个开关在本机是空操作 | `New-FfmpegArgs` 的 AMF 分支 → `-rc`/`-qp_i`/`-qp_p`/`-quality` | 是（`encoderParamHash`） | CSV `RateControl`/`QpI`/`QpP`、`batch-start` |
+| `-ThermalMaxC` / `-ThermalResumeC` / `-ThermalPollSeconds` / `-ThermalMaxWaitMinutes` / `-ThermalProbeCommand` / `-ThermalProbeArguments` / `-ThermalJsonField` / `-ThermalRequireSensor` | 默认全关（`ThermalMaxC=0`）；回差默认 MaxC-8；字段默认 `hotspot_c,cpu_c` | `Wait-ThermalHeadroom`：只在文件之间暂停/恢复/停机，绝不在编码中途动手 | 否 | summary `thermalHalted`、`thermal-pause`/`thermal-resume` 事件 |
 | `-EstimateSamplePoints` | 默认 3（10%/50%/90% 取中位数）；短于约 8 分钟自动降为 1；上限 5 | `Get-EstimateSampleOffsets` 决定取样位置，`Invoke-FfmpegSampleEstimate` 逐点 `-ss` 试编码，`Get-MedianValue` 汇总体积与倍速 | 否 | `encode-time-estimate` 的 `samplePoints`/`sampleOffsetsPercent`/`sampleSpeeds`/`sampleBasis` |
 | `-InterlacePolicy` | `auto` 默认；`skip` 保留旧保护性跳过 | 声明隔行源默认加入 bwdif | 是（处理参数签名） | CSV、事件 |
 | `-NoColor` | switch，默认关；另外输出被重定向（`[Console]::IsOutputRedirected`）时也自动关闭 | `Write-Log` 控制台着色（`$script:UseAnsi`/`$script:ToneColor`），关键行加 `◆` 与 `key=$true` | 否 | 日志、JSONL |

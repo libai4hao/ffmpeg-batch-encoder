@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 # Unit test for multi-point estimate sampling. No FFmpeg: the two decisions that made the old
 # head-only probe unreliable are pure math — where to seek, and how to combine the windows.
 # 1) one window can land on an intro card (flat, tiny output) or an action scene (huge output),

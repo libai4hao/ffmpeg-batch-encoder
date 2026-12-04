@@ -1,5 +1,14 @@
 ﻿# Changelog
 
+## V3.18.1 — 代码与文档一致性修订（2026-12-04）
+
+- **BOM 与文档声明对齐**：41 个 `.ps1` 里有 8 个没带 UTF-8 BOM，而 README 写着"所有 PowerShell 脚本使用 UTF-8 BOM"。已全部补齐并复核（41/41 带 BOM、0 个解析错误），无内容改动。
+- **CODE-MAP 状态表补两条**：`SKIPPED_NOT_SMALLER`（实测收益低于 `-MinGainPercent`，保护性跳过、不计失败）与 `SKIPPED_ESTIMATED_LOW_GAIN`（仅 `-SkipIfEstimatedGainBelowThreshold`）此前只在 README/CHANGELOG 说明，代码地图里查不到。
+- **CODE-MAP 参数表补两组**：AMF 档位（`-AmfRateControl`/`-AmfQuality`/`-AmfQpI`/`-AmfQpP`/`-AmfVbaq`/`-AmfPreAnalysis`）与温控八参数，含默认值、"是否进 `encoderParamHash`"和产出字段。
+- **README 测试清单补两个**：`Test-Estimate-Sampling.ps1`（31 项）、`Test-Resume-Fingerprint.ps1`。
+- **审计确认已一致的部分**：代码默认值与文档一致（收益门槛 5、采样 8 秒 / 3 点、AMF QP 24/26 balanced、看门狗 600、探测超时 120、温控默认关）；17 个状态枚举、三处版本号、32 个测试脚本与磁盘一一对应。
+- **未改变**：任何行为、编码参数、清单 schema。
+
 ## V3.18.0 — 多点采样体积预估与 AMF 档位画质审计（2026-12-04）
 
 - **三点采样替代片头单点**：新增 `-EstimateSamplePoints`（默认 3，范围 1–5）。窗口落在 10% / 50% / 90%，体积和倍速都取中位数——一个静态标题卡或一段动作戏不再单独决定整部片的预估。实测同一批素材：单元预估是实测值的 0.50–1.49 倍且方向可能反，三点中位数收到 −6.4%（番剧预估 233.49 / 实际 249.52 MB）与 +10.9%（课程 295.83 / 266.71 MB）。

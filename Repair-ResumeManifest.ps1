@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
 给 V3.14.0 及更早的产物清单补写内容指纹，让 V3.15.0 的 hash 续跑不必把已有产物重压一遍。
