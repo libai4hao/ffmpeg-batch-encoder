@@ -1,5 +1,15 @@
 # Changelog
 
+## V3.23.1 — 已有产物补写封面（2026-12-05）
+
+HEVC 产物在没装 HEVC 解码扩展的 Windows 上没有缩略图（外壳要解一帧，`IShellItemImageFactory` 直接返回 `0x8004B200`）。本版只交付**存量回填工具**，编码期写封面（`-Thumbnail`）留给 V3.24.0，完整方案见 `docs/V3.24.0-THUMBNAIL-COVER-PLAN.md`。
+
+- **新脚本 `Add-VideoThumbnail.ps1`**：`-c copy` 重封装现有 MP4，追加一条 mjpeg `attached_pic` 流（默认 640 宽、总时长 10% 处取帧、q=4，约 35~45 KB）。不解码视频、不重压，单文件 0.5~1.5 s；HDR 源走 zscale+tonemap。同一目录内原子替换并恢复原创建/修改时间。参数：`-WhatIf` / `-Overwrite` / `-DecodeVerify` / `-Recurse` / `-Include` / `-Percent` / `-MaxWidth` / `-Quality` / `-SidecarDirectory` / `-ReportPath` / `-KeepTemp` / `-TimeoutSeconds`。
+- **清单一致性**：`Test-ExistingOutput` 把 `outputBytes` 当复用键，回填后产物大 30~50 KB，清单不改下次续跑就判 stale 重压。脚本在替换成功后把 `outputBytes` 与 `thumbnailBackfilledUtc/thumbnailWidth/thumbnailHeight/thumbnailBytes` 写回 sidecar（改写前留 `<清单>.bak-<时间戳>`，其余字段原样保留）；清单记录的字节数与回填前产物本就不符时不改，只报 `SIDECAR_SIZE_MISMATCH`。产物与清单分居两地时用 `-SidecarDirectory`。
+- **实测**（i5-13400F + RX 6650 XT，FFmpeg 2026-11-11）：真实 V3.23.0 产物 20 s 切片 0.65 s 出封面；同一文件外壳从 `0x8004B200` 变为 `THUMB 640x360`，缩略图内容即封面（灵能百分百片头字卡）；竖屏源得 360x640；10bit 源正常；已有封面默认跳过，`-Overwrite` 后 `covr` 仍只有 1 份；清单回写后 `outputBytes` 与实际一致、其他字段保留。
+- **兼容**：脚本 `#Requires -Version 5.1`，PowerShell 5.1 与 7 均实跑通过；CSV 输出 UTF-8 带 BOM。
+- **不变**：`Compress-Video.ps1` 一行业务代码未改，视频编码参数、`encoderParamHash`、清单 `kitVersion`（3.8）、状态枚举全部不变。
+
 ## V3.23.0 — 图片源目录输出、独立音频引擎、队列机器接口（2026-12-05）
 
 V3.23.0 媒体队列计划的第一阶段：只做引擎层，CLI 立即可用；Queue.Core / WPF 桌面队列 / 复盘系统留到第二阶段。三件事：

@@ -1,4 +1,4 @@
-# FFmpeg Multi-Resolution Batch Encoding Kit — V3.23.0
+# FFmpeg Multi-Resolution Batch Encoding Kit — V3.23.1
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -518,6 +518,29 @@ Get-Content D:\Encoded\Movies\_logs\events-*.jsonl | ForEach-Object { $_ | Conve
 真正需要它的是视频：V3.14 的视频清单没有 `sourceSha256`，不补就得重压。图片旧清单本来就带 `source.sha256` 和 ISO 时间串，实测用 `c14e584` 的脚本产出清单、再用 V3.15.1 续跑，直接 `SKIPPED_EXISTS`、0 字节重压；对图片而言补写只是把时间戳换成整数 ticks 并留下口径标记，可选。
 
 边界：它无法分辨"同大小、同 mtime、内容被换过"的源——那正是 metadata 口径的信任级别，所以建议先 `-WhatIf`。对应回归是 `Test-Manifest-Migration.ps1`（23 项；缺 libvips 时图片侧用例跳过并以退出码 2 结束，视频侧照常断言）。
+
+### 给已有产物补写封面（V3.23.1）
+
+HEVC 产物在**没装 HEVC 解码扩展**的 Windows 上没有缩略图：外壳要解一帧才知道画什么，而本机连 HEVC 扩展都没装（`0x8004B200`）。装扩展要花钱，重压一遍要几小时，第三条路是把一帧画面作为 `attached_pic` 写进 MP4 的 `covr` atom——外壳取封面即可，不解码视频。
+
+```powershell
+# 先看会改哪些
+.\Add-VideoThumbnail.ps1 -Path "D:\Encoded\Movies" -Recurse -WhatIf
+
+# 确认后补写；逐条结果另存 CSV
+.\Add-VideoThumbnail.ps1 -Path "D:\Encoded\Movies" -Recurse -ReportPath ".\thumb-backfill.csv"
+
+# 换个取帧位置/尺寸：25% 处、480 宽
+.\Add-VideoThumbnail.ps1 -Path "D:\Encoded\Movies" -Percent 25 -MaxWidth 480
+```
+
+它是 `-c copy` 重封装，不解码视频、不重压，单文件 0.5~1.5 s；封面默认 640 宽、总时长 10% 处取帧、JPEG q=4，约 35~45 KB（1 小时片源也只加这么多）。10% 而不是第 0 帧，是为了避开黑场和版权页；HDR 源会走 zscale+tonemap，否则封面发灰。默认只碰 `*.hevc.mp4`，`-Include "*.mp4"` 才处理全部 MP4。
+
+**清单必须一起改，否则白干**：`Test-ExistingOutput` 把 `outputBytes` 当复用键，回填后产物大了 30~50 KB，清单不改，下次续跑直接判 stale、整批重压。脚本在替换成功后把 `outputBytes` 和 `thumbnailBackfilledUtc` / `thumbnailWidth` / `thumbnailHeight` / `thumbnailBytes` 写回 sidecar（改写前留 `<清单>.bak-<时间戳>`）；如果清单记录的字节数与回填前的产物本来就不一致，它不改清单，只报 `SIDECAR_SIZE_MISMATCH` 让你决定。产物与清单分居两地（例如产物被挪走、清单留在输出目录）时用 `-SidecarDirectory` 指过去，按文件名查找。
+
+边界：已有封面默认跳过，`-Overwrite` 才替换（替换时先脱掉旧封面，产物里始终只有 1 份 `covr`）。替换是同一目录内的原子替换并恢复原创建/修改时间，但 **SHA-256 会变**——自己用哈希校验归档的，把这一步排在校验之后。资源管理器有缩略图缓存，补完还是旧图就改个名或清 `thumbcache` 再看。想关掉预览里的画面内容，用 `-Percent` 换个不敏感的位置，或者干脆别跑。
+
+实测（本机 i5-13400F + RX 6650 XT）：20 s 切片 0.65 s 出封面，外壳从 `0x8004B200` 变成 `THUMB 640x360`；竖屏源得 360x640；10bit 源正常。脚本 `#Requires -Version 5.1`，5.1 与 7 均实跑通过。
 
 ### 探测超时（V3.10）
 

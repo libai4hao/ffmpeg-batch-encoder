@@ -16,6 +16,7 @@ Measure-Gpu-Counters.ps1  旁路 GPU 采样（V3.22.1）：按间隔读 GPU Engi
 Invoke-Benchmark-Sweep.ps1 基准矩阵：pools × frame-threads（× AMF 档位）按轮次交错调 Benchmark-Profile 子进程，中位数/离散度/相对基线的速度与体积差 + 可选 VMAF
 Search-Logs.ps1           日志查询：读 JSONL 事件与 CSV，按状态/事件名/文件过滤
 Repair-ResumeManifest.ps1 旧清单补写：给 V3.14 及更早清单补 sourceSha256 / lastWriteUtcTicks（支持 -WhatIf，改写前留备份）
+Add-VideoThumbnail.ps1    存量补封面（V3.23.1）：-c copy 重封装现有 MP4，追加 attached_pic 封面流（默认 640 宽 / 10% 取帧），回写 sidecar 的 outputBytes 以免续跑判 stale（支持 -WhatIf / -Overwrite，原子替换）
 profiles.json             参数参考（CRF/AQ/psy 的说明性副本，运行时以脚本内 $script:Profiles 为准；与两处脚本定义的一致性由 Test-Profile-Consistency.ps1 检查）
 Test-*.ps1                视频/图片/契约/稳定性/清单迁移等集成与回归测试，见 §7 与 §10.5
 docs/                     方案、代码地图与审查记录（PROJECT-PLAN / CODE-MAP / REVIEW-HISTORY）
@@ -38,6 +39,7 @@ Run-NightBatch ──► Compress-Video ──► ffmpeg / ffprobe
 
 Benchmark-Profile ──► ffmpeg / ffprobe（独立，不写归档目录）
 Search-Logs       ──► 只读 _logs/
+Add-VideoThumbnail ──► ffmpeg / ffprobe（独立，就地重封装产物，不参与编码）
 Test-*            ──► 调 Compress-Video / Benchmark-Profile 或自建 FFmpeg 桩
 
 [图片流水线]
