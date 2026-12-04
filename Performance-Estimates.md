@@ -328,3 +328,33 @@ FPS 是编码处理帧率，不是实时倍速。实时倍速 = 源片段时长 
 - **x265 slow 仍偏乐观约 35%**：6 秒窗口的线程池表现好于整片，且采样窗口未必包含最难的动作段。这一档继续按"估计值 ±40%"看待，别当承诺。
 - 体积预估的方差来自内容本身，不是采样点数：同一段番剧的 6 秒窗口，最静的 0.23 MB、最动的 1.16 MB（5 倍差）。三点中位数把 120 秒素材的误差从单点可能的 5 倍收窄到 −19%～−29%，但**没有**进入 ±25% 以内。短片的体积预估仍应以 0.5–1.5 倍区间看，最终由实际收益门槛兜底。
 
+## 16. GPU 引擎、显存与温度实测（2026-12-04，V3.21.0）
+
+问题来自第 13 节：硬解在背靠背吞吐上更慢，但看不出 GPU 到底在做什么。用新的 `Measure-Gpu-Counters.ps1` 边压边采，就能把"慢在哪"定位到引擎。
+
+方法：采样器独立进程读 PDH 计数器（`\GPU Engine(*)\Utilization Percentage` + `\GPU Adapter Memory(*)\Dedicated Usage`），间隔 1 s（`Get-Counter` 全通配一次约 2 s，实际不能更快），`-ProcessName ffmpeg` 只统计编码进程，桌面合成等无关实例不计入。素材是同一段 120 秒 1080p24 番剧，AMF 默认档（QP24/26，balanced），`-MinGainPercent 0`。
+
+| 路径 | 吞吐 | 视频引擎 | 3D 引擎 | 专用显存峰值 | 输出 |
+|---|---:|---:|---:|---:|---:|
+| 软解 + AMF | 383.87 FPS / 16.02x | 峰值 98.31% | 12.74% | 2952 MB | 23.17 MB（−22.28%） |
+| `-HardwareDecode d3d11va` | 286.47 FPS / 11.96x | 均值 97.98% / 峰值 100.18% | 0% | 3143 MB | 23.17 MB（−22.28%） |
+| `d3d11va` + `-HardwareScale` 720p | 419.07 FPS / 17.49x | 均值 99.74% / 峰值 99.77% | 8.18% | 3140 MB | 14.89 MB（−50.07%） |
+
+三条结论：
+
+- **视频引擎在三条路径上都接近打满**（98%–100%），所以瓶颈是引擎吞吐本身，不是 CPU 供给。720p 硬件缩放快 46%，是因为要编的像素少了一半，不是因为引擎变快。
+- **软解路径多出 12.7% 的 3D 占用**：帧在 CPU 解出来后要上传成 GPU 纹理才能进 `hevc_amf`；硬解零拷贝直接给编码器，3D 归零。这也是"全卡口径不能用来判断编码负载"的直接证据——桌面合成本身就有 5–10% 的 3D。
+- **显存差 190 MB 左右**（2952 → 3143 MB），来自 D3D11VA 的解码表面池，不是编码器本身。
+
+采样器自身的代价小于 2%：同一文件同一参数，带采样 383.87 FPS、不带采样 390.11 FPS；日志里的"平均倍速"会明显更低（7–9x），因为那个数字把探测与采样 ETA 的独立进程开销算进了批次墙钟时间。
+
+驱动的限制必须写清楚：**AMD RX 6650 XT 只暴露 `engtype_video`（编码与解码共用）与 `engtype_3d`**，没有独立的 VideoDecode/VideoEncode 计数器，所以 CSV 里 `EngineVideoDecode`/`EngineVideoEncode` 恒为 0，要看 `EngineVideo`。早期写死四类引擎的聚合会把主信号塞进 `EngineOther`，这正是改成动态引擎表的原因。温度列（Hot Spot / CPU）需要 `-ThermalProbeCommand` 有探针才填，本机没装 HWiNFO/LHM，因此三组数据的 `ThermalC` 为空——留空而不是补 0。
+
+复现：
+
+```powershell
+.\Measure-Gpu-Counters.ps1 -DurationSeconds 600 -IntervalSeconds 3 -ProcessName ffmpeg -OutputDirectory .\gpu-samples
+.\Compress-Video.ps1 -InputPath D:\samples\a.mp4 -OutputPath .\out -Encoder amf-hevc -HardwareDecode d3d11va -MinGainPercent 0
+```
+
+

@@ -1,5 +1,18 @@
 # Changelog
 
+## V3.21.0 — GPU 引擎/显存/温度旁路采样与 libvips 入 PATH（2026-12-04）
+
+- **新脚本 `Measure-Gpu-Counters.ps1`**：独立进程按间隔读 `\GPU Engine(*)\Utilization Percentage` 与 `\GPU Adapter Memory(*)\Dedicated Usage`，写逐行 CSV + 汇总 JSON（均值/P95/峰值/有效样本数），默认 30 秒、间隔 3 秒。不参与编码，不改任何编码参数。
+- **引擎聚合改为动态表**：原设计写死 `3d / videodecode / videoencode / copy` 四类，实测发现 **AMD RX 6650 XT 只报 `engtype_video`（编解码合并）+ `engtype_3d`**，主信号会被折进 `EngineOther`。现在任何 `engtype_*` 都按原名保留，CSV 增列 `EngineVideo`，未知引擎仍进 `EngineOther` 并保留在 JSON 里。
+- **新增 `-ProcessName` 与 `ProcessMatched` 列**：不带过滤读到的是全卡占用，桌面合成本身就有 5–10% 3D。带过滤时进程不存在的那几次采样记为 `ProcessMatched=0`、不计入统计；统计只覆盖 `EngineTotal>0` 的有效行，避免启动/收尾的空样本把均值拉成 0。汇总里给出 `matchedSampleCount`/`activeSampleCount`/`statisticsOverRows`。
+- **`Get-Counter` 失败重试一次**：编码进程退出瞬间，PDH 会抛 "the data in one of the performance counter samples is not valid"；一次重试后仍失败就记空样本继续，不中断采样。
+- **温度走外部探针**：`-ThermalProbeCommand`/`-ThermalProbeArguments`/`-ThermalJsonField`（默认 `hotspot_c,edge_c,gpu_c,cpu_c`）读任何输出 JSON 的命令，回退 LibreHardwareMonitor `127.0.0.1:8085`；都没有时列留空并在控制台说明，不打印 0 ℃。
+- **真机三路对照（120 s 1080p24 番剧，AMF QP24/26，PID 过滤）**：软解 383.87 FPS / 16.02x，视频引擎峰值 98.31%、3D 12.74%、显存 2952 MB；`-HardwareDecode d3d11va` 286.47 FPS / 11.96x，视频引擎均值 97.98% / 峰值 100.18%、3D 归零、显存 3143 MB；`d3d11va` + `-HardwareScale` 720p 419.07 FPS / 17.49x，视频引擎 99.74%、3D 8.18%、显存 3140 MB、输出 14.89 MB（−50.07%）。**三条路径视频引擎都接近 100%，720p 赢在少编一半像素；软解多出的 12.7% 3D 是 CPU→GPU 上传，硬解零拷贝后消失。**采样器自身开销 <2%（383.87 vs 390.11 FPS 基线）。
+- **新测试 `Test-Gpu-Counters.ps1`**：48 项断言——实例名解析（含 `engtype_video_decode` 下划线写法）、跨实例求和、未知引擎与通用 `video` 引擎都保留、`-ProcessIds` 过滤、给定 PID 无实例判不可用、均值/P95/峰值、温度字段回退，另跑一次 6 秒真实采样校验 CSV 表头、`ProcessMatched`、summary 计数与显存段（无计数器或 `-SkipLive` 时跳过后半段）。
+- **libvips 进用户 PATH**：`D:\Tools\vips\bin` 已追加（备份 `C:\Users\li\path-backup-user-20261204.txt`），图片脚本不再必须传 `-VipsPath`；新开进程可直接解析 `vips.exe`/`vipsheader.exe`（8.18.8）。
+- **文档**：README 新增"旁路 GPU 采样"小节与两条已知限制（驱动只报合并 video 引擎、温度必须自带探针）；CODE-MAP §1/§7 收录新脚本与新测试；`Performance-Estimates.md` 新增第 16 节；PROJECT-PLAN §6/§7 与 `V3.17-OPTIMIZATION-PLAN` §4.3 第 5 条、REVIEW-HISTORY §2 把该项从"未做"改为已交付。
+- **未改变**：任何编码参数与默认值、`encoderParamHash` 输入、清单 `schemaVersion`（3.8）、`kitVersion`（3.8）、状态枚举。新脚本不进主管线，`auto` 路由保持不变。
+
 ## V3.20.1 — 代码/文档一致性与方案文档复核（2026-12-04，仅文档）
 
 - **README 首段 HDR 口径修正**：V3.19.0 起 HDR10 是直通，首段却还写着"HDR/Dolby Vision 仍保护性跳过"。改为"HDR10 走 x265 Main10 直通并重写 mastering/CLL SEI，HLG/DV 与未确认色彩路径仍跳过"，与输入格式表、`SKIPPED_HDR` 的 SkipReason 对齐。

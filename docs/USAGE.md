@@ -26,6 +26,8 @@ $env:VIPS_HOME = "D:\Tools\vips"     # 脚本会去找 <VIPS_HOME>\bin\vips.exe
 [Environment]::SetEnvironmentVariable("VIPS_HOME", "D:\Tools\vips", "User")   # 永久
 ```
 
+V3.21.0 起本机已把 `D:\Tools\vips\bin` 写进用户 PATH（备份在 `C:\Users\li\path-backup-user-20261204.txt`），新开的终端不用再带 `-VipsPath`，上面的 `VIPS_HOME` 只是给别人机器或换安装位置时用。
+
 ## 二、视频：先干跑，再开跑
 
 ```powershell

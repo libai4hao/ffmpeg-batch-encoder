@@ -129,6 +129,8 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 | V3.18.2 | 一致性固化为测试 | `Test-Docs-Consistency.ps1`（17 项静态契约）、`.gitignore` 补 `.review/` |
 | V3.19.0 | 隔行探测、HDR10 直通、可选硬解 | `unknown` 场序三窗 `idet` 探测、HDR10 SEI 逐值重写、`-HardwareDecode d3d11va`/`-HardwareScale`（默认关）、`Performance-Estimates.md` 第 3/4 节实测重写 |
 | V3.20.0 | 预估口径与内容类型 VMAF | 采样启动开销先量后扣、采样点数按预计编码耗时占比决定、课程录屏与高动态短视频 VMAF 复核 |
+| V3.20.1 | 代码/文档一致性复核 | README/CODE-MAP/REVIEW-HISTORY 四处版本漂移修正、`PROJECT-PLAN` 补十个里程碑、`V3.17-OPTIMIZATION-PLAN` 追记落地情况 |
+| V3.21.0 | GPU 引擎与温度采样 | 新 `Measure-Gpu-Counters.ps1`（动态引擎表 + `-ProcessName` + 显存/温度列）与 `Test-Gpu-Counters.ps1`（48 项）；软解/硬解/硬解+720p 三路实测，`vips` 进用户 PATH |
 
 更早的版本见 `CHANGELOG.md`；每个版本的验收都要求：`Test-Regression.ps1` 全过 + 相关单项测试 + 至少一次真实素材端到端（含中断续跑）。
 
@@ -141,6 +143,8 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
    - ~~**Phase 1（核心流水线）**~~：**已完成（2026-12-01）**。产物是 `Compress-Image.ps1` + `image-profiles.json`，支持单图/单目录/多目录/递归、photo/graphics 两档、JPEG/PNG/WebP 互转、autorot、长边缩放、alpha 摆平、编码前碰撞预检、`-WhatIf` 与单文件超时。Phase 2–5 的后续部分（清单与续跑、日志与 `Search-Logs`、基准、格式扩展）均已交付，见 §6 里程碑表。
 3. **HDR 只读标注**：不改画面，只在 CSV/manifest 标出 HDR 类型与峰值亮度。**已被 V3.19.0 超越**：HDR10 不只是标注，而是直通编码并重写 SEI；CSV 里仍缺 HDR 类型列，属剩余小项。
 4. **AMF 质量对齐**：CQP 与 x265 CRF 不可比，需要固定片源的质量-码率曲线。**基本完成**：V3.18.0 给了 5 个 QP 档的 VMAF/体积/码率，V3.20.0 补了课程录屏与高动态短视频两类内容，仍缺多片源统计曲线。
+5. ~~**GPU 引擎/显存/温度采样**~~：**已交付（V3.21.0）**。`Measure-Gpu-Counters.ps1` 旁路采样 Engine 占用、专用显存与温度，实测回答"硬解更快却测不出"的疑问——AMD 驱动只报 `engtype_video`（编解码合并）+ `engtype_3d`，软解路径多出 12.7% 的 3D 上传开销，硬解零拷贝后归零，三条路径视频引擎都接近 100%。温度仍需外部探针（本机无 HWiNFO/LHM）。
+6. **libvips 进 PATH**：**已完成（V3.21.0）**。`D:\Tools\vips\bin` 已追加到用户 PATH（备份 `C:\Users\li\path-backup-user-20261204.txt`），图片脚本不再需要每次传 `-VipsPath`；新开进程即可解析 `vips.exe`/`vipsheader.exe`。
 
 图片子系统后续阶段（主流程 → 续跑与日志 → 批次编排 → 基准 → 格式扩展）不在此处重复，见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §13。
 
