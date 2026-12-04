@@ -63,7 +63,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 | 续跑判定 | `function Test-ExistingOutput` | `Test-ExistingOutput`：既有输出四态 + 可复用指标（清单里的几何/体积/验证等级），返回 `Status`/`SkipReason`/`Metrics` |
 | 输出校验 | `function Test-OutputMatchesPlan` | `Test-OutputMatchesPlan`：结构比对 + 全解码验证，不符即抛；返回输出探测结果 |
 | 发布 | `function Publish-Output` | `Publish-Output`：发布前复查源未变 → 删旧清单 → `Replace`/`Move` → 返回发布后体积 |
-| 编码执行 | `function Invoke-FfmpegWithProgress` | `Invoke-FfmpegWithProgress`：异步读 `-progress`、看门狗（`Kill($true)` 终止进程树）、编码中 ETA、Ctrl+C；`Invoke-FfmpegSampleEstimate` 在正式编码前用短样本估算速度/输出体积 |
+| 编码执行 | `function Invoke-FfmpegWithProgress` | `Invoke-FfmpegWithProgress`：异步读 `-progress`、看门狗（`Kill($true)` 终止进程树）、编码中 ETA、Ctrl+C；`Invoke-FfmpegSampleEstimate` 逐点短样本估算速度/输出体积，位置由纯函数 `Get-EstimateSampleOffsets` 给出，汇总用纯函数 `Get-MedianValue`（中位数抗单点异常） |
 | 通用进程 | `function Invoke-LoggedNative` | `Invoke-LoggedNative`：`ProcessStartInfo` 捕获双流、`-TimeoutSeconds`、`TimedOut` 标记 |
 | 探测与指纹 | `function Get-Probe` | `Get-Probe`（带探测超时）、`Get-ObjectField`、SHA256、`Get-EncoderParamSignature`、尺寸/字节格式化、AAC 回退码率 |
 | 分辨率几何 | `function Get-ResolutionClass` | `Get-ResolutionClass`、`Get-DisplayGeometry`（旋转/SAR/显示尺寸） |
@@ -169,6 +169,7 @@ V3.17.0 限制：当前版本启用的是 AMF 硬件编码；D3D11VA/AMF 硬件�
 | `-InputPath` / `-OutputPath` / `-OutputMode` | `OutputMode=external` 默认保持外部目录；`source` 输出到每个源文件同目录，且不允许同时指定 `-OutputPath` | 路径解析、`Get-OutputTarget`、碰撞预检 | 否 | summary、CSV、事件 |
 | `-Encoder` | 默认 `auto`：支持的 SDR 8-bit 4:2:0 优先 AMF；其他已支持路径按能力回退 x265；显式 `x265`/`amf-hevc` 可固定 | 逐文件编码器路由与 AMF 初始化回退 | 是（编码参数签名） | CSV、summary、batch-start、事件 |
 | `-EstimateSampleSeconds` | 默认 8 秒；0 关闭编码前试样估时 | 正式编码前试编码，并在主编码进度中持续修正 ETA | 否 | CSV 估时字段、`encode-time-estimate` 事件 |
+| `-EstimateSamplePoints` | 默认 3（10%/50%/90% 取中位数）；短于约 8 分钟自动降为 1；上限 5 | `Get-EstimateSampleOffsets` 决定取样位置，`Invoke-FfmpegSampleEstimate` 逐点 `-ss` 试编码，`Get-MedianValue` 汇总体积与倍速 | 否 | `encode-time-estimate` 的 `samplePoints`/`sampleOffsetsPercent`/`sampleSpeeds`/`sampleBasis` |
 | `-InterlacePolicy` | `auto` 默认；`skip` 保留旧保护性跳过 | 声明隔行源默认加入 bwdif | 是（处理参数签名） | CSV、事件 |
 | `-NoColor` | switch，默认关；另外输出被重定向（`[Console]::IsOutputRedirected`）时也自动关闭 | `Write-Log` 控制台着色（`$script:UseAnsi`/`$script:ToneColor`），关键行加 `◆` 与 `key=$true` | 否 | 日志、JSONL |
 | `-Profile` / `-Encoder` / `-CRF` / `-Preset` | 内置表 / ValidateSet / `ValidateRange(0,51)`（0=用 profile 值） | 参数装配段 | 是 | 是 |
@@ -211,6 +212,7 @@ V3.17.0 限制：当前版本启用的是 AMF 硬件编码；D3D11VA/AMF 硬件�
 | `Test-Video-Source-Output.ps1`（V3.17.0） | 源目录输出、源 SHA-256 不变、sidecar、ETA CSV/JSONL、重跑识别、参数冲突、未登记同名目标防覆盖 | 改输出模式或估时 |
 | `Test-Interlace-Policy.ps1`（V3.17.1） | tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED` 且零产物、逐行源不加滤镜、unknown 场序按逐行、13 项断言 | 改 `-InterlacePolicy`/滤镜链 |
 | `Test-Encoder-Fallback.ps1`（V3.17.1） | `Get-EncoderFallbackVerdict` 七类 stderr 的 Allowed/Class、IO 与 amf 特征同时出现时以 IO 为准、22 项断言、不调 FFmpeg | 改 AMF 回退条件 |
+| `Test-Estimate-Sampling.ps1`（V3.18.0） | `Get-MedianValue`（奇数/偶数/空/含 0 与负数/单点异常）与 `Get-EstimateSampleOffsets`（1/2/3/4/5 点的百分比与偏移、窗口不越界、短片降级、退化输入）、31 项断言、不调 FFmpeg | 改采样点位置、中位数汇总或降级预算 |
 | `Test-Video-MinGain.ps1`（V3.16.1） | 视频侧收益门槛：关闭时变大仍发布并写 `output-larger-than-source`；门槛 3 时 `SKIPPED_NOT_SMALLER`、0 产物、0 清单、临时文件已清、`file-skipped-low-gain` 带 `gainPercent`/`minGainPercent`、summary `lowGainSkipCount=1`、退出码 0；真省 82% 的源照常发布。20 项断言，用真 FFmpeg，不建桩 | 改门槛判定或发布顺序 |
 | `Test-Thermal-Guard.ps1`（V3.16.2） | 取值规则单测（AST 抽取 `Get-HottestTemperatureField`：两路取最热、只点名一路、字符串数字、缺字段、读 0、空列表）＋真实批次端到端（探针先 95 ℃ 后 45 ℃ → `thermal-pause`/`thermal-resume`、两文件完成、退出码 0；探针不可读 + `-ThermalRequireSensor` → 停机、零行、退出码 1）。17 项断言 | 改 `Get-ThermalReading` / `Wait-ThermalHeadroom` |
 | `Test-RepairManifest-Roundtrip.ps1`（V3.15.1） | 补写工具的日期保真与产物大小缺失边界：`.0000000Z` 字段不被改写、`SKIP_OUTPUT_SIZE_UNKNOWN` 时清单字节不变 | 改 `Repair-ResumeManifest.ps1` |

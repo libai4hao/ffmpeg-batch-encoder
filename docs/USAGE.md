@@ -39,7 +39,7 @@ $env:VIPS_HOME = "D:\Tools\vips"     # 脚本会去找 <VIPS_HOME>\bin\vips.exe
 .\Compress-Video.ps1 -InputPath "D:\Videos\2026" -OutputMode source -Profile live -Recursive
 ```
 
-`-Plan` 会给每个文件一行 `PLANNED`，`SkipReason` 是 `ENCODE_WITH_SCALE`（要缩放）或 `ENCODE_AS_IS`（保持原尺寸），事件流里 `plan-decision` 记着输出尺寸、分辨率类别、缩放表达式、音轨/字幕数。它不启动 FFmpeg，因此不会生成性能 ETA。正式运行默认先做短样本试编码，再输出预计编码耗时、预估体积、缩减比例、批次预计完成时间；真实进度会持续修正这些估算。样本只代表被抽到的片段，长片的场景复杂度会影响误差。
+`-Plan` 会给每个文件一行 `PLANNED`，`SkipReason` 是 `ENCODE_WITH_SCALE`（要缩放）或 `ENCODE_AS_IS`（保持原尺寸），事件流里 `plan-decision` 记着输出尺寸、分辨率类别、缩放表达式、音轨/字幕数。它不启动 FFmpeg，因此不会生成性能 ETA。正式运行默认先做短样本试编码，再输出预计编码耗时、预估体积、缩减比例、批次预计完成时间；真实进度会持续修正这些估算。默认取 3 个窗口（10%/50%/90%）算体积中位数，避免片头标题卡或动作戏单独决定整部片的预估；短于约 8 分钟的片子自动退回单点，`-EstimateSamplePoints 1` 可强制单点，`-EstimateSampleSeconds 0` 完全关闭。
 
 三个 profile 决定 CRF、preset 与调优项，**不用自己填 CRF**：
 

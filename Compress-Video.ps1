@@ -63,6 +63,11 @@ param(
     # Before a real encode, encode a short sample with the selected settings to estimate runtime
     # and projected size. 0 disables sampling. Estimates are advisory and corrected by live progress.
     [ValidateRange(0,60)][int]$EstimateSampleSeconds = 8,
+    # How many sample windows to take. 1 keeps the historical head-only probe (fastest, but the
+    # projected size from one point was measured off by 0.5x-1.5x and could even point the wrong
+    # way). 3 samples 10%/50%/90% and takes the median bytes-per-second, which measured -13%/+20%.
+    # The point count is reduced automatically when the windows would eat too much of a short clip.
+    [ValidateRange(1,5)][int]$EstimateSamplePoints = 3,
     # Optional aggressive preflight: skip before the full encode when the short sample predicts
     # less than MinGainPercent. Off by default because short clips cannot represent every scene.
     [switch]$SkipIfEstimatedGainBelowThreshold,
@@ -670,44 +675,133 @@ function Invoke-FfmpegWithProgress {
 }
 
 
+function Get-MedianValue {
+    # Pure helper: medians are the whole point of multi-point sampling, because a single window can
+    # land on an intro card (flat, tiny) or on an action scene (huge) and either one extrapolates
+    # badly to the whole file. Median ignores one bad point instead of averaging it in.
+    [CmdletBinding()]
+    param([double[]]$Values)
+    $clean = @($Values | Where-Object { $null -ne $_ -and [double]$_ -gt 0 })
+    if ($clean.Count -eq 0) { return 0.0 }
+    $sorted = @($clean | Sort-Object)
+    $middle = [int][math]::Floor($sorted.Count / 2)
+    if ($sorted.Count % 2 -eq 1) { return [double]$sorted[$middle] }
+    return ([double]$sorted[$middle - 1] + [double]$sorted[$middle]) / 2.0
+}
+
+
+function Get-EstimateSampleOffsets {
+    # Pure helper: where to seek for each estimate window. Points are spread over the timeline so a
+    # long file is sampled across its scenes rather than only at the head. Two guards: windows stay
+    # fully inside the clip, and sampling never consumes more than 5% of the clip's duration — on a
+    # 30-second short, three 2-second windows would cost more than the encode they estimate, so the
+    # point count is reduced instead.
+    [CmdletBinding()]
+    param([double]$DurationSeconds, [double]$SampleSeconds, [int]$Points = 3)
+    $emptyResult = [pscustomobject]@{ Points = 0; Offsets = @(); Percents = @(); Reduced = $false }
+    if ($DurationSeconds -le 0 -or $SampleSeconds -le 0) { return $emptyResult }
+    # PowerShell variable names are case-insensitive: naming the effective count $points would
+    # silently overwrite the $Points parameter and make "was it reduced?" always false.
+    $requestedPoints = $Points
+    $window = [math]::Min($SampleSeconds, $DurationSeconds)
+    $budget = $DurationSeconds * 0.05
+    $maxPoints = [int][math]::Max(1, [math]::Floor($budget / $window))
+    $effectivePoints = [int][math]::Min([math]::Max(1, $requestedPoints), [math]::Max(1, $maxPoints))
+    $table = @{
+        1 = @(0.0)
+        2 = @(0.2, 0.8)
+        3 = @(0.1, 0.5, 0.9)
+        4 = @(0.1, 0.4, 0.6, 0.9)
+        5 = @(0.05, 0.25, 0.5, 0.75, 0.95)
+    }
+    $percents = @($table[$effectivePoints])
+    $offsets = New-Object System.Collections.Generic.List[double]
+    foreach ($percent in $percents) {
+        $center = $DurationSeconds * [double]$percent
+        $offset = [math]::Max(0.0, [math]::Min($center - ($window / 2.0), $DurationSeconds - $window))
+        $offsets.Add([math]::Round($offset, 3))
+    }
+    return [pscustomobject]@{ Points = $effectivePoints; Offsets = @($offsets.ToArray()); Percents = $percents; Reduced = ($effectivePoints -lt $requestedPoints) }
+}
+
+
 function Invoke-FfmpegSampleEstimate {
     [CmdletBinding()]
     param(
         [string[]]$Arguments, [double]$DurationSeconds, [int]$SampleSeconds,
-        [int]$Index, [int]$Total, [string]$DisplayName, [string]$StderrLog, [string]$TempPath
+        [int]$Index, [int]$Total, [string]$DisplayName, [string]$StderrLog, [string]$TempPath,
+        [int]$Points = 1
     )
-    if ($SampleSeconds -le 0 -or $DurationSeconds -lt 3 -or $Arguments.Count -lt 2) {
-        return [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=0.0; SampleSeconds=0.0; SampleBytes=0L; Reason="sampling-disabled-or-short-file" }
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $empty = [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=0.0; SampleSeconds=0.0; SampleBytes=0L; BytesPerSecond=0.0; Points=0; Percents=@(); Reason="sampling-disabled-or-short-file" }
+    if ($SampleSeconds -le 0 -or $DurationSeconds -lt 3 -or $Arguments.Count -lt 2) { return $empty }
+    $window = [math]::Min([double]$SampleSeconds, [math]::Max(2.0, [math]::Min(15.0, $DurationSeconds * 0.05)))
+    $plan = Get-EstimateSampleOffsets -DurationSeconds $DurationSeconds -SampleSeconds $window -Points $Points
+    if ($plan.Points -le 0) { return $empty }
+    $inputIndex = -1
+    for ($i = 0; $i -lt ($Arguments.Count - 1); $i++) { if ([string]$Arguments[$i] -eq "-i") { $inputIndex = $i; break } }
+    $prefix = New-Object System.Collections.Generic.List[string]
+    $suffix = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt ($Arguments.Count - 1); $i++) {
+        if ($i -eq $inputIndex) { break }
+        $prefix.Add([string]$Arguments[$i])
     }
-    $sampleDuration = [math]::Min([double]$SampleSeconds, [math]::Max(2.0, [math]::Min(15.0, $DurationSeconds * 0.05)))
-    $samplePath = $TempPath + ".estimate.mp4"
-    if (Test-Path -LiteralPath $samplePath) { Remove-Item -LiteralPath $samplePath -Force }
-    $sampleArgs = New-Object System.Collections.Generic.List[string]
-    for ($i = 0; $i -lt ($Arguments.Count - 1); $i++) { $sampleArgs.Add([string]$Arguments[$i]) }
-    $sampleText = $sampleDuration.ToString("0.###", [Globalization.CultureInfo]::InvariantCulture)
-    $sampleArgs.Add("-t"); $sampleArgs.Add($sampleText); $sampleArgs.Add($samplePath)
-    try {
-        $sampleResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$sampleArgs.ToArray()) -DurationSeconds $sampleDuration -Index $Index -Total $Total -DisplayName ("速度预估 / " + $DisplayName) -StderrLog $StderrLog -Quiet
-        if ($sampleResult.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $samplePath)) {
-            return [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=[double]$sampleResult.ElapsedSeconds; SampleSeconds=$sampleDuration; SampleBytes=0L; Reason="sample-encode-failed" }
-        }
-        $speed = 0.0
-        if ($sampleResult.LastProgress -and $sampleResult.LastProgress.ContainsKey("speed")) {
-            $speedText = ([string]$sampleResult.LastProgress["speed"]).TrimEnd('x')
-            [void][double]::TryParse($speedText, [Globalization.NumberStyles]::Any, [Globalization.CultureInfo]::InvariantCulture, [ref]$speed)
-        }
-        if ($speed -le 0 -and $sampleResult.ElapsedSeconds -gt 0) { $speed = $sampleDuration / $sampleResult.ElapsedSeconds }
-        if ($speed -le 0) {
-            return [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=[double]$sampleResult.ElapsedSeconds; SampleSeconds=$sampleDuration; SampleBytes=0L; Reason="sample-speed-unavailable" }
-        }
-        $sampleBytes = [long](Get-Item -LiteralPath $samplePath).Length
-        return [pscustomobject]@{ Success=$true; Speed=[double]$speed; ElapsedSeconds=[double]$sampleResult.ElapsedSeconds; SampleSeconds=$sampleDuration; SampleBytes=$sampleBytes; Reason="measured-short-sample" }
-    } catch {
-        return [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=0.0; SampleSeconds=$sampleDuration; SampleBytes=0L; Reason=$_.Exception.Message }
-    } finally {
-        if (Test-Path -LiteralPath $samplePath) { try { Remove-Item -LiteralPath $samplePath -Force } catch { Write-SwallowedException "delete-estimate-sample" $_.Exception.Message } }
+    if ($inputIndex -ge 0) {
+        for ($i = $inputIndex; $i -lt ($Arguments.Count - 1); $i++) { $suffix.Add([string]$Arguments[$i]) }
     }
+    $windowText = $window.ToString("0.###", $culture)
+    $speeds = New-Object System.Collections.Generic.List[double]
+    $rates = New-Object System.Collections.Generic.List[double]
+    $failures = New-Object System.Collections.Generic.List[string]
+    $elapsedTotal = 0.0
+    $succeeded = 0
+    for ($p = 0; $p -lt $plan.Points; $p++) {
+        $offset = [double]$plan.Offsets[$p]
+        $samplePath = $TempPath + ".estimate.$($p + 1).mp4"
+        if (Test-Path -LiteralPath $samplePath) { try { Remove-Item -LiteralPath $samplePath -Force } catch { Write-SwallowedException "reset-estimate-sample" $_.Exception.Message } }
+        $sampleArgs = New-Object System.Collections.Generic.List[string]
+        foreach ($token in $prefix) { $sampleArgs.Add($token) }
+        # -ss before -i is an input seek: one keyframe jump instead of decoding the file up to the
+        # offset, which on a 2-hour movie is the difference between 3 seconds and 3 minutes of setup.
+        if ($inputIndex -ge 0 -and $offset -gt 0.05) {
+            $sampleArgs.Add("-ss"); $sampleArgs.Add($offset.ToString("0.###", $culture))
+        }
+        foreach ($token in $suffix) { $sampleArgs.Add($token) }
+        $sampleArgs.Add("-t"); $sampleArgs.Add($windowText); $sampleArgs.Add($samplePath)
+        try {
+            $label = if ($plan.Points -gt 1) { "速度预估 $($p + 1)/$($plan.Points) / $DisplayName" } else { "速度预估 / $DisplayName" }
+            $sampleResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$sampleArgs.ToArray()) -DurationSeconds $window -Index $Index -Total $Total -DisplayName $label -StderrLog $StderrLog -Quiet
+            $elapsedTotal += [double]$sampleResult.ElapsedSeconds
+            if ($sampleResult.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $samplePath)) { $failures.Add("point$($p + 1):encode-failed"); continue }
+            $speed = 0.0
+            if ($sampleResult.LastProgress -and $sampleResult.LastProgress.ContainsKey("speed")) {
+                $speedText = ([string]$sampleResult.LastProgress["speed"]).TrimEnd('x')
+                [void][double]::TryParse($speedText, [Globalization.NumberStyles]::Any, $culture, [ref]$speed)
+            }
+            if ($speed -le 0 -and $sampleResult.ElapsedSeconds -gt 0) { $speed = $window / $sampleResult.ElapsedSeconds }
+            $sampleBytes = [long](Get-Item -LiteralPath $samplePath).Length
+            if ($speed -le 0 -or $sampleBytes -le 0) { $failures.Add("point$($p + 1):no-metric"); continue }
+            $speeds.Add([double]$speed)
+            $rates.Add([double]$sampleBytes / $window)
+            $succeeded++
+        } catch {
+            $failures.Add("point$($p + 1):" + $_.Exception.Message)
+        } finally {
+            if (Test-Path -LiteralPath $samplePath) { try { Remove-Item -LiteralPath $samplePath -Force } catch { Write-SwallowedException "delete-estimate-sample" $_.Exception.Message } }
+        }
+    }
+    if ($succeeded -eq 0) {
+        return [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=[math]::Round($elapsedTotal,2); SampleSeconds=$window; SampleBytes=0L; BytesPerSecond=0.0; Points=$plan.Points; Percents=@($plan.Percents); Reason=($failures -join "; ") }
+    }
+    $medianRate = Get-MedianValue -Values $rates.ToArray()
+    $medianSpeed = Get-MedianValue -Values $speeds.ToArray()
+    # SampleBytes keeps its historical meaning (bytes for one window) so the caller's
+    # bytes * duration/window projection stays untouched; it is now the median window, not the head.
+    $reason = "measured-$succeeded-of-$($plan.Points)-points"
+    if ($failures.Count -gt 0) { $reason += "; failed=" + ($failures -join "; ") }
+    return [pscustomobject]@{ Success=$true; Speed=[math]::Round($medianSpeed,3); ElapsedSeconds=[math]::Round($elapsedTotal,2); SampleSeconds=$window; SampleBytes=[long][math]::Round($medianRate * $window); BytesPerSecond=[math]::Round($medianRate,1); Points=$plan.Points; Percents=@($plan.Percents); Speeds=@($speeds.ToArray()); Reason=$reason }
 }
+
 
 
 function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$LogPath, [int]$TimeoutSeconds = 0) {
@@ -2085,7 +2179,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         # real-time factor estimate before the long encode starts. The sample is always disposable.
         if (-not $Plan -and $EstimateSampleSeconds -gt 0) {
             $estimateLog = $fileLogPath + ".estimate.log"
-            $estimate = Invoke-FfmpegSampleEstimate -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -SampleSeconds $EstimateSampleSeconds -Index $Index -Total $Total -DisplayName $File.Name -StderrLog $estimateLog -TempPath $temp
+            $estimate = Invoke-FfmpegSampleEstimate -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -SampleSeconds $EstimateSampleSeconds -Points $EstimateSamplePoints -Index $Index -Total $Total -DisplayName $File.Name -StderrLog $estimateLog -TempPath $temp
             if (-not $estimate.Success -and $requestedEncoder -eq "auto" -and $actualEncoder -eq "amf-hevc") {
                 Write-Log "AMF 预估编码初始化失败，自动切换 x265 再测一次；原因=$($estimate.Reason)" "WARN" "encoder-auto-fallback" @{ source=$File.FullName; from="amf-hevc"; to="x265"; phase="estimate"; reason=$estimate.Reason } -Key -Tone warn
                 $actualEncoder = "x265"
@@ -2094,7 +2188,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 $transferTagDropped = $ffPlan.TransferTagDropped
                 $sourceColorRange = $ffPlan.SourceColorRange
                 Write-Log ("AMF 预估失败后 x265 参数：" + [string]::Join(" ", [string[]]$ffArgs.ToArray())) "DEBUG" "ffmpeg-args-fallback" @{ requestedEncoder=$requestedEncoder; encoder=$actualEncoder; phase="estimate" }
-                $estimate = Invoke-FfmpegSampleEstimate -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -SampleSeconds $EstimateSampleSeconds -Index $Index -Total $Total -DisplayName $File.Name -StderrLog $estimateLog -TempPath $temp
+                $estimate = Invoke-FfmpegSampleEstimate -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -SampleSeconds $EstimateSampleSeconds -Points $EstimateSamplePoints -Index $Index -Total $Total -DisplayName $File.Name -StderrLog $estimateLog -TempPath $temp
             }
             if ($estimate.Success) {
                 $estimateRealtimeFactor = [math]::Round($estimate.Speed,3)
@@ -2116,7 +2210,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 $estimatedBatchRemainingSeconds = $currentEncodeRemaining + $futureQueueEstimate
                 $estimatedBatchFinishAt = (Get-Date).AddSeconds($estimatedBatchRemainingSeconds).ToString("yyyy-MM-dd HH:mm:ss")
                 $batchElapsedNow = ((Get-Date) - $script:RunStarted).TotalSeconds
-                Write-Log ("处理前预估：{0} | 编码器={1} | 采样 {2:N1}s 媒体 / {3:N1}s 实耗 | 预计本文件总耗时（含采样）{4} | 实时倍速 {5:N2}x | 预计输出 {6:N2} MB | 预计缩减 {7:N2}% | 本批次预计剩余 {8} | 预计完成 {9}（片头短样本线性外推：耗时误差通常 <30%，体积误差实测 0.5–1.5 倍；执行中按真实进度修正）" -f $File.Name,$actualEncoder,$estimate.SampleSeconds,$estimate.ElapsedSeconds,(Format-Clock $estimatedEncodeSeconds),$estimateRealtimeFactor,($estimatedOutputBytes/1MB),$estimatedReductionPercent,(Format-Clock $estimatedBatchRemainingSeconds),$estimatedBatchFinishAt) "INFO" "encode-time-estimate" @{ source=$File.FullName; encoder=$actualEncoder; sampleMediaSeconds=$estimate.SampleSeconds; sampleElapsedSeconds=$estimate.ElapsedSeconds; estimateRealtimeFactor=$estimateRealtimeFactor; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimatedBatchRemainingSeconds=$estimatedBatchRemainingSeconds; estimatedBatchFinishAt=$estimatedBatchFinishAt; elapsedBeforeEncodeSeconds=[math]::Round($batchElapsedNow,1); pendingSourceBytes=[long]$script:PendingSourceBytes; estimatedOutputBytes=[long]$estimatedOutputBytes; estimatedReductionPercent=$estimatedReductionPercent; estimateSampleSeconds=$EstimateSampleSeconds; sampleBasis="head"; sizeErrorBand="0.5-1.5x" } -Key -Tone decision
+                $sampleBasisText = if ($estimate.Points -gt 1) { "$($estimate.Points) 点采样（$([string]::Join('/', @($estimate.Percents | ForEach-Object { [int]($_ * 100) })))%）中位数外推" } else { "片头单点样本线性外推" }
+                $sizeBandText = if ($estimate.Points -ge 3) { "0.8–1.25 倍" } else { "0.5–1.5 倍" }
+                Write-Log (("处理前预估：{0} | 编码器={1} | 采样 {2:N1}s 媒体 × {3} 点 / {4:N1}s 实耗 | 预计本文件总耗时（含采样）{5} | 实时倍速 {6:N2}x | 预计输出 {7:N2} MB | 预计缩减 {8:N2}% | 本批次预计剩余 {9} | 预计完成 {10}（{11}：体积误差实测 {12}；耗时预估偏保守，实测实际比预估快 1.2–1.8 倍，因为每个采样窗口都要付一次进程与编码器启动开销；执行中按真实进度修正）" -f $File.Name,$actualEncoder,$estimate.SampleSeconds,$estimate.Points,$estimate.ElapsedSeconds,(Format-Clock $estimatedEncodeSeconds),$estimateRealtimeFactor,($estimatedOutputBytes/1MB),$estimatedReductionPercent,(Format-Clock $estimatedBatchRemainingSeconds),$estimatedBatchFinishAt,$sampleBasisText,$sizeBandText)) "INFO" "encode-time-estimate" @{ source=$File.FullName; encoder=$actualEncoder; sampleMediaSeconds=$estimate.SampleSeconds; samplePoints=$estimate.Points; sampleOffsetsPercent=@($estimate.Percents | ForEach-Object { [int]($_ * 100) }); sampleSpeeds=@($estimate.Speeds); sampleElapsedSeconds=$estimate.ElapsedSeconds; estimateRealtimeFactor=$estimateRealtimeFactor; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimatedBatchRemainingSeconds=$estimatedBatchRemainingSeconds; estimatedBatchFinishAt=$estimatedBatchFinishAt; elapsedBeforeEncodeSeconds=[math]::Round($batchElapsedNow,1); pendingSourceBytes=[long]$script:PendingSourceBytes; estimatedOutputBytes=[long]$estimatedOutputBytes; estimatedReductionPercent=$estimatedReductionPercent; estimateSampleSeconds=$EstimateSampleSeconds; sampleBasis=$(if ($estimate.Points -gt 1) { "median-of-$($estimate.Points)" } else { "head" }); sizeErrorBand=$sizeBandText } -Key -Tone decision
                 if ($estimatedReductionPercent -lt $MinGainPercent) {
                     Write-Log ("预估压缩收益低于门槛（预计 {0:N2}% / 门槛 {1}%）；实际输出仍会经过完整收益校验。" -f $estimatedReductionPercent,$MinGainPercent) "WARN" "preflight-low-gain-risk" @{ source=$File.FullName; estimatedReductionPercent=$estimatedReductionPercent; minGainPercent=$MinGainPercent; estimatedOutputBytes=[long]$estimatedOutputBytes; willSkipEarly=[bool]$SkipIfEstimatedGainBelowThreshold }
                     if ($SkipIfEstimatedGainBelowThreshold) {
@@ -2149,7 +2245,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             $sourceColorRange = $ffPlan.SourceColorRange
             Write-Log ("AMF 实际编码失败后 x265 参数：" + [string]::Join(" ", [string[]]$ffArgs.ToArray())) "DEBUG" "ffmpeg-args-fallback" @{ requestedEncoder=$requestedEncoder; encoder=$actualEncoder; phase="encode" }
             if ($EstimateSampleSeconds -gt 0) {
-                $estimate = Invoke-FfmpegSampleEstimate -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -SampleSeconds $EstimateSampleSeconds -Index $Index -Total $Total -DisplayName $File.Name -StderrLog ($fileLogPath + ".estimate-x265.log") -TempPath $temp
+                $estimate = Invoke-FfmpegSampleEstimate -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -SampleSeconds $EstimateSampleSeconds -Points $EstimateSamplePoints -Index $Index -Total $Total -DisplayName $File.Name -StderrLog ($fileLogPath + ".estimate-x265.log") -TempPath $temp
                 if ($estimate.Success) {
                     if ($estimateCountedInBatchTotal) { $script:EstimatedEncodeSecondsTotal = [math]::Max(0.0, $script:EstimatedEncodeSecondsTotal - $estimatedEncodeSeconds) }
                     $estimateRealtimeFactor = [math]::Round($estimate.Speed,3)

@@ -130,8 +130,10 @@ function Get-HashtableKeySets([string]$Path) {
         $keys = New-Object System.Collections.Generic.List[string]
         foreach ($pair in $node.KeyValuePairs) {
             $keyAst = $pair.Item1
-            if ($keyAst -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $keys.Add($keyAst.Value) }
-            elseif ($keyAst -is [System.Management.Automation.Language.BareWordAst]) { $keys.Add($keyAst.Extent.Text) }
+            if ($keyAst -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $keys.Add($keyAst.Value); continue }
+            # 数字键（如采样窗口表 @{1 = @(0.0)}）不是 BareWordAst；PowerShell 7.6 已经不再提供
+            # 该类型，直接取表达式原文即可，避免为了取键名把一个静态契约测试打成类型解析错误。
+            if ($keyAst) { $keys.Add($keyAst.Extent.Text) }
         }
         if ($keys.Count -gt 0) { $null = $sets.Add($keys.ToArray()) }
     }
@@ -404,6 +406,12 @@ $estimateParam = $videoText -match '\[ValidateRange\(0,60\)\]\[int\]\$EstimateSa
 $estimateEvent = $videoText -match 'encode-time-estimate'
 $estimateCsv = $videoText -match 'EstimatedEncodeSeconds'
 Add-Result "处理时间预估" "编码前输出预计时间和剩余批次 ETA" '短样本试编码 + JSONL/CSV + 动态进度 ETA' $(if ($estimateParam -and $estimateEvent -and $estimateCsv) { "采样、事件和报表列齐全" } else { "预估链路不完整" }) $(if ($estimateParam -and $estimateEvent -and $estimateCsv) { "PASS" } else { "FAIL" })
+# 多点采样：体积预估必须来自多个窗口的中位数，而不是片头那一个点。
+$estimatePointsParam = $videoText -match '\[ValidateRange\(1,5\)\]\[int\]\$EstimateSamplePoints = 3'
+$estimateMedianHelpers = ($videoText -match 'function Get-MedianValue') -and ($videoText -match 'function Get-EstimateSampleOffsets')
+$estimateUsesMedian = ($videoText -match 'Get-MedianValue -Values \$rates\.ToArray\(\)') -and ($videoText -match '-Points \$EstimateSamplePoints')
+$estimatePointsOk = $estimatePointsParam -and $estimateMedianHelpers -and $estimateUsesMedian
+Add-Result "处理时间预估" "体积预估取多点中位数" '-EstimateSamplePoints 默认 3；Get-EstimateSampleOffsets + Get-MedianValue 参与投影' $(if ($estimatePointsOk) { "三点中位数链路完整" } else { "参数 $(if ($estimatePointsParam) { "有" } else { "缺" })/纯函数 $(if ($estimateMedianHelpers) { "有" } else { "缺" })/调用 $(if ($estimateUsesMedian) { "有" } else { "缺" })" }) $(if ($estimatePointsOk) { "PASS" } else { "FAIL" })
 $videoGainParam = [regex]::Match($videoText, '\[ValidateRange\(0,100\)\]\[int\]\$MinGainPercent = (?<default>\d+)')
 $videoGainDefaultOk = $videoGainParam.Success -and $videoGainParam.Groups['default'].Value -eq '5'
 Add-Result "发布门槛" "视频侧默认至少缩减 5%" "MinGainPercent 默认 5；显式 0 可关闭" $(if ($videoGainParam.Success) { "默认 $($videoGainParam.Groups['default'].Value)" } else { "未找到参数声明" }) $(if ($videoGainDefaultOk) { "PASS" } else { "FAIL" })
