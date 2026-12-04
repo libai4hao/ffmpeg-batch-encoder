@@ -18,17 +18,23 @@
     FFmpeg 的输入定位落在关键帧上，两边起点一致，但严格来说只是近似对齐——用于相对比较，
     不要当成绝对质量分。
 
+    测序：轮次在外、组合在内（A B C，A B C），不是 A A、B B。矩阵一跑几十分钟，机器越跑越热，
+    每个组合每轮各测一次，热漂移平均分摊；配合 -CooldownSeconds 在两次之间留空档。汇总同时给
+    最小/最大 FPS 与相对基线的速度、体积差：自身离散度超过 5% 的组合说明测到的是温度和后台
+    负载，不是参数，脚本会直接点出来。
+
 .PARAMETER Pools
     x265 的 pools 取值列表（对 AMF 无意义，会被忽略）。
 
 .PARAMETER FrameThreads
-    x265 的 frame-threads 取值列表。
+    x265 的 frame-threads 取值列表。frame-threads 会改变 x265 的码率控制依赖，同一 CRF 下体积
+    可能差几个百分点，所以汇总里同时给体积与 SizeVsBasePct，别只看速度。
 
 .PARAMETER AmfTiers
     AMF 档位，写法 cqp / qvbr / qvbr+vbaq+pa / cqp+vbaq。只对 -Encoder amf-hevc 生效。
 
 .PARAMETER Repeat
-    每组重复次数，取中位数；方差大的机器至少 3 次。
+    每组重复轮数，取中位数；方差大的机器至少 3 轮。
 
 .PARAMETER FFmpegDirectory
     用另一份 FFmpeg 跑（例如新发布的正式版与当前 master 对比）。只影响子进程的 PATH。
@@ -175,10 +181,23 @@ try {
         Write-SweepLog "子进程 PATH 前置：$FFmpegDirectory"
     }
     $comboIndex = 0
-    foreach ($combo in $combinations) {
-        $comboIndex++
-        for ($run = 1; $run -le $Repeat; $run++) {
-            $comboDir = Join-Path $OutputDirectory ("combo-{0:D2}-{1}-r{2}" -f $comboIndex, ($combo.Label -replace '[^A-Za-z0-9]+','-'), $run)
+    $totalRuns = $combinations.Count * $Repeat
+    $runCounter = 0
+    # Rounds outer, combinations inner: A B C, A B C — not A A, B B. A matrix pins every core for
+    # tens of minutes, so the machine gets hotter as it goes; measuring each combination once per
+    # round spreads that drift evenly instead of handing the last combination all of it.
+    for ($round = 1; $round -le $Repeat; $round++) {
+        $comboIndex = 0
+        foreach ($combo in $combinations) {
+            $comboIndex++
+            $runCounter++
+            # Cooldown sits at the top of the iteration, not the bottom, so a failed run does not
+            # also skip the pause before the next one. Nothing follows the final run.
+            if ($CooldownSeconds -gt 0 -and $runCounter -gt 1) {
+                Write-SweepLog "  冷却 $CooldownSeconds 秒"
+                Start-Sleep -Seconds $CooldownSeconds
+            }
+            $comboDir = Join-Path $OutputDirectory ("combo-{0:D2}-{1}-r{2}" -f $comboIndex, ($combo.Label -replace '[^A-Za-z0-9]+','-'), $round)
             [void][IO.Directory]::CreateDirectory($comboDir)
             $benchParams = @{
                 InputFile = $InputFile
@@ -200,11 +219,11 @@ try {
             }
             # VMAF needs the encoded sample to still exist; the benchmark deletes it by default.
             if ($KeepSamples -or $Vmaf) { $benchParams.KeepSamples = $true }
-            Write-SweepLog ("[{0}/{1}] {2} 第 {3}/{4} 次" -f $comboIndex,$combinations.Count,$combo.Label,$run,$Repeat)
+            Write-SweepLog ("[{0}/{1}] {2} 第 {3}/{4} 轮" -f $comboIndex,$combinations.Count,$combo.Label,$round,$Repeat)
             try {
                 & pwsh -NoProfile -File $benchScript @benchParams | Out-Host
             } catch {
-                Write-SweepLog "  组合执行异常（$($combo.Label) 第 $run 次）：$($_.Exception.Message)"
+                Write-SweepLog "  组合执行异常（$($combo.Label) 第 $round 轮）：$($_.Exception.Message)"
                 continue
             }
             $report = Get-ChildItem -LiteralPath $comboDir -Filter "benchmark-report-*.csv" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
@@ -226,7 +245,7 @@ try {
                 }
                 $allRows.Add([pscustomobject]@{
                     Combo        = $combo.Label
-                    Run          = $run
+                    Round        = $round
                     Profile      = $row.Profile
                     Encoder      = $row.Encoder
                     RateControl  = $row.RateControl
@@ -246,13 +265,6 @@ try {
                     FFmpegLog    = $row.FFmpegLog
                 })
             }
-            # A matrix run pins every core back to back for tens of minutes; on a machine that has
-            # hard-powered-off under sustained load the idle gap is not politeness, it is the
-            # difference between a finished matrix and a lost one.
-            if ($CooldownSeconds -gt 0 -and ($comboIndex -lt $combinations.Count -or $run -lt $Repeat)) {
-                Write-SweepLog "  冷却 $CooldownSeconds 秒"
-                Start-Sleep -Seconds $CooldownSeconds
-            }
         }
     }
 } finally {
@@ -264,14 +276,23 @@ if ($allRows.Count -eq 0) { Write-SweepLog "没有任何基准行产出；请检
 $allRows | Export-Csv -LiteralPath $sweepCsv -NoTypeInformation -Encoding utf8BOM
 
 # Aggregate: median per (Combo, Profile). Rate control is part of the label, so cqp/qvbr never merge.
-$aggregate = foreach ($group in ($allRows | Group-Object Combo,Profile)) {
+# Min/Max are kept next to the median on purpose: if a combination's own spread exceeds ~5%, the
+# number you are comparing is partly noise from temperature or a background task, and picking a
+# default from it is picking a coin flip.
+$aggregate = @(foreach ($group in ($allRows | Group-Object Combo,Profile)) {
     $first = $group.Group[0]
+    $fps = [double[]]@($group.Group.EncodeFPS)
+    $minFps = ($fps | Measure-Object -Minimum).Minimum
+    $maxFps = ($fps | Measure-Object -Maximum).Maximum
     [pscustomobject]@{
         Combo     = $first.Combo
         Profile   = $first.Profile
         RateControl = $first.RateControl
         Runs      = $group.Count
-        MedianFPS = [math]::Round((Get-Median ([double[]]@($group.Group.EncodeFPS))),2)
+        MedianFPS = [math]::Round((Get-Median $fps),2)
+        MinFPS    = [math]::Round($minFps,2)
+        MaxFPS    = [math]::Round($maxFps,2)
+        FpsSpreadPct = if ($minFps -gt 0) { [math]::Round((($maxFps / $minFps) - 1) * 100,1) } else { "" }
         MedianRTF = [math]::Round((Get-Median ([double[]]@($group.Group.RealTimeFactor))),3)
         MedianMinPerHour = [math]::Round((Get-Median ([double[]]@($group.Group.ProjectedMinutesPerSourceHour))),1)
         MedianMB  = [math]::Round((Get-Median ([double[]]@($group.Group.OutputMB))),2)
@@ -281,9 +302,34 @@ $aggregate = foreach ($group in ($allRows | Group-Object Combo,Profile)) {
             if ($valid.Count -gt 0) { [math]::Round((Get-Median $valid),3) } else { "" }
         } else { "" }
     }
-}
+})
 
-$aggregate | Sort-Object Profile,Combo | Format-Table -AutoSize
+# Baseline for the deltas is the first combination of each profile in matrix order — the same row
+# the old single-run workflow would have used, so "12 is 12.6% faster" stays comparable.
+$baselineByProfile = @{}
+foreach ($row in $aggregate) {
+    if (-not $baselineByProfile.ContainsKey($row.Profile)) { $baselineByProfile[$row.Profile] = $row }
+}
+# Size is reported beside speed because frame-threads changes x265's rate-control dependencies:
+# the same CRF can land a few percent apart, and a combination that is faster but larger is not
+# automatically the winner.
+$aggregate = @($aggregate | ForEach-Object {
+    $base = $baselineByProfile[$_.Profile]
+    $_ | Add-Member -NotePropertyName SpeedVsBasePct -NotePropertyValue $(if ($base.MedianFPS -gt 0) { [math]::Round((($_.MedianFPS / $base.MedianFPS) - 1) * 100,1) } else { "" }) -PassThru |
+         Add-Member -NotePropertyName SizeVsBasePct -NotePropertyValue $(if ($base.MedianMB -gt 0) { [math]::Round((($_.MedianMB / $base.MedianMB) - 1) * 100,2) } else { "" }) -PassThru |
+         Add-Member -NotePropertyName BaselineCombo -NotePropertyValue ([string]$base.Combo) -PassThru
+})
+
+$aggregate | Sort-Object Profile,Combo | Format-Table Profile,Combo,Runs,MedianFPS,MinFPS,MaxFPS,FpsSpreadPct,MedianMB,SpeedVsBasePct,SizeVsBasePct -AutoSize
+
+$noisy = @($aggregate | Where-Object { $_.FpsSpreadPct -ne "" -and [double]$_.FpsSpreadPct -gt 5 })
+if ($noisy.Count -gt 0) {
+    Write-Host ""
+    Write-Host ("注意：{0} 个组合自身最大/最小 FPS 相差超过 5%（{1}）。这说明测的是温度或后台负载，不只是参数；先加 -Repeat 或 -CooldownSeconds 重测再定默认值。" -f $noisy.Count, (($noisy | ForEach-Object { "$($_.Combo) $($_.FpsSpreadPct)%" }) -join "、"))
+}
+foreach ($profile in ($aggregate.Profile | Select-Object -Unique)) {
+    Write-Host ("基线（{0}）：{1}；速度/体积差均相对它计算。" -f $profile, $baselineByProfile[$profile].Combo)
+}
 Write-SweepLog "矩阵结束 | 明细=$sweepCsv | 日志=$sweepLog"
 Write-Host "`n明细 CSV：$sweepCsv"
 Write-Host "运行日志：$sweepLog"

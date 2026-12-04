@@ -1,5 +1,19 @@
 # Changelog
 
+## V3.16.2 — 补丁复核：基准测序与多路传感器温控（2026-12-04）
+
+来源是一份外部补丁（`Sweep-X265Threads.ps1` + `Wait-Thermal.ps1` + 两个入口脚本的 `-BeforeFileScript` 钩子）。它基于 V3.15.2 的树，与 V3.16.0 已经落地的温控守护、V3.16.1 的收益门槛整片重叠，所以**没有整文件覆盖**（那会删掉 `-DecoderThreads`/`-FilterThreads`、AMF qvbr 档、内置温控与 `-MinGainPercent`）。下面是吸收与拒绝的逐条结果。
+
+- **吸收：基准测序改为"轮次在外、组合在内"（A B C，A B C）**。原来的实现是每组连跑 `-Repeat` 次（A A、B B），矩阵一跑几十分钟，机器越跑越热，热漂移几乎全落在最后一组头上，结论会被顺序骗。现在每轮把每个组合各测一次；冷却从循环末尾挪到每次迭代开头，附带修掉"某组失败连带跳过冷却"的问题（`continue` 恰好在冷却之前）。
+- **吸收：汇总给离散度与体积差**。新增 `MinFPS`/`MaxFPS`/`FpsSpreadPct`、`SpeedVsBasePct`/`SizeVsBasePct`（基线是每个 profile 的第一个组合，与旧的单跑口径可比）。同一组合自身最大/最小 FPS 相差超过 5% 时脚本直接点出来——那不是参数差异，是温度或后台负载，先加 `-Repeat` 重测。体积与速度并列，是因为 frame-threads 改变 x265 的码率控制依赖，同一 CRF 下体积能差几个百分点。
+- **吸收：温控读数支持多路传感器取最热**。`-ThermalJsonField` 默认从 `hotspot_c` 改成 `hotspot_c,cpu_c`，可写多个（逗号/分号/空格分隔），由新增的纯函数 `Get-HottestTemperatureField` 取**存在的最热值**。修的是一个真实失效方式：探针同时输出 cpu_c 与 hotspot_c 时，旧实现按名字顺序取第一个，于是 GPU 空着 35 ℃、CPU 95 ℃，保护读到"凉快"什么也不做。缺字段跳过而不是当成 0 ℃；读数为 0 也视为缺失（探针失败时普遍返回 0）。
+- **拒绝：`-BeforeFileScript` 通用钩子**。每文件起一个外部进程、只认最后一个输出为 `$false`、异常一律放行——对温控这种"出错等于没保护"的用途，fail-open 是反的（脚本路径打错一次，整夜裸奔）。内置守护已经覆盖同一需求，且 `-ThermalRequireSensor` 是 fail-closed。
+- **拒绝：`Wait-Thermal.ps1` / `Sweep-X265Threads.ps1` 两个文件**。功能分别是内置温控与 `Invoke-Benchmark-Sweep.ps1` 的子集，两套并存意味着两条温控路径和两种扫描方法学各自漂移，而这个仓库的契约测试正是为了防这种漂移。
+- **拒绝：整文件替换两个入口脚本**。补丁版缺 V3.16.0 的 `-DecoderThreads`/`-FilterThreads`、AMF `qvbr` 档、温控守护与 V3.16.1 的 `-MinGainPercent`，替换即回退。
+- **补丁自身的两个问题（未进入本仓库，记录备查）**：① 钩子停下批次用的是 `break`，之后退出码仍按"没有失败"算 0，计划任务会以为整夜跑完了；本仓库的停机路径是 `thermalHalted` + 退出码 1，`Run-NightBatch` 也不再启动后续任务。② 它的 `Test-Media-Contract` 基线是 28 项（V3.15.2），本仓库现在是 47 项，说明补丁没有对当前 main 跑过测试。
+- **回归**：`Test-Media-Contract` 46 PASS / 1 WARN / 0 FAIL（47 项，新增 4 项：多路传感器取最热、守门测试在册、轮次在外、汇总带离散度与体积差）；新增 `Test-Thermal-Guard.ps1`（17 项：取值规则 6 项 + 端到端 11 项，含"CPU 95 ℃ / hotspot 30 ℃ 时必须按 95 判热"这条本次修复的核心）；`Test-Regression` 14/14、`Test-Profile-Consistency`、`Test-Video-MinGain` 20/20 全绿；扫描冒烟（2 组合 × 2 轮）确认交错顺序、冷却位置、离散度告警与基线差值。
+- **不改变**：编码参数、CRF、preset、x265 默认 pools/frame-threads、清单 schemaVersion（仍 1）与 kitVersion（仍 3.8）。
+
 ## V3.16.1 — 视频最小收益门槛（2026-12-04）
 
 来源是 V3.16.0 的真实素材实测：`D:\KK_Movies` 那批 1080p 录屏已被压到 0.23–0.33 Mbps，生产脚本 CRF 22/26/28 分别产出源体积的 163%/139%/128%。原实现对"产物比源大"只写一条 `output-larger-than-source` 告警、然后照常发布——也就是花一代有损重编码，把文件变大。

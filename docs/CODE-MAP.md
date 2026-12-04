@@ -9,10 +9,10 @@
 ## 1. 仓库结构与调用关系
 
 ```
-Compress-Video.ps1        主脚本：一个文件 = 一条流水线（2316 行，唯一有视频编码逻辑的地方）
+Compress-Video.ps1        主脚本：一个文件 = 一条流水线（2344 行，唯一有视频编码逻辑的地方）
 Run-NightBatch.ps1        批次编排：读 night-batch.json（或三个 -XxxInput 参数）串行调用主脚本，透传线程/AMF/温控参数
 Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比速度/体积，不改归档产物
-Invoke-Benchmark-Sweep.ps1 基准矩阵：pools × frame-threads（× AMF 档位）逐组调 Benchmark-Profile 子进程，中位数 + 可选 VMAF
+Invoke-Benchmark-Sweep.ps1 基准矩阵：pools × frame-threads（× AMF 档位）按轮次交错调 Benchmark-Profile 子进程，中位数/离散度/相对基线的速度与体积差 + 可选 VMAF
 Search-Logs.ps1           日志查询：读 JSONL 事件与 CSV，按状态/事件名/文件过滤
 Repair-ResumeManifest.ps1 旧清单补写：给 V3.14 及更早清单补 sourceSha256 / lastWriteUtcTicks（支持 -WhatIf，改写前留备份）
 profiles.json             参数参考（CRF/AQ/psy 的说明性副本，运行时以脚本内 $script:Profiles 为准；与两处脚本定义的一致性由 Test-Profile-Consistency.ps1 检查）
@@ -48,7 +48,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 
 ## 2. `Compress-Video.ps1` 分区表
 
-全文件当前 2316 行、39 个函数。下表**不写行号**：脚本每次改动都会整体移位（V3.14 之后加一个开关就漂了 20 行），用「起始锚点」列的原文去搜比记数字可靠；§3 的步骤号同理。
+全文件当前 2344 行、40 个函数。下表**不写行号**：脚本每次改动都会整体移位（V3.14 之后加一个开关就漂了 20 行），用「起始锚点」列的原文去搜比记数字可靠；§3 的步骤号同理。
 
 | 区块 | 起始锚点（搜这段原文） | 作用 |
 |---|---|---|
@@ -202,6 +202,7 @@ V3.15 续跑与稳定性追加：`file-skip-content-changed`（`hash` 口径判 
 | `Test-Manifest-Migration.ps1`（V3.15.1） | 旧清单补写：`-WhatIf` 不落盘、补写后 hash 续跑真复用（产物 mtime 不变）、二次运行幂等、源变大 / mtime 变化 / 哈希不符全部拒绝且清单逐字节未变、图片侧同流程 | 改补写工具或清单指纹字段 |
 | `Test-ConvertTo-UtcTicks.ps1`（V3.15.1） | 图片续跑时间戳解析单测（AST 抽取 `ConvertTo-UtcTicks`）：`null`→-1、ISO 串、DateTime、整数 ticks、空白串 | 改 `ConvertTo-UtcTicks` |
 | `Test-Video-MinGain.ps1`（V3.16.1） | 视频侧收益门槛：关闭时变大仍发布并写 `output-larger-than-source`；门槛 3 时 `SKIPPED_NOT_SMALLER`、0 产物、0 清单、临时文件已清、`file-skipped-low-gain` 带 `gainPercent`/`minGainPercent`、summary `lowGainSkipCount=1`、退出码 0；真省 82% 的源照常发布。20 项断言，用真 FFmpeg，不建桩 | 改门槛判定或发布顺序 |
+| `Test-Thermal-Guard.ps1`（V3.16.2） | 取值规则单测（AST 抽取 `Get-HottestTemperatureField`：两路取最热、只点名一路、字符串数字、缺字段、读 0、空列表）＋真实批次端到端（探针先 95 ℃ 后 45 ℃ → `thermal-pause`/`thermal-resume`、两文件完成、退出码 0；探针不可读 + `-ThermalRequireSensor` → 停机、零行、退出码 1）。17 项断言 | 改 `Get-ThermalReading` / `Wait-ThermalHeadroom` |
 | `Test-RepairManifest-Roundtrip.ps1`（V3.15.1） | 补写工具的日期保真与产物大小缺失边界：`.0000000Z` 字段不被改写、`SKIP_OUTPUT_SIZE_UNKNOWN` 时清单字节不变 | 改 `Repair-ResumeManifest.ps1` |
 | `Test-Profile-Consistency.ps1`（V3.10.1） | AST 静态提取 `$script:Profiles`（主脚本）与 `$profiles`（Benchmark），与 `profiles.json` 比对集合/CRF/x265 参数/描述，并校验两处 `-Profile` ValidateSet；无需 FFmpeg，约 1 秒 | 改任一 profile 定义 |
 

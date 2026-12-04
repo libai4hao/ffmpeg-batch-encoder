@@ -61,11 +61,14 @@ param(
     [ValidateRange(1,600)][int]$ThermalMaxWaitMinutes = 30,
     # Sensor source. Without -ThermalProbeCommand the guard reads LibreHardwareMonitor's web server
     # at 127.0.0.1:8085 (JSON). A probe command must print one JSON object; -ThermalJsonField names
-    # the reading (falls back to hotspot_c / edge_c / cpu_c). This machine's HWiNFO-based probe lives
-    # in the recording-to-minutes project (工具箱\_温控传感器.py) and is meant to be passed here.
+    # the reading and may list several fields ("hotspot_c,cpu_c"), in which case the hottest one that
+    # is present wins — a JSON with both cpu_c and hotspot_c must not be guarded on only one of them,
+    # or the guard silently protects the GPU while the CPU cooks. Missing fields are skipped, not
+    # fatal. This machine's HWiNFO-based probe lives in the recording-to-minutes project
+    # (工具箱\_温控传感器.py) and is meant to be passed here.
     [string]$ThermalProbeCommand = "",
     [string[]]$ThermalProbeArguments = @(),
-    [string]$ThermalJsonField = "hotspot_c",
+    [string]$ThermalJsonField = "hotspot_c,cpu_c",
     # Fail closed instead of open when the sensor cannot be read: a machine that has hard-powered-off
     # under load should stop the batch rather than keep encoding blind.
     [switch]$ThermalRequireSensor,
@@ -284,6 +287,30 @@ function Find-LhmTemperature {
 }
 
 
+function Get-HottestTemperatureField {
+    # Pure: given one parsed sensor object and a list of candidate field names, return the hottest
+    # reading that is actually present ($null when none is). Kept separate from Get-ThermalReading so
+    # the selection rule can be unit-tested without launching a probe or waiting on a sensor.
+    # Rationale: a probe that prints both cpu_c and hotspot_c is a two-sensor machine, and picking
+    # whichever field happens to be named first means a runaway CPU still reads "cool" because the
+    # GPU is idle. Missing fields (older probe versions, LHM-style JSON) are skipped rather than
+    # treated as zero, so one absent sensor cannot pin the reading at 0 ℃ either.
+    param($Parsed, [string[]]$Fields)
+    $best = $null
+    foreach ($field in $Fields) {
+        if ([string]::IsNullOrWhiteSpace($field)) { continue }
+        $property = $Parsed.PSObject.Properties[$field.Trim()]
+        if ($null -eq $property -or $null -eq $property.Value) { continue }
+        $value = Convert-ToInvariantDouble $property.Value -1
+        if ($value -le 0) { continue }
+        if ($null -eq $best -or $value -gt $best.Celsius) {
+            $best = [pscustomobject]@{ Celsius = $value; Field = [string]$field.Trim() }
+        }
+    }
+    return $best
+}
+
+
 function Get-ThermalReading {
     # Two sources, in order of trust: an external probe (on this machine the HWiNFO reader from the
     # recording-to-minutes kit, which proves freshness with a timestamp) and LHM's web server (no
@@ -295,11 +322,13 @@ function Get-ThermalReading {
             $json = (@($raw) -join "`n").Trim()
             if ($json) {
                 $parsed = $json | ConvertFrom-Json
-                foreach ($field in @($ThermalJsonField, "hotspot_c", "edge_c", "cpu_c", "temperature_c")) {
-                    if ([string]::IsNullOrWhiteSpace($field)) { continue }
-                    $number = Convert-ToInvariantDouble (Get-ObjectField $parsed $field $null) -1
-                    if ($number -gt 0) { return [pscustomobject]@{ Celsius = $number; Source = "probe:$field" } }
-                }
+                $fields = @($ThermalJsonField -split '[,;\s]+' | Where-Object { $_ })
+                if ($fields.Count -eq 0) { $fields = @("hotspot_c") }
+                # Legacy/alternate names are only consulted when the configured list yields nothing,
+                # so an explicit choice always wins over the guess.
+                $best = Get-HottestTemperatureField -Parsed $parsed -Fields $fields
+                if ($null -eq $best) { $best = Get-HottestTemperatureField -Parsed $parsed -Fields @("hotspot_c", "edge_c", "cpu_c", "temperature_c") }
+                if ($null -ne $best) { return [pscustomobject]@{ Celsius = $best.Celsius; Source = "probe:$($best.Field)" } }
             }
         } catch { Write-SwallowedException "thermal-probe" $_.Exception.Message }
     }

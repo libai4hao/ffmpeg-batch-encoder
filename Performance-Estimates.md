@@ -1,4 +1,4 @@
-﻿# 多分辨率性能与压缩率估算 — V3.16.1
+﻿# 多分辨率性能与压缩率估算 — V3.16.2
 
 > **数据龄期（先看这里）**：第 3 节的 FPS 区间来自 V3.8 那批实测，第 4 节的码率/体积区间同批；图片侧是 V3.14.0（2026-12-01）实测。2026-12 这台机器换了塔式散热、FFmpeg 也从 11-11 的 master 走到了 9.1 正式版，**视频区间已经不能当作当前机器的保证值**，只能当量级参考。第 8 节是 AMF 的合成素材测速，**第 9 节是真实 1080p 录屏实测（线程、AMF 等质量点、CRF 阶梯）**，第 10 节给出重测命令。
 >
@@ -185,15 +185,15 @@ FPS 是编码处理帧率，不是实时倍速。V3.8 报告优先使用 FFmpeg 
 
 ```powershell
 .\Invoke-Benchmark-Sweep.ps1 -InputFile D:\samples\live-1080p.mp4 -Profile live `
-    -Pools 8,10,12,16 -FrameThreads 1,2,3 -SampleSeconds 120 -Repeat 3 `
+    -Pools 8,10,12,16 -FrameThreads 1,2,3 -SampleSeconds 120 -Repeat 3 -CooldownSeconds 60 `
     -OutputDirectory .\bench\1080p
 
 .\Invoke-Benchmark-Sweep.ps1 -InputFile D:\samples\live-4k.mkv -Profile live `
-    -Pools 8,10,12 -FrameThreads 2 -SampleSeconds 120 -Repeat 3 `
+    -Pools 8,10,12 -FrameThreads 2 -SampleSeconds 120 -Repeat 3 -CooldownSeconds 60 `
     -OutputDirectory .\bench\4k
 ```
 
-判定口径：取 `MedianMinPerHour` 最低且 `MedianVMAF` 不掉的那组（VMAF 用 `-Vmaf` 同时打开）。若 16 组里 12/16 的中位数只差几个百分点，就留在 8/2——高载档位的风险（功耗、温度、断电感）远大于这点吞吐。
+测序按轮次交错（A B C，A B C），不是每组连跑——矩阵几十分钟下来机器越来越热，连跑会把漂移全算在最后一组头上。判定口径：看 `MedianMinPerHour` 最低、`SizeVsBasePct` 不为正、`MedianVMAF` 不掉（`-Vmaf` 同时打开）的那组；`FpsSpreadPct` 超过 5% 的行不能用来定默认值，那是温度和后台负载，先加 `-Repeat` 重测。若 16 组里 12/16 的中位数只差几个百分点，就留在 8/2——高载档位的风险（功耗、温度、断电感）远大于这点吞吐。
 
 2. **AMF 与 x265 的质量对比**（同一段真实素材，同一目标段）：
 

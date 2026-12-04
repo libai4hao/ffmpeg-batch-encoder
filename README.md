@@ -30,8 +30,9 @@
 - `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`：图片压缩子系统实施规格——方案已定稿、Phase 0/1/2 已落地（`Compress-Image.ps1` 清单、续跑、报表）
 - `docs/IMAGE-FORMAT-POLICY.md`：libvips 8.18.8 能力矩阵与保存契约实测记录（丢 alpha、APNG 不可见、`--vips-fatal` 退出码等）
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
-- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛），43 项断言、秒级完成、不调用 ffmpeg/libvips
+- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛），47 项断言、秒级完成、不调用 ffmpeg/libvips
 - `Test-Video-MinGain.ps1`：视频侧收益门槛端到端回归（真 FFmpeg、6 秒 720p 双源）——关闭时变大仍发布并告警、门槛 3 时零产物零清单且临时文件已清、事件与 summary 计数一致、真省 82% 仍发布，20 项断言
+- `Test-Thermal-Guard.ps1`：温控守门回归——取值规则单测（两路传感器取最热、缺字段跳过、字符串数字、0 视为缺失）＋真实批次端到端（探针先报 95 ℃ 再报 45 ℃：`thermal-pause`→`thermal-resume`、两文件完成、退出码 0；探针不可读且 `-ThermalRequireSensor`：停机、零行、退出码 1），17 项断言
 - `Test-Image-Regression.ps1`：图片流水线端到端回归——12 组用例、35 项断言，样本现场合成（`gaussnoise` + `bandjoin`），不依赖 FFmpeg；覆盖报表字段、幂等续跑、源指纹、既有产物三态、graphics 直通、格式门禁、输出碰撞、`-WhatIf`、透明转 JPEG、缩放、验证等级与串行/并发逐字节一致
 - `Test-Image-Format-Safety.ps1`：动图/多页（GIF、动画 WebP、注入 acTL 的 APNG）整体跳过、零字节与截断不产半成品、尾部垃圾仍可完整解码、伪装扩展名在编码前拦下，16 项断言（含 `-RequireCompleteFile` 的 5 项）
 - `Test-Image-Filename.ps1`：中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录/全角句点伪扩展名，10 项断言（含怪文件名的幂等续跑）
@@ -332,7 +333,8 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 - 检查点在**文件之间**，不在编码中。40 分钟一个 4K 文件中途被杀是纯浪费；在文件边界停下，续跑从该文件继续。
 - 超过 `-ThermalMaxC` 就暂停采样（`-ThermalPollSeconds`，默认 15 秒），读数回落到 `-ThermalResumeC`（默认 MaxC-8，留回差）以下才继续；等满 `-ThermalMaxWaitMinutes`（默认 30）仍不回落则停止本批次：摘要写 `thermalHalted: true`、退出码 1、`Run-NightBatch` 不再启动后续任务。
-- 传感器两路：`-ThermalProbeCommand` 指定的外部命令（stdout 输出一个 JSON 对象，字段名由 `-ThermalJsonField` 指定，默认 `hotspot_c`，回退 `edge_c`/`cpu_c`），以及 LibreHardwareMonitor 的 `http://127.0.0.1:8085/data.json`（优先取 GPU Hot Spot，其次 GPU Core / CPU Tctl）。
+- 传感器两路：`-ThermalProbeCommand` 指定的外部命令（stdout 输出一个 JSON 对象，字段名由 `-ThermalJsonField` 指定，默认 `hotspot_c,cpu_c`——**可以写多个，取最热的那个**，缺的字段跳过而不是当 0 ℃；这样同一份 `/data.json` 里的 CPU 与热点不会只守住一个），以及 LibreHardwareMonitor 的 `http://127.0.0.1:8085/data.json`（优先取 GPU Hot Spot，其次 GPU Core / CPU Tctl）。
+- x265 是纯 CPU 负载，真正该盯的是 `cpu_c`；`hotspot_c` 是 AMF/GPU 编码时才吃紧的那一路。默认两个都读、取最大值，避免"GPU 空着 → 视为凉快 → 停止保护"这种最坏的失效方式。
 - 两路都读不到时默认**只告警一次并继续**（多数机器没装传感器）；`-ThermalRequireSensor` 改成直接停机。夜批用前者会把"传感器没开"变成"整夜没压"，所以硬保护场景一定要开这个开关。
 - 事件：`thermal-pause` / `thermal-resume` / `thermal-sensor-missing` / `thermal-sensor-missing-halt` / `batch-thermal-halted`，`Search-Logs.ps1` 可直接按事件名检索。
 
@@ -342,8 +344,12 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 ```powershell
 .\Invoke-Benchmark-Sweep.ps1 -InputFile D:\samples\live-4k.mkv -Profile live `
-    -Pools 8,10,12,16 -FrameThreads 1,2,3 -SampleSeconds 120 -Repeat 3 -OutputDirectory .\bench\4k
+    -Pools 8,10,12,16 -FrameThreads 1,2,3 -SampleSeconds 120 -Repeat 3 -CooldownSeconds 60 -OutputDirectory .\bench\4k
 ```
+
+测序是**轮次在外、组合在内**（A B C，A B C），不是 A A、B B：矩阵一跑几十分钟，机器越跑越热，每个组合每轮各测一次才能把热漂移摊平；`-CooldownSeconds` 在两次之间留空档，且放在每轮开头，某组失败也不会连冷却一起跳过。
+
+汇总表给 `MedianFPS`、`MinFPS`/`MaxFPS`、`FpsSpreadPct`、`MedianMB`，以及相对第一组（基线）的 `SpeedVsBasePct`/`SizeVsBasePct`。**同时看体积**是因为 frame-threads 会改变 x265 的码率控制依赖，同一 CRF 下体积能差几个百分点——快 3% 但大 3% 不算赢。某个组合自己最大/最小 FPS 相差超过 5% 时脚本会直接点出来：那是温度或后台负载，不是参数，该加 `-Repeat` 重测。
 
 `-FFmpegDirectory` 可以指向另一份 FFmpeg（例如 9.1 正式版）只对子进程生效，用来做版本对比。方法学与判定口径见 `Performance-Estimates.md` 第 9 节。
 
@@ -768,7 +774,7 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.16.1）
+## 已知限制（V3.16.2）
 
 - **温控只在文件之间生效**：批次只会停在文件边界，不会因为温度升高中断正在进行的编码——中断一个 40 分钟的 4K 文件是纯损失。单个文件本身就长到会过热时（例如一小时以上的 4K），要靠 `-DecoderThreads`/`-FilterThreads`/`-X265Pools` 降档，而不是靠守护。
 - **温控没有内置传感器**：Linux 上没有 LHM、Windows 上没装 HWiNFO/LHM 时读不到温度。默认只告警一次并继续跑，夜批要硬保护必须显式 `-ThermalRequireSensor`，同时确保探针命令真的能输出 JSON。

@@ -430,6 +430,37 @@ $minGainTest = Join-Path $RepoRoot "Test-Video-MinGain.ps1"
 Add-Result "发布门槛" "门槛回归脚本在册" "Test-Video-MinGain.ps1 存在" $(if (Test-Path -LiteralPath $minGainTest) { "存在" } else { "缺失" }) $(if (Test-Path -LiteralPath $minGainTest) { "PASS" } else { "FAIL" })
 
 # ----------------------------------------------
+# 12. 温控读数与基准测序（V3.16.2）
+# ----------------------------------------------
+# 一个 JSON 里同时有 cpu_c 和 hotspot_c 时只读一个字段，就会演成最坏的失效方式：GPU 空着 → 读
+# 到 35 ℃ → "凉快" → 保护形同不存在，而 CPU 正在 95 ℃ 烤。所以断言"默认读多个字段且取最大"。
+$thermalFieldDefault = [regex]::Match($videoText, '\[string\]\$ThermalJsonField = "(?<default>[^"]+)"')
+$thermalFieldCount = if ($thermalFieldDefault.Success) { @($thermalFieldDefault.Groups['default'].Value -split '[,;\s]+' | Where-Object { $_ }).Count } else { 0 }
+$hottestHelper = $videoText -match 'function Get-HottestTemperatureField'
+$hottestUsed = $videoText -match 'Get-HottestTemperatureField -Parsed \$parsed -Fields \$fields'
+Add-Result "温控" "多路传感器取最热" "ThermalJsonField 默认含 ≥2 个字段，且探针读取走 Get-HottestTemperatureField" "默认字段 $($thermalFieldCount) 个（$($thermalFieldDefault.Groups['default'].Value)）；helper=$(if ($hottestHelper) { "有" } else { "缺" })；已接线=$(if ($hottestUsed) { "是" } else { "否" })" $(if ($thermalFieldCount -ge 2 -and $hottestHelper -and $hottestUsed) { "PASS" } else { "FAIL" })
+
+$thermalTest = Join-Path $RepoRoot "Test-Thermal-Guard.ps1"
+Add-Result "温控" "温控守门回归在册" "Test-Thermal-Guard.ps1 存在" $(if (Test-Path -LiteralPath $thermalTest) { "存在" } else { "缺失" }) $(if (Test-Path -LiteralPath $thermalTest) { "PASS" } else { "FAIL" })
+
+# 测序顺序直接决定结论：A A B B 会把整段热漂移都算在最后一组头上。断言"轮次在外"。
+$sweepPath = Join-Path $RepoRoot "Invoke-Benchmark-Sweep.ps1"
+if (Test-Path -LiteralPath $sweepPath) {
+    $sweepText = Get-ScriptText $sweepPath
+    $roundLoop = $sweepText.IndexOf('for ($round = 1; $round -le $Repeat; $round++)')
+    $comboLoop = $sweepText.IndexOf('foreach ($combo in $combinations)')
+    $interleaved = $roundLoop -gt 0 -and $comboLoop -gt 0 -and $roundLoop -lt $comboLoop
+    Add-Result "基准" "轮次在外交错测量" "for(round) 在 foreach(combo) 之前（A B C, A B C）" $(if ($interleaved) { "交错（$roundLoop < $comboLoop）" } else { "未交错或未找到循环" }) $(if ($interleaved) { "PASS" } else { "FAIL" })
+
+    $hasSpread = $sweepText -match 'FpsSpreadPct' -and $sweepText -match '\$noisy\s*=\s*@\(\$aggregate'
+    $hasSizeDelta = $sweepText -match 'SizeVsBasePct' -and $sweepText -match 'SpeedVsBasePct'
+    Add-Result "基准" "汇总带离散度与体积差" "FpsSpreadPct / SpeedVsBasePct / SizeVsBasePct，且离散度超 5% 会告警" "离散度=$(if ($hasSpread) { "有" } else { "缺" })/体积差=$(if ($hasSizeDelta) { "有" } else { "缺" })" $(if ($hasSpread -and $hasSizeDelta) { "PASS" } else { "FAIL" })
+} else {
+    Add-Result "基准" "轮次在外交错测量" "Invoke-Benchmark-Sweep.ps1 存在" "缺失" "SKIP"
+    Add-Result "基准" "汇总带离散度与体积差" "Invoke-Benchmark-Sweep.ps1 存在" "缺失" "SKIP"
+}
+
+# ----------------------------------------------
 # 汇总
 # ----------------------------------------------
 $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count

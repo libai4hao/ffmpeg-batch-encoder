@@ -1,0 +1,139 @@
+﻿#Requires -Version 7.0
+# 温控守门回归（V3.16.2）。
+#
+# 两段：
+#   A. 单元：Get-HottestTemperatureField 的取值规则——一个 JSON 里同时有 cpu_c 和 hotspot_c 时
+#      必须取最热的那个，缺字段跳过而不是当 0 ℃，字符串数字也要认。规则抽成纯函数正是为了这
+#      一段能在秒级跑完、不用等传感器。
+#   B. 端到端：用一个会自变的探针桩跑真实批次。先热后凉 → thermal-pause 再 thermal-resume，
+#      两个文件都 SUCCESS、退出码 0；探针完全不可读且 -ThermalRequireSensor → 停机、只处理第一个
+#      文件、退出码 1。这条路径是"夜里没人看着"的全部意义所在，必须真跑。
+
+[CmdletBinding()]
+param(
+    [string]$WorkDirectory = (Join-Path $env:TEMP ("ffmpeg-batch-thermal-test-" + (Get-Date -Format "yyyyMMdd-HHmmss-fff"))),
+    [switch]$KeepWorkDirectory
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+$ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
+$compress = Join-Path $PSScriptRoot "Compress-Video.ps1"
+if (-not (Test-Path -LiteralPath $compress -PathType Leaf)) { throw "找不到主程序：$compress" }
+
+if (Test-Path -LiteralPath $WorkDirectory) {
+    if (@(Get-ChildItem -LiteralPath $WorkDirectory -Force).Count -gt 0) { throw "测试目录必须为空：$WorkDirectory" }
+} else {
+    New-Item -ItemType Directory -Force -Path $WorkDirectory | Out-Null
+}
+$WorkDirectory = (Resolve-Path -LiteralPath $WorkDirectory).Path
+
+$assertions = 0
+function Assert-That([bool]$Condition, [string]$Message) {
+    $script:assertions++
+    if (-not $Condition) { throw "断言失败：$Message" }
+    Write-Host "PASS $Message"
+}
+
+# ---- A. 取值规则（AST 抽取纯函数，不启动批处理） ----
+function Get-FunctionText([string]$Path, [string]$Name) {
+    $tokens = $null; $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+    $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }, $true) | Select-Object -First 1
+    if ($null -eq $fn) { throw "找不到函数 $Name（$Path）" }
+    return $fn.Extent.Text
+}
+. ([scriptblock]::Create((Get-FunctionText $compress "Convert-ToInvariantDouble")))
+. ([scriptblock]::Create((Get-FunctionText $compress "Get-HottestTemperatureField")))
+
+$twoSensors = '{"cpu_c": 95, "hotspot_c": 30.5}' | ConvertFrom-Json
+$picked = Get-HottestTemperatureField -Parsed $twoSensors -Fields @("hotspot_c", "cpu_c")
+Assert-That ($null -ne $picked -and $picked.Celsius -eq 95 -and $picked.Field -eq "cpu_c") "两路传感器取最热（cpu 95 > hotspot 30.5）"
+$picked = Get-HottestTemperatureField -Parsed $twoSensors -Fields @("hotspot_c")
+Assert-That ($null -ne $picked -and $picked.Celsius -eq 30.5) "只点名 hotspot_c 时只读它"
+$picked = Get-HottestTemperatureField -Parsed ('{"cpu_c": "88.5"}' | ConvertFrom-Json) -Fields @("cpu_c")
+Assert-That ($null -ne $picked -and $picked.Celsius -eq 88.5) "字符串数字按数值解析"
+Assert-That ($null -eq (Get-HottestTemperatureField -Parsed ('{}' | ConvertFrom-Json) -Fields @("cpu_c", "hotspot_c"))) "字段全缺时返回 null（不当成 0 ℃）"
+Assert-That ($null -eq (Get-HottestTemperatureField -Parsed ('{"cpu_c": 0}' | ConvertFrom-Json) -Fields @("cpu_c"))) "读数 0 视为缺失（探针读不到常给 0）"
+Assert-That ($null -eq (Get-HottestTemperatureField -Parsed ('{"cpu_c": 70}' | ConvertFrom-Json) -Fields @())) "字段列表为空时返回 null"
+
+# ---- B. 端到端 ----
+$sourceDir = Join-Path $WorkDirectory "source"
+New-Item -ItemType Directory -Force -Path $sourceDir | Out-Null
+foreach ($name in @("a.mp4", "b.mp4")) {
+    & $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i "testsrc2=size=640x360:rate=25:duration=3" -f lavfi -i "sine=frequency=440:duration=3" -c:v libx264 -preset veryfast -crf 28 -pix_fmt yuv420p -c:a aac -b:a 64k (Join-Path $sourceDir $name)
+}
+$pwsh = (Get-Process -Id $PID).Path
+
+# 探针桩：第一次报 95 ℃（CPU 很热、GPU 凉），之后报 45 ℃。数值写死 JSON，走真实探针路径。
+$stubDir = Join-Path $WorkDirectory "stub"
+New-Item -ItemType Directory -Force -Path $stubDir | Out-Null
+$counterFile = Join-Path $stubDir "calls.txt"
+$stub = Join-Path $stubDir "sensor.ps1"
+@'
+param([string]$CounterFile)
+$n = 0
+if (Test-Path -LiteralPath $CounterFile) { $n = [int](Get-Content -LiteralPath $CounterFile -Raw) }
+$n++
+Set-Content -LiteralPath $CounterFile -Value $n -Encoding ascii
+if ($n -le 1) { '{"cpu_c": 95.0, "hotspot_c": 30.0}' } else { '{"cpu_c": 45.0, "hotspot_c": 28.0}' }
+'@ | Set-Content -LiteralPath $stub -Encoding utf8BOM
+
+function Invoke-Batch([string]$OutputDir, [hashtable]$Extra) {
+    $params = @{
+        InputPath = $sourceDir; OutputPath = $OutputDir; Profile = "live"; Preset = "veryfast"
+        NoProgress = $true; ThermalPollSeconds = 1; ThermalMaxWaitMinutes = 2
+    }
+    foreach ($k in $Extra.Keys) { $params[$k] = $Extra[$k] }
+    $summary = & $compress @params | Where-Object { $null -ne $_ -and $_.PSObject.Properties["kind"] -and $_.kind -eq "batch-summary" } | Select-Object -Last 1
+    # A batch halted before its first file never writes a CSV; that is allowed here.
+    $rows = if (Test-Path -LiteralPath $summary.report) { @(Import-Csv -LiteralPath $summary.report) } else { @() }
+    return [pscustomobject]@{ Summary = $summary; Rows = @($rows); OutputDir = $OutputDir }
+}
+
+$testSucceeded = $false
+try {
+    $out1 = Join-Path $WorkDirectory "out-resume"
+    $case1 = Invoke-Batch $out1 @{
+        ThermalMaxC = 85
+        ThermalJsonField = "hotspot_c,cpu_c"
+        ThermalProbeCommand = $pwsh
+        ThermalProbeArguments = @("-NoProfile", "-File", $stub, $counterFile)
+        ThermalRequireSensor = $true
+    }
+    Assert-That ($case1.Rows.Count -eq 2 -and @($case1.Rows | Where-Object Status -eq "SUCCESS").Count -eq 2) "热后回落：两个文件都完成（$($case1.Rows.Count) 行）"
+    Assert-That ($case1.Summary.thermalPauseCount -ge 1) "summary 记录了暂停次数（$($case1.Summary.thermalPauseCount)）"
+    Assert-That (-not [bool]$case1.Summary.thermalHalted) "回落之后没有停机"
+    Assert-That ($case1.Summary.exitCode -eq 0) "退出码 0"
+    $events = @(Get-ChildItem -LiteralPath (Join-Path $out1 "_logs") -Filter "events-*.jsonl" | ForEach-Object { Get-Content -LiteralPath $_.FullName })
+    $pause = @($events | Where-Object { $_ -match '"event":"thermal-pause"' })
+    $resume = @($events | Where-Object { $_ -match '"event":"thermal-resume"' })
+    Assert-That ($pause.Count -eq 1) "发出一条 thermal-pause"
+    Assert-That ($resume.Count -eq 1) "发出一条 thermal-resume"
+    # 这条是本次修复的核心：JSON 里 hotspot 只有 30 ℃，只守 GPU 的旧实现根本不会暂停。
+    Assert-That ($pause[0] -match '"celsius":\s*95' -and $pause[0] -match 'probe:cpu_c') "暂停读数是 CPU 的 95 ℃（不是 hotspot 的 30 ℃）"
+
+    $out2 = Join-Path $WorkDirectory "out-halt"
+    $case2 = Invoke-Batch $out2 @{
+        ThermalMaxC = 85
+        ThermalJsonField = "cpu_c"
+        ThermalProbeCommand = $pwsh
+        ThermalProbeArguments = @("-NoProfile", "-File", (Join-Path $WorkDirectory "no-such-sensor.ps1"))
+        ThermalRequireSensor = $true
+    }
+    Assert-That ([bool]$case2.Summary.thermalHalted) "传感器不可读 + -ThermalRequireSensor：批次停机"
+    Assert-That ($case2.Summary.exitCode -eq 1) "停机时退出码 1（计划任务能看出来）"
+    Assert-That (@($case2.Rows).Count -eq 0) "停机发生在第一个文件之前，不写任何行"
+    $haltEvents = @(Get-ChildItem -LiteralPath (Join-Path $out2 "_logs") -Filter "events-*.jsonl" | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object { $_ -match '"event":"thermal-sensor-missing-halt"' })
+    Assert-That ($haltEvents.Count -eq 1) "发出一条 thermal-sensor-missing-halt"
+
+    $testSucceeded = $true
+    Write-Host "温控守门回归通过：$assertions 项断言（多传感器取最热 / 热后回落继续 / 传感器缺失硬停且退出码 1）。"
+}
+finally {
+    if ($testSucceeded -and -not $KeepWorkDirectory) {
+        Remove-Item -LiteralPath $WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue
+    } elseif (-not $testSucceeded) {
+        Write-Warning "测试未通过，保留现场：$WorkDirectory"
+    }
+}
