@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 # 续跑源指纹回归：验证"同大小、同 mtime、内容不同"的源不会被复用。
 # 视频侧 3.14.0 之前只比 size+mtime，会把它误判成 SKIPPED_EXISTS；本测试先在真机上把这条路径
 # 钉死，再验证 -ResumeFingerprint metadata 是显式选择的弱口径（复用），以及旧清单（没有
@@ -85,7 +85,7 @@ try {
     $clip = Join-Path $v1In "clip.mp4"
     & $ffmpeg -hide_banner -y -v error -f lavfi -i "testsrc2=size=320x240:rate=25" -t 2 -an -c:v libx264 -preset ultrafast -pix_fmt yuv420p $clip 2>$null
     if ($LASTEXITCODE -ne 0) { throw "生成视频样片失败" }
-    & $videoScript -InputPath $v1In -OutputPath $v1Out -Preset veryfast -CRF 34 -NoProgress | Out-Null
+    & $videoScript -InputPath $v1In -OutputPath $v1Out -Preset veryfast -CRF 34 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 | Out-Null
     $first = Get-Row $v1Out "clip.mp4"
     Add-Result "视频" "首轮编码" "SUCCESS" $first.Status ($first.Status -eq "SUCCESS")
     $manifestPath = (Get-ChildItem -LiteralPath $v1Out -Recurse -Filter "*.ffmpeg-batch.json" -File | Select-Object -First 1).FullName
@@ -96,7 +96,7 @@ try {
     Add-Result "视频" "清单记录 fingerprintMode" "hash" $modeInManifest ($modeInManifest -eq "hash")
 
     Set-SameSizeSameMtime $clip 0.7 | Out-Null
-    & $videoScript -InputPath $v1In -OutputPath $v1Out -Preset veryfast -CRF 34 -NoProgress | Out-Null
+    & $videoScript -InputPath $v1In -OutputPath $v1Out -Preset veryfast -CRF 34 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 | Out-Null
     $second = Get-Row $v1Out "clip.mp4"
     Add-Result "视频" "同大小同 mtime 篡改判 stale" "SKIPPED_STALE_EXISTING" ("$($second.Status) / $($second.SkipReason)") ($second.Status -eq "SKIPPED_STALE_EXISTING" -and $second.SkipReason -eq "SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME")
 
@@ -107,9 +107,9 @@ try {
     $v2Out = New-Item -ItemType Directory -Force -Path (Join-Path $v2 "out") | Select-Object -ExpandProperty FullName
     $clip2 = Join-Path $v2In "clip.mp4"
     & $ffmpeg -hide_banner -y -v error -f lavfi -i "testsrc2=size=320x240:rate=25" -t 2 -an -c:v libx264 -preset ultrafast -pix_fmt yuv420p $clip2 2>$null
-    & $videoScript -InputPath $v2In -OutputPath $v2Out -Preset veryfast -CRF 34 -NoProgress -ResumeFingerprint metadata | Out-Null
+    & $videoScript -InputPath $v2In -OutputPath $v2Out -Preset veryfast -CRF 34 -NoProgress -ResumeFingerprint metadata -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 | Out-Null
     Set-SameSizeSameMtime $clip2 0.7 | Out-Null
-    & $videoScript -InputPath $v2In -OutputPath $v2Out -Preset veryfast -CRF 34 -NoProgress -ResumeFingerprint metadata | Out-Null
+    & $videoScript -InputPath $v2In -OutputPath $v2Out -Preset veryfast -CRF 34 -NoProgress -ResumeFingerprint metadata -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 | Out-Null
     $meta = Get-Row $v2Out "clip.mp4"
     Add-Result "视频" "metadata 模式同场景复用（弱口径）" "SKIPPED_EXISTS" $meta.Status ($meta.Status -eq "SKIPPED_EXISTS")
     Add-Result "视频" "metadata 模式报告列可检索" "metadata" ([string]$meta.FingerprintMode) ([string]$meta.FingerprintMode -eq "metadata")
@@ -120,12 +120,12 @@ try {
     $v3In = New-Item -ItemType Directory -Force -Path (Join-Path $v3 "in") | Select-Object -ExpandProperty FullName
     $v3Out = New-Item -ItemType Directory -Force -Path (Join-Path $v3 "out") | Select-Object -ExpandProperty FullName
     & $ffmpeg -hide_banner -y -v error -f lavfi -i "testsrc2=size=320x240:rate=25" -t 2 -an -c:v libx264 -preset ultrafast -pix_fmt yuv420p (Join-Path $v3In "clip.mp4") 2>$null
-    & $videoScript -InputPath $v3In -OutputPath $v3Out -Preset veryfast -CRF 34 -NoProgress | Out-Null
+    & $videoScript -InputPath $v3In -OutputPath $v3Out -Preset veryfast -CRF 34 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 | Out-Null
     $legacyManifest = (Get-ChildItem -LiteralPath $v3Out -Recurse -Filter "*.ffmpeg-batch.json" -File | Select-Object -First 1).FullName
     $legacyText = Get-Content -LiteralPath $legacyManifest -Raw
     $legacyText = $legacyText -replace '(?m)^\s*"sourceSha256":\s*"[^"]*",?\s*\r?\n', ''
     [IO.File]::WriteAllText($legacyManifest, $legacyText, (New-Object Text.UTF8Encoding($false)))
-    & $videoScript -InputPath $v3In -OutputPath $v3Out -Preset veryfast -CRF 34 -NoProgress | Out-Null
+    & $videoScript -InputPath $v3In -OutputPath $v3Out -Preset veryfast -CRF 34 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 | Out-Null
     $legacyRow = Get-Row $v3Out "clip.mp4"
     Add-Result "视频" "旧清单需重压而不是复用" "SKIPPED_STALE_EXISTING" ("$($legacyRow.Status) / $($legacyRow.SkipReason)") ($legacyRow.Status -eq "SKIPPED_STALE_EXISTING" -and $legacyRow.SkipReason -eq "MANIFEST_HAS_NO_SOURCE_SHA256")
 

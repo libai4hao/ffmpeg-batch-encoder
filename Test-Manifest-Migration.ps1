@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 # 旧清单指纹补写回归（V3.15.1）：Repair-ResumeManifest.ps1 的两条底线必须成立——
 #   1) 只补"大小 + 修改时间 + 产物大小都对得上"的条目，任一条不符就不许改清单；
 #   2) 补完之后 hash 续跑必须真的复用（SKIPPED_EXISTS、产物不被重写），而不是再重压一遍。
@@ -112,11 +112,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "生成视频样片失败" }
     $originalBytes = [IO.File]::ReadAllBytes($clip)
     $originalTicks = (Get-Item -LiteralPath $clip).LastWriteTimeUtc.Ticks
-    & $videoScript -InputPath $v1In -OutputPath $v1Out -Preset veryfast -CRF 34 -NoProgress | Out-Null
+    & $videoScript -InputPath $v1In -OutputPath $v1Out -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Preset veryfast -CRF 34 -NoProgress | Out-Null
     $manifest = (Get-ChildItem -LiteralPath $v1Out -Recurse -Filter "*.ffmpeg-batch.json" -File | Select-Object -First 1).FullName
     Remove-FingerprintFields $manifest "Video"
 
-    & $videoScript -InputPath $v1In -OutputPath $v1Out -Preset veryfast -CRF 34 -NoProgress | Out-Null
+    & $videoScript -InputPath $v1In -OutputPath $v1Out -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Preset veryfast -CRF 34 -NoProgress | Out-Null
     $stale = Get-Row $v1Out "clip.mp4"
     Add-Result "视频" "旧清单判 stale" "SKIPPED_STALE_EXISTING/MANIFEST_HAS_NO_SOURCE_SHA256" ("$($stale.Status)/$($stale.SkipReason)") `
         ($stale.Status -eq "SKIPPED_STALE_EXISTING" -and $stale.SkipReason -eq "MANIFEST_HAS_NO_SOURCE_SHA256")
@@ -144,7 +144,7 @@ try {
         $outputPath = (Get-ChildItem -LiteralPath $v1Out -Recurse -File -Filter "*.mp4" | Where-Object { $_.Name -notlike "*.ffmpeg-batch*" } | Select-Object -First 1).FullName
     }
     $outputWriteTime = (Get-Item -LiteralPath $outputPath).LastWriteTimeUtc
-    & $videoScript -InputPath $v1In -OutputPath $v1Out -Preset veryfast -CRF 34 -NoProgress | Out-Null
+    & $videoScript -InputPath $v1In -OutputPath $v1Out -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Preset veryfast -CRF 34 -NoProgress | Out-Null
     $resumed = Get-Row $v1Out "clip.mp4"
     Add-Result "视频" "补写后复用旧产物" "SKIPPED_EXISTS" ("$($resumed.Status)/$($resumed.SkipReason)") ($resumed.Status -eq "SKIPPED_EXISTS")
     Add-Result "视频" "产物未被重写" "mtime 不变" ((Get-Item -LiteralPath $outputPath).LastWriteTimeUtc.ToString("o")) ((Get-Item -LiteralPath $outputPath).LastWriteTimeUtc -eq $outputWriteTime)

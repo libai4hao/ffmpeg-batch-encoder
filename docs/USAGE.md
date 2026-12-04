@@ -1,4 +1,6 @@
-# 使用文档
+﻿# 使用文档
+
+完整设计、估时逻辑、输出安全边界、已知限制与回归矩阵见 [V3.17.0 完整改造方案](./V3.17-OPTIMIZATION-PLAN.md)。
 
 这份文档只讲**怎么用**：什么素材该给什么参数、跑完去哪看结果、出问题先查哪里。设计取舍、实现细节、参数全表和已知限制在 `README.md`；函数与流程定位在 `docs/CODE-MAP.md`；实测数字在 `docs/IMAGE-QUALITY-BENCHMARK.md` 和 `Performance-Estimates.md`。
 
@@ -27,14 +29,17 @@ $env:VIPS_HOME = "D:\Tools\vips"     # 脚本会去找 <VIPS_HOME>\bin\vips.exe
 ## 二、视频：先干跑，再开跑
 
 ```powershell
-# 1. 干跑：只输出决策，不编码、不建临时文件、不写清单
+# 1. 干跑：只输出格式/编码器路由决策，不编码、不建媒体临时文件、不写清单
 .\Compress-Video.ps1 -InputPath "D:\Videos\2026" -OutputPath "D:\Encoded\2026" -Profile live -Recursive -Plan
 
-# 2. 确认无误后去掉 -Plan 正式跑
+# 2. 正式跑：默认 auto（SDR 8-bit 走 AMF，10-bit 走 x265），编码前输出 ETA
 .\Compress-Video.ps1 -InputPath "D:\Videos\2026" -OutputPath "D:\Encoded\2026" -Profile live -Recursive
+
+# 3. 可选：直接把 HEVC 产物放在每个源文件旁边（原文件不会覆盖）
+.\Compress-Video.ps1 -InputPath "D:\Videos\2026" -OutputMode source -Profile live -Recursive
 ```
 
-`-Plan` 会给每个文件一行 `PLANNED`，`SkipReason` 是 `ENCODE_WITH_SCALE`（要缩放）或 `ENCODE_AS_IS`（保持原尺寸），事件流里 `plan-decision` 记着输出尺寸、分辨率类别、缩放表达式、音轨/字幕数。不会产出媒体文件、不会动已有产物（`_logs` 里的运行日志与 CSV 照写），适合先估时间和体积。
+`-Plan` 会给每个文件一行 `PLANNED`，`SkipReason` 是 `ENCODE_WITH_SCALE`（要缩放）或 `ENCODE_AS_IS`（保持原尺寸），事件流里 `plan-decision` 记着输出尺寸、分辨率类别、缩放表达式、音轨/字幕数。它不启动 FFmpeg，因此不会生成性能 ETA。正式运行默认先做短样本试编码，再输出预计编码耗时、预估体积、缩减比例、批次预计完成时间；真实进度会持续修正这些估算。样本只代表被抽到的片段，长片的场景复杂度会影响误差。
 
 三个 profile 决定 CRF、preset 与调优项，**不用自己填 CRF**：
 
@@ -60,6 +65,18 @@ $env:VIPS_HOME = "D:\Tools\vips"     # 脚本会去找 <VIPS_HOME>\bin\vips.exe
 
 两个都写会同时生效（先按高度封顶再按短边收），一般不要同时给。可选值只有 `0/720/1080/1440/2160`，写别的值启动就报错。
 
+### 输出放在源目录
+
+外部输出仍是默认方式。需要同目录输出时使用 `-OutputMode source`，不要再传 `-OutputPath`：
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos\Movies" -OutputMode source -Profile movie -Recursive
+```
+
+例如 `film.mp4` 输出为 `film.hevc.mp4`，源文件保持不变；旁边的 `.ffmpeg-batch.json` 清单用于续跑识别，输入根目录下 `_logs` 保存本次 CSV/JSONL/日志。递归扫描会自动排除 `.hevc.mp4` 产物和残留 partial/estimate 临时文件。若源文件本身就叫 `name.hevc.mp4`，默认会按生成产物规则排除，可显式加 `-IncludeHevcNamedSources`。
+
+`-MinGainPercent` 默认 5：实际输出至少小 5% 才会发布。旧行为可显式 `-MinGainPercent 0`。`-SkipIfEstimatedGainBelowThreshold` 可按短样本预测提前跳过低收益素材，但电影片头可能不代表正片，因此默认关闭。
+
 ### 夜间顺序批次
 
 把每晚要跑的几条任务写进 `night-batch.json`，一次性顺序跑完：
@@ -72,6 +89,14 @@ notepad .\night-batch.json          # 改 outputRoot 与 jobs 里的 input/profi
 ```
 
 优先级是**显式参数 > 默认配置文件**：给了 `-LiveInput`/`-MovieInput`/`-MmdInput` 就用参数，没给才读 JSON，避免旧的启动脚本被静默忽略。跑批期间会申请系统防休眠（`keep-awake-on`），结束或中断都会释放（`keep-awake-off`）；系统拒绝时记 `keep-awake-failed` 并继续跑。
+
+源目录输出模式：
+
+```powershell
+.\Run-NightBatch.ps1 -OutputMode source -Encoder auto -MinGainPercent 5 -EstimateSampleSeconds 8
+```
+
+此模式忽略配置文件中的 `outputRoot`，并要求删除 `jobs[]` 中每项的 `output` 字段；输出直接写到每个源文件旁，文件名为 `*.hevc.mp4`，不会覆盖源文件。
 
 ## 三、图片：按内容选档
 
@@ -172,8 +197,11 @@ _logs\vips-<runId>\...               libvips 原生输出（仅图片侧）
 | `SKIPPED_INVALID_EXISTING` | 既有产物结构或解码校验不过 | 要 |
 | `SKIPPED_LOCKED` | 另一个实例正占着同一个输出根 | 等它跑完 |
 | `SKIPPED_NOT_MEDIA`（视频） | 扩展名像视频但 ffprobe 说不是媒体 | 不用，说明目录里有杂文件 |
-| `SKIPPED_HDR` / `SKIPPED_AMBIGUOUS_BT2020` / `SKIPPED_UNSUPPORTED_FORMAT` / `SKIPPED_INTERLACED` / `SKIPPED_AMF_10BIT` / `SKIPPED_EXISTING_HEVC` | 策略性跳过，各有明确原因 | 不用，除非你想改策略 |
-| `SKIPPED_NOT_SMALLER`（图片） | 同格式重压没变小，保留源文件 | 不用 |
+| `SKIPPED_HDR` / `SKIPPED_AMBIGUOUS_BT2020` / `SKIPPED_UNSUPPORTED_FORMAT` / `SKIPPED_AMF_10BIT` / `SKIPPED_EXISTING_HEVC` | 策略性跳过，各有明确原因 | 不用，除非你想改策略 |
+| `SKIPPED_INTERLACED` | 仅 `-InterlacePolicy skip` 时跳过；默认 `auto` 对已声明场序使用 bwdif | 使用 skip 时才需要处理 |
+| `SKIPPED_NOT_SMALLER`（视频/图片） | 视频默认实测收益低于 5%、图片未达到自身收益策略；产物未发布，源文件保留 | 不用；调整质量策略后可重试 |
+| `SKIPPED_ESTIMATED_LOW_GAIN`（视频） | 显式开启预估收益提前跳过，片头样本预测低于门槛 | 检查样本偏差；默认不启用 |
+
 | `SKIPPED_ANIMATED_OR_MULTIPAGE` / `SKIPPED_FORMAT_MISMATCH` / `SKIPPED_UNSUPPORTED_FORMAT` / `SKIPPED_POLICY_PASSTHROUGH`（图片） | 动图/多页、魔数与扩展名不符、格式不支持、直通 | 不用 |
 
 两条流水线判定一致：三种 "EXISTING"（`UNTRACKED` / `STALE` / `INVALID`）加 `FAILED` 算"需要处理"，退出码给 `1`。`SKIPPED_*` 里那些策略性跳过（HDR、隔行、动图、格式不支持等）都算正常。

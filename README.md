@@ -1,6 +1,6 @@
-# FFmpeg Multi-Resolution Batch Encoding Kit — V3.15.2
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.17.0
 
-要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11、Intel Core i5-13400F + AMD Radeon RX 6650 XT。自动识别 SD/720p/1080p/1440p/4K；默认保留输入分辨率、不放大、不强制 4K 降 1080p。默认 CPU `libx265` 软件编码，支持 SDR 8-bit HEVC Main 和 SDR 10-bit 4:2:0 HEVC Main10；PQ/HLG/Dolby Vision 或明确 HDR side data 保护性跳过；BT.2020 primaries 单独出现不等于 HDR；明确标记为 SDR 的 BT.2020 素材可正常处理并保留 x265 VUI 色彩参数；若 BT.2020 transfer 缺失或无法确认，则标记 `SKIPPED_AMBIGUOUS_BT2020` 并保护性跳过。输出 MP4，不覆盖源文件。
+要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR/Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
 
 ## 目录
@@ -8,7 +8,7 @@
 - `Compress-Video.ps1`：批量编码、保护性跳过、验证、CSV 统计
 - `Benchmark-Profile.ps1`：用你的真实素材测出实际 FPS、实时倍速和每小时源视频耗时
 - `Test-Environment.ps1`：检查 FFmpeg、FFprobe、libx265、AMF、`-progress pipe:1`、`-fps_mode` 和 `-stats_period`
-- `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/竖屏 4K/4K HEVC/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR/gamma 2.2 标签样片，回归检查缩放、色彩识别与透传、Main10、解码、断点恢复、被跳过文件的分辨率分类、CSV BOM、清单参数哈希与验证等级、`-MaxShortEdge` 竖屏像素预算、`-SkipExistingHEVC` 不再吞掉缩放、FFmpeg 版本/输入目录变化后仍能复用已验证输出、续跑显示尺寸与首次编码一致、`-NoDecodeVerify` 不被伪装成完整解码、`demo.mp4` 与 `demo。mp4` 的输出路径冲突被整批拒绝、AMF 行把 CRF 列标注为 CQP 并列出真实 QP，以及 Profile 三处定义一致（共 14 步）
+- `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/竖屏 4K/4K HEVC/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR/gamma 2.2 标签样片，回归检查缩放、色彩识别与透传、Main10、解码、断点恢复、被跳过文件的分辨率分类、CSV BOM、清单参数哈希与验证等级、`-MaxShortEdge` 竖屏像素预算、`-SkipExistingHEVC` 不再吞掉缩放、FFmpeg 版本/输入目录变化后仍能复用已验证输出、续跑显示尺寸与首次编码一致、`-NoDecodeVerify` 不被伪装成完整解码、`demo.mp4` 与 `demo。mp4` 的输出路径冲突被整批拒绝、AMF 行把 CRF 列标注为 CQP 并列出真实 QP，以及 Profile 三处定义一致（覆盖 14 组回归场景）
 - `Test-Audio-Subtitles-Rotation.ps1`：回归检查音轨直拷/FLAC→ALAC/float PCM→AAC 的码率、SRT→mov_text、旋转 90° 的输出尺寸
 - `Test-Filename-Punctuation.ps1`：回归检查中文标点/全角扩展名分隔符、MTS/MPEG/3GP 等扩展名，以及带空格/中文/标点（含 `[ ]`）的目录和嵌套目录能被扫描、正常输出、覆盖发布且不产生 `..mp4`
 - `Test-Benchmark-Profile.ps1`：回归检查 Benchmark 的旋转显示尺寸、MaxHeight、短样片剩余时长、实际帧数/FPS、非 4:2:0 输入保护性拒绝
@@ -26,11 +26,13 @@
 - `Compress-Image.ps1`：图片批量压缩（需自备 libvips，与视频侧互不影响）——照相机/截图两档、JPEG/PNG/WebP 三格式、自动摆正、缩放、alpha 摆平、清单与五态续跑、完整解码验证、跳过而不是硬压
 - `image-profiles.json`：图片两档 × 三格式参数，**这是图片侧的唯一运行时真值**（脚本每次启动直接读它，改 JSON 立即生效）
 - `docs/PROJECT-PLAN.md`：项目方案——目标与边界、归档策略、质量门槛、里程碑与路线图
+- `docs/V3.17-OPTIMIZATION-PLAN.md`：V3.17.0 完整改造说明——日志诊断、GPU 优先路由、短样本 ETA、源目录输出、收益门槛、隔行处理、测试矩阵与已知限制
 - `docs/CODE-MAP.md`：代码地图——分区表、单文件流水线、数据结构、状态枚举、参数落点、测试地图与改动触点；§10 是图片流水线代码地图
 - `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`：图片压缩子系统实施规格——方案已定稿、Phase 0/1/2 已落地（`Compress-Image.ps1` 清单、续跑、报表）
 - `docs/IMAGE-FORMAT-POLICY.md`：libvips 8.18.8 能力矩阵与保存契约实测记录（丢 alpha、APNG 不可见、`--vips-fatal` 退出码等）
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
-- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛），47 项断言、秒级完成、不调用 ffmpeg/libvips
+- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛），静态契约断言、秒级完成、不调用 ffmpeg/libvips
+- `Test-Video-Source-Output.ps1`：源目录输出与编码前 ETA 端到端回归（原文件 SHA-256 不变、sidecar、二次扫描排除、CSV/JSONL 估时）
 - `Test-Video-MinGain.ps1`：视频侧收益门槛端到端回归（真 FFmpeg、6 秒 720p 双源）——关闭时变大仍发布并告警、门槛 3 时零产物零清单且临时文件已清、事件与 summary 计数一致、真省 82% 仍发布，20 项断言
 - `Test-Thermal-Guard.ps1`：温控守门回归——取值规则单测（两路传感器取最热、缺字段跳过、字符串数字、0 视为缺失）＋真实批次端到端（探针先报 95 ℃ 再报 45 ℃：`thermal-pause`→`thermal-resume`、两文件完成、退出码 0；探针不可读且 `-ThermalRequireSensor`：停机、零行、退出码 1），17 项断言
 - `Test-Image-Regression.ps1`：图片流水线端到端回归——12 组用例、35 项断言，样本现场合成（`gaussnoise` + `bandjoin`），不依赖 FFmpeg；覆盖报表字段、幂等续跑、源指纹、既有产物三态、graphics 直通、格式门禁、输出碰撞、`-WhatIf`、透明转 JPEG、缩放、验证等级与串行/并发逐字节一致
@@ -60,19 +62,26 @@
 | 电影 | 21 | slow | aq-mode=3 + psy-rd=1 | 保留 SDR 源 8/10-bit |
 | MMD | 20 | slow | aq-mode=3 + psy-rd=1.5 + psy-rdoq=1 | 保留 SDR 源 8/10-bit |
 
-线程默认 `pools=8:frame-threads=2`，减少 i5-13400F 长时间全线程满载的概率。线程池不是严格的 CPU 百分比限制，运行时仍应监控温度、功耗和频率。
+AMF 默认 `balanced + CQP QP I/P=24/26`，这是速度/质量的初始配置，不等同于 x265 CRF 21。`-AmfQuality speed|balanced|quality` 控制 AMF 编码偏好；`-AmfQpI/-AmfQpP` 独立控制 CQP。x265 回退仍默认 `pools=8:frame-threads=2`。硬件编码会减少软件编码耗时，但不保证每个视频都比源文件小，因此默认 `-MinGainPercent 5`：真实输出不足 5% 收益时不发布。
 
-| 输入格式 | 输出格式 | 行为 |
-|---|---|---|
-| SDR 8-bit 4:2:0 | HEVC Main / yuv420p | 正常编码 |
-| SDR 10-bit 4:2:0 | HEVC Main10 / yuv420p10le | 保留 10bit 编码，不会强制降成 8bit |
-| PQ / HLG / Dolby Vision / 明确 HDR mastering 或 content-light side data | — | 保护性跳过，需独立 HDR 流程 |
-| BT.2020 + 明确 SDR transfer（例如 bt709） | 按源位深 Main/Main10 | 允许编码，保留 BT.2020 primaries / matrix / transfer VUI |
-| BT.2020 + transfer 缺失/未知 | — | `SKIPPED_AMBIGUOUS_BT2020`，保护性跳过 |
-| 4:2:2、4:4:4、12-bit 或未知像素格式 | — | 保护性跳过，避免隐式色度/位深损失 |
-| 隔行视频（field_order 为 tt/bb/tb/bt） | — | 保护性跳过，需单独制定去隔行策略 |
-| field_order 为 unknown/缺失 | — | 按逐行处理并在日志里告警；疑似隔行需先人工去隔行 |
-| 扩展名像视频但 ffprobe 判定不是媒体（代码文件 `.ts`、截断下载的 `.mpe` 等） | — | `SKIPPED_NOT_MEDIA`，跳过但不计入失败，退出码不受影响 |
+| 输入格式 | 默认路径 | 输出格式 | 行为 |
+|---|---|---|---|
+| SDR 8-bit 4:2:0 | AMD AMF `hevc_amf` | HEVC Main / NV12 或 YUV420P | GPU 硬件编码 |
+| SDR 10-bit 4:2:0 | x265 | HEVC Main10 / yuv420p10le | 保留 10bit |
+| SDR 4:2:2 / 4:4:4、12-bit 或未知像素格式 | — | — | 保护性跳过，避免隐式色度/位深损失 |
+| HDR / HLG / Dolby Vision / 明确 HDR mastering 或 content-light side data | — | — | 保护性跳过，待独立 HDR 管线 |
+| BT.2020 + 明确 SDR transfer（例如 bt709） | 按源位深 x265 Main/Main10 | 同源位深 | 允许编码，保留 BT.2020 primaries / matrix / transfer VUI |
+| BT.2020 + transfer 缺失/未知 | — | — | `SKIPPED_AMBIGUOUS_BT2020`，保护性跳过 |
+| 隔行视频（field_order 为 tt/bb/tb/bt） | bwdif 软件滤镜 | 按场序去隔行后编码 | `-InterlacePolicy auto` 默认启用；`skip` 可恢复保护性跳过 |
+| field_order 为 unknown/缺失 | — | — | 按逐行处理并在日志里告警；疑似隔行需先人工去隔行 |
+| 扩展名像视频但 ffprobe 判定不是媒体（代码文件 `.ts`、截断下载的 `.mpe` 等） | — | — | `SKIPPED_NOT_MEDIA`，跳过但不计入失败，退出码不受影响 |
+
+### 估时与输出位置
+
+- `-EstimateSampleSeconds 8`（默认）会在正式编码前用当前编码器/画面滤镜/流策略做一次短样本试编码，记录 `EstimatedEncodeSeconds`、预计文件大小、预计缩减比例、批次剩余时间与预计完成时间；样本默认从片头读取，电影片头与正片复杂度可能不同，必须把它视为估算值，正式编码进度会动态修正。设置 0 关闭采样。
+- `-OutputMode external`（默认）维持原有外部 `-OutputPath`；`-OutputMode source` 将每个输出写到源文件所在目录，统一命名为 `原名.hevc.mp4`，清单为 `原名.hevc.mp4.ffmpeg-batch.json`，日志放在输入根目录 `_logs`。两种模式不能同时传 `-OutputPath`。
+- 源目录模式默认排除 `*.hevc.mp4` 与残留的 `*.partial.mp4(.estimate.mp4)`，避免递归重跑时把自己的产物再次当成源；真实源文件若确实以 `.hevc.mp4` 结尾，可用 `-IncludeHevcNamedSources`。
+- 预估收益提前跳过是可选的 `-SkipIfEstimatedGainBelowThreshold`，默认关闭，因为片头短样本不能代表整部电影。最终发布前的实际收益门槛默认 5%，与预估无关。
 
 ### 多分辨率预估
 
@@ -85,7 +94,7 @@
 | 1440p | 12–27 FPS | 10–22 FPS | 11–24 FPS |
 | 4K/2160p | 5–12 FPS | 4–9 FPS | 5–10 FPS |
 
-CRF 是恒定质量目标，不是固定码率或固定压缩比。输出体积和压缩比例要以真实样片及 CSV 报告为准；颗粒电影、低照度噪点和复杂 MMD 可能明显超过估算。对已经很省的源（低码率 H.264、动画），重压后输出可能反而变大：此时状态仍是 SUCCESS（文件有效），但日志会写 `output-larger-than-source` WARN，CSV 标记 `LargerThanSource=True`，汇总里计入 `largerOutputCount`；这些文件等于白压，应提高 CRF 或直接跳过。不想靠人盯就把 `-MinGainPercent` 打开（默认关闭，见 §可选：最小收益门槛），低于门槛的产物不会发布，源文件保持原样。
+CRF 是恒定质量目标，不是固定码率或固定压缩比。输出体积和压缩比例要以真实样片及 CSV 报告为准；颗粒电影、低照度噪点和复杂 MMD 可能明显超过估算。对已经很省的源（低码率 H.264、动画），重压后输出可能反而变大：本版本默认 `-MinGainPercent 5`，实测缩减不足 5%（包括变大）时状态为 `SKIPPED_NOT_SMALLER`，临时文件被删除、不发布，源文件保持原样。显式 `-MinGainPercent 0` 可恢复旧行为：有效文件即使更大也会发布并记录 `output-larger-than-source` 告警。
 
 ## 2. 速度估计与校准
 
@@ -256,31 +265,31 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 ### 可选：AMF 质量档（V3.16.0）
 
 ```powershell
-# 默认：CQP，qp_i=CRF，qp_p=CRF+2（与 V3.15 完全一致）
--Encoder amf-hevc -CRF 22
+# 主压制脚本默认：CQP，独立 QP I/P=24/26；它们不是 x265 CRF
+-Encoder amf-hevc -AmfRateControl cqp -AmfQpI 24 -AmfQpP 26
 
-# 质量目标模式：-rc qvbr -qvbr_quality_level <CRF>
+# 主压制脚本的 QVBR：-CRF 作为 qvbr_quality_level 输入
 -Encoder amf-hevc -CRF 22 -AmfRateControl qvbr
 
 # VBAQ / 预分析（在这套 FFmpeg + 6650 XT 上是空操作，见 Performance-Estimates.md 第 8 节）
 -Encoder amf-hevc -CRF 22 -AmfRateControl qvbr -AmfVbaq -AmfPreAnalysis
 ```
 
-`qvbr_quality_level` 与 `qp_i` 不是一个刻度，22 对 22 没有可比性；实测本机 qvbr 比 cqp 慢约 5–7 倍、体积小约 25%，`-vbaq`/`-preanalysis` 开关改不改变产物。换档会改变 `encoderParamHash`：同一输出目录从 cqp 切到 qvbr 会判 `SKIPPED_STALE_EXISTING`，这是对的（旧产物不是新参数的产物），要重压加 `-Overwrite`。
+`qvbr_quality_level` 与 `qp_i` 不是一个刻度，22 对 22 没有可比性；主压制脚本的 CQP 使用 `-AmfQpI/-AmfQpP`，默认 24/26，与 `-CRF` 无关。仓库旧版的 QVBR/CQP 实测仅代表当时的特定素材与参数，不能直接外推。换档会改变 `encoderParamHash`：同一输出目录从 CQP 切到 QVBR、或修改 AMF QP/quality 时，会按不同参数重新判断，避免不同档位被当作同一份产物。
 
-### 可选：最小收益门槛（V3.16.1）
+### 最小收益门槛（V3.17.0，默认启用）
 
 ```powershell
-# 默认关闭：产物变大也照常发布，只留 output-larger-than-source 告警
-.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -CRF 24
+# 默认至少缩减 5% 才发布；收益不足时保留源文件并清理临时产物
+.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -Profile movie
 
-# 省不到 5% 就不发布，源文件保持原样
-.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -CRF 24 -MinGainPercent 5
+# 显式恢复旧行为：只要输出有效就发布，即使文件变大
+.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -Profile movie -MinGainPercent 0
 ```
 
-门槛按 `(源字节 - 产物字节) / 源字节` 计算，在成品临时文件解码校验通过之后、`Publish-Output` 之前判定——过了发布点就只能靠 `-Overwrite` 撤，而那时清单已经写成新的了。低于门槛的文件记 `SKIPPED_NOT_SMALLER`（CSV 里保留实测体积、`Output` 为空、`Reason` 写明 `GAIN_BELOW_THRESHOLD` 与两组字节数），临时文件自动删除，源文件不动，下次运行仍会重试。事件 `file-skipped-low-gain` 与图片侧同名同字段，`Search-Logs.ps1` 一次能捞出两侧的低收益文件。
+门槛按 `(源字节 - 产物字节) / 源字节` 计算，在成品临时文件完整性/解码校验通过之后、`Publish-Output` 之前判定。低于门槛的文件记 `SKIPPED_NOT_SMALLER`（CSV 保留实测产物大小，`Output` 为空，`Reason` 写明 `GAIN_BELOW_THRESHOLD` 与字节数），临时文件自动删除，源文件不动，下次运行仍会重试。事件 `file-skipped-low-gain` 和 summary 的 `lowGainSkipCount` 可检索/统计。该门槛是发布保护，不会节省已完成编码的时间。
 
-默认 0 而不是图片侧的 3：视频侧的历史行为就是"变大也发布"，而高码率母版确实该压；这个开关是给"已经压到极限的片库"用的（本机那批 0.23–0.33 Mbps 录屏在 CRF 22–28 会膨胀 28–63%，见 `Performance-Estimates.md` 第 9 节）。门槛不进 `encoderParamHash`，打开它不会让存量产物重压；`SKIPPED_NOT_SMALLER` 也不计入需处理状态——保护性跳过不是故障。
+可选 `-SkipIfEstimatedGainBelowThreshold` 会依据片头短样本预测提前跳过低收益视频，减少明显不划算的完整编码；由于电影片头不一定代表正片，默认关闭。无论是否启用预估跳过，最终仍必须执行实测收益门槛。门槛不进入编码参数哈希，修改门槛不会导致已有输出无谓重压；`SKIPPED_NOT_SMALLER` 是保护性跳过，不属于故障。
 
 ### 一键夜间顺序批次
 
@@ -482,7 +491,7 @@ V3.9 起该开关只在**确实无事可做**时生效：源已是 HEVC 且不�
 
 `-MaxHeight` 与 `-MaxShortEdge` 互斥，同时指定会在启动时直接报错。需要"同一像素预算、不分横竖"时用 `-MaxShortEdge`；需要"不管多宽，只限高度"时沿用 `-MaxHeight`。
 
-当前可自动处理 SDR 8-bit 4:2:0 和 SDR 10-bit 4:2:0。PQ、HLG、Dolby Vision 或有明确 HDR mastering/content-light side data 的素材保护性跳过；BT.2020 primaries 单独出现不再直接判 HDR，若 transfer 明确为 bt709 等 SDR 值则允许压制，并将已知 primaries/transfer/matrix 通过白名单写入 x265 VUI。若 HDR 元数据缺失或素材标签本身不可信，仅凭 FFprobe 无法百分之百识别 HDR；疑似 HDR 素材应人工核验。4:2:2、4:4:4、12-bit/更高或未知像素格式保护性跳过；`field_order` 为 tt/bb/tb/bt 的隔行素材保护性跳过，`field_order` 为 unknown/缺失时按逐行处理并在日志里告警（容器没有声明场序的隔行素材需要人工确认）。gamma22/gamma28 的 SDR transfer 无法写入 HEVC VUI，会继续压制但输出 transfer 标记为 unknown 并记录警告。HDR 流程需要进一步保留/验证 Mastering Display、Content Light Level 和 Dolby Vision RPU，不能套用 SDR 参数。
+当前可自动处理 SDR 8-bit 4:2:0 和 SDR 10-bit 4:2:0。`Encoder=auto` 对 SDR 8-bit 选择 AMF，对 SDR 10-bit 选择 x265 Main10；PQ、HLG、Dolby Vision 或有明确 HDR mastering/content-light side data 的素材保护性跳过。BT.2020 primaries 单独出现不直接判 HDR，若 transfer 明确为 bt709 等 SDR 值则允许压制，并将已知色彩标签按编码器能力写入。若 HDR 元数据缺失或素材标签本身不可信，仅凭 FFprobe 无法百分之百识别 HDR；疑似 HDR 素材应人工核验。4:2:2、4:4:4、12-bit/更高或未知像素格式保护性跳过。`field_order` 为 tt/bb/tb/bt 时，默认 `-InterlacePolicy auto` 加入 bwdif 去隔行；显式 `-InterlacePolicy skip` 才会保护性跳过。`field_order` 为 unknown/缺失时按逐行处理并在日志里告警（本版尚未用 idet 做深度检测）。gamma22/gamma28 的 SDR transfer 无法写入 HEVC VUI，会继续压制但输出 transfer 标记为 unknown 并记录警告。HDR 流程需要进一步保留/验证 Mastering Display、Content Light Level 和 Dolby Vision RPU，不能套用 SDR 参数。
 
 默认 x265 线程池为 8、frame-threads 为 2（参数可配置），目的是降低长时间满线程的概率，不是严格的 CPU 百分比限制。请监控温度、功耗和实际速度，不建议并行启动多个 x265 批次。
 
@@ -574,7 +583,7 @@ D:\Encoded\Movies\
 - `-MediaType all/video/image`：按文件名里的 `-image-` 标记分流两条流水线（`events-image-*`、`report-image-*`、`batch-image-*` 归图片，其余归视频）；逐文件诊断日志按后缀判定（`*.vips.log` 归图片、`*.ffmpeg.log` 归视频），所以 `-MediaType image -IncludeFFmpegLogs` 能查到 vips 报错。选具体类型时 `-Status` 与 `-Profile` 的可选值也收窄到那一条流水线
 - `-Profile`：视频 `live/movie/mmd`，图片 `photo/graphics`（`-MediaType all` 时四值都可用）
 - `-ResolutionClass`：SD_BELOW_720P / HD_720P_CLASS / FHD_1080P_CLASS / QHD_1440P_CLASS / UHD_4K_PLUS_CLASS；Report 读取 CSV 的 `ResolutionClass` 列，Event 读取 JSONL 的 `resolutionClass`，旧日志没有该字段时匹配不到（图片侧没有分辨率分档，这一项对图片记录恒不命中）
-- `-Status`：视频侧 SUCCESS、FAILED、ABORTED、PLANNED、SKIPPED_EXISTS、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING、SKIPPED_HDR、SKIPPED_AMBIGUOUS_BT2020、SKIPPED_UNSUPPORTED_FORMAT、SKIPPED_AMF_10BIT、SKIPPED_INTERLACED、SKIPPED_EXISTING_HEVC、SKIPPED_LOCKED、SKIPPED_NOT_MEDIA、SKIPPED_NOT_SMALLER（V3.16.1 起的低收益跳过；旧日志的 SKIPPED_HDR_OR_10BIT 仍可检索）；图片侧在此之外还有 SKIPPED_ANIMATED_OR_MULTIPAGE、SKIPPED_FORMAT_MISMATCH、SKIPPED_POLICY_PASSTHROUGH（SKIPPED_NOT_SMALLER 与 PLANNED 两侧都有）
+- `-Status`：视频侧 SUCCESS、FAILED、ABORTED、PLANNED、SKIPPED_EXISTS、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING、SKIPPED_HDR、SKIPPED_AMBIGUOUS_BT2020、SKIPPED_UNSUPPORTED_FORMAT、SKIPPED_AMF_10BIT、SKIPPED_INTERLACED、SKIPPED_EXISTING_HEVC、SKIPPED_LOCKED、SKIPPED_NOT_MEDIA、SKIPPED_NOT_SMALLER、SKIPPED_ESTIMATED_LOW_GAIN（V3.17.0 视频低收益跳过；旧日志的 SKIPPED_HDR_OR_10BIT 仍可检索）；图片侧在此之外还有 SKIPPED_ANIMATED_OR_MULTIPAGE、SKIPPED_FORMAT_MISMATCH、SKIPPED_POLICY_PASSTHROUGH（SKIPPED_NOT_SMALLER 与 PLANNED 两侧都有）
 - `-RecordType`：Event（JSONL 事件）、Report（CSV 逐文件报告）、TextLog（无 JSONL 的旧主日志）、FFmpegDiagnostic、VipsDiagnostic（libvips 每文件日志，随 `-IncludeFFmpegLogs` 一起扫）、MalformedEvent
 
 `-FailuresOnly` 与两条流水线的“失败/需处理”口径一致：FAILED、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING 都会命中。`SKIPPED_NOT_SMALLER`（收益不足）**不在**其中——它是保护性跳过，源文件完好，进"需处理"只会让每晚批次都报有失败；要看这类文件用 `-Status SKIPPED_NOT_SMALLER` 或 `-Event file-skipped-low-gain`。JSONL 事件和 CSV 文件报告会以不同 `RecordType` 展示；旧版本没有 JSONL 的批次会回退检索旧 `.log`。图片 CSV 与视频 CSV 的列不同，`Search-Logs.ps1` 按文件名分流后用各自的模板拼 `Details`（视频是 codec/码率/速度，图片是目标格式/尺寸/验证等级）。
@@ -774,12 +783,16 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.16.2）
+## 已知限制（V3.17.0）
 
 - **温控只在文件之间生效**：批次只会停在文件边界，不会因为温度升高中断正在进行的编码——中断一个 40 分钟的 4K 文件是纯损失。单个文件本身就长到会过热时（例如一小时以上的 4K），要靠 `-DecoderThreads`/`-FilterThreads`/`-X265Pools` 降档，而不是靠守护。
 - **温控没有内置传感器**：Linux 上没有 LHM、Windows 上没装 HWiNFO/LHM 时读不到温度。默认只告警一次并继续跑，夜批要硬保护必须显式 `-ThermalRequireSensor`，同时确保探针命令真的能输出 JSON。
 - **`-vbaq` / `-preanalysis` 在本机是空操作**：两种 `-rc` 模式下输出逐字节相同（见 Performance-Estimates.md 第 8 节）。这不是本工程的 bug，是这套 FFmpeg + 6650 XT 的行为；换驱动或换 FFmpeg 版本后需要重测再用。
 - **AMF 的 qvbr 与 cqp 不能互比**：`-qvbr_quality_level` 与 `qp_i` 不是同一刻度，22 对 22 不代表同一质量；换档会让 `encoderParamHash` 变化，存量产物判 `SKIPPED_STALE_EXISTING` 属预期。
+- **AMF 编码不等于全程 GPU**：本版自动路由将 SDR 8-bit 4:2:0 交给 `hevc_amf`，但当前解码、`scale` 与 `bwdif` 仍可能由 CPU 执行；实机采样中 GPU `video codec` 引擎接近满载、CPU 仍占约 3–4 核，D3D11VA/AMF 硬件解码、硬件帧贯通与 `vpp_amf` 缩放仍需后续开发和真机验证。
+- **片头短样本的体积预估只能当方向**：实测三个真实素材（1080p 番剧、旁白课程录屏、1080p60 短视频）里，`EstimatedOutputMB` 是实测值的 0.50–1.49 倍，预估缩减比例甚至可能与实际方向相反（预估 -49%，实际 -42%）。耗时预估准得多（预估 6.95x/12.10x，实测 8.19x/17.30x）。日志已标注误差区间；`-SkipIfEstimatedGainBelowThreshold` 因此保持默认关闭，最终以实测收益门槛为准。
+- **`-Encoder auto` 不会重压已有的 x265 归档**：`auto` 是路由策略而不是强制重压策略，已按 x265 校验过的产物在 auto 下仍判 `SKIPPED_EXISTS`（否则 10-bit AMF 库会被反向重压）。要让整库改走 GPU，需要对该目录使用 `-Overwrite`；首次跨编码器复用时日志会写一条 `encoder-policy-reuse` 警告。
+- **`-OutputMode source` 的碰撞检查是整批级的**：源目录里若已有同名 `*.hevc.mp4` 且没有本工具清单，整批在编码前拒绝（不区分 `-Overwrite`），因为无法判断那是真源文件还是别处来的产物。
 - **基准与正式批次仍是两套代码路径**：`Invoke-Benchmark-Sweep.ps1` 调的是 `Benchmark-Profile.ps1`，音频/字幕/容器映射不参与，所以它给出的 FPS 与码率可以用于选档，但不能当作正式批次的吞吐保证。
 - **收益门槛是事后判定，不能省钱只省文件**：`-MinGainPercent` 要在成品编完并解码校验之后才知道赚不赚，所以被跳过的文件已经花掉了整段编码时间；它拦住的是"白压 + 源被替换成更大的有损产物"，不是拦编码。要避免白跑，先用 `-CRF 30` 之类试一小批（见 Performance-Estimates.md 第 9 节的 CRF 阶梯）。
 - **视频速度区间仍是 V3.8 数据**：换散热、换 FFmpeg 之后没有重测，第 3 节的 FPS 只能当量级参考；重测方法与命令见 Performance-Estimates.md 第 9 节。
@@ -793,7 +806,7 @@ D:\Encoded\Movies\
 - **Windows PowerShell 5.1 不支持**：已实测 `2>`/`2>>` 在 `Stop` 下会把 FFmpeg/FFprobe 的 stderr 变成终止性异常并留下空日志，因此所有核心脚本加 `#Requires -Version 7.0`。如确实需要 5.1，必须先把所有原生命令改成 `ProcessStartInfo` 捕获（见 `docs/REVIEW-HISTORY.md` 的 V3.8.3 一节）。
 - **三段超时各管一段，互不替代**：`-StallTimeoutSeconds`（默认 600）只覆盖编码阶段的 stdout 静默；`-VerifyTimeoutSeconds`（V3.9，默认 0=关闭）覆盖新输出发布前的完整解码，超时按 `FAILED` 记事件 `decode-verify-timeout` 且不提交输出；`-ProbeTimeoutSeconds`（V3.10，默认 120）覆盖 ffprobe 探测，超时记 `probe-timeout` 并继续后续文件。`+faststart` 重写大文件期间的静默仍需靠 `-StallTimeoutSeconds` 覆盖。
 - **验证等级不等于“所有输出都完整解码过”**：`-NoDecodeVerify` 产生的输出、以及 V3.9 及更旧清单没有验证字段的输出，只有结构验证。报表用 CSV 的 `ValidationLevel` 与 summary 的 `unverifiedFileCount` 明确标出，需要补齐时加 `-VerifyExistingDecode` 复核。
-- **隔行检测只看 `field_order`**：tt/bb/tb/bt 直接跳过；unknown 按逐行处理并告警，不做 idet 深度探测，标错场序的素材仍可能压出梳状条纹。
+- **隔行检测只看 `field_order`**：本版默认对 tt/bb/tb/bt 加入 bwdif（`send_frame`），显式 `-InterlacePolicy skip` 才跳过；unknown 按逐行处理并告警，不做 idet 深度探测，容器/编码器错误标记场序的素材仍可能压出梳状条纹。
 - **gamma22/gamma28 的 transfer 会丢失**：libx265 不接受这两个名称，V3.10 起脚本连 `-color_trc` 一起不传（此前只从 `-x265-params` 去掉，标签仍会经 `-color_trc` 传回），输出 VUI 标为 unknown 并告警。注意 ffprobe 通常把这两个值报告成等价名 `bt470m`/`bt470bg`，而这两个名称可以正常写入 VUI——真正会丢标签的只有少数仍按旧名报告的容器。
 - **续跑 ETA 启动阶段偏保守**：批次开始时所有未访问文件都计入待处理字节，其中包含马上会被跳过的已验证输出；随着文件被访问会快速扣除，因此第一个文件阶段的 ETA 偏高，随后收敛。首个成功编码完成前仍显示未知。
 - **AMF 已实机验证，但质量口径未对齐**：RX 6650 XT + FFmpeg `2026-11-11` 上 `-qp_i`/`-qp_p` 组合实跑通过（主脚本与基准脚本），6 秒 640×360 SDR 样片约 441–455 FPS。AMF 的 CQP 数值与 x265 CRF 不等价，同数字不代表同质量/同体积，按内容 A/B 才能定 QP。报表已把码控模式与质量目标分列（`RateControl`/`QualityTarget`/`QpI`/`QpP`），所以 CSV 里 AMF 行不会再被读成 x265 的 CRF。

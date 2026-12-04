@@ -2,7 +2,7 @@
 # 视频侧最小收益门槛（-MinGainPercent）回归。
 #
 # 造两个源：一个已经被压到很小（再压必变大），一个高码率（再压明显变小）。要验证的四件事：
-#   1) 门槛默认 0 时行为不变——产物变大也照常发布，只留 output-larger-than-source 告警；
+#   1) 显式 MinGainPercent=0 时关闭门槛——产物变大也照常发布，只留 output-larger-than-source 告警；
 #   2) 门槛 3 时变大/几乎不省的产物被判 SKIPPED_NOT_SMALLER，不发布、不写清单、临时文件清掉；
 #   3) 事件 file-skipped-low-gain 带 gainPercent/minGainPercent，可被 Search-Logs 捞到；
 #   4) summary 里 lowGainSkipCount 计数正确（否则"为什么这批没变小"没有答案）。
@@ -47,7 +47,7 @@ $richBytes = (Get-Item -LiteralPath $rich).Length
 Assert-That ($narrowBytes -gt 0 -and $richBytes -gt $narrowBytes) "样片生成（窄源 $narrowBytes B，宽源 $richBytes B）"
 
 function Invoke-Batch([string]$InputPath, [string]$OutputDir, [hashtable]$Extra) {
-    $params = @{ InputPath = $InputPath; OutputPath = $OutputDir; Profile = "live"; Preset = "veryfast"; NoProgress = $true }
+    $params = @{ InputPath = $InputPath; OutputPath = $OutputDir; Profile = "live"; Preset = "veryfast"; NoProgress = $true; Encoder = "x265"; EstimateSampleSeconds = 0; MinGainPercent = 0 }
     foreach ($k in $Extra.Keys) { $params[$k] = $Extra[$k] }
     $summary = & $compress @params | Where-Object { $null -ne $_ -and $_.PSObject.Properties["kind"] -and $_.kind -eq "batch-summary" } | Select-Object -Last 1
     $row = (Import-Csv -LiteralPath $summary.report) | Select-Object -Last 1
@@ -56,8 +56,8 @@ function Invoke-Batch([string]$InputPath, [string]$OutputDir, [hashtable]$Extra)
 
 $testSucceeded = $false
 try {
-    # ---- 1. 门槛关闭：变大也发布（历史行为） ----
-    $case1 = Invoke-Batch $narrow (Join-Path $WorkDirectory "out-off") @{ CRF = 16 }
+    # ---- 1. 显式关闭门槛：变大也发布（供兼容性路径验证） ----
+    $case1 = Invoke-Batch $narrow (Join-Path $WorkDirectory "out-off") @{ CRF = 16; MinGainPercent = 0 }
     Assert-That ($case1.Row.Status -eq "SUCCESS") "门槛关闭时变大也发布（状态 $($case1.Row.Status)）"
     $case1Output = @(Get-ChildItem -LiteralPath $case1.OutputDir -Filter "*.hevc.mp4" -Recurse -File)
     Assert-That ($case1Output.Count -eq 1) "门槛关闭时产物已落盘"

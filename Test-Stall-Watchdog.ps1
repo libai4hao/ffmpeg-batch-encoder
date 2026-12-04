@@ -87,7 +87,7 @@ class Program {
     Write-Host "[3/5] 参数校验：阈值低于 3 倍刷新周期必须直接拒绝……"
     $validationRejected = $false
     try {
-        & $compress -InputPath $sourceDir -OutputPath $outputDir -NoProgress -StallTimeoutSeconds 2 -ProgressRefreshSeconds 1 | Out-Null
+        & $compress -InputPath $sourceDir -OutputPath $outputDir -NoProgress -StallTimeoutSeconds 2 -ProgressRefreshSeconds 1 -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 | Out-Null
     } catch {
         if ($_.Exception.Message -match "3 倍") { $validationRejected = $true }
     }
@@ -97,7 +97,7 @@ class Program {
     $env:PATH = $shimDir + [IO.Path]::PathSeparator + $savedPath
     $global:FFmpegBatchExitCode = 0
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    & $compress -InputPath $sourceDir -OutputPath $outputDir -NoProgress -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -StallTimeoutSeconds 3
+    & $compress -InputPath $sourceDir -OutputPath $outputDir -NoProgress -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -StallTimeoutSeconds 3 -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     $watch.Stop()
     $env:PATH = $savedPath
     if ($global:FFmpegBatchExitCode -ne 1) { throw "挂起批次应返回退出码 1，实际 $global:FFmpegBatchExitCode" }

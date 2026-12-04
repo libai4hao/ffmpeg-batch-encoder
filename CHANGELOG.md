@@ -1,4 +1,19 @@
-# Changelog
+﻿# Changelog
+
+## V3.17.0 — GPU 优先、编码前 ETA 与源目录输出（2026-12-04）
+
+- **默认编码策略改为 `-Encoder auto`**：SDR 8-bit 4:2:0 优先 AMD `hevc_amf`；SDR 10-bit 4:2:0 使用 x265 Main10；AMF 预估/实际编码失败时自动回退 x265 并记录事件。显式 `x265` / `amf-hevc` 仍可固定编码路径。
+- **AMF 参数独立化**：默认 `balanced + CQP QP I/P=24/26`，新增/透传 `-AmfQuality`、`-AmfQpI`、`-AmfQpP`；AMF QP 不再与 x265 CRF 混用，编码签名包含实际 AMF 档位。
+- **处理前 ETA**：默认使用 8 秒片头短样本试编码，输出当前文件预计耗时、速度倍数、预计输出大小/收益、批次剩余时间与预计完成时间；正式编码进度持续修正 ETA。估算是近似值，不是完成时限承诺。
+- **可选源目录输出**：新增 `-OutputMode source`，输出 `<base>.hevc.mp4` 到每个源文件旁，写入 provenance sidecar；递归扫描排除生成物和 partial/sample 文件，批次碰撞预检防止覆盖源文件或未登记的同名目标。外部 `-OutputPath` 模式仍是默认。
+- **实际收益保护默认 5%**：`-MinGainPercent 5`，不足 5%（包含输出变大）不发布，清理 partial 并保留源文件；显式 `-MinGainPercent 0` 可关闭。另有基于片头样本的预估提前跳过开关，默认关闭以避免误跳。
+- **隔行处理默认 auto**：ffprobe 声明 `tt/bb/tb/bt` 时使用 `bwdif=mode=send_frame:parity=auto:deint=all`；`-InterlacePolicy skip` 可恢复旧的保护性跳过。未声明场序时告警并按逐行路径处理，本版还没有多位置 `idet` 检测。
+- **批处理、报表和文档同步**：Run-NightBatch 透传新选项；CSV 增加估时字段；JSONL 记录 estimate/fallback；Search-Logs 加入估算收益跳过状态；增加源目录输出与 ETA 端到端测试，以及 V3.17 优化方案文档。
+- **已知边界**：本版是 GPU 硬件编码优先，并非完整 GPU 解码/缩放管线；D3D11VA/AMF 解码、`vpp_amf`、编码过程实时温控调整、多位置 `idet`、HDR/Dolby Vision 管线仍属后续阶段。当前处理滤镜/解码仍可能占用 CPU。
+- **验证状态**：在目标机（pwsh 7.6.4 + FFmpeg 2026-11-11 + i5-13400F / RX 6650 XT）执行：`Test-Media-Contract` 49 PASS / 1 WARN / 0 FAIL（50 项，WARN 是既有的未使用状态条目）、`Test-Video-Source-Output` 通过、`Test-Video-MinGain` 20/20、`Test-Regression` 14/14；隔行 tt 样片在 auto 下确实发出 bwdif 并 `SUCCESS`、skip 下 `SKIPPED_INTERLACED`，逐行样片不加滤镜，10-bit SDR 走 x265 Main10。
+- **真实素材实测（默认参数）**：1080p 番剧 330.00 → 249.52 MB（缩减 24.39%，17.30×，GPU `video codec` 引擎采样约 98%）；58 分钟 1838×1372 课程录屏 814.70 → 266.71 MB（缩减 67.26%，15.08×）；1080p60 短视频 110.85 → 97.29 MB（缩减 12.23%，8.19×）。两条已压到极限的短视频（16.5 / 19.8 MB）输出反而膨胀 85% / 42%，被 5% 门槛拦下且源文件字节不变——这正是门槛要挡的情况。
+- **实测到的边界**：`EstimatedOutputMB` 是实测值的 0.50–1.49 倍（课程高估、番剧与短视频几乎只估到一半），预估缩减比例甚至可能与实际方向相反；耗时预估则误差 <30%。因此片头样本的体积数字只能当方向参考，`-SkipIfEstimatedGainBelowThreshold` 保持默认关闭，日志与 `encode-time-estimate` 事件现在带上误差区间（`sampleBasis`/`sizeErrorBand`）。
+- **复核修正**：批次开始行原先重复打印 AMF 档位（`AMF=… QP=…` 与 `AMF速率控制=…` 两份），已去重；`-Encoder auto` 复用已有 x265 产物时新增一次性 `encoder-policy-reuse` 警告（auto 是路由策略，不会把已归档产物改成 GPU 重压，需要 `-Overwrite`），避免整库静默留在 CPU 路径；README 格式表的列数与重复 HDR 行已修正。
 
 ## V3.16.2 — 补丁复核：基准测序与多路传感器温控（2026-12-04）
 

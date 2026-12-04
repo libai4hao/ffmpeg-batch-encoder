@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
     稳定性边界回归：防休眠请求的成对性、输出根互斥量的释放与接管、进程等待的有界性、
@@ -92,7 +92,7 @@ try {
     $aIn = Join-Path $WorkDirectory 'A-in'
     $aOut = Join-Path $WorkDirectory 'A-out'
     New-Item -ItemType Directory -Path $aIn, $aOut -Force | Out-Null
-    & $pwshExe -NoProfile -File $videoScript -InputPath $aIn -OutputPath $aOut -NoProgress 2>&1 | Out-Null
+    & $pwshExe -NoProfile -File $videoScript -InputPath $aIn -OutputPath $aOut -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 2>&1 | Out-Null
     $aEvents = Get-LatestEventText (Join-Path $aOut '_logs') 'events-*.jsonl'
     $aOn = ([regex]::Matches($aEvents, 'keep-awake-on')).Count
     $aOff = ([regex]::Matches($aEvents, 'keep-awake-off')).Count
@@ -106,7 +106,7 @@ try {
     $bOut = Join-Path $WorkDirectory 'B-out'
     New-Item -ItemType Directory -Path $bIn, $bOut -Force | Out-Null
     & $ffmpeg -hide_banner -loglevel error -f lavfi -i 'testsrc=size=64x48:rate=5:duration=1' -c:v libx264 -pix_fmt yuv420p (Join-Path $bIn 'clip.mp4') -y 2>&1 | Out-Null
-    & $pwshExe -NoProfile -File $videoScript -InputPath $bIn -OutputPath $bOut -NoProgress 2>&1 | Out-Null
+    & $pwshExe -NoProfile -File $videoScript -InputPath $bIn -OutputPath $bOut -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 2>&1 | Out-Null
     $bEvents = Get-LatestEventText (Join-Path $bOut '_logs') 'events-*.jsonl'
     $bOn = ([regex]::Matches($bEvents, 'keep-awake-on')).Count
     $bOff = ([regex]::Matches($bEvents, 'keep-awake-off')).Count

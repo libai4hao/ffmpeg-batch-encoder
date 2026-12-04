@@ -24,7 +24,7 @@ param(
     [ValidateSet("ultrafast","superfast","veryfast","faster","fast","medium","slow","slower","veryslow")][string]$Preset = "slow",
     [switch]$SkipExistingHEVC,
     [switch]$ExcludeAmbiguousExtensions,
-    [ValidateRange(0,100)][int]$MinGainPercent = 0,
+    [ValidateRange(0,100)][int]$MinGainPercent = 5,
     [ValidateRange(1,32)][int]$X265Pools = 8,
     [ValidateRange(1,16)][int]$X265FrameThreads = 2,
     # Decode/filter caps and AMF rate control are forwarded verbatim; the engine owns their meaning
@@ -32,9 +32,17 @@ param(
     [ValidateRange(0,64)][int]$DecoderThreads = 0,
     [ValidateRange(0,64)][int]$FilterThreads = 0,
     [ValidateSet("cqp","qvbr")][string]$AmfRateControl = "cqp",
+    [ValidateSet("speed","balanced","quality")][string]$AmfQuality = "balanced",
+    [ValidateRange(0,51)][int]$AmfQpI = 24,
+    [ValidateRange(0,51)][int]$AmfQpP = 26,
+    [ValidateSet("external","source")][string]$OutputMode = "external",
+    [switch]$IncludeHevcNamedSources,
+    [ValidateSet("auto","skip")][string]$InterlacePolicy = "auto",
+    [ValidateRange(0,60)][int]$EstimateSampleSeconds = 8,
+    [switch]$SkipIfEstimatedGainBelowThreshold,
     [switch]$AmfVbaq,
     [switch]$AmfPreAnalysis,
-    [ValidateSet("x265","amf-hevc")][string]$Encoder = "x265",
+    [ValidateSet("auto","x265","amf-hevc")][string]$Encoder = "auto",
     # Thermal guard. Default off so the wrapper keeps its historical behaviour; a machine that has
     # hard-powered-off under load should run it with -ThermalMaxC 85 -ThermalRequireSensor.
     [ValidateRange(0,120)][int]$ThermalMaxC = 0,
@@ -43,7 +51,7 @@ param(
     [ValidateRange(1,600)][int]$ThermalMaxWaitMinutes = 30,
     [string]$ThermalProbeCommand = "",
     [string[]]$ThermalProbeArguments = @(),
-    [string]$ThermalJsonField = "hotspot_c",
+    [string]$ThermalJsonField = "hotspot_c,cpu_c",
     [switch]$ThermalRequireSensor,
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1,
     [ValidateRange(0,86400)][int]$StallTimeoutSeconds = 600,
@@ -55,7 +63,7 @@ if ($MaxShortEdge -gt 0 -and $MaxHeight -gt 0) { throw "MaxShortEdge 与 MaxHeig
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $main = Join-Path $here "Compress-Video.ps1"
 if (-not (Test-Path -LiteralPath $main)) { throw "找不到主程序：$main" }
-[void][IO.Directory]::CreateDirectory($OutputRoot)
+if ($OutputMode -eq "external") { [void][IO.Directory]::CreateDirectory($OutputRoot) }
 
 # Jobs are data, not three hard-coded parameters: a config file can run any subset of the
 # categories (or four of them), and per-job output paths stay visible in one place. Precedence:
@@ -66,9 +74,11 @@ $useConfig = $PSBoundParameters.ContainsKey("ConfigPath") -or
     ([string]::IsNullOrWhiteSpace($LiveInput) -and [string]::IsNullOrWhiteSpace($MovieInput) -and [string]::IsNullOrWhiteSpace($MmdInput))
 if ($useConfig -and (Test-Path -LiteralPath $ConfigPath)) {
     $config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($config.PSObject.Properties["outputRoot"] -and -not [string]::IsNullOrWhiteSpace([string]$config.outputRoot)) {
+    if ($OutputMode -eq "external" -and $config.PSObject.Properties["outputRoot"] -and -not [string]::IsNullOrWhiteSpace([string]$config.outputRoot)) {
         $OutputRoot = [string]$config.outputRoot
         [void][IO.Directory]::CreateDirectory($OutputRoot)
+    } elseif ($OutputMode -eq "source" -and $config.PSObject.Properties["outputRoot"] -and -not [string]::IsNullOrWhiteSpace([string]$config.outputRoot)) {
+        Write-Warning "已选择 -OutputMode source，配置中的 outputRoot 将被忽略。"
     }
     $configJobs = @($config.jobs)
     if ($configJobs.Count -eq 0) { throw "配置文件里没有任何批次任务（jobs 为空）：$ConfigPath" }
@@ -107,13 +117,18 @@ foreach ($job in $jobs) {
         $missingInputs++
         continue
     }
-    $out = if (-not [string]::IsNullOrWhiteSpace([string]$job.Output)) { [string]$job.Output } else { Join-Path $OutputRoot $job.Name }
-    Write-Host "`n===== $($job.Name) / $($job.Profile) | Encoder=$Encoder$(if ($Encoder -eq "amf-hevc") { "($AmfRateControl$(if ($AmfVbaq) { "+vbaq" })$(if ($AmfPreAnalysis) { "+pa" }))" }) | CRF=$(if ($CRF -gt 0) { $CRF } else { 'profile-default' }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { $DecoderThreads } else { '默认' }) | 温控=$(if ($ThermalMaxC -gt 0) { "$ThermalMaxC℃" } else { '关闭' }) ====="
+    if ($OutputMode -eq "source" -and -not [string]::IsNullOrWhiteSpace([string]$job.Output)) {
+        throw "任务 $($job.Name) 显式设置了 output，不能与 -OutputMode source 同时使用；请删除该 output 配置。"
+    }
+    $out = if ($OutputMode -eq "source") { "" } elseif (-not [string]::IsNullOrWhiteSpace([string]$job.Output)) { [string]$job.Output } else { Join-Path $OutputRoot $job.Name }
+    Write-Host "`n===== $($job.Name) / $($job.Profile) | Encoder=$Encoder$(if ($Encoder -ne "x265") { "($AmfRateControl/$AmfQuality QP $AmfQpI/$AmfQpP)" }) | CRF=$(if ($CRF -gt 0) { $CRF } else { 'profile-default' }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { $DecoderThreads } else { '默认' }) | 温控=$(if ($ThermalMaxC -gt 0) { "$ThermalMaxC℃" } else { '关闭' }) ====="
     $params = @{
         InputPath = $job.Input
-        OutputPath = $out
         Profile = $job.Profile
         Encoder = $Encoder
+        OutputMode = $OutputMode
+        IncludeHevcNamedSources = [bool]$IncludeHevcNamedSources
+        SkipIfEstimatedGainBelowThreshold = [bool]$SkipIfEstimatedGainBelowThreshold
         MaxHeight = $MaxHeight
         MaxShortEdge = $MaxShortEdge
         Preset = $Preset
@@ -124,6 +139,11 @@ foreach ($job in $jobs) {
         DecoderThreads = $DecoderThreads
         FilterThreads = $FilterThreads
         AmfRateControl = $AmfRateControl
+        AmfQuality = $AmfQuality
+        AmfQpI = $AmfQpI
+        AmfQpP = $AmfQpP
+        InterlacePolicy = $InterlacePolicy
+        EstimateSampleSeconds = $EstimateSampleSeconds
         AmfVbaq = [bool]$AmfVbaq
         AmfPreAnalysis = [bool]$AmfPreAnalysis
         ThermalMaxC = $ThermalMaxC
@@ -137,6 +157,7 @@ foreach ($job in $jobs) {
         $params.ThermalProbeCommand = $ThermalProbeCommand
         if ($ThermalProbeArguments.Count -gt 0) { $params.ThermalProbeArguments = $ThermalProbeArguments }
     }
+    if ($OutputMode -eq "external") { $params.OutputPath = $out }
     if ($Recursive) { $params.Recursive = $true }
     if ($NoDecodeVerify) { $params.NoDecodeVerify = $true }
     if ($NoProgress) { $params.NoProgress = $true }

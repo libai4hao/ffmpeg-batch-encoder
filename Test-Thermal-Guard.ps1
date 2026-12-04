@@ -83,6 +83,7 @@ function Invoke-Batch([string]$OutputDir, [hashtable]$Extra) {
     $params = @{
         InputPath = $sourceDir; OutputPath = $OutputDir; Profile = "live"; Preset = "veryfast"
         NoProgress = $true; ThermalPollSeconds = 1; ThermalMaxWaitMinutes = 2
+        Encoder = "x265"; MinGainPercent = 0; EstimateSampleSeconds = 0
     }
     foreach ($k in $Extra.Keys) { $params[$k] = $Extra[$k] }
     $summary = & $compress @params | Where-Object { $null -ne $_ -and $_.PSObject.Properties["kind"] -and $_.kind -eq "batch-summary" } | Select-Object -Last 1

@@ -366,11 +366,11 @@ $qvbrArg = $videoText -match '\-qvbr_quality_level'
 $amfDefaultOk = $amfRcParam.Success -and $amfRcParam.Groups['default'].Value -eq 'cqp'
 Add-Result "AMF" "速率控制默认 cqp（历史行为）" "ValidateSet(cqp,qvbr)，默认 cqp，qvbr 分支带 -qvbr_quality_level" $(if ($amfRcParam.Success) { "默认 $($amfRcParam.Groups['default'].Value)；qvbr 参数 $qvbrArg" } else { "未找到参数声明" }) $(if ($amfDefaultOk -and $qvbrArg) { "PASS" } else { "FAIL" })
 
-# 档位切换必须改签名，否则换档后会沿用旧清单把新产物判成"已验证"，续跑永远不生效；
-# 同时 cqp 默认档必须保留 V3.15 的旧签名串，否则整库 AMF 产物会被判 STALE 重压。
+# AMF 的质量档、速率控制、独立 QP 与可选特性都必须进入参数签名，切档后不能复用旧清单。
 $signatureHasAmf = $videoText -match 'function Get-EncoderParamSignature\([^)]*\$AmfRateControl'
-$legacyAmfSignature = $videoText -match 'return "amf-hevc\|cqp\|qp_i=\$qpI\|qp_p=\$qpP"'
-Add-Result "AMF" "档位进入清单签名且兼容旧串" "签名含 AmfRateControl，cqp 默认仍输出 amf-hevc|cqp|qp_i=…" $(if ($signatureHasAmf) { "签名已含 AmfRateControl" } else { "签名未含 AmfRateControl" }) $(if ($signatureHasAmf -and $legacyAmfSignature) { "PASS" } else { "FAIL" })
+$signatureHasQuality = $videoText -match 'quality=\$AmfQuality'
+$signatureHasQp = ($videoText -match 'qp_i=\$AmfQpI') -and ($videoText -match 'qp_p=\$AmfQpP')
+Add-Result "AMF" "档位与独立 QP 进入清单签名" "签名包含 RateControl / Quality / QP I/P" $(if ($signatureHasAmf -and $signatureHasQuality -and $signatureHasQp) { "所有 AMF 质量参数进入签名" } else { "签名参数不完整" }) $(if ($signatureHasAmf -and $signatureHasQuality -and $signatureHasQp) { "PASS" } else { "FAIL" })
 
 $thermalDefault = [regex]::Match($videoText, '\[ValidateRange\(0,120\)\]\[int\]\$ThermalMaxC = (?<default>\d+)')
 $thermalDefaultOk = $thermalDefault.Success -and $thermalDefault.Groups['default'].Value -eq '0'
@@ -394,11 +394,19 @@ if (Test-Path -LiteralPath $nightScript) {
 # ----------------------------------------------
 # 11. 发布门槛（视频侧 -MinGainPercent）
 # ----------------------------------------------
-# 视频侧和图片侧的门槛有三处必须对齐，否则"同一批素材两条流水线口径不同"：开关默认值（视频默认
-# 关、图片默认 3，都是历史行为，不能悄悄改）、状态与事件名、以及不进入需处理状态。
+# 视频侧安全默认门槛为 5%（保护长期归档不发布无收益/变大的文件）；显式 0 可恢复旧行为。
+$videoEncoderAuto = $videoText -match '\[ValidateSet\("auto","x265","amf-hevc"\)\]\[string\]\$Encoder = "auto"'
+Add-Result "编码器路由" "默认 GPU 优先自动路由" 'Encoder 默认 auto，按位深/像素格式选择 AMF 或 x265' $(if ($videoEncoderAuto) { "默认 auto" } else { "未找到 auto 默认" }) $(if ($videoEncoderAuto) { "PASS" } else { "FAIL" })
+$outputModeSource = $videoText -match '\[ValidateSet\("external","source"\)\]\[string\]\$OutputMode = "external"'
+$sourceOutputProtected = ($videoText -match 'sourcePaths.Contains\(\$key\)') -and ($videoText -match '同目录目标已存在但没有本工具清单，拒绝覆盖')
+Add-Result "输出路径" "可选源目录输出且不覆盖源文件" 'OutputMode external|source；源/目标碰撞预检' $(if ($outputModeSource -and $sourceOutputProtected) { "源目录模式与碰撞保护存在" } else { "声明或保护缺失" }) $(if ($outputModeSource -and $sourceOutputProtected) { "PASS" } else { "FAIL" })
+$estimateParam = $videoText -match '\[ValidateRange\(0,60\)\]\[int\]\$EstimateSampleSeconds = 8'
+$estimateEvent = $videoText -match 'encode-time-estimate'
+$estimateCsv = $videoText -match 'EstimatedEncodeSeconds'
+Add-Result "处理时间预估" "编码前输出预计时间和剩余批次 ETA" '短样本试编码 + JSONL/CSV + 动态进度 ETA' $(if ($estimateParam -and $estimateEvent -and $estimateCsv) { "采样、事件和报表列齐全" } else { "预估链路不完整" }) $(if ($estimateParam -and $estimateEvent -and $estimateCsv) { "PASS" } else { "FAIL" })
 $videoGainParam = [regex]::Match($videoText, '\[ValidateRange\(0,100\)\]\[int\]\$MinGainPercent = (?<default>\d+)')
-$videoGainDefaultOk = $videoGainParam.Success -and $videoGainParam.Groups['default'].Value -eq '0'
-Add-Result "发布门槛" "视频侧门槛默认关闭" "MinGainPercent 默认 0（既有批次行为不变）" $(if ($videoGainParam.Success) { "默认 $($videoGainParam.Groups['default'].Value)" } else { "未找到参数声明" }) $(if ($videoGainDefaultOk) { "PASS" } else { "FAIL" })
+$videoGainDefaultOk = $videoGainParam.Success -and $videoGainParam.Groups['default'].Value -eq '5'
+Add-Result "发布门槛" "视频侧默认至少缩减 5%" "MinGainPercent 默认 5；显式 0 可关闭" $(if ($videoGainParam.Success) { "默认 $($videoGainParam.Groups['default'].Value)" } else { "未找到参数声明" }) $(if ($videoGainDefaultOk) { "PASS" } else { "FAIL" })
 
 # 顺序是这条规则的核心：发布之后再想撤只能靠 -Overwrite，所以门槛必须在 Publish-Output 之前。
 $gateIndex = $videoText.IndexOf('if ($MinGainPercent -gt 0 -and $gainPercent -lt $MinGainPercent)')
@@ -415,10 +423,10 @@ Add-Result "发布门槛" "两条流水线状态与事件同名" "SKIPPED_NOT_SM
 
 # 低收益跳过是保护性跳过，不是故障：进了需处理状态，每晚批次都会被判"有失败"，
 # 用户会被迫去处理一个本来正确的决定。
-$videoAttentionHasLowGain = @($videoAttention) -contains "SKIPPED_NOT_SMALLER"
+$videoAttentionHasLowGain = @($videoAttention) -contains "SKIPPED_NOT_SMALLER" -or @($videoAttention) -contains "SKIPPED_ESTIMATED_LOW_GAIN"
 Add-Result "发布门槛" "低收益跳过不计入需处理状态" 'SKIPPED_NOT_SMALLER ∉ $failed 聚合' $(if ($videoAttentionHasLowGain) { "被计入（会让退出码为 1）" } else { "未计入（$($videoAttention -join '/')）" }) $(if (-not $videoAttentionHasLowGain) { "PASS" } else { "FAIL" })
 
-$hasLowGainCount = $videoText -match 'lowGainSkipCount\s*=\s*@\(\$script:Rows \| Where-Object \{ \$_.Status -eq "SKIPPED_NOT_SMALLER" \}\)\.Count'
+$hasLowGainCount = $videoText -match 'lowGainSkipCount\s*=\s*@\(\$script:Rows \| Where-Object \{ \$_\.Status -in @\("SKIPPED_NOT_SMALLER","SKIPPED_ESTIMATED_LOW_GAIN"\) \}\)\.Count'
 $hasGainInSummary = $videoText -match 'minGainPercent = \$MinGainPercent'
 $hasGainInBatchStart = $videoText -match 'minGainPercent=\$MinGainPercent'
 Add-Result "发布门槛" "summary 与批次日志留下门槛痕迹" "lowGainSkipCount / minGainPercent / batch-start 字段" "$(if ($hasLowGainCount) { "计数 有" } else { "计数 缺" })/$(if ($hasGainInSummary) { "summary 有" } else { "summary 缺" })/$(if ($hasGainInBatchStart) { "日志 有" } else { "日志 缺" })" $(if ($hasLowGainCount -and $hasGainInSummary -and $hasGainInBatchStart) { "PASS" } else { "FAIL" })

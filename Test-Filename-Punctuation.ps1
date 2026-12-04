@@ -55,11 +55,11 @@ try {
 
     Write-Host "[1/3] 扫描并压制中文标点/全角扩展名/带标点目录文件……"
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath $sourceDir -OutputPath $outputDir -Recursive -Profile movie -Preset ultrafast -X265Pools 1 -X265FrameThreads 1 -NoProgress
+    & $compress -InputPath $sourceDir -OutputPath $outputDir -Recursive -Profile movie -Preset ultrafast -X265Pools 1 -X265FrameThreads 1 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     if ($global:FFmpegBatchExitCode -ne 0) { throw "批次返回非零退出码：$global:FFmpegBatchExitCode" }
     Write-Host "二次运行 -Overwrite，验证已有输出替换不报空路径……"
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath $sourceDir -OutputPath $outputDir -Recursive -Overwrite -Profile movie -Preset ultrafast -X265Pools 1 -X265FrameThreads 1 -NoProgress
+    & $compress -InputPath $sourceDir -OutputPath $outputDir -Recursive -Overwrite -Profile movie -Preset ultrafast -X265Pools 1 -X265FrameThreads 1 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     if ($global:FFmpegBatchExitCode -ne 0) { throw "覆盖批次返回非零退出码：$global:FFmpegBatchExitCode" }
 
     Write-Host "[2/3] 检查 CSV 中 11 个文件全部进入处理……"

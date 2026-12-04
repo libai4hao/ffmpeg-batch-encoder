@@ -52,7 +52,7 @@ try {
 
     Write-Host "[2/14] 执行混合分辨率批量压制（1440p/4K 最高限制 1080p）……"
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath $sourceDir -OutputPath $outputDir -Profile movie -MaxHeight 1080 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress
+    & $compress -InputPath $sourceDir -OutputPath $outputDir -Profile movie -MaxHeight 1080 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     if ($global:FFmpegBatchExitCode -ne 0) { throw "回归批次返回非零退出码：$global:FFmpegBatchExitCode" }
 
     Write-Host "[3/14] 检查 CSV 状态和分辨率……"
@@ -113,7 +113,7 @@ try {
 
     Write-Host "[5/14] 验证断点恢复/重复运行……"
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath $sourceDir -OutputPath $outputDir -Profile movie -MaxHeight 1080 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -VerifyExistingDecode
+    & $compress -InputPath $sourceDir -OutputPath $outputDir -Profile movie -MaxHeight 1080 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -VerifyExistingDecode -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     if ($global:FFmpegBatchExitCode -ne 0) { throw "第二次运行返回非零退出码：$global:FFmpegBatchExitCode" }
     $reportsAfterResume = Get-ChildItem -LiteralPath (Join-Path $outputDir "_logs") -Filter "report-*.csv" -File | Sort-Object LastWriteTime -Descending
     $resumeRows = @(Import-Csv -LiteralPath $reportsAfterResume[0].FullName)
@@ -138,7 +138,7 @@ try {
         $copy.LastWriteTimeUtc = $sourceFile.LastWriteTimeUtc
     }
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath $movedSourceDir -OutputPath $outputDir -Profile movie -MaxHeight 1080 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress
+    & $compress -InputPath $movedSourceDir -OutputPath $outputDir -Profile movie -MaxHeight 1080 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     if ($global:FFmpegBatchExitCode -ne 0) { throw "FFmpeg 版本/目录变化后的续跑返回非零退出码：$global:FFmpegBatchExitCode" }
     $driftReport = Get-ChildItem -LiteralPath (Join-Path $outputDir "_logs") -Filter "report-*.csv" -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     $driftSkips = @(Import-Csv -LiteralPath $driftReport.FullName | Where-Object Status -eq "SKIPPED_EXISTS").Count
@@ -148,7 +148,7 @@ try {
     $nativeOutputDir = Join-Path $WorkDirectory "output-native"
     New-Item -ItemType Directory -Force -Path $nativeOutputDir | Out-Null
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath $sourceDir -OutputPath $nativeOutputDir -Profile movie -MaxHeight 0 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress
+    & $compress -InputPath $sourceDir -OutputPath $nativeOutputDir -Profile movie -MaxHeight 0 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     if ($global:FFmpegBatchExitCode -ne 0) { throw "原分辨率保留测试批次返回非零退出码：$global:FFmpegBatchExitCode" }
     $nativeReports = Get-ChildItem -LiteralPath (Join-Path $nativeOutputDir "_logs") -Filter "report-*.csv" -File
     $nativeRows = @(Import-Csv -LiteralPath $nativeReports[0].FullName)
@@ -161,7 +161,7 @@ try {
     $sarCapOutputDir = Join-Path $WorkDirectory "output-sar-cap"
     New-Item -ItemType Directory -Force -Path $sarCapOutputDir | Out-Null
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath (Join-Path $sourceDir "fixture-1440x1080-sar.mp4") -OutputPath $sarCapOutputDir -Profile movie -MaxHeight 720 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress
+    & $compress -InputPath (Join-Path $sourceDir "fixture-1440x1080-sar.mp4") -OutputPath $sarCapOutputDir -Profile movie -MaxHeight 720 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     if ($global:FFmpegBatchExitCode -ne 0) { throw "anamorphic SAR 限高测试批次返回非零退出码：$global:FFmpegBatchExitCode" }
     $sarCapReports = Get-ChildItem -LiteralPath (Join-Path $sarCapOutputDir "_logs") -Filter "report-*.csv" -File
     $sarCapRows = @(Import-Csv -LiteralPath $sarCapReports[0].FullName)
@@ -181,7 +181,7 @@ try {
     $portraitOutputDir = Join-Path $WorkDirectory "output-portrait"
     New-Item -ItemType Directory -Force -Path $portraitOutputDir | Out-Null
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath (Join-Path $extraSourceDir "fixture-portrait-4k.mp4") -OutputPath $portraitOutputDir -Profile movie -MaxShortEdge 1080 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress
+    & $compress -InputPath (Join-Path $extraSourceDir "fixture-portrait-4k.mp4") -OutputPath $portraitOutputDir -Profile movie -MaxShortEdge 1080 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     if ($global:FFmpegBatchExitCode -ne 0) { throw "竖屏短边限制批次返回非零退出码：$global:FFmpegBatchExitCode" }
     $portraitRows = @(Import-Csv -LiteralPath (Get-ChildItem -LiteralPath (Join-Path $portraitOutputDir "_logs") -Filter "report-*.csv" -File)[0].FullName)
     $portraitRow = $portraitRows | Where-Object { $_.Source -like "*fixture-portrait-4k.mp4" }
@@ -193,7 +193,7 @@ try {
     $hevcScaleDir = Join-Path $WorkDirectory "output-hevc-scale"
     New-Item -ItemType Directory -Force -Path $hevcScaleDir | Out-Null
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath (Join-Path $extraSourceDir "fixture-4k-hevc.mp4") -OutputPath $hevcScaleDir -Profile movie -MaxHeight 1080 -SkipExistingHEVC -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress
+    & $compress -InputPath (Join-Path $extraSourceDir "fixture-4k-hevc.mp4") -OutputPath $hevcScaleDir -Profile movie -MaxHeight 1080 -SkipExistingHEVC -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     if ($global:FFmpegBatchExitCode -ne 0) { throw "HEVC 缩放批次返回非零退出码：$global:FFmpegBatchExitCode" }
     $hevcScaleRows = @(Import-Csv -LiteralPath (Get-ChildItem -LiteralPath (Join-Path $hevcScaleDir "_logs") -Filter "report-*.csv" -File)[0].FullName)
     $hevcScaleRow = $hevcScaleRows | Where-Object { $_.Source -like "*fixture-4k-hevc.mp4" }
@@ -202,14 +202,14 @@ try {
     $hevcNoopDir = Join-Path $WorkDirectory "output-hevc-noop"
     New-Item -ItemType Directory -Force -Path $hevcNoopDir | Out-Null
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath (Join-Path $extraSourceDir "fixture-4k-hevc.mp4") -OutputPath $hevcNoopDir -Profile movie -SkipExistingHEVC -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress
+    & $compress -InputPath (Join-Path $extraSourceDir "fixture-4k-hevc.mp4") -OutputPath $hevcNoopDir -Profile movie -SkipExistingHEVC -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     if ($global:FFmpegBatchExitCode -ne 0) { throw "HEVC 无缩放跳过批次返回非零退出码：$global:FFmpegBatchExitCode" }
     $hevcNoopRow = @(Import-Csv -LiteralPath (Get-ChildItem -LiteralPath (Join-Path $hevcNoopDir "_logs") -Filter "report-*.csv" -File)[0].FullName) | Where-Object { $_.Source -like "*fixture-4k-hevc.mp4" }
     if ($hevcNoopRow.Status -ne "SKIPPED_EXISTING_HEVC") { throw "无需缩放的 HEVC 源应保持跳过，实际状态=$($hevcNoopRow.Status)" }
     # The two caps describe different geometry and must not be combined silently.
     $mixedCapsRejected = $false
     try {
-        & $compress -InputPath (Join-Path $extraSourceDir "fixture-portrait-4k.mp4") -OutputPath (Join-Path $WorkDirectory "output-mixed-caps") -MaxHeight 1080 -MaxShortEdge 1080 -NoProgress | Out-Null
+        & $compress -InputPath (Join-Path $extraSourceDir "fixture-portrait-4k.mp4") -OutputPath (Join-Path $WorkDirectory "output-mixed-caps") -MaxHeight 1080 -MaxShortEdge 1080 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 | Out-Null
     } catch {
         if ($_.Exception.Message -match "不能同时指定") { $mixedCapsRejected = $true }
     }
@@ -228,7 +228,7 @@ try {
     $metaOutputDir = Join-Path $WorkDirectory "output-meta"
     New-Item -ItemType Directory -Force -Path $metaOutputDir | Out-Null
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath $metaSourceDir -OutputPath $metaOutputDir -Profile movie -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress
+    & $compress -InputPath $metaSourceDir -OutputPath $metaOutputDir -Profile movie -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     if ($global:FFmpegBatchExitCode -ne 0) { throw "色彩/几何测试批次返回非零退出码：$global:FFmpegBatchExitCode" }
     $metaReport = Get-ChildItem -LiteralPath (Join-Path $metaOutputDir "_logs") -Filter "report-*.csv" -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     $metaRows = @(Import-Csv -LiteralPath $metaReport.FullName)
@@ -246,7 +246,7 @@ try {
 
     Write-Host "[10/14] 验证续跑报表与首次编码一致（显示尺寸、分辨率分类、验证等级）……"
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath $metaSourceDir -OutputPath $metaOutputDir -Profile movie -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -VerifyExistingDecode
+    & $compress -InputPath $metaSourceDir -OutputPath $metaOutputDir -Profile movie -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -VerifyExistingDecode -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     if ($global:FFmpegBatchExitCode -ne 0) { throw "续跑一致性批次返回非零退出码：$global:FFmpegBatchExitCode" }
     $metaResumeRows = @(Import-Csv -LiteralPath (Get-ChildItem -LiteralPath (Join-Path $metaOutputDir "_logs") -Filter "report-*.csv" -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName)
     foreach ($firstRow in $metaRows) {
@@ -269,7 +269,7 @@ try {
     }
     $legacyManifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $sarManifestPath -Encoding UTF8
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath (Join-Path $metaSourceDir "fixture-sar-2-1.mp4") -OutputPath $metaOutputDir -Profile movie -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress
+    & $compress -InputPath (Join-Path $metaSourceDir "fixture-sar-2-1.mp4") -OutputPath $metaOutputDir -Profile movie -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     if ($global:FFmpegBatchExitCode -ne 0) { throw "旧清单续跑返回非零退出码：$global:FFmpegBatchExitCode" }
     $legacyResumeRow = @(Import-Csv -LiteralPath (Get-ChildItem -LiteralPath (Join-Path $metaOutputDir "_logs") -Filter "report-*.csv" -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName) | Where-Object { $_.Source -like "*fixture-sar-2-1.mp4" }
     if ($legacyResumeRow.Status -ne "SKIPPED_EXISTS") { throw "旧清单续跑应跳过匹配输出，实际 $($legacyResumeRow.Status)" }
@@ -281,7 +281,7 @@ try {
     $tierOutputDir = Join-Path $WorkDirectory "output-structure-only"
     New-Item -ItemType Directory -Force -Path $tierOutputDir | Out-Null
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath $metaSourceDir -OutputPath $tierOutputDir -Profile movie -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -NoDecodeVerify
+    & $compress -InputPath $metaSourceDir -OutputPath $tierOutputDir -Profile movie -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -NoDecodeVerify -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     if ($global:FFmpegBatchExitCode -ne 0) { throw "-NoDecodeVerify 批次返回非零退出码：$global:FFmpegBatchExitCode" }
     foreach ($tierManifestFile in @(Get-ChildItem -LiteralPath $tierOutputDir -Filter "*.ffmpeg-batch.json" -File)) {
         $tierManifest = Get-Content -LiteralPath $tierManifestFile.FullName -Raw | ConvertFrom-Json
@@ -294,7 +294,7 @@ try {
         throw "仅结构验证批次的汇总口径错误：full=$($tierSummary.fullDecodeVerifiedFileCount) structureOnly=$($tierSummary.structureOnlyFileCount) unverified=$($tierSummary.unverifiedFileCount)"
     }
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath $metaSourceDir -OutputPath $tierOutputDir -Profile movie -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress
+    & $compress -InputPath $metaSourceDir -OutputPath $tierOutputDir -Profile movie -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     if ($global:FFmpegBatchExitCode -ne 0) { throw "仅结构验证输出的续跑返回非零退出码：$global:FFmpegBatchExitCode" }
     $tierResumeRows = @(Import-Csv -LiteralPath (Get-ChildItem -LiteralPath (Join-Path $tierOutputDir "_logs") -Filter "report-*.csv" -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName)
     foreach ($tierRow in $tierResumeRows) {
@@ -314,7 +314,7 @@ try {
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=320x240:rate=2","-t","1","-an","-c:v","libx264","-preset","ultrafast","-crf","35","-pix_fmt","yuv420p",$collisionTemp) "collision full-width"
     Move-Item -LiteralPath $collisionTemp -Destination (Join-Path $collisionSourceDir "demo。mp4") -Force
     foreach ($overwriteMode in @($false,$true)) {
-        $collisionParams = @{ InputPath = $collisionSourceDir; OutputPath = $collisionOutputDir; Profile = "movie"; Preset = "ultrafast"; X265Pools = 2; X265FrameThreads = 1; NoProgress = $true }
+        $collisionParams = @{ InputPath = $collisionSourceDir; OutputPath = $collisionOutputDir; Profile = "movie"; Preset = "ultrafast"; X265Pools = 2; X265FrameThreads = 1; NoProgress = $true; Encoder = "x265"; MinGainPercent = 0; EstimateSampleSeconds = 0 }
         if ($overwriteMode) { $collisionParams["Overwrite"] = $true }
         $collisionRejected = $false
         try { & $compress @collisionParams | Out-Null } catch { if ($_.Exception.Message -match "输出路径冲突") { $collisionRejected = $true } else { throw } }
@@ -337,8 +337,8 @@ try {
     $amfRow = $amfRows[0]
     if ($amfRow.Status -ne "SKIPPED_AMF_10BIT") { throw "10-bit 源在 AMF 下应保护性跳过，实际 $($amfRow.Status)" }
     if ($amfRow.RateControl -ne "CQP") { throw "AMF 行的 RateControl 应为 CQP，实际 $($amfRow.RateControl)" }
-    if ([int]$amfRow.QualityTarget -ne 21 -or [int]$amfRow.CRF -ne 21) { throw "AMF 行应保留 QP 目标 21：QualityTarget=$($amfRow.QualityTarget) CRF=$($amfRow.CRF)" }
-    if ([int]$amfRow.QpI -ne 21 -or [int]$amfRow.QpP -ne 23) { throw "AMF 行 QpI/QpP 应为 21/23，实际 $($amfRow.QpI)/$($amfRow.QpP)" }
+    if ([int]$amfRow.QualityTarget -ne 24 -or [int]$amfRow.CRF -ne 21) { throw "AMF 行应记录独立 QP I=24，同时保留兼容 CRF=21：QualityTarget=$($amfRow.QualityTarget) CRF=$($amfRow.CRF)" }
+    if ([int]$amfRow.QpI -ne 24 -or [int]$amfRow.QpP -ne 26) { throw "AMF 行 QpI/QpP 应为 24/26，实际 $($amfRow.QpI)/$($amfRow.QpP)" }
 
     Write-Host "[14/14] 验证 Profile 定义在主脚本、Benchmark 与 profiles.json 三处一致……"
     & (Join-Path $PSScriptRoot "Test-Profile-Consistency.ps1")

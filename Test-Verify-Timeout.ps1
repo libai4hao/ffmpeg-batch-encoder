@@ -106,7 +106,7 @@ class Program {
     $env:PATH = $shimDir + [IO.Path]::PathSeparator + $savedPath
     $global:FFmpegBatchExitCode = 0
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    & $compress -InputPath $sourceDir -OutputPath $outputDir -NoProgress -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -VerifyTimeoutSeconds 5
+    & $compress -InputPath $sourceDir -OutputPath $outputDir -NoProgress -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -VerifyTimeoutSeconds 5 -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     $watch.Stop()
     $env:PATH = $savedPath
     if ($global:FFmpegBatchExitCode -ne 1) { throw "解码验证超时批次应返回退出码 1，实际 $global:FFmpegBatchExitCode" }

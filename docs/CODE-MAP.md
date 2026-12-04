@@ -1,6 +1,6 @@
-# 代码地图 — ffmpeg-batch-encoder
+﻿# 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.15.2（2026-12-04 评审修复后）**，`Compress-Video.ps1` 共 2079 行、36 个函数。改代码后行号会漂移，定位时以函数名和注释标记为准，不要直接跳行。
+行号基准：**V3.17.0（2026-12-04 GPU/ETA/源目录输出改造）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
@@ -9,14 +9,14 @@
 ## 1. 仓库结构与调用关系
 
 ```
-Compress-Video.ps1        主脚本：一个文件 = 一条流水线（2344 行，唯一有视频编码逻辑的地方）
+Compress-Video.ps1        主脚本：一个文件 = 一条视频流水线（路由、估时、编码、校验、发布）
 Run-NightBatch.ps1        批次编排：读 night-batch.json（或三个 -XxxInput 参数）串行调用主脚本，透传线程/AMF/温控参数
 Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比速度/体积，不改归档产物
 Invoke-Benchmark-Sweep.ps1 基准矩阵：pools × frame-threads（× AMF 档位）按轮次交错调 Benchmark-Profile 子进程，中位数/离散度/相对基线的速度与体积差 + 可选 VMAF
 Search-Logs.ps1           日志查询：读 JSONL 事件与 CSV，按状态/事件名/文件过滤
 Repair-ResumeManifest.ps1 旧清单补写：给 V3.14 及更早清单补 sourceSha256 / lastWriteUtcTicks（支持 -WhatIf，改写前留备份）
 profiles.json             参数参考（CRF/AQ/psy 的说明性副本，运行时以脚本内 $script:Profiles 为准；与两处脚本定义的一致性由 Test-Profile-Consistency.ps1 检查）
-Test-*.ps1                24 个集成/回归测试（视频 10、图片 10、契约 1、跨流水线稳定性 2、清单补写 1），见 §7 与 §10.5
+Test-*.ps1                视频/图片/契约/稳定性/清单迁移等集成与回归测试，见 §7 与 §10.5
 docs/                     方案、代码地图与审查记录（PROJECT-PLAN / CODE-MAP / REVIEW-HISTORY）
 
 [图片流水线 —— 详细地图见 §10]
@@ -48,26 +48,26 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 
 ## 2. `Compress-Video.ps1` 分区表
 
-全文件当前 2344 行、40 个函数。下表**不写行号**：脚本每次改动都会整体移位（V3.14 之后加一个开关就漂了 20 行），用「起始锚点」列的原文去搜比记数字可靠；§3 的步骤号同理。
+下表**不写行号**：脚本每次改动都会整体移位，用「起始锚点」列的原文去搜比记数字可靠；§3 的步骤号同理。
 
 | 区块 | 起始锚点（搜这段原文） | 作用 |
 |---|---|---|
-| `param` | `[CmdletBinding()]` | 全部 CLI 参数，含 `-MaxShortEdge`、`-StallTimeoutSeconds`、`-VerifyTimeoutSeconds`、`-ProbeTimeoutSeconds`、`-ExcludeAmbiguousExtensions`、`-DecoderThreads`/`-FilterThreads`、`-AmfRateControl`/`-AmfVbaq`/`-AmfPreAnalysis`、`-MinGainPercent`、温控七参数（`-ThermalMaxC`/`-ThermalResumeC`/`-ThermalPollSeconds`/`-ThermalMaxWaitMinutes`/`-ThermalProbeCommand`/`-ThermalProbeArguments`/`-ThermalRequireSensor`） |
+| `param` | `[CmdletBinding()]` | 全部 CLI 参数，含 `-MaxShortEdge`、`-StallTimeoutSeconds`、`-VerifyTimeoutSeconds`、`-ProbeTimeoutSeconds`、`-ExcludeAmbiguousExtensions`、`-DecoderThreads`/`-FilterThreads`、`-AmfRateControl`/`-AmfQuality`/`-AmfQpI`/`-AmfQpP`/`-AmfVbaq`/`-AmfPreAnalysis`、`-OutputMode`、`-EstimateSampleSeconds`、`-SkipIfEstimatedGainBelowThreshold`、`-InterlacePolicy`、`-MinGainPercent`、温控七参数（`-ThermalMaxC`/`-ThermalResumeC`/`-ThermalPollSeconds`/`-ThermalMaxWaitMinutes`/`-ThermalProbeCommand`/`-ThermalProbeArguments`/`-ThermalRequireSensor`） |
 | 环境与校验 | `Set-StrictMode -Version Latest` | StrictMode、UTF-8 控制台、ffmpeg/ffprobe 解析、profile 表（live/movie/mmd）、尺寸参数互斥、三段超时阈值校验与温控回差校验（`ThermalResumeC < ThermalMaxC`）、`$script:ProbeTimeoutSeconds` |
 | 路径与运行态 | `function Normalize-FullPath` | `Normalize-FullPath`、`$script:RunId`、CSV 行容器、ETA 状态 |
 | 记账 | `function Write-Log` | `Write-Log`（JSONL 事件）、`Write-SwallowedException`（把 `catch {}` 里的清理失败记成 DEBUG，自身不会抛）、`Save-Report`（CSV，UTF-8 BOM，原子写） |
 | 电源 | `function Enter-KeepAwake` | `Enter-KeepAwake`/`Exit-KeepAwake`：P/Invoke `SetThreadExecutionState(ES_CONTINUOUS\|ES_SYSTEM_REQUIRED)`，批次结束或中断时恢复 |
 | 温控 | `function Find-LhmTemperature` | `Find-LhmTemperature`（LHM `data.json` 树内取 GPU Hot Spot > GPU Core / CPU Tctl）、`Get-ThermalReading`（外部探针 JSON → LHM 两路，读不到返回 `$null`）、`Wait-ThermalHeadroom`（**文件之间**检查；超阈值暂停采样、回落到回差以下继续、等满窗口则停机；`-ThermalRequireSensor` 决定读不到时是否停） |
 | 格式化 | `function Format-Clock` | `Format-Clock`、`Quote-WindowsArgument`（含空格/引号参数的 Windows 规则） |
-| 参数装配 | `function New-FfmpegArgs` | `New-FfmpegArgs`：流映射、音轨/字幕代号策略、色彩标签（transfer 不可表示时丢弃）、线程上限（`-filter_threads` 在滤镜图前、`-threads` 在 `-i` 前）、x265/AMF 参数（cqp 与 qvbr 两档）→ 返回参数表 + `transferTagDropped` + `sourceColorRange`；不调用 ffmpeg |
+| 参数装配 | `function New-FfmpegArgs` | `New-FfmpegArgs`：流映射、音轨/字幕策略、色彩标签、线程上限、AMF balanced/speed/quality + QP I/P、x265 Main/Main10、缩放/去隔行滤镜 → 返回参数表与色彩元数据；不调用 ffmpeg |
 | 续跑判定 | `function Test-ExistingOutput` | `Test-ExistingOutput`：既有输出四态 + 可复用指标（清单里的几何/体积/验证等级），返回 `Status`/`SkipReason`/`Metrics` |
 | 输出校验 | `function Test-OutputMatchesPlan` | `Test-OutputMatchesPlan`：结构比对 + 全解码验证，不符即抛；返回输出探测结果 |
 | 发布 | `function Publish-Output` | `Publish-Output`：发布前复查源未变 → 删旧清单 → `Replace`/`Move` → 返回发布后体积 |
-| 编码执行 | `function Invoke-FfmpegWithProgress` | `Invoke-FfmpegWithProgress`：异步读 `-progress`、看门狗（`Kill($true)` 终止进程树）、ETA、Ctrl+C |
+| 编码执行 | `function Invoke-FfmpegWithProgress` | `Invoke-FfmpegWithProgress`：异步读 `-progress`、看门狗（`Kill($true)` 终止进程树）、编码中 ETA、Ctrl+C；`Invoke-FfmpegSampleEstimate` 在正式编码前用短样本估算速度/输出体积 |
 | 通用进程 | `function Invoke-LoggedNative` | `Invoke-LoggedNative`：`ProcessStartInfo` 捕获双流、`-TimeoutSeconds`、`TimedOut` 标记 |
 | 探测与指纹 | `function Get-Probe` | `Get-Probe`（带探测超时）、`Get-ObjectField`、SHA256、`Get-EncoderParamSignature`、尺寸/字节格式化、AAC 回退码率 |
 | 分辨率几何 | `function Get-ResolutionClass` | `Get-ResolutionClass`、`Get-DisplayGeometry`（旋转/SAR/显示尺寸） |
-| 路径与文件枚举 | `function Convert-Fraction` | `Convert-Fraction`、`Is-UnderPath`、`Get-VideoNameInfo`、`Get-VideoFiles`、相对路径、`Get-OutputTarget`（输出路径唯一真源）、`Assert-NoOutputCollision`（批次级冲突预检）、大小 |
+| 路径与文件枚举 | `function Convert-Fraction` | `Convert-Fraction`、`Is-UnderPath`、`Get-VideoNameInfo`、`Get-VideoFiles`（排除 source 模式下 `.hevc.mp4` 与 partial/sample 临时文件）、相对路径、`Get-OutputTarget`（external/source 输出路径唯一真源）、`Assert-NoOutputCollision`（批次级冲突预检）、大小 |
 | **`Invoke-One`** | `function Invoke-One` | 单文件全流程，见 §3 |
 | 批次主流程 | `$ffmpegVersion = (& $script:FFmpeg -version` | 输出根校验 → `ffmpeg -version` → `batch-start` → 扫描（此时还不持休眠请求）→ **碰撞预检**（`Assert-NoOutputCollision` 调用）→ `try { 取防休眠锁（`Enter-KeepAwake`）→ for 循环（每个文件前 `Wait-ThermalHeadroom`，不通过则 break 并置 `thermalHalted`）→ 分等级汇总 → 写 summary } finally { `Exit-KeepAwake`（唯一恢复点，幂等）→ 未写 summary 时按 `aborted: true` 补写 }` → 退出码（`thermalHalted` 也算 1）→ 返回 `kind="batch-summary"` 结果对象（含 `thermalHalted`/`thermalPauseCount`） |
 
@@ -82,7 +82,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 | 5 | `$textSubtitleCodecs = @(` | 流分类：音频、文本字幕、位图字幕、附件、data；逐类记录丢弃原因 | 仅记录，不中断 |
 | 6 | `$looksHDR = $hasHdrTransfer -or $hasHdrSideData -or $isDolbyVision` | HDR / DV / BT.2020 门禁 | `SKIPPED_HDR` / `SKIPPED_AMBIGUOUS_BT2020` |
 | 7 | `if ($pixelFormat -in @("yuv420p","yuvj420p","nv12")) {` | 位深与像素格式 → Main/Main10/AMF 门禁 | `SKIPPED_UNSUPPORTED_FORMAT` / `SKIPPED_AMF_10BIT` |
-| 8 | `$fieldOrder = [string](Get-ObjectField $v "field_order" "unknown")` | `field_order` 检查 | `SKIPPED_INTERLACED`，unknown 仅告警 |
+| 8 | `$fieldOrder = [string](Get-ObjectField $v "field_order" "unknown")` | `field_order` 检查 | 默认 `-InterlacePolicy auto` 对 ffprobe 明确标记的场序应用 bwdif；`skip` 才返回 `SKIPPED_INTERLACED`，unknown 告警后按逐行路径继续 |
 | 9 | `$outputWidth = $displayWidth` | **分辨率决策**：`-MaxShortEdge` → `-MaxHeight` → 奇偶/SAR 归一；随后 `-SkipExistingHEVC` 判定；按显示尺寸算类别 | `SKIPPED_EXISTING_HEVC` |
 | 10 | `$ffArgs = New-Object System.Collections.Generic.List[string]` | 组装 `ffargs`（`-map` 视频/音频/字幕、metadata/chapters、色彩标签——`transferTagDropped` 时不加 `-color_trc`、x265/AMF 参数、faststart、progress）并编码到 `temp` | 非零退出 → `FAILED`（详见 ffmpeg-*.log） |
 | 11 | `$outProbe = Get-Probe $temp` | 三级校验：结构比对（分辨率/编码/Profile/位深/色彩/range/时长/音轨数/字幕数）→ 全解码（受 `-VerifyTimeoutSeconds` 约束） | `FAILED`，temp 删除或按 `-KeepFailedTemp` 保留 |
@@ -94,13 +94,13 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 
 ### 4.1 清单 `*.mp4.ffmpeg-batch.json`（§3 步 12 的 `$manifest`）
 
-`kitVersion`（固定 `3.8`）、`source`、`sourceBytes`、`sourceLastWriteUtcTicks`、**`sourceSha256`、`fingerprintMode`**、`profile`、`encoder`、`crf`、`preset`、`maxHeight`、`maxShortEdge`、`outputDurationSeconds`、`outputCodec`、`outputProfile`、`outputPixelFormat`、`outputAudioCount`、`outputSubtitleCount`、`x265Pools`、`x265FrameThreads`、`encoderParamHash`、`audioPolicyVersion`、`sourceWidth/Height`、**`sourceSar`、`sourceRotation`、`sourceDisplayWidth/Height`、`sourceResolutionClass`**、`outputWidth/Height`、`bitDepth`、`outputBytes`、`ffmpegVersion`、`completedAt`、**`validationVersion`（=1）、`structureVerified`、`fullDecodeVerified`、`fullDecodeVerifiedAt`、`decodeVerifySkipped`**。
+`kitVersion`（固定 `3.8`）、`source`、`sourceBytes`、`sourceLastWriteUtcTicks`、**`sourceSha256`、`fingerprintMode`**、`profile`、`encoder`、`actualEncoder`、`outputMode`、`interlacePolicy`、`crf`、`preset`、`maxHeight`、`maxShortEdge`、`outputDurationSeconds`、`outputCodec`、`outputProfile`、`outputPixelFormat`、`outputAudioCount`、`outputSubtitleCount`、`x265Pools`、`x265FrameThreads`、`encoderParamHash`、`audioPolicyVersion`、`sourceWidth/Height`、**`sourceSar`、`sourceRotation`、`sourceDisplayWidth/Height`、`sourceResolutionClass`**、`outputWidth/Height`、`bitDepth`、`outputBytes`、`ffmpegVersion`、`completedAt`、**`validationVersion`（=1）、`structureVerified`、`fullDecodeVerified`、`fullDecodeVerifiedAt`、`decodeVerifySkipped`**。
 
 续跑判定读的就是这份文件；新增字段必须给缺省值，否则旧输出会被判 `SKIPPED_STALE_EXISTING`。验证相关的五个键全部是可选的：旧清单缺 `fullDecodeVerified` 时判 `UNKNOWN`，**不得**当成"完整解码通过"。几何五字段缺失时重新探测源文件（§3 步 3 的 `$resumeProbe`），而不是拿 `sourceWidth/Height` 冒充显示尺寸。
 
 ### 4.2 CSV 列（`$script:Rows.Add`）
 
-`CompletedAt`、`Source`、`Output`、`Profile`、`Encoder`、`CRF`、`Preset`、**`RateControl`、`QualityTarget`、`QpI`、`QpP`**、`SourceCodec`、`SourcePixelFormat`、`BitDepth`、`ChromaSubsampling`、`Width/Height`、`DisplayWidth/Height`、`OutputWidth/Height`、`ResolutionClass`、`OutputResolutionClass`、`MaxHeight`、`MaxShortEdge`、`ScaleFilter`、`FPS`、`DurationSeconds`、`AudioTracks`、`TextSubtitleTracks`、`SourceReportedBitrateMbps`、`SourceBitrateBasis`、`SourceBytes`、`OutputBytes`、`SourceMB`、`OutputMB`、`OutputVideoBitrateMbps`、`OutputTotalBitrateMbps`、`ReductionPercent`、`CompressionRatio`、`LargerThanSource`、`FramesEncoded`、`EncodeFPS`、`RealTimeFactor`、`EncodeSeconds`、`TotalElapsedSeconds`、`ProjectedMinutesPerSourceHour`、`Status`、`SkipReason`、`Error`、**`ValidationLevel`、`FingerprintMode`**、`FFmpegLog`。
+`CompletedAt`、`Source`、`Output`、`Profile`、`Encoder`、`RequestedEncoder`、`OutputMode`、`CRF`、`Preset`、**`RateControl`、`QualityTarget`、`QpI`、`QpP`**、`SourceCodec`、`SourcePixelFormat`、`BitDepth`、`ChromaSubsampling`、`Width/Height`、`DisplayWidth/Height`、`OutputWidth/Height`、`ResolutionClass`、`OutputResolutionClass`、`MaxHeight`、`MaxShortEdge`、`ScaleFilter`、`FPS`、`DurationSeconds`、`AudioTracks`、`TextSubtitleTracks`、`SourceReportedBitrateMbps`、`SourceBitrateBasis`、`SourceBytes`、`OutputBytes`、`SourceMB`、`OutputMB`、`OutputVideoBitrateMbps`、`OutputTotalBitrateMbps`、`ReductionPercent`、`CompressionRatio`、`LargerThanSource`、`FramesEncoded`、`EncodeFPS`、`RealTimeFactor`、`EncodeSeconds`、`TotalElapsedSeconds`、`ProjectedMinutesPerSourceHour`、`EstimateSampleSeconds`、`EstimateSampleElapsedSeconds`、`EstimateRealtimeFactor`、`EstimatedEncodeSeconds`、`EstimatedOutputMB`、`EstimatedReductionPercent`、`EstimatedBatchRemainingSeconds`、`EstimatedBatchFinishAt`、`Status`、`SkipReason`、`Error`、**`ValidationLevel`、`FingerprintMode`**、`FFmpegLog`。
 
 `Output` 只在 `SUCCESS` / `SKIPPED_EXISTS` 时填值，其余为空。`ValidationLevel` 只有 `FULL_DECODE` / `STRUCTURE_ONLY` / `UNKNOWN` 三值，`SUCCESS` 行也可以是 `STRUCTURE_ONLY`（`-NoDecodeVerify`），别按 `Status` 推断验证强度。
 
@@ -143,7 +143,7 @@ V3.15 续跑与稳定性追加：`file-skip-content-changed`（`hash` 口径判 
 | `SKIPPED_AMBIGUOUS_BT2020` | `BT2020_PRIMARIES_WITH_UNKNOWN_OR_UNSUPPORTED_TRANSFER` | 步 6 | BT.2020 标签不全 |
 | `SKIPPED_AMF_10BIT` | `AMF_10BIT_PATH_NOT_ENABLED_IN_THIS_KIT` | 步 7 | AMF 不支持 10-bit 路径 |
 | `SKIPPED_UNSUPPORTED_FORMAT` | `UNSUPPORTED_PIXEL_FORMAT_OR_CHROMA` | 步 7 | 4:2:2 / 4:4:4 / 12-bit |
-| `SKIPPED_INTERLACED` | `INTERLACED_SOURCE: field_order=…` | 步 8 | 隔行源 |
+| `SKIPPED_INTERLACED` | `INTERLACED_SOURCE: field_order=…` | 步 8 | 仅 `-InterlacePolicy skip` 时跳过；默认 auto 使用 bwdif |
 | `SKIPPED_EXISTING_HEVC` | `SOURCE_ALREADY_HEVC_NO_SCALE` | 步 9 | V3.9：已是 HEVC 且无需缩放 |
 | `SKIPPED_NOT_MEDIA` | `not-media` | 步 4 | 扩展名像视频但 ffprobe 判定不是媒体；跳过不计失败 |
 | `PLANNED` | `ENCODE_WITH_SCALE` / `ENCODE_AS_IS` | 步 9 之后 | `-Plan` 干跑：只出决策不编码；计入 skipped，不计失败 |
@@ -151,6 +151,8 @@ V3.15 续跑与稳定性追加：`file-skip-content-changed`（`hash` 口径判 
 | `FAILED` | — | 任意步 | 任何异常；`Error` 列给原因 |
 
 行号故意不写：`Invoke-One` 每次改动都会移位，步骤号与 §3 表一一对应，比行号耐用。
+
+V3.17.0 限制：当前版本启用的是 AMF 硬件编码；D3D11VA/AMF 硬件解码与 `vpp_amf` GPU 缩放尚未并入主管线，CPU `scale`/`bwdif` 仍可能参与处理。编码前 ETA 是短片头样本估计，复杂度变化会造成偏差；正式编码进度会动态修正。HDR/Dolby Vision 仍走保护性跳过路径。
 
 退出码：`0` 全成功，`1` 有失败或需处理项（`FAILED` / `SKIPPED_INVALID_EXISTING` / `SKIPPED_STALE_EXISTING` / `SKIPPED_UNTRACKED_EXISTING` 都计入；`ABORTED`、`SKIPPED_NOT_MEDIA` 及其他 `SKIPPED_*` 不计入），`2` 没找到输入视频（`batch-empty`）；路径/参数前置校验是直接抛异常终止，不走退出码。只有 `-ExitWithCode` 才真正 `exit`。正常结束还会 `return` 一个 `kind = "batch-summary"` 的结果对象（`runId`/`filesFound`/`success`/`failed`/`skipped`/`aborted`/`exitCode`/日志路径），`$global:FFmpegBatchExitCode` 仍然照常写，供旧调用方使用。
 
@@ -163,7 +165,10 @@ V3.15 续跑与稳定性追加：`file-skip-content-changed`（`hash` 口径判 
 
 | 参数 | 校验 | 生效点 | 进清单 | 进 CSV/summary |
 |---|---|---|---|---|
-| `-InputPath` / `-OutputPath` | 磁盘根目录必须显式给 `-OutputPath`；输出≠输入、也不能是输入父目录 | 路径解析段 | 否 | summary `input`/`output` |
+| `-InputPath` / `-OutputPath` / `-OutputMode` | `OutputMode=external` 默认保持外部目录；`source` 输出到每个源文件同目录，且不允许同时指定 `-OutputPath` | 路径解析、`Get-OutputTarget`、碰撞预检 | 否 | summary、CSV、事件 |
+| `-Encoder` | 默认 `auto`：支持的 SDR 8-bit 4:2:0 优先 AMF；其他已支持路径按能力回退 x265；显式 `x265`/`amf-hevc` 可固定 | 逐文件编码器路由与 AMF 初始化回退 | 是（编码参数签名） | CSV、summary、batch-start、事件 |
+| `-EstimateSampleSeconds` | 默认 8 秒；0 关闭编码前试样估时 | 正式编码前试编码，并在主编码进度中持续修正 ETA | 否 | CSV 估时字段、`encode-time-estimate` 事件 |
+| `-InterlacePolicy` | `auto` 默认；`skip` 保留旧保护性跳过 | 声明隔行源默认加入 bwdif | 是（处理参数签名） | CSV、事件 |
 | `-Profile` / `-Encoder` / `-CRF` / `-Preset` | 内置表 / ValidateSet / `ValidateRange(0,51)`（0=用 profile 值） | 参数装配段 | 是 | 是 |
 | `-MaxHeight` | `[ValidateSet(0,720,1080,1440,2160)]`（绑定期即拒绝其他值） | 分辨率决策 | 是（`maxHeight`） | 是 |
 | `-MaxShortEdge` | 同上；与 `-MaxHeight` 互斥（互相冲突时抛错） | 分辨率决策 | 是（`maxShortEdge`） | 是 |
@@ -177,12 +182,12 @@ V3.15 续跑与稳定性追加：`file-skip-content-changed`（`hash` 口径判 
 | `-VerifyTimeoutSeconds` | `ValidateRange(0,86400)`，默认 0=关闭 | 既有复核、新输出全解码 | 否 | summary + 事件 |
 | `-VerifyExistingDecode` | switch | 既有输出复核段 | 否 | summary 字段 `verifyExistingDecode` |
 | `-Overwrite` / `-KeepFailedTemp` | switch | 四态判定 / 失败清理；**不绕过输出碰撞预检** | 否 | 否 |
-| `-MinGainPercent` | `ValidateRange(0,100)`，默认 0=关闭（**与图片侧默认 3 不同**） | 成品解码校验之后、`Publish-Output` 之前：`(源-产物)/源` 低于门槛 → `SKIPPED_NOT_SMALLER` 且 `return`（`finally` 删临时文件、落 CSV 行） | 否 | 是（CSV `SkipReason`、summary `lowGainSkipCount`/`minGainPercent`、`batch-start`、事件 `file-skipped-low-gain`） |
+| `-MinGainPercent` | `ValidateRange(0,100)`，默认 5；显式 0 关闭（**与图片侧默认 3 不同**） | 成品解码校验之后、发布之前：实际收益低于门槛（含变大）→ `SKIPPED_NOT_SMALLER`，不发布临时输出 | 否 | 是（CSV、summary、batch-start、`file-skipped-low-gain`） |
 | `-ResumeFingerprint` | `ValidateSet(metadata, hash)`，默认 `hash` | 续跑源指纹口径：`hash` 比对 `sourceSha256`，`metadata` 退回只信大小+mtime | 是（`fingerprintMode`） | 是（CSV `FingerprintMode`、summary `resumeFingerprint`、`batch-start` 事件） |
 | `-Recursive` / `-NoProgress` / `-NoDecodeVerify` | switch | 扫描 / 进度 / 结构校验（`NoDecodeVerify` 决定清单的 `fullDecodeVerified`） | `NoDecodeVerify` 结果进清单 | 是（`ValidationLevel`） |
 | `-ExitWithCode` | switch | 末尾 `exit`；默认只写 `$global:FFmpegBatchExitCode` | 否 | 否 |
 
-`-CRF` 是双语义参数：x265 下就是 CRF；AMF 下是 QP 基准，实际编码参数是 `-rc cqp -qp_i Min(51,CRF) -qp_p Min(51,CRF+2)`。改这里必须同步 CSV 的 `RateControl`/`QpI`/`QpP`，否则报表会重新把 QP 当成 CRF。profile 的 CRF/x265 参数同时存在于主脚本 `$script:Profiles`、`Benchmark-Profile.ps1` 的 `$profiles` 与 `profiles.json`，改一处就要跑 `Test-Profile-Consistency.ps1`。
+`-CRF` 对 x265 是 CRF；AMF CQP 使用独立的 `-AmfQpI`/`-AmfQpP`（默认 24/26），不能将 AMF QP 与 x265 CRF 视为等价质量刻度。AMF `-quality` 由 `-AmfQuality` 控制。profile 的 CRF/x265 参数同时存在于主脚本 `$script:Profiles`、`Benchmark-Profile.ps1` 的 `$profiles` 与 `profiles.json`，改一处就要跑 `Test-Profile-Consistency.ps1`。
 
 ## 7. 测试地图
 
@@ -201,6 +206,7 @@ V3.15 续跑与稳定性追加：`file-skip-content-changed`（`hash` 口径判 
 | `Test-Stability-Bounds.ps1`（V3.15） | 视频空目录不留悬空休眠请求、正常批次 `keep-awake-on/off` 成对；图片空目录后同根批次不 `SKIPPED_LOCKED`、强杀后接管 abandoned 互斥量并记 `mutex-abandoned-adopted`；`-RequireCompleteFile` 放行有效 JPEG/PNG/WebP、拦下截断 JPEG/PNG；两脚本静态无无界 `WaitForExit()` | 改互斥量/休眠/进程等待/完整性门禁 |
 | `Test-Manifest-Migration.ps1`（V3.15.1） | 旧清单补写：`-WhatIf` 不落盘、补写后 hash 续跑真复用（产物 mtime 不变）、二次运行幂等、源变大 / mtime 变化 / 哈希不符全部拒绝且清单逐字节未变、图片侧同流程 | 改补写工具或清单指纹字段 |
 | `Test-ConvertTo-UtcTicks.ps1`（V3.15.1） | 图片续跑时间戳解析单测（AST 抽取 `ConvertTo-UtcTicks`）：`null`→-1、ISO 串、DateTime、整数 ticks、空白串 | 改 `ConvertTo-UtcTicks` |
+| `Test-Video-Source-Output.ps1`（V3.17.0） | 源目录输出、源 SHA-256 不变、sidecar、ETA CSV/JSONL、重跑识别、参数冲突、未登记同名目标防覆盖 | 改输出模式或估时 |
 | `Test-Video-MinGain.ps1`（V3.16.1） | 视频侧收益门槛：关闭时变大仍发布并写 `output-larger-than-source`；门槛 3 时 `SKIPPED_NOT_SMALLER`、0 产物、0 清单、临时文件已清、`file-skipped-low-gain` 带 `gainPercent`/`minGainPercent`、summary `lowGainSkipCount=1`、退出码 0；真省 82% 的源照常发布。20 项断言，用真 FFmpeg，不建桩 | 改门槛判定或发布顺序 |
 | `Test-Thermal-Guard.ps1`（V3.16.2） | 取值规则单测（AST 抽取 `Get-HottestTemperatureField`：两路取最热、只点名一路、字符串数字、缺字段、读 0、空列表）＋真实批次端到端（探针先 95 ℃ 后 45 ℃ → `thermal-pause`/`thermal-resume`、两文件完成、退出码 0；探针不可读 + `-ThermalRequireSensor` → 停机、零行、退出码 1）。17 项断言 | 改 `Get-ThermalReading` / `Wait-ThermalHeadroom` |
 | `Test-RepairManifest-Roundtrip.ps1`（V3.15.1） | 补写工具的日期保真与产物大小缺失边界：`.0000000Z` 字段不被改写、`SKIP_OUTPUT_SIZE_UNKNOWN` 时清单字节不变 | 改 `Repair-ResumeManifest.ps1` |
