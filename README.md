@@ -235,9 +235,11 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 # 默认 8 个 pool threads，适合先跑长任务
 -X265Pools 8 -X265FrameThreads 2
 
-# 如果温度、功耗余量充足，再测 10/12
--X265Pools 10 -X265FrameThreads 2
+# 实测（1080p 录屏，120 秒样段 ×2）：12 比 8 快约 12.6%，16 与 12 相同
+-X265Pools 12 -X265FrameThreads 2
 ```
+
+`-X265FrameThreads 1` 在同样条件下掉到约 40 FPS（比 2 低 25% 以上），`3` 与 `2` 无差别——详细数据见 `Performance-Estimates.md` 第 9 节。默认仍是 8：多这 12% 吞吐的代价是全核长期满载，这台机器有过高负载断电史，要不要换由使用场景决定。
 
 ### 可选：把解码与滤镜也限制住（V3.16.0）
 

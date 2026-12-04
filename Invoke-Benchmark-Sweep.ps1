@@ -58,6 +58,7 @@ param(
     [ValidateSet(0,720,1080,1440,2160)][int]$MaxHeight = 0,
     [ValidateRange(1,5)][int]$Repeat = 1,
     [string]$OutputDirectory = ".\benchmark-sweep",
+    [ValidateRange(0,3600)][int]$CooldownSeconds = 0,
     [string]$FFmpegDirectory = "",
     [switch]$Vmaf,
     [switch]$KeepSamples
@@ -94,10 +95,13 @@ function Get-Median([double[]]$Values) {
 
 # "qvbr+vbaq+pa" -> rate control + the two AMF feature switches.
 function ConvertFrom-AmfTier([string]$Tier) {
-    $parts = @($Tier.ToLowerInvariant().Split("+") | Where-Object { $_ })
+    # pwsh -File hands `-AmfTiers cqp,qvbr` over with the quotes still attached ("cqp"), which silently
+    # matched nothing and ran every tier as cqp — 318 FPS for all three tiers is what exposed it.
+    $clean = $Tier.Trim().Trim('"').Trim("'")
+    $parts = @($clean.ToLowerInvariant().Split("+") | ForEach-Object { $_.Trim().Trim('"').Trim("'") } | Where-Object { $_ })
     $rateControl = if ($parts -contains "qvbr") { "qvbr" } else { "cqp" }
     return [pscustomobject]@{
-        Tier         = $Tier
+        Tier         = $clean
         RateControl  = $rateControl
         Vbaq         = ($parts -contains "vbaq")
         PreAnalysis  = ($parts -contains "pa") -or ($parts -contains "preanalysis")
@@ -206,6 +210,14 @@ try {
             $report = Get-ChildItem -LiteralPath $comboDir -Filter "benchmark-report-*.csv" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
             if ($null -eq $report) { Write-SweepLog "  未生成报告，跳过"; continue }
             foreach ($row in @(Import-Csv -LiteralPath $report.FullName)) {
+                # The tier has to be visible in the row itself; a silently ignored -AmfRateControl turns
+                # three "different" tiers into three identical cqp runs that look like a clean result.
+                if ($null -ne $combo.AmfTier) {
+                    $expectedRateControl = if ($combo.AmfTier.RateControl -eq "qvbr") { "QVBR" } else { "CQP" }
+                    if ([string]$row.RateControl -ne $expectedRateControl) {
+                        Write-SweepLog "  !! 档位未生效：期望 $expectedRateControl，实测 $($row.RateControl)（此行不可用于对比）"
+                    }
+                }
                 $vmafScore = -1
                 if ($Vmaf -and -not [string]::IsNullOrWhiteSpace([string]$row.File) -and (Test-Path -LiteralPath $row.File)) {
                     $vmafScore = Get-Vmaf -Encoded ([string]$row.File) -Reference $InputFile -Seconds $SampleSeconds -Seek $Start
@@ -233,6 +245,13 @@ try {
                     VMAF         = $vmafScore
                     FFmpegLog    = $row.FFmpegLog
                 })
+            }
+            # A matrix run pins every core back to back for tens of minutes; on a machine that has
+            # hard-powered-off under sustained load the idle gap is not politeness, it is the
+            # difference between a finished matrix and a lost one.
+            if ($CooldownSeconds -gt 0 -and ($comboIndex -lt $combinations.Count -or $run -lt $Repeat)) {
+                Write-SweepLog "  冷却 $CooldownSeconds 秒"
+                Start-Sleep -Seconds $CooldownSeconds
             }
         }
     }
