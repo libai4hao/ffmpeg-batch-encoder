@@ -64,6 +64,20 @@ param(
     # decides. Windows of this many seconds at 10%/50%/90% of the file; 0 disables the probe and the
     # historical "assume progressive and warn" behaviour applies. Only runs for undeclared sources.
     [ValidateRange(0,10)][int]$InterlaceProbeSeconds = 2,
+    # V3.24.0 embedded cover (docs/V3.24.0-THUMBNAIL-COVER-PLAN.md). One still frame is written as an
+    # attached_pic stream so Explorer can draw a thumbnail for HEVC without the system decoder. none
+    # keeps the V3.23 behaviour; frame always takes a frame; source only uses the source's own cover
+    # and produces nothing when there is none; auto prefers a usable source cover and falls back to a
+    # frame. Default stays none until commit 4 switches it, so this commit changes no output.
+    [ValidateSet("none","auto","frame","source")][string]$Thumbnail = "none",
+    # Seek position as a percentage of duration. 10% skips the black frame / logo / title card that
+    # the first frame usually is, without landing in the middle of the content.
+    [ValidateRange(0,95)][int]$ThumbnailPercent = 10,
+    # Long-edge limit of the cover (not a width: max(width,height) <= this, aspect preserved, never
+    # upscaled, edges even). 16:9 -> 640x360, 9:16 -> 360x640, 4:3 -> 640x480.
+    [ValidateRange(160,1920)][int]$ThumbnailMaxEdge = 640,
+    # JPEG quality for the cover (2-31, lower is better). 4 is about 38 KB at a 640 long edge.
+    [ValidateRange(2,31)][int]$ThumbnailQuality = 4,
     # Hardware decode via Direct3D11VA. Off by default on purpose: measured on the reference box
     # (i5-13400F + RX 6650 XT) it is SLOWER than software decode for 1080p H.264 (9.5x vs 13.3x) and
     # 4K HEVC 10-bit (7.3x vs 9.9x) because of surface copy/sync overhead. Kept as an opt-in for
@@ -163,6 +177,13 @@ $script:AmbiguousExtensions = @("ts","mts","mpe")
 # write below must go through this variable, otherwise one renamed literal silently turns every
 # archived output into SKIPPED_STALE_EXISTING.
 $script:ManifestSchemaVersion = "3.8"
+# Cover size contract (V3.24.0). The target is what a 640-long-edge q4 JPEG of real footage usually
+# lands on; the hard cap is what still passes as "one frame of picture" rather than a poster. Over
+# target the generator lowers quality, then the long edge; over the cap the cover counts as failed
+# and auto falls back to a frame. Neither number enters encoderParamHash: adding or tuning a cover
+# must never re-encode an already verified output.
+$script:ThumbnailTargetBytes = 60 * 1024
+$script:ThumbnailHardMaxBytes = 512 * 1024
 # ffprobe is the only remaining native call without a watchdog by default: a spun-down USB disk,
 # a dying drive or a disconnected network share blocks the whole batch before the first log line.
 # 120 s is far above any normal local probe while still bounded; 0 restores the wait-forever behavior.
@@ -1440,6 +1461,221 @@ function Get-DisplayGeometry($VideoStream) {
         DisplayAspect = $displayAspect
         ResolutionClass = (Get-ResolutionClass $displayWidth $displayHeight)
     }
+}
+
+
+# ---------------------------------------------------------------- V3.24.0 视频封面
+# 一条封面就是 codec_type=video、disposition.attached_pic=1 的流，所以写入封面之后任何
+# "取第一条视频流"都会取到 mjpeg。下面三个函数是唯一的取流入口：不允许任何模块自己再写
+# Where-Object codec_type -eq "video" | Select-Object -First 1。
+
+function Get-PrimaryVideoStreams($Streams) {
+    # 调用方一律用 @(Get-PrimaryVideoStreams $streams)：单个元素会被 PowerShell 展开。
+    $primary = @()
+    foreach ($stream in @($Streams)) {
+        if ([string](Get-ObjectField $stream "codec_type" "") -ne "video") { continue }
+        if ([int](Get-ObjectField (Get-ObjectField $stream "disposition") "attached_pic" 0) -eq 1) { continue }
+        $primary += $stream
+    }
+    return $primary
+}
+
+
+function Get-PrimaryVideoStream($Streams) {
+    # 取第一条主视频流；没有则返回 $null（源只有一个封面图时就是这种情况）。
+    $primary = @(Get-PrimaryVideoStreams $Streams)
+    if ($primary.Count -eq 0) { return $null }
+    return $primary[0]
+}
+
+
+function Get-CoverStream($Streams) {
+    # 第一条 attached_pic 流。多张封面时取第一条，顺序由容器决定，调用方只当"有/没有"用。
+    foreach ($stream in @($Streams)) {
+        if ([string](Get-ObjectField $stream "codec_type" "") -ne "video") { continue }
+        if ([int](Get-ObjectField (Get-ObjectField $stream "disposition") "attached_pic" 0) -eq 1) { return $stream }
+    }
+    return $null
+}
+
+
+function Get-EvenEdge([double]$Value) {
+    # 偶数边：mjpeg 与多数缩略图消费方对奇数尺寸的色度取样不友好。
+    $rounded = [int][math]::Round($Value, [MidpointRounding]::AwayFromZero)
+    if ($rounded -lt 2) { return 2 }
+    if ($rounded % 2 -ne 0) { return $rounded + 1 }
+    return $rounded
+}
+
+
+function Get-ThumbnailTargetSize($Geometry, [int]$MaxEdge) {
+    # 长边上限，不是宽度上限：竖屏 1080x1920 的正确封面是 360x640，而不是 640x1138。
+    # 不主动放大：源显示尺寸比上限小就保持原样，免得把 320x180 的源糊成 640x360。
+    $displayWidth = [int](Get-ObjectField $Geometry "DisplayWidth" 0)
+    $displayHeight = [int](Get-ObjectField $Geometry "DisplayHeight" 0)
+    $aspect = [double](Get-ObjectField $Geometry "DisplayAspect" 0.0)
+    if ($displayWidth -le 0 -or $displayHeight -le 0) {
+        $displayWidth = [math]::Max(2, [int](Get-ObjectField $Geometry "Width" 16))
+        $displayHeight = [math]::Max(2, [int](Get-ObjectField $Geometry "Height" 9))
+        $aspect = $displayWidth / [double]$displayHeight
+    }
+    if ($aspect -le 0) { $aspect = $displayWidth / [double]$displayHeight }
+    if ($aspect -ge 1.0) {
+        $width = [math]::Min([double]$MaxEdge, [double]$displayWidth)
+        $height = $width / $aspect
+    } else {
+        $height = [math]::Min([double]$MaxEdge, [double]$displayHeight)
+        $width = $height * $aspect
+    }
+    return [pscustomobject]@{
+        Width = (Get-EvenEdge $width)
+        Height = (Get-EvenEdge $height)
+        Aspect = [double]$aspect
+    }
+}
+
+
+function Get-CoverSeekSeconds([double]$Duration, [int]$Percent) {
+    # 0% 与 95% 都允许，但总时长未知（探测失败/容器无时长）时只能取首帧。
+    if ($Duration -le 0) { return 0.0 }
+    $clamped = [math]::Max(0, [math]::Min(95, $Percent))
+    return [math]::Round($Duration * ($clamped / 100.0), 3)
+}
+
+
+function Test-CoverHdrSource($VideoStream) {
+    # PQ / HLG 直接出图是一张灰片：必须先线性化，再 tonemap 回 bt709。
+    $transfer = [string](Get-ObjectField $VideoStream "color_transfer" "")
+    return ($transfer -eq "smpte2084" -or $transfer -eq "arib-std-b67")
+}
+
+
+function Get-ThumbnailParamSignature([string]$Mode, [int]$Percent, [int]$MaxEdge, [int]$Quality) {
+    # 只描述封面本身的参数，只进 thumbnailParamHash，绝不进 encoderParamHash：复用判定对
+    # encoderParamHash 是等值比较，把封面参数并进去等于让所有旧清单失效、整库重压。
+    if ($Mode -eq "none") { return "none" }
+    $parts = @($Mode)
+    # source 模式不看取帧位置，把它写进指纹只会让"改了一个没用的参数"冒出新指纹。
+    if ($Mode -in @("auto","frame")) { $parts += "percent=$Percent" }
+    $parts += "maxEdge=$MaxEdge"
+    $parts += "q=$Quality"
+    return ($parts -join "|")
+}
+
+
+function Export-SourceCover($Path, $CoverStream, [string]$OutJpg, [int]$MaxEdge, [int]$Quality, [string]$LogPath = "") {
+    # 源封面不一定是 JPEG：MP4 里 PNG 也能当 attached_pic，而 -c copy 只搬码流、不会转码。
+    # 所以统一出口格式：能直通就直通（mjpeg + SAR 1:1 + 无旋转 + 未超长边），否则解码重编 mjpeg。
+    # 失败返回 $null，由调用方决定回退（auto 取帧）还是跳过（source 不生成）。
+    if ($null -eq $CoverStream) { return $null }
+    # 全局流索引，不是视频序号：音轨排在前面时 0:v:1 会指到别的流上。
+    $streamIndex = [int](Get-ObjectField $CoverStream "index" -1)
+    if ($streamIndex -lt 0) { return $null }
+    $geometry = Get-DisplayGeometry $CoverStream
+    $codec = [string](Get-ObjectField $CoverStream "codec_name" "")
+    $longEdge = [math]::Max($geometry.Width, $geometry.Height)
+    $rotationFlat = [math]::Abs([double]$geometry.Rotation) -lt 1
+    $sarFlat = [math]::Abs([double]$geometry.Sar - 1.0) -lt 0.001
+    $canCopy = ($codec -eq "mjpeg") -and ($longEdge -gt 0) -and ($longEdge -le $MaxEdge) -and $rotationFlat -and $sarFlat
+    if ($canCopy) {
+        $arguments = @("-hide_banner","-nostdin","-y","-v","error","-i",$Path,"-map",("0:{0}" -f $streamIndex),"-c","copy",$OutJpg)
+    } else {
+        $target = Get-ThumbnailTargetSize $geometry $MaxEdge
+        $arguments = @(
+            "-hide_banner","-nostdin","-y","-v","error",
+            "-i",$Path,
+            "-map",("0:{0}" -f $streamIndex),
+            "-frames:v","1",
+            "-vf",("scale={0}:{1}:flags=lanczos,setsar=1" -f $target.Width, $target.Height),
+            "-c:v","mjpeg",
+            "-q:v",[string]$Quality,
+            $OutJpg
+        )
+    }
+    $timeout = if ($script:ProbeTimeoutSeconds -gt 0) { $script:ProbeTimeoutSeconds } else { 120 }
+    $result = Invoke-LoggedNative $script:FFmpeg $arguments $LogPath -TimeoutSeconds $timeout
+    if ($result.TimedOut -or $result.ExitCode -ne 0) { return $null }
+    if (-not (Test-Path -LiteralPath $OutJpg -PathType Leaf)) { return $null }
+    $bytes = (Get-Item -LiteralPath $OutJpg).Length
+    if ($bytes -le 0) { return $null }
+    return [pscustomobject]@{
+        Path = $OutJpg
+        Bytes = [long]$bytes
+        SourceCodec = $codec
+        Normalized = (-not $canCopy)
+    }
+}
+
+
+function New-ThumbnailImage([string]$Path, [double]$Duration, [int]$Percent, [string]$OutJpg, [int]$MaxEdge, [int]$Quality, $VideoStream, [int]$VideoOrdinal = 0, [string]$LogPath = "") {
+    # -ss 在 -i 之前：只解到目标点，不用扫全片。$VideoOrdinal 是"第几条视频流"，不是全局 index；
+    # 编码前源里还没有封面，主视频恒为 0，保留参数是为了让调用方永远只交出一种序号。
+    $geometry = Get-DisplayGeometry $VideoStream
+    $target = Get-ThumbnailTargetSize $geometry $MaxEdge
+    $seek = Get-CoverSeekSeconds $Duration $Percent
+    $seekText = $seek.ToString("0.###", [Globalization.CultureInfo]::InvariantCulture)
+    $filters = @()
+    if (Test-CoverHdrSource $VideoStream) {
+        $filters += "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+    }
+    $filters += ("scale={0}:{1}:flags=lanczos" -f $target.Width, $target.Height)
+    $filters += "setsar=1"
+    $arguments = @(
+        "-hide_banner","-nostdin","-y","-v","error",
+        "-ss",$seekText,
+        "-i",$Path,
+        "-map",("0:v:{0}" -f $VideoOrdinal),
+        "-frames:v","1",
+        "-vf",($filters -join ","),
+        "-c:v","mjpeg",
+        "-q:v",[string]$Quality,
+        $OutJpg
+    )
+    $timeout = if ($script:ProbeTimeoutSeconds -gt 0) { $script:ProbeTimeoutSeconds } else { 120 }
+    $result = Invoke-LoggedNative $script:FFmpeg $arguments $LogPath -TimeoutSeconds $timeout
+    if ($result.TimedOut -or $result.ExitCode -ne 0) { return $null }
+    if (-not (Test-Path -LiteralPath $OutJpg -PathType Leaf)) { return $null }
+    $bytes = (Get-Item -LiteralPath $OutJpg).Length
+    if ($bytes -le 0) { return $null }
+    return [pscustomobject]@{
+        Path = $OutJpg
+        Bytes = [long]$bytes
+        Width = $target.Width
+        Height = $target.Height
+        SeekSeconds = $seek
+    }
+}
+
+
+function Test-ThumbnailImage([string]$Path, [int]$MaxEdge, [string]$LogPath = "", [double]$ExpectedAspect = 0.0, [bool]$RequireAspectMatch = $false) {
+    # 只看"文件存在、大小、尺寸"不够：主视频验证通过而封面是坏图，正是这条路最容易漏的失败，
+    # 所以这里必须真解码一帧。宽高比只对 frame 来源有意义 —— 源封面可能是方图海报。
+    $failed = {
+        param([string]$Reason)
+        [pscustomobject]@{ Ok = $false; Reason = $Reason; Width = 0; Height = 0; Bytes = 0; Codec = "" }
+    }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return (& $failed "MISSING") }
+    $bytes = (Get-Item -LiteralPath $Path).Length
+    if ($bytes -le 0) { return (& $failed "EMPTY") }
+    if ($bytes -gt $script:ThumbnailHardMaxBytes) { return (& $failed "TOO_LARGE") }
+    $probe = $null
+    try { $probe = Get-Probe $Path } catch { return (& $failed "UNREADABLE") }
+    $stream = @(Get-ObjectField $probe "streams" @()) | Select-Object -First 1
+    if ($null -eq $stream) { return (& $failed "NO_STREAM") }
+    $codec = [string](Get-ObjectField $stream "codec_name" "")
+    if ($codec -ne "mjpeg") { return (& $failed ("CODEC_" + $codec)) }
+    $width = [int](Get-ObjectField $stream "width" 0)
+    $height = [int](Get-ObjectField $stream "height" 0)
+    if ($width -le 0 -or $height -le 0) { return (& $failed "NO_DIMENSIONS") }
+    if ([math]::Max($width, $height) -gt ($MaxEdge + 2)) { return (& $failed "EDGE_TOO_LONG") }
+    if ($RequireAspectMatch -and $ExpectedAspect -gt 0) {
+        $actualAspect = $width / [double]$height
+        if ([math]::Abs($actualAspect - $ExpectedAspect) / $ExpectedAspect -gt 0.02) { return (& $failed "ASPECT_MISMATCH") }
+    }
+    $timeout = if ($script:ProbeTimeoutSeconds -gt 0) { $script:ProbeTimeoutSeconds } else { 120 }
+    $decode = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$Path,"-frames:v","1","-f","null","NUL") $LogPath -TimeoutSeconds $timeout
+    if ($decode.TimedOut -or $decode.ExitCode -ne 0) { return (& $failed "DECODE_FAILED") }
+    return [pscustomobject]@{ Ok = $true; Reason = "OK"; Width = $width; Height = $height; Bytes = [long]$bytes; Codec = $codec }
 }
 
 
