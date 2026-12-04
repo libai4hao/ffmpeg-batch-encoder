@@ -167,7 +167,7 @@ V3.20.0 现状：默认仍是 AMF 硬件编码 + CPU 解码/`scale`/`bwdif`；`-
 - `ValidationLevel`（`FULL_DECODE` / `STRUCTURE_ONLY` / `UNKNOWN`）与 `Status` 是两条轴：`SUCCESS`、`SKIPPED_EXISTS` 都可能是 `STRUCTURE_ONLY`（用了 `-NoDecodeVerify`）或 `UNKNOWN`（旧清单）。判定归档质量要看这条轴，不要只看 `Status`。
 - 输出碰撞不是某个文件的状态，而是**整批不进循环**：`Assert-NoOutputCollision` 抛异常后，每个冲突源文件各写一条 `output-path-collision`，报告与汇总都不产生，退出码非 0。
 
-音频引擎（`Compress-Audio.ps1`，V3.23.0）使用独立状态枚举，不与上表混用：`PLANNED`（探测通过、预设路由出目标格式，只出计划行不出产物）、`SKIPPED_ALREADY_OPTIMAL`（archive 遇裸 `.flac`，或 preserve 预设——只探测不产出）、`SKIPPED_ALREADY_LOSSY`（有损源，绝无有损→有损）、`SKIPPED_UNSUPPORTED`（DSD 或 ffprobe 读不了，Reason 列带原因）、`FAILED`（探测异常）；`COMPLETED` 与 `SKIPPED_LOW_GAIN` 预留给编码与发布阶段。
+音频引擎（`Compress-Audio.ps1`，V3.23.0）使用独立状态枚举，不与上表混用：`PLANNED`（`-WhatIf` 计划模式，只出计划行不出产物）、`COMPLETED`（编码→验证→门槛→原子发布→sidecar 完成）、`SKIPPED_ALREADY_OPTIMAL`（archive 遇裸 `.flac`，或 preserve 预设——只探测不产出）、`SKIPPED_ALREADY_LOSSY`（有损源，绝无有损→有损）、`SKIPPED_UNSUPPORTED`（DSD 或 ffprobe 读不了，Reason 列带原因）、`SKIPPED_LOW_GAIN`（仅 archive：收益低于 `-AudioMinGainPercent` 或输出变大 `LargerThanSource=True`，不发布）、`SKIPPED_EXISTS`（sidecar 匹配复用）、`SKIPPED_UNTRACKED_EXISTING`（有产物无 sidecar，不覆盖，需 `-Overwrite`）、`SKIPPED_STALE_EXISTING`（sidecar 不匹配，需 `-Overwrite`）、`FAILED`（探测异常或编码失败，如多音频轨无法归档 FLAC 单轨容器）。编码参数：FLAC `-compression_level 8`、AAC `-b:a 192k`、Opus `-b:a 96k`；无损验证 framemd5 逐流比对，有损验证解码无错（`validationLevel=FULL_DECODE`）。
 
 ## 6. 参数落点
 
@@ -364,6 +364,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | `Test-Manifest-Migration.ps1` | 旧清单指纹补写工具的安全边界（只补同源条目、拒绝时零改动、补写后真复用） | 已交付（23 项，2026-12-03 全绿） |
 | `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流 + policy 参数随作业下发（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（29 项，当前 28 PASS / 1 WARN） |
 | `Test-Audio-Routing.ps1` | 音频引擎探测与预设路由：参数块 AST（`-OutputMode`/`-Preset` ValidateSet 与默认值）、WAV→`PLANNED`/flac、有损 MP3→`SKIPPED_ALREADY_LOSSY`、裸 FLAC→`SKIPPED_ALREADY_OPTIMAL`、损坏文件→`SKIPPED_UNSUPPORTED` 且 Reason 带原因、attached_pic 封面 MP3 不算视频流、MKA 双 FLAC 轨→`PLANNED` 且 `AudioTracks=2`、本工具产物（`.archive.flac` 等）不进候选、`portable-aac`/`compact-opus`/`preserve` 路由、external 缺 `-OutputPath` 与 source+`-OutputPath` 同传均拒绝 | 已交付（15 项，2026-12-05 全绿） |
+| `Test-Audio-Encode.ps1` | 音频引擎编码/验证/发布：external archive 镜像产物 + CSV 行 `COMPLETED`/`OutputBytes`/`GainPercent`、sidecar 字段齐全、测试侧独立 framemd5 一致、CSV/JSONL/summary 三件套；重跑 `SKIPPED_EXISTS`、删 sidecar `SKIPPED_UNTRACKED_EXISTING` 不覆盖 exit=1；source 模式；`-AudioMinGainPercent 99` 与白噪声变大→`SKIPPED_LOW_GAIN`/`LargerThanSource=True` 零产物；1MHz WAV 失败→`FAILED` 只清本 RunId partial；`portable-aac` 发布；MKA 封面保留 attached_pic | 已交付（15 项，2026-12-05 全绿） |
 
 ### 10.6 实现顺序与红线
 

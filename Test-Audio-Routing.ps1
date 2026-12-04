@@ -8,7 +8,7 @@
     FLAC + archive → SKIPPED_ALREADY_OPTIMAL；portable-aac / compact-opus 显式转码；
     preserve 只探测不产出；损坏文件 → SKIPPED_UNSUPPORTED；attached_pic 不算视频流；
     多音轨全部纳入计划；本工具产物（.archive.flac 等）不进候选。
-    Task 3 只交付计划输出：可编码文件状态为 PLANNED，不产出任何输出文件。
+    Task 4 起引擎默认真编码，本测试统一加 -WhatIf 走计划模式：可编码文件状态为 PLANNED，不产出任何输出文件。
 #>
 [CmdletBinding()]
 param(
@@ -57,6 +57,8 @@ function Invoke-Engine {
     if ($Preset) { $args.Add('-Preset'); $args.Add($Preset) }
     if ($OutputMode) { $args.Add('-OutputMode'); $args.Add($OutputMode) }
     if ($LogDir) { $args.Add('-LogDir'); $args.Add($LogDir) }
+    # Task 4 起引擎默认真编码；路由断言针对计划态，统一走 -WhatIf 计划模式
+    $args.Add('-WhatIf')
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $script:pwsh
     foreach ($a in $args) { $psi.ArgumentList.Add($a) }

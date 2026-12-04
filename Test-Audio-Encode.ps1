@@ -1,0 +1,351 @@
+﻿#Requires -Version 7.0
+<#
+.SYNOPSIS
+    Test-Audio-Encode.ps1 — V3.23.0 音频引擎编码/验证/发布测试（Task 4）。
+.DESCRIPTION
+    用 ffmpeg 生成小素材，断言 Compress-Audio.ps1 的编码管线（技术方案 §9.2/§9.3/§10.2）：
+    archive 真编码 + framemd5 无损验证 + <base>.archive.flac 发布 + sidecar；
+    external 镜像目录结构与 source 源文件旁输出；重跑复用（EXISTS）与无 sidecar 不覆盖
+    （UNTRACKED_EXISTING）；收益门槛 SKIPPED_LOW_GAIN 与 LargerThanSource 不发布；
+    编码失败清理本 RunId partial 且不动他人 partial；有损预设照常发布；
+    attached_pic 封面尽力保留到 FLAC。
+#>
+[CmdletBinding()]
+param(
+    [string]$WorkDirectory = (Join-Path $env:TEMP ("ffmpeg-batch-audio-encode-" + (Get-Date -Format "yyyyMMdd-HHmmss-fff"))),
+    [switch]$KeepArtifacts
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$results = [System.Collections.Generic.List[object]]::new()
+function Add-Result {
+    param([string]$Area, [string]$Check, [string]$Expected, [string]$Actual, [string]$Verdict)
+    $script:results.Add([pscustomobject]@{
+        Area = $Area; Check = $Check; Expected = $Expected; Actual = $Actual; Verdict = $Verdict
+    })
+    Write-Host ("  [{0}] {1} :: {2}（期望『{3}』实际『{4}』）" -f $Verdict, $Area, $Check, $Expected, $Actual)
+}
+
+function Test-Case {
+    param([string]$Name, [scriptblock]$Body)
+    Write-Host ("== 用例：{0}" -f $Name)
+    try {
+        & $Body
+    } catch {
+        Add-Result -Area $Name -Check '用例执行' -Expected '无异常' -Actual $_.Exception.Message -Verdict 'FAIL'
+    }
+}
+
+$ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
+$ffprobe = (Get-Command ffprobe -ErrorAction Stop).Source
+$engine = Join-Path $PSScriptRoot 'Compress-Audio.ps1'
+$pwsh = (Get-Command pwsh -ErrorAction Stop).Source
+
+New-Item -ItemType Directory -Path $WorkDirectory -Force | Out-Null
+$WorkDirectory = (Resolve-Path -LiteralPath $WorkDirectory).Path
+
+function Invoke-Engine {
+    param([string]$InputPath, [string]$OutputPath, [string]$Preset, [string]$OutputMode,
+          [string]$LogDir, [double]$AudioMinGainPercent = -1, [switch]$Overwrite)
+    $args = [System.Collections.Generic.List[string]]::new()
+    $args.Add('-NoLogo'); $args.Add('-NoProfile'); $args.Add('-NonInteractive')
+    $args.Add('-ExecutionPolicy'); $args.Add('Bypass')
+    $args.Add('-File'); $args.Add($script:engine)
+    $args.Add('-InputPath'); $args.Add($InputPath)
+    if ($OutputPath) { $args.Add('-OutputPath'); $args.Add($OutputPath) }
+    if ($Preset) { $args.Add('-Preset'); $args.Add($Preset) }
+    if ($OutputMode) { $args.Add('-OutputMode'); $args.Add($OutputMode) }
+    if ($LogDir) { $args.Add('-LogDir'); $args.Add($LogDir) }
+    if ($AudioMinGainPercent -ge 0) { $args.Add('-AudioMinGainPercent'); $args.Add("$AudioMinGainPercent") }
+    if ($Overwrite) { $args.Add('-Overwrite') }
+    $args.Add('-ExitWithCode')
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $script:pwsh
+    foreach ($a in $args) { $psi.ArgumentList.Add($a) }
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $stdout = $p.StandardOutput.ReadToEnd()
+    $stderr = $p.StandardError.ReadToEnd()
+    $p.WaitForExit()
+    return @{ ExitCode = $p.ExitCode; Stdout = $stdout; Stderr = $stderr }
+}
+
+function Get-ReportRows {
+    param([string]$LogRoot)
+    $latest = Get-ChildItem -LiteralPath $LogRoot -Filter 'report-audio-*.csv' -File |
+        Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+    if (-not $latest) { throw "找不到 report-audio-*.csv（目录：$LogRoot）" }
+    return @(Import-Csv -LiteralPath $latest.FullName)
+}
+
+function Get-RowByFile {
+    param([object[]]$Rows, [string]$Name)
+    return @($Rows | Where-Object { $_.File -eq $Name } | Select-Object -First 1)
+}
+
+function Get-FileSha256 {
+    param([string]$Path)
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+}
+
+function Get-AudioMd5 {
+    param([string]$Path)
+    # framemd5 逐流摘要：无损验证的测试侧独立口径（技术方案 §9.3）
+    $text = (& $script:ffmpeg -hide_banner -nostdin -v error -i $Path -map 0:a -f framemd5 - 2>$null) -join "`n"
+    if ($LASTEXITCODE -ne 0) { throw "framemd5 失败：$Path" }
+    return ([regex]::Matches($text, '[0-9a-f]{32}') | ForEach-Object { $_.Value }) -join ','
+}
+
+Test-Case '前置：引擎存在' {
+    if (Test-Path -LiteralPath $engine) {
+        Add-Result -Area '前置' -Check 'Compress-Audio.ps1 存在' -Expected '存在' -Actual '存在' -Verdict 'PASS'
+    } else {
+        Add-Result -Area '前置' -Check 'Compress-Audio.ps1 存在' -Expected '存在' -Actual '不存在' -Verdict 'FAIL'
+    }
+}
+
+# ---- 素材生成 ----
+# 可压缩 WAV（正弦）：FLAC 收益显著
+$inA = Join-Path $WorkDirectory 'inA'
+New-Item -ItemType Directory -Path (Join-Path $inA 'music') -Force | Out-Null
+$sineWav = Join-Path $inA 'music\sine.wav'
+& $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i 'sine=frequency=440:duration=2:sample_rate=44100' -c:a pcm_s16le $sineWav 2>$null
+if ($LASTEXITCODE -ne 0) { throw '生成 sine.wav 失败' }
+
+# 白噪声 WAV：FLAC 必变大（LargerThanSource 素材）
+$inD = Join-Path $WorkDirectory 'inD'
+New-Item -ItemType Directory -Path $inD -Force | Out-Null
+$noiseWav = Join-Path $inD 'noise.wav'
+& $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i 'anoisesrc=color=white:duration=2:sample_rate=44100:amplitude=0.99' -c:a pcm_s16le $noiseWav 2>$null
+if ($LASTEXITCODE -ne 0) { throw '生成 noise.wav 失败' }
+
+# 1MHz 采样率 WAV：ffprobe 可读、FLAC 编码必败（失败清理素材）
+$inE = Join-Path $WorkDirectory 'inE'
+New-Item -ItemType Directory -Path $inE -Force | Out-Null
+$hiWav = Join-Path $inE 'hi1m.wav'
+& $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i 'sine=frequency=440:duration=1:sample_rate=1000000' -c:a pcm_s16le $hiWav 2>$null
+if ($LASTEXITCODE -ne 0) { throw '生成 hi1m.wav 失败' }
+
+# 带封面（Matroska attachment，ffprobe 报 attached_pic=1）的 PCM 音轨 MKA：
+# 封面尽力保留素材（PCM 源保证收益过门槛；普通映射的 mjpeg 视频流不带 attached_pic，不算封面）
+$inG = Join-Path $WorkDirectory 'inG'
+New-Item -ItemType Directory -Path $inG -Force | Out-Null
+$coverJpg = Join-Path $WorkDirectory 'cover.jpg'
+& $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i 'testsrc=size=64x64:rate=1:duration=1' -frames:v 1 $coverJpg 2>$null
+if ($LASTEXITCODE -ne 0) { throw '生成封面失败' }
+$coverMka = Join-Path $inG 'cover.mka'
+& $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i 'sine=frequency=440:duration=2:sample_rate=44100' `
+    -attach $coverJpg -metadata:s:t mimetype=image/jpeg -c:a pcm_s16le $coverMka 2>$null
+if ($LASTEXITCODE -ne 0) { throw '生成 cover.mka 失败' }
+
+# source 模式素材（独立输入根）
+$inB = Join-Path $WorkDirectory 'inB'
+New-Item -ItemType Directory -Path $inB -Force | Out-Null
+Copy-Item $sineWav (Join-Path $inB 'sine.wav')
+
+# 有损预设素材（独立输入根）
+$inF = Join-Path $WorkDirectory 'inF'
+New-Item -ItemType Directory -Path $inF -Force | Out-Null
+Copy-Item $sineWav (Join-Path $inF 'sine.wav')
+
+# ---- Run A：external archive 编码 + 验证 + 发布 ----
+$outA = Join-Path $WorkDirectory 'outA'
+$logA = Join-Path $WorkDirectory 'logA'
+$destA = Join-Path $outA 'music\sine.archive.flac'
+$sidecarA = "$destA.audio-batch.json"
+$shaA = Get-FileSha256 $sineWav
+Test-Case 'Run A：archive 编码发布（external 镜像目录）' {
+    $r = Invoke-Engine -InputPath $inA -OutputPath $outA -Preset 'archive' -LogDir $logA
+    if ($r.ExitCode -ne 0) {
+        Add-Result -Area 'Run A' -Check '引擎退出码' -Expected '0' -Actual "$($r.ExitCode)：$($r.Stderr)" -Verdict 'FAIL'
+        return
+    }
+    Add-Result -Area 'Run A' -Check '引擎退出码' -Expected '0' -Actual '0' -Verdict 'PASS'
+
+    $exists = Test-Path -LiteralPath $destA
+    Add-Result -Area 'Run A' -Check '镜像目录产物 <base>.archive.flac' -Expected '存在' `
+        -Actual ("$(if ($exists) { '存在' } else { '缺失' })：$destA") -Verdict ($(if ($exists) { 'PASS' } else { 'FAIL' }))
+
+    $rows = Get-ReportRows -LogRoot $logA
+    $row = Get-RowByFile $rows 'sine.wav'
+    $rowOk = $row -and $row.Status -eq 'COMPLETED' -and [long]$row.OutputBytes -gt 0 -and [double]$row.GainPercent -gt 0
+    Add-Result -Area 'Run A' -Check '行状态 COMPLETED + OutputBytes/GainPercent' -Expected 'COMPLETED 且 >0' `
+        -Actual ("$(if ($row) { $row.Status + ' out=' + $row.OutputBytes + ' gain=' + $row.GainPercent } else { '无行' })") `
+        -Verdict ($(if ($rowOk) { 'PASS' } else { 'FAIL' }))
+
+    $sidecarOk = $false; $sidecarDetail = '缺失'
+    if (Test-Path -LiteralPath $sidecarA) {
+        $sc = Get-Content -LiteralPath $sidecarA -Raw | ConvertFrom-Json
+        $missing = @(
+            'outputMode', 'preset', 'runId', 'codec', 'sampleRate', 'channels', 'bitDepth', 'validationLevel',
+            'source.fullPath', 'source.sha256', 'output.fileName', 'output.length'
+        ) | Where-Object {
+            $parts = $_.Split('.')
+            $v = $sc
+            foreach ($p in $parts) { $v = $v.$p }
+            $null -eq $v -or '' -eq "$v"
+        }
+        $sidecarOk = (@($missing).Count -eq 0) -and $sc.outputMode -eq 'external' -and $sc.validationLevel -eq 'FULL_DECODE' -and $sc.source.sha256 -eq $script:shaA
+        $sidecarDetail = "缺字段：$(@($missing) -join ',')"
+    }
+    Add-Result -Area 'Run A' -Check 'sidecar 字段齐全（outputMode/source/output/runId/…）' -Expected '齐全且 external/FULL_DECODE' `
+        -Actual $sidecarDetail -Verdict ($(if ($sidecarOk) { 'PASS' } else { 'FAIL' }))
+
+    $md5Ok = $false; $md5Detail = '产物缺失'
+    if ($exists) {
+        $srcMd5 = Get-AudioMd5 $script:sineWav
+        $outMd5 = Get-AudioMd5 $script:destA
+        $md5Ok = ($srcMd5 -eq $outMd5) -and ($srcMd5.Length -gt 0)
+        $md5Detail = "$(if ($md5Ok) { '逐流一致' } else { '不一致' })"
+    }
+    Add-Result -Area 'Run A' -Check '测试侧独立 framemd5 源/输出一致' -Expected '逐流一致' -Actual $md5Detail `
+        -Verdict ($(if ($md5Ok) { 'PASS' } else { 'FAIL' }))
+
+    $csvOk = [bool](Get-ChildItem -LiteralPath $logA -Filter 'report-audio-*.csv' -File -ErrorAction SilentlyContinue)
+    $jsonlOk = [bool](Get-ChildItem -LiteralPath $logA -Filter 'events-audio-*.jsonl' -File -ErrorAction SilentlyContinue)
+    $summaryOk = [bool](Get-ChildItem -LiteralPath $logA -Filter 'summary-audio-*.json' -File -ErrorAction SilentlyContinue)
+    Add-Result -Area 'Run A' -Check 'CSV/JSONL/summary 三件套生成' -Expected '全部存在' `
+        -Actual "csv=$csvOk jsonl=$jsonlOk summary=$summaryOk" `
+        -Verdict ($(if ($csvOk -and $jsonlOk -and $summaryOk) { 'PASS' } else { 'FAIL' }))
+}
+
+Test-Case 'Run A2：原样重跑 → sidecar 匹配复用' {
+    $script:bytesA1 = (Get-Item -LiteralPath $destA).Length
+    $r = Invoke-Engine -InputPath $inA -OutputPath $outA -Preset 'archive' -LogDir $logA
+    $row = $null
+    if ($r.ExitCode -eq 0) { $row = Get-RowByFile (Get-ReportRows -LogRoot $logA) 'sine.wav' }
+    $bytesA2 = (Get-Item -LiteralPath $destA).Length
+    $ok = $r.ExitCode -eq 0 -and $row -and $row.Status -eq 'SKIPPED_EXISTS' -and $bytesA2 -eq $script:bytesA1
+    Add-Result -Area 'Run A2' -Check '重跑复用且产物字节不变' -Expected 'exit=0 SKIPPED_EXISTS 字节不变' `
+        -Actual ("$(if ($row) { $row.Status } else { 'exit=' + $r.ExitCode }) bytes=$bytesA2") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
+Test-Case 'Run A3：删 sidecar 重跑 → 不覆盖无主产物' {
+    Remove-Item -LiteralPath $sidecarA -Force
+    $r = Invoke-Engine -InputPath $inA -OutputPath $outA -Preset 'archive' -LogDir $logA
+    $row = $null
+    if ($r.ExitCode -ne 0) { $row = Get-RowByFile (Get-ReportRows -LogRoot $logA) 'sine.wav' }
+    $bytesA3 = (Get-Item -LiteralPath $destA).Length
+    $ok = $r.ExitCode -ne 0 -and $row -and $row.Status -eq 'SKIPPED_UNTRACKED_EXISTING' -and $bytesA3 -eq $script:bytesA1
+    Add-Result -Area 'Run A3' -Check '无 sidecar 产物不覆盖且 exit=1' -Expected 'SKIPPED_UNTRACKED_EXISTING 字节不变 exit=1' `
+        -Actual ("$(if ($row) { $row.Status } else { 'exit=' + $r.ExitCode }) bytes=$bytesA3 exit=$($r.ExitCode)") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
+# ---- Run B：source 模式输出到源文件旁 ----
+Test-Case 'Run B：source 模式 <base>.archive.flac 落源目录' {
+    $r = Invoke-Engine -InputPath (Join-Path $inB 'sine.wav') -OutputMode 'source' -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logB')
+    $dest = Join-Path $inB 'sine.archive.flac'
+    $row = $null
+    if ($r.ExitCode -eq 0) { $row = Get-RowByFile (Get-ReportRows -LogRoot (Join-Path $WorkDirectory 'logB')) 'sine.wav' }
+    $exists = Test-Path -LiteralPath $dest
+    $sc = $null
+    if (Test-Path -LiteralPath "$dest.audio-batch.json") { $sc = Get-Content -LiteralPath "$dest.audio-batch.json" -Raw | ConvertFrom-Json }
+    $ok = $r.ExitCode -eq 0 -and $exists -and $row -and $row.Status -eq 'COMPLETED' -and $sc -and $sc.outputMode -eq 'source'
+    Add-Result -Area 'Run B' -Check '源目录产物 + sidecar outputMode=source' -Expected 'COMPLETED 且 outputMode=source' `
+        -Actual ("$(if ($row) { $row.Status } else { 'exit=' + $r.ExitCode }) exists=$exists mode=$($(if ($sc) { $sc.outputMode } else { '无sidecar' }))") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
+# ---- Run C：收益门槛 ----
+Test-Case 'Run C：AudioMinGainPercent=99 → SKIPPED_LOW_GAIN' {
+    $out = Join-Path $WorkDirectory 'outC'; $log = Join-Path $WorkDirectory 'logC'
+    $shaBefore = Get-FileSha256 $sineWav
+    $r = Invoke-Engine -InputPath $inA -OutputPath $out -Preset 'archive' -LogDir $log -AudioMinGainPercent 99
+    $row = $null
+    if ($r.ExitCode -eq 0) { $row = Get-RowByFile (Get-ReportRows -LogRoot $log) 'sine.wav' }
+    $produced = @(Get-ChildItem -LiteralPath $out -Recurse -File -ErrorAction SilentlyContinue)
+    $partials = @($produced | Where-Object Name -match '\.partial\.')
+    $shaAfter = Get-FileSha256 $sineWav
+    $ok = $row -and $row.Status -eq 'SKIPPED_LOW_GAIN' -and $produced.Count -eq 0 -and $partials.Count -eq 0 -and $shaAfter -eq $shaBefore
+    Add-Result -Area 'Run C' -Check '门槛不过不发布不留 partial 源不动' -Expected 'SKIPPED_LOW_GAIN 0产物' `
+        -Actual ("$(if ($row) { $row.Status } else { '无行' }) 产物=$($produced.Count) partial=$($partials.Count) 源不变=$($shaAfter -eq $shaBefore)") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
+# ---- Run D：输出变大不发布 ----
+Test-Case 'Run D：白噪声 FLAC 变大 → SKIPPED_LOW_GAIN + LargerThanSource' {
+    $out = Join-Path $WorkDirectory 'outD'; $log = Join-Path $WorkDirectory 'logD'
+    $shaBefore = Get-FileSha256 $noiseWav
+    $r = Invoke-Engine -InputPath $inD -OutputPath $out -Preset 'archive' -LogDir $log
+    $row = $null
+    if ($r.ExitCode -eq 0) { $row = Get-RowByFile (Get-ReportRows -LogRoot $log) 'noise.wav' }
+    $produced = @(Get-ChildItem -LiteralPath $out -Recurse -File -ErrorAction SilentlyContinue)
+    $shaAfter = Get-FileSha256 $noiseWav
+    $ok = $row -and $row.Status -eq 'SKIPPED_LOW_GAIN' -and $row.LargerThanSource -eq 'True' -and $produced.Count -eq 0 -and $shaAfter -eq $shaBefore
+    Add-Result -Area 'Run D' -Check '变大不发布且 LargerThanSource=True' -Expected 'SKIPPED_LOW_GAIN LargerThanSource=True' `
+        -Actual ("$(if ($row) { $row.Status + ' larger=' + $row.LargerThanSource } else { '无行' }) 产物=$($produced.Count) 源不变=$($shaAfter -eq $shaBefore)") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
+# ---- Run E：编码失败清理本 RunId partial ----
+Test-Case 'Run E：1MHz WAV 编码失败 → FAILED + 只清自己的 partial' {
+    $out = Join-Path $WorkDirectory 'outE'; $log = Join-Path $WorkDirectory 'logE'
+    New-Item -ItemType Directory -Path $out -Force | Out-Null
+    # 他人 RunId 的 partial：引擎失败清理时必须幸存
+    $decoy = Join-Path $out 'decoy.archive.flac.partial.ffffffffffffffffffffffffffffffff.flac'
+    [IO.File]::WriteAllText($decoy, 'decoy')
+    $shaBefore = Get-FileSha256 $hiWav
+    $r = Invoke-Engine -InputPath $inE -OutputPath $out -Preset 'archive' -LogDir $log
+    $row = $null
+    if ($r.ExitCode -ne 0) { $row = Get-RowByFile (Get-ReportRows -LogRoot $log) 'hi1m.wav' }
+    $leftovers = @(Get-ChildItem -LiteralPath $out -Recurse -File -Filter '*.partial.*' -ErrorAction SilentlyContinue)
+    $decoyAlive = Test-Path -LiteralPath $decoy
+    $shaAfter = Get-FileSha256 $hiWav
+    $ok = $r.ExitCode -eq 1 -and $row -and $row.Status -eq 'FAILED' -and $leftovers.Count -eq 1 -and $decoyAlive -and $shaAfter -eq $shaBefore
+    Add-Result -Area 'Run E' -Check 'FAILED exit=1 自己 partial 已清 decoy 幸存' -Expected 'FAILED exit=1 仅剩 decoy' `
+        -Actual ("$(if ($row) { $row.Status } else { '无行' }) exit=$($r.ExitCode) 剩余partial=$($leftovers.Count) decoy存活=$decoyAlive 源不变=$($shaAfter -eq $shaBefore)") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
+# ---- Run F：有损预设照常发布 ----
+Test-Case 'Run F：portable-aac → <base>.portable.m4a 发布' {
+    $out = Join-Path $WorkDirectory 'outF'; $log = Join-Path $WorkDirectory 'logF'
+    $r = Invoke-Engine -InputPath $inF -OutputPath $out -Preset 'portable-aac' -LogDir $log
+    $dest = Join-Path $out 'sine.portable.m4a'
+    $row = $null
+    if ($r.ExitCode -eq 0) { $row = Get-RowByFile (Get-ReportRows -LogRoot $log) 'sine.wav' }
+    $exists = Test-Path -LiteralPath $dest
+    $sc = $null
+    if (Test-Path -LiteralPath "$dest.audio-batch.json") { $sc = Get-Content -LiteralPath "$dest.audio-batch.json" -Raw | ConvertFrom-Json }
+    $ok = $r.ExitCode -eq 0 -and $exists -and $row -and $row.Status -eq 'COMPLETED' -and $sc -and $sc.preset -eq 'portable-aac' -and $sc.validationLevel -eq 'FULL_DECODE'
+    Add-Result -Area 'Run F' -Check '有损发布 + sidecar preset/validationLevel' -Expected 'COMPLETED portable-aac/FULL_DECODE' `
+        -Actual ("$(if ($row) { $row.Status } else { 'exit=' + $r.ExitCode }) exists=$exists preset=$($(if ($sc) { $sc.preset } else { '无sidecar' }))") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
+# ---- Run G：attached_pic 尽力保留 ----
+Test-Case 'Run G：MKA 封面 → FLAC 尽力保留 attached_pic' {
+    $out = Join-Path $WorkDirectory 'outG'; $log = Join-Path $WorkDirectory 'logG'
+    $r = Invoke-Engine -InputPath $inG -OutputPath $out -Preset 'archive' -LogDir $log
+    $dest = Join-Path $out 'cover.archive.flac'
+    $row = $null
+    if ($r.ExitCode -eq 0) { $row = Get-RowByFile (Get-ReportRows -LogRoot $log) 'cover.mka' }
+    $picKept = $false
+    if (Test-Path -LiteralPath $dest) {
+        $json = & $script:ffprobe -v error -print_format json -show_streams $dest 2>$null | Out-String
+        $doc = $json | ConvertFrom-Json
+        $picKept = @(@($doc.streams) | Where-Object { $_.disposition.attached_pic -eq 1 }).Count -gt 0
+    }
+    $ok = $r.ExitCode -eq 0 -and $row -and $row.Status -eq 'COMPLETED' -and $picKept
+    Add-Result -Area 'Run G' -Check '封面保留到输出 FLAC' -Expected 'COMPLETED 且输出含 attached_pic 流' `
+        -Actual ("$(if ($row) { $row.Status } else { 'exit=' + $r.ExitCode }) 封面保留=$picKept") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
+# ---- 汇总 ----
+$pass = @($results | Where-Object Verdict -eq 'PASS').Count
+$fail = @($results | Where-Object Verdict -eq 'FAIL').Count
+Write-Host ""
+Write-Host ("音频编码测试：PASS {0} / FAIL {1}（共 {2} 项）" -f $pass, $fail, $results.Count)
+if (-not $KeepArtifacts -and $fail -eq 0) {
+    Remove-Item -LiteralPath $WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue
+} else {
+    Write-Host ("工作目录保留：{0}" -f $WorkDirectory)
+}
+exit ($(if ($fail -eq 0) { 0 } else { 1 }))

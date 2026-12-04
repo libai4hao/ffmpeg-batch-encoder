@@ -26,7 +26,7 @@
 - `Resolution-Guide.md`：分辨率自适应策略及下采样指南
 - `Compress-Image.ps1`：图片批量压缩（需自备 libvips，与视频侧互不影响）——照相机/截图两档、JPEG/PNG/WebP 三格式、自动摆正、缩放、alpha 摆平、清单与五态续跑、完整解码验证、跳过而不是硬压
 - `image-profiles.json`：图片两档 × 三格式参数，**这是图片侧的唯一运行时真值**（脚本每次启动直接读它，改 JSON 立即生效）
-- `Compress-Audio.ps1`：音频批量压缩（V3.23.0）——FFprobe 探测 + 四预设路由（`archive` 无损归档 FLAC / `preserve` 只探测不产出 / `portable-aac` / `compact-opus`），有损源绝不二次有损，`-OutputMode external|source`；当前交付探测与路由（`PLANNED` 计划态），编码与发布随后
+- `Compress-Audio.ps1`：音频批量压缩（V3.23.0）——FFprobe 探测 + 四预设路由（`archive` 无损归档 FLAC / `preserve` 只探测不产出 / `portable-aac` / `compact-opus`），有损源绝不二次有损，`-OutputMode external|source`；编码（FLAC `-compression_level 8` / AAC 192k / Opus 96k）、framemd5 无损验证、收益门槛 `-AudioMinGainPercent`（仅 archive）、`<base>.archive.flac` 等命名 + partial 原子发布 + sidecar；`-WhatIf` 计划模式、`-Overwrite` 重编码无主产物
 - `docs/PROJECT-PLAN.md`：项目方案——目标与边界、归档策略、质量门槛、里程碑与路线图
 - `docs/V3.17-OPTIMIZATION-PLAN.md`：V3.17.0 完整改造说明——日志诊断、GPU 优先路由、短样本 ETA、源目录输出、收益门槛、隔行处理、测试矩阵与已知限制
 - `docs/CODE-MAP.md`：代码地图——分区表、单文件流水线、数据结构、状态枚举、参数落点、测试地图与改动触点；§10 是图片流水线代码地图
@@ -59,6 +59,7 @@
 - `Test-ConvertTo-UtcTicks.ps1`：用 AST 抽取 `Compress-Image.ps1` 的 `ConvertTo-UtcTicks` 做单测（null/ISO 串/DateTime/整数 ticks/空白串），6 项断言、秒级完成、不需要 FFmpeg 或 vips
 - `Test-RepairManifest-Roundtrip.ps1`：伪造 V3.14 图片清单跑 `Repair-ResumeManifest.ps1`，验证补写不改写既有 ISO 日期字段（`.0000000Z` 原样保留）、产物大小缺失时判 `SKIP_OUTPUT_SIZE_UNKNOWN` 且清单字节不变，7 项断言、不依赖 FFmpeg/vips
 - `Test-Audio-Routing.ps1`：音频引擎探测与预设路由回归——参数块定义（`-OutputMode`/`-Preset` 白名单与默认值）、WAV→`PLANNED`/flac、有损 MP3→`SKIPPED_ALREADY_LOSSY`、裸 FLAC→`SKIPPED_ALREADY_OPTIMAL`、损坏文件→`SKIPPED_UNSUPPORTED` 且 Reason 带原因、attached_pic 封面 MP3 不算视频流、MKA 双 FLAC 轨→`PLANNED` 且 `AudioTracks=2`、本工具产物（`.archive.flac` 等）不进候选、`portable-aac`/`compact-opus`/`preserve` 路由、external 缺 `-OutputPath` 与 source+`-OutputPath` 同传均拒绝，15 项断言
+- `Test-Audio-Encode.ps1`：音频引擎编码/验证/发布回归——external archive 镜像目录产物 `<base>.archive.flac`、CSV 行 `COMPLETED` + `OutputBytes`/`GainPercent`、sidecar 字段齐全（`outputMode`/`preset`/`runId`/`validationLevel=FULL_DECODE` 等）、测试侧独立 framemd5 源/输出一致、CSV/JSONL/summary 三件套；原样重跑→`SKIPPED_EXISTS` 字节不变、删 sidecar 重跑→`SKIPPED_UNTRACKED_EXISTING` 不覆盖且 exit=1；source 模式产物落源目录；`-AudioMinGainPercent 99`→`SKIPPED_LOW_GAIN` 零产物、白噪声 FLAC 变大→`SKIPPED_LOW_GAIN`+`LargerThanSource=True`；1MHz WAV 编码失败→`FAILED` exit=1 且只清本 RunId 的 partial（decoy 幸存）；`portable-aac`→`<base>.portable.m4a` 发布；MKA 封面→输出 FLAC 保留 attached_pic，15 项断言
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `docs/USAGE.md`：**使用文档**——只讲怎么用（场景选型、干跑、按内容选档、结果查看、续跑、排错速查、验收清单），参数全表与设计取舍仍在本 README
 - `CHANGELOG.md`：版本变更记录

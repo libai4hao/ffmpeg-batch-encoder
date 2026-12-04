@@ -1,17 +1,19 @@
 ﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
-    Compress-Audio.ps1 — 音频批量编码引擎（V3.23.0 第一阶段：探测与预设路由）。
+    Compress-Audio.ps1 — 音频批量编码引擎（V3.23.0 第一阶段）。
 .DESCRIPTION
-    用 ffprobe 探测音频文件，按预设路由（技术方案 §9.2）：
-      archive       无损源 → 计划 FLAC；FLAC 源 → SKIPPED_ALREADY_OPTIMAL；有损源 → SKIPPED_ALREADY_LOSSY（绝无有损→有损）。
+    用 ffprobe 探测音频文件，按预设路由并编码（技术方案 §9.2/§9.3/§10.2）：
+      archive       无损源 → FLAC 归档（framemd5 逐流验证 + 收益门槛）；FLAC 源 → SKIPPED_ALREADY_OPTIMAL；
+                    有损源 → SKIPPED_ALREADY_LOSSY（绝无有损→有损）。
       preserve      只探测不产出，源即交付物。
-      portable-aac   显式预设 → 计划 AAC-LC / M4A。
-      compact-opus   显式预设 → 计划 Opus。
-    本任务（Task 3）只交付计划输出：可编码文件状态 PLANNED，不产出任何输出文件；
-    编码、验证与发布在 Task 4 落地（-WhatIf/-Overwrite 届时接线）。
-    输出模式：external（默认，必须指定 -OutputPath）或 source（输出到各源文件旁，与 -OutputPath 互斥）。
-    attached_pic 流不计为视频（PRD §3.1 / 技术方案 §5.1）。
+      portable-aac   显式预设 → AAC-LC 192k / M4A。
+      compact-opus   显式预设 → Opus 96k。
+    发布顺序：partial → 验证 → 收益门槛（仅 archive）→ 原子替换 → sidecar（技术方案 §10.2）。
+    -WhatIf 为计划模式（PLANNED 行、零产物）；-Overwrite 跳过既有目标三态判定直接重编码。
+    输出模式：external（默认，必须指定 -OutputPath，镜像源目录结构）或 source（输出到各源文件旁，与 -OutputPath 互斥）。
+    产物命名：<base>.archive.flac / <base>.portable.m4a / <base>.compact.opus（PRD §5.2）。
+    attached_pic 流不计为视频（PRD §3.1 / 技术方案 §5.1），封面尽力保留到输出。
 #>
 [CmdletBinding()]
 param(
@@ -142,17 +144,198 @@ function Get-AudioPlan {
     return @{ Status = 'SKIPPED_UNSUPPORTED'; Plan = ''; Reason = "未知预设：$PresetName" }
 }
 
+# ---- 输出目标（PRD §5.1/§5.2：external 镜像目录结构，source 源文件旁）----
+function Get-AudioOutputTarget {
+    param([System.IO.FileInfo]$File, [string]$PlanName)
+    # 产物命名两种模式一致（PRD §5.2）
+    $suffix = switch ($PlanName) {
+        'flac' { '.archive.flac' }
+        'aac'  { '.portable.m4a' }
+        'opus' { '.compact.opus' }
+    }
+    $base = [IO.Path]::GetFileNameWithoutExtension($File.Name)
+    if ($OutputMode -eq 'source') {
+        $destDir = Split-Path -Parent $File.FullName
+    } else {
+        # external：镜像源目录结构（单文件输入时 InputRoot 为其父目录，destDir 即输出根）
+        $rel = $File.FullName.Substring($script:InputRoot.Length).TrimStart('\', '/')
+        $relDir = Split-Path -Parent $rel
+        $destDir = if ($relDir) { Join-Path $OutputPath $relDir } else { $OutputPath }
+    }
+    $dest = Join-Path $destDir ($base + $suffix)
+    return @{
+        DestDir = $destDir
+        Dest = $dest
+        Partial = "{0}.partial.{1}{2}" -f $dest, $script:RunId, $suffix
+        Sidecar = "$dest.audio-batch.json"
+    }
+}
+
+# ---- sidecar（对齐图片引擎 .image-batch.json 先例）----
+function Write-AudioSidecar {
+    param([string]$SidecarPath, [System.IO.FileInfo]$File, [string]$Dest, [long]$DestBytes, [object]$Probe, [string]$ValidationLevel)
+    $record = [ordered]@{
+        schemaVersion = 1
+        outputMode = $OutputMode
+        preset = $Preset
+        runId = $script:RunId
+        createdAtUtc = (Get-Date).ToUniversalTime().ToString('o')
+        source = [ordered]@{
+            fullPath = $File.FullName
+            length = $File.Length
+            lastWriteUtcTicks = $File.LastWriteTimeUtc.Ticks
+            sha256 = (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash
+        }
+        output = [ordered]@{ fileName = [IO.Path]::GetFileName($Dest); length = $DestBytes }
+        codec = [string]$Probe.Codec
+        sampleRate = [string]$Probe.SampleRate
+        channels = [int]$Probe.Channels
+        bitDepth = [int]$Probe.BitDepth
+        validationLevel = $ValidationLevel
+    }
+    $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $SidecarPath -Encoding utf8BOM
+}
+
+function Test-SidecarMatches {
+    param([string]$SidecarPath, [System.IO.FileInfo]$File, [long]$DestBytes)
+    # sidecar 不可读按不匹配处理（调用方归入 STALE，-Overwrite 才重编码）
+    try { $sc = Get-Content -LiteralPath $SidecarPath -Raw | ConvertFrom-Json } catch { return $false }
+    if ([string]$sc.preset -ne $Preset -or [string]$sc.outputMode -ne $OutputMode) { return $false }
+    if ([string]$sc.source.sha256 -ne (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash) { return $false }
+    return ([long]$sc.output.length -eq $DestBytes)
+}
+
+# ---- 编码（技术方案 §9.2 参数表）----
+function Invoke-AudioEncode {
+    param([System.IO.FileInfo]$File, [hashtable]$Target, [object]$Probe, [string]$PlanName)
+    $encArgs = [System.Collections.Generic.List[string]]::new()
+    $encArgs.Add('-hide_banner'); $encArgs.Add('-nostdin'); $encArgs.Add('-y'); $encArgs.Add('-v'); $encArgs.Add('error')
+    $encArgs.Add('-i'); $encArgs.Add($File.FullName)
+    switch ($PlanName) {
+        'flac' {
+            $encArgs.Add('-map'); $encArgs.Add('0:a'); $encArgs.Add('-map_metadata'); $encArgs.Add('0')
+            # 封面尽力保留（attached_pic → FLAC METADATA_BLOCK_PICTURE）
+            if ($Probe.HasAttachedPic) {
+                $encArgs.Add('-map'); $encArgs.Add('0:v'); $encArgs.Add('-c:v'); $encArgs.Add('copy')
+                $encArgs.Add('-disposition:v:0'); $encArgs.Add('attached_pic')
+            }
+            $encArgs.Add('-c:a'); $encArgs.Add('flac'); $encArgs.Add('-compression_level'); $encArgs.Add('8')
+        }
+        'aac' {
+            $encArgs.Add('-map'); $encArgs.Add('0:a'); $encArgs.Add('-map_metadata'); $encArgs.Add('0')
+            $encArgs.Add('-c:a'); $encArgs.Add('aac'); $encArgs.Add('-b:a'); $encArgs.Add('192k')
+        }
+        'opus' {
+            $encArgs.Add('-map'); $encArgs.Add('0:a'); $encArgs.Add('-map_metadata'); $encArgs.Add('0')
+            $encArgs.Add('-c:a'); $encArgs.Add('libopus'); $encArgs.Add('-b:a'); $encArgs.Add('96k')
+        }
+    }
+    $encArgs.Add($Target.Partial)
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $script:FFmpeg
+    foreach ($a in $encArgs) { $psi.ArgumentList.Add($a) }
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $err = $p.StandardError.ReadToEnd()
+    $p.WaitForExit()
+    if ($p.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $Target.Partial)) {
+        if (Test-Path -LiteralPath $Target.Partial) { Remove-Item -LiteralPath $Target.Partial -Force }
+        $first = @($err -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+        return @{ Ok = $false; Reason = "ffmpeg 退出码 $($p.ExitCode)$(if ($first) { '：' + $first } else { '' })" }
+    }
+    return @{ Ok = $true; Bytes = (Get-Item -LiteralPath $Target.Partial).Length }
+}
+
+# ---- 验证（技术方案 §9.3：无损 framemd5 逐流比对，有损全解码无错）----
+function Get-AudioStreamMd5 {
+    param([string]$Path)
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $script:FFmpeg
+    foreach ($a in @('-v', 'error', '-i', $Path, '-map', '0:a', '-f', 'framemd5', '-')) { $psi.ArgumentList.Add($a) }
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $out = $p.StandardOutput.ReadToEnd()
+    $p.WaitForExit()
+    if ($p.ExitCode -ne 0) { return $null }
+    return ([regex]::Matches($out, '[0-9a-f]{32}') | ForEach-Object { $_.Value }) -join ','
+}
+
+function Test-AudioDecodable {
+    param([string]$Path)
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $script:FFmpeg
+    foreach ($a in @('-v', 'error', '-i', $Path, '-map', '0:a', '-f', 'null', '-')) { $psi.ArgumentList.Add($a) }
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $err = $p.StandardError.ReadToEnd()
+    $p.WaitForExit()
+    if ($p.ExitCode -ne 0 -or $err.Trim()) {
+        return @{ Ok = $false; Reason = "解码验证失败$(if ($err.Trim()) { '：' + ($err -split "`n")[0] } else { '' })" }
+    }
+    return @{ Ok = $true; Reason = '' }
+}
+
+function Test-AudioVerified {
+    param([System.IO.FileInfo]$File, [hashtable]$Target, [string]$PlanName)
+    if ($PlanName -eq 'flac') {
+        $srcMd5 = Get-AudioStreamMd5 -Path $File.FullName
+        $outMd5 = Get-AudioStreamMd5 -Path $Target.Partial
+        if ($null -eq $srcMd5 -or -not $srcMd5 -or $srcMd5 -ne $outMd5) {
+            return @{ Ok = $false; Reason = 'framemd5 逐流比对不一致（输出非无损）' }
+        }
+        return @{ Ok = $true; Reason = '' }
+    }
+    return Test-AudioDecodable -Path $Target.Partial
+}
+
+# ---- 事件（SPEC §4.2：JSONL，id kebab-case）----
+function Write-Event {
+    param([string]$Event, [string]$File, [hashtable]$Extra = @{})
+    $o = [ordered]@{
+        timestampUtc = (Get-Date).ToUniversalTime().ToString('o')
+        level = 'info'
+        event = $Event
+        file = $File
+    }
+    foreach ($k in $Extra.Keys) { $o.$k = $Extra[$k] }
+    ($o | ConvertTo-Json -Compress) | Add-Content -LiteralPath $script:EventsPath -Encoding utf8
+}
+
 # ---- 日志目录 ----
 if (-not $LogDir) {
     $LogDir = if ($OutputMode -eq 'external') { Join-Path $OutputPath '_logs' } else { Join-Path $script:InputRoot '_logs' }
 }
 New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 
-# ---- 批次主流程（Task 3：探测 → 路由 → 报表，不编码）----
+# ---- 批次主流程：探测 → 路由 → 编码 → 验证 → 发布（技术方案 §10.2）----
+$script:RunId = [guid]::NewGuid().ToString('N')
+$stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')
+$script:EventsPath = Join-Path $LogDir ("events-audio-{0}.jsonl" -f $stamp)
+$reportPath = Join-Path $LogDir ("report-audio-{0}.csv" -f $stamp)
+$summaryPath = Join-Path $LogDir ("summary-audio-{0}.json" -f $stamp)
+
+Write-Event -Event 'batch-start' -File '' -Extra @{
+    input = $InputPath
+    preset = $Preset
+    outputMode = $OutputMode
+    output = $(if ($OutputMode -eq 'external') { $OutputPath } else { '' })
+    whatIf = [bool]$WhatIf
+}
+
 $candidates = Get-AudioCandidates
 $rows = [System.Collections.Generic.List[object]]::new()
 $failed = 0
+$needsAttention = 0   # FAILED / UNTRACKED / STALE：需人工处理，exit 1
 foreach ($file in $candidates) {
+    $extra = @{
+        OutputBytes = ''; GainPercent = ''; LargerThanSource = 'False'; ValidationLevel = ''; OutputPath = ''
+    }
     $probe = Get-AudioProbe -Path $file.FullName
     if (-not $probe.Ok) {
         $plan = @{ Status = 'SKIPPED_UNSUPPORTED'; Plan = ''; Reason = [string]$probe.Reason }
@@ -160,9 +343,73 @@ foreach ($file in $candidates) {
     } else {
         $plan = Get-AudioPlan -Probe $probe -PresetName $Preset -Extension $file.Extension.ToLowerInvariant()
         $probeProps = $probe
+        if ($plan.Status -eq 'PLANNED') {
+            $target = Get-AudioOutputTarget -File $file -PlanName $plan.Plan
+            $extra.OutputPath = $target.Dest
+            if ($WhatIf) {
+                # 计划模式：只出 PLANNED 行，不编码不产出
+            }
+            elseif ((Test-Path -LiteralPath $target.Dest) -and -not $Overwrite) {
+                # 既有目标三态判定（对齐视频/图片引擎先例：无 sidecar 不覆盖）
+                $destBytes = (Get-Item -LiteralPath $target.Dest).Length
+                if (-not (Test-Path -LiteralPath $target.Sidecar)) {
+                    $plan = @{ Status = 'SKIPPED_UNTRACKED_EXISTING'; Plan = ''; Reason = '目标已存在但无 sidecar，不覆盖（-Overwrite 重编码）' }
+                    $needsAttention++
+                }
+                elseif (Test-SidecarMatches -SidecarPath $target.Sidecar -File $file -DestBytes $destBytes) {
+                    $plan = @{ Status = 'SKIPPED_EXISTS'; Plan = ''; Reason = 'sidecar 匹配，复用既有产物' }
+                }
+                else {
+                    $plan = @{ Status = 'SKIPPED_STALE_EXISTING'; Plan = ''; Reason = 'sidecar 不匹配（源或参数已变），需 -Overwrite 重编码' }
+                    $needsAttention++
+                }
+            }
+            elseif ($Preset -eq 'archive' -and $probe.AudioTracks -gt 1) {
+                # FLAC 容器单音轨：多音轨归档必然丢轨，预检直接失败而不是留给 ffmpeg 报错
+                $plan = @{ Status = 'FAILED'; Plan = ''; Reason = "多音频轨（$($probe.AudioTracks)）无法归档到 FLAC 单轨容器" }
+                $failed++
+            }
+            else {
+                # ffmpeg 不会自建输出目录：镜像子目录必须先建好再编码
+                New-Item -ItemType Directory -Path $target.DestDir -Force | Out-Null
+                $enc = Invoke-AudioEncode -File $file -Target $target -Probe $probe -PlanName $plan.Plan
+                if (-not $enc.Ok) {
+                    $plan = @{ Status = 'FAILED'; Plan = ''; Reason = [string]$enc.Reason }
+                    $failed++
+                }
+                else {
+                    $verify = Test-AudioVerified -File $file -Target $target -PlanName $plan.Plan
+                    if (-not $verify.Ok) {
+                        Remove-Item -LiteralPath $target.Partial -Force
+                        $plan = @{ Status = 'FAILED'; Plan = ''; Reason = [string]$verify.Reason }
+                        $failed++
+                    }
+                    else {
+                        $gain = if ($file.Length -gt 0) { [math]::Round((1 - $enc.Bytes / $file.Length) * 100, 2) } else { 0 }
+                        $larger = $enc.Bytes -ge $file.Length
+                        if ($Preset -eq 'archive' -and $gain -lt $AudioMinGainPercent) {
+                            # 收益门槛仅 archive（技术方案 §9.2：有损预设按质量目标，不走门槛）
+                            Remove-Item -LiteralPath $target.Partial -Force
+                            $plan = @{ Status = 'SKIPPED_LOW_GAIN'; Plan = ''; Reason = "收益 {0}% 低于门槛 {1}%，不发布" -f $gain, $AudioMinGainPercent }
+                            $extra.OutputBytes = $enc.Bytes; $extra.GainPercent = $gain; $extra.LargerThanSource = "$larger"
+                        }
+                        else {
+                            Move-Item -LiteralPath $target.Partial -Destination $target.Dest -Force
+                            $destBytes = (Get-Item -LiteralPath $target.Dest).Length
+                            Write-AudioSidecar -SidecarPath $target.Sidecar -File $file -Dest $target.Dest -DestBytes $destBytes -Probe $probe -ValidationLevel 'FULL_DECODE'
+                            $plan = @{ Status = 'COMPLETED'; Plan = $plan.Plan; Reason = '已发布' }
+                            $extra.OutputBytes = $destBytes; $extra.GainPercent = $gain; $extra.LargerThanSource = "$larger"
+                            $extra.ValidationLevel = 'FULL_DECODE'
+                        }
+                    }
+                }
+            }
+        }
     }
-    if ($plan.Status -eq 'FAILED') { $failed++ }
-    Write-Host ("{0} → {1}{2}" -f $file.Name, $plan.Status, $(if ($plan.Plan) { "（计划 $($plan.Plan)）" } else { '' }))
+    if ($plan.Status -eq 'FAILED') { Write-Event -Event 'file-failed' -File $file.Name -Extra @{ reason = [string]$plan.Reason } }
+    elseif ($plan.Status -eq 'COMPLETED') { Write-Event -Event 'file-completed' -File $file.Name -Extra @{ output = $extra.OutputPath; bytes = $extra.OutputBytes } }
+    else { Write-Event -Event 'file-skipped' -File $file.Name -Extra @{ status = $plan.Status; reason = [string]$plan.Reason } }
+    Write-Host ("{0} → {1}{2}" -f $file.Name, $plan.Status, $(if ($plan.Plan) { "（$($plan.Plan)）" } else { '' }))
     $rows.Add([pscustomobject]@{
         File = $file.Name
         FullPath = $file.FullName
@@ -178,21 +425,49 @@ foreach ($file in $candidates) {
         AudioTracks = $probeProps.AudioTracks
         HasAttachedPic = $probeProps.HasAttachedPic
         SourceBytes = $file.Length
+        OutputBytes = $extra.OutputBytes
+        GainPercent = $extra.GainPercent
+        LargerThanSource = $extra.LargerThanSource
+        ValidationLevel = $extra.ValidationLevel
+        OutputPath = $extra.OutputPath
     })
 }
 
-# ---- 报表 ----
-$stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')
-$reportPath = Join-Path $LogDir ("report-audio-{0}.csv" -f $stamp)
+# ---- 报表与汇总 ----
 $rows | Export-Csv -LiteralPath $reportPath -NoTypeInformation -Encoding utf8BOM
+
+$completed = @($rows | Where-Object Status -eq 'COMPLETED').Count
+$skipped = @($rows | Where-Object { $_.Status -like 'SKIPPED_*' }).Count
+# shortcut: 空集管道 Measure-Object 结果为 $null，StrictMode 下 .Sum 会抛——先判空再求和
+$srcBytes = if ($rows.Count -gt 0) { [long](($rows | Measure-Object -Property SourceBytes -Sum).Sum ?? 0) } else { 0 }
+$outBytes = if ($completed -gt 0) { [long](($rows | Where-Object Status -eq 'COMPLETED' | Measure-Object -Property OutputBytes -Sum).Sum ?? 0) } else { 0 }
+$reduction = if ($srcBytes -gt 0) { [math]::Round((1 - $outBytes / $srcBytes) * 100, 2) } else { 0 }
+$summary = [ordered]@{
+    schemaVersion = 1
+    runId = $script:RunId
+    preset = $Preset
+    outputMode = $OutputMode
+    filesFound = $rows.Count
+    completed = $completed
+    skipped = $skipped
+    failed = $failed
+    sourceBytes = $srcBytes
+    outputBytes = $outBytes
+    reductionPercent = $reduction
+    report = $reportPath
+    events = $script:EventsPath
+    createdAtUtc = (Get-Date).ToUniversalTime().ToString('o')
+}
+$summary | ConvertTo-Json | Set-Content -LiteralPath $summaryPath -Encoding utf8BOM
+Write-Event -Event 'batch-summary' -File '' -Extra @{ completed = $completed; skipped = $skipped; failed = $failed }
 
 $byStatus = @{}
 foreach ($r in $rows) { $byStatus[$r.Status] = 1 + ($byStatus[$r.Status] ?? 0) }
 Write-Host ""
-Write-Host ("音频批次完成（Task 3 计划模式）：共 {0} 个候选，报表 {1}" -f $rows.Count, $reportPath)
+Write-Host ("音频批次完成$(if ($WhatIf) { '（计划模式）' } else { '' })：共 {0} 个候选，报表 {1}" -f $rows.Count, $reportPath)
 foreach ($kv in $byStatus.GetEnumerator() | Sort-Object Name) {
     Write-Host ("  {0} × {1}" -f $kv.Key, $kv.Value)
 }
 
-if ($ExitWithCode -and $failed -gt 0) { exit 1 }
+if ($ExitWithCode -and ($failed -gt 0 -or $needsAttention -gt 0)) { exit 1 }
 exit 0
