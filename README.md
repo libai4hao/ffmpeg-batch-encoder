@@ -1,4 +1,4 @@
-# FFmpeg Multi-Resolution Batch Encoding Kit — V3.19.0
+# FFmpeg Multi-Resolution Batch Encoding Kit — V3.20.0
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR/Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -37,7 +37,7 @@
 - `Test-Interlace-Detection.ps1`：unknown 场序的 `idet` 探测单测——判据边界（19% 逐行 / 21% 隔行、<20 帧证据不足、TFF/BFF 悬殊定 `tt`/`bb`、接近定 `tb`）、三点取样位置递增且不越界、1 秒片窗口夹到 0、退化输入返回空，另有合成隔行/逐行样片跑真实 `idet` 验证计数可解析、方向正确、读不到源安静返回 `$null`，24 项断言
 - `Test-Hdr-And-Hardware.ps1`：HDR10 直通与硬解参数——ffprobe 分数到 x265 整数（色度 1/50000、亮度 1/10000）的换算与 master-display/max-cll 拼装、`-hwaccel` 必须位于 `-i` 之前、AMF 零拷贝用 `-pix_fmt d3d11`、`vpp_amf` 路径不写 `-pix_fmt`，并用真实 x265 样片端到端验证输出 VUI 与 mastering/CLL SEI 逐值还原，31 项断言
 - `Test-Encoder-Fallback.ps1`：AMF→x265 回退分类单测（磁盘满/写权限/源文件损坏不回退，编码器初始化失败与未知原因回退，IO 与编码器特征同时出现时以 IO 为准），22 项断言，不需要 FFmpeg
-- `Test-Estimate-Sampling.ps1`：多点采样体积预估单测——中位数在单点异常（片头标题卡/动作戏）下不被带偏、1–5 点的取样百分比与偏移、窗口不越界、短片自动降为单点、退化输入，31 项断言，纯函数、不需要 FFmpeg
+- `Test-Estimate-Sampling.ps1`：多点采样体积预估单测——中位数在单点异常（片头标题卡/动作戏）下不被带偏、1–5 点的取样百分比与偏移、窗口不越界、15% 媒体预算可收紧、按编码耗时占比的成本闸门、退化输入，42 项断言，纯函数、不需要 FFmpeg
 - `Test-Docs-Consistency.ps1`：文档与代码的一致性契约——41 个 `.ps1` 是否都带 UTF-8 BOM、`Compress-Video.ps1` 的每个参数是否都进了 `CODE-MAP` §6 参数表（且表里没有幽灵参数）、状态枚举与 §5 状态表双向对齐、每个 `Test-*.ps1` 是否都出现在 README 与 `CODE-MAP`、VERSION/README 标题/CHANGELOG 三处版本号是否一致、`Write-Log` 的事件名是否都是 kebab-case，17 项断言、秒级完成
 - `Test-Resume-Fingerprint.ps1`：续跑源指纹回归——同长度同 mtime 的内容改写被 `hash` 模式识破、`metadata` 模式退回弱指纹、旧清单没有 `sourceSha256` 判 `SKIPPED_STALE_EXISTING`（图片段需 libvips，缺库时退出码 2 而非失败）
 - `Test-Video-MinGain.ps1`：视频侧收益门槛端到端回归（真 FFmpeg、6 秒 720p 双源）——关闭时变大仍发布并告警、门槛 3 时零产物零清单且临时文件已清、事件与 summary 计数一致、真省 82% 仍发布，20 项断言
@@ -87,9 +87,9 @@ AMF 默认 `balanced + CQP QP I/P=24/26`，这是速度/质量的初始配置，
 ### 估时与输出位置
 
 - `-EstimateSampleSeconds 8`（默认）会在正式编码前用当前编码器/画面滤镜/流策略做短样本试编码，记录 `EstimatedEncodeSeconds`、预计文件大小、预计缩减比例、批次剩余时间与预计完成时间。
-- `-EstimateSamplePoints 3`（默认）决定取几个窗口：3 点分别落在 10% / 50% / 90% 处，体积取**中位数**外推，避免片头第一帧的静态标题卡（体积很小）或片头动作戏（体积很大）单独决定整部片的预估。实测同一批素材，单点预估是实测值的 0.50–1.49 倍，三点中位数把体积误差压到 −6.4% / +10.9%。
-- 采样不会比编码还贵：所有窗口的总时长被限制在片长的 5% 以内，短于约 8 分钟的片子自动退回单点（日志里会写明"片头单点样本线性外推"而不是假装做了三点）。设 `-EstimateSamplePoints 1` 即恢复旧行为，`-EstimateSampleSeconds 0` 关闭采样。
-- 耗时预估偏保守：采样窗口每次都要付一次进程与编码器启动开销，实测实际比预估快 1.2–1.8 倍（番剧 −31%、课程 −44%）。日志如实标注，正式编码进度会持续修正。
+- `-EstimateSamplePoints 3`（默认）决定取几个窗口：3 点分别落在 10% / 50% / 90% 处，体积取**中位数**外推，避免片头第一帧的静态标题卡（体积很小）或片头动作戏（体积很大）单独决定整部片的预估。实测同一批素材，单点预估是实测值的 0.50–1.49 倍，三点中位数把体积误差压到 −6.4% / +10.9%；5 分钟以内的短片仍可能偏 20% 以上，因为 6 秒窗口之间本身能差 5 倍（见 `Performance-Estimates.md` 第 15 节）。
+- 采样不会比编码还贵：媒体预算按片长的 15% 封顶，真正的闸门是**采样成本不超过本片预计编码耗时的一半**——用已测速度与启动开销判断，不够就提前收手（事件 `sampleStoppedEarly`）。8 分钟以下的片子因此也能采多点（5 分钟片从单点变成 3 点），而 30 秒片在极快编码器上仍只采 1–2 点。设 `-EstimateSamplePoints 1` 即强制单点，`-EstimateSampleSeconds 0` 关闭采样。
+- 耗时预估扣除启动开销：每个窗口是一次独立进程，固定成本（进程启动、解复用、编码器初始化）先用两次极短探针量出来（按编码器缓存，整批只量一次），再从耗时里扣掉。实测 AMF 路径偏差从 −31%～−44%（估得比实际慢）收敛到 +11%～+12%；x265 slow 仍偏乐观约 35%，按 ±40% 看待。
 - `-OutputMode external`（默认）维持原有外部 `-OutputPath`；`-OutputMode source` 将每个输出写到源文件所在目录，统一命名为 `原名.hevc.mp4`，清单为 `原名.hevc.mp4.ffmpeg-batch.json`，日志放在输入根目录 `_logs`。两种模式不能同时传 `-OutputPath`。
 - 源目录模式默认排除 `*.hevc.mp4` 与残留的 `*.partial.mp4(.estimate.mp4)`，避免递归重跑时把自己的产物再次当成源；真实源文件若确实以 `.hevc.mp4` 结尾，可用 `-IncludeHevcNamedSources`。这条名字过滤只作用于源目录模式：外部输出模式里一个恰好叫 `xxx.partial.mp4` 的用户文件仍是正常源，不会被静默丢掉。两种模式下被排除的数量都会写一条 `已排除 N 个本工具产物或残留文件` 的关键行，避免"为什么扫到 0 个文件"没有答案。
 - `-Plan` 与 `-OutputMode source` 同时使用时**不写源目录**：计划报表与日志落在 `%TEMP%\ffmpeg-batch-encoder-plan-<时间戳>`，启动时打印路径（干跑不该在片库里留下 `_logs`）。
@@ -302,6 +302,15 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 | x265 CRF 24 / medium | 2.99 MB | 95.77 |
 
 结论：**默认 24/26 落在"明显可看但不透明"的位置**（VMAF≈94，约为源码率的 60%）；要归档级画质用 20/22，代价是体积翻近一倍；28/30 省 45% 体积但掉到 90 左右，动画渐变和大面积纯色最先崩。同画质下 AMF 比 x265 多花约三到四成码率——这是用显卡换时间的明确代价，需要"最小体积"时仍应显式 `-Encoder x265`。VMAF 只衡量与源片的结构相似度，不衡量色带、蚊噪这类硬件编码常见缺陷，判断"能不能接受"还得自己抽帧看。
+
+内容类型的影响比 QP 微调大得多（V3.20.0 补测，同样 25 秒、同样默认档）：
+
+| 素材 | 默认档输出 | 相对源 | VMAF | 说明 |
+|---|---:|---:|---:|---|
+| 课程录屏（小字/硬边缘） | 0.82 MB | −74% | 96.66 | 1:1 裁切比对文字仍可读；QP28/30 也只掉到 95.4 |
+| 高动态短视频（1080p50，源 6.1 Mbps） | 25.55 MB | **+15.6%** | 91.16 | 已经压狠的源：默认档反而变大；拉到 28/30 省 38%，VMAF 掉到 85.6 |
+
+所以按内容定型比调 QP 有用：录屏/文字交给默认档，已高码率的高动态短视频要么显式 x265，要么别压。
 
 ### 最小收益门槛（V3.17.0，默认启用）
 
@@ -829,15 +838,15 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.19.0）
+## 已知限制（V3.20.0）
 
 - **温控只在文件之间生效**：批次只会停在文件边界，不会因为温度升高中断正在进行的编码——中断一个 40 分钟的 4K 文件是纯损失。单个文件本身就长到会过热时（例如一小时以上的 4K），要靠 `-DecoderThreads`/`-FilterThreads`/`-X265Pools` 降档，而不是靠守护。
 - **温控没有内置传感器**：Linux 上没有 LHM、Windows 上没装 HWiNFO/LHM 时读不到温度。默认只告警一次并继续跑，夜批要硬保护必须显式 `-ThermalRequireSensor`，同时确保探针命令真的能输出 JSON。
 - **`-vbaq` / `-preanalysis` 在本机是空操作**：两种 `-rc` 模式下输出逐字节相同（见 Performance-Estimates.md 第 8 节）。这不是本工程的 bug，是这套 FFmpeg + 6650 XT 的行为；换驱动或换 FFmpeg 版本后需要重测再用。
 - **AMF 的 qvbr 与 cqp 不能互比**：`-qvbr_quality_level` 与 `qp_i` 不是同一刻度，22 对 22 不代表同一质量；换档会让 `encoderParamHash` 变化，存量产物判 `SKIPPED_STALE_EXISTING` 属预期。
 - **AMF 编码不等于全程 GPU**：本版自动路由将 SDR 8-bit 4:2:0 交给 `hevc_amf`，但当前解码、`scale` 与 `bwdif` 仍可能由 CPU 执行；实机采样中 GPU `video codec` 引擎接近满载、CPU 仍占约 3–4 核，D3D11VA/AMF 硬件解码、硬件帧贯通与 `vpp_amf` 缩放仍需后续开发和真机验证。
-- **体积预估仍是外推，只是不再靠一个点**：三点中位数（10%/50%/90%）把实测误差从单点的 0.50–1.49 倍压到 −6.4% / +10.9%，但片长低于约 8 分钟时会自动退回单点（多窗口采样开销会超过编码本身），这类短片仍可能出现 0.5–1.5 倍误差。`-SkipIfEstimatedGainBelowThreshold` 因此保持默认关闭，最终以实测收益门槛为准。
-- **耗时预估系统性偏保守**：采样窗口各自要付一次进程与编码器启动开销，实测实际比预估快 1.2–1.8 倍（番剧 −31%、课程 −44%）。ETA 因此是上限而不是承诺，批次越长越明显。
+- **体积预估仍是外推**：三点中位数（10%/50%/90%）把长片误差压到 ±11%，但短片的 6 秒窗口彼此能差 5 倍（同一段番剧最静 0.23 MB、最动 1.16 MB），5 分钟以内仍可能偏 20% 以上。`-SkipIfEstimatedGainBelowThreshold` 因此保持默认关闭，最终以实测收益门槛为准。
+- **耗时预估已扣启动开销，但 x265 slow 仍偏乐观**：每个采样窗口先量出并扣除固定开销（AMF 端口径实测偏差已收敛到 +11%～+12%），x265 slow 由于短窗口线程池表现好于整片，仍会低估约 35%，按 ±40% 看待。正式编码进度会持续修正。
 - **`-Encoder auto` 不会重压已有的 x265 归档**：`auto` 是路由策略而不是强制重压策略，已按 x265 校验过的产物在 auto 下仍判 `SKIPPED_EXISTS`（否则 10-bit AMF 库会被反向重压）。要让整库改走 GPU，需要对该目录使用 `-Overwrite`；首次跨编码器复用时日志会写一条 `encoder-policy-reuse` 警告。
 - **`-OutputMode source` 的碰撞检查是整批级的**：源目录里若已有同名 `*.hevc.mp4` 且没有本工具清单，整批在编码前拒绝（不区分 `-Overwrite`），因为无法判断那是真源文件还是别处来的产物。
 - **基准与正式批次仍是两套代码路径**：`Invoke-Benchmark-Sweep.ps1` 调的是 `Benchmark-Profile.ps1`，音频/字幕/容器映射不参与，所以它给出的 FPS 与码率可以用于选档，但不能当作正式批次的吞吐保证。
@@ -887,6 +896,7 @@ D:\Encoded\Movies\
 
   唯一可能偏紧的是"96 MB 固定开销"这一项对 WebP：1 MP 时实测 52 MB，仍在 96 MB 之内，像素项也无人超越。所以不需要按格式加系数，`-MaxWorkers` 跑 WebP 的安全边界不变（本机 32 GB、空闲 4.3 GB 时请求 4 直接放行，请求 8 会被内存上限削到 4 并写 `workers-memory-capped`）。真正的成本差异在**耗时**（约 2.6 倍），不在内存。
 - **JXL 写端不支持透明**：`jxlsave` 对 1/3 band 正常（`--lossless` 回读与源逐像素一致），但 4 band 一律报 `JxlEncoderSetBasicInfo error`，所以将来即使放开 JXL 输出也不能承诺保 alpha；当前 JXL 既不作为输入也不作为输出。RAW 同理不在范围内——`dcrawload` 虽注册，但真机文件未验证，且去马赛克/白平衡/色彩矩阵由谁决定没有共识，建议外部转 16-bit TIFF（本工具已支持）再压。
+
 
 
 

@@ -63,7 +63,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 | 续跑判定 | `function Test-ExistingOutput` | `Test-ExistingOutput`：既有输出四态 + 可复用指标（清单里的几何/体积/验证等级），返回 `Status`/`SkipReason`/`Metrics` |
 | 输出校验 | `function Test-OutputMatchesPlan` | `Test-OutputMatchesPlan`：结构比对 + 全解码验证，不符即抛；返回输出探测结果 |
 | 发布 | `function Publish-Output` | `Publish-Output`：发布前复查源未变 → 删旧清单 → `Replace`/`Move` → 返回发布后体积 |
-| 编码执行 | `function Invoke-FfmpegWithProgress` | `Invoke-FfmpegWithProgress`：异步读 `-progress`、看门狗（`Kill($true)` 终止进程树）、编码中 ETA、Ctrl+C；`Invoke-FfmpegSampleEstimate` 逐点短样本估算速度/输出体积，位置由纯函数 `Get-EstimateSampleOffsets` 给出，汇总用纯函数 `Get-MedianValue`（中位数抗单点异常） |
+| 编码执行 | `function Invoke-FfmpegWithProgress` | `Invoke-FfmpegWithProgress`：异步读 `-progress`、看门狗（`Kill($true)` 终止进程树）、编码中 ETA、Ctrl+C；`Invoke-FfmpegSampleEstimate` 逐点短样本估算速度/输出体积，位置由纯函数 `Get-EstimateSampleOffsets` 给出，逐点耗时用 `Measure-EstimateStartupOverhead` 量出的启动开销校正，是否继续采点由纯函数 `Test-EstimateSampleCostBudget` 决定，汇总用纯函数 `Get-MedianValue`（中位数抗单点异常） |
 | 通用进程 | `function Invoke-LoggedNative` | `Invoke-LoggedNative`：`ProcessStartInfo` 捕获双流、`-TimeoutSeconds`、`TimedOut` 标记 |
 | 探测与指纹 | `function Get-Probe` | `Get-Probe`（带探测超时）、`Get-ObjectField`、SHA256、`Get-EncoderParamSignature`、尺寸/字节格式化、AAC 回退码率 |
 | HDR 元数据 | `function ConvertTo-X265DisplayCoordinate` | `ConvertTo-X265DisplayCoordinate`（ffprobe 分数 → x265 整数，色度 1/50000、亮度 1/10000）、`Get-HdrSideDataSummary`（纯函数，拼 master-display / max-cll）、`Get-HdrSideData`（解码首帧取 SEI，失败返回 `$null`） |
@@ -175,7 +175,7 @@ V3.17.0 限制：当前版本启用的是 AMF 硬件编码；D3D11VA/AMF 硬件�
 | `-EstimateSampleSeconds` | 默认 8 秒；0 关闭编码前试样估时 | 正式编码前试编码，并在主编码进度中持续修正 ETA | 否 | CSV 估时字段、`encode-time-estimate` 事件 |
 | `-AmfRateControl` / `-AmfQuality` / `-AmfQpI` / `-AmfQpP` / `-AmfVbaq` / `-AmfPreAnalysis` | `cqp`（默认）/`qvbr`；`balanced`（默认）/`speed`/`quality`；QP 24/26（`ValidateRange(0,51)`）；两个开关在本机是空操作 | `New-FfmpegArgs` 的 AMF 分支 → `-rc`/`-qp_i`/`-qp_p`/`-quality` | 是（`encoderParamHash`） | CSV `RateControl`/`QpI`/`QpP`、`batch-start` |
 | `-ThermalMaxC` / `-ThermalResumeC` / `-ThermalPollSeconds` / `-ThermalMaxWaitMinutes` / `-ThermalProbeCommand` / `-ThermalProbeArguments` / `-ThermalJsonField` / `-ThermalRequireSensor` | 默认全关（`ThermalMaxC=0`）；回差默认 MaxC-8；字段默认 `hotspot_c,cpu_c` | `Wait-ThermalHeadroom`：只在文件之间暂停/恢复/停机，绝不在编码中途动手 | 否 | summary `thermalHalted`、`thermal-pause`/`thermal-resume` 事件 |
-| `-EstimateSamplePoints` | 默认 3（10%/50%/90% 取中位数）；短于约 8 分钟自动降为 1；上限 5 | `Get-EstimateSampleOffsets` 决定取样位置，`Invoke-FfmpegSampleEstimate` 逐点 `-ss` 试编码，`Get-MedianValue` 汇总体积与倍速 | 否 | `encode-time-estimate` 的 `samplePoints`/`sampleOffsetsPercent`/`sampleSpeeds`/`sampleBasis` |
+| `-EstimateSamplePoints` | 默认 3（10%/50%/90% 取中位数）；媒体预算为片长 15%，上限 5；采样成本超过本片预计编码耗时一半时提前收手 | `Get-EstimateSampleOffsets` 决定取样位置，`Invoke-FfmpegSampleEstimate` 逐点 `-ss` 试编码并扣除 `Measure-EstimateStartupOverhead` 量出的启动开销，`Test-EstimateSampleCostBudget` 决定是否再采一点，`Get-MedianValue` 汇总体积与倍速 | 否 | `encode-time-estimate` 的 `samplePoints`/`sampleOffsetsPercent`/`sampleSpeeds`/`sampleOverheadSeconds`/`sampleStoppedEarly`/`sampleBasis` |
 | `-InterlacePolicy` | `auto` 默认；`skip` 保留旧保护性跳过 | 声明隔行源默认加入 bwdif | 是（处理参数签名） | CSV、事件 |
 | `-InterlaceProbeSeconds` | `ValidateRange(0,10)`，默认 2；0 关闭探测（unknown 场序退回直接按逐行并告警） | unknown 场序分支：三点各取一窗跑 `idet`，隔行帧占比 ≥0.2 判隔行并按 TFF/BFF 比例定场序（`tt`/`bb`/`tb`），总帧 <20 判证据不足按逐行 | 否 | `interlace-probe-interlaced`/`-progressive`/`-failed` 关键行、`interlace-deinterlace-enabled` 的 `detectedBy` |
 | `-HardwareDecode` | `off`（默认）/`d3d11va`；本机实测硬解更慢，故默认关 | `New-FfmpegArgs` 在 `-i` 之前插 `-hwaccel d3d11va`；AMF 路径再加 `-hwaccel_output_format d3d11` 并令 `-pix_fmt d3d11`；带 bwdif 或非 h264/hevc/av1/vp9 源按文件退回软解（`hardware-decode-fallback`） | 否 | 关键行 `hardware-decode-enabled`、`batch-start` 的 `hardwareDecode` |
@@ -226,7 +226,7 @@ V3.17.0 限制：当前版本启用的是 AMF 硬件编码；D3D11VA/AMF 硬件�
 | `Test-Interlace-Detection.ps1`（V3.19.0） | 场序判定与取样单测（AST 抽取 `Get-InterlaceVerdict`/`Get-InterlaceProbeOffsets`）：清一色 TFF→`tt`、BFF→`bb`、接近→`tb`、19% 逐行 vs 21% 隔行、<20 帧 insufficient、三点位置递增不越界、1 秒片窗口夹到 0、退化输入空；再合成隔行/逐行样片跑真实 `idet` 验证计数可解析、方向正确、读不到源安静返回 `$null`，24 项断言 | 改 `-InterlaceProbeSeconds`/场序判定/`Get-InterlaceReading` |
 | `Test-Hdr-And-Hardware.ps1`（V3.19.0） | HDR10 直通与硬解参数：分数→整数换算（色度 1/50000、亮度 1/10000）、master-display/max-cll 拼装与字段缺失、`New-FfmpegArgs` 的 `-hwaccel` 必须在 `-i` 之前、AMF 零拷贝 `-pix_fmt d3d11`、`vpp_amf` 路径不写 `-pix_fmt`、x265 不加 `-hwaccel_output_format`；再用真实 x265 样片端到端验证输出 VUI 与 mastering/CLL SEI 逐值还原，31 项断言 | 改 HDR 分类、SEI 解析或硬解参数装配 |
 | `Test-Encoder-Fallback.ps1`（V3.17.1） | `Get-EncoderFallbackVerdict` 七类 stderr 的 Allowed/Class、IO 与 amf 特征同时出现时以 IO 为准、22 项断言、不调 FFmpeg | 改 AMF 回退条件 |
-| `Test-Estimate-Sampling.ps1`（V3.18.0） | `Get-MedianValue`（奇数/偶数/空/含 0 与负数/单点异常）与 `Get-EstimateSampleOffsets`（1/2/3/4/5 点的百分比与偏移、窗口不越界、短片降级、退化输入）、31 项断言、不调 FFmpeg | 改采样点位置、中位数汇总或降级预算 |
+| `Test-Estimate-Sampling.ps1`（V3.18.0 / V3.20.0） | `Get-MedianValue`（奇数/偶数/空/含 0 与负数/单点异常）、`Get-EstimateSampleOffsets`（1/2/3/4/5 点的百分比与偏移、窗口不越界、15% 媒体预算与可调收紧、退化输入）与 `Test-EstimateSampleCostBudget`（快编码器短片收手、长片继续、慢编码器采满、速度未知不阻塞）、42 项断言、不调 FFmpeg | 改采样点位置、媒体预算、启动开销校正或成本闸门 |
 | `Test-Docs-Consistency.ps1`（V3.18.2） | 文档与代码一致性契约：BOM 覆盖、§6 参数表双向、§5 状态表双向、测试清单三处对齐、版本号三处一致、事件名 kebab-case，17 项断言、不调 FFmpeg/libvips | 加参数、加状态、加测试、改版本号或改 Write-Log 事件名之后 |
 | `Test-Video-MinGain.ps1`（V3.16.1） | 视频侧收益门槛：关闭时变大仍发布并写 `output-larger-than-source`；门槛 3 时 `SKIPPED_NOT_SMALLER`、0 产物、0 清单、临时文件已清、`file-skipped-low-gain` 带 `gainPercent`/`minGainPercent`、summary `lowGainSkipCount=1`、退出码 0；真省 82% 的源照常发布。20 项断言，用真 FFmpeg，不建桩 | 改门槛判定或发布顺序 |
 | `Test-Thermal-Guard.ps1`（V3.16.2） | 取值规则单测（AST 抽取 `Get-HottestTemperatureField`：两路取最热、只点名一路、字符串数字、缺字段、读 0、空列表）＋真实批次端到端（探针先 95 ℃ 后 45 ℃ → `thermal-pause`/`thermal-resume`、两文件完成、退出码 0；探针不可读 + `-ThermalRequireSensor` → 停机、零行、退出码 1）。17 项断言 | 改 `Get-ThermalReading` / `Wait-ThermalHeadroom` |
@@ -428,6 +428,7 @@ Phase 2 追加的续跑与记账项：
 | worker 被强杀 | 运行中 `Stop-Process` 杀掉一个 worker | 该片 4 行按 `FAILED` 记账（原因指向 `worker-image-*-w<i>.console.log`）、其余 4 行 SUCCESS、exit=1 |
 | 父进程被强杀 | 运行中杀掉父 pwsh | 6 s 后无残留 worker（子进程每文件前查父 PID，消失即 `exit 1`） |
 | 并发期间第二实例 | 第一批并发运行中，对同一输出根再起一批 | 第二批整批 `SKIPPED_LOCKED`、exit=0（父进程持锁，worker 不参与抢锁） |
+
 
 
 

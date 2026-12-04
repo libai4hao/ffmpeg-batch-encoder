@@ -3,8 +3,8 @@
 # head-only probe unreliable are pure math — where to seek, and how to combine the windows.
 # 1) one window can land on an intro card (flat, tiny output) or an action scene (huge output),
 #    so the projection must come from a median, not from whichever scene happened to be at 0:00;
-# 2) sampling must never cost more than the encode it is estimating, so short clips fall back to
-#    one point instead of three.
+# 2) sampling must not cost more than the encode it is estimating; the budget is measured in expected
+#    encode time (startup overhead included), not in clip duration, so short clips still get a median.
 [CmdletBinding()]
 param()
 Set-StrictMode -Version Latest
@@ -66,18 +66,38 @@ foreach ($duration in @(600.0, 1200.0, 180.0)) {
     Assert-That (($sorted -join ",") -eq ($plan.Offsets -join ",")) "$duration 秒片段的偏移应递增"
 }
 
-# --- 短片段：采样不能比编码还贵，降为单点 ---
+# --- 短片段：媒体预算按 15% 放宽，真正的成本闸门交给下面的耗时占比断言 ---
 $short = Get-EstimateSampleOffsets -DurationSeconds 30 -SampleSeconds 2 -Points 3
-Assert-That ($short.Points -eq 1) "30 秒短片应降为 1 点（3 窗口占 20% 时长），实际 $($short.Points)"
-Assert-That ($short.Reduced) "降级时应标记 Reduced，日志才能解释为什么只采了一个点"
+Assert-That ($short.Points -eq 2) "30 秒短片按 15% 媒体预算应允许 2 点（4.5/2），实际 $($short.Points)"
+Assert-That ($short.Reduced) "降级时应标记 Reduced，日志才能解释为什么没采满"
+Assert-That (($short.Offsets[-1] + 2) -le 30.001) "短片最后一个窗口仍须落在片内"
 $fiveMin = Get-EstimateSampleOffsets -DurationSeconds 300 -SampleSeconds 8 -Points 3
-Assert-That ($fiveMin.Points -eq 1) "5 分钟片段 3×8 秒超过 5% 预算，应降为 1 点，实际 $($fiveMin.Points)"
+Assert-That ($fiveMin.Points -eq 3) "5 分钟片段的 3 点不应再被降级（旧 5% 预算的错杀），实际 $($fiveMin.Points)"
 $eightMin = Get-EstimateSampleOffsets -DurationSeconds 480 -SampleSeconds 8 -Points 3
-Assert-That ($eightMin.Points -eq 3) "8 分钟片段恰好够 3 点（24 秒 = 5%），实际 $($eightMin.Points)"
+Assert-That ($eightMin.Points -eq 3) "8 分钟片段应给满 3 点，实际 $($eightMin.Points)"
+$tenSeconds = Get-EstimateSampleOffsets -DurationSeconds 10 -SampleSeconds 8 -Points 3
+Assert-That ($tenSeconds.Points -eq 1) "10 秒片段 8 秒窗口超过 15% 预算，仍应降为 1 点，实际 $($tenSeconds.Points)"
+$fraction = Get-EstimateSampleOffsets -DurationSeconds 300 -SampleSeconds 8 -Points 3 -MaxSampleFraction 0.05
+Assert-That ($fraction.Points -eq 1) "显式收紧到 5% 预算时应回到单点，实际 $($fraction.Points)"
+
+# --- 成本闸门：按"预计编码耗时占比"而不是"片长占比"决定要不要再采一点 ---
+. ([scriptblock]::Create((Get-FunctionText $compress "Test-EstimateSampleCostBudget")))
+# 30 秒片、30x：整片约 1s，加 0.2s 启动；采到第 2 点后累计 0.53s，再要一点就超过半数编码耗时 → 收手。
+Assert-That (Test-EstimateSampleCostBudget -ElapsedSoFarSeconds 0.267 -OverheadSeconds 0.2 -WindowSeconds 2 -ProjectedSpeed 30 -DurationSeconds 30) "第一点之后还应允许再采一点"
+Assert-That (-not (Test-EstimateSampleCostBudget -ElapsedSoFarSeconds 0.53 -OverheadSeconds 0.2 -WindowSeconds 2 -ProjectedSpeed 30 -DurationSeconds 30)) "极快编码的短片在第二点后应停止继续采样"
+# 同样开销放到 5 分钟片上：整片 10s，三点才 1.4s → 继续。
+Assert-That (Test-EstimateSampleCostBudget -ElapsedSoFarSeconds 0.27 -OverheadSeconds 0.2 -WindowSeconds 2 -ProjectedSpeed 30 -DurationSeconds 300) "同样开销在长片上占比很小，应继续采样"
+# x265 slow 级（0.8x）：整片 375s，采样成本可忽略。
+Assert-That (Test-EstimateSampleCostBudget -ElapsedSoFarSeconds 3.0 -OverheadSeconds 0.9 -WindowSeconds 8 -ProjectedSpeed 0.8 -DurationSeconds 300) "慢编码器应允许采满"
+# 速度未知（首点失败）时不阻塞后续尝试。
+Assert-That (Test-EstimateSampleCostBudget -ElapsedSoFarSeconds 1.0 -OverheadSeconds 0.2 -WindowSeconds 2 -ProjectedSpeed 0 -DurationSeconds 30) "速度未知时应继续尝试"
+# 启动开销极大而片极短：0.5s 片、2s 窗口、启动 1.2s → 再采一点毫无意义。
+Assert-That (-not (Test-EstimateSampleCostBudget -ElapsedSoFarSeconds 1.3 -OverheadSeconds 1.2 -WindowSeconds 2 -ProjectedSpeed 10 -DurationSeconds 3)) "启动开销主导时应停止采样"
 
 # --- 退化输入 ---
 Assert-That ((Get-EstimateSampleOffsets -DurationSeconds 0 -SampleSeconds 8 -Points 3).Points -eq 0) "时长 0 应返回 0 点"
 Assert-That ((Get-EstimateSampleOffsets -DurationSeconds 600 -SampleSeconds 0 -Points 3).Points -eq 0) "采样秒数 0 应返回 0 点"
 
 if ($failures.Count -gt 0) { throw ("断言失败：`n - " + ($failures -join "`n - ")) }
-Write-Host "多点采样单测通过：中位数抗单点异常，长片三点分布到 10/50/90%，短片自动降为单点且不越界。（$passed 项断言）" -ForegroundColor Green
+Write-Host "多点采样单测通过：中位数抗单点异常，长片三点分布到 10/50/90%，短片按编码耗时占比给点并受窗口边界约束。（$passed 项断言）" -ForegroundColor Green
+

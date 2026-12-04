@@ -255,6 +255,11 @@ $script:EncodedSourceBytesTotal = 0.0
 $script:EncodedSecondsTotal = 0.0
 $script:EstimatedThroughputBytesPerSecond = 0.0
 $script:EstimatedEncodeSecondsTotal = 0.0
+# Per-invocation ffmpeg startup cost (process spawn + demux probe + encoder init), measured once per
+# encoder in a batch and reused. Estimate windows are short, so this fixed cost is a large share of a
+# sample's wall time and inflates the implied "speed"; subtracting it is what makes the ETA an
+# approximation instead of an upper bound.
+$script:EstimateStartupOverheadSeconds = @{}
 $script:FfmpegVersionDriftLogged = $false
 # Same once-per-batch treatment for "auto reused an output produced by the other codec".
 $script:EncoderPolicyReuseLogged = $false
@@ -714,18 +719,20 @@ function Get-MedianValue {
 function Get-EstimateSampleOffsets {
     # Pure helper: where to seek for each estimate window. Points are spread over the timeline so a
     # long file is sampled across its scenes rather than only at the head. Two guards: windows stay
-    # fully inside the clip, and sampling never consumes more than 5% of the clip's duration — on a
-    # 30-second short, three 2-second windows would cost more than the encode they estimate, so the
-    # point count is reduced instead.
+    # fully inside the clip, and the total sampled media stays under a fraction of the clip's duration.
+    # The fraction is only a crude bound on media time, not on cost: sampling a fast encoder's short
+    # clip is cheap in wall time, so the real budget is enforced in Invoke-FfmpegSampleEstimate, where
+    # measured speed and startup overhead make the cost comparable to the encode it estimates.
     [CmdletBinding()]
-    param([double]$DurationSeconds, [double]$SampleSeconds, [int]$Points = 3)
+    param([double]$DurationSeconds, [double]$SampleSeconds, [int]$Points = 3, [double]$MaxSampleFraction = 0.15)
     $emptyResult = [pscustomobject]@{ Points = 0; Offsets = @(); Percents = @(); Reduced = $false }
     if ($DurationSeconds -le 0 -or $SampleSeconds -le 0) { return $emptyResult }
     # PowerShell variable names are case-insensitive: naming the effective count $points would
     # silently overwrite the $Points parameter and make "was it reduced?" always false.
     $requestedPoints = $Points
     $window = [math]::Min($SampleSeconds, $DurationSeconds)
-    $budget = $DurationSeconds * 0.05
+    $fraction = if ($MaxSampleFraction -gt 0 -and $MaxSampleFraction -le 1) { $MaxSampleFraction } else { 0.15 }
+    $budget = $DurationSeconds * $fraction
     $maxPoints = [int][math]::Max(1, [math]::Floor($budget / $window))
     $effectivePoints = [int][math]::Min([math]::Max(1, $requestedPoints), [math]::Max(1, $maxPoints))
     $table = @{
@@ -746,6 +753,74 @@ function Get-EstimateSampleOffsets {
 }
 
 
+function Measure-EstimateStartupOverhead {
+    # Fixed cost of one ffmpeg invocation that produces almost no media: process spawn, demux probe,
+    # filter graph init, encoder init and muxer flush. Estimate windows are only a few seconds, so this
+    # cost is a large share of their wall time and, if left in, makes the projected speed look worse
+    # than it is (the ETA then reads as an upper bound).
+    # Two tiny probes (0.2s and 0.4s of media) give a line: intercept = overhead, slope = media rate.
+    # Result is cached per encoder for the whole batch, so the probe is paid once, not per file.
+    [CmdletBinding()]
+    param([string[]]$Arguments, [string]$EncoderKey, [int]$Index, [int]$Total, [string]$DisplayName, [string]$StderrLog, [string]$TempPath)
+    if ([string]::IsNullOrWhiteSpace($EncoderKey)) { return 0.0 }
+    if ($script:EstimateStartupOverheadSeconds.ContainsKey($EncoderKey)) { return [double]$script:EstimateStartupOverheadSeconds[$EncoderKey] }
+    $inputIndex = -1
+    for ($i = 0; $i -lt ($Arguments.Count - 1); $i++) { if ([string]$Arguments[$i] -eq "-i") { $inputIndex = $i; break } }
+    if ($inputIndex -lt 0) { return 0.0 }
+    $prefix = New-Object System.Collections.Generic.List[string]
+    $suffix = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt $inputIndex; $i++) { $prefix.Add([string]$Arguments[$i]) }
+    for ($i = $inputIndex; $i -lt ($Arguments.Count - 1); $i++) { $suffix.Add([string]$Arguments[$i]) }
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $probeSeconds = @(0.2, 0.4)
+    $elapsed = New-Object System.Collections.Generic.List[double]
+    foreach ($probe in $probeSeconds) {
+        $probePath = $TempPath + ".overhead.$([int]($probe * 10)).mp4"
+        if (Test-Path -LiteralPath $probePath) { try { Remove-Item -LiteralPath $probePath -Force } catch { Write-SwallowedException "reset-overhead-probe" $_.Exception.Message } }
+        $probeArgs = New-Object System.Collections.Generic.List[string]
+        foreach ($token in $prefix) { $probeArgs.Add($token) }
+        foreach ($token in $suffix) { $probeArgs.Add($token) }
+        $probeArgs.Add("-t"); $probeArgs.Add($probe.ToString("0.###", $culture)); $probeArgs.Add($probePath)
+        try {
+            $probeResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$probeArgs.ToArray()) -DurationSeconds $probe -Index $Index -Total $Total -DisplayName ("启动开销探针 / " + $DisplayName) -StderrLog $StderrLog -Quiet
+            if ($probeResult.ExitCode -ne 0) { return 0.0 }
+            $elapsed.Add([double]$probeResult.ElapsedSeconds)
+        } catch {
+            return 0.0
+        } finally {
+            if (Test-Path -LiteralPath $probePath) { try { Remove-Item -LiteralPath $probePath -Force } catch { Write-SwallowedException "delete-overhead-probe" $_.Exception.Message } }
+        }
+    }
+    if ($elapsed.Count -lt 2) { return 0.0 }
+    # elapsed = overhead + media/rate; the second probe adds 0.2s of media, so the delta is that
+    # media's cost and the intercept follows. Clamped because timer noise can invert the slope on a
+    # machine where both probes end up in the same scheduler tick.
+    $delta = [double]$elapsed[1] - [double]$elapsed[0]
+    $overhead = [double]$elapsed[0] - $delta
+    if ($overhead -lt 0) { $overhead = 0.0 }
+    if ($overhead -gt [double]$elapsed[0]) { $overhead = [double]$elapsed[0] }
+    $overhead = [math]::Round($overhead, 3)
+    $script:EstimateStartupOverheadSeconds[$EncoderKey] = $overhead
+    return $overhead
+}
+
+
+function Test-EstimateSampleCostBudget {
+    # Pure guard for "is the next window still worth it?". The comparison is against the clip's own
+    # projected encode time, not its duration: a 30-second clip encoded at 30x takes about a second,
+    # so a second startup plus a window would already cost more than the encode it estimates.
+    # Returns $true when another point fits in the remaining budget.
+    [CmdletBinding()]
+    param([double]$ElapsedSoFarSeconds, [double]$OverheadSeconds, [double]$WindowSeconds, [double]$ProjectedSpeed, [double]$DurationSeconds, [double]$CeilingShare = 0.5)
+    if ($ProjectedSpeed -le 0 -or $DurationSeconds -le 0) { return $true }
+    $share = if ($CeilingShare -gt 0 -and $CeilingShare -le 1) { $CeilingShare } else { 0.5 }
+    $projectedEncode = ($DurationSeconds / $ProjectedSpeed) + [math]::Max(0.0, $OverheadSeconds)
+    if ($projectedEncode -le 0) { return $true }
+    $nextPointCost = [math]::Max(0.0, $OverheadSeconds) + ($WindowSeconds / $ProjectedSpeed)
+    return (-not (($ElapsedSoFarSeconds + $nextPointCost) -gt ($projectedEncode * $share)))
+}
+
+
 function Invoke-FfmpegSampleEstimate {
     [CmdletBinding()]
     param(
@@ -754,7 +829,7 @@ function Invoke-FfmpegSampleEstimate {
         [int]$Points = 1
     )
     $culture = [Globalization.CultureInfo]::InvariantCulture
-    $empty = [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=0.0; SampleSeconds=0.0; SampleBytes=0L; BytesPerSecond=0.0; Points=0; Percents=@(); Reason="sampling-disabled-or-short-file" }
+    $empty = [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=0.0; SampleSeconds=0.0; SampleBytes=0L; BytesPerSecond=0.0; Points=0; Percents=@(); Reason="sampling-disabled-or-short-file"; OverheadSeconds=0.0; StoppedEarly=$false }
     if ($SampleSeconds -le 0 -or $DurationSeconds -lt 3 -or $Arguments.Count -lt 2) { return $empty }
     $window = [math]::Min([double]$SampleSeconds, [math]::Max(2.0, [math]::Min(15.0, $DurationSeconds * 0.05)))
     $plan = Get-EstimateSampleOffsets -DurationSeconds $DurationSeconds -SampleSeconds $window -Points $Points
@@ -774,8 +849,19 @@ function Invoke-FfmpegSampleEstimate {
     $speeds = New-Object System.Collections.Generic.List[double]
     $rates = New-Object System.Collections.Generic.List[double]
     $failures = New-Object System.Collections.Generic.List[string]
+    $executedPercents = New-Object System.Collections.Generic.List[double]
     $elapsedTotal = 0.0
     $succeeded = 0
+    $stoppedEarly = $false
+    # One probe per encoder for the batch; every window's wall time carries this cost.
+    $encoderKey = ""
+    for ($i = 0; $i -lt ($Arguments.Count - 1); $i++) {
+        if ([string]$Arguments[$i] -eq "-c:v") { $encoderKey = [string]$Arguments[$i + 1]; break }
+    }
+    $overhead = Measure-EstimateStartupOverhead -Arguments $Arguments -EncoderKey $encoderKey -Index $Index -Total $Total -DisplayName $DisplayName -StderrLog $StderrLog -TempPath $TempPath
+    # Sampling may cost at most half of the encode it is estimating. Below that the extra points buy
+    # a real median; above it (tiny clip, very fast encoder) one window already tells us enough.
+    $sampleCostCeilingShare = 0.5
     for ($p = 0; $p -lt $plan.Points; $p++) {
         $offset = [double]$plan.Offsets[$p]
         $samplePath = $TempPath + ".estimate.$($p + 1).mp4"
@@ -794,17 +880,37 @@ function Invoke-FfmpegSampleEstimate {
             $sampleResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$sampleArgs.ToArray()) -DurationSeconds $window -Index $Index -Total $Total -DisplayName $label -StderrLog $StderrLog -Quiet
             $elapsedTotal += [double]$sampleResult.ElapsedSeconds
             if ($sampleResult.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $samplePath)) { $failures.Add("point$($p + 1):encode-failed"); continue }
+            # ffmpeg's own speed divides media time by wall time since process start, so it carries
+            # the startup cost. With the overhead measured above, the encode rate of the window alone
+            # is window/(elapsed-overhead) — the number the full encode actually runs at.
+            $encodeSecondsForWindow = [double]$sampleResult.ElapsedSeconds - $overhead
             $speed = 0.0
-            if ($sampleResult.LastProgress -and $sampleResult.LastProgress.ContainsKey("speed")) {
-                $speedText = ([string]$sampleResult.LastProgress["speed"]).TrimEnd('x')
-                [void][double]::TryParse($speedText, [Globalization.NumberStyles]::Any, $culture, [ref]$speed)
+            if ($overhead -gt 0 -and $encodeSecondsForWindow -gt 0.02) {
+                $speed = $window / $encodeSecondsForWindow
+            } else {
+                if ($sampleResult.LastProgress -and $sampleResult.LastProgress.ContainsKey("speed")) {
+                    $speedText = ([string]$sampleResult.LastProgress["speed"]).TrimEnd('x')
+                    [void][double]::TryParse($speedText, [Globalization.NumberStyles]::Any, $culture, [ref]$speed)
+                }
+                if ($speed -le 0 -and $sampleResult.ElapsedSeconds -gt 0) { $speed = $window / $sampleResult.ElapsedSeconds }
             }
-            if ($speed -le 0 -and $sampleResult.ElapsedSeconds -gt 0) { $speed = $window / $sampleResult.ElapsedSeconds }
             $sampleBytes = [long](Get-Item -LiteralPath $samplePath).Length
             if ($speed -le 0 -or $sampleBytes -le 0) { $failures.Add("point$($p + 1):no-metric"); continue }
             $speeds.Add([double]$speed)
             $rates.Add([double]$sampleBytes / $window)
+            $executedPercents.Add([double]$plan.Percents[$p])
             $succeeded++
+            # Cost guard, evaluated against the clip's own projected encode rather than its duration:
+            # a 30-second clip at 30x encodes in one second, so three 2-second windows plus three
+            # startups would cost more than the encode itself.
+            if ($p -lt ($plan.Points - 1)) {
+                $medianSoFar = Get-MedianValue -Values $speeds.ToArray()
+                $continueSampling = Test-EstimateSampleCostBudget -ElapsedSoFarSeconds $elapsedTotal -OverheadSeconds $overhead -WindowSeconds $window -ProjectedSpeed $medianSoFar -DurationSeconds $DurationSeconds -CeilingShare $sampleCostCeilingShare
+                if (-not $continueSampling) {
+                    $stoppedEarly = $true
+                    break
+                }
+            }
         } catch {
             $failures.Add("point$($p + 1):" + $_.Exception.Message)
         } finally {
@@ -812,15 +918,16 @@ function Invoke-FfmpegSampleEstimate {
         }
     }
     if ($succeeded -eq 0) {
-        return [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=[math]::Round($elapsedTotal,2); SampleSeconds=$window; SampleBytes=0L; BytesPerSecond=0.0; Points=$plan.Points; Percents=@($plan.Percents); Reason=($failures -join "; ") }
+        return [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=[math]::Round($elapsedTotal,2); SampleSeconds=$window; SampleBytes=0L; BytesPerSecond=0.0; Points=$plan.Points; Percents=@($plan.Percents); Reason=($failures -join "; "); OverheadSeconds=$overhead; StoppedEarly=$false }
     }
     $medianRate = Get-MedianValue -Values $rates.ToArray()
     $medianSpeed = Get-MedianValue -Values $speeds.ToArray()
     # SampleBytes keeps its historical meaning (bytes for one window) so the caller's
     # bytes * duration/window projection stays untouched; it is now the median window, not the head.
     $reason = "measured-$succeeded-of-$($plan.Points)-points"
+    if ($stoppedEarly) { $reason += "; stopped-early-by-cost-guard" }
     if ($failures.Count -gt 0) { $reason += "; failed=" + ($failures -join "; ") }
-    return [pscustomobject]@{ Success=$true; Speed=[math]::Round($medianSpeed,3); ElapsedSeconds=[math]::Round($elapsedTotal,2); SampleSeconds=$window; SampleBytes=[long][math]::Round($medianRate * $window); BytesPerSecond=[math]::Round($medianRate,1); Points=$plan.Points; Percents=@($plan.Percents); Speeds=@($speeds.ToArray()); Reason=$reason }
+    return [pscustomobject]@{ Success=$true; Speed=[math]::Round($medianSpeed,3); ElapsedSeconds=[math]::Round($elapsedTotal,2); SampleSeconds=$window; SampleBytes=[long][math]::Round($medianRate * $window); BytesPerSecond=[math]::Round($medianRate,1); Points=$succeeded; Percents=@($executedPercents.ToArray()); Speeds=@($speeds.ToArray()); Reason=$reason; OverheadSeconds=$overhead; StoppedEarly=$stoppedEarly }
 }
 
 
@@ -2521,9 +2628,11 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 $estimatedBatchRemainingSeconds = $currentEncodeRemaining + $futureQueueEstimate
                 $estimatedBatchFinishAt = (Get-Date).AddSeconds($estimatedBatchRemainingSeconds).ToString("yyyy-MM-dd HH:mm:ss")
                 $batchElapsedNow = ((Get-Date) - $script:RunStarted).TotalSeconds
-                $sampleBasisText = if ($estimate.Points -gt 1) { "$($estimate.Points) 点采样（$([string]::Join('/', @($estimate.Percents | ForEach-Object { [int]($_ * 100) })))%）中位数外推" } else { "片头单点样本线性外推" }
+                $sampleBasisText = if ($estimate.Points -gt 1) { "$($estimate.Points) 点采样（$([string]::Join('/', @($estimate.Percents | ForEach-Object { [int]($_ * 100) })))%）中位数外推" } elseif (@($estimate.Percents).Count -gt 0) { "单点样本（$([int](@($estimate.Percents)[0] * 100))%）线性外推" } else { "单点样本线性外推" }
                 $sizeBandText = if ($estimate.Points -ge 3) { "0.8–1.25 倍" } else { "0.5–1.5 倍" }
-                Write-Log (("处理前预估：{0} | 编码器={1} | 采样 {2:N1}s 媒体 × {3} 点 / {4:N1}s 实耗 | 预计本文件总耗时（含采样）{5} | 实时倍速 {6:N2}x | 预计输出 {7:N2} MB | 预计缩减 {8:N2}% | 本批次预计剩余 {9} | 预计完成 {10}（{11}：体积误差实测 {12}；耗时预估偏保守，实测实际比预估快 1.2–1.8 倍，因为每个采样窗口都要付一次进程与编码器启动开销；执行中按真实进度修正）" -f $File.Name,$actualEncoder,$estimate.SampleSeconds,$estimate.Points,$estimate.ElapsedSeconds,(Format-Clock $estimatedEncodeSeconds),$estimateRealtimeFactor,($estimatedOutputBytes/1MB),$estimatedReductionPercent,(Format-Clock $estimatedBatchRemainingSeconds),$estimatedBatchFinishAt,$sampleBasisText,$sizeBandText)) "INFO" "encode-time-estimate" @{ source=$File.FullName; encoder=$actualEncoder; sampleMediaSeconds=$estimate.SampleSeconds; samplePoints=$estimate.Points; sampleOffsetsPercent=@($estimate.Percents | ForEach-Object { [int]($_ * 100) }); sampleSpeeds=@($estimate.Speeds); sampleElapsedSeconds=$estimate.ElapsedSeconds; estimateRealtimeFactor=$estimateRealtimeFactor; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimatedBatchRemainingSeconds=$estimatedBatchRemainingSeconds; estimatedBatchFinishAt=$estimatedBatchFinishAt; elapsedBeforeEncodeSeconds=[math]::Round($batchElapsedNow,1); pendingSourceBytes=[long]$script:PendingSourceBytes; estimatedOutputBytes=[long]$estimatedOutputBytes; estimatedReductionPercent=$estimatedReductionPercent; estimateSampleSeconds=$EstimateSampleSeconds; sampleBasis=$(if ($estimate.Points -gt 1) { "median-of-$($estimate.Points)" } else { "head" }); sizeErrorBand=$sizeBandText } -Key -Tone decision
+                $overheadText = "已扣除采样启动开销 {0:N2}s/次" -f [double]$estimate.OverheadSeconds
+                $stoppedText = if ($estimate.StoppedEarly) { "；采样成本已占预计编码耗时一半，按预算提前收手" } else { "" }
+                Write-Log (("处理前预估：{0} | 编码器={1} | 采样 {2:N1}s 媒体 × {3} 点 / {4:N1}s 实耗 | 预计本文件总耗时（含采样）{5} | 实时倍速 {6:N2}x | 预计输出 {7:N2} MB | 预计缩减 {8:N2}% | 本批次预计剩余 {9} | 预计完成 {10}（{11}：体积误差实测 {12}；{13}{14}；执行中按真实进度修正）" -f $File.Name,$actualEncoder,$estimate.SampleSeconds,$estimate.Points,$estimate.ElapsedSeconds,(Format-Clock $estimatedEncodeSeconds),$estimateRealtimeFactor,($estimatedOutputBytes/1MB),$estimatedReductionPercent,(Format-Clock $estimatedBatchRemainingSeconds),$estimatedBatchFinishAt,$sampleBasisText,$sizeBandText,$overheadText,$stoppedText)) "INFO" "encode-time-estimate" @{ source=$File.FullName; encoder=$actualEncoder; sampleMediaSeconds=$estimate.SampleSeconds; samplePoints=$estimate.Points; sampleOffsetsPercent=@($estimate.Percents | ForEach-Object { [int]($_ * 100) }); sampleSpeeds=@($estimate.Speeds); sampleElapsedSeconds=$estimate.ElapsedSeconds; sampleOverheadSeconds=[double]$estimate.OverheadSeconds; sampleStoppedEarly=[bool]$estimate.StoppedEarly; estimateRealtimeFactor=$estimateRealtimeFactor; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimatedBatchRemainingSeconds=$estimatedBatchRemainingSeconds; estimatedBatchFinishAt=$estimatedBatchFinishAt; elapsedBeforeEncodeSeconds=[math]::Round($batchElapsedNow,1); pendingSourceBytes=[long]$script:PendingSourceBytes; estimatedOutputBytes=[long]$estimatedOutputBytes; estimatedReductionPercent=$estimatedReductionPercent; estimateSampleSeconds=$EstimateSampleSeconds; sampleBasis=$(if ($estimate.Points -gt 1) { "median-of-$($estimate.Points)" } else { "single" }); sizeErrorBand=$sizeBandText } -Key -Tone decision
                 if ($estimatedReductionPercent -lt $MinGainPercent) {
                     Write-Log ("预估压缩收益低于门槛（预计 {0:N2}% / 门槛 {1}%）；实际输出仍会经过完整收益校验。" -f $estimatedReductionPercent,$MinGainPercent) "WARN" "preflight-low-gain-risk" @{ source=$File.FullName; estimatedReductionPercent=$estimatedReductionPercent; minGainPercent=$MinGainPercent; estimatedOutputBytes=[long]$estimatedOutputBytes; willSkipEarly=[bool]$SkipIfEstimatedGainBelowThreshold }
                     if ($SkipIfEstimatedGainBelowThreshold) {
