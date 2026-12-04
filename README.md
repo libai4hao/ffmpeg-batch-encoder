@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.22.1
+# FFmpeg Multi-Resolution Batch Encoding Kit — V3.23.0
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -859,6 +859,56 @@ D:\Encoded\Movies\
 
 **还没做**：`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）；ICC/XMP/IPTC 保真（16 位位深已由 `Test-Image-Tiff.ps1` 覆盖：16 位 TIFF → 16 位 PNG）。静态契约由 `Test-Media-Contract.ps1` 把关。
 
+## 10. 音频批量压缩（V3.23.0）
+
+`Compress-Audio.ps1` 是独立音频引擎，不依赖视频/图片脚本。它用 `ffprobe` 先探测再决定路由：**绝不做有损→有损**（MP3 不重压成 MP3），无损源默认转 FLAC 归档，已是裸 FLAC 的直接跳过。
+
+```powershell
+# 归档（默认）：无损源 → <base>.archive.flac，落在指定输出目录，保留相对结构
+.\Compress-Audio.ps1 -InputPath "D:\Music" -OutputPath "D:\Archive" -Recursive
+
+# 源目录模式：产物写到源文件旁边
+.\Compress-Audio.ps1 -InputPath "D:\Music" -OutputMode source -Recursive
+
+# 便携 AAC / 紧凑 Opus：必须显式选预设
+.\Compress-Audio.ps1 -InputPath "D:\Music" -OutputMode source -Preset portable-aac -Recursive
+.\Compress-Audio.ps1 -InputPath "D:\Music" -OutputPath "D:\Portable" -Preset compact-opus -Recursive
+
+# 只看路由结果，不编码
+.\Compress-Audio.ps1 -InputPath "D:\Music" -OutputMode source -WhatIf
+```
+
+| 参数 | 说明 |
+| --- | --- |
+| `-InputPath` | 必填。文件或目录（`-Recursive` 时递归）。候选扩展名 20 个（mp3/m4a/aac/flac/wav/wave/aiff/aif/ogg/oga/opus/wma/mka/ape/wv/caf/ac3/eac3/dts/amr）。 |
+| `-OutputPath` | external 模式的输出根（缺省时 throw）；与 `-OutputMode source` 互斥。 |
+| `-OutputMode` | `external`（默认，镜像结构）或 `source`（源文件旁，`<base>.archive.flac` / `.portable.m4a` / `.compact.opus`）。 |
+| `-Preset` | `archive`（默认，无损→FLAC）、`preserve`（只探测不产出）、`portable-aac`、`compact-opus`。 |
+| `-AudioMinGainPercent` | 默认 `2`。FLAC 产物比源小于此比例时判 `SKIPPED_LOW_GAIN` 不发布。 |
+| `-Overwrite` | 允许覆盖既有产物（需 sidecar 配对）。 |
+| `-WhatIf` | 只探测与路由，不编码不发布。 |
+| `-ExitWithCode` | 向调用进程返回真实退出码（0/1/2）。默认把退出码存入 `$global:AudioBatchExitCode` 并返回批次汇总对象。 |
+| `-LogDir` | 日志目录本身。缺省 external = `<OutputPath>\_logs`，source = 第一个输入根的 `_logs`。 |
+
+**三态判定**：每个候选先查既有产物 + sidecar（`*.audio-batch.json`），配对完整且源指纹一致 → `SKIPPED_EXISTS`；参数变化 → `SKIPPED_STALE_EXISTING`；没有 sidecar 的裸产物 → `SKIPPED_UNTRACKED_EXISTING`（不区分 `-Overwrite`，和视频 `source` 模式同款保护）。
+
+**状态枚举**：`COMPLETED` / `SKIPPED_EXISTS` / `SKIPPED_STALE_EXISTING` / `SKIPPED_UNTRACKED_EXISTING` / `SKIPPED_ALREADY_OPTIMAL` / `SKIPPED_ALREADY_LOSSY` / `SKIPPED_UNSUPPORTED` / `SKIPPED_LOW_GAIN` / `FAILED`。报表 `report-audio-<UTC>.csv` 与事件 `events-audio-<UTC>.jsonl` 落在日志目录。
+
+**退出码**：`0` 全部成功或跳过；`1` 有失败；`2` 没有候选音频。
+
+## 11. 队列机器接口（V3.23.0）
+
+三个引擎（`Compress-Video.ps1` / `Compress-Image.ps1` / `Compress-Audio.ps1`）都接受同一组四参数，供桌面队列按作业启动引擎；**不传 `-QueueJobId` 时行为与 V3.22.1 完全一致**，CLI 用户可以忽略。
+
+| 参数 | 说明 |
+| --- | --- |
+| `-QueueJobId` | 作业标识；为空 = 普通批次。非空时才激活下面三个路径参数。 |
+| `-QueueProgressPath` | 追加写 JSONL，每行 `stage` / `percent` / `fps` / `speed` / `etaSeconds` / `encoder` / `sourceBytes` / `outputBytes` / `timestampUtc` / `jobId`。 |
+| `-QueueResultPath` | 批次结束时原子写 JSON：`exitCode` / `status` / `output` / `skipReason` / `manifestPath` / `validationLevel` / `jobId` / `runId`。 |
+| `-CancelFilePath` | 该文件出现即取消：删 `.partial`、不发布、`exit 90`（即使没传 `-ExitWithCode`）。 |
+
+**阶段**：`probe` → `encode` → `verify` → `publish`（每个文件一轮），收尾 `completed` / `cancelled`。`percent` 单调不减，跨文件累计（`(index-1 + fileFraction)/total × 100`）。写进度或写结果失败只记一条 WARN 事件（`queue-progress-write-failed` / `queue-result-write-failed`），**绝不中断编码**。图片引擎只在串行路径（`-ImageConcurrency 1`）上报进度，并行受限并发下只写 result。
+
 ## 退出码与计划任务
 
 单独运行 `Compress-Video.ps1` 时，默认把批次退出状态保存在 `$global:FFmpegBatchExitCode`，同时在返回值里给出一个 `kind = "batch-summary"` 的结果对象（`runId`/`filesFound`/`success`/`failed`/`skipped`/`aborted`/`exitCode`/日志路径），调用方不必再读全局变量。若要让单文件批处理直接向调用进程返回真实退出码（0 成功、1 有失败/需处理输出、2 没有找到输入视频），增加 `-ExitWithCode`：
@@ -868,7 +918,6 @@ D:\Encoded\Movies\
 ```
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
-
 ## 已知限制（V3.22.1）
 
 - **GPU 采样看到的是驱动愿意报的东西**：AMD RX 6650 XT 只有一个 `engtype_video`（编解码合并）和一个 `engtype_3d`，没有独立的 VideoDecode/VideoEncode 计数器，所以这台机器上分不清"在解码"还是"在编码"，只能看视频引擎是否打满；换 NVIDIA 才会出现分开的四类。`Get-Counter` 全通配一次约 2 秒，采样间隔低于 3 秒意义不大；`typeperf` 虽快但实例集合在启动时固定，抓不到采样开始后才启动的 ffmpeg，因此没采用。

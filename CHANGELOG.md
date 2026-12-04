@@ -1,5 +1,14 @@
 # Changelog
 
+## V3.23.0 — 图片源目录输出、独立音频引擎、队列机器接口（2026-12-05）
+
+V3.23.0 媒体队列计划的第一阶段：只做引擎层，CLI 立即可用；Queue.Core / WPF 桌面队列 / 复盘系统留到第二阶段。三件事：
+
+- **图片 `-OutputMode source`**：`Compress-Image.ps1` 新增 `-OutputMode external|source`，默认 `external` 与 V3.22.1 完全一致。`source` 把 `<base>.optimized.<ext>` 写到源文件旁，沿用视频引擎的裁定——没有集中输出根，所以跳过输出根位置检查与根级互斥量，碰撞预检与 partial 原子发布照旧兜底；目录扫描排除 `*.optimized.*` 保证重跑幂等；显式传入 `.optimized.` 文件直接拒绝；manifest 与 worker 作业文件都记 `outputMode`；source 模式不给 worker 传 `-OutputPath`。
+- **独立音频引擎 `Compress-Audio.ps1`**：`ffprobe` 先探测再路由，`-Preset archive|preserve|portable-aac|compact-opus`。**绝不做有损→有损**（`SKIPPED_ALREADY_LOSSY`），裸 FLAC 判 `SKIPPED_ALREADY_OPTIMAL`，DSD 与解不开的文件判 `SKIPPED_UNSUPPORTED`，MKA/WAV 容器里的 FLAC/PCM 轨照样归档。无损产物按流做 framemd5 比对后才发布；`-AudioMinGainPercent`（默认 2）不够省的判 `SKIPPED_LOW_GAIN`；比源大的产物绝不发布；没有 sidecar 的裸产物绝不覆盖。
+- **队列机器接口**：三个引擎都接受 `-QueueJobId` / `-QueueProgressPath` / `-QueueResultPath` / `-CancelFilePath`；`QueueJobId` 为空时行为与 V3.22.1 完全一致。进度按阶段写 JSONL（`probe`→`encode`→`verify`→`publish`，收尾 `completed`/`cancelled`），`percent` 单调不减；结果原子写；取消删 `.partial` 并以 90 退出（即使没传 `-ExitWithCode`）；进度/结果写失败只记 `queue-progress-write-failed` / `queue-result-write-failed` WARN，绝不中断编码。
+- **测试**：新增 `Test-Image-Source-Output.ps1`（18 项）、`Test-Audio-Routing.ps1`（15 项）、`Test-Audio-Encode.ps1`（15 项）、`Test-Queue-Machine-Interface.ps1`（26 项）；既有套件全部保持全绿。
+- **不变**：视频编码参数、`encoderParamHash` 输入、视频 manifest `schemaVersion`、`kitVersion`、视频状态枚举均未改动。
 ## V3.22.1 — HWiNFO 适配按真机布局修正（2026-12-04）
 
 V3.22.0 的读取器是按公开文档里的教科书布局写的，真机一接就露馅：HWiNFO 8 的共享内存既不是 264/316/320，头部第 24/36 个字段也不是"整段长度"。三处硬修：
