@@ -21,3 +21,6 @@ Thumbs.db
 
 # 编码输出目录（Run-NightBatch 默认落点）
 encoded/
+
+# git worktree 隔离工作区
+.worktrees/
