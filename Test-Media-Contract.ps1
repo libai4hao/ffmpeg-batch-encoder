@@ -511,6 +511,39 @@ if ($null -ne $savingsFn) {
 }
 
 # ----------------------------------------------
+# 14. 封面流与参数作用域（V3.24.0）
+# ----------------------------------------------
+# 真机翻车点（Commit 2 端到端首次跑就撞上）：New-FfmpegArgs 里只要漏一处不限流的 -c:v，
+# 它会覆盖后面的 -c:v:1 copy，封面被重编成 hevc，mp4 直接报
+# "Could not find tag for codec hevc in stream #2"。所以这里断言的不是"有没有封面参数"，
+# 而是"主视频专属选项一条都不许出现在不限流形态"。
+$argsFn = (Get-Ast $videoScript).FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "New-FfmpegArgs"
+}, $true) | Select-Object -First 1
+if ($null -ne $argsFn) {
+    $argsFnText = $argsFn.Extent.Text
+    $unscopedTokens = @([regex]::Matches($argsFnText, '"(?<opt>-(?:c:v|pix_fmt|profile:v|tag:v|vf|color_range|color_primaries|color_trc|colorspace|fps_mode))"') | ForEach-Object { $_.Groups['opt'].Value } | Select-Object -Unique)
+    Add-Result "封面作用域" "主视频选项一律限流到 v:0" '不存在不限流的 -c:v/-pix_fmt/-profile:v/-tag:v/-vf/-color_*/-fps_mode' $(if ($unscopedTokens.Count -eq 0) { "全部限域" } else { "不限流：$($unscopedTokens -join ' ')；会把 -c:v:1 copy 覆盖掉" }) $(if ($unscopedTokens.Count -eq 0) { "PASS" } else { "FAIL" })
+    $requiredScoped = @('-c:v:0','-pix_fmt:v:0','-profile:v:0','-tag:v:0','-filter:v:0','-color_range:v:0','-color_primaries:v:0','-color_trc:v:0','-colorspace:v:0','-fps_mode:v:0')
+    $missingScoped = @($requiredScoped | Where-Object { $argsFnText -notmatch [regex]::Escape('"' + $_ + '"') })
+    # 两个编码器分支各有一处 -c:v:0；只有一处说明另一条分支还在用旧的 -c:v。
+    $encoderKeyCount = ([regex]::Matches($argsFnText, [regex]::Escape('"-c:v:0"'))).Count
+    $scopedOk = $missingScoped.Count -eq 0 -and $encoderKeyCount -ge 2
+    Add-Result "封面作用域" "限域项齐全且两条编码器分支都改到" '10 个 :v:0 选项齐全，"-c:v:0" ≥ 2 处' $(if ($scopedOk) { "齐全（-c:v:0 出现 $encoderKeyCount 次）" } else { "缺：$($missingScoped -join ' ')；-c:v:0 出现 $encoderKeyCount 次" }) $(if ($scopedOk) { "PASS" } else { "FAIL" })
+    # 顺序即语义：封面 map 排在所有音频/字幕 map 之后，v:0 才是主视频、v:1 才是封面。
+    $coverIdx = $argsFnText.IndexOf('$ffArgs.Add("-disposition:v:1")')
+    $audioMapIdx = $argsFnText.IndexOf('for ($i=0; $i -lt $audioStreams.Count; $i++)')
+    $subMapIdx = $argsFnText.IndexOf('for ($i=0; $i -lt $subStreams.Count; $i++)')
+    $orderOk = $coverIdx -gt 0 -and $coverIdx -gt $audioMapIdx -and $coverIdx -gt $subMapIdx -and $argsFnText -match '"-c:v:1"'
+    Add-Result "封面作用域" "封面 map 排在音频/字幕之后" 'disposition:v:1 晚于音频与字幕映射循环，且带 -c:v:1 copy' $(if ($orderOk) { "封面块偏移 $coverIdx（音频 $audioMapIdx / 字幕 $subMapIdx）" } else { "顺序或 copy 缺失（封面 $coverIdx / 音频 $audioMapIdx / 字幕 $subMapIdx）" }) $(if ($orderOk) { "PASS" } else { "FAIL" })
+} else {
+    Add-Result "封面作用域" "主视频选项一律限流到 v:0" "Compress-Video.ps1 定义 New-FfmpegArgs" "未找到函数" "FAIL"
+    Add-Result "封面作用域" "限域项齐全且两条编码器分支都改到" "Compress-Video.ps1 定义 New-FfmpegArgs" "未找到函数" "FAIL"
+    Add-Result "封面作用域" "封面 map 排在音频/字幕之后" "Compress-Video.ps1 定义 New-FfmpegArgs" "未找到函数" "FAIL"
+}
+
+# ----------------------------------------------
 # 汇总
 # ----------------------------------------------
 $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count

@@ -927,6 +927,25 @@ function Invoke-FfmpegSampleEstimate {
     )
     $culture = [Globalization.CultureInfo]::InvariantCulture
     $empty = [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=0.0; SampleSeconds=0.0; SampleBytes=0L; BytesPerSecond=0.0; Points=0; Percents=@(); Reason="sampling-disabled-or-short-file"; OverheadSeconds=0.0; StoppedEarly=$false }
+    # 采样只在主输入上做：带封面的参数里还有第二个 -i 与 -map 1:0 / -c:v:1 copy，直接复用会让
+    # 每个窗口都额外 mux 一张 30~40 KB 的封面，样本体积与码率系统性偏高，ETA 跟着偏大。
+    # 这里对参数做一次净化（而不是靠调用方记得传干净参数），调用方将来怎么传都不影响估算口径。
+    $samplingArgs = New-Object System.Collections.Generic.List[string]
+    $inputCount = 0
+    for ($i = 0; $i -lt $Arguments.Count; $i++) {
+        $token = [string]$Arguments[$i]
+        if ($token -eq "-i") {
+            $inputCount++
+            if ($inputCount -gt 1) { $i++; continue }
+            $samplingArgs.Add($token)
+            if ($i + 1 -lt $Arguments.Count) { $i++; $samplingArgs.Add([string]$Arguments[$i]) }
+            continue
+        }
+        if ($inputCount -gt 1 -and ($token -eq "-c:v:1" -or $token -eq "-disposition:v:1")) { $i++; continue }
+        if ($inputCount -gt 1 -and $token -eq "-map" -and ($i + 1) -lt $Arguments.Count -and ([string]$Arguments[$i + 1]).StartsWith("1:")) { $i++; continue }
+        $samplingArgs.Add($token)
+    }
+    $Arguments = [string[]]$samplingArgs.ToArray()
     if ($SampleSeconds -le 0 -or $DurationSeconds -lt 3 -or $Arguments.Count -lt 2) { return $empty }
     $window = [math]::Min([double]$SampleSeconds, [math]::Max(2.0, [math]::Min(15.0, $DurationSeconds * 0.05)))
     $plan = Get-EstimateSampleOffsets -DurationSeconds $DurationSeconds -SampleSeconds $window -Points $Points
@@ -953,7 +972,10 @@ function Invoke-FfmpegSampleEstimate {
     # One probe per encoder for the batch; every window's wall time carries this cost.
     $encoderKey = ""
     for ($i = 0; $i -lt ($Arguments.Count - 1); $i++) {
-        if ([string]$Arguments[$i] -eq "-c:v") { $encoderKey = [string]$Arguments[$i + 1]; break }
+        # V3.24.0 起编码器键写成 -c:v:0（为了不波及封面 copy 流）；两种写法都要认，否则采样
+        # 分窗的编码器缓存键为空，每个窗口都要重探一次启动开销。
+        $argText = [string]$Arguments[$i]
+        if ($argText -eq "-c:v" -or $argText -eq "-c:v:0") { $encoderKey = [string]$Arguments[$i + 1]; break }
     }
     $overhead = Measure-EstimateStartupOverhead -Arguments $Arguments -EncoderKey $encoderKey -Index $Index -Total $Total -DisplayName $DisplayName -StderrLog $StderrLog -TempPath $TempPath
     # Sampling may cost at most half of the encode it is estimating. Below that the extra points buy
@@ -1921,7 +1943,10 @@ function New-FfmpegArgs {
         [string]$ColorSpace,
         [string]$PixelFormat,
         [int]$ProgressRefreshSeconds,
-        [string]$Temp
+        [string]$Temp,
+        # V3.24.0：规范化后的封面 JPEG。非空时作为第二个输入，并在所有音频/字幕映射之后追加
+        # -map 1:0，使它恒为第二条视频流（v:1），主视频恒为 v:0。
+        [string]$ThumbCoverPath = ""
     )
     $v = $VideoStream
     $transferTagDropped = $false
@@ -1942,7 +1967,15 @@ function New-FfmpegArgs {
             $ffArgs.Add("-hwaccel"); $ffArgs.Add("d3d11va")
             if ($Encoder -eq "amf-hevc") { $ffArgs.Add("-hwaccel_output_format"); $ffArgs.Add("d3d11") }
         }
-        foreach ($a in @("-i",$File.FullName,"-map","0:$(Get-ObjectField $v "index" 0)")) { $ffArgs.Add([string]$a) }
+        foreach ($a in @("-i",$File.FullName)) { $ffArgs.Add([string]$a) }
+        # 第二个输入：封面 JPEG。必须紧跟主输入、且在任何 -map 之前 —— 实测把 -i 放在主视频的
+        # -map 之后，ffmpeg 会把这个 -map 当成对封面输入的选项，直接 "Error parsing options"。
+        $thumbInputIndex = -1
+        if (-not [string]::IsNullOrWhiteSpace($ThumbCoverPath)) {
+            $ffArgs.Add("-i"); $ffArgs.Add($ThumbCoverPath)
+            $thumbInputIndex = 1
+        }
+        $ffArgs.Add("-map"); $ffArgs.Add("0:$(Get-ObjectField $v "index" 0)")
 
 
         # Copy common MP4-compatible lossy/lossless codecs. Convert FLAC and integer PCM to ALAC.
@@ -1969,6 +2002,13 @@ function New-FfmpegArgs {
             $ffArgs.Add("-map"); $ffArgs.Add("0:$(Get-ObjectField $subStreams[$i] "index" 0)")
             $ffArgs.Add("-c:s:$i"); $ffArgs.Add("mov_text")
         }
+        if ($thumbInputIndex -ge 0) {
+            # 封面必须最后映射：这样 v:0 恒为主视频、v:1 恒为封面，-c:v:1 copy 不会打错流。
+            # JPEG 直通不重编码：封面在生成阶段已经是规范化后的 mjpeg（§5.2 Export-SourceCover）。
+            $ffArgs.Add("-map"); $ffArgs.Add(("{0}:0" -f $thumbInputIndex))
+            $ffArgs.Add("-c:v:1"); $ffArgs.Add("copy")
+            $ffArgs.Add("-disposition:v:1"); $ffArgs.Add("attached_pic")
+        }
         $ffArgs.Add("-map_metadata"); $ffArgs.Add("0")
         $ffArgs.Add("-map_chapters"); $ffArgs.Add("0")
 
@@ -1985,7 +2025,9 @@ function New-FfmpegArgs {
             if ($gpuScale) { $videoFilters.Add(("vpp_amf=w={0}:h={1}" -f $ScaleWidth, $ScaleHeight)) } else { $videoFilters.Add($scaleFilter) }
         }
         if ($videoFilters.Count -gt 0) {
-            $ffArgs.Add("-vf"); $ffArgs.Add([string]::Join(",", [string[]]$videoFilters.ToArray()))
+            # -vf 是 -filter:v 的别名；不限流时它同时作用于封面流，而封面是 -c:v:1 copy，实测直接
+            # 报 "Filtering and streamcopy cannot be used together"（exit -22）。必须限到 v:0。
+            $ffArgs.Add("-filter:v:0"); $ffArgs.Add([string]::Join(",", [string[]]$videoFilters.ToArray()))
         }
         # Verified against libx265: it rejects gamma22/gamma28 ("Invalid value for transfer") and
         # then writes no VUI transfer at all. Neither encoder can signal these, so the tag is
@@ -2012,13 +2054,15 @@ function New-FfmpegArgs {
                 if ($HdrMaxCll) { $x265Params += ":max-cll=$HdrMaxCll" }
                 $x265Params += ":hdr10=1:repeat-headers=1"
             }
-            foreach ($a in @("-c:v","libx265","-preset",$Preset,"-crf",[string]$CRF,"-pix_fmt",$outputPixelFormat,"-profile:v",$outputProfile,"-tag:v","hvc1","-x265-params",$x265Params)) { $ffArgs.Add([string]$a) }
+            foreach ($a in @("-c:v:0","libx265","-preset",$Preset,"-crf",[string]$CRF,"-pix_fmt:v:0",$outputPixelFormat,"-profile:v:0",$outputProfile,"-tag:v:0","hvc1","-x265-params",$x265Params)) { $ffArgs.Add([string]$a) }
         } else {
             # AMF rate control. cqp is the historical fallback: its QP values are not numerically
             # equivalent to x265 CRF. qvbr lets the encoder target quality and hold the bitrate down,
             # which is usually better at the same visual quality, but on this kit it stays opt-in
             # until Benchmark-Profile has measured both tiers against x265.
-            $amfArgs = @("-c:v","hevc_amf","-usage","transcoding","-quality",$AmfQuality)
+            # 编码器也必须限流到 v:0：不限流的 -c:v 会覆盖后面的 -c:v:1 copy，封面被重编成 hevc，
+            # 而 mp4 不允许把 hevc 当 attached_pic，实测直接 "Could not find tag for codec hevc in stream #2"。
+            $amfArgs = @("-c:v:0","hevc_amf","-usage","transcoding","-quality",$AmfQuality)
             if ($AmfRateControl -eq "qvbr") {
                 $amfQualityLevel = [math]::Max(0, [math]::Min(51, $CRF))
                 $amfArgs += @("-rc","qvbr","-qvbr_quality_level",[string]$amfQualityLevel)
@@ -2030,32 +2074,35 @@ function New-FfmpegArgs {
             if ($HardwareDecode -eq "d3d11va" -and $gpuScale) {
                 # vpp_amf already hands AMF surfaces to the encoder; an explicit -pix_fmt makes the
                 # wrapper negotiate a software format and fails with "Invalid argument".
-                $amfArgs += @("-profile:v","main","-tag:v","hvc1")
+                $amfArgs += @("-profile:v:0","main","-tag:v:0","hvc1")
             } elseif ($HardwareDecode -eq "d3d11va") {
                 # Zero-copy: hevc_amf consumes d3d11 surfaces directly. Asking for nv12 here forces a
                 # download and the encoder rejects the mismatched hw_frames_ctx.
-                $amfArgs += @("-pix_fmt","d3d11","-profile:v","main","-tag:v","hvc1")
+                $amfArgs += @("-pix_fmt:v:0","d3d11","-profile:v:0","main","-tag:v:0","hvc1")
             } else {
-                $amfArgs += @("-pix_fmt","nv12","-profile:v","main","-tag:v","hvc1")
+                $amfArgs += @("-pix_fmt:v:0","nv12","-profile:v:0","main","-tag:v:0","hvc1")
             }
             foreach ($a in $amfArgs) { $ffArgs.Add([string]$a) }
         }
         $sourceColorRange = [string](Get-ObjectField $v "color_range" "")
+        # 颜色类选项全部限流到 v:0：封面是 copy 流，把 bt709 这类标签写上去会让它自称与像素内容
+        # 不符的色彩（实测封面会保留自身 pc/bt470bg，但显式限域才是正确意图，且不依赖版本行为）。
         if ($sourceColorRange -in @("tv","pc")) {
-            $ffArgs.Add("-color_range"); $ffArgs.Add($sourceColorRange)
+            $ffArgs.Add("-color_range:v:0"); $ffArgs.Add($sourceColorRange)
         } elseif ($pixelFormat -eq "yuvj420p") {
             # Legacy JPEG-range pixel format implies full range even if FFprobe omitted color_range.
             $sourceColorRange = "pc"
-            $ffArgs.Add("-color_range"); $ffArgs.Add("pc")
+            $ffArgs.Add("-color_range:v:0"); $ffArgs.Add("pc")
         }
-        if ($primaries -and $primaries -ne "unknown") { $ffArgs.Add("-color_primaries"); $ffArgs.Add($primaries) }
+        if ($primaries -and $primaries -ne "unknown") { $ffArgs.Add("-color_primaries:v:0"); $ffArgs.Add($primaries) }
         # When the transfer is unrepresentable the tag is dropped by design, so it must not be
         # handed to libx265 through -color_trc either: FFmpeg copies AVCodecContext.color_trc into
         # the x265 VUI request, which contradicts "drop the tag" and depends on the encoder build
         # rejecting it. Validation below already accepts an unknown transfer in this case.
-        if ($transfer -and $transfer -ne "unknown" -and -not $transferTagDropped) { $ffArgs.Add("-color_trc"); $ffArgs.Add($transfer) }
-        if ($colorSpace -and $colorSpace -ne "unknown") { $ffArgs.Add("-colorspace"); $ffArgs.Add($colorSpace) }
-        foreach ($a in @("-fps_mode","passthrough","-max_muxing_queue_size","2048","-movflags","+faststart","-stats_period",[string]$ProgressRefreshSeconds,"-progress","pipe:1","-nostats",$temp)) { $ffArgs.Add([string]$a) }
+        if ($transfer -and $transfer -ne "unknown" -and -not $transferTagDropped) { $ffArgs.Add("-color_trc:v:0"); $ffArgs.Add($transfer) }
+        if ($colorSpace -and $colorSpace -ne "unknown") { $ffArgs.Add("-colorspace:v:0"); $ffArgs.Add($colorSpace) }
+        # -fps_mode 不限流会把封面当成 1 帧视频流做帧率同步，轻则告警重则改变其时间戳，同样限到 v:0。
+        foreach ($a in @("-fps_mode:v:0","passthrough","-max_muxing_queue_size","2048","-movflags","+faststart","-stats_period",[string]$ProgressRefreshSeconds,"-progress","pipe:1","-nostats",$temp)) { $ffArgs.Add([string]$a) }
     return [pscustomobject]@{
         Arguments = $ffArgs
         TransferTagDropped = [bool]$transferTagDropped
@@ -2147,7 +2194,14 @@ function Test-OutputMatchesPlan {
         [bool]$NoProgress,
         [int]$Index,
         [int]$Total,
-        [string]$Base
+        [string]$Base,
+        # V3.24.0 cover expectations. ExpectThumbnail says the temp file must carry exactly one
+        # attached_pic mjpeg; ThumbnailRequireAspect is set only for frame-generated covers, because a
+        # source cover can legitimately be a square poster and must not be failed for that.
+        [bool]$ExpectThumbnail = $false,
+        [int]$ThumbnailMaxEdge = 640,
+        [bool]$ThumbnailRequireAspect = $false,
+        [string]$ThumbnailSource = "none"
     )
     $temp = $Temp; $outputWidth = $OutputWidth; $outputHeight = $OutputHeight
     $outputProfile = $OutputProfile; $bitDepth = $BitDepth; $Encoder = $Encoder
@@ -2158,7 +2212,11 @@ function Test-OutputMatchesPlan {
     $NoProgress = $NoProgress; $Index = $Index; $Total = $Total; $base = $Base
         $outProbe = Get-Probe $temp
         $outProbeStreams = @(Get-ObjectField $outProbe "streams" @())
-        $outVideo = @($outProbeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "video" } | Select-Object -First 1)
+        # 封面本身也是一条 video 流：这里只能取"非 attached_pic"的那条当主视频，否则后面所有
+        # 分辨率/编码/像素格式断言都会对着封面那张 mjpeg 做，而且会"通过"。
+        $outVideoStreams = @($outProbeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "video" })
+        $outCoverStreams = @($outVideoStreams | Where-Object { [int](Get-ObjectField (Get-ObjectField $_ "disposition") "attached_pic" 0) -eq 1 })
+        $outVideo = @(Get-PrimaryVideoStream $outVideoStreams)
         if ($outVideo.Count -eq 0) { throw "输出文件没有可识别的视频流" }
         $outWidth = [int](Get-ObjectField $outVideo[0] "width" 0)
         $outHeight = [int](Get-ObjectField $outVideo[0] "height" 0)
@@ -2219,6 +2277,30 @@ function Test-OutputMatchesPlan {
         $outSubtitleCount = @($outProbeStreams | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "subtitle" }).Count
         if ($outSubtitleCount -ne $subtitleCount) { throw "文本字幕数量不一致：源可映射=$subtitleCount 输出=$outSubtitleCount" }
 
+        # 封面断言：数量、编码、长边，以及"非封面视频流恰 1 条" —— 最后这条是防止将来再叠加
+        # 一条视频流时静默通过。宽高比只对 frame 来源强制（源封面可能是方图海报）。
+        $nonCoverVideoCount = @($outVideoStreams | Where-Object { [int](Get-ObjectField (Get-ObjectField $_ "disposition") "attached_pic" 0) -ne 1 }).Count
+        if ($ExpectThumbnail) {
+            if ($outCoverStreams.Count -ne 1) { throw "输出封面流数量不符合预期：预期=1 实际=$($outCoverStreams.Count)（来源=$ThumbnailSource）" }
+            $coverCodec = [string](Get-ObjectField $outCoverStreams[0] "codec_name" "")
+            if ($coverCodec -ne "mjpeg") { throw "输出封面不是 mjpeg：$coverCodec（来源=$ThumbnailSource；源封面必须被规范化，-c copy 不会把 PNG 变成 JPEG）" }
+            $coverWidth = [int](Get-ObjectField $outCoverStreams[0] "width" 0)
+            $coverHeight = [int](Get-ObjectField $outCoverStreams[0] "height" 0)
+            if ($coverWidth -le 0 -or $coverHeight -le 0) { throw "输出封面尺寸不可读：${coverWidth}x${coverHeight}" }
+            $coverLongEdge = [math]::Max($coverWidth, $coverHeight)
+            if ($coverLongEdge -gt ($ThumbnailMaxEdge + 2)) { throw "封面长边超出上限：长边=$coverLongEdge 上限=$ThumbnailMaxEdge" }
+            if ($nonCoverVideoCount -ne 1) { throw "输出非封面视频流数量不符合预期：预期=1 实际=$nonCoverVideoCount" }
+            if ($ThumbnailRequireAspect -and $outputHeight -gt 0) {
+                $expectedCoverAspect = $outputWidth / [double]$outputHeight
+                $actualCoverAspect = $coverWidth / [double]$coverHeight
+                if ([math]::Abs($actualCoverAspect - $expectedCoverAspect) / $expectedCoverAspect -gt 0.02) {
+                    throw ("封面宽高比与输出画幅不一致：封面={0:N3} 输出={1:N3}" -f $actualCoverAspect, $expectedCoverAspect)
+                }
+            }
+        } elseif ($outCoverStreams.Count -ne 0) {
+            throw "未请求封面但输出含 $($outCoverStreams.Count) 条 attached_pic 流"
+        }
+
 
         if (-not $NoDecodeVerify) {
             Write-Log "执行完整视频/音频解码回归检查：$base" "INFO" "decode-verify-start" @{ source=$File.FullName; temp=$temp; verifyTimeoutSeconds=$VerifyTimeoutSeconds }
@@ -2237,6 +2319,9 @@ function Test-OutputMatchesPlan {
         Duration = [double]$outDuration
         AudioCount = [int]$outAudioCount
         SubtitleCount = [int]$outSubtitleCount
+        # 输出视频流总数（含封面）在清单里用于识别"这条产物本来有封面"，Commit 3 起写入。
+        VideoStreamCount = [int]$outVideoStreams.Count
+        CoverStream = $(if ($outCoverStreams.Count -eq 1) { $outCoverStreams[0] } else { $null })
     }
 }
 
@@ -2274,7 +2359,9 @@ function Test-ExistingOutput {
             $File.Refresh()
             if (-not $File.Exists) { throw "源文件已不存在：$($File.FullName)" }
             $existingProbe = Get-Probe $dest
-            $existingVideo = @((Get-ObjectField $existingProbe "streams" @()) | Where-Object { [string](Get-ObjectField $_ "codec_type" "") -eq "video" } | Select-Object -First 1)
+            # 已有产物可能带封面（V3.24.0 或回填脚本加的）；取第一条 video 流会取到那张 mjpeg，
+            # 于是 codec_name 不是 hevc，整条被误判成 SKIPPED_INVALID_EXISTING。
+            $existingVideo = @(Get-PrimaryVideoStream (Get-ObjectField $existingProbe "streams" @()))
             if ($existingVideo.Count -eq 0 -or [string](Get-ObjectField $existingVideo[0] "codec_name" "") -ne "hevc") {
                 $skipReason = "EXISTING_OUTPUT_IS_NOT_VALID_HEVC"
                 $status = "SKIPPED_INVALID_EXISTING"
@@ -2524,6 +2611,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
     $estimatedBatchRemainingSeconds = 0.0; $estimatedBatchFinishAt = ""; $estimateCountedInBatchTotal = $false
     $currentEncoderParamHash = Get-StringSha256 (Get-EncoderParamSignature $Encoder $X265Pools $X265FrameThreads $CRF $Profile $AmfRateControl ([bool]$AmfVbaq) ([bool]$AmfPreAnalysis) $AmfQuality $AmfQpI $AmfQpP)
     $scaleFilter = ""; $needScale = $false; $sourceColorRange = ""
+    # 封面临时文件路径：finally 里无条件引用，必须先初始化（strict mode 下未定义会盖掉原始异常）。
+    $thumbCoverPath = ""; $thumbSource = "none"; $thumbStatus = "none"; $thumbBytes = 0L
 
 
     try {
@@ -2595,13 +2684,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $sourceSha256 = if (-not $Plan -and $ResumeFingerprint -eq "hash") { Get-FileSha256 $File.FullName } else { "" }
         $probe = Get-Probe $File.FullName
         $probeStreams = @(Get-ObjectField $probe "streams" @())
-        $video = @($probeStreams | Where-Object {
-            $disposition = Get-ObjectField $_ "disposition"
-            $attachedPic = Get-ObjectField $disposition "attached_pic" 0
-            [string](Get-ObjectField $_ "codec_type" "") -eq "video" -and [int]$attachedPic -ne 1
-        } | Select-Object -First 1)
-        if ($video.Count -eq 0) { throw "没有可用的视频流（可能只有封面图）" }
-        $v = $video[0]
+        $v = Get-PrimaryVideoStream $probeStreams
+        if ($null -eq $v) { throw "没有可用的视频流（可能只有封面图）" }
         $width = [int](Get-ObjectField $v "width" 0); $height = [int](Get-ObjectField $v "height" 0)
         $fps = Convert-Fraction ([string](Get-ObjectField $v "avg_frame_rate"))
         if ($fps -le 0) { $fps = Convert-Fraction ([string](Get-ObjectField $v "r_frame_rate")) }
@@ -2900,13 +2984,88 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
 
         $makeFfmpegPlan = {
-            param([string]$EncoderName)
-            New-FfmpegArgs -File $File -VideoStream $v -AudioStreams $audioStreams -SubStreams $subStreams -NeedScale $needScale -ScaleFilter $(if ($needScale) { $scaleFilter } else { "" }) -ScaleWidth $outputWidth -ScaleHeight $outputHeight -Encoder $EncoderName -Profile $Profile -Preset $Preset -CRF $CRF -OutputPixelFormat $outputPixelFormat -OutputProfile $outputProfile -X265Pools $X265Pools -X265FrameThreads $X265FrameThreads -DecoderThreads $DecoderThreads -FilterThreads $FilterThreads -AmfRateControl $AmfRateControl -AmfQuality $AmfQuality -AmfQpI $AmfQpI -AmfQpP $AmfQpP -AmfVbaq ([bool]$AmfVbaq) -AmfPreAnalysis ([bool]$AmfPreAnalysis) -DeinterlaceFilter $deinterlaceFilter -HdrMasterDisplay $hdrMasterDisplay -HdrMaxCll $hdrMaxCll -HardwareDecode $fileHardwareDecode -HardwareScale ([bool]$fileHardwareScale) -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -PixelFormat $pixelFormat -ProgressRefreshSeconds $ProgressRefreshSeconds -Temp $temp
+            param([string]$EncoderName, [string]$ThumbPath = "")
+            New-FfmpegArgs -File $File -VideoStream $v -AudioStreams $audioStreams -SubStreams $subStreams -NeedScale $needScale -ScaleFilter $(if ($needScale) { $scaleFilter } else { "" }) -ScaleWidth $outputWidth -ScaleHeight $outputHeight -Encoder $EncoderName -Profile $Profile -Preset $Preset -CRF $CRF -OutputPixelFormat $outputPixelFormat -OutputProfile $outputProfile -X265Pools $X265Pools -X265FrameThreads $X265FrameThreads -DecoderThreads $DecoderThreads -FilterThreads $FilterThreads -AmfRateControl $AmfRateControl -AmfQuality $AmfQuality -AmfQpI $AmfQpI -AmfQpP $AmfQpP -AmfVbaq ([bool]$AmfVbaq) -AmfPreAnalysis ([bool]$AmfPreAnalysis) -DeinterlaceFilter $deinterlaceFilter -HdrMasterDisplay $hdrMasterDisplay -HdrMaxCll $hdrMaxCll -HardwareDecode $fileHardwareDecode -HardwareScale ([bool]$fileHardwareScale) -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -PixelFormat $pixelFormat -ProgressRefreshSeconds $ProgressRefreshSeconds -Temp $temp -ThumbCoverPath $ThumbPath
         }
         $ffPlan = & $makeFfmpegPlan $actualEncoder
         $ffArgs = $ffPlan.Arguments
         $transferTagDropped = $ffPlan.TransferTagDropped
         $sourceColorRange = $ffPlan.SourceColorRange
+
+
+        # ---- V3.24.0 封面生成 ----
+        # 在锁内、正式编码之前生成：两个实例撞到同一 dest 时封面临时文件名相同，锁外生成会互删。
+        # 封面失败一律降级（WARN + 按无封面发布），绝不让一张图把一条本来能成功的编码拖失败。
+        $thumbCoverPath = ""
+        $thumbSource = "none"
+        $thumbStatus = "none"
+        $thumbBytes = 0L
+        if ($Thumbnail -ne "none") {
+            $thumbCandidatePath = $temp + ".cover.jpg"
+            $sourceCover = Get-CoverStream $probeStreams
+            $outputAspect = if ($outputHeight -gt 0) { $outputWidth / [double]$outputHeight } else { 0.0 }
+            $thumbLogPath = $fileLogPath + ".thumb.log"
+            # 体积契约（D4）：目标 ≤60 KB，硬上限 512 KB。超目标先降 q，再缩长边；仍超硬上限按失败处理。
+            # 每一档的产物都要过 Test-ThumbnailImage（真解码一帧），只看文件大小会放过坏图。
+            $attempts = @(
+                @{ Quality = $ThumbnailQuality; Edge = $ThumbnailMaxEdge },
+                @{ Quality = [math]::Min(31, $ThumbnailQuality + 3); Edge = $ThumbnailMaxEdge },
+                @{ Quality = [math]::Min(31, $ThumbnailQuality + 6); Edge = (Get-EvenEdge ([math]::Max(160.0, [double]$ThumbnailMaxEdge * 0.75))) }
+            )
+            $accepted = $null
+            $oversize = $null
+            $failReason = ""
+            # source 模式只继承、绝不取帧：源里没有封面就是"本文件不出封面"，这是正常结果不是失败。
+            if ($Thumbnail -eq "source" -and $null -eq $sourceCover) { $attempts = @(); $failReason = "SOURCE_HAS_NO_COVER" }
+            foreach ($attempt in $attempts) {
+                $produced = $null
+                $producedSource = "none"
+                # auto/source 且源里确有封面：先尝试继承，规范化失败再按模式决定是否取帧。
+                if ($Thumbnail -in @("auto","source") -and $null -ne $sourceCover) {
+                    $produced = Export-SourceCover -Path $File.FullName -CoverStream $sourceCover -OutJpg $thumbCandidatePath -MaxEdge ([int]$attempt.Edge) -Quality ([int]$attempt.Quality) -LogPath $thumbLogPath
+                    if ($null -ne $produced) { $producedSource = "source" } else { $failReason = "SOURCE_COVER_UNREADABLE" }
+                }
+                if ($null -eq $produced -and $Thumbnail -in @("auto","frame")) {
+                    $produced = New-ThumbnailImage -Path $File.FullName -Duration $duration -Percent $ThumbnailPercent -OutJpg $thumbCandidatePath -MaxEdge ([int]$attempt.Edge) -Quality ([int]$attempt.Quality) -VideoStream $v -VideoOrdinal 0 -LogPath $thumbLogPath
+                    if ($null -ne $produced) { $producedSource = "frame" } else { $failReason = "FRAME_EXTRACT_FAILED" }
+                }
+                if ($null -eq $produced) { continue }
+                $verdict = Test-ThumbnailImage -Path $thumbCandidatePath -MaxEdge ([int]$attempt.Edge) -LogPath $thumbLogPath -ExpectedAspect $outputAspect -RequireAspectMatch ($producedSource -eq "frame")
+                if (-not $verdict.Ok) {
+                    $failReason = $verdict.Reason
+                    try { Remove-Item -LiteralPath $thumbCandidatePath -Force } catch { Write-SwallowedException "delete-invalid-cover" $_.Exception.Message }
+                    continue
+                }
+                $thumbSource = $producedSource
+                $thumbBytes = [long]$verdict.Bytes
+                if ($thumbBytes -le $script:ThumbnailTargetBytes) { $accepted = $verdict; break }
+                # 落在"目标与硬上限之间"：先记住，继续试更省的一档；所有档都超目标就用它（可用但偏大）。
+                $oversize = $verdict
+                $oversize.source = $producedSource
+            }
+            $finalVerdict = if ($null -ne $accepted) { $accepted } else { $oversize }
+            if ($null -ne $finalVerdict) {
+                $thumbCoverPath = $thumbCandidatePath
+                $thumbStatus = "created"
+                $thumbSource = if ($null -ne $accepted) { $thumbSource } else { [string]$oversize.source }
+                $thumbBytes = [long]$finalVerdict.Bytes
+                Write-Log ("封面已生成：{0} | 来源={1} | {2}x{3} | {4:N1} KB{5}" -f $File.FullName,$thumbSource,$finalVerdict.Width,$finalVerdict.Height,($thumbBytes/1KB),$(if ($null -eq $accepted) { "（超过 60 KB 目标，已在硬上限内）" } else { "" })) "INFO" "thumbnail-created" @{ source=$File.FullName; thumbnailSource=$thumbSource; thumbnailBytes=$thumbBytes; width=$finalVerdict.Width; height=$finalVerdict.Height; targetBytes=$script:ThumbnailTargetBytes; hardMaxBytes=$script:ThumbnailHardMaxBytes; mode=$Thumbnail; percent=$ThumbnailPercent; maxEdge=$ThumbnailMaxEdge; quality=$ThumbnailQuality }
+            } else {
+                $thumbSource = "none"
+                try { if (Test-Path -LiteralPath $thumbCandidatePath) { Remove-Item -LiteralPath $thumbCandidatePath -Force } } catch { Write-SwallowedException "delete-failed-cover" $_.Exception.Message }
+                if ($failReason -eq "SOURCE_HAS_NO_COVER") {
+                    Write-Log ("源文件没有封面，-Thumbnail source 不为它生成封面（不取帧）：{0}" -f $File.FullName) "INFO" "thumbnail-skipped-no-source-cover" @{ source=$File.FullName; mode=$Thumbnail }
+                } else {
+                    Write-Log ("封面生成失败，按无封面发布（本文件仍正常编码）：{0} | 模式={1} | 原因={2}" -f $File.FullName,$Thumbnail,$failReason) "WARN" "thumbnail-failed" @{ source=$File.FullName; mode=$Thumbnail; reason=$failReason; maxEdge=$ThumbnailMaxEdge; quality=$ThumbnailQuality }
+                }
+            }
+            if ($thumbCoverPath) {
+                $ffPlan = & $makeFfmpegPlan $actualEncoder $thumbCoverPath
+                $ffArgs = $ffPlan.Arguments
+                $transferTagDropped = $ffPlan.TransferTagDropped
+                $sourceColorRange = $ffPlan.SourceColorRange
+            }
+        }
 
 
         $scaleLabel = if ($needScale) { $scaleFilter } else { "none" }
@@ -2923,7 +3082,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             if (-not $estimate.Success -and $requestedEncoder -eq "auto" -and $actualEncoder -eq "amf-hevc") {
                 Write-Log "AMF 预估编码初始化失败，自动切换 x265 再测一次；原因=$($estimate.Reason)" "WARN" "encoder-auto-fallback" @{ source=$File.FullName; from="amf-hevc"; to="x265"; phase="estimate"; reason=$estimate.Reason } -Key -Tone warn
                 $actualEncoder = "x265"
-                $ffPlan = & $makeFfmpegPlan $actualEncoder
+                $ffPlan = & $makeFfmpegPlan $actualEncoder $thumbCoverPath
                 $ffArgs = $ffPlan.Arguments
                 $transferTagDropped = $ffPlan.TransferTagDropped
                 $sourceColorRange = $ffPlan.SourceColorRange
@@ -2992,7 +3151,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             try { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } } catch { Write-SwallowedException "delete-amf-failed-temp" $_.Exception.Message }
             Write-Log "AMF 实际编码失败，自动回退 x265；文件不会发布 AMF 失败产物。原因=$amfFailureTail" "WARN" "encoder-auto-fallback" @{ source=$File.FullName; from="amf-hevc"; to="x265"; phase="encode"; reason=$amfFailureTail } -Key -Tone warn
             $actualEncoder = "x265"
-            $ffPlan = & $makeFfmpegPlan $actualEncoder
+            $ffPlan = & $makeFfmpegPlan $actualEncoder $thumbCoverPath
             $ffArgs = $ffPlan.Arguments
             $transferTagDropped = $ffPlan.TransferTagDropped
             $sourceColorRange = $ffPlan.SourceColorRange
@@ -3032,7 +3191,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         }
 
 
-        $verify = Test-OutputMatchesPlan -File $File -Temp $temp -OutputWidth $outputWidth -OutputHeight $outputHeight -OutputProfile $outputProfile -BitDepth $bitDepth -Encoder $actualEncoder -SourceColorRange $sourceColorRange -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -TransferTagDropped ([bool]$transferTagDropped) -Duration ([double]$duration) -Fps ([double]$fps) -AudioCount ([int]$audioCount) -SubtitleCount ([int]$subtitleCount) -NoDecodeVerify ([bool]$NoDecodeVerify) -VerifyTimeoutSeconds ([int]$VerifyTimeoutSeconds) -NoProgress ([bool]$NoProgress) -Index $Index -Total $Total -Base $base
+        $verify = Test-OutputMatchesPlan -File $File -Temp $temp -OutputWidth $outputWidth -OutputHeight $outputHeight -OutputProfile $outputProfile -BitDepth $bitDepth -Encoder $actualEncoder -SourceColorRange $sourceColorRange -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -TransferTagDropped ([bool]$transferTagDropped) -Duration ([double]$duration) -Fps ([double]$fps) -AudioCount ([int]$audioCount) -SubtitleCount ([int]$subtitleCount) -ExpectThumbnail ([bool]($thumbStatus -eq "created")) -ThumbnailMaxEdge ([int]$ThumbnailMaxEdge) -ThumbnailRequireAspect ([bool]($thumbSource -eq "frame")) -ThumbnailSource ([string]$thumbSource) -NoDecodeVerify ([bool]$NoDecodeVerify) -VerifyTimeoutSeconds ([int]$VerifyTimeoutSeconds) -NoProgress ([bool]$NoProgress) -Index $Index -Total $Total -Base $base
         $outProbe = $verify.Probe
         $outVideo = $verify.Video
         $outDuration = $verify.Duration
@@ -3200,6 +3359,13 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         if ($status -ne "SUCCESS" -and -not $KeepFailedTemp -and $temp) {
             if ([IO.File]::Exists($temp)) {
                 try { [IO.File]::Delete($temp) } catch { Write-SwallowedException "delete-partial-temp" $_.Exception.Message }
+            }
+        }
+        # 封面临时文件跟着临时视频一起清：SUCCESS 时它已被编码消费完、也没有进容器以外的地方；
+        # -KeepFailedTemp 保留它以复现"封面把编码搞挂"的现场。它不在 $temp 路径上，必须单列一条。
+        if ($thumbCoverPath -and -not ($status -ne "SUCCESS" -and $KeepFailedTemp)) {
+            if ([IO.File]::Exists($thumbCoverPath)) {
+                try { [IO.File]::Delete($thumbCoverPath) } catch { Write-SwallowedException "delete-cover-temp" $_.Exception.Message }
             }
         }
         if ($status -eq "SUCCESS" -and $encodeSeconds -gt 0 -and $sourceBytes -gt 0) {
