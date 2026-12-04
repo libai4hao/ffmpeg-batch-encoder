@@ -183,6 +183,9 @@ V3.17.0 限制：当前版本启用的是 AMF 硬件编码；D3D11VA/AMF 硬件�
 | `-Plan` | switch | 分辨率决策之后、磁盘预检之前：打印决策并 `return`，不建临时文件、不调 ffmpeg | 否 | 否（summary `plan`、事件 `plan-decision`） |
 | `-ExcludeAmbiguousExtensions` | switch，默认关 | 扫描（`Get-VideoFiles`）：排除 ts/mts/mpe；显式单文件不走该过滤 | 否 | 事件 `ambiguous-extensions-excluded` |
 | `-X265Pools` / `-X265FrameThreads` | `ValidateRange(1,32)` / `(1,16)` | `-x265-params`，并入 `encoderParamHash` | 是 | 是 |
+| `-DecoderThreads` / `-FilterThreads` | `ValidateRange(0,16)`，0=交给 FFmpeg（全部逻辑核） | `-threads`（`-i` 之前）/ `-filter_threads`（滤镜图之前）；不进 `encoderParamHash` | 否 | summary、`batch-start` |
+| `-IncludeHevcNamedSources` | switch，默认关；只在 `-OutputMode source` 有意义 | `Get-VideoFiles` 的名字过滤：真实源若确实叫 `*.hevc.mp4` 需显式包含 | 否 | 关键行「已排除 N 个本工具产物或残留文件」 |
+| `-SkipIfEstimatedGainBelowThreshold` | switch，默认关 | 采样预估之后、完整编码之前：预估收益不足就跳过并写 `SKIPPED_ESTIMATED_LOW_GAIN` | 否 | `preflight-low-gain-risk`、`file-skipped-estimated-low-gain` |
 | `-ProgressRefreshSeconds` | `ValidateRange(1,60)` | 进度刷新；同时决定看门狗下限 | 否 | 否 |
 | `-StallTimeoutSeconds` | `ValidateRange(0,86400)`，须为 0 或 ≥3×`ProgressRefreshSeconds` | `Invoke-FfmpegWithProgress` 内的看门狗判定 | 否 | summary + `batch-start` |
 | `-ProbeTimeoutSeconds` | `ValidateRange(0,86400)`，默认 120 | `Get-Probe` → `Invoke-LoggedNative -TimeoutSeconds` | 否 | summary + `batch-start` + `probe-timeout` 事件 |
@@ -217,6 +220,7 @@ V3.17.0 限制：当前版本启用的是 AMF 硬件编码；D3D11VA/AMF 硬件�
 | `Test-Interlace-Policy.ps1`（V3.17.1） | tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED` 且零产物、逐行源不加滤镜、unknown 场序按逐行、13 项断言 | 改 `-InterlacePolicy`/滤镜链 |
 | `Test-Encoder-Fallback.ps1`（V3.17.1） | `Get-EncoderFallbackVerdict` 七类 stderr 的 Allowed/Class、IO 与 amf 特征同时出现时以 IO 为准、22 项断言、不调 FFmpeg | 改 AMF 回退条件 |
 | `Test-Estimate-Sampling.ps1`（V3.18.0） | `Get-MedianValue`（奇数/偶数/空/含 0 与负数/单点异常）与 `Get-EstimateSampleOffsets`（1/2/3/4/5 点的百分比与偏移、窗口不越界、短片降级、退化输入）、31 项断言、不调 FFmpeg | 改采样点位置、中位数汇总或降级预算 |
+| `Test-Docs-Consistency.ps1`（V3.18.2） | 文档与代码一致性契约：BOM 覆盖、§6 参数表双向、§5 状态表双向、测试清单三处对齐、版本号三处一致、事件名 kebab-case，17 项断言、不调 FFmpeg/libvips | 加参数、加状态、加测试、改版本号或改 Write-Log 事件名之后 |
 | `Test-Video-MinGain.ps1`（V3.16.1） | 视频侧收益门槛：关闭时变大仍发布并写 `output-larger-than-source`；门槛 3 时 `SKIPPED_NOT_SMALLER`、0 产物、0 清单、临时文件已清、`file-skipped-low-gain` 带 `gainPercent`/`minGainPercent`、summary `lowGainSkipCount=1`、退出码 0；真省 82% 的源照常发布。20 项断言，用真 FFmpeg，不建桩 | 改门槛判定或发布顺序 |
 | `Test-Thermal-Guard.ps1`（V3.16.2） | 取值规则单测（AST 抽取 `Get-HottestTemperatureField`：两路取最热、只点名一路、字符串数字、缺字段、读 0、空列表）＋真实批次端到端（探针先 95 ℃ 后 45 ℃ → `thermal-pause`/`thermal-resume`、两文件完成、退出码 0；探针不可读 + `-ThermalRequireSensor` → 停机、零行、退出码 1）。17 项断言 | 改 `Get-ThermalReading` / `Wait-ThermalHeadroom` |
 | `Test-RepairManifest-Roundtrip.ps1`（V3.15.1） | 补写工具的日期保真与产物大小缺失边界：`.0000000Z` 字段不被改写、`SKIP_OUTPUT_SIZE_UNKNOWN` 时清单字节不变 | 改 `Repair-ResumeManifest.ps1` |

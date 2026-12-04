@@ -14,3 +14,10 @@ START-NIGHT-BATCH.ps1
 .idea/
 Thumbs.db
 .DS_Store
+
+# 本地审查资料：外部补丁/复核报告的落地副本，不属于代码库（每次提交前都要手动 ':!.review' 排除，
+# 现在由忽略规则兜住）
+.review/
+
+# 编码输出目录（Run-NightBatch 默认落点）
+encoded/

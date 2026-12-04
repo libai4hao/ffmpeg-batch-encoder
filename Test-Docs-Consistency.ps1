@@ -1,0 +1,157 @@
+﻿#Requires -Version 7.0
+# 文档与代码的一致性契约。上一轮（V3.18.1）是人工审计发现的漂移：README 说"所有脚本带 UTF-8
+# BOM"而实际 8 个没有、CODE-MAP 状态表漏了两个版本前就加的状态、参数表漏了 AMF 与温控两组、
+# README 测试清单漏了两个脚本。人工审计会忘，静态契约不会：这个测试把四类事实两两对齐，
+# 秒级完成，不调用 FFmpeg/libvips。
+[CmdletBinding()]
+param()
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+$repo = $PSScriptRoot
+$readmePath = Join-Path $repo "README.md"
+$mapPath = Join-Path $repo "docs\CODE-MAP.md"
+$versionPath = Join-Path $repo "VERSION.txt"
+$changelogPath = Join-Path $repo "CHANGELOG.md"
+$videoPath = Join-Path $repo "Compress-Video.ps1"
+$imagePath = Join-Path $repo "Compress-Image.ps1"
+foreach ($required in @($readmePath, $mapPath, $versionPath, $changelogPath, $videoPath, $imagePath)) {
+    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "缺少文件：$required" }
+}
+
+$readme = Get-Content -LiteralPath $readmePath -Raw
+$map = Get-Content -LiteralPath $mapPath -Raw
+$mapLines = Get-Content -LiteralPath $mapPath
+$version = Get-Content -LiteralPath $versionPath -Raw
+$changelog = Get-Content -LiteralPath $changelogPath -Raw
+$videoText = Get-Content -LiteralPath $videoPath -Raw
+
+$passed = 0
+$failures = New-Object System.Collections.Generic.List[string]
+function Assert-That([bool]$Condition, [string]$Label, [string]$Detail) {
+    if ($Condition) {
+        $script:passed++
+        Write-Host "[PASS] $Label"
+    } else {
+        $script:failures.Add("$Label：$Detail")
+        Write-Host "[FAIL] $Label — $Detail"
+    }
+}
+
+function Get-SectionLines([string[]]$Lines, [string]$HeadingPattern) {
+    # 取某个 ## 标题之后、下一个 ## 之前的所有行，避免把别的表当成这张表。
+    $start = -1
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i] -match $HeadingPattern) { $start = $i; break }
+    }
+    if ($start -lt 0) { return @() }
+    $end = $Lines.Count
+    for ($i = $start + 1; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i] -match '^## ') { $end = $i; break }
+    }
+    return @($Lines[$start..($end - 1)])
+}
+
+function Get-ParamNames([string]$Path) {
+    $tokens = $null; $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+    $block = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ParamBlockAst] }, $true) | Select-Object -First 1
+    if (-not $block) { return @() }
+    return @($block.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+}
+
+# ----------------------------------------------
+# 1. 编码：README 声称所有 .ps1 都是 UTF-8 BOM
+# ----------------------------------------------
+$ps1Files = @(Get-ChildItem -LiteralPath $repo -Filter "*.ps1" -File)
+$noBom = @()
+foreach ($file in $ps1Files) {
+    $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
+    $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+    if (-not $hasBom) { $noBom += $file.Name }
+}
+Assert-That ($ps1Files.Count -gt 0) "编码 / 脚本清单" "仓库根目录没有 .ps1"
+Assert-That ($noBom.Count -eq 0) "编码 / UTF-8 BOM 覆盖" ("缺 BOM：" + ($noBom -join ", "))
+
+# ----------------------------------------------
+# 2. 参数：代码 ↔ CODE-MAP 参数表，双向
+# ----------------------------------------------
+$paramSection = @(Get-SectionLines $mapLines '^## 6\. 参数落点')
+$docParams = @()
+foreach ($line in $paramSection) {
+    if ($line -notmatch '^\|') { continue }
+    foreach ($m in [regex]::Matches($line, '`(-[A-Za-z][A-Za-z0-9]*)`')) { $docParams += $m.Groups[1].Value.TrimStart('-') }
+}
+# 参数表里也会写 ffmpeg 自己的开关（`-ss`、`-rc`、`-qp_i`），它们是说明文字而不是脚本参数；
+# 本仓库的脚本参数一律 PascalCase，用这个区分，别把 ffmpeg 旗标当成漏文档。
+$docParams = @($docParams | Where-Object { $_ -cmatch '^[A-Z]' } | Sort-Object -Unique)
+$videoParams = @(Get-ParamNames $videoPath)
+$imageParams = @(Get-ParamNames $imagePath)
+Assert-That ($docParams.Count -gt 10) "参数 / 参数表可解析" "从 §6 只解析到 $($docParams.Count) 个参数，表结构可能变了"
+
+$undocumented = @($videoParams | Where-Object { $docParams -notcontains $_ })
+Assert-That ($undocumented.Count -eq 0) "参数 / 视频脚本参数都在 CODE-MAP §6" ("未收录：" + ($undocumented -join ", "))
+
+$phantom = @($docParams | Where-Object { $videoParams -notcontains $_ -and $imageParams -notcontains $_ })
+Assert-That ($phantom.Count -eq 0) "参数 / CODE-MAP 参数都有对应参数" ("文档有、两处代码都没有：" + ($phantom -join ", "))
+
+# ----------------------------------------------
+# 3. 状态枚举：代码 ↔ CODE-MAP 状态表
+# ----------------------------------------------
+$statusSection = @(Get-SectionLines $mapLines '^## 5\. 状态与跳过原因')
+$docStatuses = @()
+foreach ($line in $statusSection) {
+    $m = [regex]::Match($line, '^\|\s*`([A-Z][A-Z0-9_]+)`')
+    if ($m.Success) { $docStatuses += $m.Groups[1].Value }
+}
+$docStatuses = @($docStatuses | Sort-Object -Unique)
+$codeStatuses = @([regex]::Matches($videoText, '"(SKIPPED_[A-Z0-9_]+|SUCCESS|FAILED|PLANNED|ABORTED)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+Assert-That ($docStatuses.Count -gt 5) "状态 / 状态表可解析" "从 §5 只解析到 $($docStatuses.Count) 个状态"
+
+$statusMissingInDoc = @($codeStatuses | Where-Object { $docStatuses -notcontains $_ })
+Assert-That ($statusMissingInDoc.Count -eq 0) "状态 / 代码状态都在 CODE-MAP §5" ("未收录：" + ($statusMissingInDoc -join ", "))
+$statusMissingInCode = @($docStatuses | Where-Object { $codeStatuses -notcontains $_ })
+Assert-That ($statusMissingInCode.Count -eq 0) "状态 / 文档状态都有代码出处" ("文档有、代码没有：" + ($statusMissingInCode -join ", "))
+
+# ----------------------------------------------
+# 4. 测试清单：磁盘 ↔ README ↔ CODE-MAP
+# ----------------------------------------------
+$testFiles = @(Get-ChildItem -LiteralPath $repo -Filter "Test-*.ps1" -File | ForEach-Object { $_.Name } | Sort-Object)
+Assert-That ($testFiles.Count -gt 10) "测试 / 清单非空" "只找到 $($testFiles.Count) 个测试脚本"
+$testsMissingReadme = @($testFiles | Where-Object { $readme -notmatch [regex]::Escape($_) })
+Assert-That ($testsMissingReadme.Count -eq 0) "测试 / README 收录全部测试" ("未收录：" + ($testsMissingReadme -join ", "))
+$testsMissingMap = @($testFiles | Where-Object { $map -notmatch [regex]::Escape($_) })
+Assert-That ($testsMissingMap.Count -eq 0) "测试 / CODE-MAP 收录全部测试" ("未收录：" + ($testsMissingMap -join ", "))
+$docTests = @([regex]::Matches(($readme + $map), 'Test-[A-Za-z0-9-]+\.ps1') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+$phantomTests = @($docTests | Where-Object { $testFiles -notcontains $_ })
+Assert-That ($phantomTests.Count -eq 0) "测试 / 文档提到的测试都在磁盘上" ("文档有、磁盘无：" + ($phantomTests -join ", "))
+
+# ----------------------------------------------
+# 5. 版本：VERSION.txt ↔ README 标题 ↔ CHANGELOG 顶部
+# ----------------------------------------------
+$vVersion = [regex]::Match($version, '(?m)^Package version:\s*([0-9]+\.[0-9]+\.[0-9]+)').Groups[1].Value
+$readmeVersion = [regex]::Match($readme, '(?m)^# .*—\s*V([0-9]+\.[0-9]+\.[0-9]+)').Groups[1].Value
+$changelogVersion = [regex]::Match($changelog, '(?m)^## V([0-9]+\.[0-9]+\.[0-9]+)').Groups[1].Value
+Assert-That ($vVersion -ne "") "版本 / VERSION.txt 可解析" "找不到 Package version"
+Assert-That ($readmeVersion -eq $vVersion) "版本 / README 标题与 VERSION 一致" ("README=$readmeVersion VERSION=$vVersion")
+Assert-That ($changelogVersion -eq $vVersion) "版本 / CHANGELOG 顶部与 VERSION 一致" ("CHANGELOG=$changelogVersion VERSION=$vVersion")
+$consistencyLine = $version -match ("(?m)^Consistency \(V" + [regex]::Escape($vVersion) + "\):")
+Assert-That $consistencyLine "版本 / VERSION 有当前版本说明段" "缺少 Consistency (V$vVersion) 行"
+
+# ----------------------------------------------
+# 6. 事件名：Write-Log 的事件标识必须是 kebab-case
+# ----------------------------------------------
+$eventTokens = @()
+foreach ($m in [regex]::Matches($videoText, '"(?:INFO|WARN|ERROR|DEBUG)"\s+"([^"]+)"')) { $eventTokens += $m.Groups[1].Value }
+# 事件名是第 4 个位置参数（消息、级别之后），别把日志正文里的短语算进来：只认形如
+# 小写字母开头、由小写字母/数字/连字符组成、且不含空格的短串，再排除明显是中文或路径的值。
+$badEvents = @($eventTokens | Where-Object { $_ -cnotmatch '^[a-z][a-z0-9-]*$' } | Sort-Object -Unique)
+Assert-That ($badEvents.Count -eq 0) "事件 / 事件标识为 kebab-case" ("不规范：" + ($badEvents -join ", "))
+
+$total = $passed + $failures.Count
+if ($failures.Count -gt 0) {
+    Write-Host ""
+    Write-Host ("文档一致性检验：PASS {0} / FAIL {1}（共 {2} 项）" -f $passed, $failures.Count, $total) -ForegroundColor Red
+    throw ("断言失败：`n - " + ($failures -join "`n - "))
+}
+Write-Host ""
+Write-Host ("文档一致性检验：PASS {0} / FAIL 0（共 {1} 项）" -f $passed, $total) -ForegroundColor Green

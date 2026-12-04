@@ -1,5 +1,13 @@
 ﻿# Changelog
 
+## V3.18.2 — 文档一致性固化成测试、忽略规则补全（2026-12-04）
+
+- **新增 `Test-Docs-Consistency.ps1`（17 项断言）**：把上一轮靠人眼做的一致性审计变成静态契约——41 个 `.ps1` 是否都带 UTF-8 BOM；`Compress-Video.ps1` 的每个参数是否都进了 `CODE-MAP` §6 参数表，且表里没有幽灵参数；状态枚举与 §5 状态表双向对齐；每个 `Test-*.ps1` 是否都出现在 README 与 `CODE-MAP`；VERSION/README 标题/CHANGELOG 三处版本号是否一致且 `VERSION.txt` 有当前版本说明段；`Write-Log` 的事件名是否都是 kebab-case。首次运行就抓到四条真实缺口：`-DecoderThreads`/`-FilterThreads`/`-IncludeHevcNamedSources`/`-SkipIfEstimatedGainBelowThreshold` 在参数表里没有落点（已补）。
+- **`.gitignore` 补 `.review/` 与 `encoded/`**：本地审查资料此前每次提交都要手动 `':!.review'` 排除，漏一次就会把外部补丁副本带进仓库。
+- **README 示例去掉本机绝对路径**：`-VipsPath "D:\Tools\vips\bin"` 改成占位符，公开仓库不写某台机器的盘符路径。
+- **图片侧实测澄清**：libvips 8.18.8 已装在本机 `D:\Tools\vips\bin`，此前"本机没装 libvips、图片测试跑不了"的结论是错的——真实原因是它不在 `PATH` 上，而测试既支持 `-VipsPath` 也支持 `VIPS_HOME`。补上 PATH 后 13 个图片/混合测试全部通过：图片回归 36、格式安全 16、文件名 10、元数据 11、超时 8、TIFF 21、BMP 17、HEIF/AVIF 16、基准 14、稳定性边界 12、清单补写与续跑指纹各通过。
+- **未改变**：任何编码行为、参数默认值、清单 schema。
+
 ## V3.18.1 — 代码与文档一致性修订（2026-12-04）
 
 - **BOM 与文档声明对齐**：41 个 `.ps1` 里有 8 个没带 UTF-8 BOM，而 README 写着"所有 PowerShell 脚本使用 UTF-8 BOM"。已全部补齐并复核（41/41 带 BOM、0 个解析错误），无内容改动。
