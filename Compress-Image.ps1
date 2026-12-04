@@ -118,6 +118,12 @@ param(
     [string]$VipsPath = "",
     [ValidateRange(1,1800)][int]$FileTimeoutSeconds = 600,
     [switch]$ExitWithCode,
+    # 队列机器接口（V3.23.0）：-QueueJobId 为空 = 普通 CLI 调用，四个参数全部不生效。
+    # 激活后按 JSONL 追加进度、原子写出结果、轮询取消文件；取消以退出码 90 结束。
+    [string]$QueueJobId = "",
+    [string]$QueueProgressPath = "",
+    [string]$QueueResultPath = "",
+    [string]$CancelFilePath = "",
     # 内部参数：-MaxWorkers > 1 时父进程用它们拉起子进程，不供手工调用。
     [string]$WorkerJobsFile = "",
     [ValidateRange(0,63)][int]$WorkerIndex = -1,
@@ -469,6 +475,64 @@ function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "
 # abandoned 只可能在 Write-Log 定义之前被检测到（互斥量在启动期就获取），所以在这里补记一次。
 if ($script:MutexAbandoned) {
     Write-Log "输出根互斥量处于 abandoned 状态（上一个实例被强制终止），已接管并继续本批" "WARN" "mutex-abandoned-adopted" @{ mutex = $script:MutexName }
+}
+
+# ---------------------------------------------------------------------------
+# 队列机器接口（V3.23.0）：与视频/音频引擎同一契约，见 -QueueJobId 注释。
+# 串行路径逐文件上报 probe/encode/verify/publish/completed；worker 模式不传四参数，
+# 由父进程按批次首尾上报。
+# ---------------------------------------------------------------------------
+$script:QueueActive = -not [string]::IsNullOrEmpty($QueueJobId)
+$script:QueueProgressOk = $true
+$script:QueueCancelRequested = $false
+$script:QueueLastDest = ""
+
+function Test-QueueCancelled {
+    return ($script:QueueActive -and -not [string]::IsNullOrEmpty($CancelFilePath) -and (Test-Path -LiteralPath $CancelFilePath))
+}
+
+function Write-QueueProgress([string]$Stage, [double]$Percent, [hashtable]$Extra = $null) {
+    if (-not ($script:QueueActive -and $script:QueueProgressOk -and -not [string]::IsNullOrWhiteSpace($QueueProgressPath))) { return }
+    $record = [ordered]@{
+        stage       = $Stage
+        percent     = [math]::Round($Percent, 2)
+        fps         = $null
+        speed       = $null
+        etaSeconds  = $null
+        encoder     = $null
+        sourceBytes = $null
+        outputBytes = $null
+        timestampUtc = (Get-Date).ToString("o")
+        jobId       = $QueueJobId
+    }
+    if ($Extra) { foreach ($key in $Extra.Keys) { $record[$key] = $Extra[$key] } }
+    try {
+        [IO.File]::AppendAllText($QueueProgressPath, (($record | ConvertTo-Json -Compress) + "`n"), [Text.UTF8Encoding]::new($false))
+    } catch {
+        $script:QueueProgressOk = $false
+        Write-Log "队列进度写入失败，后续不再上报：$($_.Exception.Message)" "WARN" "queue-progress-write-failed" @{ stage = $Stage; path = $QueueProgressPath }
+    }
+}
+
+function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = "", [string]$ManifestPath = "") {
+    if (-not ($script:QueueActive -and -not [string]::IsNullOrWhiteSpace($QueueResultPath))) { return }
+    $record = [ordered]@{
+        exitCode        = $ExitCode
+        status          = $Status
+        output          = $Output
+        skipReason      = $SkipReason
+        manifestPath    = $ManifestPath
+        validationLevel = "FULL_DECODE"
+        jobId           = $QueueJobId
+        runId           = $script:RunId
+    }
+    try {
+        $tmp = $QueueResultPath + ".tmp"
+        [IO.File]::WriteAllText($tmp, ($record | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+        Move-Item -LiteralPath $tmp -Destination $QueueResultPath -Force
+    } catch {
+        Write-Log "队列结果写入失败：$($_.Exception.Message)" "WARN" "queue-result-write-failed" @{ path = $QueueResultPath }
+    }
 }
 
 
@@ -1624,6 +1688,12 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
         }
 
         $saveArguments = Get-SaveArguments $Entry.TargetFormat $current $target.Partial
+        # 队列进度按"文件起点 + 文件内固定阶段偏移"计算，同一文件内严格递增，跨文件也递增。
+        if ($script:QueueActive) {
+            $fileBase = (($Index - 1) / [math]::Max(1, $Total)) * 100.0
+            $fileSpan = 100.0 / [math]::Max(1, $Total)
+            Write-QueueProgress "encode" ($fileBase + $fileSpan * 0.05) @{ encoder = "libvips"; sourceBytes = [long]$sourceLengthBefore }
+        }
         $saveResult = Invoke-VipsNative $saveArguments $fileLog $FileTimeoutSeconds
         if ($saveResult.TimedOut) { throw "保存超时（$FileTimeoutSeconds 秒），已终止进程" }
         if ($saveResult.ExitCode -ne 0) { throw "保存失败（exit=$($saveResult.ExitCode)）：$(($saveResult.Error -split "`n")[0])" }
@@ -1713,6 +1783,19 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             return $row
         }
         $fullDecodeVerified = $false
+        if ($script:QueueActive) {
+            # 编码已完成但尚未验证：队列此时取消，丢弃 partial，不留半成品。
+            if (Test-QueueCancelled) {
+                Remove-TempArtifacts $item $target
+                $script:QueueCancelRequested = $true
+                Write-Log "队列请求取消，丢弃已编码未验证的产物：$($item.RelativePath)" "WARN" "queue-cancelled" @{ source=$item.File.FullName; phase = "pre-verify" }
+                $row.Reason = "队列请求取消"
+                return $row
+            }
+            $fileBase = (($Index - 1) / [math]::Max(1, $Total)) * 100.0
+            $fileSpan = 100.0 / [math]::Max(1, $Total)
+            Write-QueueProgress "verify" ($fileBase + $fileSpan * 0.5) @{ encoder = "libvips"; sourceBytes = [long]$sourceLengthBefore; outputBytes = [long]$outputLength }
+        }
         if ($NoDecodeVerify) {
             $row.ValidationLevel = "STRUCTURE_ONLY"
         } else {
@@ -1722,6 +1805,17 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             $row.ValidationLevel = "FULL_DECODE"
         }
 
+        if ($script:QueueActive -and (Test-QueueCancelled)) {
+            # 发布前最后一道检查点：产物已通过完整解码，但队列要停，就不落地（partial 由 finally 清理）。
+            Remove-TempArtifacts $item $target
+            $script:QueueCancelRequested = $true
+            Write-Log "队列请求取消，丢弃已验证未发布的产物：$($item.RelativePath)" "WARN" "queue-cancelled" @{ source=$item.File.FullName; phase = "pre-publish" }
+            $row.Reason = "队列请求取消"
+            return $row
+        }
+        $fileBase = (($Index - 1) / [math]::Max(1, $Total)) * 100.0
+        $fileSpan = 100.0 / [math]::Max(1, $Total)
+        if ($script:QueueActive) { Write-QueueProgress "publish" ($fileBase + $fileSpan * 0.75) @{ encoder = "libvips"; sourceBytes = [long]$sourceLengthBefore; outputBytes = [long]$outputLength } }
         Move-Item -LiteralPath $target.Partial -Destination $dest -Force
         foreach ($stage in $stages) {
             if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }
@@ -1774,6 +1868,8 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
 
         $row.Status = "SUCCESS"
         $row.OutputBytes = $outputLength
+        $script:QueueLastDest = $dest
+        if ($script:QueueActive) { Write-QueueProgress "completed" ((($Index) / [math]::Max(1, $Total)) * 100.0) @{ encoder = "libvips"; sourceBytes = [long]$sourceLengthBefore; outputBytes = [long]$outputLength } }
         $row.ReductionPercent = if ($sourceLengthBefore -gt 0) { [math]::Round((1 - ($outputLength / $sourceLengthBefore)) * 100, 2) } else { 0 }
         $row.Reason = if ($row.LargerThanSource) { "显式格式转换：产物比源大（已如实记录）" } else { "" }
         $ratio = if ($sourceLengthBefore -gt 0) { [math]::Round((1 - ($outputLength / $sourceLengthBefore)) * 100, 1) } else { 0 }
@@ -2099,6 +2195,14 @@ if (-not $script:MutexAcquired) {
             }
         }
         $index++
+        if ($script:QueueActive) {
+            if (Test-QueueCancelled) {
+                $script:QueueCancelRequested = $true
+                Write-Log "队列请求取消，批次在文件边界停止：已处理 $($index - 1)/$($work.Count)" "WARN" "queue-cancelled" @{ phase = "file-boundary"; processed = $index - 1 }
+                break
+            }
+            Write-QueueProgress "probe" ((($index - 1) / [math]::Max(1, $work.Count)) * 100.0) @{ encoder = "libvips" }
+        }
         if (-not [string]::IsNullOrEmpty($entry.Status)) {
             $row = New-Row $entry.Item $entry.Status $entry.Reason
             if ($null -ne $entry.Probe) {
@@ -2249,6 +2353,23 @@ Write-Log ("批次结束 | 候选={0} 成功={1} 跳过={2} 失败={3} | 输出=
 
 $attentionCount = @($script:Rows | Where-Object { $script:NeedsAttentionStatuses -contains $_.Status }).Count
 $global:ImageBatchExitCode = if ($attentionCount -gt 0) { 1 } else { 0 }
+
+if ($script:QueueActive) {
+    if ($script:QueueCancelRequested) {
+        # 取消必须以 90 退出，不走 -ExitWithCode 闸门（队列靠退出码识别取消，而不是靠是否传了开关）。
+        Write-Log "批次按队列请求取消" "WARN" "batch-cancelled" @{ processed = $script:Rows.Count; candidates = $work.Count }
+        Write-QueueProgress "cancelled" 100
+        Write-QueueResult 90 "cancelled" $script:QueueLastDest "队列请求取消" $script:SummaryFile
+        $global:ImageBatchExitCode = 90
+        exit 90
+    }
+    Write-QueueProgress "completed" 100
+    if ($global:ImageBatchExitCode -eq 0) {
+        Write-QueueResult 0 "completed" $script:QueueLastDest "" $script:SummaryFile
+    } else {
+        Write-QueueResult 1 "failed" $script:QueueLastDest "" $script:SummaryFile
+    }
+}
 
 if ($ExitWithCode) { exit $global:ImageBatchExitCode }
 } finally {

@@ -160,7 +160,8 @@ V3.15 续跑与稳定性追加：`file-skip-content-changed`（`hash` 口径判 
 
 V3.20.0 现状：默认仍是 AMF 硬件编码 + CPU 解码/`scale`/`bwdif`；`-HardwareDecode d3d11va` 与 `-HardwareScale`（`vpp_amf`）已并入主管线但默认关闭——本机实测零拷贝与 GPU 缩放都慢于软解。需要 `bwdif` 的文件、h264/hevc/av1/vp9 之外的编码会逐文件退回软解（`hardware-decode-fallback`）。HDR10（PQ+BT.2020+10bit 4:2:0）直通 x265 Main10 并重写 mastering/CLL；HLG 与 Dolby Vision 仍保护性跳过。编码前 ETA 已扣除每次采样的启动开销，AMF 口径偏差约 +11%，x265 slow 仍偏乐观约 35%。
 
-退出码：`0` 全成功，`1` 有失败或需处理项（`FAILED` / `SKIPPED_INVALID_EXISTING` / `SKIPPED_STALE_EXISTING` / `SKIPPED_UNTRACKED_EXISTING` 都计入；`ABORTED`、`SKIPPED_NOT_MEDIA` 及其他 `SKIPPED_*` 不计入），`2` 没找到输入视频（`batch-empty`）；路径/参数前置校验是直接抛异常终止，不走退出码。只有 `-ExitWithCode` 才真正 `exit`。正常结束还会 `return` 一个 `kind = "batch-summary"` 的结果对象（`runId`/`filesFound`/`success`/`failed`/`skipped`/`aborted`/`exitCode`/日志路径），`$global:FFmpegBatchExitCode` 仍然照常写，供旧调用方使用。
+退出码：`0` 全成功，`1` 有失败或需处理项（`FAILED` / `SKIPPED_INVALID_EXISTING` / `SKIPPED_STALE_EXISTING` / `SKIPPED_UNTRACKED_EXISTING` 都计入；`ABORTED`、`SKIPPED_NOT_MEDIA` 及其他 `SKIPPED_*` 不计入），`2` 没找到输入视频（`batch-empty`）；路径/参数前置校验是直接抛异常终止，不走退出码。只有 `-ExitWithCode` 才真正 `exit`（例外：队列取消以 `90` 退出，见下）。正常结束还会 `return` 一个 `kind = "batch-summary"` 的结果对象（`runId`/`filesFound`/`success`/`failed`/`skipped`/`aborted`/`exitCode`/日志路径），`$global:FFmpegBatchExitCode` 仍然照常写，供旧调用方使用。
+队列机器接口（V3.23.0，三引擎一致）：`-QueueJobId` 非空时激活 `-QueueProgressPath`（JSONL 追加写，每行 `stage`/`percent`/`fps`/`speed`/`etaSeconds`/`encoder`/`sourceBytes`/`outputBytes`/`timestampUtc`/`jobId`，`percent` 在整个批次内单调不减；stage 为 `probe`/`encode`/`verify`/`publish`/`completed`/`cancelled`）与 `-QueueResultPath`（结束时原子写一次 `{ exitCode, status, output, skipReason, manifestPath, validationLevel, jobId, runId }`，status 为 `completed`/`failed`/`cancelled`）。`-CancelFilePath` 指向的文件一旦出现，引擎在下一个文件边界或编码结束点停止：丢弃 `.partial.` 产物、源文件不动、以 `90` 退出并写 `cancelled`——`90` 不受 `-ExitWithCode` 闸门控制。`QueueJobId` 为空时四个参数全部失效，CLI 行为与 V3.22.1 完全一致。progress/result 目录写不进去只记 `queue-progress-write-failed`/`queue-result-write-failed` WARN 事件，不影响真实退出码。
 
 两条与状态正交的信息：
 
@@ -204,6 +205,7 @@ V3.20.0 现状：默认仍是 AMF 硬件编码 + CPU 解码/`scale`/`bwdif`；`-
 | `-ResumeFingerprint` | `ValidateSet(metadata, hash)`，默认 `hash` | 续跑源指纹口径：`hash` 比对 `sourceSha256`，`metadata` 退回只信大小+mtime | 是（`fingerprintMode`） | 是（CSV `FingerprintMode`、summary `resumeFingerprint`、`batch-start` 事件） |
 | `-Recursive` / `-NoProgress` / `-NoDecodeVerify` | switch | 扫描 / 进度 / 结构校验（`NoDecodeVerify` 决定清单的 `fullDecodeVerified`） | `NoDecodeVerify` 结果进清单 | 是（`ValidationLevel`） |
 | `-ExitWithCode` | switch | 末尾 `exit`；默认只写 `$global:FFmpegBatchExitCode` | 否 | 否 |
+| `-QueueJobId` / `-QueueProgressPath` / `-QueueResultPath` / `-CancelFilePath` | string，默认空 | 队列机器接口（V3.23.0）：`QueueJobId` 非空才激活其余三个；progress JSONL 追加写（`Write-QueueProgress`，`probe`/`encode`/`verify`/`publish`/`completed`/`cancelled` 阶段，percent 批次内单调不减）、result JSON 结束时原子写一次（`Write-QueueResult`）、`CancelFilePath` 出现即在下一个检查点以 `90` 退出 | 否 | 否（progress/result 写失败只记 WARN 事件） |
 
 `-CRF` 对 x265 是 CRF；AMF CQP 使用独立的 `-AmfQpI`/`-AmfQpP`（默认 24/26），不能将 AMF QP 与 x265 CRF 视为等价质量刻度。AMF `-quality` 由 `-AmfQuality` 控制。profile 的 CRF/x265 参数同时存在于主脚本 `$script:Profiles`、`Benchmark-Profile.ps1` 的 `$profiles` 与 `profiles.json`，改一处就要跑 `Test-Profile-Consistency.ps1`。
 
@@ -324,7 +326,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | 清单 | `<out>.ffmpeg-batch.json`，`kitVersion=3.8` | `<out>.image-batch.json`，`schemaVersion=1` | 后缀与版本字段都不共用，互不误读 |
 | 状态 | 11 个 `SKIPPED_*` + `SUCCESS` + `FAILED` | 12 个：`SUCCESS`、`FAILED`、`SKIPPED_EXISTS`、`SKIPPED_UNTRACKED_EXISTING`、`SKIPPED_STALE_EXISTING`、`SKIPPED_INVALID_EXISTING`、`SKIPPED_LOCKED`、`SKIPPED_UNSUPPORTED_FORMAT`、`SKIPPED_ANIMATED_OR_MULTIPAGE`、`SKIPPED_FORMAT_MISMATCH`、`SKIPPED_POLICY_PASSTHROUGH`、`SKIPPED_NOT_SMALLER` | 命名风格一致，枚举独立 |
 | 需处理状态 | `FAILED` + 三种 EXISTING | 同左 | 一致（`Test-Media-Contract.ps1` 断言） |
-| 退出码 | 0 / 1 / 2（2 = 无输入） | 0 / 1 / 2（2 = 无候选；参数/依赖/路径错误是抛错，退出码 1） | 一致 |
+| 退出码 | 0 / 1 / 2（2 = 无输入）/ 90（队列取消） | 0 / 1 / 2（2 = 无候选；参数/依赖/路径错误是抛错，退出码 1）/ 90（队列取消） | 一致 |
 | 退出变量 | `$global:FFmpegBatchExitCode` / `-ExitWithCode` | `$global:ImageBatchExitCode` / `-ExitWithCode` | 同机制、不同变量名，可同会话串跑 |
 | 超时 | 探测 120 / 挂起 600 / 全解码 0 | 单文件 600（`-FileTimeoutSeconds`，一个进程管全部阶段） | 语义一致、粒度不同 |
 | 互斥 | 逐输出目录 | 输出根级命名互斥量（`Global\` 抢不到 → `SKIPPED_LOCKED`；仅创建失败才降级 `Local\`） | 粒度不同，语义一致 |
@@ -365,6 +367,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流 + policy 参数随作业下发（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（29 项，当前 28 PASS / 1 WARN） |
 | `Test-Audio-Routing.ps1` | 音频引擎探测与预设路由：参数块 AST（`-OutputMode`/`-Preset` ValidateSet 与默认值）、WAV→`PLANNED`/flac、有损 MP3→`SKIPPED_ALREADY_LOSSY`、裸 FLAC→`SKIPPED_ALREADY_OPTIMAL`、损坏文件→`SKIPPED_UNSUPPORTED` 且 Reason 带原因、attached_pic 封面 MP3 不算视频流、MKA 双 FLAC 轨→`PLANNED` 且 `AudioTracks=2`、本工具产物（`.archive.flac` 等）不进候选、`portable-aac`/`compact-opus`/`preserve` 路由、external 缺 `-OutputPath` 与 source+`-OutputPath` 同传均拒绝 | 已交付（15 项，2026-12-05 全绿） |
 | `Test-Audio-Encode.ps1` | 音频引擎编码/验证/发布：external archive 镜像产物 + CSV 行 `COMPLETED`/`OutputBytes`/`GainPercent`、sidecar 字段齐全、测试侧独立 framemd5 一致、CSV/JSONL/summary 三件套；重跑 `SKIPPED_EXISTS`、删 sidecar `SKIPPED_UNTRACKED_EXISTING` 不覆盖 exit=1；source 模式；`-AudioMinGainPercent 99` 与白噪声变大→`SKIPPED_LOW_GAIN`/`LargerThanSource=True` 零产物；1MHz WAV 失败→`FAILED` 只清本 RunId partial；`portable-aac` 发布；MKA 封面保留 attached_pic | 已交付（15 项，2026-12-05 全绿） |
+| `Test-Queue-Machine-Interface.ps1` | 三引擎队列机器接口：`-QueueJobId`/`-QueueProgressPath`/`-QueueResultPath`/`-CancelFilePath` 四参数——progress JSONL（stage/percent/fps/speed/etaSeconds/encoder/sourceBytes/outputBytes/timestampUtc/jobId）字段齐全且 percent 单调不减、result JSON（exitCode/status/output/skipReason/manifestPath/validationLevel/jobId/runId）`completed`/`exitCode=0`、`QueueJobId` 为空时路径参数全部失效（CLI 行为不变）、编码中途 cancel → `exit=90` + `cancelled` + 0 个 `.partial.` + 源不变、progress/result 目录写入失败只记 WARN 事件不影响真实退出码 | 已交付（26 项，2026-12-05 全绿） |
 
 ### 10.6 实现顺序与红线
 

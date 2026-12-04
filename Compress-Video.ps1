@@ -114,7 +114,18 @@ param(
     # marked with ◆ and colored on an interactive terminal. Redirected output and -NoColor always get
     # plain text, and the log file/JSONL never contain escape sequences.
     [switch]$NoColor,
-    [switch]$ExitWithCode
+    [switch]$ExitWithCode,
+    # V3.23.0 queue machine interface (V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md §8.4). Only -QueueJobId
+    # activates the interface: with it empty the engine behaves exactly like the CLI and ignores the
+    # other three paths. Progress is one JSON object per line (stage/percent/fps/speed/etaSeconds/
+    # encoder/sourceBytes/outputBytes/timestampUtc/jobId); the result file is written once at the end
+    # (exitCode/status/output/skipReason/manifestPath/validationLevel/jobId/runId); a non-empty
+    # -CancelFilePath that exists on disk asks the batch to stop at the next file boundary, deletes
+    # the in-flight temp and exits 90.
+    [string]$QueueJobId = "",
+    [string]$QueueProgressPath = "",
+    [string]$QueueResultPath = "",
+    [string]$CancelFilePath = ""
 )
 
 
@@ -319,6 +330,68 @@ function Write-SwallowedException([string]$Context, [string]$Message) {
     # A bare `catch {}` hides cleanup/diagnostic failures. Record them at DEBUG, but never let the
     # recording itself throw out of a catch/finally block (that would abort the remaining cleanup).
     try { Write-Log "已忽略异常（$Context）：$Message" "DEBUG" "swallowed-exception" @{ context=$Context; error=$Message } } catch {}
+}
+
+
+# ---- V3.23.0 queue machine interface (DESKTOP-PLAN §8.4) -------------------------------
+# The desktop queue (phase 2) drives the engine through files instead of scraping its console.
+# Every helper is a no-op unless -QueueJobId is non-empty, so CLI behaviour is byte-for-byte
+# unchanged. Write failures degrade to a WARN event: the queue's view may go stale, but the
+# encode itself must never be lost because a status file could not be written.
+$script:QueueActive = -not [string]::IsNullOrEmpty($QueueJobId)
+$script:QueueProgressOk = $true
+$script:QueueCancelRequested = $false
+# Filled by Invoke-One before the encode call so the progress reader (a different scope) can
+# report the encoder actually in use (auto may resolve to amf-hevc or x265) and the source size.
+$script:QueueEncoder = $null
+$script:QueueSourceBytes = $null
+
+function Test-QueueCancelled {
+    return ($script:QueueActive -and -not [string]::IsNullOrEmpty($CancelFilePath) -and (Test-Path -LiteralPath $CancelFilePath))
+}
+
+function Write-QueueProgress([string]$Stage, [double]$Percent, [hashtable]$Extra = $null) {
+    if (-not ($script:QueueActive -and $script:QueueProgressOk -and -not [string]::IsNullOrEmpty($QueueProgressPath))) { return }
+    try {
+        $record = [ordered]@{
+            stage = $Stage
+            percent = [math]::Round([math]::Max(0.0, [math]::Min(100.0, $Percent)), 2)
+            fps = $null
+            speed = $null
+            etaSeconds = $null
+            encoder = $null
+            sourceBytes = $null
+            outputBytes = $null
+            timestampUtc = (Get-Date).ToString("o")
+            jobId = $QueueJobId
+        }
+        if ($Extra) { foreach ($key in $Extra.Keys) { $record[$key] = $Extra[$key] } }
+        [IO.File]::AppendAllText($QueueProgressPath, (($record | ConvertTo-Json -Compress) + "`n"), ([System.Text.UTF8Encoding]::new($false)))
+    } catch {
+        $script:QueueProgressOk = $false
+        Write-Log "队列进度文件写入失败，后续不再尝试：$QueueProgressPath | $($_.Exception.Message)" "WARN" "queue-progress-write-failed" @{ path=$QueueProgressPath; error=$_.Exception.Message }
+    }
+}
+
+function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = "", [string]$ManifestPath = "") {
+    if (-not ($script:QueueActive -and -not [string]::IsNullOrEmpty($QueueResultPath))) { return }
+    try {
+        $record = [ordered]@{
+            exitCode = $ExitCode
+            status = $Status
+            output = $Output
+            skipReason = $SkipReason
+            manifestPath = $ManifestPath
+            validationLevel = "FULL_DECODE"
+            jobId = $QueueJobId
+            runId = $script:RunId
+        }
+        $tmp = $QueueResultPath + ".tmp"
+        [IO.File]::WriteAllText($tmp, ($record | ConvertTo-Json -Compress), ([System.Text.UTF8Encoding]::new($false)))
+        Move-Item -LiteralPath $tmp -Destination $QueueResultPath -Force
+    } catch {
+        Write-Log "队列结果文件写入失败，退出码仍反映真实结果：$QueueResultPath | $($_.Exception.Message)" "WARN" "queue-result-write-failed" @{ path=$QueueResultPath; error=$_.Exception.Message }
+    }
 }
 
 
@@ -659,6 +732,9 @@ function Invoke-FfmpegWithProgress {
                         $overall = (($Index - 1) + ($percent / 100.0)) / [math]::Max(1,$Total) * 100.0
                         Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status $status -PercentComplete ([math]::Min(99.9,$overall))
                         Write-Progress -Id 2 -ParentId 1 -Activity "当前文件" -Status ("frame={0} | elapsed={1}" -f $frame,(Format-Clock $clock.Elapsed.TotalSeconds)) -PercentComplete $percent
+                    } else { $overall = (($Index - 1) + ($percent / 100.0)) / [math]::Max(1,$Total) * 100.0 }
+                    if ($script:QueueActive -and -not $Quiet) {
+                        Write-QueueProgress -Stage "encode" -Percent $overall -Extra @{ fps=$fpsText; speed=$speed; etaSeconds=$remaining; encoder=$script:QueueEncoder; sourceBytes=$script:QueueSourceBytes }
                     }
                     if ($lastLog.Elapsed.TotalSeconds -ge 30) {
                         Write-Log "编码进度：$status" "DEBUG" "progress" @{ source=$DisplayName; index=$Index; total=$Total; percent=[math]::Round($percent,1); outTimeSeconds=[math]::Round($outSeconds,2); speed=$speed; fps=$fpsText; frame=$frame; bitrate=$bitrate; etaSeconds=[math]::Round($remaining,1); batchEtaSeconds=[math]::Round($batchEta,1); remainingFiles=$remainingFiles }
@@ -2656,8 +2732,19 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 Write-Log "处理时间预估不可用，继续实际编码；原因=$($estimate.Reason)" "WARN" "encode-time-estimate-unavailable" @{ source=$File.FullName; encoder=$actualEncoder; reason=$estimate.Reason }
             }
         }
+        if (Test-QueueCancelled) { $script:QueueCancelRequested = $true; Write-Log "队列请求取消，本文件不开始编码：$($File.Name)" "WARN" "queue-cancelled" @{ source=$File.FullName; index=$Index; total=$Total } -Key -Tone warn; return }
+        $script:QueueEncoder = $actualEncoder
+        $script:QueueSourceBytes = [long]$sourceBytes
         $encodeResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -Index $Index -Total $Total -DisplayName $File.Name -StderrLog $fileLogPath
         $encodeSeconds = [math]::Round($encodeResult.ElapsedSeconds, 2)
+        if (Test-QueueCancelled) {
+            # Cancelled mid-encode: the temp is complete but unpublished, so dropping it leaves no
+            # half-formal output and the next run starts the file from scratch.
+            $script:QueueCancelRequested = $true
+            try { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } } catch { Write-SwallowedException "delete-cancelled-temp" $_.Exception.Message }
+            Write-Log "队列请求取消，丢弃本文件已完成但未发布的编码产物：$($File.Name)" "WARN" "queue-cancelled" @{ source=$File.FullName; index=$Index; total=$Total; phase="post-encode" } -Key -Tone warn
+            return
+        }
         if ($encodeResult.ExitCode -ne 0 -and $requestedEncoder -eq "auto" -and $actualEncoder -eq "amf-hevc") {
             $amfFailureTail = ""
             if (Test-Path -LiteralPath $fileLogPath) { $amfFailureTail = (Get-Content -LiteralPath $fileLogPath -Tail 20 -ErrorAction SilentlyContinue) -join " | " }
@@ -2734,9 +2821,19 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             return
         }
 
+        if (Test-QueueCancelled) {
+            $script:QueueCancelRequested = $true
+            try { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } } catch { Write-SwallowedException "delete-cancelled-temp" $_.Exception.Message }
+            Write-Log "队列请求取消，丢弃本文件已验证但未发布的编码产物：$($File.Name)" "WARN" "queue-cancelled" @{ source=$File.FullName; index=$Index; total=$Total; phase="pre-publish" } -Key -Tone warn
+            return
+        }
+        # publish and completed share the file-boundary percentage: the reader's last encode tick is
+        # already (Index-1)+99.9%, so any value below Index would make the queue's progress bar go backwards.
+        if ($script:QueueActive) { Write-QueueProgress -Stage "publish" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes } }
         $published = Publish-Output -File $File -Temp $temp -Dest $dest -ManifestPath $manifestPath -Overwrite ([bool]$Overwrite) -SourceBytes ([long]$sourceBytes) -SourceLastWriteUtcTicks ([long]$sourceLastWriteUtcTicks) -SourceSha256 $sourceSha256
         $outBytes = $published.OutputBytes
         $outMB = $published.OutputMB
+        if ($script:QueueActive) { Write-QueueProgress -Stage "completed" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes; outputBytes=[long]$outBytes } }
         if ($outBytes -gt 0 -and $sourceBytes -gt 0) {
             $ratio = [math]::Round($sourceBytes / $outBytes, 3)
             $reduction = [math]::Round((1 - ($outBytes / $sourceBytes)) * 100, 2)
@@ -2994,6 +3091,10 @@ $script:KeepAwake = Enter-KeepAwake
 try {
     for ($i=0; $i -lt $files.Count; $i++) {
         $file = $files[$i]
+        # Queue cancel sits at the same boundary as the thermal check: stopping here costs nothing
+        # (resume continues from this file) and never leaves a half-published output behind.
+        if (Test-QueueCancelled) { $script:QueueCancelRequested = $true; break }
+        if ($script:QueueActive) { Write-QueueProgress -Stage "probe" -Percent (($i / [math]::Max(1,$files.Count)) * 100.0) }
         # Thermal check sits at the file boundary on purpose: stopping here costs nothing (resume
         # continues from this file), while stopping mid-encode wastes the whole file's work.
         if (-not $Plan -and -not (Wait-ThermalHeadroom -Index ($i+1) -Total $files.Count)) {
@@ -3174,11 +3275,25 @@ try {
 
 Write-Host ""
 Write-Log "产物与报告 | 日志=$script:LogFile | 事件=$script:EventsFile | CSV=$script:CsvFile | 汇总=$script:SummaryFile | FFmpeg 日志=$script:FfmpegLogDir" "INFO" "batch-artifacts" @{ log=$script:LogFile; events=$script:EventsFile; report=$script:CsvFile; summary=$script:SummaryFile; ffmpegLogs=$script:FfmpegLogDir } -Key -Tone note
+if ($script:QueueCancelRequested) {
+    # Queue cancel is neither success nor failure: every file that ran was published or dropped
+    # whole, so the next run simply continues from the next file. Exit 90 tells the queue that.
+    Write-Log "批次按队列请求取消 | 已写入 $($script:Rows.Count) 行 | 汇总=$script:SummaryFile" "WARN" "batch-cancelled" @{ rowsWritten=$script:Rows.Count; summary=$script:SummaryFile } -Key -Tone warn
+    if ($script:QueueActive) { Write-QueueProgress -Stage "cancelled" -Percent 100 }
+    Write-QueueResult -ExitCode 90 -Status "cancelled" -Output $script:OutputRoot -ManifestPath $script:CsvFile
+    $global:FFmpegBatchExitCode = 90
+    exit 90
+}
 $global:FFmpegBatchExitCode = if ($failed -gt 0 -or $script:ThermalHalted) { 1 } else { 0 }
 if ($script:ThermalHalted) {
     # Not the same as a failure: every file that ran finished cleanly. But the batch is incomplete,
     # so the wrapper must not report success and schedule the next job as if nothing happened.
     Write-Log "批次因温度保护提前结束（暂停 $($script:ThermalPauseCount) 次）；已完成的文件均已落盘并写入清单，剩余文件下次续跑" "WARN" "batch-thermal-halted" @{ pauseCount=$script:ThermalPauseCount; thermalMaxC=$ThermalMaxC; report=$script:CsvFile }
+}
+if ($script:QueueActive) {
+    Write-QueueProgress -Stage "completed" -Percent 100
+    $queueStatus = if ($global:FFmpegBatchExitCode -eq 0) { "completed" } else { "failed" }
+    Write-QueueResult -ExitCode $global:FFmpegBatchExitCode -Status $queueStatus -Output $script:OutputRoot -ManifestPath $script:CsvFile
 }
 if ($ExitWithCode) { exit $global:FFmpegBatchExitCode }
 # The caller (Run-NightBatch, a future status UI) gets the numbers as data instead of reaching into

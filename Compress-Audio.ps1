@@ -25,7 +25,12 @@ param(
     [switch]$Overwrite,                                 # Task 4 接线
     [switch]$WhatIf,                                     # Task 4 接线（Task 3 本身即计划模式）
     [switch]$ExitWithCode,
-    [string]$LogDir = ""
+    [string]$LogDir = "",
+    # ---- 队列机器接口（技术方案 §8.4；QueueJobId 为空 = CLI 行为完全不变）----
+    [string]$QueueJobId = "",
+    [string]$QueueProgressPath = "",   # JSONL 只追加：stage/percent/fps/speed/etaSeconds/encoder/sourceBytes/outputBytes/timestampUtc
+    [string]$QueueResultPath = "",    # 任务结束原子写一个 JSON
+    [string]$CancelFilePath = ""      # 文件存在 = 协作取消（退出码 90）
 )
 
 Set-StrictMode -Version Latest
@@ -38,6 +43,10 @@ if ($OutputMode -eq 'source' -and $OutputPath) {
 if ($OutputMode -eq 'external' -and -not $OutputPath) {
     throw "external 输出模式必须指定 -OutputPath（或改用 -OutputMode source）。"
 }
+# 队列机器接口只在 QueueJobId 非空时激活；CLI 不传四参数 = 行为与 V3.22.1 完全一致
+$script:QueueActive = [bool]$QueueJobId
+$script:QueueProgressOk = $true
+$script:QueueCancelRequested = $false
 
 # ---- 工具解析 ----
 $script:FFprobe = (Get-Command ffprobe -ErrorAction Stop).Source
@@ -307,6 +316,47 @@ function Write-Event {
     ($o | ConvertTo-Json -Compress) | Add-Content -LiteralPath $script:EventsPath -Encoding utf8
 }
 
+# ---- 队列机器接口（技术方案 §8.4；三引擎各自内联，不抽公共模块）----
+function Write-QueueProgress {
+    param([string]$Stage, [double]$Percent, [hashtable]$Extra = @{})
+    if (-not ($script:QueueActive -and $QueueProgressPath -and $script:QueueProgressOk)) { return }
+    $o = [ordered]@{
+        stage = $Stage; percent = [math]::Round($Percent, 2)
+        fps = $null; speed = $null; etaSeconds = $null; encoder = $null
+        sourceBytes = $null; outputBytes = $null
+        timestampUtc = (Get-Date).ToUniversalTime().ToString('o'); jobId = $QueueJobId
+    }
+    foreach ($k in $Extra.Keys) { $o.$k = $Extra[$k] }
+    try {
+        [IO.File]::AppendAllText($QueueProgressPath, (($o | ConvertTo-Json -Compress) + "`n"), [Text.UTF8Encoding]::new($false))
+    } catch {
+        # 报告失败不能拖垮编码：记一条警告后降级为不再写（Review Focus #4）
+        $script:QueueProgressOk = $false
+        Write-Event -Event 'queue-progress-write-failed' -File '' -Extra @{ level = 'warn'; reason = $_.Exception.Message }
+    }
+}
+
+function Test-QueueCancelled {
+    return ($script:QueueActive -and $CancelFilePath -and (Test-Path -LiteralPath $CancelFilePath))
+}
+
+function Write-QueueResult {
+    param([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = '', [string]$ManifestPath = '')
+    if (-not ($script:QueueActive -and $QueueResultPath)) { return }
+    $o = [ordered]@{
+        exitCode = $ExitCode; status = $Status; output = $Output; skipReason = $SkipReason
+        manifestPath = $ManifestPath; validationLevel = 'FULL_DECODE'; jobId = $QueueJobId; runId = $script:RunId
+    }
+    try {
+        $tmp = $QueueResultPath + '.tmp'
+        [IO.File]::WriteAllText($tmp, ($o | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+        Move-Item -LiteralPath $tmp -Destination $QueueResultPath -Force
+    } catch {
+        # 退出码必须反映真实处理结果，不因报告写失败变成 FAILED（Review Focus #4）
+        Write-Event -Event 'queue-result-write-failed' -File '' -Extra @{ level = 'warn'; reason = $_.Exception.Message }
+    }
+}
+
 # ---- 日志目录 ----
 if (-not $LogDir) {
     $LogDir = if ($OutputMode -eq 'external') { Join-Path $OutputPath '_logs' } else { Join-Path $script:InputRoot '_logs' }
@@ -328,14 +378,22 @@ Write-Event -Event 'batch-start' -File '' -Extra @{
     whatIf = [bool]$WhatIf
 }
 
-$candidates = Get-AudioCandidates
+$candidates = @(Get-AudioCandidates)   # 单文件输入时函数只返回一个 FileInfo，没有 Count；包成数组才能在 strict mode 下取长度
 $rows = [System.Collections.Generic.List[object]]::new()
 $failed = 0
 $needsAttention = 0   # FAILED / UNTRACKED / STALE：需人工处理，exit 1
+$total = $candidates.Count
+$idx = 0
+$script:LastOutputPath = ''
 foreach ($file in $candidates) {
+    $idx++
+    # 协作取消检查点：文件边界（Review Focus #3：不留半正式文件）
+    if (Test-QueueCancelled) { $script:QueueCancelRequested = $true; break }
+    $pct = $idx / $total * 100
     $extra = @{
         OutputBytes = ''; GainPercent = ''; LargerThanSource = 'False'; ValidationLevel = ''; OutputPath = ''
     }
+    Write-QueueProgress -Stage 'probe' -Percent (($idx - 0.9) / $total * 100) -Extra @{ sourceBytes = $file.Length }
     $probe = Get-AudioProbe -Path $file.FullName
     if (-not $probe.Ok) {
         $plan = @{ Status = 'SKIPPED_UNSUPPORTED'; Plan = ''; Reason = [string]$probe.Reason }
@@ -372,17 +430,31 @@ foreach ($file in $candidates) {
             else {
                 # ffmpeg 不会自建输出目录：镜像子目录必须先建好再编码
                 New-Item -ItemType Directory -Path $target.DestDir -Force | Out-Null
+                Write-QueueProgress -Stage 'encode' -Percent (($idx - 0.75) / $total * 100) -Extra @{ sourceBytes = $file.Length }
                 $enc = Invoke-AudioEncode -File $file -Target $target -Probe $probe -PlanName $plan.Plan
                 if (-not $enc.Ok) {
                     $plan = @{ Status = 'FAILED'; Plan = ''; Reason = [string]$enc.Reason }
                     $failed++
                 }
+                elseif (Test-QueueCancelled) {
+                    # 编码期间收到取消：丢弃本 RunId 的 partial，不进入验证/发布
+                    Remove-Item -LiteralPath $target.Partial -Force -ErrorAction SilentlyContinue
+                    $script:QueueCancelRequested = $true
+                    break
+                }
                 else {
+                    Write-QueueProgress -Stage 'verify' -Percent (($idx - 0.5) / $total * 100) -Extra @{ sourceBytes = $file.Length; outputBytes = $enc.Bytes }
                     $verify = Test-AudioVerified -File $file -Target $target -PlanName $plan.Plan
                     if (-not $verify.Ok) {
                         Remove-Item -LiteralPath $target.Partial -Force
                         $plan = @{ Status = 'FAILED'; Plan = ''; Reason = [string]$verify.Reason }
                         $failed++
+                    }
+                    elseif (Test-QueueCancelled) {
+                        # 发布原子替换前的最后一道取消检查点（Review Focus #3）
+                        Remove-Item -LiteralPath $target.Partial -Force
+                        $script:QueueCancelRequested = $true
+                        break
                     }
                     else {
                         $gain = if ($file.Length -gt 0) { [math]::Round((1 - $enc.Bytes / $file.Length) * 100, 2) } else { 0 }
@@ -394,12 +466,14 @@ foreach ($file in $candidates) {
                             $extra.OutputBytes = $enc.Bytes; $extra.GainPercent = $gain; $extra.LargerThanSource = "$larger"
                         }
                         else {
+                            Write-QueueProgress -Stage 'publish' -Percent (($idx - 0.25) / $total * 100) -Extra @{ sourceBytes = $file.Length; outputBytes = $enc.Bytes }
                             Move-Item -LiteralPath $target.Partial -Destination $target.Dest -Force
                             $destBytes = (Get-Item -LiteralPath $target.Dest).Length
                             Write-AudioSidecar -SidecarPath $target.Sidecar -File $file -Dest $target.Dest -DestBytes $destBytes -Probe $probe -ValidationLevel 'FULL_DECODE'
                             $plan = @{ Status = 'COMPLETED'; Plan = $plan.Plan; Reason = '已发布' }
                             $extra.OutputBytes = $destBytes; $extra.GainPercent = $gain; $extra.LargerThanSource = "$larger"
                             $extra.ValidationLevel = 'FULL_DECODE'
+                            $script:LastOutputPath = $target.Dest
                         }
                     }
                 }
@@ -410,6 +484,7 @@ foreach ($file in $candidates) {
     elseif ($plan.Status -eq 'COMPLETED') { Write-Event -Event 'file-completed' -File $file.Name -Extra @{ output = $extra.OutputPath; bytes = $extra.OutputBytes } }
     else { Write-Event -Event 'file-skipped' -File $file.Name -Extra @{ status = $plan.Status; reason = [string]$plan.Reason } }
     Write-Host ("{0} → {1}{2}" -f $file.Name, $plan.Status, $(if ($plan.Plan) { "（$($plan.Plan)）" } else { '' }))
+    Write-QueueProgress -Stage 'probe' -Percent $pct -Extra @{ sourceBytes = $file.Length; outputBytes = $extra.OutputBytes }
     $rows.Add([pscustomobject]@{
         File = $file.Name
         FullPath = $file.FullName
@@ -469,5 +544,18 @@ foreach ($kv in $byStatus.GetEnumerator() | Sort-Object Name) {
     Write-Host ("  {0} × {1}" -f $kv.Key, $kv.Value)
 }
 
-if ($ExitWithCode -and ($failed -gt 0 -or $needsAttention -gt 0)) { exit 1 }
+if ($script:QueueCancelRequested) {
+    Write-Host "队列取消：已停止，未发布的 partial 已清理"
+    Write-QueueProgress -Stage 'cancelled' -Percent (($idx - 1) / $total * 100)
+    Write-QueueResult -ExitCode 90 -Status 'cancelled' -Output $script:LastOutputPath
+    exit 90
+}
+if ($failed -gt 0 -or $needsAttention -gt 0) {
+    Write-QueueResult -ExitCode 1 -Status 'failed' -Output $script:LastOutputPath
+    if ($ExitWithCode) { exit 1 }
+}
+else {
+    Write-QueueProgress -Stage 'completed' -Percent 100
+    Write-QueueResult -ExitCode 0 -Status 'completed' -Output $script:LastOutputPath -ManifestPath $reportPath
+}
 exit 0
