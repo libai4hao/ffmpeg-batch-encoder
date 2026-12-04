@@ -12,6 +12,14 @@ param(
     [ValidateSet(0,720,1080,1440,2160)][int]$MaxHeight = 0,
     [ValidateRange(1,32)][int]$X265Pools = 8,
     [ValidateRange(1,16)][int]$X265FrameThreads = 2,
+    # Mirrors Compress-Video so a benchmark row can be reproduced as a real batch command. Without
+    # these, "AMF qvbr+vbaq vs x265" cannot be measured at all — which is exactly the comparison the
+    # 2026-12 review asked for.
+    [ValidateRange(0,64)][int]$DecoderThreads = 0,
+    [ValidateRange(0,64)][int]$FilterThreads = 0,
+    [ValidateSet("cqp","qvbr")][string]$AmfRateControl = "cqp",
+    [switch]$AmfVbaq,
+    [switch]$AmfPreAnalysis,
     [switch]$KeepSamples,
     [switch]$NoProgress,
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1,
@@ -245,14 +253,17 @@ foreach ($name in $testProfiles) {
     # AMF (-rc cqp with qp_i=CRF, qp_p=CRF+2). Report the mode and the QP values explicitly so a
     # benchmark table cannot be read as "AMF CRF 21 equals x265 CRF 21".
     $isAmfRateControl = ($Encoder -eq "amf-hevc")
-    $rateControl = if ($isAmfRateControl) { "CQP" } else { "CRF" }
-    $qpI = if ($isAmfRateControl) { [math]::Min(51, $crf) } else { "" }
-    $qpP = if ($isAmfRateControl) { [math]::Min(51, ($crf + 2)) } else { "" }
+    $rateControl = if ($isAmfRateControl) { if ($AmfRateControl -eq "qvbr") { "QVBR" } else { "CQP" } } else { "CRF" }
+    $qpI = if ($isAmfRateControl -and $AmfRateControl -ne "qvbr") { [math]::Min(51, $crf) } else { "" }
+    $qpP = if ($isAmfRateControl -and $AmfRateControl -ne "qvbr") { [math]::Min(51, ($crf + 2)) } else { "" }
     $suffix = $runId
     $out = Join-Path $OutputDirectory ("bench-{0}-{1}-{2}.mp4" -f $name,$Encoder,$suffix)
     $stderrLog = Join-Path $OutputDirectory ("bench-{0}-{1}-{2}.ffmpeg.log" -f $name,$Encoder,$suffix)
     $ffArgs = New-Object System.Collections.Generic.List[string]
-    foreach ($a in @("-hide_banner","-nostdin","-y","-ss",$Start,"-i",$InputFile,"-t",$sampleDurationArg,"-map","0:$([int](Get-Field $v[0] "index" 0))","-an","-sn","-dn")) { $ffArgs.Add([string]$a) }
+    foreach ($a in @("-hide_banner","-nostdin","-y")) { $ffArgs.Add([string]$a) }
+    if ($FilterThreads -gt 0) { $ffArgs.Add("-filter_threads"); $ffArgs.Add([string]$FilterThreads) }
+    if ($DecoderThreads -gt 0) { $ffArgs.Add("-threads"); $ffArgs.Add([string]$DecoderThreads) }
+    foreach ($a in @("-ss",$Start,"-i",$InputFile,"-t",$sampleDurationArg,"-map","0:$([int](Get-Field $v[0] "index" 0))","-an","-sn","-dn")) { $ffArgs.Add([string]$a) }
     if ($Encoder -eq "x265") {
         $x265Params = "pools=${X265Pools}:frame-threads=${X265FrameThreads}:" + [string]$profiles[$name].X265
         $allowedPrimaries = @("bt709","bt470m","bt470bg","smpte170m","smpte240m","film","bt2020","smpte428","smpte431","smpte432","jedec-p22")
@@ -263,7 +274,17 @@ foreach ($name in $testProfiles) {
         if ($sourceColorSpace -in $allowedMatrices) { $x265Params += ":colormatrix=$sourceColorSpace" }
         foreach ($a in @("-c:v","libx265","-preset",$Preset,"-crf",[string]$crf,"-pix_fmt","yuv420p","-profile:v","main","-tag:v","hvc1","-x265-params",$x265Params)) { $ffArgs.Add([string]$a) }
     } else {
-        foreach ($a in @("-c:v","hevc_amf","-usage","transcoding","-quality","quality","-rc","cqp","-qp_i",[string][math]::Min(51,$crf),"-qp_p",[string][math]::Min(51,($crf+2)),"-pix_fmt","nv12","-profile:v","main","-tag:v","hvc1")) { $ffArgs.Add([string]$a) }
+        $amfArgs = @("-c:v","hevc_amf","-usage","transcoding","-quality","quality")
+        if ($AmfRateControl -eq "qvbr") {
+            $amfQualityLevel = [math]::Max(0, [math]::Min(51, $crf))
+            $amfArgs += @("-rc","qvbr","-qvbr_quality_level",[string]$amfQualityLevel)
+        } else {
+            $amfArgs += @("-rc","cqp","-qp_i",[string][math]::Min(51,$crf),"-qp_p",[string][math]::Min(51,($crf+2)))
+        }
+        if ($AmfVbaq) { $amfArgs += @("-vbaq","1") }
+        if ($AmfPreAnalysis) { $amfArgs += @("-preanalysis","1") }
+        $amfArgs += @("-pix_fmt","nv12","-profile:v","main","-tag:v","hvc1")
+        foreach ($a in $amfArgs) { $ffArgs.Add([string]$a) }
     }
     if ($sourceColorRange -in @("tv","pc")) {
         $ffArgs.Add("-color_range"); $ffArgs.Add($sourceColorRange)
@@ -400,7 +421,7 @@ foreach ($name in $testProfiles) {
     $reductionPercent = if ($compressionRatio -gt 0) { [math]::Round((1-(1/$compressionRatio))*100,2) } else { 0 }
 
     $row = [pscustomobject]@{
-        CompletedAt=(Get-Date).ToString("o"); RunId=$runId; Profile=$name; Encoder=$Encoder; CRF=$crf; RateControl=$rateControl; QualityTarget=$crf; QpI=$qpI; QpP=$qpP; Preset=$Preset; MaxHeight=$MaxHeight; X265Pools=$X265Pools; X265FrameThreads=$X265FrameThreads; InputFile=$InputFile; SampleSeconds=$outDur
+        CompletedAt=(Get-Date).ToString("o"); RunId=$runId; Profile=$name; Encoder=$Encoder; CRF=$crf; RateControl=$rateControl; QualityTarget=$crf; QpI=$qpI; QpP=$qpP; Preset=$Preset; MaxHeight=$MaxHeight; X265Pools=$X265Pools; X265FrameThreads=$X265FrameThreads; DecoderThreads=$DecoderThreads; FilterThreads=$FilterThreads; AmfVbaq=[bool]$AmfVbaq; AmfPreAnalysis=[bool]$AmfPreAnalysis; AmfRateControl=if ($Encoder -eq "amf-hevc") { $AmfRateControl } else { "" }; InputFile=$InputFile; SampleSeconds=$outDur
         SourceWidth=$srcWidth; SourceHeight=$srcHeight; OutputWidth=$displayWidth; OutputHeight=$displayHeight; RotationDegrees=$rotation; SampleStartSeconds=$startSeconds; SampleRequestedSeconds=$SampleSeconds; SampleEncodedSeconds=$effectiveSampleSeconds; ScaleFilter=$scaleFilter
         FramesEncoded=$framesEncoded; EncodeSeconds=[math]::Round($sw.Elapsed.TotalSeconds,2); EncodeFPS=$fps; RealTimeFactor=$factor
         ProjectedMinutesPerSourceHour=$minsPerHour; SourceBitrateMbps=$sourceBitrateMbps; SourceBitrateBasis=$sourceBitrateBasis

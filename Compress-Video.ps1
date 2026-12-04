@@ -31,6 +31,37 @@ param(
     [ValidateSet(0,720,1080,1440,2160)][int]$MaxShortEdge = 0,
     [ValidateRange(1,32)][int]$X265Pools = 8,
     [ValidateRange(1,16)][int]$X265FrameThreads = 2,
+    # Decode/filter threading is the other half of "how much of the machine does one file get".
+    # pools/frame-threads only bound the encoder; a 4K HEVC source still decodes and scales on every
+    # logical core unless these are set. 0 keeps FFmpeg's own default (all cores) and is the
+    # historical behaviour. Slice threading does not change the pixels, so these two are NOT part of
+    # encoderParamHash: adding a cap must not re-encode an already verified archive.
+    [ValidateRange(0,64)][int]$DecoderThreads = 0,
+    [ValidateRange(0,64)][int]$FilterThreads = 0,
+    # AMF rate control. cqp is the historical behaviour (qp_i=CRF, qp_p=CRF+2) and keeps the old
+    # encoderParamHash format, so existing AMF outputs stay valid. qvbr uses AMD's quality-targeted
+    # mode where -CRF maps to -qvbr_quality_level; vbaq/preanalysis are AMF quality features that
+    # cost GPU time and have not been measured on this 6650 XT yet, so they stay opt-in.
+    [ValidateSet("cqp","qvbr")][string]$AmfRateControl = "cqp",
+    [switch]$AmfVbaq,
+    [switch]$AmfPreAnalysis,
+    # Thermal guard. Checked between files, never inside an encode: a batch that is 40 minutes into a
+    # 4K file must not be killed halfway. 0 disables it (historical behaviour). ResumeC defaults to
+    # MaxC-8 so the batch does not flap at the threshold.
+    [ValidateRange(0,120)][int]$ThermalMaxC = 0,
+    [ValidateRange(0,120)][int]$ThermalResumeC = 0,
+    [ValidateRange(1,600)][int]$ThermalPollSeconds = 15,
+    [ValidateRange(1,600)][int]$ThermalMaxWaitMinutes = 30,
+    # Sensor source. Without -ThermalProbeCommand the guard reads LibreHardwareMonitor's web server
+    # at 127.0.0.1:8085 (JSON). A probe command must print one JSON object; -ThermalJsonField names
+    # the reading (falls back to hotspot_c / edge_c / cpu_c). This machine's HWiNFO-based probe lives
+    # in the recording-to-minutes project (工具箱\_温控传感器.py) and is meant to be passed here.
+    [string]$ThermalProbeCommand = "",
+    [string[]]$ThermalProbeArguments = @(),
+    [string]$ThermalJsonField = "hotspot_c",
+    # Fail closed instead of open when the sensor cannot be read: a machine that has hard-powered-off
+    # under load should stop the batch rather than keep encoding blind.
+    [switch]$ThermalRequireSensor,
     [switch]$NoProgress,
     [switch]$VerifyExistingDecode,
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1,
@@ -79,6 +110,11 @@ if ($MaxShortEdge -gt 0 -and $MaxHeight -gt 0) {
 # -stats_period. A threshold below a few refresh periods would kill healthy encodes.
 if ($StallTimeoutSeconds -gt 0 -and $StallTimeoutSeconds -lt ($ProgressRefreshSeconds * 3)) {
     throw "StallTimeoutSeconds（$StallTimeoutSeconds）必须至少为 ProgressRefreshSeconds（$ProgressRefreshSeconds）的 3 倍，否则正常进度刷新间隔会被误判为挂起；设为 0 可关闭看门狗。"
+}
+# Hysteresis must be monotonic: a resume threshold at or above the pause threshold resumes instantly
+# and polls in a tight loop for the whole batch.
+if ($ThermalMaxC -gt 0 -and $ThermalResumeC -ge $ThermalMaxC) {
+    throw "ThermalResumeC（$ThermalResumeC）必须小于 ThermalMaxC（$ThermalMaxC）；留 5–10 ℃ 的回差，否则温度刚过阈值就会立刻恢复。"
 }
 
 
@@ -147,6 +183,11 @@ $script:FfmpegVersionDriftLogged = $false
 $script:SummaryWritten = $false
 # True while the sleep-block request is held; released on the normal and the interrupted path.
 $script:KeepAwake = $false
+# Thermal guard bookkeeping: the sensor-missing warning must appear once per batch, not per file.
+$script:ThermalSensorMissingLogged = $false
+$script:ThermalLhmLogged = $false
+$script:ThermalHalted = $false
+$script:ThermalPauseCount = 0
 
 
 function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "log", [hashtable]$Data = $null) {
@@ -211,6 +252,103 @@ function Exit-KeepAwake([bool]$Active) {
         [void][FbeNative.Power]::SetThreadExecutionState([uint32]"0x80000000")
         Write-Log "已恢复系统默认休眠策略" "INFO" "keep-awake-off" @{}
     } catch { Write-SwallowedException "keep-awake-restore" $_.Exception.Message }
+}
+
+
+function Find-LhmTemperature {
+    # LibreHardwareMonitor serves its sensor tree as {Text, Value, Children[]}. Temperatures are leaf
+    # values formatted like "62.0 °C"; a GPU has both "GPU Core" (edge) and "GPU Hot Spot" (junction),
+    # and on a 6650 XT the junction is what actually reaches 100 ℃+, so rank hot spot above core.
+    param($Node, [ref]$Best)
+    if ($null -eq $Node) { return }
+    $text = [string](Get-ObjectField $Node "Text" "")
+    $value = [string](Get-ObjectField $Node "Value" "")
+    if ($text -and $value -match '(-?\d+(?:\.\d+)?)\s*°C') {
+        $celsius = [double]$Matches[1]
+        $priority = 0
+        if ($text -match '(?i)hot\s*spot|junction') { $priority = 3 }
+        elseif ($text -match '(?i)gpu core|tctl|tdie|cpu package') { $priority = 2 }
+        elseif ($text -match '(?i)temperature') { $priority = 1 }
+        if ($priority -gt 0 -and ($null -eq $Best.Value -or $priority -gt [int]$Best.Value.Priority)) {
+            $Best.Value = [pscustomobject]@{ Celsius = $celsius; Source = "lhm:$text"; Priority = $priority }
+        }
+    }
+    foreach ($child in @(Get-ObjectField $Node "Children" @())) { Find-LhmTemperature -Node $child -Best $Best }
+}
+
+
+function Get-ThermalReading {
+    # Two sources, in order of trust: an external probe (on this machine the HWiNFO reader from the
+    # recording-to-minutes kit, which proves freshness with a timestamp) and LHM's web server (no
+    # timestamp, but it either answers now or it does not). Returns $null when neither answers; the
+    # caller decides whether that is fatal, because most machines have neither installed.
+    if (-not [string]::IsNullOrWhiteSpace($ThermalProbeCommand)) {
+        try {
+            $raw = & $ThermalProbeCommand @ThermalProbeArguments 2>$null
+            $json = (@($raw) -join "`n").Trim()
+            if ($json) {
+                $parsed = $json | ConvertFrom-Json
+                foreach ($field in @($ThermalJsonField, "hotspot_c", "edge_c", "cpu_c", "temperature_c")) {
+                    if ([string]::IsNullOrWhiteSpace($field)) { continue }
+                    $number = Convert-ToInvariantDouble (Get-ObjectField $parsed $field $null) -1
+                    if ($number -gt 0) { return [pscustomobject]@{ Celsius = $number; Source = "probe:$field" } }
+                }
+            }
+        } catch { Write-SwallowedException "thermal-probe" $_.Exception.Message }
+    }
+    try {
+        $tree = Invoke-RestMethod -Uri "http://127.0.0.1:8085/data.json" -TimeoutSec 5 -ErrorAction Stop
+        $best = [ref]$null
+        Find-LhmTemperature -Node $tree -Best $best
+        if ($null -ne $best.Value) {
+            return [pscustomobject]@{ Celsius = [double]$best.Value.Celsius; Source = [string]$best.Value.Source }
+        }
+    } catch {
+        # Connection refused is the normal case (LHM is not installed), so it is logged once per batch
+        # instead of once per file check — a 500-file batch would otherwise bury the real lines.
+        if (-not $script:ThermalLhmLogged) {
+            Write-SwallowedException "thermal-lhm" $_.Exception.Message
+            $script:ThermalLhmLogged = $true
+        }
+    }
+    return $null
+}
+
+
+function Wait-ThermalHeadroom {
+    # Called between files, never inside an encode: killing a 40-minute 4K encode halfway wastes the
+    # work and leaves no output, while stopping at the next file boundary costs nothing (resume
+    # picks the archive up where it stopped). Returns $true to continue, $false to stop the batch.
+    param([int]$Index, [int]$Total)
+    if ($ThermalMaxC -le 0) { return $true }
+    $resumeC = if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { [math]::Max(1, $ThermalMaxC - 8) }
+    $reading = Get-ThermalReading
+    if ($null -eq $reading) {
+        if ($ThermalRequireSensor) {
+            Write-Log "温控传感器不可用，且已指定 -ThermalRequireSensor；停止批次（文件 $Index/$Total 之前）" "ERROR" "thermal-sensor-missing-halt" @{ index=$Index; total=$Total; probe=$ThermalProbeCommand }
+            return $false
+        }
+        if (-not $script:ThermalSensorMissingLogged) {
+            Write-Log "温控传感器不可用（$ThermalProbeCommand / LHM 127.0.0.1:8085 都没有读数）；本批继续运行但不做温度保护，需要硬保护请加 -ThermalRequireSensor" "WARN" "thermal-sensor-missing" @{ probe=$ThermalProbeCommand }
+            $script:ThermalSensorMissingLogged = $true
+        }
+        return $true
+    }
+    if ($reading.Celsius -lt $ThermalMaxC) { return $true }
+    $script:ThermalPauseCount++
+    Write-Log ("温度 {0:N1}℃ 达到暂停阈值 {1}℃，暂停到回落到 {2}℃ 以下（每 {3} 秒采样，最长等 {4} 分钟）| 文件 {5}/{6}" -f $reading.Celsius,$ThermalMaxC,$resumeC,$ThermalPollSeconds,$ThermalMaxWaitMinutes,$Index,$Total) "WARN" "thermal-pause" @{ celsius=$reading.Celsius; threshold=$ThermalMaxC; resumeC=$resumeC; source=$reading.Source; index=$Index; total=$Total }
+    $deadline = (Get-Date).AddMinutes($ThermalMaxWaitMinutes)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds $ThermalPollSeconds
+        $reading = Get-ThermalReading
+        if ($null -eq $reading) { continue }
+        if ($reading.Celsius -le $resumeC) {
+            Write-Log ("温度回落到 {0:N1}℃，继续批次" -f $reading.Celsius) "INFO" "thermal-resume" @{ celsius=$reading.Celsius; resumeC=$resumeC; source=$reading.Source; index=$Index; total=$Total }
+            return $true
+        }
+    }
+    Write-Log ("温度在 {0} 分钟内没有回落到 {1}℃（最后读数 {2:N1}℃，来源 {3}）；停止本批次，剩余文件留待下次续跑 | 文件 {4}/{5}" -f $ThermalMaxWaitMinutes,$resumeC,$reading.Celsius,$reading.Source,$Index,$Total) "ERROR" "thermal-halt" @{ celsius=$reading.Celsius; resumeC=$resumeC; source=$reading.Source; waitMinutes=$ThermalMaxWaitMinutes; index=$Index; total=$Total }
+    return $false
 }
 
 
@@ -558,13 +696,25 @@ function Get-SourceFingerprint([IO.FileInfo]$File) {
 }
 
 
-function Get-EncoderParamSignature([string]$EncoderName, [int]$Pools, [int]$FrameThreads, [int]$Crf, [string]$ProfileName) {
+function Get-EncoderParamSignature([string]$EncoderName, [int]$Pools, [int]$FrameThreads, [int]$Crf, [string]$ProfileName, [string]$AmfRateControl = "cqp", [bool]$AmfVbaq = $false, [bool]$AmfPreAnalysis = $false) {
     # Fingerprint the actual encoder options that are not already stored as scalar manifest fields.
     # Old manifests without this hash keep working; new ones become stale if aq-mode/psy-rd changes.
     if ($EncoderName -eq "x265") {
         return ("x265|pools=$Pools|frame-threads=$FrameThreads|" + [string]$script:Profiles[$ProfileName].X265)
     }
-    return "amf-hevc|cqp|qp_i=$([math]::Min(51,$Crf))|qp_p=$([math]::Min(51,($Crf+2)))"
+    $qpI = [math]::Min(51, $Crf)
+    $qpP = [math]::Min(51, ($Crf + 2))
+    # The default (cqp, no AMF quality features) must keep the historical string byte for byte:
+    # every AMF output archived before V3.16 carries exactly this hash, and changing it would turn a
+    # whole archive into SKIPPED_STALE_EXISTING for no quality reason.
+    if ($AmfRateControl -eq "cqp" -and -not $AmfVbaq -and -not $AmfPreAnalysis) {
+        return "amf-hevc|cqp|qp_i=$qpI|qp_p=$qpP"
+    }
+    $amfParts = @("amf-hevc", "rc=$AmfRateControl")
+    if ($AmfRateControl -eq "qvbr") { $amfParts += "qvbr_level=$qpI" } else { $amfParts += "qp_i=$qpI"; $amfParts += "qp_p=$qpP" }
+    if ($AmfVbaq) { $amfParts += "vbaq=1" }
+    if ($AmfPreAnalysis) { $amfParts += "pa=1" }
+    return ($amfParts -join "|")
 }
 
 
@@ -847,6 +997,11 @@ function New-FfmpegArgs {
         [string]$OutputProfile,
         [int]$X265Pools,
         [int]$X265FrameThreads,
+        [int]$DecoderThreads = 0,
+        [int]$FilterThreads = 0,
+        [string]$AmfRateControl = "cqp",
+        [bool]$AmfVbaq = $false,
+        [bool]$AmfPreAnalysis = $false,
         [string]$Primaries,
         [string]$Transfer,
         [string]$ColorSpace,
@@ -858,7 +1013,14 @@ function New-FfmpegArgs {
     $transferTagDropped = $false
     $sourceColorRange = ""
         $ffArgs = New-Object System.Collections.Generic.List[string]
-        foreach ($a in @("-hide_banner","-nostdin","-y","-i",$File.FullName,"-map","0:$(Get-ObjectField $v "index" 0)")) { $ffArgs.Add([string]$a) }
+        foreach ($a in @("-hide_banner","-nostdin","-y")) { $ffArgs.Add([string]$a) }
+        # -filter_threads is a global option and must be set before the filtergraph is built; it caps
+        # the slice threads lanczos scaling may use. -threads before -i caps the decoder. Both default
+        # to FFmpeg's own choice (all logical cores), which is why a "pools=8" run still showed 16-core
+        # load on 4K HEVC sources: the encoder was bounded, the decode/scale path was not.
+        if ($FilterThreads -gt 0) { $ffArgs.Add("-filter_threads"); $ffArgs.Add([string]$FilterThreads) }
+        if ($DecoderThreads -gt 0) { $ffArgs.Add("-threads"); $ffArgs.Add([string]$DecoderThreads) }
+        foreach ($a in @("-i",$File.FullName,"-map","0:$(Get-ObjectField $v "index" 0)")) { $ffArgs.Add([string]$a) }
 
 
         # Copy common MP4-compatible lossy/lossless codecs. Convert FLAC and integer PCM to ALAC.
@@ -912,8 +1074,21 @@ function New-FfmpegArgs {
             if ($colorSpace -in $allowedMatrices) { $x265Params += ":colormatrix=$colorSpace" }
             foreach ($a in @("-c:v","libx265","-preset",$Preset,"-crf",[string]$CRF,"-pix_fmt",$outputPixelFormat,"-profile:v",$outputProfile,"-tag:v","hvc1","-x265-params",$x265Params)) { $ffArgs.Add([string]$a) }
         } else {
-            # AMF CQP is a speed-oriented fallback; its QP values are not numerically equivalent to x265 CRF.
-            foreach ($a in @("-c:v","hevc_amf","-usage","transcoding","-quality","quality","-rc","cqp","-qp_i",[string][math]::Min(51,$CRF),"-qp_p",[string][math]::Min(51,($CRF+2)),"-pix_fmt","nv12","-profile:v","main","-tag:v","hvc1")) { $ffArgs.Add([string]$a) }
+            # AMF rate control. cqp is the historical fallback: its QP values are not numerically
+            # equivalent to x265 CRF. qvbr lets the encoder target quality and hold the bitrate down,
+            # which is usually better at the same visual quality, but on this kit it stays opt-in
+            # until Benchmark-Profile has measured both tiers against x265.
+            $amfArgs = @("-c:v","hevc_amf","-usage","transcoding","-quality","quality")
+            if ($AmfRateControl -eq "qvbr") {
+                $amfQualityLevel = [math]::Max(0, [math]::Min(51, $CRF))
+                $amfArgs += @("-rc","qvbr","-qvbr_quality_level",[string]$amfQualityLevel)
+            } else {
+                $amfArgs += @("-rc","cqp","-qp_i",[string][math]::Min(51,$CRF),"-qp_p",[string][math]::Min(51,($CRF+2)))
+            }
+            if ($AmfVbaq) { $amfArgs += @("-vbaq","1") }
+            if ($AmfPreAnalysis) { $amfArgs += @("-preanalysis","1") }
+            $amfArgs += @("-pix_fmt","nv12","-profile:v","main","-tag:v","hvc1")
+            foreach ($a in $amfArgs) { $ffArgs.Add([string]$a) }
         }
         $sourceColorRange = [string](Get-ObjectField $v "color_range" "")
         if ($sourceColorRange -in @("tv","pc")) {
@@ -1373,7 +1548,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
     $transfer = ""; $primaries = ""; $colorSpace = ""; $codecTag = ""; $rawBits = 0
     $transferTagDropped = $false
     $largerThanSource = $false
-    $currentEncoderParamHash = Get-StringSha256 (Get-EncoderParamSignature $Encoder $X265Pools $X265FrameThreads $CRF $Profile)
+    $currentEncoderParamHash = Get-StringSha256 (Get-EncoderParamSignature $Encoder $X265Pools $X265FrameThreads $CRF $Profile $AmfRateControl ([bool]$AmfVbaq) ([bool]$AmfPreAnalysis))
     $scaleFilter = ""; $needScale = $false; $sourceColorRange = ""
 
 
@@ -1437,7 +1612,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         }
 
 
-        Write-Log "开始：$($File.FullName) | Profile=$Profile | Encoder=$Encoder | $(if ($Encoder -eq "amf-hevc") { "QP" } else { "CRF" })=$CRF | Preset=$Preset | 文件 $Index/$Total" "INFO" "file-start" @{ source=$File.FullName; output=$dest; index=$Index; total=$Total; sourceBytes=$File.Length; rateControl=$(if ($Encoder -eq "amf-hevc") { "CQP" } else { "CRF" }); qualityTarget=$CRF }
+        Write-Log "开始：$($File.FullName) | Profile=$Profile | Encoder=$Encoder | $(if ($Encoder -eq "amf-hevc") { if ($AmfRateControl -eq "qvbr") { "QVBR-Q" } else { "QP" } } else { "CRF" })=$CRF | Preset=$Preset | 文件 $Index/$Total" "INFO" "file-start" @{ source=$File.FullName; output=$dest; index=$Index; total=$Total; sourceBytes=$File.Length; rateControl=$(if ($Encoder -eq "amf-hevc") { if ($AmfRateControl -eq "qvbr") { "QVBR" } else { "CQP" } } else { "CRF" }); amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; qualityTarget=$CRF }
         # Bind the manifest to the bytes we are about to encode, not to whatever is on disk when the
         # encode finishes. Hashing here (after the skip decisions, before ffmpeg) also gives
         # Publish-Output a value to re-check, which is the only way to catch a same-size, same-mtime
@@ -1649,7 +1824,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
 
 
-        $ffPlan = New-FfmpegArgs -File $File -VideoStream $v -AudioStreams $audioStreams -SubStreams $subStreams -NeedScale $needScale -ScaleFilter $(if ($needScale) { $scaleFilter } else { "" }) -Encoder $Encoder -Profile $Profile -Preset $Preset -CRF $CRF -OutputPixelFormat $outputPixelFormat -OutputProfile $outputProfile -X265Pools $X265Pools -X265FrameThreads $X265FrameThreads -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -PixelFormat $pixelFormat -ProgressRefreshSeconds $ProgressRefreshSeconds -Temp $temp
+        $ffPlan = New-FfmpegArgs -File $File -VideoStream $v -AudioStreams $audioStreams -SubStreams $subStreams -NeedScale $needScale -ScaleFilter $(if ($needScale) { $scaleFilter } else { "" }) -Encoder $Encoder -Profile $Profile -Preset $Preset -CRF $CRF -OutputPixelFormat $outputPixelFormat -OutputProfile $outputProfile -X265Pools $X265Pools -X265FrameThreads $X265FrameThreads -DecoderThreads $DecoderThreads -FilterThreads $FilterThreads -AmfRateControl $AmfRateControl -AmfVbaq ([bool]$AmfVbaq) -AmfPreAnalysis ([bool]$AmfPreAnalysis) -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -PixelFormat $pixelFormat -ProgressRefreshSeconds $ProgressRefreshSeconds -Temp $temp
         $ffArgs = $ffPlan.Arguments
         $transferTagDropped = $ffPlan.TransferTagDropped
         $sourceColorRange = $ffPlan.SourceColorRange
@@ -1657,6 +1832,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
         $scaleLabel = if ($needScale) { $scaleFilter } else { "none" }
         Write-Log ("源参数：{0}x{1}（显示尺寸 {2}x{3}，{4}）@ {5:N3} fps, {6:N2}s, codec={7}, pix_fmt={8}, bitDepth={9}, 输出={10}x{11}, scale={12}, {13:N2} MB" -f $width,$height,$displayWidth,$displayHeight,$resolutionClass,$fps,$duration,$sourceCodec,$pixelFormat,$bitDepth,$outputWidth,$outputHeight,$scaleLabel,$srcMB) "INFO" "source-probe" @{ source=$File.FullName; width=$width; height=$height; displayWidth=$displayWidth; displayHeight=$displayHeight; resolutionClass=$resolutionClass; outputWidth=$outputWidth; outputHeight=$outputHeight; outputResolutionClass=$outputResolutionClass; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceCodec=$sourceCodec; fps=$fps; durationSeconds=$duration; maxHeight=$MaxHeight; scaleFilter=$scaleFilter; outputDriveFreeBytes=$outputDriveFreeBytes }
+        # The full argument vector at DEBUG: "did the thread cap / AMF tier really reach ffmpeg" is the
+        # first question in every performance post-mortem, and the ffmpeg stderr log does not contain it.
+        Write-Log ("ffmpeg 参数：" + [string]::Join(" ", [string[]]$ffArgs.ToArray())) "DEBUG" "ffmpeg-args" @{ encoder=$Encoder; amfRateControl=$AmfRateControl; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads }
         $encodeResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -Index $Index -Total $Total -DisplayName $File.Name -StderrLog $fileLogPath
         $encodeSeconds = [math]::Round($encodeResult.ElapsedSeconds, 2)
         if ($encodeResult.ExitCode -ne 0) {
@@ -1725,6 +1903,14 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             outputSubtitleCount = [int]$outSubtitleCount
             x265Pools = $X265Pools
             x265FrameThreads = $X265FrameThreads
+            # Rate control is recorded separately from crf: for AMF, crf is a QP baseline (cqp) or the
+            # qvbr quality level, and a reader must not compare it to an x265 CRF.
+            rateControl = if ($Encoder -eq "amf-hevc") { if ($AmfRateControl -eq "qvbr") { "QVBR" } else { "CQP" } } else { "CRF" }
+            amfRateControl = $AmfRateControl
+            amfVbaq = [bool]$AmfVbaq
+            amfPreAnalysis = [bool]$AmfPreAnalysis
+            decoderThreads = $DecoderThreads
+            filterThreads = $FilterThreads
             encoderParamHash = $currentEncoderParamHash
             audioPolicyVersion = [string]$script:AudioPolicyVersion
             sourceWidth = $width
@@ -1836,9 +2022,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         # compatibility, but report the actual rate-control mode and the QP values so a later
         # analysis cannot compare an AMF QP number with an x265 CRF number by accident.
         $isAmfRateControl = ($Encoder -eq "amf-hevc")
-        $rateControl = if ($isAmfRateControl) { "CQP" } else { "CRF" }
-        $qpI = if ($isAmfRateControl) { [math]::Min(51, $CRF) } else { "" }
-        $qpP = if ($isAmfRateControl) { [math]::Min(51, ($CRF + 2)) } else { "" }
+        $rateControl = if ($isAmfRateControl) { if ($AmfRateControl -eq "qvbr") { "QVBR" } else { "CQP" } } else { "CRF" }
+        $qpI = if ($isAmfRateControl -and $AmfRateControl -ne "qvbr") { [math]::Min(51, $CRF) } else { "" }
+        $qpP = if ($isAmfRateControl -and $AmfRateControl -ne "qvbr") { [math]::Min(51, ($CRF + 2)) } else { "" }
         $script:Rows.Add([pscustomobject]@{
             CompletedAt = (Get-Date).ToString("o")
             Source = $File.FullName
@@ -1878,7 +2064,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
 $ffmpegVersion = (& $script:FFmpeg -version 2>$null | Select-Object -First 1)
 $script:FFmpegVersion = [string]$ffmpegVersion
-Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | $(if ($Encoder -eq "amf-hevc") { "QP(目标)" } else { "CRF" })=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; resumeFingerprint=$ResumeFingerprint }
+Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | $(if ($Encoder -eq "amf-hevc") { "QP(目标)" } else { "CRF" })=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { [string]$DecoderThreads } else { "默认(全部核)" }) 滤镜线程=$(if ($FilterThreads -gt 0) { [string]$FilterThreads } else { "默认(全部核)" }) | AMF速率控制=$(if ($Encoder -eq "amf-hevc") { "$AmfRateControl vbaq=$([int][bool]$AmfVbaq) pa=$([int][bool]$AmfPreAnalysis)" } else { "不适用" }) | 温控=$(if ($ThermalMaxC -gt 0) { "阈值 $ThermalMaxC℃ / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃（$(if ($ThermalRequireSensor) { "无传感器即停" } else { "无传感器则仅告警" })）" } else { "关闭" }) | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; amfRateControl=$AmfRateControl; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; resumeFingerprint=$ResumeFingerprint }
 $scanTimer = [Diagnostics.Stopwatch]::StartNew()
 $files = @(Get-VideoFiles -Path $resolvedInput -Recurse ([bool]$Recursive) -IsDirectory $inputIsDirectory | Sort-Object FullName)
 $scanTimer.Stop()
@@ -1903,6 +2089,12 @@ $script:KeepAwake = Enter-KeepAwake
 try {
     for ($i=0; $i -lt $files.Count; $i++) {
         $file = $files[$i]
+        # Thermal check sits at the file boundary on purpose: stopping here costs nothing (resume
+        # continues from this file), while stopping mid-encode wastes the whole file's work.
+        if (-not $Plan -and -not (Wait-ThermalHeadroom -Index ($i+1) -Total $files.Count)) {
+            $script:ThermalHalted = $true
+            break
+        }
         if (-not $NoProgress) { Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status ("准备文件 {0}/{1}：{2}" -f ($i+1),$files.Count,$file.Name) -PercentComplete (($i / [double]$files.Count) * 100) }
         Invoke-One -File $file -Index ($i+1) -Total $files.Count
         $done = $i + 1
@@ -1961,13 +2153,22 @@ try {
         profile = $Profile
         encoder = $Encoder
         crf = $CRF
-        rateControl = if ($Encoder -eq "amf-hevc") { "CQP" } else { "CRF" }
+        rateControl = if ($Encoder -eq "amf-hevc") { if ($AmfRateControl -eq "qvbr") { "QVBR" } else { "CQP" } } else { "CRF" }
         qualityTarget = $CRF
         preset = $Preset
         maxHeight = $MaxHeight
         maxShortEdge = $MaxShortEdge
         x265Pools = $X265Pools
         x265FrameThreads = $X265FrameThreads
+        decoderThreads = $DecoderThreads
+        filterThreads = $FilterThreads
+        amfRateControl = if ($Encoder -eq "amf-hevc") { $AmfRateControl } else { "" }
+        amfVbaq = [bool]$AmfVbaq
+        amfPreAnalysis = [bool]$AmfPreAnalysis
+        thermalMaxC = $ThermalMaxC
+        thermalResumeC = $ThermalResumeC
+        thermalPauseCount = $script:ThermalPauseCount
+        thermalHalted = $script:ThermalHalted
         resumeFingerprint = $ResumeFingerprint
         stallTimeoutSeconds = $StallTimeoutSeconds
         verifyTimeoutSeconds = $VerifyTimeoutSeconds
@@ -2056,7 +2257,12 @@ Write-Host "事件：$script:EventsFile"
 Write-Host "CSV 报告：$script:CsvFile"
 Write-Host "汇总：$script:SummaryFile"
 Write-Host "FFmpeg 详细日志：$script:FfmpegLogDir"
-$global:FFmpegBatchExitCode = if ($failed -gt 0) { 1 } else { 0 }
+$global:FFmpegBatchExitCode = if ($failed -gt 0 -or $script:ThermalHalted) { 1 } else { 0 }
+if ($script:ThermalHalted) {
+    # Not the same as a failure: every file that ran finished cleanly. But the batch is incomplete,
+    # so the wrapper must not report success and schedule the next job as if nothing happened.
+    Write-Log "批次因温度保护提前结束（暂停 $($script:ThermalPauseCount) 次）；已完成的文件均已落盘并写入清单，剩余文件下次续跑" "WARN" "batch-thermal-halted" @{ pauseCount=$script:ThermalPauseCount; thermalMaxC=$ThermalMaxC; report=$script:CsvFile }
+}
 if ($ExitWithCode) { exit $global:FFmpegBatchExitCode }
 # The caller (Run-NightBatch, a future status UI) gets the numbers as data instead of reaching into
 # $global:FFmpegBatchExitCode. `kind` marks the object so stray pipeline output cannot be mistaken
@@ -2070,6 +2276,8 @@ return [pscustomobject]@{
     skipped = $skipped
     aborted = $false
     plan = [bool]$Plan
+    thermalHalted = [bool]$script:ThermalHalted
+    thermalPauseCount = [int]$script:ThermalPauseCount
     exitCode = $global:FFmpegBatchExitCode
     summaryFile = $script:SummaryFile
     report = $script:CsvFile

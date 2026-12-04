@@ -348,6 +348,50 @@ $workerOk = $hasQualityWorker -and $hasGainWorker
 Add-Result "并发" "policy 参数随作业下发" "settings 含 quality + minGainPercent，且 worker 都恢复" "$(if ($hasQualityPayload) { "quality 有" } else { "quality 缺" })/$(if ($hasGainPayload) { "gain 有" } else { "gain 缺" }) / $(if ($hasQualityWorker) { "quality 恢复" } else { "quality 未恢复" })/$(if ($hasGainWorker) { "gain 恢复" } else { "gain 未恢复" })" $(if ($payloadOk -and $workerOk) { "PASS" } else { "FAIL" })
 
 # ----------------------------------------------
+# 10. 线程上限 / AMF 档位 / 温控
+# ----------------------------------------------
+# 这三组都有同一个风险：参数加了、默认值变了，就会在无人察觉的情况下改变既有批次的产出或
+# 运行方式。所以断言分两半——"开关存在"和"默认值等于历史行为"。
+$decoderDefault = [regex]::Match($videoText, '\[ValidateRange\(0,64\)\]\[int\]\$DecoderThreads = (?<default>\d+)')
+$filterDefault = [regex]::Match($videoText, '\[ValidateRange\(0,64\)\]\[int\]\$FilterThreads = (?<default>\d+)')
+$threadDefaultsOk = $decoderDefault.Success -and $decoderDefault.Groups['default'].Value -eq '0' -and $filterDefault.Success -and $filterDefault.Groups['default'].Value -eq '0'
+Add-Result "线程" "解码/滤镜线程默认不限制" "两参数默认 0（= FFmpeg 默认）" $(if ($decoderDefault.Success -and $filterDefault.Success) { "DecoderThreads=$($decoderDefault.Groups['default'].Value)；FilterThreads=$($filterDefault.Groups['default'].Value)" } else { "未找到参数声明" }) $(if ($threadDefaultsOk) { "PASS" } else { "FAIL" })
+
+$hasFilterThreadsArg = $videoText -match '\$ffArgs\.Add\("-filter_threads"\)'
+$hasDecoderThreadsArg = $videoText -match '\$ffArgs\.Add\("-threads"\)'
+Add-Result "线程" "线程上限真的进了 ffmpeg 命令行" "-filter_threads / -threads 都构造" $(if ($hasFilterThreadsArg -and $hasDecoderThreadsArg) { "两者都在" } else { "filter=$hasFilterThreadsArg；threads=$hasDecoderThreadsArg" }) $(if ($hasFilterThreadsArg -and $hasDecoderThreadsArg) { "PASS" } else { "FAIL" })
+
+$amfRcParam = [regex]::Match($videoText, '\[ValidateSet\("cqp","qvbr"\)\]\[string\]\$AmfRateControl = "(?<default>\w+)"')
+$qvbrArg = $videoText -match '\-qvbr_quality_level'
+$amfDefaultOk = $amfRcParam.Success -and $amfRcParam.Groups['default'].Value -eq 'cqp'
+Add-Result "AMF" "速率控制默认 cqp（历史行为）" "ValidateSet(cqp,qvbr)，默认 cqp，qvbr 分支带 -qvbr_quality_level" $(if ($amfRcParam.Success) { "默认 $($amfRcParam.Groups['default'].Value)；qvbr 参数 $qvbrArg" } else { "未找到参数声明" }) $(if ($amfDefaultOk -and $qvbrArg) { "PASS" } else { "FAIL" })
+
+# 档位切换必须改签名，否则换档后会沿用旧清单把新产物判成"已验证"，续跑永远不生效；
+# 同时 cqp 默认档必须保留 V3.15 的旧签名串，否则整库 AMF 产物会被判 STALE 重压。
+$signatureHasAmf = $videoText -match 'function Get-EncoderParamSignature\([^)]*\$AmfRateControl'
+$legacyAmfSignature = $videoText -match 'return "amf-hevc\|cqp\|qp_i=\$qpI\|qp_p=\$qpP"'
+Add-Result "AMF" "档位进入清单签名且兼容旧串" "签名含 AmfRateControl，cqp 默认仍输出 amf-hevc|cqp|qp_i=…" $(if ($signatureHasAmf) { "签名已含 AmfRateControl" } else { "签名未含 AmfRateControl" }) $(if ($signatureHasAmf -and $legacyAmfSignature) { "PASS" } else { "FAIL" })
+
+$thermalDefault = [regex]::Match($videoText, '\[ValidateRange\(0,120\)\]\[int\]\$ThermalMaxC = (?<default>\d+)')
+$thermalDefaultOk = $thermalDefault.Success -and $thermalDefault.Groups['default'].Value -eq '0'
+Add-Result "温控" "温度守护默认关闭" "ThermalMaxC 默认 0" $(if ($thermalDefault.Success) { "默认 $($thermalDefault.Groups['default'].Value)" } else { "未找到参数声明" }) $(if ($thermalDefaultOk) { "PASS" } else { "FAIL" })
+
+$thermalBetweenFiles = $videoText -match 'Wait-ThermalHeadroom -Index'
+$thermalRequireSensor = $videoText -match '\$ThermalRequireSensor'
+Add-Result "温控" "在文件之间检查且可硬保护" "循环内调用 Wait-ThermalHeadroom，且有 -ThermalRequireSensor" $(if ($thermalBetweenFiles) { "检查点存在" } else { "未见检查点" }) $(if ($thermalBetweenFiles -and $thermalRequireSensor) { "PASS" } else { "FAIL" })
+
+$nightScript = Join-Path $RepoRoot "Run-NightBatch.ps1"
+if (Test-Path -LiteralPath $nightScript) {
+    $nightText = Get-ScriptText $nightScript
+    $nightPassThermal = $nightText -match 'ThermalMaxC = \$ThermalMaxC'
+    $nightPassAmf = $nightText -match 'AmfRateControl = \$AmfRateControl'
+    $nightPassThreads = ($nightText -match 'DecoderThreads = \$DecoderThreads') -and ($nightText -match 'FilterThreads = \$FilterThreads')
+    Add-Result "温控" "夜间批次透传新参数" "ThermalMaxC / AmfRateControl / 线程三组都下发" "$(if ($nightPassThermal) { "温度 有" } else { "温度 缺" })/$(if ($nightPassAmf) { "AMF 有" } else { "AMF 缺" })/$(if ($nightPassThreads) { "线程 有" } else { "线程 缺" })" $(if ($nightPassThermal -and $nightPassAmf -and $nightPassThreads) { "PASS" } else { "FAIL" })
+} else {
+    Add-Result "温控" "夜间批次透传新参数" "Run-NightBatch.ps1 存在" "缺失" "SKIP"
+}
+
+# ----------------------------------------------
 # 汇总
 # ----------------------------------------------
 $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count

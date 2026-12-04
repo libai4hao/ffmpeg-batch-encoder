@@ -26,7 +26,24 @@ param(
     [switch]$ExcludeAmbiguousExtensions,
     [ValidateRange(1,32)][int]$X265Pools = 8,
     [ValidateRange(1,16)][int]$X265FrameThreads = 2,
+    # Decode/filter caps and AMF rate control are forwarded verbatim; the engine owns their meaning
+    # and their effect on the manifest signature (see Compress-Video.ps1 param block).
+    [ValidateRange(0,64)][int]$DecoderThreads = 0,
+    [ValidateRange(0,64)][int]$FilterThreads = 0,
+    [ValidateSet("cqp","qvbr")][string]$AmfRateControl = "cqp",
+    [switch]$AmfVbaq,
+    [switch]$AmfPreAnalysis,
     [ValidateSet("x265","amf-hevc")][string]$Encoder = "x265",
+    # Thermal guard. Default off so the wrapper keeps its historical behaviour; a machine that has
+    # hard-powered-off under load should run it with -ThermalMaxC 85 -ThermalRequireSensor.
+    [ValidateRange(0,120)][int]$ThermalMaxC = 0,
+    [ValidateRange(0,120)][int]$ThermalResumeC = 0,
+    [ValidateRange(1,600)][int]$ThermalPollSeconds = 15,
+    [ValidateRange(1,600)][int]$ThermalMaxWaitMinutes = 30,
+    [string]$ThermalProbeCommand = "",
+    [string[]]$ThermalProbeArguments = @(),
+    [string]$ThermalJsonField = "hotspot_c",
+    [switch]$ThermalRequireSensor,
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1,
     [ValidateRange(0,86400)][int]$StallTimeoutSeconds = 600,
     [ValidateRange(0,86400)][int]$VerifyTimeoutSeconds = 0,
@@ -80,14 +97,17 @@ if ($useConfig -and (Test-Path -LiteralPath $ConfigPath)) {
 $failedBatches = 0
 $emptyBatches = 0
 $missingInputs = 0
+$thermalStops = 0
+$jobIndex = 0
 foreach ($job in $jobs) {
+    $jobIndex++
     if (-not (Test-Path -LiteralPath $job.Input)) {
         Write-Warning "输入路径不存在：$($job.Input)"
         $missingInputs++
         continue
     }
     $out = if (-not [string]::IsNullOrWhiteSpace([string]$job.Output)) { [string]$job.Output } else { Join-Path $OutputRoot $job.Name }
-    Write-Host "`n===== $($job.Name) / $($job.Profile) | Encoder=$Encoder | CRF=$(if ($CRF -gt 0) { $CRF } else { 'profile-default' }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | pools=$X265Pools frameThreads=$X265FrameThreads ====="
+    Write-Host "`n===== $($job.Name) / $($job.Profile) | Encoder=$Encoder$(if ($Encoder -eq "amf-hevc") { "($AmfRateControl$(if ($AmfVbaq) { "+vbaq" })$(if ($AmfPreAnalysis) { "+pa" }))" }) | CRF=$(if ($CRF -gt 0) { $CRF } else { 'profile-default' }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { $DecoderThreads } else { '默认' }) | 温控=$(if ($ThermalMaxC -gt 0) { "$ThermalMaxC℃" } else { '关闭' }) ====="
     $params = @{
         InputPath = $job.Input
         OutputPath = $out
@@ -99,6 +119,21 @@ foreach ($job in $jobs) {
         CRF = $CRF
         X265Pools = $X265Pools
         X265FrameThreads = $X265FrameThreads
+        DecoderThreads = $DecoderThreads
+        FilterThreads = $FilterThreads
+        AmfRateControl = $AmfRateControl
+        AmfVbaq = [bool]$AmfVbaq
+        AmfPreAnalysis = [bool]$AmfPreAnalysis
+        ThermalMaxC = $ThermalMaxC
+        ThermalResumeC = $ThermalResumeC
+        ThermalPollSeconds = $ThermalPollSeconds
+        ThermalMaxWaitMinutes = $ThermalMaxWaitMinutes
+        ThermalJsonField = $ThermalJsonField
+        ThermalRequireSensor = [bool]$ThermalRequireSensor
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ThermalProbeCommand)) {
+        $params.ThermalProbeCommand = $ThermalProbeCommand
+        if ($ThermalProbeArguments.Count -gt 0) { $params.ThermalProbeArguments = $ThermalProbeArguments }
     }
     if ($Recursive) { $params.Recursive = $true }
     if ($NoDecodeVerify) { $params.NoDecodeVerify = $true }
@@ -119,6 +154,14 @@ foreach ($job in $jobs) {
         $batchOutput = @(& $main @params)
         $batchResult = $batchOutput | Where-Object { $null -ne $_ -and $_.PSObject.Properties["kind"] -and $_.kind -eq "batch-summary" } | Select-Object -Last 1
         $batchExitCode = if ($null -ne $batchResult) { [int]$batchResult.exitCode } else { [int]$global:FFmpegBatchExitCode }
+        # Thermal halt is not a failure: every file that ran is on disk with a manifest. It still has
+        # to stop the remaining jobs, because the machine is at its temperature threshold and the
+        # next batch would only re-trigger the same pause.
+        if ($null -ne $batchResult -and $batchResult.PSObject.Properties["thermalHalted"] -and $batchResult.thermalHalted) {
+            $thermalStops++
+            Write-Warning "批次因温度保护提前结束：$($job.Name)；剩余 $($jobs.Count - $jobIndex) 个任务不再开始，等机器冷却后续跑（已完成文件均已落盘）"
+            break
+        }
         if ($batchExitCode -eq 2) {
             Write-Warning "批次未发现视频文件，不计为失败：$($job.Name)（$($job.Input)）"
             $emptyBatches++
@@ -129,6 +172,10 @@ foreach ($job in $jobs) {
         Write-Warning "批次执行异常：$($job.Name) | $($_.Exception.Message)"
         $failedBatches++
     }
+}
+if ($thermalStops -gt 0) {
+    Write-Warning "有 $thermalStops 个批次因温度保护提前结束，剩余任务未开始。这不是数据错误：已完成文件均已落盘并写好清单，机器冷却后直接重跑同一命令即可续跑。"
+    exit 1
 }
 if ($failedBatches -gt 0 -or $missingInputs -gt 0) {
     Write-Warning "批次失败=$failedBatches，缺失输入=$missingInputs，空批次=$emptyBatches。请检查各输出目录的 _logs。"

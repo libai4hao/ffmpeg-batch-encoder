@@ -1,6 +1,10 @@
-﻿# 多分辨率性能与压缩率估算 — V3.14.0（视频区间仍是 V3.8 那批实测，图片是 V3.14.0 实测）
+﻿# 多分辨率性能与压缩率估算 — V3.16.0
 
-硬件：Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认正式编码为 CPU `libx265`、`slow`、单任务；默认 `pools=8:frame-threads=2`，避免把 16 个逻辑线程全部交给编码器。以下是规划区间，不是本机实测保证值。
+> **数据龄期（先看这里）**：第 3 节的 FPS 区间来自 V3.8 那批实测，第 4 节的码率/体积区间同批；图片侧是 V3.14.0（2026-12-01）实测。2026-12 这台机器换了塔式散热、FFmpeg 也从 11-11 的 master 走到了 9.1 正式版，**视频区间已经不能当作当前机器的保证值**，只能当量级参考。第 8、9 节是本轮新增的实测与方法，第 9 节给出重测命令。
+>
+> 另：FFmpeg 9.1（2026-11-20 "Gauss"）重写了原生 AAC 编码器（默认 coder 从 twoloop 换成 nmr、CBR 更贴目标码率、新增 `aac_rc cbr|abr`）。本工程的音频降级路径是 `-c:a aac -b:a <按声道分档>`，因此**同样参数在 9.1 上产出的字节会变**，升级前后请用同一批样片对比码率与体积；清单里的 `ffmpegVersion` 只是溯源字段，不参与续跑判定，所以升级不会让存量产物失效。
+
+硬件：Intel Core i5-13400F（10 核 16 线程）+ AMD Radeon RX 6650 XT（VCN 3.0，不能编 AV1，10-bit 不走 AMF）。默认正式编码为 CPU `libx265`、`slow`、单任务；默认 `pools=8:frame-threads=2`，避免把 16 个逻辑线程全部交给编码器。以下是规划区间，不是本机实测保证值。
 
 ## 1. 分辨率处理策略
 
@@ -96,7 +100,63 @@ FPS 是编码处理帧率，不是实时倍速。V3.8 报告优先使用 FFmpeg 
 
 默认 `-X265Pools 8 -X265FrameThreads 2`，适合先验证长时间运行的 CPU 温度、频率和编码速度。可试 `-X265Pools 10` 或 `12` 提高吞吐，但会增加 CPU 占用/功耗；不要一开始就把所有线程打满。任务保持串行，不要同时启动多个 x265 压制批次。
 
-## 8. 图片侧实测（16MP 手机照片，2026-12-01）
+`pools`/`frame-threads` 只约束**编码器**。V3.16.0 起另有 `-DecoderThreads` / `-FilterThreads`（默认 0 = FFmpeg 自己决定，即用满逻辑核）分别落到 `-threads`（解码，放在 `-i` 之前）与 `-filter_threads`（全局）：4K HEVC 源的解码 + Lanczos 缩放此前是在 8 个编码线程之外再吃满 16 线程，实际负载高于"8 线程档"的说法。要真正把一档压到可预期的核数，两个都要给，例如 `-X265Pools 8 -DecoderThreads 6 -FilterThreads 4`。这两个参数不进 `encoderParamHash`——切片线程数不改变像素结果，加上限不会让已验收的产物重压。
+
+## 8. AMF 档位实测（2026-12-04，合成素材，只看相对开销）
+
+样片：`testsrc2` 1920×1080@30 30 秒（不是真实素材，**不能用来判断画质**，只用来比较编码开销与模式差异）。FFmpeg 2026-11-11-git master，RX 6650 XT。
+
+| 档位 | FPS | 实时倍速 | 输出 | 说明 |
+|---|---:|---:|---:|---|
+| x265 `slow` CRF26 | 25.4 | 0.85x | 22.61 MB | CPU 基准 |
+| AMF `-rc cqp` 26 | 318.0 | 10.60x | 23.88 MB | 现有默认降级档 |
+| AMF `-rc qvbr` 26 | 47.2 | 1.57x | 18.19 MB | 慢约 6.7 倍，体积小约 24% |
+| AMF `qvbr` + `-vbaq 1` | 59.9 | 2.00x | 18.19 MB | 与纯 qvbr **逐字节相同** |
+| AMF `qvbr` + `-vbaq 1` + `-preanalysis 1` | 62.7 | 2.09x | 18.19 MB | 同上，仍然逐字节相同 |
+
+复现（10 秒片段，直接比 SHA-256）：`cqp` 1.10 s / 7.78 MB，`qvbr` 5.59 s / 5.85 MB，`qvbr+vbaq`、`qvbr+pa`、`cqp+vbaq`、`cqp+pa` 的 SHA-256 与不带开关时完全一致。
+
+结论：
+
+- **`-vbaq` 与 `-preanalysis` 在这套 FFmpeg + 6650 XT 组合下是空操作**（两种 `-rc` 模式都试过），开与不开只差命令行，不差产物。复核报告建议的"qvbr + vbaq + preanalysis 一档"当前等价于"qvbr 一档"。
+- `qvbr` 的代价是**速度**：本机约 5–7 倍慢于 cqp。它是否值得，取决于真实素材的 VMAF 曲线，而不是 QP 数字——`qvbr_quality_level` 与 `qp_i` 不是同一刻度，26 对 26 没有可比性。
+- 想定默认档，请用第 9 节的命令在**真实 4K / 1080p 素材**上跑一轮，看 `MedianVMAF` 与 `MedianMinPerHour` 的取舍，而不是看单次 FPS。
+
+## 9. 怎么重测（换散热、换 FFmpeg 之后照这个跑）
+
+1. **线程矩阵**（x265，1080p 与 4K 各一轮；`-Repeat 3` 取中位数）：
+
+```powershell
+.\Invoke-Benchmark-Sweep.ps1 -InputFile D:\samples\live-1080p.mp4 -Profile live `
+    -Pools 8,10,12,16 -FrameThreads 1,2,3 -SampleSeconds 120 -Repeat 3 `
+    -OutputDirectory .\bench\1080p
+
+.\Invoke-Benchmark-Sweep.ps1 -InputFile D:\samples\live-4k.mkv -Profile live `
+    -Pools 8,10,12 -FrameThreads 2 -SampleSeconds 120 -Repeat 3 `
+    -OutputDirectory .\bench\4k
+```
+
+判定口径：取 `MedianMinPerHour` 最低且 `MedianVMAF` 不掉的那组（VMAF 用 `-Vmaf` 同时打开）。若 16 组里 12/16 的中位数只差几个百分点，就留在 8/2——高载档位的风险（功耗、温度、断电感）远大于这点吞吐。
+
+2. **AMF 与 x265 的质量对比**（同一段真实素材，同一目标段）：
+
+```powershell
+.\Invoke-Benchmark-Sweep.ps1 -InputFile D:\samples\live-1080p.mp4 -Encoder amf-hevc `
+    -AmfTiers cqp,qvbr,qvbr+vbaq+pa -SampleSeconds 120 -Repeat 3 -Vmaf -OutputDirectory .\bench\amf
+```
+
+3. **FFmpeg 版本对比**（9.1 正式版 vs 当前 master，不解压覆盖现有安装）：
+
+```powershell
+.\Invoke-Benchmark-Sweep.ps1 -InputFile D:\samples\live-1080p.mp4 -Pools 8 -FrameThreads 2 `
+    -SampleSeconds 120 -Repeat 3 -Vmaf -FFmpegDirectory D:\dev\ffmpeg-9.1\bin -OutputDirectory .\bench\ff91
+```
+
+4. **音频路径**：9.1 重写了 AAC。用同一批含 AAC 输出的样本各压一次，比较容器体积与 `-b:a` 实际命中率（`ffprobe -show_streams` 的 `bit_rate`）；若目标码率漂移超过 10%，再决定是否调整第 5 章之外的分档。
+
+跑完把 `sweep-*.csv` 的中位数贴回本文第 3、4 节，替换 V3.8 的旧区间，并把标题上的版本号改成对应轮次。
+
+## 10. 图片侧实测（16MP 手机照片，2026-12-01）
 
 样本：3 张 Huawei 3456×4608 竖拍 JPEG（共 18.58 MB），一张人像、一张室内人物、一张"告示牌 + 二维码"。命令 `Compress-Image.ps1 -Profile photo -TargetFormat Source`，全部串行、整批 2.7 s（含启动开销）。质量用 FFmpeg `psnr` / `ssim` 对源逐像素比较；带缩放的档位先按 lanczos 把源缩到同一尺寸再比。
 
@@ -121,6 +181,6 @@ FPS 是编码处理帧率，不是实时倍速。V3.8 报告优先使用 FFmpeg 
 - 元数据不是估算项：真机照片重编码前后 `vipsheader -a` 的 79 个字段完全一致（Make/Model/DateTime/曝光参数/色彩），orientation 归一为 1。
 - 复现方式：`Benchmark-Image-Profile.ps1 -InputPath <目录> -Quality 75,80,85,88,92 -MaxLongEdge 0,2560`，输出 CSV/JSON/Markdown 三份报告（V3.14.0 起脚本化，本节表格是同一批数据的早期手工版本）。
 
-## V3.8 自动恢复与审计
+## 11. 自动恢复与审计（V3.8 起）
 
 成功输出旁置 `*.ffmpeg-batch.json` 清单。断点重跑前比对源路径、源文件大小、源最后修改时间、预设、编码器、CRF、Preset、MaxHeight、x265 pools/frame-threads、FFmpeg 版本及输出字节数、编码、尺寸、pix_fmt、时长。它是低成本元数据指纹，不是内容哈希；若担心源文件在相同大小和时间戳下被替换，需要额外启用 SHA-256 源文件哈希（会增加大量 I/O）。旧版输出缺少清单时需人工核验或使用 `-Overwrite`。同一目标通过 Windows 命名 Mutex 互斥。

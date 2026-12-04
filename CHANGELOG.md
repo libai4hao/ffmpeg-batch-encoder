@@ -1,5 +1,18 @@
 # Changelog
 
+## V3.16.0 — 线程上限、AMF 质量档与夜间温控（2026-12-04）
+
+来源是 2026-12-04 的外部复核（同时复核了录音转纪要），四条建议逐条落地：AMF 参数偏保守、x265 线程没有实测依据、夜间批次没有温控、性能估算表过期。本轮全部是"新增开关 + 默认值等于历史行为"，不做任何默认参数调优——调优要靠实测，代码只负责让实测可执行。
+
+- **新增 `-DecoderThreads` / `-FilterThreads`（默认 0 = 不限制）**：原先只有 `pools`/`frame-threads` 约束编码器，4K HEVC 源的解码与 lanczos 缩放仍在全部逻辑核上跑，"8 线程档"实际负载高于文档所说的档位。现在两者分别落到 `-threads`（解码，放在 `-i` 之前）与 `-filter_threads`（全局，滤镜图构建之前），并且**不进 `encoderParamHash`**：切片线程数不改变像素结果，加个上限不该把已验收的产物重压一遍。
+- **新增 `-AmfRateControl cqp|qvbr`、`-AmfVbaq`、`-AmfPreAnalysis`（默认 cqp、关闭）**：qvbr 走 `-rc qvbr -qvbr_quality_level <CRF>`，cqp 保持 `qp_i=CRF / qp_p=CRF+2`。**cqp 默认档的签名串逐字节保留**（`amf-hevc|cqp|qp_i=…|qp_p=…`），否则整库 AMF 产物会被判 `SKIPPED_STALE_EXISTING`；切到 qvbr 或打开 vbaq/pa 才生成新串（`amf-hevc|rc=qvbr|qvbr_level=…|vbaq=1|pa=1`），换档后续跑按新参数重压，不会把不同档位的产物当成同一个。
+- **实测（本机 i5-13400F + RX 6650 XT，FFmpeg 2026-11-11 master，1080p 合成素材）**：`-rc qvbr` 比 cqp 慢约 5 倍（10 秒片段 5.59 s vs 1.10 s），码率低约 25%（5.85 MB vs 7.78 MB，同为"26"但两个刻度不可比）。更重要的是 **`-vbaq 1` 与 `-preanalysis 1` 在这套组合下输出逐字节相同**——cqp 与 qvbr 两种模式都试过，SHA-256 完全一致，即这两个开关在本机是空操作。所以复核报告建议的"qvbr+vbaq+preanalysis 一档"目前等价于"qvbr 一档"，开不开都不改变产物，只可能改变耗时。
+- **新增夜间温控守护（默认关闭）**：`-ThermalMaxC` / `-ThermalResumeC`（默认 MaxC-8 回差）/ `-ThermalPollSeconds` / `-ThermalMaxWaitMinutes` / `-ThermalProbeCommand` / `-ThermalProbeArguments` / `-ThermalJsonField` / `-ThermalRequireSensor`。检查点在**文件之间**，不在编码中：40 分钟一个 4K 文件中途被杀是纯浪费，而在文件边界停下只是让续跑从该文件继续。超过阈值就暂停采样，回落到回差以下继续；等满 `-ThermalMaxWaitMinutes` 仍不回落则停止本批次，摘要写 `thermalHalted`、退出码 1，`Run-NightBatch` 不再启动后续任务并明确提示"已完成文件均已落盘，冷却后重跑即可续跑"。传感器两路：外部探针命令（本机用录音转纪要的 `_温控传感器.py`，自带时间戳证明新鲜度）与 LibreHardwareMonitor 的 `127.0.0.1:8085/data.json`（无时间戳，按"能不能答"判活）。两路都读不到时默认只告警一次并继续（多数机器没装传感器），`-ThermalRequireSensor` 改成停机——这台机器有过高负载意外断电，夜批应当用硬保护。LHM 连接被拒只记一次 DEBUG，否则 500 个文件的批次会把日志刷满。
+- **新增 `Invoke-Benchmark-Sweep.ps1`**：把"pools 8/10/12/16 × frame-threads 1/2/3"从手工换参数变成一次矩阵跑。每组独立子进程 + 独立输出目录（一组崩了不影响其余），`-Repeat` 取中位数（一次降频或一次杀毒扫描不该决定默认值），`-Vmaf` 顺带算质量分（参考片段按编码输出的实际尺寸缩放，否则 720p 输出对 1080p 参考会直接报维度不符），`-FFmpegDirectory` 可换另一份 FFmpeg 做版本对比。`Benchmark-Profile.ps1` 同步补齐 `-DecoderThreads` / `-FilterThreads` / `-AmfRateControl` / `-AmfVbaq` / `-AmfPreAnalysis`，CSV 增加对应列，基准行可直接复现成一条真实批次命令。
+- **`-Plan` 以外新增 DEBUG 事件 `ffmpeg-args`**：完整参数向量落盘。"线程上限/AMF 档位到底有没有到 ffmpeg"是性能复盘第一个问题，而 ffmpeg 的 stderr 日志里没有命令行。
+- **文档**：`Performance-Estimates.md` 顶部标注数据版本（视频区间仍是 V3.8，图片是 V3.14.0），新增"如何重测"与"AMF 档位实测"两节；README 补三组新参数与温控用法。
+- **回归**：`Test-Media-Contract` 35 PASS / 1 WARN / 0 FAIL（36 项，新增 7 项：线程默认值、线程真的进命令行、AMF 默认 cqp、档位进签名且兼容旧串、温控默认关闭、文件间检查点、夜间批次透传）；`Test-Regression` 14/14；`Test-Profile-Consistency`、`Test-ConvertTo-UtcTicks` 6/6、`Test-RepairManifest-Roundtrip` 7/7 全绿。端到端（6 秒 720p）：cqp 首跑 `SUCCESS` → 重跑 `SKIPPED_EXISTS` → 切 qvbr `SKIPPED_STALE_EXISTING` → `-Overwrite` 后 `SUCCESS` → 再跑 `SKIPPED_EXISTS`；加 `-DecoderThreads 3 -FilterThreads 2` 后命令行确认为 `-filter_threads 2 -threads 3 -rc qvbr -qvbr_quality_level 26 -vbaq 1 -preanalysis 1`；温控探针 45℃ 触发 `thermal-pause`，回落 30℃ 后 `thermal-resume` 继续；无传感器 + `-ThermalRequireSensor` 时 `thermal-sensor-missing-halt` + 退出码 1。编码参数、CRF、preset、x265 默认 pools/threads、清单 schemaVersion（仍 1）与 kitVersion（仍 3.8）不变。
+
 ## V3.15.3 — 图片最小收益门槛（2026-12-04）
 
 来源是 libvips 8.18.8 环境落地后对两批真实素材的实测：一批已压到极限的 42 MP 人像，28 张在默认 Q85 下全部 `SKIPPED_NOT_SMALLER`，压到 Q78 也只省 0.62%（PSNR 55 dB）——重编码换来的是一代有损损失，体积几乎没动。原实现只判"必须变小"，0.62% 也算赢，于是这种产物照样发布。

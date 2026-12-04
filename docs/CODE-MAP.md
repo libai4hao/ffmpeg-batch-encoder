@@ -9,9 +9,10 @@
 ## 1. 仓库结构与调用关系
 
 ```
-Compress-Video.ps1        主脚本：一个文件 = 一条流水线（2079 行，唯一有视频编码逻辑的地方）
-Run-NightBatch.ps1        批次编排：读 night-batch.json（或三个 -XxxInput 参数）串行调用主脚本
+Compress-Video.ps1        主脚本：一个文件 = 一条流水线（2287 行，唯一有视频编码逻辑的地方）
+Run-NightBatch.ps1        批次编排：读 night-batch.json（或三个 -XxxInput 参数）串行调用主脚本，透传线程/AMF/温控参数
 Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比速度/体积，不改归档产物
+Invoke-Benchmark-Sweep.ps1 基准矩阵：pools × frame-threads（× AMF 档位）逐组调 Benchmark-Profile 子进程，中位数 + 可选 VMAF
 Search-Logs.ps1           日志查询：读 JSONL 事件与 CSV，按状态/事件名/文件过滤
 Repair-ResumeManifest.ps1 旧清单补写：给 V3.14 及更早清单补 sourceSha256 / lastWriteUtcTicks（支持 -WhatIf，改写前留备份）
 profiles.json             参数参考（CRF/AQ/psy 的说明性副本，运行时以脚本内 $script:Profiles 为准；与两处脚本定义的一致性由 Test-Profile-Consistency.ps1 检查）
@@ -47,17 +48,18 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 
 ## 2. `Compress-Video.ps1` 分区表
 
-全文件当前 2079 行、36 个函数。下表**不写行号**：脚本每次改动都会整体移位（V3.14 之后加一个开关就漂了 20 行），用「起始锚点」列的原文去搜比记数字可靠；§3 的步骤号同理。
+全文件当前 2287 行、39 个函数。下表**不写行号**：脚本每次改动都会整体移位（V3.14 之后加一个开关就漂了 20 行），用「起始锚点」列的原文去搜比记数字可靠；§3 的步骤号同理。
 
 | 区块 | 起始锚点（搜这段原文） | 作用 |
 |---|---|---|
-| `param` | `[CmdletBinding()]` | 全部 CLI 参数，含 `-MaxShortEdge`、`-StallTimeoutSeconds`、`-VerifyTimeoutSeconds`、`-ProbeTimeoutSeconds`、`-ExcludeAmbiguousExtensions` |
-| 环境与校验 | `Set-StrictMode -Version Latest` | StrictMode、UTF-8 控制台、ffmpeg/ffprobe 解析、profile 表（live/movie/mmd）、尺寸参数互斥与三段超时阈值校验、`$script:ProbeTimeoutSeconds` |
+| `param` | `[CmdletBinding()]` | 全部 CLI 参数，含 `-MaxShortEdge`、`-StallTimeoutSeconds`、`-VerifyTimeoutSeconds`、`-ProbeTimeoutSeconds`、`-ExcludeAmbiguousExtensions`、`-DecoderThreads`/`-FilterThreads`、`-AmfRateControl`/`-AmfVbaq`/`-AmfPreAnalysis`、温控七参数（`-ThermalMaxC`/`-ThermalResumeC`/`-ThermalPollSeconds`/`-ThermalMaxWaitMinutes`/`-ThermalProbeCommand`/`-ThermalProbeArguments`/`-ThermalRequireSensor`） |
+| 环境与校验 | `Set-StrictMode -Version Latest` | StrictMode、UTF-8 控制台、ffmpeg/ffprobe 解析、profile 表（live/movie/mmd）、尺寸参数互斥、三段超时阈值校验与温控回差校验（`ThermalResumeC < ThermalMaxC`）、`$script:ProbeTimeoutSeconds` |
 | 路径与运行态 | `function Normalize-FullPath` | `Normalize-FullPath`、`$script:RunId`、CSV 行容器、ETA 状态 |
 | 记账 | `function Write-Log` | `Write-Log`（JSONL 事件）、`Write-SwallowedException`（把 `catch {}` 里的清理失败记成 DEBUG，自身不会抛）、`Save-Report`（CSV，UTF-8 BOM，原子写） |
 | 电源 | `function Enter-KeepAwake` | `Enter-KeepAwake`/`Exit-KeepAwake`：P/Invoke `SetThreadExecutionState(ES_CONTINUOUS\|ES_SYSTEM_REQUIRED)`，批次结束或中断时恢复 |
+| 温控 | `function Find-LhmTemperature` | `Find-LhmTemperature`（LHM `data.json` 树内取 GPU Hot Spot > GPU Core / CPU Tctl）、`Get-ThermalReading`（外部探针 JSON → LHM 两路，读不到返回 `$null`）、`Wait-ThermalHeadroom`（**文件之间**检查；超阈值暂停采样、回落到回差以下继续、等满窗口则停机；`-ThermalRequireSensor` 决定读不到时是否停） |
 | 格式化 | `function Format-Clock` | `Format-Clock`、`Quote-WindowsArgument`（含空格/引号参数的 Windows 规则） |
-| 参数装配 | `function New-FfmpegArgs` | `New-FfmpegArgs`：流映射、音轨/字幕代号策略、色彩标签（transfer 不可表示时丢弃）、x265/AMF 参数 → 返回参数表 + `transferTagDropped` + `sourceColorRange`；不调用 ffmpeg |
+| 参数装配 | `function New-FfmpegArgs` | `New-FfmpegArgs`：流映射、音轨/字幕代号策略、色彩标签（transfer 不可表示时丢弃）、线程上限（`-filter_threads` 在滤镜图前、`-threads` 在 `-i` 前）、x265/AMF 参数（cqp 与 qvbr 两档）→ 返回参数表 + `transferTagDropped` + `sourceColorRange`；不调用 ffmpeg |
 | 续跑判定 | `function Test-ExistingOutput` | `Test-ExistingOutput`：既有输出四态 + 可复用指标（清单里的几何/体积/验证等级），返回 `Status`/`SkipReason`/`Metrics` |
 | 输出校验 | `function Test-OutputMatchesPlan` | `Test-OutputMatchesPlan`：结构比对 + 全解码验证，不符即抛；返回输出探测结果 |
 | 发布 | `function Publish-Output` | `Publish-Output`：发布前复查源未变 → 删旧清单 → `Replace`/`Move` → 返回发布后体积 |
@@ -67,7 +69,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 | 分辨率几何 | `function Get-ResolutionClass` | `Get-ResolutionClass`、`Get-DisplayGeometry`（旋转/SAR/显示尺寸） |
 | 路径与文件枚举 | `function Convert-Fraction` | `Convert-Fraction`、`Is-UnderPath`、`Get-VideoNameInfo`、`Get-VideoFiles`、相对路径、`Get-OutputTarget`（输出路径唯一真源）、`Assert-NoOutputCollision`（批次级冲突预检）、大小 |
 | **`Invoke-One`** | `function Invoke-One` | 单文件全流程，见 §3 |
-| 批次主流程 | `$ffmpegVersion = (& $script:FFmpeg -version` | 输出根校验 → `ffmpeg -version` → `batch-start` → 扫描（此时还不持休眠请求）→ **碰撞预检**（`Assert-NoOutputCollision` 调用）→ `try { 取防休眠锁（`Enter-KeepAwake`）→ for 循环 → 分等级汇总 → 写 summary } finally { `Exit-KeepAwake`（唯一恢复点，幂等）→ 未写 summary 时按 `aborted: true` 补写 }` → 退出码 → 返回 `kind="batch-summary"` 结果对象 |
+| 批次主流程 | `$ffmpegVersion = (& $script:FFmpeg -version` | 输出根校验 → `ffmpeg -version` → `batch-start` → 扫描（此时还不持休眠请求）→ **碰撞预检**（`Assert-NoOutputCollision` 调用）→ `try { 取防休眠锁（`Enter-KeepAwake`）→ for 循环（每个文件前 `Wait-ThermalHeadroom`，不通过则 break 并置 `thermalHalted`）→ 分等级汇总 → 写 summary } finally { `Exit-KeepAwake`（唯一恢复点，幂等）→ 未写 summary 时按 `aborted: true` 补写 }` → 退出码（`thermalHalted` 也算 1）→ 返回 `kind="batch-summary"` 结果对象（含 `thermalHalted`/`thermalPauseCount`） |
 
 ## 3. `Invoke-One` 流水线（单文件 12 步）
 

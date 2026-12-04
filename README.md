@@ -239,6 +239,31 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 -X265Pools 10 -X265FrameThreads 2
 ```
 
+### 可选：把解码与滤镜也限制住（V3.16.0）
+
+`pools` / `frame-threads` 只约束编码器。4K HEVC 源的解码和 Lanczos 缩放默认仍用满逻辑核，所以"8 线程档"的真实负载比名字高。要给一整档划出确定的核数，两个上限一起给：
+
+```powershell
+-X265Pools 8 -X265FrameThreads 2 -DecoderThreads 6 -FilterThreads 4
+```
+
+两者默认都是 0（不限制，与 V3.15 行为一致）。它们**不进** `encoderParamHash`：切片线程数不改变像素结果，加上限不会让已验收的产物被判 `SKIPPED_STALE_EXISTING` 重压。
+
+### 可选：AMF 质量档（V3.16.0）
+
+```powershell
+# 默认：CQP，qp_i=CRF，qp_p=CRF+2（与 V3.15 完全一致）
+-Encoder amf-hevc -CRF 22
+
+# 质量目标模式：-rc qvbr -qvbr_quality_level <CRF>
+-Encoder amf-hevc -CRF 22 -AmfRateControl qvbr
+
+# VBAQ / 预分析（在这套 FFmpeg + 6650 XT 上是空操作，见 Performance-Estimates.md 第 8 节）
+-Encoder amf-hevc -CRF 22 -AmfRateControl qvbr -AmfVbaq -AmfPreAnalysis
+```
+
+`qvbr_quality_level` 与 `qp_i` 不是一个刻度，22 对 22 没有可比性；实测本机 qvbr 比 cqp 慢约 5–7 倍、体积小约 25%，`-vbaq`/`-preanalysis` 开关改不改变产物。换档会改变 `encoderParamHash`：同一输出目录从 cqp 切到 qvbr 会判 `SKIPPED_STALE_EXISTING`，这是对的（旧产物不是新参数的产物），要重压加 `-Overwrite`。
+
 ### 一键夜间顺序批次
 
 把 `START-NIGHT-BATCH.example.ps1` 复制为 `START-NIGHT-BATCH.ps1`，修改三个输入目录和输出目录，再运行：
@@ -269,11 +294,41 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 每个任务必须有 `name`、`input`、`profile`；可选 `output` 覆盖该批次的输出目录（缺省是 `<outputRoot>\<name>`）。用 `-ConfigPath` 指向别的配置文件；配置文件不存在、又没有给 `-LiveInput/-MovieInput/-MmdInput` 时会直接报错，不会静默跑空批次。
 
-该脚本按配置顺序串行处理，不会同时启动多个 x265 任务争抢 CPU；任一批次失败会在最后返回非零退出码。`-Preset`、`-CRF`、`-SkipExistingHEVC`、`-ExcludeAmbiguousExtensions`、`-MaxHeight`/`-MaxShortEdge`、`-X265Pools`/`-X265FrameThreads` 以及三个超时（`-StallTimeoutSeconds`/`-VerifyTimeoutSeconds`/`-ProbeTimeoutSeconds`）都会透传给每个子批次（例如 `-Preset medium -CRF 23 -SkipExistingHEVC`）；某个输入目录里没有视频文件时只记为空批次警告，不计为失败。计划任务必须调用 `pwsh.exe`（PowerShell 7），不要用 `powershell.exe`。
+该脚本按配置顺序串行处理，不会同时启动多个 x265 任务争抢 CPU；任一批次失败会在最后返回非零退出码。`-Preset`、`-CRF`、`-SkipExistingHEVC`、`-ExcludeAmbiguousExtensions`、`-MaxHeight`/`-MaxShortEdge`、`-X265Pools`/`-X265FrameThreads`、`-DecoderThreads`/`-FilterThreads`、`-AmfRateControl`/`-AmfVbaq`/`-AmfPreAnalysis`、七个温控参数以及三个超时（`-StallTimeoutSeconds`/`-VerifyTimeoutSeconds`/`-ProbeTimeoutSeconds`）都会透传给每个子批次（例如 `-Preset medium -CRF 23 -SkipExistingHEVC`）；某个输入目录里没有视频文件时只记为空批次警告，不计为失败。计划任务必须调用 `pwsh.exe`（PowerShell 7），不要用 `powershell.exe`。
 
 整批运行期间，主脚本会请求 `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)` 阻止系统空闲睡眠（只挡睡眠，不挡关屏），批次结束或进程退出时自动恢复；被系统拒绝时记 `keep-awake-failed` 警告。Windows 的空闲睡眠不看 CPU 负载，所以这一步对无人值守的整夜批次是必需的。图片流水线（`Compress-Image.ps1`）从 V3.15.2 起是同一实现、同一组事件名，worker 子进程不重复请求。
 
 按 Ctrl+C 中断时，当前文件记为 `ABORTED`（不是 `FAILED`）、它的 `.partial` 临时文件会被删除、`summary-*.json` 仍会以 `aborted: true` 落盘并带上已处理行数；`ABORTED` 和 `SKIPPED_NOT_MEDIA` 都不计入"失败/需处理"。`-KeepFailedTemp` 只对真正的失败保留临时文件。
+
+### 夜间温控守护（V3.16.0）
+
+默认关闭。这台机器在高负载下出现过意外断电，夜批建议开硬保护：
+
+```powershell
+.\Run-NightBatch.ps1 -LiveInput "D:\Videos\Live" -OutputRoot "D:\Encoded" -Recursive -NoProgress `
+    -ThermalMaxC 85 -ThermalRequireSensor `
+    -ThermalProbeCommand "python" `
+    -ThermalProbeArguments "D:\Project\my\vibe-work\录音转纪要\工具箱\_温控传感器.py"
+```
+
+规则与取舍：
+
+- 检查点在**文件之间**，不在编码中。40 分钟一个 4K 文件中途被杀是纯浪费；在文件边界停下，续跑从该文件继续。
+- 超过 `-ThermalMaxC` 就暂停采样（`-ThermalPollSeconds`，默认 15 秒），读数回落到 `-ThermalResumeC`（默认 MaxC-8，留回差）以下才继续；等满 `-ThermalMaxWaitMinutes`（默认 30）仍不回落则停止本批次：摘要写 `thermalHalted: true`、退出码 1、`Run-NightBatch` 不再启动后续任务。
+- 传感器两路：`-ThermalProbeCommand` 指定的外部命令（stdout 输出一个 JSON 对象，字段名由 `-ThermalJsonField` 指定，默认 `hotspot_c`，回退 `edge_c`/`cpu_c`），以及 LibreHardwareMonitor 的 `http://127.0.0.1:8085/data.json`（优先取 GPU Hot Spot，其次 GPU Core / CPU Tctl）。
+- 两路都读不到时默认**只告警一次并继续**（多数机器没装传感器）；`-ThermalRequireSensor` 改成直接停机。夜批用前者会把"传感器没开"变成"整夜没压"，所以硬保护场景一定要开这个开关。
+- 事件：`thermal-pause` / `thermal-resume` / `thermal-sensor-missing` / `thermal-sensor-missing-halt` / `batch-thermal-halted`，`Search-Logs.ps1` 可直接按事件名检索。
+
+### 基准矩阵
+
+`Invoke-Benchmark-Sweep.ps1` 把 pools × frame-threads（以及 AMF 档位）一次跑完，每组独立子进程、`-Repeat` 取中位数、可选 `-Vmaf`：
+
+```powershell
+.\Invoke-Benchmark-Sweep.ps1 -InputFile D:\samples\live-4k.mkv -Profile live `
+    -Pools 8,10,12,16 -FrameThreads 1,2,3 -SampleSeconds 120 -Repeat 3 -OutputDirectory .\bench\4k
+```
+
+`-FFmpegDirectory` 可以指向另一份 FFmpeg（例如 9.1 正式版）只对子进程生效，用来做版本对比。方法学与判定口径见 `Performance-Estimates.md` 第 9 节。
 
 ### 干跑：先看清会做什么（`-Plan`）
 
@@ -695,6 +750,15 @@ D:\Encoded\Movies\
 ```
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
+
+## 已知限制（V3.16.0）
+
+- **温控只在文件之间生效**：批次只会停在文件边界，不会因为温度升高中断正在进行的编码——中断一个 40 分钟的 4K 文件是纯损失。单个文件本身就长到会过热时（例如一小时以上的 4K），要靠 `-DecoderThreads`/`-FilterThreads`/`-X265Pools` 降档，而不是靠守护。
+- **温控没有内置传感器**：Linux 上没有 LHM、Windows 上没装 HWiNFO/LHM 时读不到温度。默认只告警一次并继续跑，夜批要硬保护必须显式 `-ThermalRequireSensor`，同时确保探针命令真的能输出 JSON。
+- **`-vbaq` / `-preanalysis` 在本机是空操作**：两种 `-rc` 模式下输出逐字节相同（见 Performance-Estimates.md 第 8 节）。这不是本工程的 bug，是这套 FFmpeg + 6650 XT 的行为；换驱动或换 FFmpeg 版本后需要重测再用。
+- **AMF 的 qvbr 与 cqp 不能互比**：`-qvbr_quality_level` 与 `qp_i` 不是同一刻度，22 对 22 不代表同一质量；换档会让 `encoderParamHash` 变化，存量产物判 `SKIPPED_STALE_EXISTING` 属预期。
+- **基准与正式批次仍是两套代码路径**：`Invoke-Benchmark-Sweep.ps1` 调的是 `Benchmark-Profile.ps1`，音频/字幕/容器映射不参与，所以它给出的 FPS 与码率可以用于选档，但不能当作正式批次的吞吐保证。
+- **视频速度区间仍是 V3.8 数据**：换散热、换 FFmpeg 之后没有重测，第 3 节的 FPS 只能当量级参考；重测方法与命令见 Performance-Estimates.md 第 9 节。
 
 ## 已知限制（V3.15.1）
 
