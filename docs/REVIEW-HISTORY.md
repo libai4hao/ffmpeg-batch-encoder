@@ -23,7 +23,7 @@
 | Phase 0（引擎实测） | 图片子系统开工前的 libvips 能力验证 | 28 项契约实测：2 条原有断言需改写，新发现 APNG 静默丢帧、HEIC 不可写、线程并发无收益 | 新增 `Test-Image-Environment.ps1` + `docs/IMAGE-FORMAT-POLICY.md`，见 §8.5 |
 | Phase 1（实现自查） | `Compress-Image.ps1` 首轮实机跑批 | 3 个自引入缺陷（位深/容器格式混判、局部变量覆盖参数、门禁顺序）；批次汇总"源"口径易误读 | 提交前修复，见 §8.6 |
 
-## 2. 仍开放的问题（截至 V3.22.0）
+## 2. 仍开放的问题（截至 V3.22.1）
 
 尚未关闭，已进 `docs/PROJECT-PLAN.md` 路线图或列为已知限制：
 
@@ -50,7 +50,7 @@
 - 源指纹非内容哈希 → V3.15.0 默认 `-ResumeFingerprint hash`（清单补 `sourceSha256`），`metadata` 模式仅保留给大库快速续跑。
 - libvips 未进 PATH → V3.21.0 把 `D:\Tools\vips\bin` 追加到用户 PATH（备份 `C:\Users\li\path-backup-user-20261204.txt`），新进程直接解析 `vips.exe`/`vipsheader.exe`，图片脚本不再必须传 `-VipsPath`。
 - 批次净值在省下超过 2 GiB 时崩溃（`[math]::Max(0, <double>)` 绑到 Int32 重载，`2,928,952,063` 字节溢出）→ V3.21.1 用 `Get-VerifiedSavings` 修掉，并加契约断言。
-- Hot Spot / CPU 功耗没有自动读数 → V3.22.0 让采样器直接读 HWiNFO 共享内存（`-ThermalSource auto`），CSV 追加 `ThermalHotspotC`/`ThermalEdgeC`/`CpuPowerW`/`GpuPowerW`，探针与 LHM 仍作回退；免费版 12 小时窗口与 316/320 元素长度两个坑写进 README 的已知限制。
+- Hot Spot / CPU 功耗没有自动读数 → V3.22.0 让采样器直接读 HWiNFO 共享内存（`-ThermalSource auto`），CSV 追加 `ThermalHotspotC`/`ThermalEdgeC`/`CpuPowerW`/`GpuPowerW`，探针与 LHM 仍作回退。V3.22.1 按真机把读取器改对：元素长度/条数取头部值（本机 392/460）、只读打开、`℃` 单位、`GPU Temperature` 当边沿温度、值区偏移自洽推导；真机 12 秒采样拿到 Hot Spot 35–37℃ 与 CPU 封装功耗 44–65 W。免费版 12 小时窗口写进 README 的已知限制。
 
 - GPU 引擎/显存/温度无独立采样 → V3.21.0 交付 `Measure-Gpu-Counters.ps1` + `Test-Gpu-Counters.ps1`（48 项），软解/硬解/硬解+720p 三路实测见 `Performance-Estimates.md` §16。
 - 图片侧只到 Phase 1 → Phase 2（清单/五态续跑/CSV/summary）与 Phase 3（`Search-Logs -MediaType`/契约测试）已在 V3.11.0–V3.15.0 交付，13 个图片套件在 V3.20.0 复跑全绿。
@@ -769,6 +769,7 @@ Phase 2 实机矩阵（12 个场景）见 `docs/CODE-MAP.md` §10.7；契约测�
 | P3-12 | 已修代码 | Test-Environment 将 HDR 与 BT.2020 unknown 拆成两条提示 |
 
 另：`-FailuresOnly` 已与主脚本失败口径统一（含 stale/untracked/invalid 既有输出），CSV 行级别同步标为 ERROR；`VERSION.txt`、`CHANGELOG`、`CODE-REVIEW`、`CONSISTENCY-AUDIT` 均已同步到 3.8.2。编码参数、输出流结构与 sidecar `kitVersion=3.8` 未变，不需要重压已验证输出。
+
 
 
 

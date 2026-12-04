@@ -122,8 +122,9 @@ try {
 }
 
 # --- 5. HWiNFO 共享内存解析 -----------------------------------------------------
-# 用合成缓冲区把布局钉住：解读数元素长度（316 packed / 320 aligned）与值偏移，错 4 个字节就是
-# 一堆"看着像温度"的垃圾数，没有断言根本发现不了。真机 HWiNFO 不在时这段也能跑。
+# 用合成缓冲区把布局钉住。真机上量到的布局是"元素长度由头部给出"（这台机器 392 字节传感器 /
+# 460 字节读数），教材式的 264/316/320 只是历史变体，所以三种都要过一遍；值区偏移（284 vs
+# 288）靠"Min <= Value <= Max 自洽"打分选，错偏移会整片失配，断言必须能抓住。
 function Set-TestAscii([byte[]]$Buffer, [int]$Offset, [int]$Length, [string]$Text) {
     $bytes = [Text.Encoding]::ASCII.GetBytes($Text)
     [Array]::Copy($bytes, 0, $Buffer, $Offset, [math]::Min($bytes.Length, $Length - 1))
@@ -134,91 +135,125 @@ function Set-TestAnsi([byte[]]$Buffer, [int]$Offset, [int]$Length, [string]$Text
     if ($null -eq $bytes -or $bytes.Length -eq 0) { $bytes = [Text.Encoding]::ASCII.GetBytes($Text) }
     [Array]::Copy($bytes, 0, $Buffer, $Offset, [math]::Min($bytes.Length, $Length - 1))
 }
-function New-HwInfoTestImage([int]$ElementSize) {
-    $sensors = @("CPU [#0]: Intel Core i5-13400F", "GPU [#1]: AMD Radeon RX 6650 XT")
+function Set-TestU32([byte[]]$Buffer, [int]$Offset, [uint32]$Value) {
+    [Array]::Copy([BitConverter]::GetBytes($Value), 0, $Buffer, $Offset, 4)
+}
+function Set-TestDouble([byte[]]$Buffer, [int]$Offset, [double]$Value) {
+    [Array]::Copy([BitConverter]::GetBytes($Value), 0, $Buffer, $Offset, 8)
+}
+function New-HwInfoTestImage {
+    param(
+        [int]$ReadingElement = 460,
+        [int]$SensorElement = 392,
+        [int]$ValueOffset = 284,
+        [switch]$HeaderHoldsSectionSize
+    )
+    $sensors = @("CPU [#0]: Intel Core i5-13400F", "dGPU [#0]: AMD Radeon RX 6650 XT")
     $readings = @(
-        @{ Sensor = 0; Label = "CPU Package"; Unit = "°C"; Value = 62.5 }
+        @{ Sensor = 0; Label = "CPU Package"; Unit = "℃"; Value = 62.5 }
         @{ Sensor = 0; Label = "CPU Package Power"; Unit = "W"; Value = 88.2 }
-        @{ Sensor = 1; Label = "GPU Temperature (Edge)"; Unit = "°C"; Value = 55.0 }
-        @{ Sensor = 1; Label = "GPU Hot Spot Temperature"; Unit = "°C"; Value = 71.5 }
-        @{ Sensor = 1; Label = "GPU Power"; Unit = "W"; Value = 96.3 }
+        @{ Sensor = 1; Label = "GPU Temperature"; Unit = "℃"; Value = 55.0 }
+        @{ Sensor = 1; Label = "GPU Hot Spot Temperature"; Unit = "℃"; Value = 71.5 }
+        @{ Sensor = 1; Label = "GPU ASIC Power"; Unit = "W"; Value = 96.3 }
         @{ Sensor = 1; Label = "GPU Fan"; Unit = "RPM"; Value = 1200 }
     )
-    $sensorBytes = 264 * $sensors.Count
-    $readingBytes = $ElementSize * $readings.Count
-    $sensorOffset = 40
-    $readingOffset = $sensorOffset + $sensorBytes
-    $buffer = New-Object byte[] ($readingOffset + $readingBytes)
-    [Array]::Copy([BitConverter]::GetBytes([uint32]0x53695748), 0, $buffer, 0, 4)
-    [Array]::Copy([BitConverter]::GetBytes([uint32]2), 0, $buffer, 4, 4)
-    [Array]::Copy([BitConverter]::GetBytes([uint32]0), 0, $buffer, 8, 4)
-    [Array]::Copy([BitConverter]::GetBytes([int64]0), 0, $buffer, 16, 8)
-    [Array]::Copy([BitConverter]::GetBytes([uint32]$sensorOffset), 0, $buffer, 24, 4)
-    [Array]::Copy([BitConverter]::GetBytes([uint32]$sensorBytes), 0, $buffer, 28, 4)
-    [Array]::Copy([BitConverter]::GetBytes([uint32]$readingOffset), 0, $buffer, 32, 4)
-    [Array]::Copy([BitConverter]::GetBytes([uint32]$readingBytes), 0, $buffer, 36, 4)
+    $sensorOffset = 48
+    $readingOffset = $sensorOffset + $SensorElement * $sensors.Count
+    $buffer = New-Object byte[] ($readingOffset + $ReadingElement * $readings.Count)
+    Set-TestU32 $buffer 0 0x53695748
+    Set-TestU32 $buffer 4 2
+    Set-TestU32 $buffer 8 1
+    [Array]::Copy([BitConverter]::GetBytes([int64]1796396946), 0, $buffer, 12, 8)
+    Set-TestU32 $buffer 20 $sensorOffset
+    if ($HeaderHoldsSectionSize) {
+        Set-TestU32 $buffer 24 ([uint32]($sensors.Count * 264))
+        Set-TestU32 $buffer 36 ([uint32]($readings.Count * $ReadingElement))
+    } else {
+        Set-TestU32 $buffer 24 ([uint32]$SensorElement)
+        Set-TestU32 $buffer 36 ([uint32]$ReadingElement)
+    }
+    Set-TestU32 $buffer 28 ([uint32]$sensors.Count)
+    Set-TestU32 $buffer 32 $readingOffset
+    Set-TestU32 $buffer 40 ([uint32]$readings.Count)
+    Set-TestU32 $buffer 44 2000
     for ($i = 0; $i -lt $sensors.Count; $i++) {
-        $o = $sensorOffset + $i * 264
-        [Array]::Copy([BitConverter]::GetBytes([uint32]$i), 0, $buffer, $o, 4)
-        [Array]::Copy([BitConverter]::GetBytes([uint32]0), 0, $buffer, $o + 4, 4)
+        $o = $sensorOffset + $i * $SensorElement
+        Set-TestU32 $buffer $o ([uint32]$i)
+        Set-TestU32 $buffer ($o + 4) 0
         Set-TestAscii $buffer ($o + 8) 128 $sensors[$i]
         Set-TestAscii $buffer ($o + 136) 128 $sensors[$i]
+        Set-TestAscii $buffer ($o + 264) 128 $sensors[$i]
     }
-    $valueOffset = $ElementSize - 32
     for ($i = 0; $i -lt $readings.Count; $i++) {
-        $o = $readingOffset + $i * $ElementSize
+        $o = $readingOffset + $i * $ReadingElement
         $r = $readings[$i]
-        [Array]::Copy([BitConverter]::GetBytes([uint32]1), 0, $buffer, $o, 4)
-        [Array]::Copy([BitConverter]::GetBytes([uint32]$r.Sensor), 0, $buffer, $o + 4, 4)
-        [Array]::Copy([BitConverter]::GetBytes([uint32]$i), 0, $buffer, $o + 8, 4)
+        Set-TestU32 $buffer $o 1
+        Set-TestU32 $buffer ($o + 4) ([uint32]$r.Sensor)
+        Set-TestU32 $buffer ($o + 8) ([uint32]$i)
         Set-TestAscii $buffer ($o + 12) 128 $r.Label
         Set-TestAscii $buffer ($o + 140) 128 $r.Label
-        Set-TestAnsi $buffer ($o + $valueOffset - 16) 16 $r.Unit
-        [Array]::Copy([BitConverter]::GetBytes([double]$r.Value), 0, $buffer, $o + $valueOffset, 8)
+        Set-TestAnsi $buffer ($o + 268) 16 $r.Unit
+        Set-TestDouble $buffer ($o + $ValueOffset) ([double]$r.Value)
+        Set-TestDouble $buffer ($o + $ValueOffset + 8) ([double]($r.Value - 5))
+        Set-TestDouble $buffer ($o + $ValueOffset + 16) ([double]($r.Value + 5))
+        Set-TestDouble $buffer ($o + $ValueOffset + 24) ([double]$r.Value)
     }
     return $buffer
 }
 
-foreach ($elementSize in @(320, 316)) {
-    $image = New-HwInfoTestImage $elementSize
+# 三种布局：真机形状（392/460）、教材 packed（264/316）、教材 aligned（264/320）
+$shapes = @(
+    @{ Name = "真机 392/460"; Reading = 460; Sensor = 392; ValueOffset = 284 }
+    @{ Name = "旧版 packed 316"; Reading = 316; Sensor = 264; ValueOffset = 284 }
+    @{ Name = "旧版 aligned 320"; Reading = 320; Sensor = 264; ValueOffset = 288 }
+)
+foreach ($shape in $shapes) {
+    $image = New-HwInfoTestImage -ReadingElement $shape.Reading -SensorElement $shape.Sensor -ValueOffset $shape.ValueOffset
     $snap = ConvertFrom-HwInfoSensorBuffer -Buffer $image
-    Assert-That ($snap.SignatureOk) "元素 $elementSize：签名应被识别（HWiS）"
-    Assert-That ($snap.ElementSize -eq $elementSize) "元素 $elementSize：应自动推导出元素长度，实际 $($snap.ElementSize)"
-    Assert-That ($snap.SensorCount -eq 2) "元素 $elementSize：应有 2 个传感器，实际 $($snap.SensorCount)"
-    Assert-That ($snap.ReadingCount -eq 6) "元素 $elementSize：应有 6 条读数，实际 $($snap.ReadingCount)"
-    Assert-That ($snap.Sensors[1].Name -match 'RX 6650') "元素 $elementSize：传感器名应解出来，实际 $($snap.Sensors[1].Name)"
-    Assert-That ($snap.Readings[3].Value -eq 71.5) "元素 $elementSize：Hot Spot 值应为 71.5，实际 $($snap.Readings[3].Value)"
-    Assert-That ($snap.Readings[3].Label -eq "GPU Hot Spot Temperature") "元素 $elementSize：读数标签应解出来，实际 $($snap.Readings[3].Label)"
-    Assert-That ($snap.Readings[3].Unit -match 'C') "元素 $elementSize：单位应按 ANSI 解成 °C，实际 $($snap.Readings[3].Unit)"
+    Assert-That ($snap.SignatureOk) "$($shape.Name)：签名应被识别（HWiS）"
+    Assert-That ($snap.ElementSize -eq $shape.Reading) "$($shape.Name)：读数元素长度应取头部值 $($shape.Reading)，实际 $($snap.ElementSize)"
+    Assert-That ($snap.SensorCount -eq 2) "$($shape.Name)：应有 2 个传感器，实际 $($snap.SensorCount)"
+    Assert-That ($snap.ReadingCount -eq 6) "$($shape.Name)：应有 6 条读数，实际 $($snap.ReadingCount)"
+    Assert-That ($snap.Sensors[1].Name -match 'RX 6650') "$($shape.Name)：传感器名应解出来，实际 $($snap.Sensors[1].Name)"
+    Assert-That ($snap.Readings[3].Value -eq 71.5) "$($shape.Name)：Hot Spot 值应为 71.5，实际 $($snap.Readings[3].Value)（值区偏移 $($snap.ValueOffset)）"
+    Assert-That ($snap.ValueOffset -eq $shape.ValueOffset) "$($shape.Name)：值区偏移应推导为 $($shape.ValueOffset)，实际 $($snap.ValueOffset)"
+    Assert-That ($snap.Readings[3].Label -eq "GPU Hot Spot Temperature") "$($shape.Name)：读数标签应解出来，实际 $($snap.Readings[3].Label)"
+    Assert-That ($snap.Readings[3].Unit -match '℃') "$($shape.Name)：单位应按 ANSI 解成 ℃，实际 $($snap.Readings[3].Unit)"
     $hotspot = Get-HwInfoThermalField -Snapshot $snap -Field "hotspot_c"
-    Assert-That ($hotspot.Value -eq 71.5) "元素 $elementSize：hotspot_c 应命中 Hot Spot，实际 $($hotspot.Value)"
+    Assert-That ($hotspot.Value -eq 71.5) "$($shape.Name)：hotspot_c 应命中 Hot Spot，实际 $($hotspot.Value)"
     $edge = Get-HwInfoThermalField -Snapshot $snap -Field "edge_c"
-    Assert-That ($edge.Value -eq 55) "元素 $elementSize：edge_c 应命中 Edge，实际 $($edge.Value)"
+    Assert-That ($edge.Value -eq 55) "$($shape.Name)：edge_c 应命中 GPU Temperature，实际 $($edge.Value)"
     $cpuTemp = Get-HwInfoThermalField -Snapshot $snap -Field "cpu_c"
-    Assert-That ($cpuTemp.Value -eq 62.5) "元素 $elementSize：cpu_c 应命中 CPU Package，实际 $($cpuTemp.Value)"
+    Assert-That ($cpuTemp.Value -eq 62.5) "$($shape.Name)：cpu_c 应命中 CPU Package，实际 $($cpuTemp.Value)"
     $cpuPower = Get-HwInfoThermalField -Snapshot $snap -Field "cpu_power_w"
-    Assert-That ($cpuPower.Value -eq 88.2) "元素 $elementSize：cpu_power_w 应命中 CPU Package Power，实际 $($cpuPower.Value)"
+    Assert-That ($cpuPower.Value -eq 88.2) "$($shape.Name)：cpu_power_w 应命中 CPU Package Power，实际 $($cpuPower.Value)"
     $gpuPower = Get-HwInfoThermalField -Snapshot $snap -Field "gpu_power_w"
-    Assert-That ($gpuPower.Value -eq 96.3) "元素 $elementSize：gpu_power_w 应命中 GPU Power，实际 $($gpuPower.Value)"
+    Assert-That ($gpuPower.Value -eq 96.3) "$($shape.Name)：gpu_power_w 应命中 GPU ASIC Power，实际 $($gpuPower.Value)"
     $gpuTemp = Get-HwInfoThermalField -Snapshot $snap -Field "gpu_c"
-    Assert-That ($gpuTemp.Value -eq 55 -and $gpuTemp.Unit -notmatch 'RPM') "元素 $elementSize：gpu_c 不能被 GPU Fan（RPM）冒充，实际 $($gpuTemp.Value) $($gpuTemp.Unit)"
+    Assert-That ($gpuTemp.Value -eq 55 -and $gpuTemp.Unit -notmatch 'RPM') "$($shape.Name)：gpu_c 不能被 GPU Fan（RPM）冒充，实际 $($gpuTemp.Value) $($gpuTemp.Unit)"
 }
+
+# 头部写"整段长度"而不是"单个元素长度"的旧实现也要认出来
+$sectionImage = New-HwInfoTestImage -ReadingElement 316 -SensorElement 264 -ValueOffset 284 -HeaderHoldsSectionSize
+$sectionSnap = ConvertFrom-HwInfoSensorBuffer -Buffer $sectionImage
+Assert-That ($sectionSnap.ElementSize -eq 316) "头部给整段长度时应回退出元素长度 316，实际 $($sectionSnap.ElementSize)"
+Assert-That ((Get-HwInfoThermalField -Snapshot $sectionSnap -Field "hotspot_c").Value -eq 71.5) "整段长度口径下 hotspot_c 仍应命中"
+
 $badSig = New-Object byte[] 64
-[Array]::Copy([BitConverter]::GetBytes([uint32]0x12345678), 0, $badSig, 0, 4)
+Set-TestU32 $badSig 0 0x12345678
 $badSnap = ConvertFrom-HwInfoSensorBuffer -Buffer $badSig
 Assert-That (-not $badSnap.SignatureOk -and $badSnap.Error) "签名不符时应判为不可用并给出原因，实际 Error=$($badSnap.Error)"
 $shortSnap = ConvertFrom-HwInfoSensorBuffer -Buffer (New-Object byte[] 12)
-Assert-That (-not $shortSnap.SignatureOk -and $shortSnap.Error) "缓冲区不足 40 字节时应判为不可用"
+Assert-That (-not $shortSnap.SignatureOk -and $shortSnap.Error) "缓冲区不足 48 字节时应判为不可用"
 $nullSnap = ConvertFrom-HwInfoSensorBuffer -Buffer $null
 Assert-That (-not $nullSnap.SignatureOk) "空缓冲区应判为不可用"
 $thermalHwNone = Get-GpuThermalSample -Provider "hwinfo" -HwInfoSession $null
 Assert-That (-not $thermalHwNone.Available -and $thermalHwNone.Note) "没有 HWiNFO 会话时应判为不可用并说明原因"
 
-
 # 端到端：自己发布一块同名共享内存（Local\ 命名空间，不需要 HWiNFO，也不需要 Global\ 权限），
 # 让采样器真的走一遍"打开映射 → 每轮读取 → 写进 CSV"，把 OpenExisting/View/字节序都覆盖掉。
 $mmfName = "Local\hwinfo-selftest-" + [guid]::NewGuid().ToString("N")
-$mmfImage = New-HwInfoTestImage 320
+$mmfImage = New-HwInfoTestImage -ReadingElement 460 -SensorElement 392 -ValueOffset 284
 $mmf = $null
 $mmfView = $null
 $selftestDir = Join-Path ([IO.Path]::GetTempPath()) ("gpu-selftest-" + [guid]::NewGuid().ToString("N"))
@@ -243,7 +278,7 @@ try {
     Assert-That ($rows[0].ThermalSource -eq "hwinfo:hotspot_c") "来源应写 hwinfo:hotspot_c，实际 $($rows[0].ThermalSource)"
     $summary = Get-Content -LiteralPath $json.FullName -Raw | ConvertFrom-Json
     Assert-That ($summary.hwInfo.available) "汇总应标记 HWiNFO 共享内存可用"
-    Assert-That ($summary.hwInfo.elementSize -eq 320) "汇总应记录推导出的元素长度 320，实际 $($summary.hwInfo.elementSize)"
+    Assert-That ($summary.hwInfo.elementSize -eq 460) "汇总应记录头部给的元素长度 460，实际 $($summary.hwInfo.elementSize)"
     Assert-That ($summary.thermal.hotspotC.Max -eq 71.5) "汇总里的 Hot Spot 峰值应为 71.5，实际 $($summary.thermal.hotspotC.Max)"
 } finally {
     if ($mmf -and $mmfView) { $mmfView.Dispose() }
@@ -281,6 +316,8 @@ else {
 }
 
 $tail = if ($liveSkipped) { "真实采样跳过（本机没有 GPU Engine 计数器或显式 -SkipLive）" } else { "真实采样已跑一次" }
-Write-Host "GPU 采样测试通过：实例名解析（3D/解码/编码/Copy/下划线写法/非引擎行）、按引擎类型跨实例求和、未知名与 AMD 通用 video 引擎都保留、pid 过滤、显存取最大值、均值/P95/峰值、温度探针字段回退、HWiNFO 共享内存解析（316/320 元素长度、单位过滤、签名校验、合成映射端到端）；$tail。（$passed 项断言）" -ForegroundColor Green
+Write-Host "GPU 采样测试通过：实例名解析（3D/解码/编码/Copy/下划线写法/非引擎行）、按引擎类型跨实例求和、未知名与 AMD 通用 video 引擎都保留、pid 过滤、显存取最大值、均值/P95/峰值、温度探针字段回退、HWiNFO 共享内存解析（头部给出的元素长度 392/460 与旧版 316/320、值区偏移自洽推导、℃ 单位、签名校验、合成映射端到端）；$tail。（$passed 项断言）" -ForegroundColor Green
+
+
 
 

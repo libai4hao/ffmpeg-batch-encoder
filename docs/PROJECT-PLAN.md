@@ -132,6 +132,7 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 | V3.20.1 | 代码/文档一致性复核 | README/CODE-MAP/REVIEW-HISTORY 四处版本漂移修正、`PROJECT-PLAN` 补十个里程碑、`V3.17-OPTIMIZATION-PLAN` 追记落地情况 |
 | V3.21.0 | GPU 引擎与温度采样 | 新 `Measure-Gpu-Counters.ps1`（动态引擎表 + `-ProcessName` + 显存/温度列）与 `Test-Gpu-Counters.ps1`（48 项）；软解/硬解/硬解+720p 三路实测，`vips` 进用户 PATH |
 | V3.22.0 | HWiNFO 共享内存温度/功耗 | `Measure-Gpu-Counters.ps1` 增 `-ThermalSource`/`-HwInfoSharedMemoryName`，元素长度自动推导，CSV 追加四列，`Test-Gpu-Counters` 48→92 项（含自建 `Local\` 映射端到端） |
+| V3.22.1 | HWiNFO 布局按真机修正 | 元素长度改为取头部值（本机 392/460，非教材 264/316/320）、只读打开（Read 权限）、`℃` 单位与 `GPU Temperature` 归档、值区偏移自洽推导；真机 12 秒采样拿到 Hot Spot 35–37℃ / CPU 封装功耗；测试 92→111 项 |
 | V3.21.1 | 批次净值整数溢出 | `[math]::Max(0, <double>)` 绑到 Int32 重载，省下超 2 GiB 时崩溃；新增 `Get-VerifiedSavings`、同类加固四处、契约测试 51→54 项 |
 
 更早的版本见 `CHANGELOG.md`；每个版本的验收都要求：`Test-Regression.ps1` 全过 + 相关单项测试 + 至少一次真实素材端到端（含中断续跑）。
@@ -148,7 +149,7 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 5. ~~**GPU 引擎/显存/温度采样**~~：**已交付（V3.21.0）**。`Measure-Gpu-Counters.ps1` 旁路采样 Engine 占用、专用显存与温度，实测回答"硬解更快却测不出"的疑问——AMD 驱动只报 `engtype_video`（编解码合并）+ `engtype_3d`，软解路径多出 12.7% 的 3D 上传开销，硬解零拷贝后归零，三条路径视频引擎都接近 100%。温度仍需外部探针（本机无 HWiNFO/LHM）。
 6. **libvips 进 PATH**：**已完成（V3.21.0）**。`D:\Tools\vips\bin` 已追加到用户 PATH（备份 `C:\Users\li\path-backup-user-20261204.txt`），图片脚本不再需要每次传 `-VipsPath`；新开进程即可解析 `vips.exe`/`vipsheader.exe`。
 7. **GPU 采样器跟随编码进程自动停**：现在只有固定 `-DurationSeconds`，所以要手工估时长。计划加 `-UntilProcessId`（或 `-UntilProcessName`）：进程存在就继续采，进程消失后补一个尾样本再收尾，省掉"采到一半编码已结束"的空行。
-8. ~~**HWiNFO 共享内存适配**~~：**已交付（V3.22.0）**。`-ThermalSource auto` 默认读 `Global\HWiNFO_SENS_SM2`，按标签取 Hot Spot / Edge / CPU Package / CPU Package Power / GPU Power，CSV 追加 `ThermalHotspotC`/`ThermalEdgeC`/`CpuPowerW`/`GpuPowerW`，探针与 LHM 仍作回退。踩到的坑：HWiNFO 的元素长度有 316/320 两种，必须按段长度推导，写死会整体偏 4 字节；免费版共享内存只在启动后 12 小时内有效。
+8. ~~**HWiNFO 共享内存适配**~~：**已交付（V3.22.0）**。`-ThermalSource auto` 默认读 `Global\HWiNFO_SENS_SM2`，按标签取 Hot Spot / Edge / CPU Package / CPU Package Power / GPU Power，CSV 追加 `ThermalHotspotC`/`ThermalEdgeC`/`CpuPowerW`/`GpuPowerW`，探针与 LHM 仍作回退。踩到的坑：元素长度与条数都是头部给的（本机 392/460，教材式 264/316/320 只是旧变体）、这块内存只授读权限、温度单位是 `℃` 而不是 `°C`、免费版共享内存只在启动后 12 小时内有效。
 
 图片子系统后续阶段（主流程 → 续跑与日志 → 批次编排 → 基准 → 格式扩展）不在此处重复，见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §13。
 
@@ -194,6 +195,7 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 8. **资源口径**：默认文件级串行；并发必须显式 `-MaxWorkers N`，且每 worker 单 libvips 线程、优先级 BelowNormal、有效并发受 `min(8, 逻辑核-1)` 与空闲内存 45% 限制（Phase 0 实测单图 1 vs 8 线程无收益）；不启用 GPU，不与视频夜间批次共用输出根。✅ 已遵守。
 9. **先验证再实现**：Phase 0（方向、ICC、Alpha、页数、全解码）不通过，不写主脚本；细节以 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` 为准。✅ 已遵守。
 10. **不提前宣布支持**：只写已交付的能力。当前对外口径是"静态图批量压缩可用，清单/五态续跑/完整解码验证/报表、受限并发（默认串行）、基准脚本、TIFF/BMP/AVIF 输入与自动化回归均已交付；JXL 与 RAW 仍不支持"，`SKIPPED_EXISTS` 只在清单、源指纹、策略签名、产物结构全部对得上时才出现。✅ 已遵守。
+
 
 
 

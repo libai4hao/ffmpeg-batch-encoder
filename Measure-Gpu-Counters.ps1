@@ -186,28 +186,41 @@ function ConvertFrom-HwInfoSensorBuffer {
     # Parses the HWiNFO shared-memory image into sensors + readings. Pure: give it the bytes, it gives
     # back objects, which is what makes the layout testable without HWiNFO running.
     #
-    # Layout (HWiNFO.sdk "HWiNFO_SENSORS_SHARED_MEM2", 64-bit, default alignment):
-    #   0 DWORD signature 'HWiS' | 4 DWORD version | 8 DWORD revision | 12 pad
-    #   16 int64 poll time | 24 sensor offset | 28 sensor bytes | 32 reading offset | 36 reading bytes
-    #   sensor  element = 4+4+128+128 = 264 bytes,  reading element = 316 (packed) or 320 (aligned)
-    # The reading element size is *derived* instead of assumed: the header only gives the byte count
-    # of the section, and getting this wrong shifts every value by a few bytes, which reads as
-    # plausible-but-wrong temperatures. Both published layouts are accepted.
+    # Header (HWiNFO_SENSORS_SHARED_MEM2, little endian):
+    #   0  DWORD   signature 'HWiS' (0x53695748)
+    #   4  DWORD   version
+    #   8  DWORD   revision
+    #   12 int64   poll time
+    #   20 DWORD   sensor section offset
+    #   24 DWORD   sensor element size      (NOT the section size - see below)
+    #   28 DWORD   sensor count
+    #   32 DWORD   reading section offset
+    #   36 DWORD   reading element size
+    #   40 DWORD   reading count
+    #   44 DWORD   polling period (ms)
+    # Element sizes and counts both come from the header, because they are build-specific: HWiNFO 8.x
+    # here publishes 392-byte sensors (8 + 3 x 128 name bytes) and 460-byte readings (12 + 3 x 128 +
+    # 16 unit + 32 values). Assuming the textbook 264 / 316 / 320 structs shifts every field and
+    # yields numbers that look like temperatures but are garbage.
+    # Older builds that store the *section* size in fields 24/36 are still accepted: when the value
+    # equals count x the classic element size, it is treated as a section total.
     [CmdletBinding()]
     param([byte[]]$Buffer)
     $snapshot = [pscustomobject]@{
         SignatureOk  = $false
         Version      = 0
         Revision     = 0
+        SensorElementSize = 0
         ElementSize  = 0
+        ValueOffset  = 0
         SensorCount  = 0
         ReadingCount = 0
         Sensors      = @()
         Readings     = @()
         Error        = ""
     }
-    if ($null -eq $Buffer -or $Buffer.Length -lt 40) {
-        $snapshot.Error = "缓冲区不足 40 字节（共享内存为空？）"
+    if ($null -eq $Buffer -or $Buffer.Length -lt 48) {
+        $snapshot.Error = "缓冲区不足 48 字节（共享内存为空？）"
         return $snapshot
     }
     $signature = [BitConverter]::ToUInt32($Buffer, 0)
@@ -218,31 +231,37 @@ function ConvertFrom-HwInfoSensorBuffer {
     $snapshot.SignatureOk = $true
     $snapshot.Version = [BitConverter]::ToUInt32($Buffer, 4)
     $snapshot.Revision = [BitConverter]::ToUInt32($Buffer, 8)
-    $sensorOffset = [int][BitConverter]::ToUInt32($Buffer, 24)
-    $sensorBytes = [int][BitConverter]::ToUInt32($Buffer, 28)
+    $sensorOffset = [int][BitConverter]::ToUInt32($Buffer, 20)
+    $sensorUnit = [int][BitConverter]::ToUInt32($Buffer, 24)
+    $sensorCount = [int][BitConverter]::ToUInt32($Buffer, 28)
     $readingOffset = [int][BitConverter]::ToUInt32($Buffer, 32)
-    $readingBytes = [int][BitConverter]::ToUInt32($Buffer, 36)
+    $readingUnit = [int][BitConverter]::ToUInt32($Buffer, 36)
+    $readingCount = [int][BitConverter]::ToUInt32($Buffer, 40)
+    # 264 = 8 + 2 x 128 (classic sensor struct). If the header field is the whole section, the count
+    # times the classic element size matches it exactly; otherwise the field is already per element.
     $sensorElement = 264
-    if ($sensorBytes -lt 0 -or ($sensorBytes % $sensorElement) -ne 0) {
-        $snapshot.Error = "传感器段长度 $sensorBytes 不是 $sensorElement 的整数倍"
+    if ($sensorUnit -gt 0 -and -not ($sensorCount -gt 0 -and $sensorUnit -eq ($sensorCount * 264))) { $sensorElement = $sensorUnit }
+    if ($sensorElement -lt 264) {
+        $snapshot.Error = "传感器元素长度 $sensorElement 小于 264，布局不认识"
         return $snapshot
     }
     $readingElement = 0
-    if ($readingBytes -gt 0) {
-        foreach ($candidate in @(320, 316)) {
-            if (($readingBytes % $candidate) -eq 0) { $readingElement = $candidate; break }
+    if ($readingUnit -gt 0) {
+        $readingElement = $readingUnit
+        foreach ($classic in @(316, 320)) {
+            if ($readingCount -gt 0 -and $readingUnit -eq ($readingCount * $classic)) { $readingElement = $classic }
         }
-        if ($readingElement -eq 0) {
-            $snapshot.Error = "读数段长度 $readingBytes 既不是 316 也不是 320 的整数倍"
+        if ($readingElement -lt 300) {
+            $snapshot.Error = "读数元素长度 $readingElement 太小，布局不认识"
             return $snapshot
         }
     }
+    $snapshot.SensorElementSize = $sensorElement
     $snapshot.ElementSize = $readingElement
-    $sensorCount = [int]($sensorBytes / $sensorElement)
     $sensors = New-Object System.Collections.Generic.List[object]
     for ($i = 0; $i -lt $sensorCount; $i++) {
         $offset = $sensorOffset + $i * $sensorElement
-        if ($offset + $sensorElement -gt $Buffer.Length) { break }
+        if ($offset + 264 -gt $Buffer.Length) { break }
         $sensors.Add([pscustomobject]@{
             Index    = $i
             Id       = [BitConverter]::ToUInt32($Buffer, $offset)
@@ -254,14 +273,37 @@ function ConvertFrom-HwInfoSensorBuffer {
     $snapshot.SensorCount = $sensors.Count
     $snapshot.Sensors = $sensors.ToArray()
     if ($readingElement -eq 0) { return $snapshot }
-    # value 偏移跟着元素大小走：末尾固定 4 个 double，单位串紧挨在它们前面。
-    $valueOffset = $readingElement - 32
-    $unitOffset = $valueOffset - 16
-    $readingCount = [int]($readingBytes / $readingElement)
+    # 标签与单位的位置在所有已知布局里一致（labelOrig +12、labelUser +140、unit +268）；值区在
+    # packed 布局里从 +284 起，在 aligned 布局里要先补 4 字节对齐到 +288。不写死，改用"四元组
+    # 自洽"打分：正确的偏移下 Min <= Value <= Max 的读数成片成立，错的偏移下基本为 0。
+    $valueOffset = 0
+    if (($readingOffset + 284 + 32) -le $Buffer.Length) {
+        $valueOffset = 284
+        $bestScore = -1
+        foreach ($candidate in @(284, 288)) {
+            if (($candidate + 32) -gt $readingElement) { continue }
+            $score = 0
+            for ($i = 0; $i -lt $readingCount; $i++) {
+                $base = $readingOffset + $i * $readingElement + $candidate
+                if (($base + 32) -gt $Buffer.Length) { break }
+                $value = [BitConverter]::ToDouble($Buffer, $base)
+                $min = [BitConverter]::ToDouble($Buffer, $base + 8)
+                $max = [BitConverter]::ToDouble($Buffer, $base + 16)
+                if ([double]::IsNaN($value) -or [double]::IsInfinity($value)) { continue }
+                if ([math]::Abs($value) -gt 1000000000) { continue }
+                if ([double]::IsNaN($min) -or [double]::IsNaN($max)) { continue }
+                if ($min -le $max -and $value -ge $min -and $value -le $max) { $score++ }
+            }
+            if ($score -gt $bestScore) { $bestScore = $score; $valueOffset = $candidate }
+        }
+    }
+    $snapshot.ValueOffset = $valueOffset
     $readings = New-Object System.Collections.Generic.List[object]
     for ($i = 0; $i -lt $readingCount; $i++) {
         $offset = $readingOffset + $i * $readingElement
         if ($offset + $readingElement -gt $Buffer.Length) { break }
+        $value = $null
+        if ($valueOffset -gt 0) { $value = [BitConverter]::ToDouble($Buffer, $offset + $valueOffset) }
         $readings.Add([pscustomobject]@{
             Index       = $i
             Type        = [BitConverter]::ToUInt32($Buffer, $offset)
@@ -269,8 +311,8 @@ function ConvertFrom-HwInfoSensorBuffer {
             ReadingId   = [BitConverter]::ToUInt32($Buffer, $offset + 8)
             Label       = ConvertFrom-HwInfoLabel -Buffer $Buffer -Offset ($offset + 12) -Length 128
             LabelUser   = ConvertFrom-HwInfoLabel -Buffer $Buffer -Offset ($offset + 140) -Length 128
-            Unit        = ConvertFrom-HwInfoLabel -Buffer $Buffer -Offset ($offset + $unitOffset) -Length 16
-            Value       = [BitConverter]::ToDouble($Buffer, $offset + $valueOffset)
+            Unit        = ConvertFrom-HwInfoLabel -Buffer $Buffer -Offset ($offset + 268) -Length 16
+            Value       = $value
         })
     }
     $snapshot.ReadingCount = $readings.Count
@@ -287,7 +329,7 @@ function Open-HwInfoSharedMemory {
     param([string]$Name = "Global\HWiNFO_SENS_SM2")
     $session = [pscustomobject]@{ Name = $Name; Available = $false; File = $null; View = $null; Error = "" }
     try {
-        $session.File = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting($Name)
+        $session.File = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting($Name, [System.IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
         $session.View = $session.File.CreateViewAccessor(0, 0, [System.IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
         $session.Available = $true
     } catch {
@@ -341,7 +383,7 @@ function Get-HwInfoThermalField {
     $key = ([string]$Field).ToLowerInvariant()
     $spec = switch ($key) {
         "hotspot_c" { @{ Pattern = "hot ?spot|hotspot|热点"; Unit = "C" } }
-        "edge_c" { @{ Pattern = "\bedge\b|边缘"; Unit = "C" } }
+        "edge_c" { @{ Pattern = "\bedge\b|^gpu temperature$|边缘"; Unit = "C" } }
         "gpu_c" { @{ Pattern = "gpu (core|die|temperature|junction)|gpu 温度"; Unit = "C" } }
         "cpu_c" { @{ Pattern = "cpu (package|tctl|tdie|die|core max)|cpu 封装"; Unit = "C" } }
         "cpu_power_w" { @{ Pattern = "cpu package power|package power|cpu (ppt|package) power|封装功耗"; Unit = "W" } }
@@ -355,7 +397,8 @@ function Get-HwInfoThermalField {
         if ($label -notmatch $spec.Pattern) { continue }
         $unit = [string]$reading.Unit
         if ($spec.Unit -eq "C") {
-            if ($unit -notmatch 'C|°') { continue }
+            # HWiNFO 在中文系统上写的是 ℃（U+2103），既不是 °C 也不是 C，三种都要认。
+            if ($unit -notmatch 'C|℃|°') { continue }
         } else {
             if ($unit -notmatch '^W') { continue }
         }
@@ -479,7 +522,7 @@ function Get-GpuThermalSample {
         # A power-only source is still useful in the extra columns, so only the primary reading is
         # required to be a temperature.
         foreach ($field in @($result.Fields.Keys)) {
-            if (([string]$result.Fields[$field].Unit) -match 'C|°') { $primary = $result.Fields[$field]; break }
+            if (([string]$result.Fields[$field].Unit) -match 'C|℃|°') { $primary = $result.Fields[$field]; break }
         }
     }
     if ($null -eq $primary) {
@@ -699,6 +742,9 @@ if ($thermalStats.Count -gt 0) {
 Write-Host ""
 Write-Host "CSV：$csvPath"
 Write-Host "汇总：$summaryPath"
+
+
+
 
 
 
