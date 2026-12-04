@@ -60,6 +60,19 @@ param(
     # Interlaced video policy. auto applies bwdif to streams whose field_order declares interlacing;
     # skip retains the previous protective behaviour. Unknown field order is warned and passed through.
     [ValidateSet("auto","skip")][string]$InterlacePolicy = "auto",
+    # When field_order says nothing (common in TS/AVI and some MKV), idet samples a few windows and
+    # decides. Windows of this many seconds at 10%/50%/90% of the file; 0 disables the probe and the
+    # historical "assume progressive and warn" behaviour applies. Only runs for undeclared sources.
+    [ValidateRange(0,10)][int]$InterlaceProbeSeconds = 2,
+    # Hardware decode via Direct3D11VA. Off by default on purpose: measured on the reference box
+    # (i5-13400F + RX 6650 XT) it is SLOWER than software decode for 1080p H.264 (9.5x vs 13.3x) and
+    # 4K HEVC 10-bit (7.3x vs 9.9x) because of surface copy/sync overhead. Kept as an opt-in for
+    # machines where the CPU is busy with the encoder or the source is 4K on a weaker CPU.
+    [ValidateSet("off","d3d11va")][string]$HardwareDecode = "off",
+    # GPU scaling: only effective with -HardwareDecode d3d11va on the AMF path (vpp_amf). x265 keeps
+    # scaling on the CPU because scale_d3d11 output cannot be consumed by libx265 and its 10-bit mode
+    # fails on this driver.
+    [switch]$HardwareScale,
     # Before a real encode, encode a short sample with the selected settings to estimate runtime
     # and projected size. 0 disables sampling. Estimates are advisory and corrected by live progress.
     [ValidateRange(0,60)][int]$EstimateSampleSeconds = 8,
@@ -146,6 +159,14 @@ $script:ProbeTimeoutSeconds = $ProbeTimeoutSeconds
 if ($CRF -le 0) { $CRF = [int]$script:Profiles[$Profile].CRF }
 if ($MaxShortEdge -gt 0 -and $MaxHeight -gt 0) {
     throw "MaxShortEdge 与 MaxHeight 不能同时指定：前者按短边限制（横屏与竖屏像素预算一致），后者按高度限制（保留旧行为）。请只保留一个。"
+}
+# GPU scaling is pointless without a GPU decode path and a hardware encoder that can take its
+# surfaces; fail at startup instead of silently scaling on the CPU and calling it "hardware".
+if ($HardwareScale -and $HardwareDecode -ne "d3d11va") {
+    throw "HardwareScale 需要同时指定 -HardwareDecode d3d11va：GPU 缩放（vpp_amf）只在 D3D11VA 解码 + AMF 编码这条全 GPU 路径上成立。"
+}
+if ($HardwareScale -and $Encoder -eq "x265") {
+    throw "HardwareScale 不支持 -Encoder x265：scale_d3d11 的输出无法被 libx265 消费，且该滤镜的 10-bit 模式在本机驱动上不工作。"
 }
 # The watchdog measures silence between progress lines; FFmpeg emits one block per
 # -stats_period. A threshold below a few refresh periods would kill healthy encodes.
@@ -803,6 +824,94 @@ function Invoke-FfmpegSampleEstimate {
 }
 
 
+function Get-InterlaceVerdict {
+    # Pure decision over idet's four counters. Thresholds are deliberately blunt: idet counts frames,
+    # and a file that is 4% "interlaced" is progressive footage with moving titles, not interlaced
+    # video. 20% of frames showing combing, with at least 20 frames of evidence, is the bar for
+    # spending bwdif (which costs sharpness on genuinely progressive motion).
+    [CmdletBinding()]
+    param([int]$Tff = 0, [int]$Bff = 0, [int]$Progressive = 0, [int]$Undetermined = 0)
+    $total = $Tff + $Bff + $Progressive + $Undetermined
+    if ($total -lt 20) {
+        return [pscustomobject]@{ Verdict = "insufficient"; Interlaced = $false; FieldOrder = ""; Ratio = 0.0; Total = $total }
+    }
+    $interlacedFrames = $Tff + $Bff
+    $ratio = [math]::Round($interlacedFrames / [double]$total, 4)
+    if ($ratio -lt 0.2) {
+        return [pscustomobject]@{ Verdict = "progressive"; Interlaced = $false; FieldOrder = ""; Ratio = $ratio; Total = $total }
+    }
+    # Mixed telecine and bad captures land here; bwdif with parity=auto copes with both, so the field
+    # order is informational for the log rather than an input to the filter.
+    $fieldOrder = if ($Tff -gt ($Bff * 2)) { "tt" } elseif ($Bff -gt ($Tff * 2)) { "bb" } else { "tb" }
+    return [pscustomobject]@{ Verdict = "interlaced"; Interlaced = $true; FieldOrder = $fieldOrder; Ratio = $ratio; Total = $total }
+}
+
+
+function Get-InterlaceProbeOffsets {
+    # Pure helper: same 10%/50%/90% spread as the size probe, but the window is short (2 s) and the
+    # last window is pulled back so it never runs past the end of the file.
+    [CmdletBinding()]
+    param([double]$DurationSeconds, [double]$WindowSeconds)
+    if ($DurationSeconds -le 0 -or $WindowSeconds -le 0) { return @() }
+    $window = [math]::Min($WindowSeconds, $DurationSeconds)
+    $offsets = New-Object System.Collections.Generic.List[double]
+    foreach ($percent in @(0.1, 0.5, 0.9)) {
+        $center = $DurationSeconds * $percent
+        $offset = [math]::Max(0.0, [math]::Min($center - ($window / 2.0), $DurationSeconds - $window))
+        $offsets.Add([math]::Round($offset, 3))
+    }
+    return @($offsets.ToArray())
+}
+
+
+function Get-InterlaceReading {
+    # IO half of the probe: run idet over one window and read its summary counters. Errors return
+    # $null and the caller falls back to "assume progressive", which is the historical behaviour —
+    # a failed probe must never fail the file.
+    [CmdletBinding()]
+    param([string]$Path, [double]$OffsetSeconds, [double]$WindowSeconds, [string]$LogPath)
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $probeArgs = @(
+        "-hide_banner","-nostdin","-y",
+        "-ss", $OffsetSeconds.ToString("0.###", $culture),
+        "-t", $WindowSeconds.ToString("0.###", $culture),
+        "-i", $Path,
+        "-an","-sn","-dn",
+        "-vf","idet",
+        "-f","null","-"
+    )
+    try {
+        $result = Invoke-LoggedNative -FilePath $script:FFmpeg -Arguments $probeArgs -LogPath $LogPath -TimeoutSeconds $ProbeTimeoutSeconds
+    } catch {
+        Write-SwallowedException "interlace-probe" $_.Exception.Message
+        return $null
+    }
+    if ($result.ExitCode -ne 0) { return $null }
+    # Parse this run's stderr rather than the shared log file: the log is appended to per window, and
+    # a regex over the whole file would happily return the first window's counters three times.
+    $text = [string]$result.Error
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    # ffmpeg can print the summary more than once (an input seek re-initialises the filtergraph, so the
+    # first instance reports zeros and the last one carries the real counters), so take the match with
+    # the largest frame total instead of the first hit.
+    $summaryMatches = [regex]::Matches($text, 'Multi frame detection:\s*TFF:\s*(\d+)\s*BFF:\s*(\d+)\s*Progressive:\s*(\d+)\s*Undetermined:\s*(\d+)')
+    if ($summaryMatches.Count -eq 0) { return $null }
+    $best = $null
+    $bestTotal = -1
+    foreach ($candidate in $summaryMatches) {
+        $total = [int]$candidate.Groups[1].Value + [int]$candidate.Groups[2].Value + [int]$candidate.Groups[3].Value + [int]$candidate.Groups[4].Value
+        if ($total -gt $bestTotal) { $best = $candidate; $bestTotal = $total }
+    }
+    return [pscustomobject]@{
+        Tff = [int]$best.Groups[1].Value
+        Bff = [int]$best.Groups[2].Value
+        Progressive = [int]$best.Groups[3].Value
+        Undetermined = [int]$best.Groups[4].Value
+    }
+}
+
+
+
 
 function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$LogPath, [int]$TimeoutSeconds = 0) {
     # PowerShell's native stderr redirection (2>>) resolves the target as a wildcard path,
@@ -883,6 +992,85 @@ function Get-ObjectField($Object, [string]$Name, $Default = $null) {
     $property = $Object.PSObject.Properties[$Name]
     if ($null -ne $property) { return $property.Value }
     return $Default
+}
+
+
+function ConvertTo-X265DisplayCoordinate([string]$Value, [int]$Scale = 10000) {
+    # ffprobe reports mastering-display geometry as "num/den" rationals (0..1 chromaticity, cd/m2
+    # luminance); x265's -x265-params master-display wants plain integers in 1/10000 units.
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
+    $parts = $Value.Split('/')
+    try {
+        $number = [double]::Parse($parts[0].Trim(), [Globalization.CultureInfo]::InvariantCulture)
+        if ($parts.Count -gt 1) {
+            $denominator = [double]::Parse($parts[1].Trim(), [Globalization.CultureInfo]::InvariantCulture)
+            if ($denominator -eq 0) { return $null }
+            $number = $number / $denominator
+        }
+    } catch {
+        return $null
+    }
+    return [int][math]::Round($number * $Scale)
+}
+
+
+function Get-HdrSideDataSummary($SideDataList) {
+    # Pure formatter: turns ffprobe frame side_data entries into the two strings x265 needs.
+    # Kept separate from the ffprobe call so the string arithmetic can be tested without media.
+    $summary = [pscustomobject]@{ HasMastering = $false; HasContentLight = $false; HasDolbyVision = $false; MasterDisplay = ""; MaxCll = "" }
+    foreach ($entry in @($SideDataList)) {
+        $type = [string](Get-ObjectField $entry "side_data_type" "")
+        if ($type -match "(?i)^Mastering display metadata") {
+            $greenX = ConvertTo-X265DisplayCoordinate ([string](Get-ObjectField $entry "green_x" "")) 50000
+            $greenY = ConvertTo-X265DisplayCoordinate ([string](Get-ObjectField $entry "green_y" "")) 50000
+            $blueX = ConvertTo-X265DisplayCoordinate ([string](Get-ObjectField $entry "blue_x" "")) 50000
+            $blueY = ConvertTo-X265DisplayCoordinate ([string](Get-ObjectField $entry "blue_y" "")) 50000
+            $redX = ConvertTo-X265DisplayCoordinate ([string](Get-ObjectField $entry "red_x" "")) 50000
+            $redY = ConvertTo-X265DisplayCoordinate ([string](Get-ObjectField $entry "red_y" "")) 50000
+            $whiteX = ConvertTo-X265DisplayCoordinate ([string](Get-ObjectField $entry "white_point_x" "")) 50000
+            $whiteY = ConvertTo-X265DisplayCoordinate ([string](Get-ObjectField $entry "white_point_y" "")) 50000
+            $maxLum = ConvertTo-X265DisplayCoordinate ([string](Get-ObjectField $entry "max_luminance" "")) 10000
+            $minLum = ConvertTo-X265DisplayCoordinate ([string](Get-ObjectField $entry "min_luminance" "")) 10000
+            if (@($greenX,$greenY,$blueX,$blueY,$redX,$redY,$whiteX,$whiteY,$maxLum,$minLum) -notcontains $null) {
+                $summary.HasMastering = $true
+                $summary.MasterDisplay = "G($greenX,$greenY)B($blueX,$blueY)R($redX,$redY)WP($whiteX,$whiteY)L($maxLum,$minLum)"
+            }
+        } elseif ($type -match "(?i)^Content light level metadata") {
+            $maxContent = Get-ObjectField $entry "max_content"
+            $maxAverage = Get-ObjectField $entry "max_average"
+            if ($null -ne $maxContent -and $null -ne $maxAverage) {
+                $summary.HasContentLight = $true
+                $summary.MaxCll = "$([int]$maxContent),$([int]$maxAverage)"
+            }
+        } elseif ($type -match "(?i)DOVI|Dolby Vision") {
+            $summary.HasDolbyVision = $true
+        }
+    }
+    return $summary
+}
+
+
+function Get-HdrSideData([string]$Path) {
+    # HDR10 mastering/CLL live in the HEVC SEI, and ffprobe only surfaces them on *frames*
+    # (stream-level side_data_list is empty for HEVC-in-MP4), so one frame has to be decoded.
+    # Only called for files already classified as HDR10 candidates; failure returns $null and the
+    # caller keeps the tags but skips master-display/max-cll instead of failing the file.
+    $probeArgs = @("-v","error","-select_streams","v:0","-show_frames","-read_intervals","%+#1","-show_entries","frame=side_data_list","-of","json",$Path)
+    try {
+        $result = Invoke-LoggedNative $script:FFprobe $probeArgs $script:LogFile -TimeoutSeconds $script:ProbeTimeoutSeconds
+    } catch {
+        Write-SwallowedException "hdr-side-data" $_.Exception.Message
+        return $null
+    }
+    if ($result.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($result.Output)) { return $null }
+    try {
+        $parsed = $result.Output | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+    $frames = @(Get-ObjectField $parsed "frames" @())
+    if ($frames.Count -eq 0) { return $null }
+    return Get-HdrSideDataSummary (Get-ObjectField $frames[0] "side_data_list" @())
 }
 
 
@@ -1293,6 +1481,12 @@ function New-FfmpegArgs {
         [bool]$AmfVbaq = $false,
         [bool]$AmfPreAnalysis = $false,
         [string]$DeinterlaceFilter = "",
+        [int]$ScaleWidth = 0,
+        [int]$ScaleHeight = 0,
+        [string]$HdrMasterDisplay = "",
+        [string]$HdrMaxCll = "",
+        [string]$HardwareDecode = "off",
+        [bool]$HardwareScale = $false,
         [string]$Primaries,
         [string]$Transfer,
         [string]$ColorSpace,
@@ -1311,6 +1505,14 @@ function New-FfmpegArgs {
         # load on 4K HEVC sources: the encoder was bounded, the decode/scale path was not.
         if ($FilterThreads -gt 0) { $ffArgs.Add("-filter_threads"); $ffArgs.Add([string]$FilterThreads) }
         if ($DecoderThreads -gt 0) { $ffArgs.Add("-threads"); $ffArgs.Add([string]$DecoderThreads) }
+        # -hwaccel is an input option: it must sit before -i. D3D11VA frames stay on the GPU only when
+        # the encoder can take them (hevc_amf can). For x265 the frames are downloaded automatically,
+        # which is why this path is opt-in: measurements on the reference box show it is slower than
+        # software decode for both 1080p H.264 and 4K HEVC 10-bit (see docs/Performance-Estimates.md).
+        if ($HardwareDecode -eq "d3d11va") {
+            $ffArgs.Add("-hwaccel"); $ffArgs.Add("d3d11va")
+            if ($Encoder -eq "amf-hevc") { $ffArgs.Add("-hwaccel_output_format"); $ffArgs.Add("d3d11") }
+        }
         foreach ($a in @("-i",$File.FullName,"-map","0:$(Get-ObjectField $v "index" 0)")) { $ffArgs.Add([string]$a) }
 
 
@@ -1344,7 +1546,15 @@ function New-FfmpegArgs {
 
         $videoFilters = New-Object System.Collections.Generic.List[string]
         if (-not [string]::IsNullOrWhiteSpace($DeinterlaceFilter)) { $videoFilters.Add($DeinterlaceFilter) }
-        if ($needScale) { $videoFilters.Add($scaleFilter) }
+        # GPU scaling only survives end-to-end on the AMF path: vpp_amf emits AMF surfaces that
+        # hevc_amf consumes directly. scale_d3d11 output is rejected by hevc_amf and its 10-bit (p010)
+        # mode fails on this driver, so x265 always scales on the CPU after a download.
+        $gpuScale = $HardwareScale -and $HardwareDecode -eq "d3d11va" -and $Encoder -eq "amf-hevc" -and $ScaleWidth -gt 0 -and $ScaleHeight -gt 0
+        if ($needScale) {
+            # ${...} braces are mandatory here: "$ScaleWidth:h" would be parsed as a scope qualifier
+            # and silently expand to an empty width ("vpp_amf=w==720").
+            if ($gpuScale) { $videoFilters.Add(("vpp_amf=w={0}:h={1}" -f $ScaleWidth, $ScaleHeight)) } else { $videoFilters.Add($scaleFilter) }
+        }
         if ($videoFilters.Count -gt 0) {
             $ffArgs.Add("-vf"); $ffArgs.Add([string]::Join(",", [string[]]$videoFilters.ToArray()))
         }
@@ -1366,6 +1576,13 @@ function New-FfmpegArgs {
                 $x265Params += ":transfer=$transfer"
             }
             if ($colorSpace -in $allowedMatrices) { $x265Params += ":colormatrix=$colorSpace" }
+            # HDR10 pass-through: libx265 re-emits the mastering-display / MaxCLL SEI from these values,
+            # and repeat-headers keeps the SEI attached to every keyframe so streamed copies keep it.
+            if ($HdrMasterDisplay -or $HdrMaxCll) {
+                if ($HdrMasterDisplay) { $x265Params += ":master-display=$HdrMasterDisplay" }
+                if ($HdrMaxCll) { $x265Params += ":max-cll=$HdrMaxCll" }
+                $x265Params += ":hdr10=1:repeat-headers=1"
+            }
             foreach ($a in @("-c:v","libx265","-preset",$Preset,"-crf",[string]$CRF,"-pix_fmt",$outputPixelFormat,"-profile:v",$outputProfile,"-tag:v","hvc1","-x265-params",$x265Params)) { $ffArgs.Add([string]$a) }
         } else {
             # AMF rate control. cqp is the historical fallback: its QP values are not numerically
@@ -1381,7 +1598,17 @@ function New-FfmpegArgs {
             }
             if ($AmfVbaq) { $amfArgs += @("-vbaq","1") }
             if ($AmfPreAnalysis) { $amfArgs += @("-preanalysis","1") }
-            $amfArgs += @("-pix_fmt","nv12","-profile:v","main","-tag:v","hvc1")
+            if ($HardwareDecode -eq "d3d11va" -and $gpuScale) {
+                # vpp_amf already hands AMF surfaces to the encoder; an explicit -pix_fmt makes the
+                # wrapper negotiate a software format and fails with "Invalid argument".
+                $amfArgs += @("-profile:v","main","-tag:v","hvc1")
+            } elseif ($HardwareDecode -eq "d3d11va") {
+                # Zero-copy: hevc_amf consumes d3d11 surfaces directly. Asking for nv12 here forces a
+                # download and the encoder rejects the mismatched hw_frames_ctx.
+                $amfArgs += @("-pix_fmt","d3d11","-profile:v","main","-tag:v","hvc1")
+            } else {
+                $amfArgs += @("-pix_fmt","nv12","-profile:v","main","-tag:v","hvc1")
+            }
             foreach ($a in $amfArgs) { $ffArgs.Add([string]$a) }
         }
         $sourceColorRange = [string](Get-ObjectField $v "color_range" "")
@@ -2017,13 +2244,45 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         # BT.2020 primaries alone do not prove HDR: BT.2020 SDR is valid. Detect HDR from transfer function or HDR side data.
         $hasHdrTransfer = $transfer -in @("smpte2084","arib-std-b67")
         $hasHdrSideData = $sideDataText -match "(?i)mastering display metadata|content light level metadata|dovi configuration"
-        $looksHDR = $hasHdrTransfer -or $hasHdrSideData -or $isDolbyVision
+        # HDR10 (PQ + BT.2020 + 10-bit 4:2:0) can be passed through: the same VUI tags travel to x265 and
+        # the mastering/CLL SEI is re-emitted from the source values. Everything else still skips, because
+        # Dolby Vision needs RPU pass-through and HLG has not been measured on this kit.
+        $hdr10PixelFormats = @("yuv420p10le","yuv420p10be","p010le","p010be")
+        $hdrFormat = ""
+        if ($isDolbyVision) { $hdrFormat = "dolby-vision" }
+        elseif ($transfer -eq "smpte2084") { $hdrFormat = "hdr10" }
+        elseif ($transfer -eq "arib-std-b67") { $hdrFormat = "hlg" }
+        elseif ($hasHdrSideData) { $hdrFormat = "hdr-side-data-only" }
+        $hdr10PassThrough = ($hdrFormat -eq "hdr10") -and ($primaries -eq "bt2020") -and ($pixelFormat -in $hdr10PixelFormats)
+        $looksHDR = $hdrFormat -ne ""
         $knownSdrTransfers = @("bt709","bt470m","bt470bg","smpte170m","smpte240m","gamma22","gamma28","linear","iec61966-2-1","iec61966-2-4","bt1361e","bt2020-10","bt2020-12")
         $ambiguousBt2020 = ($primaries -eq "bt2020") -and (-not $looksHDR) -and ($transfer -notin $knownSdrTransfers)
-        if ($looksHDR) {
-            $skipReason = "HDR_OR_DOLBY_VISION: pix_fmt=$pixelFormat transfer=$transfer primaries=$primaries colorspace=$colorSpace codecTag=$codecTag"
+        $hdrMasterDisplay = ""
+        $hdrMaxCll = ""
+        if ($hdr10PassThrough) {
+            $hdrSideData = Get-HdrSideData $File.FullName
+            if ($null -ne $hdrSideData) {
+                if ($hdrSideData.HasDolbyVision -and -not $isDolbyVision) { $isDolbyVision = $true }
+                $hdrMasterDisplay = [string]$hdrSideData.MasterDisplay
+                $hdrMaxCll = [string]$hdrSideData.MaxCll
+            }
+            if (-not $isDolbyVision) {
+                $hdrDetail = @("pix_fmt=$pixelFormat","transfer=$transfer")
+                if ($hdrMasterDisplay) { $hdrDetail += "master-display=$hdrMasterDisplay" } else { $hdrDetail += "master-display=缺失" }
+                if ($hdrMaxCll) { $hdrDetail += "max-cll=$hdrMaxCll" } else { $hdrDetail += "max-cll=缺失" }
+                Write-Log ("HDR10 直通（x265 Main10，PQ + BT.2020 + 10-bit）：重写 VUI 与 mastering/CLL SEI，不做色调映射：{0} | {1}" -f $File.FullName, ($hdrDetail -join " ")) "INFO" "hdr10-passthrough" @{ source=$File.FullName; resolutionClass=$resolutionClass; pixelFormat=$pixelFormat; transfer=$transfer; primaries=$primaries; colorSpace=$colorSpace; masterDisplay=$hdrMasterDisplay; maxCll=$hdrMaxCll; hasMastering=[bool]($hdrMasterDisplay -ne ""); hasContentLight=[bool]($hdrMaxCll -ne "") } -Key -Tone decision
+            }
+        }
+        if ($looksHDR -and -not ($hdr10PassThrough -and -not $isDolbyVision)) {
+            $hdrWhy = switch ($hdrFormat) {
+                "dolby-vision" { "DOLBY_VISION_RPU_PASSTHROUGH_UNSUPPORTED" }
+                "hlg" { "HLG_PASSTHROUGH_NOT_ENABLED" }
+                "hdr10" { "HDR10_NOT_10BIT_420_OR_NOT_BT2020" }
+                default { "HDR_SIDE_DATA_WITHOUT_PQ_TRANSFER" }
+            }
+            $skipReason = "HDR_OR_DOLBY_VISION: ${hdrWhy}: pix_fmt=$pixelFormat transfer=$transfer primaries=$primaries colorspace=$colorSpace codecTag=$codecTag"
             $status = "SKIPPED_HDR"
-            Write-Log "保护性跳过 HDR/Dolby Vision：$($File.FullName) | $skipReason" "WARN" "file-skip-hdr" @{ source=$File.FullName; resolutionClass=$resolutionClass; pixelFormat=$pixelFormat; transfer=$transfer; primaries=$primaries; colorSpace=$colorSpace }
+            Write-Log "保护性跳过 $hdrFormat 素材（$hdrWhy）：$($File.FullName) | $skipReason" "WARN" "file-skip-hdr" @{ source=$File.FullName; resolutionClass=$resolutionClass; pixelFormat=$pixelFormat; transfer=$transfer; primaries=$primaries; colorSpace=$colorSpace; hdrFormat=$hdrFormat; hdrSkipReason=$hdrWhy }
             return
         }
         if ($ambiguousBt2020) {
@@ -2068,22 +2327,51 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         }
         $fieldOrder = [string](Get-ObjectField $v "field_order" "unknown")
         $deinterlaceFilter = ""
+        $interlaceSource = "declared"
+        $unknownFieldOrder = [string]::IsNullOrWhiteSpace($fieldOrder) -or $fieldOrder -eq "unknown"
+        if ($unknownFieldOrder -and $InterlaceProbeSeconds -gt 0 -and $duration -gt 0) {
+            # A container that never declares field order used to mean "assume progressive and hope".
+            # idet can tell combed frames apart from progressive ones in two seconds of decoding, so
+            # probe three positions instead of trusting silence.
+            $probeLog = $fileLogPath + ".idet.log"
+            $probeWindow = [math]::Min([double]$InterlaceProbeSeconds, [math]::Max(1.0, $duration / 10.0))
+            $sumTff = 0; $sumBff = 0; $sumProgressive = 0; $sumUndetermined = 0; $readings = 0
+            foreach ($offset in (Get-InterlaceProbeOffsets -DurationSeconds $duration -WindowSeconds $probeWindow)) {
+                $reading = Get-InterlaceReading -Path $File.FullName -OffsetSeconds $offset -WindowSeconds $probeWindow -LogPath $probeLog
+                if ($null -ne $reading) {
+                    $sumTff += $reading.Tff; $sumBff += $reading.Bff
+                    $sumProgressive += $reading.Progressive; $sumUndetermined += $reading.Undetermined
+                    $readings++
+                }
+            }
+            if ($readings -gt 0) {
+                $interlaceVerdict = Get-InterlaceVerdict -Tff $sumTff -Bff $sumBff -Progressive $sumProgressive -Undetermined $sumUndetermined
+                if ($interlaceVerdict.Interlaced) {
+                    $fieldOrder = $interlaceVerdict.FieldOrder
+                    $interlaceSource = "idet"
+                    Write-Log ("源未声明 field_order，idet 在 {0} 个位置判定为{1}（TFF {2} / BFF {3} / 逐行 {4} / 未定 {5}，隔行帧占比 {6:P1}）→ 按 {7} 去隔行：{8}" -f $readings,"隔行",$sumTff,$sumBff,$sumProgressive,$sumUndetermined,$interlaceVerdict.Ratio,$fieldOrder,$File.FullName) "INFO" "interlace-probe-interlaced" @{ source=$File.FullName; readings=$readings; tff=$sumTff; bff=$sumBff; progressive=$sumProgressive; undetermined=$sumUndetermined; ratio=$interlaceVerdict.Ratio; fieldOrder=$fieldOrder } -Key -Tone decision
+                } else {
+                    $interlaceSource = "idet-progressive"
+                    Write-Log ("源未声明 field_order，idet 在 {0} 个位置判定为{1}（TFF {2} / BFF {3} / 逐行 {4} / 未定 {5}，隔行帧占比 {6:P1}），按逐行处理：{7}" -f $readings,$(if ($interlaceVerdict.Verdict -eq "insufficient") { "证据不足" } else { "逐行" }),$sumTff,$sumBff,$sumProgressive,$sumUndetermined,$interlaceVerdict.Ratio,$File.FullName) "INFO" "interlace-probe-progressive" @{ source=$File.FullName; readings=$readings; tff=$sumTff; bff=$sumBff; progressive=$sumProgressive; undetermined=$sumUndetermined; ratio=$interlaceVerdict.Ratio; verdict=$interlaceVerdict.Verdict } -Key -Tone note
+                }
+            } else {
+                Write-Log "源未声明 field_order，idet 探测未取到读数（日志：$probeLog），按逐行处理：$($File.FullName)" "WARN" "interlace-probe-failed" @{ source=$File.FullName; log=$probeLog }
+            }
+        }
         if ($fieldOrder -in @("tt","bb","tb","bt")) {
             if ($InterlacePolicy -eq "skip") {
-                $skipReason = "INTERLACED_SOURCE: field_order=$fieldOrder"
+                $skipReason = "INTERLACED_SOURCE: field_order=$fieldOrder source=$interlaceSource"
                 $status = "SKIPPED_INTERLACED"
-                Write-Log "按 InterlacePolicy=skip 保护性跳过隔行视频：$($File.FullName) | $skipReason" "WARN" "file-skip-interlaced" @{ source=$File.FullName; resolutionClass=$resolutionClass; fieldOrder=$fieldOrder; pixelFormat=$pixelFormat; policy=$InterlacePolicy } -Key -Tone warn
+                Write-Log "按 InterlacePolicy=skip 保护性跳过隔行视频：$($File.FullName) | $skipReason" "WARN" "file-skip-interlaced" @{ source=$File.FullName; resolutionClass=$resolutionClass; fieldOrder=$fieldOrder; pixelFormat=$pixelFormat; policy=$InterlacePolicy; detectedBy=$interlaceSource } -Key -Tone warn
                 return
             }
             # bwdif uses the declared field order automatically. send_frame preserves nominal FPS;
             # send_field would double frames and materially increase encode time/output size.
             $deinterlaceFilter = "bwdif=mode=send_frame:parity=auto:deint=all"
-            Write-Log "检测到隔行场序 $fieldOrder，启用 bwdif 去隔行（send_frame，保持名义帧率）：$($File.FullName)" "INFO" "interlace-deinterlace-enabled" @{ source=$File.FullName; fieldOrder=$fieldOrder; filter=$deinterlaceFilter; policy=$InterlacePolicy } -Key -Tone decision
-        }
-        if ([string]::IsNullOrWhiteSpace($fieldOrder) -or $fieldOrder -eq "unknown") {
-            # Containers/codecs that do not declare field order (common in some TS/AVI/MKV files)
-            # are treated as progressive. Keep it visible instead of silently assuming.
-            Write-Log "源未声明 field_order（$fieldOrder），按逐行处理；若画面有梳状条纹，请先人工去隔行再压制：$($File.FullName)" "WARN" "file-field-order-unknown" @{ source=$File.FullName; fieldOrder=$fieldOrder; codec=$sourceCodec }
+            Write-Log "检测到隔行场序 $fieldOrder（来源 $interlaceSource），启用 bwdif 去隔行（send_frame，保持名义帧率）：$($File.FullName)" "INFO" "interlace-deinterlace-enabled" @{ source=$File.FullName; fieldOrder=$fieldOrder; filter=$deinterlaceFilter; policy=$InterlacePolicy; detectedBy=$interlaceSource } -Key -Tone decision
+        } elseif ($unknownFieldOrder -and $InterlaceProbeSeconds -le 0) {
+            # Probe disabled: keep the historical "assume progressive and say so" behaviour.
+            Write-Log "源未声明 field_order（$fieldOrder），按逐行处理（idet 探测已关闭）；若画面有梳状条纹，请先人工去隔行再压制：$($File.FullName)" "WARN" "file-field-order-unknown" @{ source=$File.FullName; fieldOrder=$fieldOrder; codec=$sourceCodec } -Key -Tone warn
         }
         if ($width -le 0 -or $height -le 0 -or $duration -le 0) { throw "源视频参数不完整" }
         $outputWidth = $displayWidth
@@ -2159,9 +2447,32 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
 
 
+        # Per-file hardware-decode decision. D3D11VA is only safe when nothing in the chain needs
+        # software frames (bwdif) and the decoder itself supports the codec; otherwise fall back to
+        # software decode for this file instead of failing the encode.
+        $fileHardwareDecode = $HardwareDecode
+        $fileHardwareScale = [bool]$HardwareScale
+        if ($fileHardwareDecode -eq "d3d11va") {
+            $hwDecodable = @("h264","hevc","av1","vp9")
+            if ($sourceCodec -notin $hwDecodable) {
+                Write-Log "源编码 $sourceCodec 不在 D3D11VA 硬解白名单（h264/hevc/av1/vp9），本文件退回软件解码：$($File.FullName)" "WARN" "hardware-decode-fallback" @{ source=$File.FullName; codec=$sourceCodec; reason="codec-not-supported" }
+                $fileHardwareDecode = "off"; $fileHardwareScale = $false
+            } elseif (-not [string]::IsNullOrWhiteSpace($deinterlaceFilter)) {
+                Write-Log "本文件需要 bwdif 去隔行（纯软件滤镜，不接受 d3d11 表面），退回软件解码：$($File.FullName)" "WARN" "hardware-decode-fallback" @{ source=$File.FullName; codec=$sourceCodec; reason="deinterlace-requires-software-frames" }
+                $fileHardwareDecode = "off"; $fileHardwareScale = $false
+            }
+        }
+        if ($fileHardwareScale -and ($fileHardwareDecode -ne "d3d11va" -or $actualEncoder -ne "amf-hevc" -or -not $needScale)) {
+            $fileHardwareScale = $false
+        }
+        if ($fileHardwareDecode -eq "d3d11va") {
+            Write-Log ("硬件解码：d3d11va{0} | {1} | 解码器切换到 GPU（实测本机型比软解慢，此路径为手动选择）" -f $(if ($fileHardwareScale) { " + GPU 缩放（vpp_amf ${outputWidth}x${outputHeight}）" } else { "（零拷贝 d3d11 表面）" }), $File.FullName) "INFO" "hardware-decode-enabled" @{ source=$File.FullName; hardwareDecode=$fileHardwareDecode; hardwareScale=[bool]$fileHardwareScale; encoder=$actualEncoder; outputWidth=$outputWidth; outputHeight=$outputHeight } -Key -Tone decision
+        }
+
+
         $makeFfmpegPlan = {
             param([string]$EncoderName)
-            New-FfmpegArgs -File $File -VideoStream $v -AudioStreams $audioStreams -SubStreams $subStreams -NeedScale $needScale -ScaleFilter $(if ($needScale) { $scaleFilter } else { "" }) -Encoder $EncoderName -Profile $Profile -Preset $Preset -CRF $CRF -OutputPixelFormat $outputPixelFormat -OutputProfile $outputProfile -X265Pools $X265Pools -X265FrameThreads $X265FrameThreads -DecoderThreads $DecoderThreads -FilterThreads $FilterThreads -AmfRateControl $AmfRateControl -AmfQuality $AmfQuality -AmfQpI $AmfQpI -AmfQpP $AmfQpP -AmfVbaq ([bool]$AmfVbaq) -AmfPreAnalysis ([bool]$AmfPreAnalysis) -DeinterlaceFilter $deinterlaceFilter -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -PixelFormat $pixelFormat -ProgressRefreshSeconds $ProgressRefreshSeconds -Temp $temp
+            New-FfmpegArgs -File $File -VideoStream $v -AudioStreams $audioStreams -SubStreams $subStreams -NeedScale $needScale -ScaleFilter $(if ($needScale) { $scaleFilter } else { "" }) -ScaleWidth $outputWidth -ScaleHeight $outputHeight -Encoder $EncoderName -Profile $Profile -Preset $Preset -CRF $CRF -OutputPixelFormat $outputPixelFormat -OutputProfile $outputProfile -X265Pools $X265Pools -X265FrameThreads $X265FrameThreads -DecoderThreads $DecoderThreads -FilterThreads $FilterThreads -AmfRateControl $AmfRateControl -AmfQuality $AmfQuality -AmfQpI $AmfQpI -AmfQpP $AmfQpP -AmfVbaq ([bool]$AmfVbaq) -AmfPreAnalysis ([bool]$AmfPreAnalysis) -DeinterlaceFilter $deinterlaceFilter -HdrMasterDisplay $hdrMasterDisplay -HdrMaxCll $hdrMaxCll -HardwareDecode $fileHardwareDecode -HardwareScale ([bool]$fileHardwareScale) -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -PixelFormat $pixelFormat -ProgressRefreshSeconds $ProgressRefreshSeconds -Temp $temp
         }
         $ffPlan = & $makeFfmpegPlan $actualEncoder
         $ffArgs = $ffPlan.Arguments
@@ -2539,7 +2850,7 @@ Write-Log "保护策略：$guardText" "INFO" "batch-start-guard" @{ minGainPerce
 if ($Plan -and $script:SourceOutputMode) {
     Write-Log "计划模式不写入源目录：计划报表与日志位于 $logDir" "INFO" "plan-log-location" @{ logDir=$logDir; inputRoot=$script:InputRoot } -Key -Tone note
 }
-Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | OutputMode=$OutputMode | Profile=$Profile | Encoder=$Encoder | 速率控制=$(if ($Encoder -eq "auto") { "AUTO(8-bit SDR AMF / 10-bit x265)" } elseif ($Encoder -eq "amf-hevc") { "AMF $AmfRateControl" } else { "x265 CRF" }) | AMF速率控制=$(if ($Encoder -ne "x265") { "$AmfRateControl quality=$AmfQuality qp=$AmfQpI/$AmfQpP vbaq=$([int][bool]$AmfVbaq) pa=$([int][bool]$AmfPreAnalysis)" } else { "不适用" }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { [string]$DecoderThreads } else { "默认(全部核)" }) 滤镜线程=$(if ($FilterThreads -gt 0) { [string]$FilterThreads } else { "默认(全部核)" }) | 隔行=$InterlacePolicy | 预估采样=${EstimateSampleSeconds}s | 温控=$(if ($ThermalMaxC -gt 0) { "阈值 $ThermalMaxC℃ / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃（$(if ($ThermalRequireSensor) { "无传感器即停" } else { "无传感器则仅告警" })）" } else { "关闭" }) | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 收益门槛=$(if ($MinGainPercent -gt 0) { "$MinGainPercent%" } else { "关闭" }) | 预估收益不足时跳过=$([bool]$SkipIfEstimatedGainBelowThreshold) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "DEBUG" "batch-start-params" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; resumeFingerprint=$ResumeFingerprint }
+Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | OutputMode=$OutputMode | Profile=$Profile | Encoder=$Encoder | 速率控制=$(if ($Encoder -eq "auto") { "AUTO(8-bit SDR AMF / 10-bit x265)" } elseif ($Encoder -eq "amf-hevc") { "AMF $AmfRateControl" } else { "x265 CRF" }) | AMF速率控制=$(if ($Encoder -ne "x265") { "$AmfRateControl quality=$AmfQuality qp=$AmfQpI/$AmfQpP vbaq=$([int][bool]$AmfVbaq) pa=$([int][bool]$AmfPreAnalysis)" } else { "不适用" }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { [string]$DecoderThreads } else { "默认(全部核)" }) 滤镜线程=$(if ($FilterThreads -gt 0) { [string]$FilterThreads } else { "默认(全部核)" }) | 隔行=$InterlacePolicy | 预估采样=${EstimateSampleSeconds}s | 温控=$(if ($ThermalMaxC -gt 0) { "阈值 $ThermalMaxC℃ / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃（$(if ($ThermalRequireSensor) { "无传感器即停" } else { "无传感器则仅告警" })）" } else { "关闭" }) | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 收益门槛=$(if ($MinGainPercent -gt 0) { "$MinGainPercent%" } else { "关闭" }) | 预估收益不足时跳过=$([bool]$SkipIfEstimatedGainBelowThreshold) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "DEBUG" "batch-start-params" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; resumeFingerprint=$ResumeFingerprint; interlaceProbeSeconds=$InterlaceProbeSeconds; hardwareDecode=$HardwareDecode; hardwareScale=[bool]$HardwareScale }
 $scanTimer = [Diagnostics.Stopwatch]::StartNew()
 $files = @(Get-VideoFiles -Path $resolvedInput -Recurse ([bool]$Recursive) -IsDirectory $inputIsDirectory | Sort-Object FullName)
 $scanTimer.Stop()
@@ -2770,3 +3081,5 @@ return [pscustomobject]@{
     events = $script:EventsFile
     output = $script:OutputRoot
 }
+
+

@@ -38,7 +38,7 @@ function Get-VideoProbe([string]$Path) {
 }
 
 try {
-    Write-Host "[1/14] 生成 720p、1080p、1440p、4K、1440x1080 SAR、full-range、SDR Main10、BT.2020 SDR/未知 transfer、HDR 保护样片……"
+    Write-Host "[1/14] 生成 720p、1080p、1440p、4K、1440x1080 SAR、full-range、SDR Main10、BT.2020 SDR/未知 transfer、HDR10 直通与 HLG 跳过样片……"
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=1280x720:rate=2","-t","2","-an","-c:v","libx264","-preset","ultrafast","-crf","35","-pix_fmt","yuv420p",(Join-Path $sourceDir "fixture-720p.mp4")) "720p"
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=1920x1080:rate=2","-t","2","-an","-c:v","libx264","-preset","ultrafast","-crf","35","-pix_fmt","yuv420p",(Join-Path $sourceDir "fixture-1080p.mp4")) "1080p"
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=2560x1440:rate=1","-t","1","-an","-c:v","libx264","-preset","ultrafast","-crf","38","-pix_fmt","yuv420p",(Join-Path $sourceDir "fixture-1440p.mp4")) "1440p"
@@ -48,7 +48,9 @@ try {
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=1280x720:rate=2,format=yuv420p10le","-t","2","-an","-c:v","libx265","-preset","ultrafast","-pix_fmt","yuv420p10le","-profile:v","main10","-x265-params","pools=2:frame-threads=1:log-level=error",(Join-Path $sourceDir "fixture-sdr-10bit.mp4")) "SDR Main10"
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=1280x720:rate=2,format=yuv420p","-t","2","-an","-c:v","libx265","-preset","ultrafast","-pix_fmt","yuv420p","-profile:v","main","-color_primaries","bt2020","-color_trc","bt709","-colorspace","bt2020nc","-x265-params","pools=2:frame-threads=1:log-level=error:colorprim=bt2020:transfer=bt709:colormatrix=bt2020nc",(Join-Path $sourceDir "fixture-bt2020-sdr.mp4")) "BT.2020 SDR tagged"
     Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=1280x720:rate=2,format=yuv420p","-t","2","-an","-c:v","libx265","-preset","ultrafast","-pix_fmt","yuv420p","-profile:v","main","-color_primaries","bt2020","-colorspace","bt2020nc","-x265-params","pools=2:frame-threads=1:log-level=error:colorprim=bt2020:colormatrix=bt2020nc",(Join-Path $sourceDir "fixture-bt2020-unknown.mp4")) "BT.2020 unknown transfer"
-    Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=1280x720:rate=2,format=yuv420p10le","-t","2","-an","-c:v","libx265","-preset","ultrafast","-pix_fmt","yuv420p10le","-profile:v","main10","-color_primaries","bt2020","-color_trc","smpte2084","-colorspace","bt2020nc","-x265-params","pools=2:frame-threads=1:log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",(Join-Path $sourceDir "fixture-hdr10.mp4")) "HDR10 tagged"
+    Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=1280x720:rate=2,format=yuv420p10le","-t","2","-an","-c:v","libx265","-preset","ultrafast","-pix_fmt","yuv420p10le","-profile:v","main10","-color_primaries","bt2020","-color_trc","smpte2084","-colorspace","bt2020nc","-x265-params","pools=2:frame-threads=1:log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400",(Join-Path $sourceDir "fixture-hdr10.mp4")) "HDR10 tagged"
+    # HLG 走的是"仍然跳过"的分支：V3.19.0 只放行 HDR10（PQ），HLG 未实测，必须保住这条保护线。
+    Invoke-FixtureFFmpeg @("-hide_banner","-y","-f","lavfi","-i","testsrc2=size=1280x720:rate=2,format=yuv420p10le","-t","2","-an","-c:v","libx265","-preset","ultrafast","-pix_fmt","yuv420p10le","-profile:v","main10","-color_primaries","bt2020","-color_trc","arib-std-b67","-colorspace","bt2020nc","-x265-params","pools=2:frame-threads=1:log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",(Join-Path $sourceDir "fixture-hlg.mp4")) "HLG tagged"
 
     Write-Host "[2/14] 执行混合分辨率批量压制（1440p/4K 最高限制 1080p）……"
     $global:FFmpegBatchExitCode = 0
@@ -59,7 +61,7 @@ try {
     $reports = Get-ChildItem -LiteralPath (Join-Path $outputDir "_logs") -Filter "report-*.csv" -File
     if (-not $reports) { throw "未生成 CSV 报告" }
     $rows = @(Import-Csv -LiteralPath $reports[0].FullName)
-    if ($rows.Count -ne 10) { throw "预期 10 条处理结果，实际 $($rows.Count) 条" }
+    if ($rows.Count -ne 11) { throw "预期 11 条处理结果，实际 $($rows.Count) 条" }
     $r720 = $rows | Where-Object { $_.Source -like "*fixture-720p.mp4" }
     $r1080 = $rows | Where-Object { $_.Source -like "*fixture-1080p.mp4" }
     $r1440 = $rows | Where-Object { $_.Source -like "*fixture-1440p.mp4" }
@@ -70,6 +72,7 @@ try {
     $rBt2020Sdr = $rows | Where-Object { $_.Source -like "*fixture-bt2020-sdr.mp4" }
     $rBt2020Unknown = $rows | Where-Object { $_.Source -like "*fixture-bt2020-unknown.mp4" }
     $rHdr = $rows | Where-Object { $_.Source -like "*fixture-hdr10.mp4" }
+    $rHlg = $rows | Where-Object { $_.Source -like "*fixture-hlg.mp4" }
     if ($r720.Status -ne "SUCCESS" -or [int]$r720.OutputWidth -ne 1280 -or [int]$r720.OutputHeight -ne 720) { throw "720p 原分辨率保留测试失败" }
     if ($r1080.Status -ne "SUCCESS" -or [int]$r1080.OutputWidth -ne 1920 -or [int]$r1080.OutputHeight -ne 1080) { throw "1080p 原分辨率保留测试失败" }
     if ($r1440.Status -ne "SUCCESS" -or [int]$r1440.OutputWidth -ne 1920 -or [int]$r1440.OutputHeight -ne 1080 -or $r1440.ResolutionClass -ne "QHD_1440P_CLASS") { throw "1440p 下采样/分类测试失败" }
@@ -79,8 +82,19 @@ try {
     if ($r10.Status -ne "SUCCESS" -or [int]$r10.BitDepth -ne 10) { throw "SDR 10-bit Main10 输入测试失败" }
     if ($rBt2020Sdr.Status -ne "SUCCESS") { throw "BT.2020 SDR 不应仅因色域标签而被误判 HDR；实际状态=$($rBt2020Sdr.Status)" }
     if ($rBt2020Unknown.Status -ne "SKIPPED_AMBIGUOUS_BT2020") { throw "BT.2020 未知 transfer 应保护性跳过；实际状态=$($rBt2020Unknown.Status)" }
-    if ($rHdr.Status -ne "SKIPPED_HDR") { throw "HDR 保护性跳过测试失败；实际状态=$($rHdr.Status)" }
-    foreach ($skippedRow in @($rBt2020Unknown,$rHdr)) {
+    # V3.19.0：HDR10（PQ + BT.2020 + 10bit）改为直通，HLG 与 Dolby Vision 仍然跳过。
+    if ($rHdr.Status -ne "SUCCESS" -or [int]$rHdr.BitDepth -ne 10) { throw "HDR10 应直通压制并保持 10-bit；实际状态=$($rHdr.Status) 位深=$($rHdr.BitDepth)" }
+    $hdrOutput = Join-Path $outputDir "fixture-hdr10.hevc.mp4"
+    if (-not (Test-Path -LiteralPath $hdrOutput)) { throw "HDR10 直通未产出文件：$hdrOutput" }
+    $hdrStream = & ffprobe -v error -select_streams v:0 -show_entries stream=color_primaries,color_transfer,pix_fmt -of json $hdrOutput | ConvertFrom-Json
+    $hdrV = @($hdrStream.streams)[0]
+    if ($hdrV.color_transfer -ne "smpte2084" -or $hdrV.color_primaries -ne "bt2020" -or $hdrV.pix_fmt -ne "yuv420p10le") { throw "HDR10 输出 VUI 应保持 PQ+BT.2020+10bit；实际 $($hdrV.color_transfer)/$($hdrV.color_primaries)/$($hdrV.pix_fmt)" }
+    $hdrFrame = & ffprobe -v error -select_streams v:0 -show_frames -read_intervals "%+#1" -show_entries frame=side_data_list -of json $hdrOutput | ConvertFrom-Json
+    $hdrSide = @((@($hdrFrame.frames)[0]).side_data_list)
+    if (@($hdrSide | Where-Object { [string]$_.side_data_type -match "Mastering display metadata" }).Count -ne 1) { throw "HDR10 输出缺少 mastering display SEI" }
+    if (@($hdrSide | Where-Object { [string]$_.side_data_type -match "Content light level metadata" }).Count -ne 1) { throw "HDR10 输出缺少 content light level SEI" }
+    if ($rHlg.Status -ne "SKIPPED_HDR") { throw "HLG 仍应保护性跳过；实际状态=$($rHlg.Status)" }
+    foreach ($skippedRow in @($rBt2020Unknown,$rHlg)) {
         if ([string]::IsNullOrWhiteSpace([string]$skippedRow.ResolutionClass)) { throw "被跳过文件的 ResolutionClass 不应为空：$($skippedRow.Source)" }
     }
     if (@($rows | Where-Object { $_.LargerThanSource -eq "True" }).Count -eq 0) { throw "测试样片应至少有一个输出大于源文件，用于验证 larger-than-source 标记" }
@@ -118,11 +132,11 @@ try {
     $reportsAfterResume = Get-ChildItem -LiteralPath (Join-Path $outputDir "_logs") -Filter "report-*.csv" -File | Sort-Object LastWriteTime -Descending
     $resumeRows = @(Import-Csv -LiteralPath $reportsAfterResume[0].FullName)
     $resumeSuccessfulSkips = @($resumeRows | Where-Object Status -eq "SKIPPED_EXISTS").Count
-    if ($resumeSuccessfulSkips -ne 8) { throw "重复运行应识别 8 个有清单且匹配的成功输出，实际 $resumeSuccessfulSkips" }
+    if ($resumeSuccessfulSkips -ne 9) { throw "重复运行应识别 9 个有清单且匹配的成功输出，实际 $resumeSuccessfulSkips" }
     $resumeSummaries = Get-ChildItem -LiteralPath (Join-Path $outputDir "_logs") -Filter "summary-*.json" -File | Sort-Object LastWriteTime -Descending
     if (-not $resumeSummaries) { throw "重复运行未生成 summary JSON；空 SUCCESS 集合可能触发汇总错误" }
     $resumeSummary = Get-Content -LiteralPath $resumeSummaries[0].FullName -Raw | ConvertFrom-Json
-    if ([int]$resumeSummary.success -ne 0 -or [int]$resumeSummary.verifiedFileCount -ne 8) { throw "重复运行汇总计数错误：success=$($resumeSummary.success), verifiedFileCount=$($resumeSummary.verifiedFileCount)" }
+    if ([int]$resumeSummary.success -ne 0 -or [int]$resumeSummary.verifiedFileCount -ne 9) { throw "重复运行汇总计数错误：success=$($resumeSummary.success), verifiedFileCount=$($resumeSummary.verifiedFileCount)" }
     if ([double]$resumeSummary.verifiedOutputBytes -le 0) { throw "重复运行汇总未统计已验证的既有输出字节数" }
     if ([double]$resumeSummary.outputTotalBytes -ne 0) { throw "重复运行不应将未重新编码的文件计入本次新编码输出" }
     Write-Host "[5b/14] 验证 FFmpeg 版本变化与输入目录移动不会使已验证输出失效……"
@@ -142,7 +156,7 @@ try {
     if ($global:FFmpegBatchExitCode -ne 0) { throw "FFmpeg 版本/目录变化后的续跑返回非零退出码：$global:FFmpegBatchExitCode" }
     $driftReport = Get-ChildItem -LiteralPath (Join-Path $outputDir "_logs") -Filter "report-*.csv" -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     $driftSkips = @(Import-Csv -LiteralPath $driftReport.FullName | Where-Object Status -eq "SKIPPED_EXISTS").Count
-    if ($driftSkips -ne 8) { throw "FFmpeg 版本变化 + 输入目录移动后应仍识别 8 个有效输出，实际 $driftSkips" }
+    if ($driftSkips -ne 9) { throw "FFmpeg 版本变化 + 输入目录移动后应仍识别 9 个有效输出，实际 $driftSkips" }
 
     Write-Host "[6/14] 验证默认模式保留 1440p / 4K 源分辨率……"
     $nativeOutputDir = Join-Path $WorkDirectory "output-native"
@@ -363,3 +377,5 @@ finally {
         Remove-Item -LiteralPath $WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
+
+

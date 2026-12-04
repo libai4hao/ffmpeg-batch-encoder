@@ -1,4 +1,4 @@
-# FFmpeg Multi-Resolution Batch Encoding Kit — V3.18.2
+# FFmpeg Multi-Resolution Batch Encoding Kit — V3.19.0
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR/Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -34,6 +34,8 @@
 - `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛），静态契约断言、秒级完成、不调用 ffmpeg/libvips
 - `Test-Video-Source-Output.ps1`：源目录输出与编码前 ETA 端到端回归（原文件 SHA-256 不变、sidecar、二次扫描排除、CSV/JSONL 估时）
 - `Test-Interlace-Policy.ps1`：隔行策略回归（tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED`、逐行源不加滤镜、unknown 场序按逐行处理），13 项断言
+- `Test-Interlace-Detection.ps1`：unknown 场序的 `idet` 探测单测——判据边界（19% 逐行 / 21% 隔行、<20 帧证据不足、TFF/BFF 悬殊定 `tt`/`bb`、接近定 `tb`）、三点取样位置递增且不越界、1 秒片窗口夹到 0、退化输入返回空，另有合成隔行/逐行样片跑真实 `idet` 验证计数可解析、方向正确、读不到源安静返回 `$null`，24 项断言
+- `Test-Hdr-And-Hardware.ps1`：HDR10 直通与硬解参数——ffprobe 分数到 x265 整数（色度 1/50000、亮度 1/10000）的换算与 master-display/max-cll 拼装、`-hwaccel` 必须位于 `-i` 之前、AMF 零拷贝用 `-pix_fmt d3d11`、`vpp_amf` 路径不写 `-pix_fmt`，并用真实 x265 样片端到端验证输出 VUI 与 mastering/CLL SEI 逐值还原，31 项断言
 - `Test-Encoder-Fallback.ps1`：AMF→x265 回退分类单测（磁盘满/写权限/源文件损坏不回退，编码器初始化失败与未知原因回退，IO 与编码器特征同时出现时以 IO 为准），22 项断言，不需要 FFmpeg
 - `Test-Estimate-Sampling.ps1`：多点采样体积预估单测——中位数在单点异常（片头标题卡/动作戏）下不被带偏、1–5 点的取样百分比与偏移、窗口不越界、短片自动降为单点、退化输入，31 项断言，纯函数、不需要 FFmpeg
 - `Test-Docs-Consistency.ps1`：文档与代码的一致性契约——41 个 `.ps1` 是否都带 UTF-8 BOM、`Compress-Video.ps1` 的每个参数是否都进了 `CODE-MAP` §6 参数表（且表里没有幽灵参数）、状态枚举与 §5 状态表双向对齐、每个 `Test-*.ps1` 是否都出现在 README 与 `CODE-MAP`、VERSION/README 标题/CHANGELOG 三处版本号是否一致、`Write-Log` 的事件名是否都是 kebab-case，17 项断言、秒级完成
@@ -74,11 +76,12 @@ AMF 默认 `balanced + CQP QP I/P=24/26`，这是速度/质量的初始配置，
 | SDR 8-bit 4:2:0 | AMD AMF `hevc_amf` | HEVC Main / NV12 或 YUV420P | GPU 硬件编码 |
 | SDR 10-bit 4:2:0 | x265 | HEVC Main10 / yuv420p10le | 保留 10bit |
 | SDR 4:2:2 / 4:4:4、12-bit 或未知像素格式 | — | — | 保护性跳过，避免隐式色度/位深损失 |
-| HDR / HLG / Dolby Vision / 明确 HDR mastering 或 content-light side data | — | — | 保护性跳过，待独立 HDR 管线 |
+| HDR10（PQ + BT.2020 + 10-bit 4:2:0） | x265 Main10 | 同源位深 | **直通**：重写 VUI + mastering-display/MaxCLL SEI，不缩放不色调映射 |
+| HLG / Dolby Vision / 只有 HDR 侧数据但无 PQ transfer | — | — | 保护性跳过（DV 需 RPU 直通、HLG 未实测） |
 | BT.2020 + 明确 SDR transfer（例如 bt709） | 按源位深 x265 Main/Main10 | 同源位深 | 允许编码，保留 BT.2020 primaries / matrix / transfer VUI |
 | BT.2020 + transfer 缺失/未知 | — | — | `SKIPPED_AMBIGUOUS_BT2020`，保护性跳过 |
 | 隔行视频（field_order 为 tt/bb/tb/bt） | bwdif 软件滤镜 | 按场序去隔行后编码 | `-InterlacePolicy auto` 默认启用；`skip` 可恢复保护性跳过 |
-| field_order 为 unknown/缺失 | — | — | 按逐行处理并在日志里告警；疑似隔行需先人工去隔行 |
+| field_order 为 unknown/缺失 | 自动 `idet` 探测（默认开） | 判为隔行则 bwdif 去隔行，判为逐行则直通 | `-InterlaceProbeSeconds 2` 控制每窗时长；`0` 关闭探测并退回"按逐行 + 告警" |
 | 扩展名像视频但 ffprobe 判定不是媒体（代码文件 `.ts`、截断下载的 `.mpe` 等） | — | — | `SKIPPED_NOT_MEDIA`，跳过但不计入失败，退出码不受影响 |
 
 ### 估时与输出位置
@@ -534,7 +537,7 @@ V3.9 起该开关只在**确实无事可做**时生效：源已是 HEVC 且不�
 
 `-MaxHeight` 与 `-MaxShortEdge` 互斥，同时指定会在启动时直接报错。需要"同一像素预算、不分横竖"时用 `-MaxShortEdge`；需要"不管多宽，只限高度"时沿用 `-MaxHeight`。
 
-当前可自动处理 SDR 8-bit 4:2:0 和 SDR 10-bit 4:2:0。`Encoder=auto` 对 SDR 8-bit 选择 AMF，对 SDR 10-bit 选择 x265 Main10；PQ、HLG、Dolby Vision 或有明确 HDR mastering/content-light side data 的素材保护性跳过。BT.2020 primaries 单独出现不直接判 HDR，若 transfer 明确为 bt709 等 SDR 值则允许压制，并将已知色彩标签按编码器能力写入。若 HDR 元数据缺失或素材标签本身不可信，仅凭 FFprobe 无法百分之百识别 HDR；疑似 HDR 素材应人工核验。4:2:2、4:4:4、12-bit/更高或未知像素格式保护性跳过。`field_order` 为 tt/bb/tb/bt 时，默认 `-InterlacePolicy auto` 加入 bwdif 去隔行；显式 `-InterlacePolicy skip` 才会保护性跳过。`field_order` 为 unknown/缺失时按逐行处理并在日志里告警（本版尚未用 idet 做深度检测）。gamma22/gamma28 的 SDR transfer 无法写入 HEVC VUI，会继续压制但输出 transfer 标记为 unknown 并记录警告。HDR 流程需要进一步保留/验证 Mastering Display、Content Light Level 和 Dolby Vision RPU，不能套用 SDR 参数。
+当前可自动处理 SDR 8-bit 4:2:0 和 SDR 10-bit 4:2:0。`Encoder=auto` 对 SDR 8-bit 选择 AMF，对 SDR 10-bit 选择 x265 Main10；HDR10（PQ + BT.2020 + 10-bit 4:2:0）走 x265 Main10 直通并保留 mastering/CLL SEI；HLG、Dolby Vision（需 RPU 直通）和"只有 HDR 侧数据、没有 PQ transfer"的素材仍保护性跳过。BT.2020 primaries 单独出现不直接判 HDR，若 transfer 明确为 bt709 等 SDR 值则允许压制，并将已知色彩标签按编码器能力写入。若 HDR 元数据缺失或素材标签本身不可信，仅凭 FFprobe 无法百分之百识别 HDR；疑似 HDR 素材应人工核验。4:2:2、4:4:4、12-bit/更高或未知像素格式保护性跳过。`field_order` 为 tt/bb/tb/bt 时，默认 `-InterlacePolicy auto` 加入 bwdif 去隔行；显式 `-InterlacePolicy skip` 才会保护性跳过。`field_order` 为 unknown/缺失时，`-InterlaceProbeSeconds`（默认 2，0=关闭）驱动 `idet` 在 10%/50%/90% 三处各取一窗实测：隔行帧占比 ≥0.2 判隔行并按 TFF/BFF 比例定场序后去隔行，否则按逐行处理。gamma22/gamma28 的 SDR transfer 无法写入 HEVC VUI，会继续压制但输出 transfer 标记为 unknown 并记录警告。HDR10 直通的边界：不做色调映射、不做 HDR→SDR 降级，输出仍是 PQ；Dolby Vision 的 RPU 尚未直通，HLG 尚未实测，这两类继续跳过。
 
 默认 x265 线程池为 8、frame-threads 为 2（参数可配置），目的是降低长时间满线程的概率，不是严格的 CPU 百分比限制。请监控温度、功耗和实际速度，不建议并行启动多个 x265 批次。
 
@@ -826,7 +829,7 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.18.2）
+## 已知限制（V3.19.0）
 
 - **温控只在文件之间生效**：批次只会停在文件边界，不会因为温度升高中断正在进行的编码——中断一个 40 分钟的 4K 文件是纯损失。单个文件本身就长到会过热时（例如一小时以上的 4K），要靠 `-DecoderThreads`/`-FilterThreads`/`-X265Pools` 降档，而不是靠守护。
 - **温控没有内置传感器**：Linux 上没有 LHM、Windows 上没装 HWiNFO/LHM 时读不到温度。默认只告警一次并继续跑，夜批要硬保护必须显式 `-ThermalRequireSensor`，同时确保探针命令真的能输出 JSON。
@@ -850,7 +853,8 @@ D:\Encoded\Movies\
 - **Windows PowerShell 5.1 不支持**：已实测 `2>`/`2>>` 在 `Stop` 下会把 FFmpeg/FFprobe 的 stderr 变成终止性异常并留下空日志，因此所有核心脚本加 `#Requires -Version 7.0`。如确实需要 5.1，必须先把所有原生命令改成 `ProcessStartInfo` 捕获（见 `docs/REVIEW-HISTORY.md` 的 V3.8.3 一节）。
 - **三段超时各管一段，互不替代**：`-StallTimeoutSeconds`（默认 600）只覆盖编码阶段的 stdout 静默；`-VerifyTimeoutSeconds`（V3.9，默认 0=关闭）覆盖新输出发布前的完整解码，超时按 `FAILED` 记事件 `decode-verify-timeout` 且不提交输出；`-ProbeTimeoutSeconds`（V3.10，默认 120）覆盖 ffprobe 探测，超时记 `probe-timeout` 并继续后续文件。`+faststart` 重写大文件期间的静默仍需靠 `-StallTimeoutSeconds` 覆盖。
 - **验证等级不等于“所有输出都完整解码过”**：`-NoDecodeVerify` 产生的输出、以及 V3.9 及更旧清单没有验证字段的输出，只有结构验证。报表用 CSV 的 `ValidationLevel` 与 summary 的 `unverifiedFileCount` 明确标出，需要补齐时加 `-VerifyExistingDecode` 复核。
-- **隔行检测只看 `field_order`**：本版默认对 tt/bb/tb/bt 加入 bwdif（`send_frame`），显式 `-InterlacePolicy skip` 才跳过；unknown 按逐行处理并告警，不做 idet 深度探测，容器/编码器错误标记场序的素材仍可能压出梳状条纹。
+- **硬件解码/GPU 缩放默认关闭**（`-HardwareDecode d3d11va` 才会开）：本机实测 D3D11VA 比软解慢 26–28%，`vpp_amf` 缩放比 CPU Lanczos 慢 30%（见 `Performance-Estimates.md` §13）。`-HardwareScale` 只对 AMF 生效，`scale_d3d11` 的输出无法被 x265/AMF 消费，其 10-bit 模式在本机驱动上直接失败。
+- **隔行检测分两级**：`field_order` 明确为 tt/bb/tb/bt 时直接加入 bwdif（`send_frame`），显式 `-InterlacePolicy skip` 才跳过；`unknown` 时默认用 `idet` 在 10%/50%/90% 三处各取 `-InterlaceProbeSeconds`（默认 2 秒）窗口实测，隔行帧占比 ≥0.2 就按判定场序去隔行。判据靠重复场统计，不是逐帧梳状分析，因此低于 20 帧的窗口、极端低码率或全程静态画面可能判不准；`-InterlaceProbeSeconds 0` 可关掉探测退回"按逐行 + 告警"。
 - **gamma22/gamma28 的 transfer 会丢失**：libx265 不接受这两个名称，V3.10 起脚本连 `-color_trc` 一起不传（此前只从 `-x265-params` 去掉，标签仍会经 `-color_trc` 传回），输出 VUI 标为 unknown 并告警。注意 ffprobe 通常把这两个值报告成等价名 `bt470m`/`bt470bg`，而这两个名称可以正常写入 VUI——真正会丢标签的只有少数仍按旧名报告的容器。
 - **续跑 ETA 启动阶段偏保守**：批次开始时所有未访问文件都计入待处理字节，其中包含马上会被跳过的已验证输出；随着文件被访问会快速扣除，因此第一个文件阶段的 ETA 偏高，随后收敛。首个成功编码完成前仍显示未知。
 - **AMF 已实机验证，但质量口径未对齐**：RX 6650 XT + FFmpeg `2026-11-11` 上 `-qp_i`/`-qp_p` 组合实跑通过（主脚本与基准脚本），6 秒 640×360 SDR 样片约 441–455 FPS。AMF 的 CQP 数值与 x265 CRF 不等价，同数字不代表同质量/同体积，按内容 A/B 才能定 QP。报表已把码控模式与质量目标分列（`RateControl`/`QualityTarget`/`QpI`/`QpP`），所以 CSV 里 AMF 行不会再被读成 x265 的 CRF。
@@ -883,5 +887,8 @@ D:\Encoded\Movies\
 
   唯一可能偏紧的是"96 MB 固定开销"这一项对 WebP：1 MP 时实测 52 MB，仍在 96 MB 之内，像素项也无人超越。所以不需要按格式加系数，`-MaxWorkers` 跑 WebP 的安全边界不变（本机 32 GB、空闲 4.3 GB 时请求 4 直接放行，请求 8 会被内存上限削到 4 并写 `workers-memory-capped`）。真正的成本差异在**耗时**（约 2.6 倍），不在内存。
 - **JXL 写端不支持透明**：`jxlsave` 对 1/3 band 正常（`--lossless` 回读与源逐像素一致），但 4 band 一律报 `JxlEncoderSetBasicInfo error`，所以将来即使放开 JXL 输出也不能承诺保 alpha；当前 JXL 既不作为输入也不作为输出。RAW 同理不在范围内——`dcrawload` 虽注册，但真机文件未验证，且去马赛克/白平衡/色彩矩阵由谁决定没有共识，建议外部转 16-bit TIFF（本工具已支持）再压。
+
+
+
 
 

@@ -1,5 +1,14 @@
-﻿# Changelog
+# Changelog
 
+## V3.19.0 — 未声明场序的 idet 探测、HDR10 直通、可选硬解路径与实测重写（2026-12-04）
+
+- **`unknown` 场序不再靠猜**（新参数 `-InterlaceProbeSeconds`，默认 2、0=关闭）：`field_order` 缺失或为 `unknown` 时，用 `idet` 在 10%/50%/90% 三处各取一窗统计重复场，隔行帧占比 ≥0.2 才判隔行，并按 TFF/BFF 比例定 `tt`/`bb`/`tb` 后交给 bwdif；判为逐行或探测失败仍按逐行处理。窗口总帧 <20 记"证据不足"。关键行 `interlace-probe-interlaced` / `-progressive` / `-failed`，事件 `interlace-deinterlace-enabled` 增加 `detectedBy`。
+- **HDR10 直通**：PQ + BT.2020 + 10-bit 4:2:0 从"保护性跳过"改为 x265 Main10 直通——VUI 保持 `bt2020/smpte2084/bt2020nc`，并用源 SEI 重写 `master-display` 与 `max-cll`（同开 `hdr10=1:repeat-headers=1`）。Dolby Vision（需 RPU 直通）与 HLG（未实测）继续跳过，`SKIPPED_HDR` 的 `SkipReason` 现在带具体原因（`DOLBY_VISION_RPU_PASSTHROUGH_UNSUPPORTED` / `HLG_PASSTHROUGH_NOT_ENABLED` / `HDR10_NOT_10BIT_420_OR_NOT_BT2020` / `HDR_SIDE_DATA_WITHOUT_PQ_TRANSFER`）。实测：输出帧的 mastering 坐标与最大亮度逐值还原（`G(13250,34500)…L(10000000,50)`），MaxCLL/MaxFALL 为 `1000/400`。
+- **`-HardwareDecode d3d11va` / `-HardwareScale`（默认关闭）**：新增 D3D11VA 解码与 GPU 缩放路径。AMF 走 `-hwaccel_output_format d3d11` 零拷贝（`-pix_fmt d3d11`），缩放改用 `vpp_amf`；x265 只加 `-hwaccel`（帧自动下载，仍用 CPU 缩放）。带 bwdif 的文件、白名单外编码（h264/hevc/av1/vp9 之外）按文件退回软解并记 `hardware-decode-fallback`。**默认关闭的理由是实测**：本机 1080p H.264 硬解 9.6x vs 软解 13.3x，4K HEVC 10-bit 7.3x vs 9.9x，`vpp_amf` 12.6x vs CPU Lanczos 18.4x；只有 x265 把 CPU 吃满时打平。
+- **`Performance-Estimates.md` 重写第 3、4 节**：删掉 V3.8 的 x265 规划区间，换成 2026-12-04 / V3.19.0 的真实实测（AMF 默认 + x265 对照）：番剧 1080p24 389 FPS / 16.2x / 1.48 Mbps（−22.3%），720p 限高 609 FPS / 25.4x（−48.4%），同段 x265 slow CRF22 只有 20 FPS / 0.83x，网课录屏 339 FPS / 13.5x（−68.7%），实拍 1080p50 405 FPS / 8.1x（−12.2%），4K 10-bit 落回 x265 后 1.7 FPS。新增第 13 节记录硬解/GPU 缩放的三组对照。
+- **新增 `Test-Hdr-And-Hardware.ps1`（31 项断言）**：`ConvertTo-X265DisplayCoordinate` 的分数换算（色度 1/50000、亮度 1/10000、坏输入返回 `$null`）、`Get-HdrSideDataSummary` 的拼装与字段缺失、`New-FfmpegArgs` 的 `-hwaccel` 位置/`-pix_fmt d3d11`/`vpp_amf` 无 `-pix_fmt`，以及真实 x265 样片端到端验证 SEI 保真。
+- **新增 `Test-Interlace-Detection.ps1`（24 项断言）**：阈值边界（19% 逐行 / 21% 隔行）、场序推断、三点取样不越界、短片与退化输入，外加合成隔行/逐行样片跑真实 `idet` 验证计数可解析。
+- **已知取舍**：`idet` 的 `Multi frame detection` 在一次运行里可能打印多条（seek 会重建滤镜图，第一条常为全 0），解析取"帧数最多"的那条；`testsrc2` 的成片色条会被 idet 误判为 TFF，测试改用 `gradients` 作逐行对照。
 ## V3.18.2 — 文档一致性固化成测试、忽略规则补全（2026-12-04）
 
 - **新增 `Test-Docs-Consistency.ps1`（17 项断言）**：把上一轮靠人眼做的一致性审计变成静态契约——41 个 `.ps1` 是否都带 UTF-8 BOM；`Compress-Video.ps1` 的每个参数是否都进了 `CODE-MAP` §6 参数表，且表里没有幽灵参数；状态枚举与 §5 状态表双向对齐；每个 `Test-*.ps1` 是否都出现在 README 与 `CODE-MAP`；VERSION/README 标题/CHANGELOG 三处版本号是否一致且 `VERSION.txt` 有当前版本说明段；`Write-Log` 的事件名是否都是 kebab-case。首次运行就抓到四条真实缺口：`-DecoderThreads`/`-FilterThreads`/`-IncludeHevcNamedSources`/`-SkipIfEstimatedGainBelowThreshold` 在参数表里没有落点（已补）。
@@ -481,4 +490,5 @@
 ## V2.0
 
 - 增加基准测试、源媒体保护性检测、压缩率统计和相对目录保留。
+
 

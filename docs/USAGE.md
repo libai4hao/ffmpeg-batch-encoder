@@ -1,4 +1,4 @@
-﻿# 使用文档
+# 使用文档
 
 完整设计、估时逻辑、输出安全边界、已知限制与回归矩阵见 [V3.17.0 完整改造方案](./V3.17-OPTIMIZATION-PLAN.md)。
 
@@ -204,8 +204,8 @@ Get-Content D:\Encoded\Movies\_logs\events-*.jsonl | ForEach-Object { $_ | Conve
 | `SKIPPED_INVALID_EXISTING` | 既有产物结构或解码校验不过 | 要 |
 | `SKIPPED_LOCKED` | 另一个实例正占着同一个输出根 | 等它跑完 |
 | `SKIPPED_NOT_MEDIA`（视频） | 扩展名像视频但 ffprobe 说不是媒体 | 不用，说明目录里有杂文件 |
-| `SKIPPED_HDR` / `SKIPPED_AMBIGUOUS_BT2020` / `SKIPPED_UNSUPPORTED_FORMAT` / `SKIPPED_AMF_10BIT` / `SKIPPED_EXISTING_HEVC` | 策略性跳过，各有明确原因 | 不用，除非你想改策略 |
-| `SKIPPED_INTERLACED` | 仅 `-InterlacePolicy skip` 时跳过；默认 `auto` 对已声明场序使用 bwdif | 使用 skip 时才需要处理 |
+| `SKIPPED_HDR` / `SKIPPED_AMBIGUOUS_BT2020` / `SKIPPED_UNSUPPORTED_FORMAT` / `SKIPPED_AMF_10BIT` / `SKIPPED_EXISTING_HEVC` | 策略性跳过，各有明确原因（HDR10 已改为直通，这里的 HDR 只剩 Dolby Vision / HLG / 无 PQ transfer 的侧数据） | 不用，除非你想改策略 |
+| `SKIPPED_INTERLACED` | 仅 `-InterlacePolicy skip` 时跳过；默认 `auto` 对已声明或 idet 判出的隔行场序使用 bwdif | 使用 skip 时才需要处理 |
 | `SKIPPED_NOT_SMALLER`（视频/图片） | 视频默认实测收益低于 5%、图片未达到自身收益策略；产物未发布，源文件保留 | 不用；调整质量策略后可重试 |
 | `SKIPPED_ESTIMATED_LOW_GAIN`（视频） | 显式开启预估收益提前跳过，片头样本预测低于门槛 | 检查样本偏差；默认不启用 |
 
@@ -284,3 +284,4 @@ Register-ScheduledTask -TaskName "fbe-night" -Action $action -Trigger $trigger -
 ```
 
 有 FAIL 就别交付。`-KeepArtifacts` 保留失败现场，默认成功后自动清理。
+

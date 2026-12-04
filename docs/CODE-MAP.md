@@ -1,4 +1,4 @@
-﻿# 代码地图 — ffmpeg-batch-encoder
+# 代码地图 — ffmpeg-batch-encoder
 
 行号基准：**V3.17.0（2026-12-04 GPU/ETA/源目录输出改造）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
@@ -52,7 +52,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 
 | 区块 | 起始锚点（搜这段原文） | 作用 |
 |---|---|---|
-| `param` | `[CmdletBinding()]` | 全部 CLI 参数，含 `-MaxShortEdge`、`-StallTimeoutSeconds`、`-VerifyTimeoutSeconds`、`-ProbeTimeoutSeconds`、`-ExcludeAmbiguousExtensions`、`-DecoderThreads`/`-FilterThreads`、`-AmfRateControl`/`-AmfQuality`/`-AmfQpI`/`-AmfQpP`/`-AmfVbaq`/`-AmfPreAnalysis`、`-OutputMode`、`-EstimateSampleSeconds`、`-SkipIfEstimatedGainBelowThreshold`、`-InterlacePolicy`、`-MinGainPercent`、温控七参数（`-ThermalMaxC`/`-ThermalResumeC`/`-ThermalPollSeconds`/`-ThermalMaxWaitMinutes`/`-ThermalProbeCommand`/`-ThermalProbeArguments`/`-ThermalRequireSensor`） |
+| `param` | `[CmdletBinding()]` | 全部 CLI 参数，含 `-MaxShortEdge`、`-StallTimeoutSeconds`、`-VerifyTimeoutSeconds`、`-ProbeTimeoutSeconds`、`-ExcludeAmbiguousExtensions`、`-DecoderThreads`/`-FilterThreads`、`-AmfRateControl`/`-AmfQuality`/`-AmfQpI`/`-AmfQpP`/`-AmfVbaq`/`-AmfPreAnalysis`、`-OutputMode`、`-EstimateSampleSeconds`、`-SkipIfEstimatedGainBelowThreshold`、`-InterlacePolicy`/`-InterlaceProbeSeconds`、`-HardwareDecode`/`-HardwareScale`、`-MinGainPercent`、温控七参数（`-ThermalMaxC`/`-ThermalResumeC`/`-ThermalPollSeconds`/`-ThermalMaxWaitMinutes`/`-ThermalProbeCommand`/`-ThermalProbeArguments`/`-ThermalRequireSensor`） |
 | 环境与校验 | `Set-StrictMode -Version Latest` | StrictMode、UTF-8 控制台、ffmpeg/ffprobe 解析、profile 表（live/movie/mmd）、尺寸参数互斥、三段超时阈值校验与温控回差校验（`ThermalResumeC < ThermalMaxC`）、`$script:ProbeTimeoutSeconds` |
 | 路径与运行态 | `function Normalize-FullPath` | `Normalize-FullPath`、`$script:RunId`、CSV 行容器、ETA 状态 |
 | 记账 | `function Write-Log` | `Write-Log`（JSONL 事件）、`Write-SwallowedException`（把 `catch {}` 里的清理失败记成 DEBUG，自身不会抛）、`Save-Report`（CSV，UTF-8 BOM，原子写） |
@@ -66,6 +66,8 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 | 编码执行 | `function Invoke-FfmpegWithProgress` | `Invoke-FfmpegWithProgress`：异步读 `-progress`、看门狗（`Kill($true)` 终止进程树）、编码中 ETA、Ctrl+C；`Invoke-FfmpegSampleEstimate` 逐点短样本估算速度/输出体积，位置由纯函数 `Get-EstimateSampleOffsets` 给出，汇总用纯函数 `Get-MedianValue`（中位数抗单点异常） |
 | 通用进程 | `function Invoke-LoggedNative` | `Invoke-LoggedNative`：`ProcessStartInfo` 捕获双流、`-TimeoutSeconds`、`TimedOut` 标记 |
 | 探测与指纹 | `function Get-Probe` | `Get-Probe`（带探测超时）、`Get-ObjectField`、SHA256、`Get-EncoderParamSignature`、尺寸/字节格式化、AAC 回退码率 |
+| HDR 元数据 | `function ConvertTo-X265DisplayCoordinate` | `ConvertTo-X265DisplayCoordinate`（ffprobe 分数 → x265 整数，色度 1/50000、亮度 1/10000）、`Get-HdrSideDataSummary`（纯函数，拼 master-display / max-cll）、`Get-HdrSideData`（解码首帧取 SEI，失败返回 `$null`） |
+| 隔行判定 | `function Get-InterlaceVerdict` | `Get-InterlaceVerdict`（阈值判定与场序推断）、`Get-InterlaceProbeOffsets`（10%/50%/90% 窗口）、`Get-InterlaceReading`（跑 `idet` 解析计数，取帧数最多的一条 summary） |
 | 分辨率几何 | `function Get-ResolutionClass` | `Get-ResolutionClass`、`Get-DisplayGeometry`（旋转/SAR/显示尺寸） |
 | 路径与文件枚举 | `function Convert-Fraction` | `Convert-Fraction`、`Is-UnderPath`、`Get-VideoNameInfo`、`Get-VideoFiles`（仅 source 模式排除 `.hevc.mp4`、sidecar 与 partial/sample 临时文件；两种模式都统计"已排除 N 个本工具产物"）、相对路径、`Get-OutputTarget`（external/source 输出路径唯一真源）、`Assert-NoOutputCollision`（批次级冲突预检）、大小 |
 | 回退分类 | `function Get-EncoderFallbackVerdict` | 纯函数：AMF 失败是否值得重试 x265。IO（磁盘满/权限/写失败）与源文件（损坏/缺失/截断）返回 `Allowed=$false`，编码器错误与空 stderr 返回 `Allowed=$true`；`Class`/`Why` 进日志 |
@@ -81,9 +83,9 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 | 3 | `if ((Test-Path -LiteralPath $dest) -and -not $Overwrite) {` | 既有输出四态判定（`hash` 口径下清单缺 `sourceSha256` 判 `MANIFEST_HAS_NO_SOURCE_SHA256`、同长同 mtime 但内容变了判 `SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME`）；续跑几何优先读清单的 `sourceDisplayWidth/Height`，旧清单缺字段则 `Get-Probe` 重新算显示尺寸（`$resumeProbe`），`-VerifyExistingDecode` 可复核全解码 | `SKIPPED_EXISTS` / `SKIPPED_STALE_EXISTING` / `SKIPPED_INVALID_EXISTING` / `SKIPPED_UNTRACKED_EXISTING` |
 | 4 | `$probe = Get-Probe $File.FullName` | `Get-Probe`（受 `-ProbeTimeoutSeconds` 约束），取主视频流与格式时长 | 探测超时/读不了 → `FAILED`（事件 `probe-timeout`）；ffprobe 报不是媒体 → `SKIPPED_NOT_MEDIA` |
 | 5 | `$textSubtitleCodecs = @(` | 流分类：音频、文本字幕、位图字幕、附件、data；逐类记录丢弃原因 | 仅记录，不中断 |
-| 6 | `$looksHDR = $hasHdrTransfer -or $hasHdrSideData -or $isDolbyVision` | HDR / DV / BT.2020 门禁 | `SKIPPED_HDR` / `SKIPPED_AMBIGUOUS_BT2020` |
+| 6 | `$looksHDR = $hdrFormat -ne ""` | HDR / DV / BT.2020 门禁：HDR10（PQ+BT.2020+10bit 4:2:0）放行并取 SEI 做直通，DV/HLG/仅侧数据一律跳过 | `SKIPPED_HDR`（带 `hdrSkipReason`）/ `SKIPPED_AMBIGUOUS_BT2020` |
 | 7 | `if ($pixelFormat -in @("yuv420p","yuvj420p","nv12")) {` | 位深与像素格式 → Main/Main10/AMF 门禁 | `SKIPPED_UNSUPPORTED_FORMAT` / `SKIPPED_AMF_10BIT` |
-| 8 | `$fieldOrder = [string](Get-ObjectField $v "field_order" "unknown")` | `field_order` 检查 | 默认 `-InterlacePolicy auto` 对 ffprobe 明确标记的场序应用 bwdif；`skip` 才返回 `SKIPPED_INTERLACED`，unknown 告警后按逐行路径继续 |
+| 8 | `$fieldOrder = [string](Get-ObjectField $v "field_order" "unknown")` | `field_order` 检查；unknown 时走 `Get-InterlaceProbeOffsets` + `Get-InterlaceReading`（10%/50%/90% 三窗 `idet`）+ `Get-InterlaceVerdict` | 默认 `-InterlacePolicy auto` 对 ffprobe 明确标记的场序应用 bwdif；`skip` 才返回 `SKIPPED_INTERLACED`；unknown 经探测确认为隔行则按判定场序去隔行，判为逐行或探测失败按逐行路径继续 |
 | 9 | `$outputWidth = $displayWidth` | **分辨率决策**：`-MaxShortEdge` → `-MaxHeight` → 奇偶/SAR 归一；随后 `-SkipExistingHEVC` 判定；按显示尺寸算类别 | `SKIPPED_EXISTING_HEVC` |
 | 10 | `$ffArgs = New-Object System.Collections.Generic.List[string]` | 组装 `ffargs`（`-map` 视频/音频/字幕、metadata/chapters、色彩标签——`transferTagDropped` 时不加 `-color_trc`、x265/AMF 参数、faststart、progress）并编码到 `temp` | 非零退出 → `FAILED`（详见 ffmpeg-*.log） |
 | 11 | `$outProbe = Get-Probe $temp` | 三级校验：结构比对（分辨率/编码/Profile/位深/色彩/range/时长/音轨数/字幕数）→ 全解码（受 `-VerifyTimeoutSeconds` 约束） | `FAILED`，temp 删除或按 `-KeepFailedTemp` 保留 |
@@ -175,6 +177,9 @@ V3.17.0 限制：当前版本启用的是 AMF 硬件编码；D3D11VA/AMF 硬件�
 | `-ThermalMaxC` / `-ThermalResumeC` / `-ThermalPollSeconds` / `-ThermalMaxWaitMinutes` / `-ThermalProbeCommand` / `-ThermalProbeArguments` / `-ThermalJsonField` / `-ThermalRequireSensor` | 默认全关（`ThermalMaxC=0`）；回差默认 MaxC-8；字段默认 `hotspot_c,cpu_c` | `Wait-ThermalHeadroom`：只在文件之间暂停/恢复/停机，绝不在编码中途动手 | 否 | summary `thermalHalted`、`thermal-pause`/`thermal-resume` 事件 |
 | `-EstimateSamplePoints` | 默认 3（10%/50%/90% 取中位数）；短于约 8 分钟自动降为 1；上限 5 | `Get-EstimateSampleOffsets` 决定取样位置，`Invoke-FfmpegSampleEstimate` 逐点 `-ss` 试编码，`Get-MedianValue` 汇总体积与倍速 | 否 | `encode-time-estimate` 的 `samplePoints`/`sampleOffsetsPercent`/`sampleSpeeds`/`sampleBasis` |
 | `-InterlacePolicy` | `auto` 默认；`skip` 保留旧保护性跳过 | 声明隔行源默认加入 bwdif | 是（处理参数签名） | CSV、事件 |
+| `-InterlaceProbeSeconds` | `ValidateRange(0,10)`，默认 2；0 关闭探测（unknown 场序退回直接按逐行并告警） | unknown 场序分支：三点各取一窗跑 `idet`，隔行帧占比 ≥0.2 判隔行并按 TFF/BFF 比例定场序（`tt`/`bb`/`tb`），总帧 <20 判证据不足按逐行 | 否 | `interlace-probe-interlaced`/`-progressive`/`-failed` 关键行、`interlace-deinterlace-enabled` 的 `detectedBy` |
+| `-HardwareDecode` | `off`（默认）/`d3d11va`；本机实测硬解更慢，故默认关 | `New-FfmpegArgs` 在 `-i` 之前插 `-hwaccel d3d11va`；AMF 路径再加 `-hwaccel_output_format d3d11` 并令 `-pix_fmt d3d11`；带 bwdif 或非 h264/hevc/av1/vp9 源按文件退回软解（`hardware-decode-fallback`） | 否 | 关键行 `hardware-decode-enabled`、`batch-start` 的 `hardwareDecode` |
+| `-HardwareScale` | switch；必须同时 `-HardwareDecode d3d11va`，且不能配 `-Encoder x265`（启动即抛错） | AMF 路径把缩放滤镜换成 `vpp_amf=w=..:h=..`（全 GPU，且不再写 `-pix_fmt`）；x265 路径忽略此开关、仍用 CPU Lanczos | 否 | 关键行 `hardware-decode-enabled` 的 `hardwareScale` |
 | `-NoColor` | switch，默认关；另外输出被重定向（`[Console]::IsOutputRedirected`）时也自动关闭 | `Write-Log` 控制台着色（`$script:UseAnsi`/`$script:ToneColor`），关键行加 `◆` 与 `key=$true` | 否 | 日志、JSONL |
 | `-Profile` / `-Encoder` / `-CRF` / `-Preset` | 内置表 / ValidateSet / `ValidateRange(0,51)`（0=用 profile 值） | 参数装配段 | 是 | 是 |
 | `-MaxHeight` | `[ValidateSet(0,720,1080,1440,2160)]`（绑定期即拒绝其他值） | 分辨率决策 | 是（`maxHeight`） | 是 |
@@ -218,6 +223,8 @@ V3.17.0 限制：当前版本启用的是 AMF 硬件编码；D3D11VA/AMF 硬件�
 | `Test-ConvertTo-UtcTicks.ps1`（V3.15.1） | 图片续跑时间戳解析单测（AST 抽取 `ConvertTo-UtcTicks`）：`null`→-1、ISO 串、DateTime、整数 ticks、空白串 | 改 `ConvertTo-UtcTicks` |
 | `Test-Video-Source-Output.ps1`（V3.17.0） | 源目录输出、源 SHA-256 不变、sidecar、ETA CSV/JSONL、重跑识别、参数冲突、未登记同名目标防覆盖 | 改输出模式或估时 |
 | `Test-Interlace-Policy.ps1`（V3.17.1） | tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED` 且零产物、逐行源不加滤镜、unknown 场序按逐行、13 项断言 | 改 `-InterlacePolicy`/滤镜链 |
+| `Test-Interlace-Detection.ps1`（V3.19.0） | 场序判定与取样单测（AST 抽取 `Get-InterlaceVerdict`/`Get-InterlaceProbeOffsets`）：清一色 TFF→`tt`、BFF→`bb`、接近→`tb`、19% 逐行 vs 21% 隔行、<20 帧 insufficient、三点位置递增不越界、1 秒片窗口夹到 0、退化输入空；再合成隔行/逐行样片跑真实 `idet` 验证计数可解析、方向正确、读不到源安静返回 `$null`，24 项断言 | 改 `-InterlaceProbeSeconds`/场序判定/`Get-InterlaceReading` |
+| `Test-Hdr-And-Hardware.ps1`（V3.19.0） | HDR10 直通与硬解参数：分数→整数换算（色度 1/50000、亮度 1/10000）、master-display/max-cll 拼装与字段缺失、`New-FfmpegArgs` 的 `-hwaccel` 必须在 `-i` 之前、AMF 零拷贝 `-pix_fmt d3d11`、`vpp_amf` 路径不写 `-pix_fmt`、x265 不加 `-hwaccel_output_format`；再用真实 x265 样片端到端验证输出 VUI 与 mastering/CLL SEI 逐值还原，31 项断言 | 改 HDR 分类、SEI 解析或硬解参数装配 |
 | `Test-Encoder-Fallback.ps1`（V3.17.1） | `Get-EncoderFallbackVerdict` 七类 stderr 的 Allowed/Class、IO 与 amf 特征同时出现时以 IO 为准、22 项断言、不调 FFmpeg | 改 AMF 回退条件 |
 | `Test-Estimate-Sampling.ps1`（V3.18.0） | `Get-MedianValue`（奇数/偶数/空/含 0 与负数/单点异常）与 `Get-EstimateSampleOffsets`（1/2/3/4/5 点的百分比与偏移、窗口不越界、短片降级、退化输入）、31 项断言、不调 FFmpeg | 改采样点位置、中位数汇总或降级预算 |
 | `Test-Docs-Consistency.ps1`（V3.18.2） | 文档与代码一致性契约：BOM 覆盖、§6 参数表双向、§5 状态表双向、测试清单三处对齐、版本号三处一致、事件名 kebab-case，17 项断言、不调 FFmpeg/libvips | 加参数、加状态、加测试、改版本号或改 Write-Log 事件名之后 |
@@ -421,4 +428,9 @@ Phase 2 追加的续跑与记账项：
 | worker 被强杀 | 运行中 `Stop-Process` 杀掉一个 worker | 该片 4 行按 `FAILED` 记账（原因指向 `worker-image-*-w<i>.console.log`）、其余 4 行 SUCCESS、exit=1 |
 | 父进程被强杀 | 运行中杀掉父 pwsh | 6 s 后无残留 worker（子进程每文件前查父 PID，消失即 `exit 1`） |
 | 并发期间第二实例 | 第一批并发运行中，对同一输出根再起一批 | 第二批整批 `SKIPPED_LOCKED`、exit=0（父进程持锁，worker 不参与抢锁） |
+
+
+
+
+
 
