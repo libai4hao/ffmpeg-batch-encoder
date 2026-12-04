@@ -92,6 +92,10 @@ param(
     [ValidateRange(0,86400)][int]$StallTimeoutSeconds = 600,
     [ValidateRange(0,86400)][int]$VerifyTimeoutSeconds = 0,
     [ValidateRange(0,86400)][int]$ProbeTimeoutSeconds = 120,
+    # Console emphasis only: key decisions (encoder routing, estimate, gain gate, skips, totals) are
+    # marked with ◆ and colored on an interactive terminal. Redirected output and -NoColor always get
+    # plain text, and the log file/JSONL never contain escape sequences.
+    [switch]$NoColor,
     [switch]$ExitWithCode
 )
 
@@ -101,6 +105,14 @@ $ErrorActionPreference = "Stop"
 # Native FFmpeg/FFprobe diagnostics are UTF-8; decode them as UTF-8 so Chinese paths and
 # encoder messages are not garbled in redirected stderr/log files on Chinese Windows.
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
+# Color is a console affordance, never part of the record: the log file and every JSONL event keep
+# plain text, so grep/Search-Logs and the contract tests stay unaffected. A scheduled task or
+# `> out.txt` gets plain text too, because redirecting is exactly when escape codes become noise.
+$script:UseAnsi = $false
+try {
+    $script:UseAnsi = (-not $NoColor) -and (-not [Console]::IsOutputRedirected) -and ($PSVersionTable.PSVersion.Major -ge 7)
+} catch { $script:UseAnsi = $false }
+$script:ToneColor = @{ decision = "96"; ok = "92"; warn = "93"; bad = "91"; batch = "95"; note = "90" }
 
 
 $script:FFmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
@@ -192,6 +204,11 @@ if (-not $script:SourceOutputMode) {
     }
 }
 $logDir = Join-Path $script:OutputRoot "_logs"
+if ($Plan -and $script:SourceOutputMode) {
+    # A dry run over a media library must not leave a _logs folder next to the movies. The plan report
+    # is still produced, just in a scratch location that the run prints at start and at the end.
+    $logDir = Join-Path ([IO.Path]::GetTempPath()) ("ffmpeg-batch-encoder-plan-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+}
 [void][IO.Directory]::CreateDirectory($logDir)
 $runId = (Get-Date -Format "yyyyMMdd-HHmmss-fff") + "-" + ([guid]::NewGuid().ToString("N").Substring(0,8))
 $script:RunId = $runId
@@ -227,11 +244,21 @@ $script:ThermalHalted = $false
 $script:ThermalPauseCount = 0
 
 
-function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "log", [hashtable]$Data = $null) {
+function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "log", [hashtable]$Data = $null, [switch]$Key, [string]$Tone = "") {
+    # $Key marks the handful of lines a human actually needs while a batch runs: what was decided,
+    # what it produced, what was skipped and why, and the totals. Everything else stays INFO/DEBUG.
+    # The ◆ marker is written to the log file too (it is part of the record); color is console-only.
     $now = Get-Date
-    $line = "{0} [{1}] {2}" -f $now.ToString("yyyy-MM-dd HH:mm:ss.fff"), $Level, $Message
-    Write-Host $line
-    Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8
+    $text = if ($Key) { "◆ " + $Message } else { $Message }
+    $plain = "{0} [{1}] {2}" -f $now.ToString("yyyy-MM-dd HH:mm:ss.fff"), $Level, $text
+    if ($Key -and $script:UseAnsi) {
+        $code = if ($Tone -and $script:ToneColor.ContainsKey($Tone)) { $script:ToneColor[$Tone] } else { "97" }
+        Write-Host ("{0} [{1}] " -f $now.ToString("yyyy-MM-dd HH:mm:ss.fff"), $Level) -NoNewline
+        Write-Host ("$([char]27)[{0}m{1}$([char]27)[0m" -f $code, $text)
+    } else {
+        Write-Host $plain
+    }
+    Add-Content -LiteralPath $script:LogFile -Value $plain -Encoding UTF8
     $record = [ordered]@{
         timestamp = $now.ToString("o")
         runId = $script:RunId
@@ -251,7 +278,8 @@ function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "
         crf = $CRF
         preset = $Preset
     }
-    if ($Data) { foreach ($key in $Data.Keys) { $record[$key] = $Data[$key] } }
+    if ($Key) { $record["key"] = $true }
+    if ($Data) { foreach ($dataKey in $Data.Keys) { $record[$dataKey] = $Data[$dataKey] } }
     Add-Content -LiteralPath $script:EventsFile -Value ($record | ConvertTo-Json -Compress -Depth 8) -Encoding UTF8
 }
 
@@ -407,14 +435,14 @@ function Wait-ThermalHeadroom {
     }
     if ($reading.Celsius -lt $ThermalMaxC) { return $true }
     $script:ThermalPauseCount++
-    Write-Log ("温度 {0:N1}℃ 达到暂停阈值 {1}℃，暂停到回落到 {2}℃ 以下（每 {3} 秒采样，最长等 {4} 分钟）| 文件 {5}/{6}" -f $reading.Celsius,$ThermalMaxC,$resumeC,$ThermalPollSeconds,$ThermalMaxWaitMinutes,$Index,$Total) "WARN" "thermal-pause" @{ celsius=$reading.Celsius; threshold=$ThermalMaxC; resumeC=$resumeC; source=$reading.Source; index=$Index; total=$Total }
+    Write-Log ("温度 {0:N1}℃ 达到暂停阈值 {1}℃，暂停到回落到 {2}℃ 以下（每 {3} 秒采样，最长等 {4} 分钟）| 文件 {5}/{6}" -f $reading.Celsius,$ThermalMaxC,$resumeC,$ThermalPollSeconds,$ThermalMaxWaitMinutes,$Index,$Total) "WARN" "thermal-pause" @{ celsius=$reading.Celsius; threshold=$ThermalMaxC; resumeC=$resumeC; source=$reading.Source; index=$Index; total=$Total } -Key -Tone warn
     $deadline = (Get-Date).AddMinutes($ThermalMaxWaitMinutes)
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Seconds $ThermalPollSeconds
         $reading = Get-ThermalReading
         if ($null -eq $reading) { continue }
         if ($reading.Celsius -le $resumeC) {
-            Write-Log ("温度回落到 {0:N1}℃，继续批次" -f $reading.Celsius) "INFO" "thermal-resume" @{ celsius=$reading.Celsius; resumeC=$resumeC; source=$reading.Source; index=$Index; total=$Total }
+            Write-Log ("温度回落到 {0:N1}℃，继续批次" -f $reading.Celsius) "INFO" "thermal-resume" @{ celsius=$reading.Celsius; resumeC=$resumeC; source=$reading.Source; index=$Index; total=$Total } -Key -Tone ok
             return $true
         }
     }
@@ -995,23 +1023,54 @@ function Get-VideoNameInfo([string]$Name) {
 }
 
 
+function Get-EncoderFallbackVerdict([string]$StderrTail) {
+    # The AMF→x265 retry only makes sense when AMF is what failed. A batch killed by a full disk, a
+    # denied write or an unreadable source would otherwise spend the same wall clock again in x265
+    # (a one-hour film is ~3 h at slow) and fail identically at the end. Pure, so the rule is testable
+    # without an actual AMF failure: the caller uses Class/Why in the log line.
+    $text = [string]$StderrTail
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        return @{ Allowed = $true; Class = "unknown"; Why = "没有 stderr 信息，按编码器失败处理" }
+    }
+    $rules = @(
+        @{ Class = "io"; Regex = '(?i)no space left|disk (is )?full|permission denied|access is denied|read-only file system|error opening output|cannot open output' },
+        @{ Class = "source"; Regex = '(?i)invalid data found when processing input|moov atom not found|error while decoding|error opening input|no such file or directory|could not find codec parameters|truncated|partial file' }
+    )
+    foreach ($rule in $rules) {
+        $hit = [regex]::Match($text, $rule.Regex)
+        if ($hit.Success) { return @{ Allowed = $false; Class = $rule.Class; Why = $hit.Value } }
+    }
+    return @{ Allowed = $true; Class = "encoder"; Why = "未匹配到 IO/源文件错误特征" }
+}
+
+
 function Get-VideoFiles([string]$Path, [bool]$Recurse, [bool]$IsDirectory) {
     # An explicitly named file is always processed: -ExcludeAmbiguousExtensions is a scanning
     # filter for directory trees, not a veto on what the caller just pointed at.
     if (-not $IsDirectory) { return ,(Get-Item -LiteralPath $Path) }
     $items = New-Object System.Collections.Generic.List[object]
     $ambiguous = New-Object System.Collections.Generic.List[object]
+    $ownProducts = New-Object System.Collections.Generic.List[object]
     foreach ($item in (Get-ChildItem -LiteralPath $Path -File -Recurse:$Recurse)) {
         $nameInfo = Get-VideoNameInfo $item.Name
         if ($null -eq $nameInfo) { continue }
         if ($ExcludeAmbiguousExtensions -and $nameInfo.Ambiguous) { $ambiguous.Add($item); continue }
-        if ($item.Name -match '(?i)\.partial\.mp4(?:\.estimate\.mp4)?$') { continue }
-        if (-not $script:SourceOutputMode -and (Is-UnderPath $item.FullName $script:OutputRoot)) { continue }
+        if (-not $script:SourceOutputMode -and (Is-UnderPath $item.FullName $script:OutputRoot)) { $ownProducts.Add($item); continue }
         if ($script:SourceOutputMode) {
-            if (Test-Path -LiteralPath ($item.FullName + ".ffmpeg-batch.json")) { continue }
-            if (-not $IncludeHevcNamedSources -and $item.Name -match '(?i)\.hevc\.mp4$') { continue }
+            # Products and leftovers of this kit only ever sit beside the sources in source-output mode.
+            # The filter is scoped to that mode: in external mode a user file that happens to be named
+            # "xxx.partial.mp4" is a normal source and must not disappear from the scan without a word.
+            if ($item.Name -match '(?i)\.partial\.mp4(?:\.estimate\.mp4)?$') { $ownProducts.Add($item); continue }
+            if (Test-Path -LiteralPath ($item.FullName + ".ffmpeg-batch.json")) { $ownProducts.Add($item); continue }
+            if (-not $IncludeHevcNamedSources -and $item.Name -match '(?i)\.hevc\.mp4$') { $ownProducts.Add($item); continue }
         }
         $items.Add($item)
+    }
+    if ($ownProducts.Count -gt 0) {
+        # Previously silent. A source tree that suddenly scans "0 files" needs an explanation in the
+        # log, not just an empty batch.
+        $sample = (@($ownProducts | Select-Object -First 5 | ForEach-Object { $_.Name }) -join "、")
+        Write-Log "已排除 $($ownProducts.Count) 个本工具产物或残留文件（sidecar 登记的 *.hevc.mp4、partial/estimate 临时文件、输出目录内的文件），不会当作源重复编码：$sample$(if ($ownProducts.Count -gt 5) { ' …' } else { '' })" "INFO" "own-products-excluded" @{ count=$ownProducts.Count; sample=$sample; sourceOutputMode=[bool]$script:SourceOutputMode } -Key -Tone note
     }
     if ($ambiguous.Count -gt 0) {
         $sample = (@($ambiguous | Select-Object -First 10 | ForEach-Object { $_.FullName }) -join "；")
@@ -1538,7 +1597,7 @@ function Test-ExistingOutput {
                 # the GPU, and the ordinary skip line only says "parameters match". Say it once per
                 # batch, with the escape hatch, so a whole library cannot quietly stay on the CPU path.
                 if ($manifestMatches -and $manifestRequestedEncoder -ne [string]$Encoder -and -not $script:EncoderPolicyReuseLogged) {
-                    Write-Log "续跑复用跨编码器产物（清单请求=$manifestRequestedEncoder 实际=$manifestActualEncoder，本次 -Encoder=$Encoder）；-Encoder auto 不会把已归档的 x265 产物改成 GPU 重压，需要时请对该目录使用 -Overwrite（本条仅记录一次）：$dest" "WARN" "encoder-policy-reuse" @{ source=$File.FullName; output=$dest; manifestEncoder=$manifestRequestedEncoder; manifestActualEncoder=$manifestActualEncoder; requestedEncoder=[string]$Encoder }
+                    Write-Log "续跑复用跨编码器产物（清单请求=$manifestRequestedEncoder 实际=$manifestActualEncoder，本次 -Encoder=$Encoder）；-Encoder auto 不会把已归档的 x265 产物改成 GPU 重压，需要时请对该目录使用 -Overwrite（本条仅记录一次）：$dest" "WARN" "encoder-policy-reuse" @{ source=$File.FullName; output=$dest; manifestEncoder=$manifestRequestedEncoder; manifestActualEncoder=$manifestActualEncoder; requestedEncoder=[string]$Encoder } -Key -Tone warn
                     $script:EncoderPolicyReuseLogged = $true
                 }
                 # FFmpeg version and the absolute source folder are provenance only, not resume keys:
@@ -1655,7 +1714,7 @@ function Test-ExistingOutput {
                         $subtitleCount = $existingSubtitleCount
                         $status = "SKIPPED_EXISTS"
                         $skipReason = if ($VerifyExistingDecode) { "SOURCE_MANIFEST_AND_FULL_DECODE_MATCH" } else { "SOURCE_AND_ENCODING_MANIFEST_MATCH" }
-                        Write-Log "跳过（源文件指纹、输出结构及压制参数与清单一致）：$dest" "INFO" "file-skip" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; fullDecodeVerified=[bool]$VerifyExistingDecode; validationLevel=$validationLevel }
+                        Write-Log "跳过（源文件指纹、输出结构及压制参数与清单一致）：$dest" "INFO" "file-skip" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; fullDecodeVerified=[bool]$VerifyExistingDecode; validationLevel=$validationLevel } -Key -Tone note
                     } else {
                         $status = "SKIPPED_INVALID_EXISTING"
                         $skipReason = if ($existingDecodeTimeout) { "EXISTING_OUTPUT_DECODE_VERIFY_TIMEOUT" } else { "EXISTING_OUTPUT_FULL_DECODE_FAILED" }
@@ -1664,7 +1723,7 @@ function Test-ExistingOutput {
                 } else {
                     $status = "SKIPPED_STALE_EXISTING"
                     $skipReason = "SOURCE_OR_ENCODING_SETTINGS_CHANGED"
-                    Write-Log "目标文件与当前源文件/压制参数不匹配；不会自动覆盖，使用 -Overwrite 重新压制：$dest" "WARN" "file-skip-stale" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
+                    Write-Log "目标文件与当前源文件/压制参数不匹配；不会自动覆盖，使用 -Overwrite 重新压制：$dest" "WARN" "file-skip-stale" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total } -Key -Tone warn
                 }
             }
         } catch {
@@ -1884,10 +1943,10 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         # Resolve auto per source: RX 6650 XT AMF is the primary path for SDR 8-bit 4:2:0;
         # SDR 10-bit stays on x265 Main10 because this kit does not enable AMF 10-bit output.
         if ($requestedEncoder -eq "auto") {
-            if ($pixelFormat -in @("yuv420p","yuvj420p","nv12")) { $actualEncoder = "amf-hevc" }
-            elseif ($pixelFormat -in @("yuv420p10le","yuv420p10be","p010le","p010be")) { $actualEncoder = "x265" }
-            else { $actualEncoder = "x265" }
-            Write-Log "自动编码器选择：$actualEncoder | source=$($File.Name) | pix_fmt=$pixelFormat" "INFO" "encoder-auto-selected" @{ source=$File.FullName; requestedEncoder=$requestedEncoder; actualEncoder=$actualEncoder; pixelFormat=$pixelFormat }
+            if ($pixelFormat -in @("yuv420p","yuvj420p","nv12")) { $actualEncoder = "amf-hevc"; $encoderWhy = "SDR 8-bit 4:2:0 → GPU" }
+            elseif ($pixelFormat -in @("yuv420p10le","yuv420p10be","p010le","p010be")) { $actualEncoder = "x265"; $encoderWhy = "10-bit 4:2:0 → x265 Main10（AMF 不做 10-bit）" }
+            else { $actualEncoder = "x265"; $encoderWhy = "非 8-bit 4:2:0 → x265" }
+            Write-Log "编码器：$actualEncoder（$encoderWhy，pix_fmt=$pixelFormat）— $($File.Name)" "INFO" "encoder-auto-selected" @{ source=$File.FullName; requestedEncoder=$requestedEncoder; actualEncoder=$actualEncoder; pixelFormat=$pixelFormat; reason=$encoderWhy } -Key -Tone decision
         }
 
         # Only encode 4:2:0 SDR sources supported by the selected output profile.
@@ -1919,13 +1978,13 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             if ($InterlacePolicy -eq "skip") {
                 $skipReason = "INTERLACED_SOURCE: field_order=$fieldOrder"
                 $status = "SKIPPED_INTERLACED"
-                Write-Log "按 InterlacePolicy=skip 保护性跳过隔行视频：$($File.FullName) | $skipReason" "WARN" "file-skip-interlaced" @{ source=$File.FullName; resolutionClass=$resolutionClass; fieldOrder=$fieldOrder; pixelFormat=$pixelFormat; policy=$InterlacePolicy }
+                Write-Log "按 InterlacePolicy=skip 保护性跳过隔行视频：$($File.FullName) | $skipReason" "WARN" "file-skip-interlaced" @{ source=$File.FullName; resolutionClass=$resolutionClass; fieldOrder=$fieldOrder; pixelFormat=$pixelFormat; policy=$InterlacePolicy } -Key -Tone warn
                 return
             }
             # bwdif uses the declared field order automatically. send_frame preserves nominal FPS;
             # send_field would double frames and materially increase encode time/output size.
             $deinterlaceFilter = "bwdif=mode=send_frame:parity=auto:deint=all"
-            Write-Log "检测到隔行场序 $fieldOrder，启用 bwdif 去隔行（send_frame，保持名义帧率）：$($File.FullName)" "INFO" "interlace-deinterlace-enabled" @{ source=$File.FullName; fieldOrder=$fieldOrder; filter=$deinterlaceFilter; policy=$InterlacePolicy }
+            Write-Log "检测到隔行场序 $fieldOrder，启用 bwdif 去隔行（send_frame，保持名义帧率）：$($File.FullName)" "INFO" "interlace-deinterlace-enabled" @{ source=$File.FullName; fieldOrder=$fieldOrder; filter=$deinterlaceFilter; policy=$InterlacePolicy } -Key -Tone decision
         }
         if ([string]::IsNullOrWhiteSpace($fieldOrder) -or $fieldOrder -eq "unknown") {
             # Containers/codecs that do not declare field order (common in some TS/AVI/MKV files)
@@ -2028,7 +2087,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             $estimateLog = $fileLogPath + ".estimate.log"
             $estimate = Invoke-FfmpegSampleEstimate -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -SampleSeconds $EstimateSampleSeconds -Index $Index -Total $Total -DisplayName $File.Name -StderrLog $estimateLog -TempPath $temp
             if (-not $estimate.Success -and $requestedEncoder -eq "auto" -and $actualEncoder -eq "amf-hevc") {
-                Write-Log "AMF 预估编码初始化失败，自动切换 x265 再测一次；原因=$($estimate.Reason)" "WARN" "encoder-auto-fallback" @{ source=$File.FullName; from="amf-hevc"; to="x265"; phase="estimate"; reason=$estimate.Reason }
+                Write-Log "AMF 预估编码初始化失败，自动切换 x265 再测一次；原因=$($estimate.Reason)" "WARN" "encoder-auto-fallback" @{ source=$File.FullName; from="amf-hevc"; to="x265"; phase="estimate"; reason=$estimate.Reason } -Key -Tone warn
                 $actualEncoder = "x265"
                 $ffPlan = & $makeFfmpegPlan $actualEncoder
                 $ffArgs = $ffPlan.Arguments
@@ -2057,7 +2116,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 $estimatedBatchRemainingSeconds = $currentEncodeRemaining + $futureQueueEstimate
                 $estimatedBatchFinishAt = (Get-Date).AddSeconds($estimatedBatchRemainingSeconds).ToString("yyyy-MM-dd HH:mm:ss")
                 $batchElapsedNow = ((Get-Date) - $script:RunStarted).TotalSeconds
-                Write-Log ("处理前预估：{0} | 编码器={1} | 采样 {2:N1}s 媒体 / {3:N1}s 实耗 | 预计本文件总耗时（含采样）{4} | 实时倍速 {5:N2}x | 预计输出 {6:N2} MB | 预计缩减 {7:N2}% | 本批次预计剩余 {8} | 预计完成 {9}（片头短样本线性外推：耗时误差通常 <30%，体积误差实测 0.5–1.5 倍；执行中按真实进度修正）" -f $File.Name,$actualEncoder,$estimate.SampleSeconds,$estimate.ElapsedSeconds,(Format-Clock $estimatedEncodeSeconds),$estimateRealtimeFactor,($estimatedOutputBytes/1MB),$estimatedReductionPercent,(Format-Clock $estimatedBatchRemainingSeconds),$estimatedBatchFinishAt) "INFO" "encode-time-estimate" @{ source=$File.FullName; encoder=$actualEncoder; sampleMediaSeconds=$estimate.SampleSeconds; sampleElapsedSeconds=$estimate.ElapsedSeconds; estimateRealtimeFactor=$estimateRealtimeFactor; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimatedBatchRemainingSeconds=$estimatedBatchRemainingSeconds; estimatedBatchFinishAt=$estimatedBatchFinishAt; elapsedBeforeEncodeSeconds=[math]::Round($batchElapsedNow,1); pendingSourceBytes=[long]$script:PendingSourceBytes; estimatedOutputBytes=[long]$estimatedOutputBytes; estimatedReductionPercent=$estimatedReductionPercent; estimateSampleSeconds=$EstimateSampleSeconds; sampleBasis="head"; sizeErrorBand="0.5-1.5x" }
+                Write-Log ("处理前预估：{0} | 编码器={1} | 采样 {2:N1}s 媒体 / {3:N1}s 实耗 | 预计本文件总耗时（含采样）{4} | 实时倍速 {5:N2}x | 预计输出 {6:N2} MB | 预计缩减 {7:N2}% | 本批次预计剩余 {8} | 预计完成 {9}（片头短样本线性外推：耗时误差通常 <30%，体积误差实测 0.5–1.5 倍；执行中按真实进度修正）" -f $File.Name,$actualEncoder,$estimate.SampleSeconds,$estimate.ElapsedSeconds,(Format-Clock $estimatedEncodeSeconds),$estimateRealtimeFactor,($estimatedOutputBytes/1MB),$estimatedReductionPercent,(Format-Clock $estimatedBatchRemainingSeconds),$estimatedBatchFinishAt) "INFO" "encode-time-estimate" @{ source=$File.FullName; encoder=$actualEncoder; sampleMediaSeconds=$estimate.SampleSeconds; sampleElapsedSeconds=$estimate.ElapsedSeconds; estimateRealtimeFactor=$estimateRealtimeFactor; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimatedBatchRemainingSeconds=$estimatedBatchRemainingSeconds; estimatedBatchFinishAt=$estimatedBatchFinishAt; elapsedBeforeEncodeSeconds=[math]::Round($batchElapsedNow,1); pendingSourceBytes=[long]$script:PendingSourceBytes; estimatedOutputBytes=[long]$estimatedOutputBytes; estimatedReductionPercent=$estimatedReductionPercent; estimateSampleSeconds=$EstimateSampleSeconds; sampleBasis="head"; sizeErrorBand="0.5-1.5x" } -Key -Tone decision
                 if ($estimatedReductionPercent -lt $MinGainPercent) {
                     Write-Log ("预估压缩收益低于门槛（预计 {0:N2}% / 门槛 {1}%）；实际输出仍会经过完整收益校验。" -f $estimatedReductionPercent,$MinGainPercent) "WARN" "preflight-low-gain-risk" @{ source=$File.FullName; estimatedReductionPercent=$estimatedReductionPercent; minGainPercent=$MinGainPercent; estimatedOutputBytes=[long]$estimatedOutputBytes; willSkipEarly=[bool]$SkipIfEstimatedGainBelowThreshold }
                     if ($SkipIfEstimatedGainBelowThreshold) {
@@ -2076,8 +2135,13 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         if ($encodeResult.ExitCode -ne 0 -and $requestedEncoder -eq "auto" -and $actualEncoder -eq "amf-hevc") {
             $amfFailureTail = ""
             if (Test-Path -LiteralPath $fileLogPath) { $amfFailureTail = (Get-Content -LiteralPath $fileLogPath -Tail 20 -ErrorAction SilentlyContinue) -join " | " }
+            $fallbackVerdict = Get-EncoderFallbackVerdict $amfFailureTail
+            if (-not $fallbackVerdict.Allowed) {
+                # Retry only when the encoder is the suspect. IO/source faults fail the same way twice.
+                throw "AMF 编码失败，且失败特征属于$($fallbackVerdict.Class)（$($fallbackVerdict.Why)），不做 x265 重试。退出码：$($encodeResult.ExitCode)。stderr 日志：$fileLogPath。末尾信息：$amfFailureTail"
+            }
             try { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } } catch { Write-SwallowedException "delete-amf-failed-temp" $_.Exception.Message }
-            Write-Log "AMF 实际编码失败，自动回退 x265；文件不会发布 AMF 失败产物。原因=$amfFailureTail" "WARN" "encoder-auto-fallback" @{ source=$File.FullName; from="amf-hevc"; to="x265"; phase="encode"; reason=$amfFailureTail }
+            Write-Log "AMF 实际编码失败，自动回退 x265；文件不会发布 AMF 失败产物。原因=$amfFailureTail" "WARN" "encoder-auto-fallback" @{ source=$File.FullName; from="amf-hevc"; to="x265"; phase="encode"; reason=$amfFailureTail } -Key -Tone warn
             $actualEncoder = "x265"
             $ffPlan = & $makeFfmpegPlan $actualEncoder
             $ffArgs = $ffPlan.Arguments
@@ -2100,7 +2164,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                     $estimateCountedInBatchTotal = $true
                     $estimatedBatchRemainingSeconds = ($duration / $estimate.Speed) + $(if ($script:EstimatedThroughputBytesPerSecond -gt 0) { [double]$script:PendingSourceBytes / $script:EstimatedThroughputBytesPerSecond } else { 0.0 })
                     $estimatedBatchFinishAt = (Get-Date).AddSeconds($estimatedBatchRemainingSeconds).ToString("yyyy-MM-dd HH:mm:ss")
-                    Write-Log ("回退 x265 后重新预估：{0} | 实时倍速 {1:N2}x | 本文件总耗时 {2} | 预计输出 {3:N2} MB | 预计缩减 {4:N2}% | 本批次预计剩余 {5} | 预计完成 {6}" -f $File.Name,$estimateRealtimeFactor,(Format-Clock $estimatedEncodeSeconds),($estimatedOutputBytes/1MB),$estimatedReductionPercent,(Format-Clock $estimatedBatchRemainingSeconds),$estimatedBatchFinishAt) "INFO" "encode-time-estimate" @{ source=$File.FullName; encoder=$actualEncoder; estimateRealtimeFactor=$estimateRealtimeFactor; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimatedOutputBytes=[long]$estimatedOutputBytes; estimatedReductionPercent=$estimatedReductionPercent; estimatedBatchRemainingSeconds=$estimatedBatchRemainingSeconds; estimatedBatchFinishAt=$estimatedBatchFinishAt; fallback=$true }
+                    Write-Log ("回退 x265 后重新预估：{0} | 实时倍速 {1:N2}x | 本文件总耗时 {2} | 预计输出 {3:N2} MB | 预计缩减 {4:N2}% | 本批次预计剩余 {5} | 预计完成 {6}" -f $File.Name,$estimateRealtimeFactor,(Format-Clock $estimatedEncodeSeconds),($estimatedOutputBytes/1MB),$estimatedReductionPercent,(Format-Clock $estimatedBatchRemainingSeconds),$estimatedBatchFinishAt) "INFO" "encode-time-estimate" @{ source=$File.FullName; encoder=$actualEncoder; estimateRealtimeFactor=$estimateRealtimeFactor; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimatedOutputBytes=[long]$estimatedOutputBytes; estimatedReductionPercent=$estimatedReductionPercent; estimatedBatchRemainingSeconds=$estimatedBatchRemainingSeconds; estimatedBatchFinishAt=$estimatedBatchFinishAt; fallback=$true } -Key -Tone warn
                 }
             }
             $encodeResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -Index $Index -Total $Total -DisplayName ($File.Name + " [x265 fallback]") -StderrLog $fileLogPath
@@ -2140,7 +2204,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             $largerThanSource = $tempBytes -gt $sourceBytes
             $status = "SKIPPED_NOT_SMALLER"
             $skipReason = "GAIN_BELOW_THRESHOLD: source=$sourceBytes output=$tempBytes gain=$gainPercent% threshold=$MinGainPercent%"
-            Write-Log ("跳过（收益不足）：{0} | {1:N2} MB -> {2:N2} MB（{3:N2}%，门槛 {4}%），不发布，源文件保持原样" -f $File.FullName,$srcMB,$outMB,$gainPercent,$MinGainPercent) "WARN" "file-skipped-low-gain" @{ source=$File.FullName; output=$dest; sourceBytes=$sourceBytes; outputBytes=$tempBytes; gainPercent=$gainPercent; minGainPercent=$MinGainPercent; status=$status }
+            Write-Log ("跳过（收益不足）：{0} | {1:N2} MB -> {2:N2} MB（{3:N2}%，门槛 {4}%），不发布，源文件保持原样" -f $File.FullName,$srcMB,$outMB,$gainPercent,$MinGainPercent) "WARN" "file-skipped-low-gain" @{ source=$File.FullName; output=$dest; sourceBytes=$sourceBytes; outputBytes=$tempBytes; gainPercent=$gainPercent; minGainPercent=$MinGainPercent; status=$status } -Key -Tone warn
             return
         }
 
@@ -2242,7 +2306,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         # SUCCESS with -NoDecodeVerify is a structured-only archive: the row and the manifest both
         # say so, and the summary counts it apart from full-decode-verified outputs.
         $validationLevel = if ($NoDecodeVerify) { "STRUCTURE_ONLY" } else { "FULL_DECODE" }
-        Write-Log ("成功：{0} | {1:N2} MB -> {2:N2} MB | 缩减 {3:N2}% | 压缩比 {4}:1 | {5:N2} FPS | 实时倍速 {6:N2}x | 验证={7}" -f $dest,$srcMB,$outMB,$reduction,$ratio,$encodeFPS,$realTimeFactor,$validationLevel) "INFO" "file-success" @{ source=$File.FullName; output=$dest; status="SUCCESS"; index=$Index; total=$Total; resolutionClass=$resolutionClass; outputResolutionClass=$outputResolutionClass; width=$width; height=$height; displayWidth=$displayWidth; displayHeight=$displayHeight; outputWidth=$outputWidth; outputHeight=$outputHeight; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; framesEncoded=$encodedFrameCount; encodeFPS=$encodeFPS; realtimeFactor=$realTimeFactor; encodeSeconds=$encodeSeconds; validationLevel=$validationLevel; ffmpegLog=$fileLogPath }
+        $estimateNote = if ($estimateCountedInBatchTotal -and $estimatedEncodeSeconds -gt 0) { " | 估时 {0}（实际 {1}，偏差 {2:N0}%）" -f (Format-Clock $estimatedEncodeSeconds),(Format-Clock ($encodeSeconds + $estimateSampleElapsedSeconds)),((($encodeSeconds + $estimateSampleElapsedSeconds) - $estimatedEncodeSeconds) / $estimatedEncodeSeconds * 100) } else { "" }
+        Write-Log ("成功：{0} | {1:N2} MB -> {2:N2} MB | 缩减 {3:N2}% | 压缩比 {4}:1 | 编码器={5} | {6:N2} FPS | 实时倍速 {7:N2}x | 验证={8}{9}" -f $dest,$srcMB,$outMB,$reduction,$ratio,$actualEncoder,$encodeFPS,$realTimeFactor,$validationLevel,$estimateNote) "INFO" "file-success" @{ source=$File.FullName; output=$dest; status="SUCCESS"; index=$Index; total=$Total; resolutionClass=$resolutionClass; outputResolutionClass=$outputResolutionClass; width=$width; height=$height; displayWidth=$displayWidth; displayHeight=$displayHeight; outputWidth=$outputWidth; outputHeight=$outputHeight; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; framesEncoded=$encodedFrameCount; encodeFPS=$encodeFPS; realtimeFactor=$realTimeFactor; encodeSeconds=$encodeSeconds; validationLevel=$validationLevel; actualEncoder=$actualEncoder; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimateDeviationPercent=$(if ($estimateCountedInBatchTotal -and $estimatedEncodeSeconds -gt 0) { [math]::Round((($encodeSeconds + $estimateSampleElapsedSeconds) - $estimatedEncodeSeconds) / $estimatedEncodeSeconds * 100,0) } else { $null }); ffmpegLog=$fileLogPath } -Key -Tone ok
     }
     catch {
         $catchRan = $true
@@ -2362,7 +2427,23 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
 $ffmpegVersion = (& $script:FFmpeg -version 2>$null | Select-Object -First 1)
 $script:FFmpegVersion = [string]$ffmpegVersion
-Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | OutputMode=$OutputMode | Profile=$Profile | Encoder=$Encoder | 速率控制=$(if ($Encoder -eq "auto") { "AUTO(8-bit SDR AMF / 10-bit x265)" } elseif ($Encoder -eq "amf-hevc") { "AMF $AmfRateControl" } else { "x265 CRF" }) | AMF速率控制=$(if ($Encoder -ne "x265") { "$AmfRateControl quality=$AmfQuality qp=$AmfQpI/$AmfQpP vbaq=$([int][bool]$AmfVbaq) pa=$([int][bool]$AmfPreAnalysis)" } else { "不适用" }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { [string]$DecoderThreads } else { "默认(全部核)" }) 滤镜线程=$(if ($FilterThreads -gt 0) { [string]$FilterThreads } else { "默认(全部核)" }) | 隔行=$InterlacePolicy | 预估采样=${EstimateSampleSeconds}s | 温控=$(if ($ThermalMaxC -gt 0) { "阈值 $ThermalMaxC℃ / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃（$(if ($ThermalRequireSensor) { "无传感器即停" } else { "无传感器则仅告警" })）" } else { "关闭" }) | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 收益门槛=$(if ($MinGainPercent -gt 0) { "$MinGainPercent%" } else { "关闭" }) | 预估收益不足时跳过=$([bool]$SkipIfEstimatedGainBelowThreshold) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; resumeFingerprint=$ResumeFingerprint }
+# ---- Human-facing batch header -------------------------------------------------------------
+# Three key lines instead of one 2 KB parameter wall: where it writes, which codec it will use and
+# what it refuses to publish. The full parameter dump stays one DEBUG line below for the record.
+$modeText = if ($script:SourceOutputMode) { "源目录输出，每个源旁写 <原名>.hevc.mp4" } else { "外部输出，镜像目录树" }
+$policyText = switch ($Encoder) {
+    "auto" { "auto — SDR 8-bit 4:2:0 → AMF hevc_amf（$AmfRateControl quality=$AmfQuality QP $AmfQpI/$AmfQpP），10-bit → x265 $Preset Main10（pools $X265Pools/ft $X265FrameThreads）" }
+    "amf-hevc" { "固定 AMF hevc_amf（$AmfRateControl quality=$AmfQuality QP $AmfQpI/$AmfQpP）" }
+    default { "固定 x265 $Preset（CRF $CRF，pools $X265Pools/ft $X265FrameThreads）" }
+}
+$guardText = "收益门槛 $(if ($MinGainPercent -gt 0) { "$MinGainPercent%，不足不发布" } else { "关闭（变大也发布）" }) · 隔行 $(if ($InterlacePolicy -eq "auto") { "auto（bwdif 去隔行）" } else { "skip（保护性跳过）" }) · 预估采样 $(if ($EstimateSampleSeconds -gt 0) { "$EstimateSampleSeconds 秒" } else { "关闭" }) · 温控 $(if ($ThermalMaxC -gt 0) { "$ThermalMaxC℃ 停 / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃" } else { "关闭" }) · 挂起看门狗 $(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" })"
+Write-Log "本批任务：$resolvedInput → $($script:OutputRoot)（$modeText）| Profile=$Profile | $(if ($Plan) { "计划模式：只判定，不编码、不写产物" } else { "开始执行" })" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; resumeFingerprint=$ResumeFingerprint; plan=[bool]$Plan; logDirectory=$script:LogFile } -Key -Tone batch
+Write-Log "编码策略：$policyText" "INFO" "batch-start-policy" @{ encoder=$Encoder; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; preset=$Preset; crf=$CRF } -Key -Tone decision
+Write-Log "保护策略：$guardText" "INFO" "batch-start-guard" @{ minGainPercent=$MinGainPercent; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; thermalMaxC=$ThermalMaxC; stallTimeoutSeconds=$StallTimeoutSeconds } -Key -Tone decision
+if ($Plan -and $script:SourceOutputMode) {
+    Write-Log "计划模式不写入源目录：计划报表与日志位于 $logDir" "INFO" "plan-log-location" @{ logDir=$logDir; inputRoot=$script:InputRoot } -Key -Tone note
+}
+Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | OutputMode=$OutputMode | Profile=$Profile | Encoder=$Encoder | 速率控制=$(if ($Encoder -eq "auto") { "AUTO(8-bit SDR AMF / 10-bit x265)" } elseif ($Encoder -eq "amf-hevc") { "AMF $AmfRateControl" } else { "x265 CRF" }) | AMF速率控制=$(if ($Encoder -ne "x265") { "$AmfRateControl quality=$AmfQuality qp=$AmfQpI/$AmfQpP vbaq=$([int][bool]$AmfVbaq) pa=$([int][bool]$AmfPreAnalysis)" } else { "不适用" }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { [string]$DecoderThreads } else { "默认(全部核)" }) 滤镜线程=$(if ($FilterThreads -gt 0) { [string]$FilterThreads } else { "默认(全部核)" }) | 隔行=$InterlacePolicy | 预估采样=${EstimateSampleSeconds}s | 温控=$(if ($ThermalMaxC -gt 0) { "阈值 $ThermalMaxC℃ / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃（$(if ($ThermalRequireSensor) { "无传感器即停" } else { "无传感器则仅告警" })）" } else { "关闭" }) | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 收益门槛=$(if ($MinGainPercent -gt 0) { "$MinGainPercent%" } else { "关闭" }) | 预估收益不足时跳过=$([bool]$SkipIfEstimatedGainBelowThreshold) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "DEBUG" "batch-start-params" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; resumeFingerprint=$ResumeFingerprint }
 $scanTimer = [Diagnostics.Stopwatch]::StartNew()
 $files = @(Get-VideoFiles -Path $resolvedInput -Recurse ([bool]$Recursive) -IsDirectory $inputIsDirectory | Sort-Object FullName)
 $scanTimer.Stop()
@@ -2374,7 +2455,7 @@ if ($files.Count -eq 0) {
 }
 $totalSourceBytes = Get-SafeSum -Items $files -Property "Length"
 $script:PendingSourceBytes = [double]$totalSourceBytes
-Write-Log "扫描完成：发现 $($files.Count) 个视频文件，总计 $(Format-ByteSize $totalSourceBytes)，扫描耗时 $([math]::Round($scanTimer.Elapsed.TotalSeconds,1)) 秒" "INFO" "batch-scan" @{ fileCount=$files.Count; totalSourceBytes=$totalSourceBytes; scanSeconds=[math]::Round($scanTimer.Elapsed.TotalSeconds,2) }
+Write-Log "扫描完成：发现 $($files.Count) 个视频文件，总计 $(Format-ByteSize $totalSourceBytes)，扫描耗时 $([math]::Round($scanTimer.Elapsed.TotalSeconds,1)) 秒" "INFO" "batch-scan" @{ fileCount=$files.Count; totalSourceBytes=$totalSourceBytes; scanSeconds=[math]::Round($scanTimer.Elapsed.TotalSeconds,2) } -Key -Tone decision
 # Before any encoding: refuse a batch whose sources map onto the same output file. This runs even
 # with -Overwrite, because overwriting one archive with another is never the intended repair.
 Assert-NoOutputCollision -Files @($files)
@@ -2518,7 +2599,8 @@ try {
     }
     $summary | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:SummaryFile -Encoding UTF8
     $script:SummaryWritten = $true
-    Write-Log "批次结束 | 发现=$($files.Count) 成功=$success 失败=$failed 跳过=$skipped | 新编码输出=$(Format-ByteSize $outputBytesAll) | 已验证输出=$(Format-ByteSize $verifiedOutputBytes) | 已验证压缩率=$verifiedReductionPercent% | 完整解码验证=$($fullDecodeVerifiedRows.Count)/$($verifiedRows.Count)（仅结构 $($structureOnlyRows.Count)，等级未知 $($unknownValidationRows.Count)） | 报告=$script:CsvFile" "INFO" "batch-finish" @{ filesFound=$files.Count; success=$success; failed=$failed; skipped=$skipped; encodedOutputBytes=$outputBytesAll; verifiedOutputBytes=$verifiedOutputBytes; verifiedSourceBytes=$verifiedSourceBytes; verifiedFileCount=$verifiedRows.Count; fullDecodeVerifiedFileCount=$fullDecodeVerifiedRows.Count; structureOnlyFileCount=$structureOnlyRows.Count; unknownValidationFileCount=$unknownValidationRows.Count; summary=$script:SummaryFile; report=$script:CsvFile }
+    Write-Log ("本批净值：源 {0} → 已验证产物 {1}，减少 {2}（{3:N2}%）| 耗时 {4} | 平均 {5:N2} 倍速" -f (Format-ByteSize $verifiedSourceBytes),(Format-ByteSize $verifiedOutputBytes),(Format-ByteSize ([math]::Max(0,$verifiedSourceBytes - $verifiedOutputBytes))),$verifiedReductionPercent,(Format-Clock $batchElapsed.TotalSeconds),$(if ($batchElapsed.TotalSeconds -gt 0) { [double](Get-SafeSum -Items $verifiedRows -Property "DurationSeconds") / $batchElapsed.TotalSeconds } else { 0 })) "INFO" "batch-net" @{ verifiedSourceBytes=$verifiedSourceBytes; verifiedOutputBytes=$verifiedOutputBytes; savedBytes=[math]::Max(0,$verifiedSourceBytes - $verifiedOutputBytes); verifiedReductionPercent=$verifiedReductionPercent; elapsedSeconds=[math]::Round($batchElapsed.TotalSeconds,1) } -Key -Tone ok
+    Write-Log "批次结束 | 发现=$($files.Count) 成功=$success 失败=$failed 跳过=$skipped | 新编码输出=$(Format-ByteSize $outputBytesAll) | 已验证输出=$(Format-ByteSize $verifiedOutputBytes) | 已验证压缩率=$verifiedReductionPercent% | 完整解码验证=$($fullDecodeVerifiedRows.Count)/$($verifiedRows.Count)（仅结构 $($structureOnlyRows.Count)，等级未知 $($unknownValidationRows.Count)） | 报告=$script:CsvFile" "INFO" "batch-finish" @{ filesFound=$files.Count; success=$success; failed=$failed; skipped=$skipped; encodedOutputBytes=$outputBytesAll; verifiedOutputBytes=$verifiedOutputBytes; verifiedSourceBytes=$verifiedSourceBytes; verifiedFileCount=$verifiedRows.Count; fullDecodeVerifiedFileCount=$fullDecodeVerifiedRows.Count; structureOnlyFileCount=$structureOnlyRows.Count; unknownValidationFileCount=$unknownValidationRows.Count; summary=$script:SummaryFile; report=$script:CsvFile } -Key -Tone batch
 } finally {
     # Single restore point: normal end, empty input, collision pre-check, Ctrl+C and terminating
     # errors all pass through here. Exit-KeepAwake is idempotent, so nothing double-restores.
@@ -2562,11 +2644,8 @@ try {
     }
 }
 
-Write-Host "`n日志：$script:LogFile"
-Write-Host "事件：$script:EventsFile"
-Write-Host "CSV 报告：$script:CsvFile"
-Write-Host "汇总：$script:SummaryFile"
-Write-Host "FFmpeg 详细日志：$script:FfmpegLogDir"
+Write-Host ""
+Write-Log "产物与报告 | 日志=$script:LogFile | 事件=$script:EventsFile | CSV=$script:CsvFile | 汇总=$script:SummaryFile | FFmpeg 日志=$script:FfmpegLogDir" "INFO" "batch-artifacts" @{ log=$script:LogFile; events=$script:EventsFile; report=$script:CsvFile; summary=$script:SummaryFile; ffmpegLogs=$script:FfmpegLogDir } -Key -Tone note
 $global:FFmpegBatchExitCode = if ($failed -gt 0 -or $script:ThermalHalted) { 1 } else { 0 }
 if ($script:ThermalHalted) {
     # Not the same as a failure: every file that ran finished cleanly. But the batch is incomplete,

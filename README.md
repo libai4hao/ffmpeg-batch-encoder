@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.17.0
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.17.1
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR/Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -33,6 +33,8 @@
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
 - `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛），静态契约断言、秒级完成、不调用 ffmpeg/libvips
 - `Test-Video-Source-Output.ps1`：源目录输出与编码前 ETA 端到端回归（原文件 SHA-256 不变、sidecar、二次扫描排除、CSV/JSONL 估时）
+- `Test-Interlace-Policy.ps1`：隔行策略回归（tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED`、逐行源不加滤镜、unknown 场序按逐行处理），13 项断言
+- `Test-Encoder-Fallback.ps1`：AMF→x265 回退分类单测（磁盘满/写权限/源文件损坏不回退，编码器初始化失败与未知原因回退，IO 与编码器特征同时出现时以 IO 为准），22 项断言，不需要 FFmpeg
 - `Test-Video-MinGain.ps1`：视频侧收益门槛端到端回归（真 FFmpeg、6 秒 720p 双源）——关闭时变大仍发布并告警、门槛 3 时零产物零清单且临时文件已清、事件与 summary 计数一致、真省 82% 仍发布，20 项断言
 - `Test-Thermal-Guard.ps1`：温控守门回归——取值规则单测（两路传感器取最热、缺字段跳过、字符串数字、0 视为缺失）＋真实批次端到端（探针先报 95 ℃ 再报 45 ℃：`thermal-pause`→`thermal-resume`、两文件完成、退出码 0；探针不可读且 `-ThermalRequireSensor`：停机、零行、退出码 1），17 项断言
 - `Test-Image-Regression.ps1`：图片流水线端到端回归——12 组用例、35 项断言，样本现场合成（`gaussnoise` + `bandjoin`），不依赖 FFmpeg；覆盖报表字段、幂等续跑、源指纹、既有产物三态、graphics 直通、格式门禁、输出碰撞、`-WhatIf`、透明转 JPEG、缩放、验证等级与串行/并发逐字节一致
@@ -80,7 +82,8 @@ AMF 默认 `balanced + CQP QP I/P=24/26`，这是速度/质量的初始配置，
 
 - `-EstimateSampleSeconds 8`（默认）会在正式编码前用当前编码器/画面滤镜/流策略做一次短样本试编码，记录 `EstimatedEncodeSeconds`、预计文件大小、预计缩减比例、批次剩余时间与预计完成时间；样本默认从片头读取，电影片头与正片复杂度可能不同，必须把它视为估算值，正式编码进度会动态修正。设置 0 关闭采样。
 - `-OutputMode external`（默认）维持原有外部 `-OutputPath`；`-OutputMode source` 将每个输出写到源文件所在目录，统一命名为 `原名.hevc.mp4`，清单为 `原名.hevc.mp4.ffmpeg-batch.json`，日志放在输入根目录 `_logs`。两种模式不能同时传 `-OutputPath`。
-- 源目录模式默认排除 `*.hevc.mp4` 与残留的 `*.partial.mp4(.estimate.mp4)`，避免递归重跑时把自己的产物再次当成源；真实源文件若确实以 `.hevc.mp4` 结尾，可用 `-IncludeHevcNamedSources`。
+- 源目录模式默认排除 `*.hevc.mp4` 与残留的 `*.partial.mp4(.estimate.mp4)`，避免递归重跑时把自己的产物再次当成源；真实源文件若确实以 `.hevc.mp4` 结尾，可用 `-IncludeHevcNamedSources`。这条名字过滤只作用于源目录模式：外部输出模式里一个恰好叫 `xxx.partial.mp4` 的用户文件仍是正常源，不会被静默丢掉。两种模式下被排除的数量都会写一条 `已排除 N 个本工具产物或残留文件` 的关键行，避免"为什么扫到 0 个文件"没有答案。
+- `-Plan` 与 `-OutputMode source` 同时使用时**不写源目录**：计划报表与日志落在 `%TEMP%\ffmpeg-batch-encoder-plan-<时间戳>`，启动时打印路径（干跑不该在片库里留下 `_logs`）。
 - 预估收益提前跳过是可选的 `-SkipIfEstimatedGainBelowThreshold`，默认关闭，因为片头短样本不能代表整部电影。最终发布前的实际收益门槛默认 5%，与预估无关。
 
 ### 多分辨率预估
@@ -395,6 +398,24 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 `Write-Progress` 需要正常的 PowerShell 控制台宿主；如果在计划任务或重定向输出中运行，建议使用 `-NoProgress`，然后通过 JSONL 事件检索进度。
 
+### 关键信息突出显示（V3.17.1）
+
+批次日志默认是一行一件事，几十个文件之后很难看出"这批到底用了什么编码器、赚了多少、哪些被拦下了"。V3.17.1 起，控制台上以 `◆` 开头的行就是这些关键信息，其余仍是普通 INFO/DEBUG：
+
+- 批次级：本批任务（输入→输出、Profile、干跑与否）、编码策略（哪种源走哪个编码器）、保护策略（收益门槛/隔行/采样/温控/看门狗）、扫描结果（文件数 + 总字节）、本批净值（源 → 已验产物、减少多少、耗时、平均倍速）、批次结束、产物与报告位置。
+- 文件级：`编码器：amf-hevc（SDR 8-bit 4:2:0 → GPU，pix_fmt=yuv420p）`、`检测到隔行场序 tt，启用 bwdif…`、处理前预估、`成功：… | 编码器=… | 估时 00:02:10（实际 00:01:22，偏差 -37%）`、低收益跳过、回退、温控暂停/恢复、跳过原因。
+- 颜色只在交互式控制台启用：青=决策、绿=成功、黄=警告/跳过、红=失败、品红=批次边界。输出被重定向（计划任务、`> log.txt`）或指定 `-NoColor` 时自动退回纯文本；**日志文件、CSV、JSONL 里永远不写转义序列**，`◆` 会保留，JSONL 对应事件带 `"key": true`，可以直接筛关键事件：
+
+```powershell
+# 只看关键事件（V3.17.1 起）
+Get-Content D:\Encoded\Movies\_logs\events-*.jsonl | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object key
+
+# 控制台不想上色（例如把输出再转到工单系统）
+.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -Profile movie -NoColor
+```
+
+原来那条塞满所有参数的"批次开始"长行降级为 `DEBUG`（日志文件里仍可查，JSONL 的 `batch-start` 事件字段一个不少），控制台换成上面三行关键信息。
+
 ### 挂起看门狗（V3.8.8）
 
 进度读取改为带超时的异步等待：FFmpeg 连续 `-StallTimeoutSeconds` 秒（默认 600，0=关闭）没有任何 stdout 进度输出时，判定为挂起（坏盘、网络盘断连、驱动卡死等），终止该 FFmpeg 进程并把文件记为 `FAILED`（事件 `ffmpeg-stalled`），批次继续处理后续文件，不再整晚卡死。阈值必须至少为 `-ProgressRefreshSeconds` 的 3 倍，否则启动时直接拒绝。注意 `+faststart` 在编码结束后重写 moov  atom 期间也没有进度输出，多 GB 输出在慢盘上可能静默数十秒到数分钟，默认 600 秒已覆盖常见场景；网络盘输出建议显式调大阈值或关闭看门狗。1 秒的等待切片同时让 Ctrl+C 能及时中断。
@@ -453,6 +474,8 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 ```powershell
 .\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded-AMF" -Profile live -Encoder amf-hevc -Recursive
 ```
+
+`-Encoder auto` 的回退规则在 V3.17.1 起区分失败原因：只有**编码器初始化/编码**失败才回退 x265 并重跑；磁盘写满、写权限被拒、源文件损坏或读不到这类 IO/源问题直接判 `FAILED`（错误信息带分类），不再白跑一遍 x265——一小时素材在 slow 档上重试要三小时，最后还是同一个错误。分类规则是纯函数 `Get-EncoderFallbackVerdict`，由 `Test-Encoder-Fallback.ps1` 单测覆盖。
 
 ### 跳过已经是 HEVC 的源
 
@@ -783,7 +806,7 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.17.0）
+## 已知限制（V3.17.1）
 
 - **温控只在文件之间生效**：批次只会停在文件边界，不会因为温度升高中断正在进行的编码——中断一个 40 分钟的 4K 文件是纯损失。单个文件本身就长到会过热时（例如一小时以上的 4K），要靠 `-DecoderThreads`/`-FilterThreads`/`-X265Pools` 降档，而不是靠守护。
 - **温控没有内置传感器**：Linux 上没有 LHM、Windows 上没装 HWiNFO/LHM 时读不到温度。默认只告警一次并继续跑，夜批要硬保护必须显式 `-ThermalRequireSensor`，同时确保探针命令真的能输出 JSON。

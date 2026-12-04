@@ -172,7 +172,14 @@ _logs\summary[-image]-<runId>.json   批次汇总
 _logs\vips-<runId>\...               libvips 原生输出（仅图片侧）
 ```
 
-优先看 CSV 和 summary，别去读事件流。常用检索：
+优先看 CSV 和 summary，别去读事件流。控制台上以 `◆` 开头的是关键行（本批任务、编码策略、保护策略、扫描结果、每文件的编码器选择/预估/结果/跳过原因、本批净值、批次结束、产物位置）；其余是过程细节。颜色只在交互式终端出现，重定向或 `-NoColor` 时是纯文本，日志/CSV/JSONL 永远不含转义序列；JSONL 里对应事件带 `"key": true`，可以单独筛。
+
+```powershell
+# 只要关键事件：编码器路由、预估、收益门槛、跳过原因、批次净值
+Get-Content D:\Encoded\Movies\_logs\events-*.jsonl | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object key
+```
+
+常用检索：
 
 ```powershell
 .\Search-Logs.ps1 -Root "D:\Encoded" -FailuresOnly -RecordType Report     # 只看真正失败的
