@@ -348,7 +348,7 @@ foreach ($name in $testProfiles) {
                         $microseconds = 0.0
                         if ([double]::TryParse([string]$lastState["out_time_us"],[Globalization.NumberStyles]::Any,[Globalization.CultureInfo]::InvariantCulture,[ref]$microseconds)) { $outTime = $microseconds/1000000.0 }
                     }
-                    $percent = [math]::Min(99.9,[math]::Max(0,($outTime/[double]$effectiveSampleSeconds)*100))
+                    $percent = [math]::Min(99.9,[math]::Max([double]0.0,($outTime/[double]$effectiveSampleSeconds)*100))
                     $speed = 0.0
                     if ($lastState.ContainsKey("speed")) {
                         $speedText = ([string]$lastState["speed"]).TrimEnd('x')
@@ -357,7 +357,7 @@ foreach ($name in $testProfiles) {
                     if (-not $NoProgress) {
                         $fpsNow = if ($lastState.ContainsKey("fps")) { [string]$lastState["fps"] } else { "?" }
                         $bitrateNow = if ($lastState.ContainsKey("bitrate")) { [string]$lastState["bitrate"] } else { "?" }
-                        $eta = if ($speed -gt 0) { [math]::Max(0,($effectiveSampleSeconds-$outTime)/$speed) } else { -1 }
+                        $eta = if ($speed -gt 0) { [math]::Max([double]0.0,($effectiveSampleSeconds-$outTime)/$speed) } else { -1 }
                         Write-Progress -Id 20 -Activity "FFmpeg 基准测试" -Status ("{0} | {1}% | {2}/{3} | FPS {4} | speed {5:N2}x | bitrate {6} | ETA {7}" -f $name,[math]::Round($percent,1),(Format-Clock $outTime),(Format-Clock $effectiveSampleSeconds),$fpsNow,$speed,$bitrateNow,(Format-Clock $eta)) -PercentComplete $percent
                     }
                     if ($lastLog.Elapsed.TotalSeconds -ge 30) {
@@ -440,3 +440,4 @@ Write-BenchLog "基准测试结束 | 报告=$csvFile" "INFO" "benchmark-finish" 
 Write-Host "`nCSV 报告：$csvFile"
 Write-Host "运行日志：$logFile"
 Write-Host "结构化事件：$eventsFile"
+

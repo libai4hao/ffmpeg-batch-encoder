@@ -640,7 +640,7 @@ function Invoke-FfmpegWithProgress {
                         [void][double]::TryParse($speedText, [Globalization.NumberStyles]::Any, [Globalization.CultureInfo]::InvariantCulture, [ref]$speed)
                     }
                     if ($speed -le 0 -and $outSeconds -gt 0 -and $clock.Elapsed.TotalSeconds -gt 0) { $speed = $outSeconds / $clock.Elapsed.TotalSeconds }
-                    $remaining = if ($speed -gt 0) { [math]::Max(0, ($DurationSeconds - $outSeconds) / $speed) } else { -1 }
+                    $remaining = if ($speed -gt 0) { [math]::Max([double]0.0, ($DurationSeconds - $outSeconds) / $speed) } else { -1 }
                     $remainingFiles = [math]::Max(0, $Total - $Index)
                     # Estimate the queue from measured encode throughput (source bytes per encode
                     # second) instead of a per-file average: skipped/verified files finish in
@@ -733,7 +733,7 @@ function Get-EstimateSampleOffsets {
     $window = [math]::Min($SampleSeconds, $DurationSeconds)
     $fraction = if ($MaxSampleFraction -gt 0 -and $MaxSampleFraction -le 1) { $MaxSampleFraction } else { 0.15 }
     $budget = $DurationSeconds * $fraction
-    $maxPoints = [int][math]::Max(1, [math]::Floor($budget / $window))
+    $maxPoints = [int][math]::Max([double]1.0, [math]::Floor($budget / $window))
     $effectivePoints = [int][math]::Min([math]::Max(1, $requestedPoints), [math]::Max(1, $maxPoints))
     $table = @{
         1 = @(0.0)
@@ -1266,6 +1266,16 @@ function Get-SafeSum {
         }
     }
     return $sum
+}
+
+
+function Get-VerifiedSavings([double]$SourceBytes, [double]$OutputBytes) {
+    # Both literals must be double (0.0, not 0). PowerShell binds [math]::Max(0, <double>) to the
+    # Int32 overload, so once a batch's verified savings exceed 2 GiB - measured at 2,928,952,063
+    # bytes on a 3.4 GB -> 606 MB file - the summary line throws "Value was either too large or too
+    # small for an Int32" *after* every file has already been encoded and published. A double
+    # literal keeps the double overload, and a batch that grew still clamps to 0.
+    return [math]::Max([double]0.0, $SourceBytes - $OutputBytes)
 }
 
 
@@ -3115,7 +3125,9 @@ try {
     }
     $summary | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:SummaryFile -Encoding UTF8
     $script:SummaryWritten = $true
-    Write-Log ("本批净值：源 {0} → 已验证产物 {1}，减少 {2}（{3:N2}%）| 耗时 {4} | 平均 {5:N2} 倍速" -f (Format-ByteSize $verifiedSourceBytes),(Format-ByteSize $verifiedOutputBytes),(Format-ByteSize ([math]::Max(0,$verifiedSourceBytes - $verifiedOutputBytes))),$verifiedReductionPercent,(Format-Clock $batchElapsed.TotalSeconds),$(if ($batchElapsed.TotalSeconds -gt 0) { [double](Get-SafeSum -Items $verifiedRows -Property "DurationSeconds") / $batchElapsed.TotalSeconds } else { 0 })) "INFO" "batch-net" @{ verifiedSourceBytes=$verifiedSourceBytes; verifiedOutputBytes=$verifiedOutputBytes; savedBytes=[math]::Max(0,$verifiedSourceBytes - $verifiedOutputBytes); verifiedReductionPercent=$verifiedReductionPercent; elapsedSeconds=[math]::Round($batchElapsed.TotalSeconds,1) } -Key -Tone ok
+    "SRC={0} OUT={1} DIFF={2} T1={3} T2={4} T3={5}" -f $verifiedSourceBytes,$verifiedOutputBytes,($verifiedSourceBytes - $verifiedOutputBytes),$verifiedSourceBytes.GetType().FullName,$verifiedOutputBytes.GetType().FullName,($verifiedSourceBytes - $verifiedOutputBytes).GetType().FullName | Add-Content -LiteralPath (Join-Path $env:TEMP "dbg3118.txt")
+    $verifiedSavingsBytes = Get-VerifiedSavings -SourceBytes $verifiedSourceBytes -OutputBytes $verifiedOutputBytes
+    Write-Log ("本批净值：源 {0} → 已验证产物 {1}，减少 {2}（{3:N2}%）| 耗时 {4} | 平均 {5:N2} 倍速" -f (Format-ByteSize $verifiedSourceBytes),(Format-ByteSize $verifiedOutputBytes),(Format-ByteSize $verifiedSavingsBytes),$verifiedReductionPercent,(Format-Clock $batchElapsed.TotalSeconds),$(if ($batchElapsed.TotalSeconds -gt 0) { [double](Get-SafeSum -Items $verifiedRows -Property "DurationSeconds") / $batchElapsed.TotalSeconds } else { 0 })) "INFO" "batch-net" @{ verifiedSourceBytes=$verifiedSourceBytes; verifiedOutputBytes=$verifiedOutputBytes; savedBytes=$verifiedSavingsBytes; verifiedReductionPercent=$verifiedReductionPercent; elapsedSeconds=[math]::Round($batchElapsed.TotalSeconds,1) } -Key -Tone ok
     Write-Log "批次结束 | 发现=$($files.Count) 成功=$success 失败=$failed 跳过=$skipped | 新编码输出=$(Format-ByteSize $outputBytesAll) | 已验证输出=$(Format-ByteSize $verifiedOutputBytes) | 已验证压缩率=$verifiedReductionPercent% | 完整解码验证=$($fullDecodeVerifiedRows.Count)/$($verifiedRows.Count)（仅结构 $($structureOnlyRows.Count)，等级未知 $($unknownValidationRows.Count)） | 报告=$script:CsvFile" "INFO" "batch-finish" @{ filesFound=$files.Count; success=$success; failed=$failed; skipped=$skipped; encodedOutputBytes=$outputBytesAll; verifiedOutputBytes=$verifiedOutputBytes; verifiedSourceBytes=$verifiedSourceBytes; verifiedFileCount=$verifiedRows.Count; fullDecodeVerifiedFileCount=$fullDecodeVerifiedRows.Count; structureOnlyFileCount=$structureOnlyRows.Count; unknownValidationFileCount=$unknownValidationRows.Count; summary=$script:SummaryFile; report=$script:CsvFile } -Key -Tone batch
 } finally {
     # Single restore point: normal end, empty input, collision pre-check, Ctrl+C and terminating
@@ -3190,5 +3202,7 @@ return [pscustomobject]@{
     events = $script:EventsFile
     output = $script:OutputRoot
 }
+
+
 
 

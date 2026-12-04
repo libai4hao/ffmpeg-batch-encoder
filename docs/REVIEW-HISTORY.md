@@ -1,4 +1,4 @@
-# 审查记录（合并版）
+﻿# 审查记录（合并版）
 
 本文合并自原仓库根目录的 `CODE-REVIEW.md`、`REVIEW-V3.8.6.md`、`CONSISTENCY-AUDIT.md`，并补入 V3.9.0、V3.10.0 与 V3.10.1 三轮，按时间线排列。三份原文件已删除，需要逐字对照旧版时用 git 历史（例如 `git log --all -- CODE-REVIEW.md`）。正文里出现的「CODE-REVIEW」「CONSISTENCY-AUDIT」等旧名，指的就是本文对应章节。
 
@@ -23,7 +23,7 @@
 | Phase 0（引擎实测） | 图片子系统开工前的 libvips 能力验证 | 28 项契约实测：2 条原有断言需改写，新发现 APNG 静默丢帧、HEIC 不可写、线程并发无收益 | 新增 `Test-Image-Environment.ps1` + `docs/IMAGE-FORMAT-POLICY.md`，见 §8.5 |
 | Phase 1（实现自查） | `Compress-Image.ps1` 首轮实机跑批 | 3 个自引入缺陷（位深/容器格式混判、局部变量覆盖参数、门禁顺序）；批次汇总"源"口径易误读 | 提交前修复，见 §8.6 |
 
-## 2. 仍开放的问题（截至 V3.21.0）
+## 2. 仍开放的问题（截至 V3.21.1）
 
 尚未关闭，已进 `docs/PROJECT-PLAN.md` 路线图或列为已知限制：
 
@@ -40,7 +40,9 @@
 11. **硬解与 GPU 缩放默认关闭**：`-HardwareDecode d3d11va` / `-HardwareScale` 已实现，但本机背靠背实测全部慢于软解（见 `Performance-Estimates.md` §13），要等驱动或编码器改善后复测。
 12. **短片体积预估仍有 20% 以上偏差**：同一段番剧的 6 秒窗口差 5 倍，120 秒素材三点中位数仍在 −19%～−29%，5 分钟以内按 0.5–1.5 倍看。
 13. **x265 slow 的 ETA 偏乐观约 35%**：短窗口线程池表现好于整片，也可能不含最难场景；AMF 路径已收敛到 +11%～+12%。
-14. **GPU 采样只看到驱动愿意报的引擎**：V3.21.0 的 `Measure-Gpu-Counters.ps1` 在 AMD RX 6650 XT 上只能读到 `engtype_video`（编解码合并）+ `engtype_3d`，分不清解码与编码；Hot Spot 与 CPU 功耗依赖外部探针（本机无 HWiNFO/LHM），无探针时温度列留空。
+14. **GPU 采样仍要手工估时长**：`Measure-Gpu-Counters.ps1` 只有 `-DurationSeconds`，编码提前结束时剩下的采样全是空行。待加 `-UntilProcessId`/`-UntilProcessName`（进程消失后再补一个尾样本收尾）。
+15. **Hot Spot / CPU 功耗仍无自动读数**：本机没有 HWiNFO/LHM，温度列一直空着。待做 HWiNFO 共享内存（`Global\HWiNFO_SENS_SM2`）适配，替代"探针命令输出 JSON"。
+16. **GPU 采样只看到驱动愿意报的引擎**：`Measure-Gpu-Counters.ps1` 在 AMD RX 6650 XT 上只能读到 `engtype_video`（编解码合并）+ `engtype_3d`，分不清解码与编码，判读只能看"视频引擎是否打满"；NVIDIA 才有分开的四类。
 已关闭（历史记录里曾列为限制）：
 
 - 进度读取无看门狗 → V3.8.8 用 `ReadLineAsync` + `-StallTimeoutSeconds` 解决。
@@ -48,6 +50,8 @@
 - 隔行只按 `field_order` 判定 → V3.19.0 用 `unknown` 场序的三窗 `idet` 探测解决（`-InterlaceProbeSeconds`）。
 - 源指纹非内容哈希 → V3.15.0 默认 `-ResumeFingerprint hash`（清单补 `sourceSha256`），`metadata` 模式仅保留给大库快速续跑。
 - libvips 未进 PATH → V3.21.0 把 `D:\Tools\vips\bin` 追加到用户 PATH（备份 `C:\Users\li\path-backup-user-20261204.txt`），新进程直接解析 `vips.exe`/`vipsheader.exe`，图片脚本不再必须传 `-VipsPath`。
+- 批次净值在省下超过 2 GiB 时崩溃（`[math]::Max(0, <double>)` 绑到 Int32 重载，`2,928,952,063` 字节溢出）→ V3.21.1 用 `Get-VerifiedSavings` 修掉，并加契约断言。
+
 - GPU 引擎/显存/温度无独立采样 → V3.21.0 交付 `Measure-Gpu-Counters.ps1` + `Test-Gpu-Counters.ps1`（48 项），软解/硬解/硬解+720p 三路实测见 `Performance-Estimates.md` §16。
 - 图片侧只到 Phase 1 → Phase 2（清单/五态续跑/CSV/summary）与 Phase 3（`Search-Logs -MediaType`/契约测试）已在 V3.11.0–V3.15.0 交付，13 个图片套件在 V3.20.0 复跑全绿。
 - 竖屏素材被 `-MaxHeight` 压到 606×1080 → V3.9.0 新增 `-MaxShortEdge`。
@@ -765,3 +769,5 @@ Phase 2 实机矩阵（12 个场景）见 `docs/CODE-MAP.md` §10.7；契约测�
 | P3-12 | 已修代码 | Test-Environment 将 HDR 与 BT.2020 unknown 拆成两条提示 |
 
 另：`-FailuresOnly` 已与主脚本失败口径统一（含 stale/untracked/invalid 既有输出），CSV 行级别同步标为 ERROR；`VERSION.txt`、`CHANGELOG`、`CODE-REVIEW`、`CONSISTENCY-AUDIT` 均已同步到 3.8.2。编码参数、输出流结构与 sidecar `kitVersion=3.8` 未变，不需要重压已验证输出。
+
+

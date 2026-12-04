@@ -1,4 +1,4 @@
-# FFmpeg Multi-Resolution Batch Encoding Kit — V3.21.0
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.21.1
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -32,7 +32,7 @@
 - `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`：图片压缩子系统实施规格——方案已定稿、Phase 0/1/2 已落地（`Compress-Image.ps1` 清单、续跑、报表）
 - `docs/IMAGE-FORMAT-POLICY.md`：libvips 8.18.8 能力矩阵与保存契约实测记录（丢 alpha、APNG 不可见、`--vips-fatal` 退出码等）
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
-- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛），静态契约断言、秒级完成、不调用 ffmpeg/libvips
+- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛，以及批次净值超过 2 GiB 不溢出），54 项、秒级完成、不调用 ffmpeg/libvips
 - `Test-Video-Source-Output.ps1`：源目录输出与编码前 ETA 端到端回归（原文件 SHA-256 不变、sidecar、二次扫描排除、CSV/JSONL 估时）
 - `Test-Interlace-Policy.ps1`：隔行策略回归（tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED`、逐行源不加滤镜、unknown 场序按逐行处理），13 项断言
 - `Test-Interlace-Detection.ps1`：unknown 场序的 `idet` 探测单测——判据边界（19% 逐行 / 21% 隔行、<20 帧证据不足、TFF/BFF 悬殊定 `tt`/`bb`、接近定 `tb`）、三点取样位置递增且不越界、1 秒片窗口夹到 0、退化输入返回空，另有合成隔行/逐行样片跑真实 `idet` 验证计数可解析、方向正确、读不到源安静返回 `$null`，24 项断言
@@ -862,7 +862,7 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.21.0）
+## 已知限制（V3.21.1）
 
 - **GPU 采样看到的是驱动愿意报的东西**：AMD RX 6650 XT 只有一个 `engtype_video`（编解码合并）和一个 `engtype_3d`，没有独立的 VideoDecode/VideoEncode 计数器，所以这台机器上分不清"在解码"还是"在编码"，只能看视频引擎是否打满；换 NVIDIA 才会出现分开的四类。`Get-Counter` 全通配一次约 2 秒，采样间隔低于 3 秒意义不大；`typeperf` 虽快但实例集合在启动时固定，抓不到采样开始后才启动的 ffmpeg，因此没采用。
 - **Hot Spot / CPU 温度与功耗必须自带探针**：脚本不内置传感器读取，`-ThermalProbeCommand` 指什么就读什么（JSON 里按 `hotspot_c,edge_c,gpu_c,cpu_c` 顺序取第一个有值的），没有探针时回退 LHM `127.0.0.1:8085`；两者都没有就把 `ThermalC` 留空，不会造假数据。
@@ -922,6 +922,7 @@ D:\Encoded\Movies\
 
   唯一可能偏紧的是"96 MB 固定开销"这一项对 WebP：1 MP 时实测 52 MB，仍在 96 MB 之内，像素项也无人超越。所以不需要按格式加系数，`-MaxWorkers` 跑 WebP 的安全边界不变（本机 32 GB、空闲 4.3 GB 时请求 4 直接放行，请求 8 会被内存上限削到 4 并写 `workers-memory-capped`）。真正的成本差异在**耗时**（约 2.6 倍），不在内存。
 - **JXL 写端不支持透明**：`jxlsave` 对 1/3 band 正常（`--lossless` 回读与源逐像素一致），但 4 band 一律报 `JxlEncoderSetBasicInfo error`，所以将来即使放开 JXL 输出也不能承诺保 alpha；当前 JXL 既不作为输入也不作为输出。RAW 同理不在范围内——`dcrawload` 虽注册，但真机文件未验证，且去马赛克/白平衡/色彩矩阵由谁决定没有共识，建议外部转 16-bit TIFF（本工具已支持）再压。
+
 
 
 

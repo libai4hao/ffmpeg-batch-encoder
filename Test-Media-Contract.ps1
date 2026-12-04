@@ -477,6 +477,40 @@ if (Test-Path -LiteralPath $sweepPath) {
 }
 
 # ----------------------------------------------
+# 13. 批次净值的整数溢出（V3.21.1）
+# ----------------------------------------------
+# 真机翻车：3,399.57 MB → 606.30 MB 的单文件批次，在全部编码、校验、发布都成功之后，
+# 打印"本批净值"那一行抛 "Cannot convert argument val2 ... to type System.Int32"。
+# 原因是 [math]::Max(0, <double>) 会被 PowerShell 绑到 Int32 重载，只要省下的字节超过 2 GiB
+# 就溢出。这条契约必须覆盖"省了 2.9 GB"这个真实输入，否则补丁很容易退回原写法。
+$savingsText = Get-ScriptText $videoScript
+$savingsFn = (Get-Ast $videoScript).FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Get-VerifiedSavings"
+}, $true) | Select-Object -First 1
+if ($null -ne $savingsFn) {
+    try {
+        . ([scriptblock]::Create($savingsFn.Extent.Text))
+        $bigSaved = Get-VerifiedSavings -SourceBytes ([double]3564707531) -OutputBytes ([double]635755468)
+        $grown = Get-VerifiedSavings -SourceBytes ([double]100) -OutputBytes ([double]250)
+        $bigOk = ($bigSaved -eq [double]2928952063)
+        $grownOk = ($grown -eq [double]0)
+        Add-Result "汇总" "省下超 2 GiB 不溢出" "Get-VerifiedSavings 用 double 重载（实测 2,928,952,063 字节）" $(if ($bigOk) { "= $bigSaved" } else { "错误值 $bigSaved" }) $(if ($bigOk) { "PASS" } else { "FAIL" })
+        Add-Result "汇总" "变大时钳到 0" "输出大于源时净值为 0，不出现负数" $(if ($grownOk) { "= $grown" } else { "错误值 $grown" }) $(if ($grownOk) { "PASS" } else { "FAIL" })
+        $noIntLiteral = $savingsText -notmatch '::Max\(0,\s*\$verified'
+        Add-Result "汇总" "批次净值不再用 Int32 字面量" "本批净值两处都走 Get-VerifiedSavings" $(if ($noIntLiteral) { "无残留" } else { "仍有 [math]::Max(0,\$verified…)" }) $(if ($noIntLiteral) { "PASS" } else { "FAIL" })
+    } catch {
+        Add-Result "汇总" "省下超 2 GiB 不溢出" "Get-VerifiedSavings 可执行" $_.Exception.Message "FAIL"
+        Add-Result "汇总" "变大时钳到 0" "Get-VerifiedSavings 可执行" $_.Exception.Message "FAIL"
+        Add-Result "汇总" "批次净值不再用 Int32 字面量" "本批净值两处都走 Get-VerifiedSavings" $_.Exception.Message "FAIL"
+    }
+} else {
+    Add-Result "汇总" "省下超 2 GiB 不溢出" "Compress-Video.ps1 定义 Get-VerifiedSavings" "未找到函数" "FAIL"
+    Add-Result "汇总" "变大时钳到 0" "Compress-Video.ps1 定义 Get-VerifiedSavings" "未找到函数" "FAIL"
+    Add-Result "汇总" "批次净值不再用 Int32 字面量" "本批净值两处都走 Get-VerifiedSavings" "未找到函数" "FAIL"
+}
+
+# ----------------------------------------------
 # 汇总
 # ----------------------------------------------
 $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count
@@ -516,3 +550,4 @@ if ($OutputJson) {
 
 if ($fail -gt 0) { exit 1 }
 exit 0
+

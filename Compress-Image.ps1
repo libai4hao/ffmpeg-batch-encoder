@@ -1518,8 +1518,8 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             if ($longEdge -gt $MaxLongEdge) {
                 $scale = $MaxLongEdge / [double]$longEdge
                 $resize = [pscustomobject]@{
-                    Width = [int][math]::Max(1, [math]::Round($probe.Width * $scale))
-                    Height = [int][math]::Max(1, [math]::Round($probe.Height * $scale))
+                    Width = [int][math]::Max([double]1.0, [math]::Round($probe.Width * $scale))
+                    Height = [int][math]::Max([double]1.0, [math]::Round($probe.Height * $scale))
                 }
             }
         }
@@ -2204,3 +2204,4 @@ if ($ExitWithCode) { exit $global:ImageBatchExitCode }
     Exit-KeepAwake $script:KeepAwake
     Release-OutputMutex
 }
+

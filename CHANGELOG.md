@@ -1,5 +1,14 @@
 # Changelog
 
+## V3.21.1 — 修复批次净值在省下超过 2 GiB 时崩溃（2026-12-04）
+
+- **现象**：单文件批次 `3,399.57 MB → 606.30 MB`（省下 `2,928,952,063` 字节），编码、完整解码校验、发布全部成功之后，打印"本批净值"那一行抛 `Cannot convert argument "val2", with value: "2928952063", for "Max" to type "System.Int32"`。日志停在"文件处理完成"，终端看起来像整批失败，实际上产物已经落盘。
+- **根因**：`[math]::Max(0, <double>)` 在 PowerShell 里会被绑到 **Int32 重载**——只要第二个参数是 `[double]` 且超过 2^31 就溢出；把字面量写成 `0.0` 或先转 `[double]` 就走 double 重载。这与数据类型无关，只与重载解析有关，所以小批次永远测不出来。
+- **修复**：新增纯函数 `Get-VerifiedSavings([double]$SourceBytes, [double]$OutputBytes)`，两侧都是 double 字面量，输出比源大时照样钳到 0；"本批净值"行与 `batch-net` 事件复用同一个 `$verifiedSavingsBytes`，不再各算一次减法。
+- **同类加固**：进度行的剩余秒数、`Get-EstimateSampleOffsets` 的 `Floor` 点数上限、Benchmark 的百分比与 ETA、图片侧核心数比例，四处都是"int 字面量 + double 值"，一并改成 double 字面量；纯 int 的调用点（文件计数、QP、温度）不动。
+- **回归**：`Test-Media-Contract.ps1` 从 51 项增到 54 项——`2,928,952,063` 字节必须不抛异常、输出变大必须钳到 0、`Compress-Video.ps1` 不得退回 `[math]::Max(0,$verified…`。修完后重跑同一批次：退出码 0，`本批净值：源 3.32 GB → 606.30 MB，减少 2.73 GB（82.17%）`。
+- **未改变**：编码参数、`encoderParamHash`、清单 schema、`kitVersion`、状态枚举。
+
 ## V3.21.0 — GPU 引擎/显存/温度旁路采样与 libvips 入 PATH（2026-12-04）
 
 - **新脚本 `Measure-Gpu-Counters.ps1`**：独立进程按间隔读 `\GPU Engine(*)\Utilization Percentage` 与 `\GPU Adapter Memory(*)\Dedicated Usage`，写逐行 CSV + 汇总 JSON（均值/P95/峰值/有效样本数），默认 30 秒、间隔 3 秒。不参与编码，不改任何编码参数。

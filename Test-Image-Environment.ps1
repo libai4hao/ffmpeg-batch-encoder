@@ -497,7 +497,7 @@ if (-not $SkipTiming) {
             $timings[$threads] = $sw.ElapsedMilliseconds
             Add-Result -Area "并发" -Check ("单图 jpegsave concurrency=" + $threads) -Expected "信息性" -Actual ($sw.ElapsedMilliseconds.ToString() + " ms") -Verdict "PASS"
         }
-        $ratio = [double]$timings[1] / [math]::Max(1, [double]$timings[8])
+        $ratio = [double]$timings[1] / [math]::Max([double]1.0, [double]$timings[8])
         $verdict = "PASS"
         $note = "线程数对单图耗时收益有限，批量并发应走多进程"
         if ($ratio -lt 1.2) { $verdict = "WARN" }
@@ -566,3 +566,4 @@ if (-not $KeepArtifacts -and -not $WorkRoot) {
 
 if ($failures.Count -gt 0) { exit 1 }
 exit 0
+
