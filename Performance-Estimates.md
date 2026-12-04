@@ -348,7 +348,7 @@ FPS 是编码处理帧率，不是实时倍速。实时倍速 = 源片段时长 
 
 采样器自身的代价小于 2%：同一文件同一参数，带采样 383.87 FPS、不带采样 390.11 FPS；日志里的"平均倍速"会明显更低（7–9x），因为那个数字把探测与采样 ETA 的独立进程开销算进了批次墙钟时间。
 
-驱动的限制必须写清楚：**AMD RX 6650 XT 只暴露 `engtype_video`（编码与解码共用）与 `engtype_3d`**，没有独立的 VideoDecode/VideoEncode 计数器，所以 CSV 里 `EngineVideoDecode`/`EngineVideoEncode` 恒为 0，要看 `EngineVideo`。早期写死四类引擎的聚合会把主信号塞进 `EngineOther`，这正是改成动态引擎表的原因。温度列（Hot Spot / CPU）需要 `-ThermalProbeCommand` 有探针才填，本机没装 HWiNFO/LHM，因此三组数据的 `ThermalC` 为空——留空而不是补 0。
+驱动的限制必须写清楚：**AMD RX 6650 XT 只暴露 `engtype_video`（编码与解码共用）与 `engtype_3d`**，没有独立的 VideoDecode/VideoEncode 计数器，所以 CSV 里 `EngineVideoDecode`/`EngineVideoEncode` 恒为 0，要看 `EngineVideo`。早期写死四类引擎的聚合会把主信号塞进 `EngineOther`，这正是改成动态引擎表的原因。温度列（Hot Spot / CPU）当时需要 `-ThermalProbeCommand` 有探针才填，本机那轮没装 HWiNFO，因此三组数据的 `ThermalC` 为空——留空而不是补 0。V3.22.0 起采样器直接读 HWiNFO 共享内存（`-ThermalSource auto`，无需探针），CSV 增 `ThermalHotspotC`/`ThermalEdgeC`/`CpuPowerW`/`GpuPowerW` 四列，在装有 HWiNFO 的机器上重跑本节命令即可补齐温度与功耗。
 
 复现：
 
@@ -356,5 +356,6 @@ FPS 是编码处理帧率，不是实时倍速。实时倍速 = 源片段时长 
 .\Measure-Gpu-Counters.ps1 -DurationSeconds 600 -IntervalSeconds 3 -ProcessName ffmpeg -OutputDirectory .\gpu-samples
 .\Compress-Video.ps1 -InputPath D:\samples\a.mp4 -OutputPath .\out -Encoder amf-hevc -HardwareDecode d3d11va -MinGainPercent 0
 ```
+
 
 

@@ -12,7 +12,7 @@
 Compress-Video.ps1        主脚本：一个文件 = 一条视频流水线（路由、估时、编码、校验、发布）
 Run-NightBatch.ps1        批次编排：读 night-batch.json（或三个 -XxxInput 参数）串行调用主脚本，透传线程/AMF/温控参数
 Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比速度/体积，不改归档产物
-Measure-Gpu-Counters.ps1  旁路 GPU 采样（V3.21.0）：按间隔读 GPU Engine / Adapter Memory 计数器，输出逐行 CSV + 汇总 JSON，-ProcessName 只看编码进程；不参与编码
+Measure-Gpu-Counters.ps1  旁路 GPU 采样（V3.22.0）：按间隔读 GPU Engine / Adapter Memory 计数器，输出逐行 CSV + 汇总 JSON，-ProcessName 只看编码进程；温度/功耗优先读 HWiNFO 共享内存（\Global\HWiNFO_SENS_SM2），其次 -ThermalProbeCommand，再回退 LHM；不参与编码
 Invoke-Benchmark-Sweep.ps1 基准矩阵：pools × frame-threads（× AMF 档位）按轮次交错调 Benchmark-Profile 子进程，中位数/离散度/相对基线的速度与体积差 + 可选 VMAF
 Search-Logs.ps1           日志查询：读 JSONL 事件与 CSV，按状态/事件名/文件过滤
 Repair-ResumeManifest.ps1 旧清单补写：给 V3.14 及更早清单补 sourceSha256 / lastWriteUtcTicks（支持 -WhatIf，改写前留备份）
@@ -233,7 +233,7 @@ V3.20.0 现状：默认仍是 AMF 硬件编码 + CPU 解码/`scale`/`bwdif`；`-
 | `Test-Thermal-Guard.ps1`（V3.16.2） | 取值规则单测（AST 抽取 `Get-HottestTemperatureField`：两路取最热、只点名一路、字符串数字、缺字段、读 0、空列表）＋真实批次端到端（探针先 95 ℃ 后 45 ℃ → `thermal-pause`/`thermal-resume`、两文件完成、退出码 0；探针不可读 + `-ThermalRequireSensor` → 停机、零行、退出码 1）。17 项断言 | 改 `Get-ThermalReading` / `Wait-ThermalHeadroom` |
 | `Test-RepairManifest-Roundtrip.ps1`（V3.15.1） | 补写工具的日期保真与产物大小缺失边界：`.0000000Z` 字段不被改写、`SKIP_OUTPUT_SIZE_UNKNOWN` 时清单字节不变 | 改 `Repair-ResumeManifest.ps1` |
 | `Test-Profile-Consistency.ps1`（V3.10.1） | AST 静态提取 `$script:Profiles`（主脚本）与 `$profiles`（Benchmark），与 `profiles.json` 比对集合/CRF/x265 参数/描述，并校验两处 `-Profile` ValidateSet；无需 FFmpeg，约 1 秒 | 改任一 profile 定义 |
-| `Test-Gpu-Counters.ps1`（V3.21.0） | `Measure-Gpu-Counters.ps1` 的纯函数（AST 抽取）：实例名解析（`engtype_3d`/`video_decode`/`video_encode`/`copy`/下划线写法/非引擎行）、跨实例求和、未知引擎保留原名、AMD 通用 `video` 引擎不被折叠成 Other、`-ProcessIds` 过滤与"PID 不存在即不可用"、均值/P95/最近秩/峰值、温度字段回退；再跑一次 6 秒真实采样验证 CSV 表头、`ProcessMatched`、summary 计数与显存段，48 项断言（无 GPU Engine 计数器或 `-SkipLive` 时跳过后半段） | 改 `Measure-Gpu-Counters.ps1` 的解析/聚合/统计/温探 |
+| `Test-Gpu-Counters.ps1`（V3.22.0） | `Measure-Gpu-Counters.ps1` 的纯函数（AST 抽取）：实例名解析（`engtype_3d`/`video_decode`/`video_encode`/`copy`/下划线写法/非引擎行）、跨实例求和、未知引擎保留原名、AMD 通用 `video` 引擎不被折叠成 Other、`-ProcessIds` 过滤与"PID 不存在即不可用"、均值/P95/最近秩/峰值、温度字段回退、HWiNFO 共享内存解析（316/320 元素长度、ANSI 单位、签名与截断校验、GPU Fan 不得冒充 GPU 温度）与一条自建 `Local\` 映射的端到端用例；再跑一次 6 秒真实采样验证 CSV 表头、`ProcessMatched`、summary 计数与显存段，92 项断言（其中 8 项跑真实采样，无 GPU Engine 计数器或 `-SkipLive` 时跳过） | 改 `Measure-Gpu-Counters.ps1` 的解析/聚合/统计/温探 |
 
 四条测试自己会造 FFmpeg 桩（`Test-Stall-Watchdog`、`Test-Verify-Timeout`、`Test-Probe-Timeout`、`Test-Benchmark-Stall`），需要 dotnet SDK；缺 SDK 时自动跳过并告警。
 
@@ -430,6 +430,9 @@ Phase 2 追加的续跑与记账项：
 | worker 被强杀 | 运行中 `Stop-Process` 杀掉一个 worker | 该片 4 行按 `FAILED` 记账（原因指向 `worker-image-*-w<i>.console.log`）、其余 4 行 SUCCESS、exit=1 |
 | 父进程被强杀 | 运行中杀掉父 pwsh | 6 s 后无残留 worker（子进程每文件前查父 PID，消失即 `exit 1`） |
 | 并发期间第二实例 | 第一批并发运行中，对同一输出根再起一批 | 第二批整批 `SKIPPED_LOCKED`、exit=0（父进程持锁，worker 不参与抢锁） |
+
+
+
 
 
 

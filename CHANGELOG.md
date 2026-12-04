@@ -1,5 +1,14 @@
 # Changelog
 
+## V3.22.0 — GPU 采样器直接读 HWiNFO 共享内存（温度/功耗，2026-12-04）
+
+- **新增温度源：HWiNFO 共享内存**。`-ThermalSource auto|hwinfo|probe|lhm|off`，默认 `auto` = HWiNFO → 探针 → LHM。开一次映射（`\Global\HWiNFO_SENS_SM2`）保留整个采样期，每轮重读内容，不拉子进程，也不占用编码线程。
+- **读数元素长度自动推导**。HWiNFO 的元素布局有 316（packed）与 320（aligned）两种历史版本，头部只给段字节数；脚本按整除关系推导元素长度，再由 `元素长度 - 32` 得值偏移。写死一种时值会整体偏 4 字节，读出来是"像温度但不是温度"的数。
+- **字段映射带单位与量程校验**：标签认 Hot Spot / Edge / GPU / CPU Package / CPU Package Power / GPU Power，温度必须单位含 `°C`、功耗必须 `W`，再做量程过滤，所以 `GPU Fan`（RPM）不会被当成 GPU 温度。标签按系统 ANSI 代码页解码，中文标签不会变乱码。
+- **CSV 追加四列**：`ThermalHotspotC`、`ThermalEdgeC`、`CpuPowerW`、`GpuPowerW` 追加在 `SampleSeconds` 之后（按列名读的老脚本不受影响）；读不到的字段留空而不是 0。汇总 JSON 增 `thermal`（四字段各自的均值/P95/峰值）与 `hwInfo`（共享内存名、是否可用、元素长度、传感器/读数条数、错误原因）。
+- **失败要能看到原因**：HWiNFO 没跑、没开共享内存支持、或免费版启动满 12 小时自动关闭时，`thermalNote` 与 `hwInfo.error` 写明是哪一种，采样继续、不中断、不伪造读数；也可以退回 `-ThermalProbeCommand` 或 LHM。
+- **测试**：`Test-Gpu-Counters.ps1` 从 48 项增到 92 项——合成缓冲区解析（316/320 两种元素长度、ANSI 单位、签名校验、截断与空缓冲）、字段映射（GPU Fan 的 RPM 不能冒充 GPU 温度）、以及"自己发布一块 `Local\` 同名共享内存让采样器真跑一遍"的端到端用例（不需要装 HWiNFO）。
+- **未改变**：编码参数、`encoderParamHash`、清单 schema、`kitVersion`、状态枚举；采样器依旧不参与编码。
 ## V3.21.1 — 修复批次净值在省下超过 2 GiB 时崩溃（2026-12-04）
 
 - **现象**：单文件批次 `3,399.57 MB → 606.30 MB`（省下 `2,928,952,063` 字节），编码、完整解码校验、发布全部成功之后，打印"本批净值"那一行抛 `Cannot convert argument "val2", with value: "2928952063", for "Max" to type "System.Int32"`。日志停在"文件处理完成"，终端看起来像整批失败，实际上产物已经落盘。
@@ -536,5 +545,7 @@
 ## V2.0
 
 - 增加基准测试、源媒体保护性检测、压缩率统计和相对目录保留。
+
+
 
 

@@ -97,24 +97,161 @@ $stSingle = Get-GpuSampleStatistics -Values @(7.5)
 Assert-That ($stSingle.Mean -eq 7.5 -and $stSingle.P95 -eq 7.5 -and $stSingle.Max -eq 7.5) "单样本三个统计量都应是它自己"
 
 # --- 4. 温度字段回退 -------------------------------------------------------------
+. ([scriptblock]::Create((Get-FunctionText $sampler "ConvertFrom-HwInfoLabel")))
+. ([scriptblock]::Create((Get-FunctionText $sampler "ConvertFrom-HwInfoSensorBuffer")))
+. ([scriptblock]::Create((Get-FunctionText $sampler "Get-HwInfoThermalField")))
+. ([scriptblock]::Create((Get-FunctionText $sampler "Read-HwInfoSnapshot")))
+. ([scriptblock]::Create((Get-FunctionText $sampler "Open-HwInfoSharedMemory")))
+. ([scriptblock]::Create((Get-FunctionText $sampler "Close-HwInfoSharedMemory")))
 . ([scriptblock]::Create((Get-FunctionText $sampler "Get-GpuThermalSample")))
 $probe = Join-Path ([IO.Path]::GetTempPath()) ("gpuprobe-" + [guid]::NewGuid().ToString("N") + ".ps1")
 try {
     Set-Content -LiteralPath $probe -Encoding utf8 -Value 'Write-Output ''{"hotspot_c": 71.5, "cpu_c": 55}'''
     $thermal = Get-GpuThermalSample -ProbeCommand (Get-Command pwsh).Source -ProbeArguments @("-NoProfile", "-File", $probe) -Fields "hotspot_c,edge_c"
-    Assert-That ($null -ne $thermal) "探针输出了 hotspot_c 就应该读到读数"
+    Assert-That ($thermal.Available) "探针输出了 hotspot_c 就应该读到读数"
     Assert-That ($thermal.Celsius -eq 71.5) "应读到 71.5℃，实际 $($thermal.Celsius)"
     Assert-That ($thermal.Source -eq "probe:hotspot_c") "来源应记到字段名，实际 $($thermal.Source)"
     $thermalCpu = Get-GpuThermalSample -ProbeCommand (Get-Command pwsh).Source -ProbeArguments @("-NoProfile", "-File", $probe) -Fields "nonexistent,cpu_c"
     Assert-That ($thermalCpu.Celsius -eq 55) "首选字段缺失应回退到 cpu_c，实际 $($thermalCpu.Celsius)"
     Set-Content -LiteralPath $probe -Encoding utf8 -Value 'Write-Output ''{"other": 1}'''
     $thermalNone = Get-GpuThermalSample -ProbeCommand (Get-Command pwsh).Source -ProbeArguments @("-NoProfile", "-File", $probe) -Fields "hotspot_c"
-    Assert-That ($null -eq $thermalNone) "没有任何候选字段时应返回 null（并继续尝试 LHM，本机通常也没有）"
+    Assert-That (-not $thermalNone.Available) "没有任何候选字段时不应判为可用（并继续尝试 LHM，本机通常也没有）"
+    Assert-That ($null -eq $thermalNone.Celsius -and $thermalNone.Note) "读不到时 Celsius 为空且带原因说明，实际 Note=$($thermalNone.Note)"
 } finally {
     if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue }
 }
 
-# --- 5. 真实采样（可选） ---------------------------------------------------------
+# --- 5. HWiNFO 共享内存解析 -----------------------------------------------------
+# 用合成缓冲区把布局钉住：解读数元素长度（316 packed / 320 aligned）与值偏移，错 4 个字节就是
+# 一堆"看着像温度"的垃圾数，没有断言根本发现不了。真机 HWiNFO 不在时这段也能跑。
+function Set-TestAscii([byte[]]$Buffer, [int]$Offset, [int]$Length, [string]$Text) {
+    $bytes = [Text.Encoding]::ASCII.GetBytes($Text)
+    [Array]::Copy($bytes, 0, $Buffer, $Offset, [math]::Min($bytes.Length, $Length - 1))
+}
+function Set-TestAnsi([byte[]]$Buffer, [int]$Offset, [int]$Length, [string]$Text) {
+    $bytes = $null
+    try { $bytes = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage).GetBytes($Text) } catch { }
+    if ($null -eq $bytes -or $bytes.Length -eq 0) { $bytes = [Text.Encoding]::ASCII.GetBytes($Text) }
+    [Array]::Copy($bytes, 0, $Buffer, $Offset, [math]::Min($bytes.Length, $Length - 1))
+}
+function New-HwInfoTestImage([int]$ElementSize) {
+    $sensors = @("CPU [#0]: Intel Core i5-13400F", "GPU [#1]: AMD Radeon RX 6650 XT")
+    $readings = @(
+        @{ Sensor = 0; Label = "CPU Package"; Unit = "°C"; Value = 62.5 }
+        @{ Sensor = 0; Label = "CPU Package Power"; Unit = "W"; Value = 88.2 }
+        @{ Sensor = 1; Label = "GPU Temperature (Edge)"; Unit = "°C"; Value = 55.0 }
+        @{ Sensor = 1; Label = "GPU Hot Spot Temperature"; Unit = "°C"; Value = 71.5 }
+        @{ Sensor = 1; Label = "GPU Power"; Unit = "W"; Value = 96.3 }
+        @{ Sensor = 1; Label = "GPU Fan"; Unit = "RPM"; Value = 1200 }
+    )
+    $sensorBytes = 264 * $sensors.Count
+    $readingBytes = $ElementSize * $readings.Count
+    $sensorOffset = 40
+    $readingOffset = $sensorOffset + $sensorBytes
+    $buffer = New-Object byte[] ($readingOffset + $readingBytes)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]0x53695748), 0, $buffer, 0, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]2), 0, $buffer, 4, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]0), 0, $buffer, 8, 4)
+    [Array]::Copy([BitConverter]::GetBytes([int64]0), 0, $buffer, 16, 8)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$sensorOffset), 0, $buffer, 24, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$sensorBytes), 0, $buffer, 28, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$readingOffset), 0, $buffer, 32, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$readingBytes), 0, $buffer, 36, 4)
+    for ($i = 0; $i -lt $sensors.Count; $i++) {
+        $o = $sensorOffset + $i * 264
+        [Array]::Copy([BitConverter]::GetBytes([uint32]$i), 0, $buffer, $o, 4)
+        [Array]::Copy([BitConverter]::GetBytes([uint32]0), 0, $buffer, $o + 4, 4)
+        Set-TestAscii $buffer ($o + 8) 128 $sensors[$i]
+        Set-TestAscii $buffer ($o + 136) 128 $sensors[$i]
+    }
+    $valueOffset = $ElementSize - 32
+    for ($i = 0; $i -lt $readings.Count; $i++) {
+        $o = $readingOffset + $i * $ElementSize
+        $r = $readings[$i]
+        [Array]::Copy([BitConverter]::GetBytes([uint32]1), 0, $buffer, $o, 4)
+        [Array]::Copy([BitConverter]::GetBytes([uint32]$r.Sensor), 0, $buffer, $o + 4, 4)
+        [Array]::Copy([BitConverter]::GetBytes([uint32]$i), 0, $buffer, $o + 8, 4)
+        Set-TestAscii $buffer ($o + 12) 128 $r.Label
+        Set-TestAscii $buffer ($o + 140) 128 $r.Label
+        Set-TestAnsi $buffer ($o + $valueOffset - 16) 16 $r.Unit
+        [Array]::Copy([BitConverter]::GetBytes([double]$r.Value), 0, $buffer, $o + $valueOffset, 8)
+    }
+    return $buffer
+}
+
+foreach ($elementSize in @(320, 316)) {
+    $image = New-HwInfoTestImage $elementSize
+    $snap = ConvertFrom-HwInfoSensorBuffer -Buffer $image
+    Assert-That ($snap.SignatureOk) "元素 $elementSize：签名应被识别（HWiS）"
+    Assert-That ($snap.ElementSize -eq $elementSize) "元素 $elementSize：应自动推导出元素长度，实际 $($snap.ElementSize)"
+    Assert-That ($snap.SensorCount -eq 2) "元素 $elementSize：应有 2 个传感器，实际 $($snap.SensorCount)"
+    Assert-That ($snap.ReadingCount -eq 6) "元素 $elementSize：应有 6 条读数，实际 $($snap.ReadingCount)"
+    Assert-That ($snap.Sensors[1].Name -match 'RX 6650') "元素 $elementSize：传感器名应解出来，实际 $($snap.Sensors[1].Name)"
+    Assert-That ($snap.Readings[3].Value -eq 71.5) "元素 $elementSize：Hot Spot 值应为 71.5，实际 $($snap.Readings[3].Value)"
+    Assert-That ($snap.Readings[3].Label -eq "GPU Hot Spot Temperature") "元素 $elementSize：读数标签应解出来，实际 $($snap.Readings[3].Label)"
+    Assert-That ($snap.Readings[3].Unit -match 'C') "元素 $elementSize：单位应按 ANSI 解成 °C，实际 $($snap.Readings[3].Unit)"
+    $hotspot = Get-HwInfoThermalField -Snapshot $snap -Field "hotspot_c"
+    Assert-That ($hotspot.Value -eq 71.5) "元素 $elementSize：hotspot_c 应命中 Hot Spot，实际 $($hotspot.Value)"
+    $edge = Get-HwInfoThermalField -Snapshot $snap -Field "edge_c"
+    Assert-That ($edge.Value -eq 55) "元素 $elementSize：edge_c 应命中 Edge，实际 $($edge.Value)"
+    $cpuTemp = Get-HwInfoThermalField -Snapshot $snap -Field "cpu_c"
+    Assert-That ($cpuTemp.Value -eq 62.5) "元素 $elementSize：cpu_c 应命中 CPU Package，实际 $($cpuTemp.Value)"
+    $cpuPower = Get-HwInfoThermalField -Snapshot $snap -Field "cpu_power_w"
+    Assert-That ($cpuPower.Value -eq 88.2) "元素 $elementSize：cpu_power_w 应命中 CPU Package Power，实际 $($cpuPower.Value)"
+    $gpuPower = Get-HwInfoThermalField -Snapshot $snap -Field "gpu_power_w"
+    Assert-That ($gpuPower.Value -eq 96.3) "元素 $elementSize：gpu_power_w 应命中 GPU Power，实际 $($gpuPower.Value)"
+    $gpuTemp = Get-HwInfoThermalField -Snapshot $snap -Field "gpu_c"
+    Assert-That ($gpuTemp.Value -eq 55 -and $gpuTemp.Unit -notmatch 'RPM') "元素 $elementSize：gpu_c 不能被 GPU Fan（RPM）冒充，实际 $($gpuTemp.Value) $($gpuTemp.Unit)"
+}
+$badSig = New-Object byte[] 64
+[Array]::Copy([BitConverter]::GetBytes([uint32]0x12345678), 0, $badSig, 0, 4)
+$badSnap = ConvertFrom-HwInfoSensorBuffer -Buffer $badSig
+Assert-That (-not $badSnap.SignatureOk -and $badSnap.Error) "签名不符时应判为不可用并给出原因，实际 Error=$($badSnap.Error)"
+$shortSnap = ConvertFrom-HwInfoSensorBuffer -Buffer (New-Object byte[] 12)
+Assert-That (-not $shortSnap.SignatureOk -and $shortSnap.Error) "缓冲区不足 40 字节时应判为不可用"
+$nullSnap = ConvertFrom-HwInfoSensorBuffer -Buffer $null
+Assert-That (-not $nullSnap.SignatureOk) "空缓冲区应判为不可用"
+$thermalHwNone = Get-GpuThermalSample -Provider "hwinfo" -HwInfoSession $null
+Assert-That (-not $thermalHwNone.Available -and $thermalHwNone.Note) "没有 HWiNFO 会话时应判为不可用并说明原因"
+
+
+# 端到端：自己发布一块同名共享内存（Local\ 命名空间，不需要 HWiNFO，也不需要 Global\ 权限），
+# 让采样器真的走一遍"打开映射 → 每轮读取 → 写进 CSV"，把 OpenExisting/View/字节序都覆盖掉。
+$mmfName = "Local\hwinfo-selftest-" + [guid]::NewGuid().ToString("N")
+$mmfImage = New-HwInfoTestImage 320
+$mmf = $null
+$mmfView = $null
+$selftestDir = Join-Path ([IO.Path]::GetTempPath()) ("gpu-selftest-" + [guid]::NewGuid().ToString("N"))
+try {
+    $mmf = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew($mmfName, $mmfImage.Length)
+    $mmfView = $mmf.CreateViewAccessor(0, $mmfImage.Length)
+    $mmfView.WriteArray(0, $mmfImage, 0, $mmfImage.Length)
+    $mmfView.Flush()
+    New-Item -ItemType Directory -Path $selftestDir -Force | Out-Null
+    # -ProcessName 指向不存在的进程：跳过 Get-Counter 那 2 秒查询，让这个用例只检验温度链路。
+    & $sampler -DurationSeconds 4 -IntervalSeconds 1 -OutputDirectory $selftestDir -ThermalSource "hwinfo" -HwInfoSharedMemoryName $mmfName -ProcessName "hwinfo-selftest-nope" | Out-Null
+    $csv = Get-ChildItem -LiteralPath $selftestDir -Filter "gpu-samples-*.csv" | Select-Object -First 1
+    $json = Get-ChildItem -LiteralPath $selftestDir -Filter "gpu-summary-*.json" | Select-Object -First 1
+    Assert-That ($null -ne $csv) "合成共享内存应能驱动采样器写出 CSV"
+    $rows = @(Import-Csv -LiteralPath $csv.FullName)
+    Assert-That ($rows.Count -ge 1) "至少应写出 1 行，实际 $($rows.Count)"
+    Assert-That ($rows[0].ThermalHotspotC -eq 71.5) "Hot Spot 列应读到 71.5，实际 $($rows[0].ThermalHotspotC)"
+    Assert-That ($rows[0].ThermalEdgeC -eq 55) "Edge 列应读到 55，实际 $($rows[0].ThermalEdgeC)"
+    Assert-That ($rows[0].CpuPowerW -eq 88.2) "CPU 功耗列应读到 88.2，实际 $($rows[0].CpuPowerW)"
+    Assert-That ($rows[0].GpuPowerW -eq 96.3) "GPU 功耗列应读到 96.3，实际 $($rows[0].GpuPowerW)"
+    Assert-That ($rows[0].ThermalC -eq 71.5) "主温度应优先取 Hot Spot，实际 $($rows[0].ThermalC)"
+    Assert-That ($rows[0].ThermalSource -eq "hwinfo:hotspot_c") "来源应写 hwinfo:hotspot_c，实际 $($rows[0].ThermalSource)"
+    $summary = Get-Content -LiteralPath $json.FullName -Raw | ConvertFrom-Json
+    Assert-That ($summary.hwInfo.available) "汇总应标记 HWiNFO 共享内存可用"
+    Assert-That ($summary.hwInfo.elementSize -eq 320) "汇总应记录推导出的元素长度 320，实际 $($summary.hwInfo.elementSize)"
+    Assert-That ($summary.thermal.hotspotC.Max -eq 71.5) "汇总里的 Hot Spot 峰值应为 71.5，实际 $($summary.thermal.hotspotC.Max)"
+} finally {
+    if ($mmf -and $mmfView) { $mmfView.Dispose() }
+    if ($mmf) { $mmf.Dispose() }
+    if (Test-Path -LiteralPath $selftestDir) { Remove-Item -LiteralPath $selftestDir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# --- 6. 真实采样（可选） ---------------------------------------------------------
 $liveSkipped = $false
 if ($SkipLive) { $liveSkipped = $true }
 else {
@@ -131,7 +268,7 @@ else {
             $rows = @(Import-Csv -LiteralPath $csv.FullName)
             Assert-That ($rows.Count -ge 2) "6 秒采样至少应有 2 行，实际 $($rows.Count)"
             $header = (Get-Content -LiteralPath $csv.FullName -TotalCount 1)
-            Assert-That ($header -eq "Timestamp,ProcessMatched,Engine3D,EngineVideo,EngineVideoDecode,EngineVideoEncode,EngineCopy,EngineOther,EngineTotal,GpuMemDedicatedMB,ThermalC,ThermalSource,SampleSeconds") "CSV 表头应保持稳定列序"
+            Assert-That ($header -eq "Timestamp,ProcessMatched,Engine3D,EngineVideo,EngineVideoDecode,EngineVideoEncode,EngineCopy,EngineOther,EngineTotal,GpuMemDedicatedMB,ThermalC,ThermalSource,SampleSeconds,ThermalHotspotC,ThermalEdgeC,CpuPowerW,GpuPowerW") "CSV 表头应保持稳定列序（新列只允许追加在末尾）"
             $summary = Get-Content -LiteralPath $json.FullName -Raw | ConvertFrom-Json
             Assert-That ($null -ne $summary.engines) "汇总里应有 engines 段"
             Assert-That ($summary.sampleCount -eq $rows.Count) "汇总的 sampleCount 要与 CSV 行数一致"
@@ -144,6 +281,6 @@ else {
 }
 
 $tail = if ($liveSkipped) { "真实采样跳过（本机没有 GPU Engine 计数器或显式 -SkipLive）" } else { "真实采样已跑一次" }
-Write-Host "GPU 采样测试通过：实例名解析（3D/解码/编码/Copy/下划线写法/非引擎行）、按引擎类型跨实例求和、未知名与 AMD 通用 video 引擎都保留、pid 过滤、显存取最大值、均值/P95/峰值、温度字段回退；$tail。（$passed 项断言）" -ForegroundColor Green
+Write-Host "GPU 采样测试通过：实例名解析（3D/解码/编码/Copy/下划线写法/非引擎行）、按引擎类型跨实例求和、未知名与 AMD 通用 video 引擎都保留、pid 过滤、显存取最大值、均值/P95/峰值、温度探针字段回退、HWiNFO 共享内存解析（316/320 元素长度、单位过滤、签名校验、合成映射端到端）；$tail。（$passed 项断言）" -ForegroundColor Green
 
 

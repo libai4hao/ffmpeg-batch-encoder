@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.21.1
+# FFmpeg Multi-Resolution Batch Encoding Kit — V3.22.0
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -7,7 +7,7 @@
 
 - `Compress-Video.ps1`：批量编码、保护性跳过、验证、CSV 统计
 - `Benchmark-Profile.ps1`：用你的真实素材测出实际 FPS、实时倍速和每小时源视频耗时
-- `Measure-Gpu-Counters.ps1`：旁路 GPU 采样器（V3.21.0）——按时间间隔读 `\GPU Engine(*)\Utilization Percentage` 与 `\GPU Adapter Memory(*)\Dedicated Usage`，输出逐行 CSV + 汇总 JSON，可选 `-ProcessName` 只统计编码进程
+- `Measure-Gpu-Counters.ps1`：旁路 GPU 采样器（V3.21.0）——按时间间隔读 `\GPU Engine(*)\Utilization Percentage` 与 `\GPU Adapter Memory(*)\Dedicated Usage`，输出逐行 CSV + 汇总 JSON，可选 `-ProcessName` 只统计编码进程；温度/功耗优先读 HWiNFO 共享内存，其次探针命令、再回退 LHM（V3.22.0）
 - `Test-Environment.ps1`：检查 FFmpeg、FFprobe、libx265、AMF、`-progress pipe:1`、`-fps_mode` 和 `-stats_period`
 - `Test-Regression.ps1`：生成 720p/1080p/1440p/4K/竖屏 4K/4K HEVC/非方形 SAR/10-bit SDR/BT.2020 SDR/未知 transfer/HDR/gamma 2.2 标签样片，回归检查缩放、色彩识别与透传、Main10、解码、断点恢复、被跳过文件的分辨率分类、CSV BOM、清单参数哈希与验证等级、`-MaxShortEdge` 竖屏像素预算、`-SkipExistingHEVC` 不再吞掉缩放、FFmpeg 版本/输入目录变化后仍能复用已验证输出、续跑显示尺寸与首次编码一致、`-NoDecodeVerify` 不被伪装成完整解码、`demo.mp4` 与 `demo。mp4` 的输出路径冲突被整批拒绝、AMF 行把 CRF 列标注为 CQP 并列出真实 QP，以及 Profile 三处定义一致（覆盖 14 组回归场景）
 - `Test-Audio-Subtitles-Rotation.ps1`：回归检查音轨直拷/FLAC→ALAC/float PCM→AAC 的码率、SRT→mov_text、旋转 90° 的输出尺寸
@@ -40,7 +40,7 @@
 - `Test-Encoder-Fallback.ps1`：AMF→x265 回退分类单测（磁盘满/写权限/源文件损坏不回退，编码器初始化失败与未知原因回退，IO 与编码器特征同时出现时以 IO 为准），22 项断言，不需要 FFmpeg
 - `Test-Estimate-Sampling.ps1`：多点采样体积预估单测——中位数在单点异常（片头标题卡/动作戏）下不被带偏、1–5 点的取样百分比与偏移、窗口不越界、15% 媒体预算可收紧、按编码耗时占比的成本闸门、退化输入，42 项断言，纯函数、不需要 FFmpeg
 - `Test-Docs-Consistency.ps1`：文档与代码的一致性契约——41 个 `.ps1` 是否都带 UTF-8 BOM、`Compress-Video.ps1` 的每个参数是否都进了 `CODE-MAP` §6 参数表（且表里没有幽灵参数）、状态枚举与 §5 状态表双向对齐、每个 `Test-*.ps1` 是否都出现在 README 与 `CODE-MAP`、VERSION/README 标题/CHANGELOG 三处版本号是否一致、`Write-Log` 的事件名是否都是 kebab-case，17 项断言、秒级完成
-- `Test-Gpu-Counters.ps1`：GPU 采样器单测——计数器实例名解析（含下划线写法）、按引擎类型跨实例求和、未知引擎与 AMD 通用 `video` 引擎都保留、`-ProcessIds` 过滤、PID 不存在判为不可用、均值/P95/峰值、温度字段回退，另跑一次 6 秒真实采样（无计数器或 `-SkipLive` 时跳过），48 项断言
+- `Test-Gpu-Counters.ps1`：GPU 采样器单测——计数器实例名解析（含下划线写法）、按引擎类型跨实例求和、未知引擎与 AMD 通用 `video` 引擎都保留、`-ProcessIds` 过滤、PID 不存在判为不可用、均值/P95/峰值、温度字段回退、HWiNFO 共享内存解析（316/320 元素长度、单位过滤、签名校验）与合成映射端到端，另跑一次 6 秒真实采样（无计数器或 `-SkipLive` 时跳过），92 项断言（其中 8 项来自真实采样）
 - `Test-Resume-Fingerprint.ps1`：续跑源指纹回归——同长度同 mtime 的内容改写被 `hash` 模式识破、`metadata` 模式退回弱指纹、旧清单没有 `sourceSha256` 判 `SKIPPED_STALE_EXISTING`（图片段需 libvips，缺库时退出码 2 而非失败）
 - `Test-Video-MinGain.ps1`：视频侧收益门槛端到端回归（真 FFmpeg、6 秒 720p 双源）——关闭时变大仍发布并告警、门槛 3 时零产物零清单且临时文件已清、事件与 summary 计数一致、真省 82% 仍发布，20 项断言
 - `Test-Thermal-Guard.ps1`：温控守门回归——取值规则单测（两路传感器取最热、缺字段跳过、字符串数字、0 视为缺失）＋真实批次端到端（探针先报 95 ℃ 再报 45 ℃：`thermal-pause`→`thermal-resume`、两文件完成、退出码 0；探针不可读且 `-ThermalRequireSensor`：停机、零行、退出码 1），17 项断言
@@ -411,13 +411,15 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 .\Compress-Video.ps1 -InputPath D:\Videos -OutputPath D:\Encoded -Recursive
 ```
 
-产物是逐行 CSV（`Timestamp,ProcessMatched,Engine3D,EngineVideo,EngineVideoDecode,EngineVideoEncode,EngineCopy,EngineOther,EngineTotal,GpuMemDedicatedMB,ThermalC,ThermalSource,SampleSeconds`）加一份汇总 JSON（均值、P95、峰值、有效样本数）。
+产物是逐行 CSV（`Timestamp,ProcessMatched,Engine3D,EngineVideo,EngineVideoDecode,EngineVideoEncode,EngineCopy,EngineOther,EngineTotal,GpuMemDedicatedMB,ThermalC,ThermalSource,SampleSeconds,ThermalHotspotC,ThermalEdgeC,CpuPowerW,GpuPowerW`）加一份汇总 JSON（均值、P95、峰值、有效样本数、各温度/功耗字段分列统计）。四个温度/功耗列是 V3.22.0 追加在末尾的，按列名读的老脚本不受影响。
 
 三条必须知道的读法：
 
 1. **一定要给 `-ProcessName`。** 不带过滤时读到的是全卡占用，桌面合成本身就有 5–10% 的 3D，会把"编码用了多少"淹没。带过滤时进程不存在的那几次采样记为 `ProcessMatched=0` 且不计入统计，所以开始采样早于编码、或编码提前结束都不会把均值算成 0。
 2. **引擎类型是驱动决定的，不是固定四类。** NVIDIA 通常给 `3d / videodecode / videoencode / copy`；**AMD RX 6650 XT 只报 `engtype_video`（编解码合并）+ `engtype_3d`**，所以在这台机器上 `EngineVideoDecode`/`EngineVideoEncode` 永远是 0，看 `EngineVideo` 那一列。任何未知引擎名都会保留在 JSON 里并计入 `EngineOther`，不会被静默丢掉。
-3. **温度要自带探针。** `-ThermalProbeCommand` + `-ThermalProbeArguments` 指向任何输出 JSON 的命令（默认取 `hotspot_c,edge_c,gpu_c,cpu_c` 里第一个有值的），没有探针时回退 LibreHardwareMonitor 的 `127.0.0.1:8085`；两者都没有就把温度列留空并在控制台说明，不会打印 0 ℃。
+3. **温度默认直接读 HWiNFO。** 开了 HWiNFO 的"共享内存支持"就什么都不用加：脚本读 `\Global\HWiNFO_SENS_SM2`，按标签认出 Hot Spot / Edge / CPU Package / CPU Package Power / GPU Power，`-ThermalSource auto`（默认）就是"HWiNFO → 探针 → LHM"这条链。也可以强制单源：`-ThermalSource hwinfo|probe|lhm|off`。探针仍是 `-ThermalProbeCommand` + `-ThermalProbeArguments`（JSON 里按 `hotspot_c,edge_c,gpu_c,cpu_c` 取第一个有值的），LHM 回退 `127.0.0.1:8085`。三路都读不到就把温度列留空、在控制台和汇总 `thermalNote` 里说明原因，不会打印 0 ℃。
+
+HWiNFO 这一路有两个门槛，踩过一次就会记住：设置里必须勾上**共享内存支持**（`HWiNFO64.INI` 里的 `SensorsSM=1`），而且**免费版只在程序启动后的 12 小时内发布这块内存**——跑了半天的 HWiNFO 再去采样，会得到"HWiNFO 共享内存不可用"，重启 HWiNFO 就恢复。采样器自己不会去拉进程也不会提示重启，它只把原因写进 `thermalNote`，因为杀别人的监控程序不该由采样器决定。
 
 本机 120 秒 1080p24 番剧、AMF 默认档的实测（详细数据见 `Performance-Estimates.md` 第 16 节）：软解 383.87 FPS，`EngineVideo` 峰值 98.31% 且 `Engine3D` 12.74%（解码后的帧要上传 GPU）；`-HardwareDecode d3d11va` 286.47 FPS，`EngineVideo` 97.98% 均值 / 100.18% 峰值、`Engine3D` 归零（零拷贝）；`d3d11va + -HardwareScale` 到 720p 419.07 FPS，`EngineVideo` 99.74%，输出从 23.17 MB 降到 14.89 MB。三条路径上视频引擎都接近打满，**说明瓶颈在引擎本身，720p 硬件缩放赢在"少编一半像素"，不是因为引擎变快了**。采样器自身开销小于 2%（同一文件 383.87 vs 390.11 FPS）。
 
@@ -862,10 +864,10 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.21.1）
+## 已知限制（V3.22.0）
 
 - **GPU 采样看到的是驱动愿意报的东西**：AMD RX 6650 XT 只有一个 `engtype_video`（编解码合并）和一个 `engtype_3d`，没有独立的 VideoDecode/VideoEncode 计数器，所以这台机器上分不清"在解码"还是"在编码"，只能看视频引擎是否打满；换 NVIDIA 才会出现分开的四类。`Get-Counter` 全通配一次约 2 秒，采样间隔低于 3 秒意义不大；`typeperf` 虽快但实例集合在启动时固定，抓不到采样开始后才启动的 ffmpeg，因此没采用。
-- **Hot Spot / CPU 温度与功耗必须自带探针**：脚本不内置传感器读取，`-ThermalProbeCommand` 指什么就读什么（JSON 里按 `hotspot_c,edge_c,gpu_c,cpu_c` 顺序取第一个有值的），没有探针时回退 LHM `127.0.0.1:8085`；两者都没有就把 `ThermalC` 留空，不会造假数据。
+- **HWiNFO 温度有三个前提**：HWiNFO 必须在跑、设置里开了共享内存支持、且距离它启动不满 12 小时（免费版限制；Pro 版不受限）。三者缺一，`ThermalHotspotC`/`CpuPowerW` 等列就是空的，原因写在汇总的 `thermalNote` 与 `hwInfo.error` 里；这时可以退回 `-ThermalProbeCommand` 或 LHM。另外 HWiNFO 的读数元素有 316（packed）与 320（aligned）两种历史布局，脚本按段长度自动推导而不是写死一种——写死时值会整体偏移 4 字节，读出来是"像温度但不是温度"的数。
 - **温控只在文件之间生效**：批次只会停在文件边界，不会因为温度升高中断正在进行的编码——中断一个 40 分钟的 4K 文件是纯损失。单个文件本身就长到会过热时（例如一小时以上的 4K），要靠 `-DecoderThreads`/`-FilterThreads`/`-X265Pools` 降档，而不是靠守护。
 - **温控没有内置传感器**：Linux 上没有 LHM、Windows 上没装 HWiNFO/LHM 时读不到温度。默认只告警一次并继续跑，夜批要硬保护必须显式 `-ThermalRequireSensor`，同时确保探针命令真的能输出 JSON。
 - **`-vbaq` / `-preanalysis` 在本机是空操作**：两种 `-rc` 模式下输出逐字节相同（见 Performance-Estimates.md 第 8 节）。这不是本工程的 bug，是这套 FFmpeg + 6650 XT 的行为；换驱动或换 FFmpeg 版本后需要重测再用。
@@ -922,6 +924,9 @@ D:\Encoded\Movies\
 
   唯一可能偏紧的是"96 MB 固定开销"这一项对 WebP：1 MP 时实测 52 MB，仍在 96 MB 之内，像素项也无人超越。所以不需要按格式加系数，`-MaxWorkers` 跑 WebP 的安全边界不变（本机 32 GB、空闲 4.3 GB 时请求 4 直接放行，请求 8 会被内存上限削到 4 并写 `workers-memory-capped`）。真正的成本差异在**耗时**（约 2.6 倍），不在内存。
 - **JXL 写端不支持透明**：`jxlsave` 对 1/3 band 正常（`--lossless` 回读与源逐像素一致），但 4 band 一律报 `JxlEncoderSetBasicInfo error`，所以将来即使放开 JXL 输出也不能承诺保 alpha；当前 JXL 既不作为输入也不作为输出。RAW 同理不在范围内——`dcrawload` 虽注册，但真机文件未验证，且去马赛克/白平衡/色彩矩阵由谁决定没有共识，建议外部转 16-bit TIFF（本工具已支持）再压。
+
+
+
 
 
 
