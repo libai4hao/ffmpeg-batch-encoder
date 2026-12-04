@@ -362,7 +362,7 @@ function Write-QueueProgress([string]$Stage, [double]$Percent, [hashtable]$Extra
             encoder = $null
             sourceBytes = $null
             outputBytes = $null
-            timestampUtc = (Get-Date).ToString("o")
+            timestampUtc = (Get-Date).ToUniversalTime().ToString("o")
             jobId = $QueueJobId
         }
         if ($Extra) { foreach ($key in $Extra.Keys) { $record[$key] = $Extra[$key] } }
@@ -373,7 +373,7 @@ function Write-QueueProgress([string]$Stage, [double]$Percent, [hashtable]$Extra
     }
 }
 
-function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = "", [string]$ManifestPath = "") {
+function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = "", [string]$ManifestPath = "", [string]$ValidationLevel = "") {
     if (-not ($script:QueueActive -and -not [string]::IsNullOrEmpty($QueueResultPath))) { return }
     try {
         $record = [ordered]@{
@@ -382,7 +382,7 @@ function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [st
             output = $Output
             skipReason = $SkipReason
             manifestPath = $ManifestPath
-            validationLevel = "FULL_DECODE"
+            validationLevel = $ValidationLevel
             jobId = $QueueJobId
             runId = $script:RunId
         }
@@ -3291,9 +3291,11 @@ if ($script:ThermalHalted) {
     Write-Log "批次因温度保护提前结束（暂停 $($script:ThermalPauseCount) 次）；已完成的文件均已落盘并写入清单，剩余文件下次续跑" "WARN" "batch-thermal-halted" @{ pauseCount=$script:ThermalPauseCount; thermalMaxC=$ThermalMaxC; report=$script:CsvFile }
 }
 if ($script:QueueActive) {
+    # 批次级验证等级：有一行 FULL_DECODE 成功才算；全跳过 / 仅结构校验时为空
+    $script:QueueValidationLevel = if (@($script:Rows | Where-Object { $_.Status -eq "SUCCESS" -and $_.ValidationLevel -eq "FULL_DECODE" }).Count -gt 0) { "FULL_DECODE" } else { "" }
     Write-QueueProgress -Stage "completed" -Percent 100
     $queueStatus = if ($global:FFmpegBatchExitCode -eq 0) { "completed" } else { "failed" }
-    Write-QueueResult -ExitCode $global:FFmpegBatchExitCode -Status $queueStatus -Output $script:OutputRoot -ManifestPath $script:CsvFile
+    Write-QueueResult -ExitCode $global:FFmpegBatchExitCode -Status $queueStatus -Output $script:OutputRoot -ManifestPath $script:CsvFile -ValidationLevel $script:QueueValidationLevel
 }
 if ($ExitWithCode) { exit $global:FFmpegBatchExitCode }
 # The caller (Run-NightBatch, a future status UI) gets the numbers as data instead of reaching into

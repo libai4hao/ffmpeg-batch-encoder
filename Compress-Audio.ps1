@@ -21,9 +21,9 @@ param(
     [string]$OutputPath = "",                           # external 模式必填
     [ValidateSet("external","source")][string]$OutputMode = "external",
     [ValidateSet("archive","preserve","portable-aac","compact-opus")][string]$Preset = "archive",
-    [double]$AudioMinGainPercent = 2,                   # 仅 archive 无损转换用（Task 4 收益门槛）
-    [switch]$Overwrite,                                 # Task 4 接线
-    [switch]$WhatIf,                                     # Task 4 接线（Task 3 本身即计划模式）
+    [double]$AudioMinGainPercent = 2,                   # 仅 archive 无损转换用（收益门槛）
+    [switch]$Overwrite,                                 # 无此开关时既有产物走三态保护（见 README §10）
+    [switch]$WhatIf,                                    # 只探测与路由，不编码不发布
     [switch]$ExitWithCode,
     [string]$LogDir = "",
     # ---- 队列机器接口（技术方案 §8.4；QueueJobId 为空 = CLI 行为完全不变）----
@@ -177,6 +177,45 @@ function Get-AudioOutputTarget {
         Dest = $dest
         Partial = "{0}.partial.{1}{2}" -f $dest, $script:RunId, $suffix
         Sidecar = "$dest.audio-batch.json"
+    }
+}
+
+# 输出路径冲突预检（PRD §5.4 #5、OUTPUT §6：对齐图片引擎 Assert-NoOutputCollision）
+# 不同源文件映射到同一产物路径（如 a.aiff 与 a.aif 同目录）时，整批在任何编码前终止；
+# 不自动改名，-Overwrite 也不放行——否则后一个会静默覆盖前一个的产物。
+function Assert-AudioNoOutputCollision {
+    param([System.IO.FileInfo[]]$Files, [string]$PresetName)
+    $planName = switch ($PresetName) { 'archive' { 'flac' } 'portable-aac' { 'aac' } 'compact-opus' { 'opus' } default { '' } }
+    if (-not $planName) { return }
+    $seen = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $conflicts = [System.Collections.Generic.List[string]]::new()
+    foreach ($file in $Files) {
+        $target = Get-AudioOutputTarget -File $file -PlanName $planName
+        if ($seen.ContainsKey($target.Dest)) {
+            $conflicts.Add(("{0}  ←  {1}  /  {2}" -f $target.Dest, $seen[$target.Dest], $file.FullName))
+        } else {
+            $seen[$target.Dest] = $file.FullName
+        }
+    }
+    if ($conflicts.Count -gt 0) {
+        throw ("发现 {0} 组输出路径冲突，批次在任何编码前终止（不自动改名，-Overwrite 也不放行）：`n{1}" -f $conflicts.Count, ($conflicts -join "`n"))
+    }
+}
+
+# 发布前复核源文件未变（PRD §5.4 #7：只替换本工具产出、且基于当前源）：编码期间源被改写则丢弃 partial。
+function Test-AudioSourceUnchanged {
+    param([System.IO.FileInfo]$File, [long]$Length, [datetime]$WriteTimeUtc)
+    $now = Get-Item -LiteralPath $File.FullName -Force
+    return ($now.Length -eq $Length -and $now.LastWriteTimeUtc.Ticks -eq $WriteTimeUtc.Ticks)
+}
+
+# 原子发布：目标已存在（-Overwrite 重编码）用 File.Replace 保持"任意时刻目标都是完整文件"；目标不存在直接 Move。
+function Publish-AudioFile {
+    param([string]$Partial, [string]$Dest)
+    if (Test-Path -LiteralPath $Dest) {
+        [System.IO.File]::Replace($Partial, $Dest, $null)
+    } else {
+        [System.IO.File]::Move($Partial, $Dest)
     }
 }
 
@@ -341,11 +380,11 @@ function Test-QueueCancelled {
 }
 
 function Write-QueueResult {
-    param([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = '', [string]$ManifestPath = '')
+    param([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = '', [string]$ManifestPath = '', [string]$ValidationLevel = '')
     if (-not ($script:QueueActive -and $QueueResultPath)) { return }
     $o = [ordered]@{
         exitCode = $ExitCode; status = $Status; output = $Output; skipReason = $SkipReason
-        manifestPath = $ManifestPath; validationLevel = 'FULL_DECODE'; jobId = $QueueJobId; runId = $script:RunId
+        manifestPath = $ManifestPath; validationLevel = $ValidationLevel; jobId = $QueueJobId; runId = $script:RunId
     }
     try {
         $tmp = $QueueResultPath + '.tmp'
@@ -379,6 +418,7 @@ Write-Event -Event 'batch-start' -File '' -Extra @{
 }
 
 $candidates = @(Get-AudioCandidates)   # 单文件输入时函数只返回一个 FileInfo，没有 Count；包成数组才能在 strict mode 下取长度
+Assert-AudioNoOutputCollision -Files $candidates -PresetName $Preset
 $rows = [System.Collections.Generic.List[object]]::new()
 $failed = 0
 $needsAttention = 0   # FAILED / UNTRACKED / STALE：需人工处理，exit 1
@@ -430,6 +470,7 @@ foreach ($file in $candidates) {
             else {
                 # ffmpeg 不会自建输出目录：镜像子目录必须先建好再编码
                 New-Item -ItemType Directory -Path $target.DestDir -Force | Out-Null
+                $srcStamp = Get-Item -LiteralPath $file.FullName -Force   # 发布前复核源未变的基准（PRD §5.4 #7）
                 Write-QueueProgress -Stage 'encode' -Percent (($idx - 0.75) / $total * 100) -Extra @{ sourceBytes = $file.Length }
                 $enc = Invoke-AudioEncode -File $file -Target $target -Probe $probe -PlanName $plan.Plan
                 if (-not $enc.Ok) {
@@ -465,9 +506,15 @@ foreach ($file in $candidates) {
                             $plan = @{ Status = 'SKIPPED_LOW_GAIN'; Plan = ''; Reason = "收益 {0}% 低于门槛 {1}%，不发布" -f $gain, $AudioMinGainPercent }
                             $extra.OutputBytes = $enc.Bytes; $extra.GainPercent = $gain; $extra.LargerThanSource = "$larger"
                         }
+                        elseif (-not (Test-AudioSourceUnchanged -File $file -Length $srcStamp.Length -WriteTimeUtc $srcStamp.LastWriteTimeUtc)) {
+                            # 编码期间源被改写：partial 对应的是旧源，不能发布（PRD §5.4 #7）
+                            Remove-Item -LiteralPath $target.Partial -Force
+                            $plan = @{ Status = 'FAILED'; Plan = ''; Reason = '编码期间源文件已变化，不发布' }
+                            $failed++
+                        }
                         else {
                             Write-QueueProgress -Stage 'publish' -Percent (($idx - 0.25) / $total * 100) -Extra @{ sourceBytes = $file.Length; outputBytes = $enc.Bytes }
-                            Move-Item -LiteralPath $target.Partial -Destination $target.Dest -Force
+                            Publish-AudioFile -Partial $target.Partial -Dest $target.Dest
                             $destBytes = (Get-Item -LiteralPath $target.Dest).Length
                             Write-AudioSidecar -SidecarPath $target.Sidecar -File $file -Dest $target.Dest -DestBytes $destBytes -Probe $probe -ValidationLevel 'FULL_DECODE'
                             $plan = @{ Status = 'COMPLETED'; Plan = $plan.Plan; Reason = '已发布' }
@@ -484,7 +531,7 @@ foreach ($file in $candidates) {
     elseif ($plan.Status -eq 'COMPLETED') { Write-Event -Event 'file-completed' -File $file.Name -Extra @{ output = $extra.OutputPath; bytes = $extra.OutputBytes } }
     else { Write-Event -Event 'file-skipped' -File $file.Name -Extra @{ status = $plan.Status; reason = [string]$plan.Reason } }
     Write-Host ("{0} → {1}{2}" -f $file.Name, $plan.Status, $(if ($plan.Plan) { "（$($plan.Plan)）" } else { '' }))
-    Write-QueueProgress -Stage 'probe' -Percent $pct -Extra @{ sourceBytes = $file.Length; outputBytes = $extra.OutputBytes }
+    Write-QueueProgress -Stage 'completed' -Percent $pct -Extra @{ sourceBytes = $file.Length; outputBytes = $extra.OutputBytes }
     $rows.Add([pscustomobject]@{
         File = $file.Name
         FullPath = $file.FullName
@@ -555,7 +602,9 @@ if ($failed -gt 0 -or $needsAttention -gt 0) {
     if ($ExitWithCode) { exit 1 }
 }
 else {
+    # 批次级验证等级：有一行 COMPLETED 且 FULL_DECODE 才算；全跳过时为空
+    $script:QueueValidationLevel = if (@($rows | Where-Object { $_.Status -eq 'COMPLETED' -and $_.ValidationLevel -eq 'FULL_DECODE' }).Count -gt 0) { 'FULL_DECODE' } else { '' }
     Write-QueueProgress -Stage 'completed' -Percent 100
-    Write-QueueResult -ExitCode 0 -Status 'completed' -Output $script:LastOutputPath -ManifestPath $reportPath
+    Write-QueueResult -ExitCode 0 -Status 'completed' -Output $script:LastOutputPath -ManifestPath $reportPath -ValidationLevel $script:QueueValidationLevel
 }
 exit 0

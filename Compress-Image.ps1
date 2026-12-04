@@ -502,7 +502,7 @@ function Write-QueueProgress([string]$Stage, [double]$Percent, [hashtable]$Extra
         encoder     = $null
         sourceBytes = $null
         outputBytes = $null
-        timestampUtc = (Get-Date).ToString("o")
+        timestampUtc = (Get-Date).ToUniversalTime().ToString("o")
         jobId       = $QueueJobId
     }
     if ($Extra) { foreach ($key in $Extra.Keys) { $record[$key] = $Extra[$key] } }
@@ -514,7 +514,7 @@ function Write-QueueProgress([string]$Stage, [double]$Percent, [hashtable]$Extra
     }
 }
 
-function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = "", [string]$ManifestPath = "") {
+function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = "", [string]$ManifestPath = "", [string]$ValidationLevel = "") {
     if (-not ($script:QueueActive -and -not [string]::IsNullOrWhiteSpace($QueueResultPath))) { return }
     $record = [ordered]@{
         exitCode        = $ExitCode
@@ -522,7 +522,7 @@ function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [st
         output          = $Output
         skipReason      = $SkipReason
         manifestPath    = $ManifestPath
-        validationLevel = "FULL_DECODE"
+        validationLevel = $ValidationLevel
         jobId           = $QueueJobId
         runId           = $script:RunId
     }
@@ -2363,9 +2363,11 @@ if ($script:QueueActive) {
         $global:ImageBatchExitCode = 90
         exit 90
     }
+    # 批次级验证等级：有一行 FULL_DECODE 成功才算；全跳过 / 仅结构校验时为空
+    $script:QueueValidationLevel = if (@($script:Rows | Where-Object { $_.Status -eq "SUCCESS" -and $_.ValidationLevel -eq "FULL_DECODE" }).Count -gt 0) { "FULL_DECODE" } else { "" }
     Write-QueueProgress "completed" 100
     if ($global:ImageBatchExitCode -eq 0) {
-        Write-QueueResult 0 "completed" $script:QueueLastDest "" $script:SummaryFile
+        Write-QueueResult 0 "completed" $script:QueueLastDest "" $script:SummaryFile $script:QueueValidationLevel
     } else {
         Write-QueueResult 1 "failed" $script:QueueLastDest "" $script:SummaryFile
     }

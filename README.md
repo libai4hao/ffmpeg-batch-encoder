@@ -885,7 +885,7 @@ D:\Encoded\Movies\
 | `-OutputMode` | `external`（默认，镜像结构）或 `source`（源文件旁，`<base>.archive.flac` / `.portable.m4a` / `.compact.opus`）。 |
 | `-Preset` | `archive`（默认，无损→FLAC）、`preserve`（只探测不产出）、`portable-aac`、`compact-opus`。 |
 | `-AudioMinGainPercent` | 默认 `2`。FLAC 产物比源小于此比例时判 `SKIPPED_LOW_GAIN` 不发布。 |
-| `-Overwrite` | 允许覆盖既有产物（需 sidecar 配对）。 |
+| `-Overwrite` | 允许无条件重压既有产物（含没有 sidecar 的裸产物）；不加时走三态保护。 |
 | `-WhatIf` | 只探测与路由，不编码不发布。 |
 | `-ExitWithCode` | 向调用进程返回真实退出码（0/1/2）。默认把退出码存入 `$global:AudioBatchExitCode` 并返回批次汇总对象。 |
 | `-LogDir` | 日志目录本身。缺省 external = `<OutputPath>\_logs`，source = 第一个输入根的 `_logs`。 |
@@ -907,7 +907,7 @@ D:\Encoded\Movies\
 | `-QueueResultPath` | 批次结束时原子写 JSON：`exitCode` / `status` / `output` / `skipReason` / `manifestPath` / `validationLevel` / `jobId` / `runId`。 |
 | `-CancelFilePath` | 该文件出现即取消：删 `.partial`、不发布、`exit 90`（即使没传 `-ExitWithCode`）。 |
 
-**阶段**：`probe` → `encode` → `verify` → `publish`（每个文件一轮），收尾 `completed` / `cancelled`。`percent` 单调不减，跨文件累计（`(index-1 + fileFraction)/total × 100`）。写进度或写结果失败只记一条 WARN 事件（`queue-progress-write-failed` / `queue-result-write-failed`），**绝不中断编码**。图片引擎只在串行路径（`-ImageConcurrency 1`）上报进度，并行受限并发下只写 result。
+**阶段**：`probe` → `encode` → `verify` → `publish`（每个文件一轮），收尾 `completed` / `cancelled`。`percent` 单调不减，跨文件累计（`(index-1 + fileFraction)/total × 100`）。写进度或写结果失败只记一条 WARN 事件（`queue-progress-write-failed` / `queue-result-write-failed`），**绝不中断编码**。图片引擎只在串行路径（`-ImageConcurrency 1`）上报进度，并行受限并发下只写 result。视频引擎的进度行只在非 `-Quiet` 模式下上报，`-Quiet` 时只写 result。
 
 ## 退出码与计划任务
 

@@ -338,6 +338,41 @@ Test-Case 'Run G：MKA 封面 → FLAC 尽力保留 attached_pic' {
         -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
 }
 
+# ---- Run H：输出路径冲突预检（PRD §5.4 #5：.aiff/.aif 同 base 同映射 → 编码前终止）----
+$inH = Join-Path $WorkDirectory 'inH'
+New-Item -ItemType Directory -Path $inH -Force | Out-Null
+$aiffA = Join-Path $inH 'a.aiff'; $aiffB = Join-Path $inH 'a.aif'
+& $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i 'sine=frequency=440:duration=1:sample_rate=44100' -c:a pcm_s16be $aiffA 2>$null
+& $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i 'sine=frequency=660:duration=1:sample_rate=44100' -c:a pcm_s16be $aiffB 2>$null
+Test-Case 'Run H：a.aiff + a.aif 同目录 → 冲突预检在编码前终止' {
+    $out = Join-Path $WorkDirectory 'outH'; $log = Join-Path $WorkDirectory 'logH'
+    $r = Invoke-Engine -InputPath $inH -OutputPath $out -Preset 'archive' -LogDir $log
+    $produced = @(Get-ChildItem -LiteralPath $out -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\_logs\\' })
+    $text = $r.Stdout + $r.Stderr
+    $ok = $r.ExitCode -ne 0 -and $text -match '冲突' -and $produced.Count -eq 0
+    Add-Result -Area 'Run H' -Check '冲突预检：exit≠0、输出含「冲突」、0 产物' -Expected '编码前终止且 0 产物' `
+        -Actual ("exit=$($r.ExitCode) 冲突=$($text -match '冲突') 产物=$($produced.Count)") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
+# ---- Run I：多音轨源真编码 → FAILED 并写明 FLAC 单轨限制（技术方案 §9.2 多音轨条目）----
+$inI = Join-Path $WorkDirectory 'inI'
+New-Item -ItemType Directory -Path $inI -Force | Out-Null
+$multiMka = Join-Path $inI 'multi.mka'
+& $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i 'sine=frequency=440:duration=1:sample_rate=44100' -f lavfi -i 'sine=frequency=660:duration=1:sample_rate=44100' -map 0:a -map 1:a -c:a flac $multiMka 2>$null
+if ($LASTEXITCODE -ne 0) { throw '生成 multi.mka 失败' }
+Test-Case 'Run I：双 FLAC 轨 MKA 真编码 → FAILED 原因含「多音频轨」' {
+    $out = Join-Path $WorkDirectory 'outI'; $log = Join-Path $WorkDirectory 'logI'
+    $r = Invoke-Engine -InputPath $inI -OutputPath $out -Preset 'archive' -LogDir $log
+    $row = $null
+    if ($r.ExitCode -ne 0 -or $true) { $row = Get-RowByFile (Get-ReportRows -LogRoot $log) 'multi.mka' }
+    $partials = @(Get-ChildItem -LiteralPath $out -Recurse -File -ErrorAction SilentlyContinue | Where-Object Name -match '\.partial\.')
+    $ok = $r.ExitCode -eq 1 -and $row -and $row.Status -eq 'FAILED' -and $row.Reason -match '多音频轨' -and $partials.Count -eq 0
+    Add-Result -Area 'Run I' -Check '多音轨 FAILED：exit=1、Reason 含多音频轨、0 partial' -Expected 'FAILED 且 0 partial' `
+        -Actual ("exit=$($r.ExitCode) $(if ($row) { $row.Status + ' / ' + $row.Reason } else { '无行' }) partial=$($partials.Count)") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
 # ---- 汇总 ----
 $pass = @($results | Where-Object Verdict -eq 'PASS').Count
 $fail = @($results | Where-Object Verdict -eq 'FAIL').Count

@@ -417,6 +417,11 @@ try {
 
         $outputs = @(Get-ChildItem -LiteralPath $outDir -Recurse -Filter "*.mp4" -ErrorAction SilentlyContinue | Where-Object Name -like "*.hevc.*")
         Add-Result "Run 7" "产物正常发布" "2 个输出" "$($outputs.Count) 个输出" $(if ($outputs.Count -eq 2) { "PASS" } else { "FAIL" })
+
+        # result 写失败必须留痕：视频批次事件落在 <OutputPath>\_logs\events-*.jsonl
+        $evFiles = @(Get-ChildItem -LiteralPath (Join-Path $outDir "_logs") -Filter "events-*.jsonl" -ErrorAction SilentlyContinue)
+        $evText = if ($evFiles.Count -gt 0) { [IO.File]::ReadAllText($evFiles[0].FullName) } else { "" }
+        Add-Result "Run 7" "result 写失败事件留痕" "含 queue-result-write-failed" $(if ($evText -match "queue-result-write-failed") { "已记录" } else { "未记录（事件文件 $($evFiles.Count) 个）" }) $(if ($evText -match "queue-result-write-failed") { "PASS" } else { "FAIL" })
     }
 }
 finally {
