@@ -279,7 +279,7 @@ V3.10 的两类改动可以作为另外两个模板：
 |---|---|---|
 | 参数与环境 | 已交付 | `param`、`#Requires -Version 7.0`、StrictMode、`Resolve-VipsTools` 解析 vips/vipsheader（必须同目录、版本一致）；依赖缺失立即失败，不自动下载 |
 | 配置 | 已交付 | 读同目录 `image-profiles.json`；profile 或格式键缺失直接失败，不静默忽略。**这是图片侧唯一运行时真值**（与视频 `profiles.json` 的"文档副本"性质相反） |
-| 路径与输入 | 已交付 | 多输入根规范化、枚举、相对路径、`-InputName` 标签（数量必须与 `-InputPath` 一致）；递归用 `Get-ChildItem -File` 不穿符号链接目录；扫描时排除 `_logs`、`*.partial.*`、`*.image-batch.json`；输出根与输入根互相嵌套时启动即拒绝 |
+| 路径与输入 | 已交付 | 多输入根规范化、枚举、相对路径、`-InputName` 标签（数量必须与 `-InputPath` 一致）；递归用 `Get-ChildItem -File` 不穿符号链接目录；扫描时排除 `_logs`、`*.partial.*`、`*.image-batch.json`、`*.optimized.*`；`-OutputMode external`（默认，行为不变）输出根与输入根互相嵌套时启动即拒绝，`source` 产物落各源文件父目录命名 `<base>.optimized.<target-ext>`、与 `-OutputPath` 互斥、跳过输出根位置检查与输出根互斥量 |
 | 目标预检 | 已交付 | `Get-ImageOutputTarget` 一次算齐最终/临时路径；`Assert-NoOutputCollision` 编码前全批次查重（`OrdinalIgnoreCase`，`-Overwrite` 不豁免） |
 | 进程执行 | 已交付 | `ProcessStartInfo.ArgumentList`、双流异步读、`-FileTimeoutSeconds`、超时 `Kill($true)`；禁止 `Invoke-Expression` / `cmd /c` 拼串 |
 | 探测 | 已交付 | 门禁顺序：魔数 → "明确不支持"清单（HEIC/ISOBMFF/JXL/PDF/PSD/SVG/TGA 与 RAW 扩展名，不送引擎；TIFF/BMP/AVIF 已改为支持输入）→ `vipsheader -a` 拿全字段（宽高/页数/orientation/band/interpretation/位深/ICC）→ `n-pages`/`acTL` →（`-RequireCompleteFile` 时）尾部结束标记 → 支持矩阵。容器格式由 `Get-MagicFormat` 判（含 PSD、SVG 文本嗅探、TGA 尾部签名），扩展名只做初筛 |
@@ -351,6 +351,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | `Test-Image-Metadata.ps1` | 灰度保持 1 band `b-w`、CMYK 保持 4 band（不自动转 sRGB）、alpha 保留且报表 `HasAlpha=True`、EXIF Orientation=6 被 autorot 摆正（宽高互换）并归一为 1、重编码后 IFD0 的 Make/Model/DateTime 原样保留 | 已交付（11 项，2026-12-01 全绿；ICC/XMP/16-bit 待真实素材） |
 | `Test-Image-Format-Safety.ps1` | GIF/APNG/动画 WebP 整体跳过、零字节判 FAILED 且无产物、截断文件结论与产物一致、尾部垃圾仍 `FULL_DECODE`、伪装扩展名判 `SKIPPED_FORMAT_MISMATCH`、`-RequireCompleteFile` 打开后截断源 `FAILED` 且无产物 | 已交付（16 项，2026-12-01 全绿） |
 | `Test-Image-Filename.ps1` | 中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录均 `SUCCESS` 且基名不变形、大写扩展名落小写、全角句点伪扩展名不算候选（exit 2）、怪文件名幂等续跑 | 已交付（10 项，2026-12-01 全绿） |
+| `Test-Image-Source-Output.ps1` | `-OutputMode` 参数定义（ValidateSet + 默认 external）、external 回归（镜像结构 + `<base>.<ext>` 不变）、source 产物落源文件父目录 `<base>.optimized.<ext>`、sidecar `outputMode=source`、重跑 `.optimized.*` 排除且 `SKIPPED_EXISTS` 字节不变、source+`-OutputPath` 同传拒绝、`photo.jpg`/`photo.jpeg` 同映射冲突编码前终止、显式 `.optimized.` 输入拒绝 | 已交付（18 项，2026-12-04 全绿） |
 | `Test-Image-Timeout.ps1` | 用 csc 现编 vips/vipsheader 桩（非 `--version` 调用睡 10 分钟）：每文件超时、批次不中断、无产物、无 `.partial`、无孤儿进程、总耗时按 `-FileTimeoutSeconds` | 已交付（8 项，2026-12-01 全绿） |
 | `Test-Image-Tiff.ps1` | 单页 TIFF（8 位 RGB / 灰度 / alpha / CMYK / 16 位）默认落 PNG 且位深·通道·interpretation 符合预期、不回写 `.tif`、多页 `SKIPPED_ANIMATED_OR_MULTIPAGE` 且不出首页、显式 `-TargetFormat JPEG` 受 alpha 底色规则约束、`.TIFF` 大小写与 TIFF 扩展名伪装 JPEG | 已交付（21 项，2026-12-01 全绿） |
 | `Test-Image-Bmp.ps1` | 手写 1/8/24/32 位 BITMAPINFOHEADER：默认落 PNG 且统一 8 位 srgb、正负 `biHeight` 两种行序产出 SHA-256 相同、32 位 alpha 保留（4 band + `HasAlpha` + alpha 均值 159.5）、1 位调色板展开为 RGB、显式 `-TargetFormat JPEG` 受 alpha 底色规则约束、`.BMP` 大小写与 BMP 扩展名伪装 JPEG | 已交付（17 项，2026-12-01 全绿） |

@@ -94,6 +94,9 @@
 param(
     [Parameter(Mandatory=$true)][string[]]$InputPath,
     [string]$OutputPath = "",
+    # external（默认）= 集中输出目录，行为与 V3.22.1 完全一致；source = 产物落在各源文件父目录，
+    # 命名 <base>.optimized.<target-ext>（PRD-V3.23.0 §5.2）。source 与 -OutputPath 互斥。
+    [ValidateSet("external","source")][string]$OutputMode = "external",
     [ValidateSet("photo","graphics")][string]$Profile = "photo",
     [ValidateSet("Source","JPEG","PNG","WebP")][string]$TargetFormat = "Source",
     [ValidateRange(0,100)][int]$Quality = 0,
@@ -296,7 +299,14 @@ if (-not [string]::IsNullOrWhiteSpace($WorkerJobsFile)) {
     if (-not (Test-Path -LiteralPath $WorkerJobsFile)) { throw "worker 作业文件不存在：$WorkerJobsFile" }
     $workerJob = [IO.File]::ReadAllText($WorkerJobsFile, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
     $script:WorkerMode = $true
-    $OutputPath = [string]$workerJob.settings.outputRoot
+    # outputMode 必须先恢复：source 模式下不恢复 -OutputPath（父进程也没传，恢复了反而触发"同传"校验）。
+    # 旧作业文件没有 outputMode 字段时按 external 处理，行为与旧版本一致。
+    $OutputMode = if ($null -ne $workerJob.settings.PSObject.Properties['outputMode']) { [string]$workerJob.settings.outputMode } else { "external" }
+    if ($OutputMode -eq "source") {
+        $OutputPath = ""
+    } else {
+        $OutputPath = [string]$workerJob.settings.outputRoot
+    }
     $Profile = [string]$workerJob.settings.profile
     # -Quality 会改变产物字节，也进 policySignature：不恢复它，worker 就会按 profile 默认 Q 产出，
     # 清单签名记成 quality=0，下一轮串行重跑同一参数被判 SKIPPED_STALE_EXISTING。
@@ -336,31 +346,52 @@ if ($InputName.Count -gt 0 -and $InputName.Count -ne $script:InputSpecs.Count) {
     throw "-InputName 的数量（$($InputName.Count)）必须与 -InputPath 的数量（$($script:InputSpecs.Count)）一致。"
 }
 
-if ([string]::IsNullOrWhiteSpace($OutputPath)) {
-    $firstRoot = if ($script:InputSpecs[0].IsDirectory) { $script:InputSpecs[0].Path } else { Split-Path -Parent $script:InputSpecs[0].Path }
-    $drive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($firstRoot))
-    if ($firstRoot.Equals($drive.TrimEnd('\','/'), [StringComparison]::OrdinalIgnoreCase) -or $firstRoot.Equals($drive, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "输入根是磁盘根目录时必须显式指定 -OutputPath。"
-    }
-    $OutputPath = Join-Path (Split-Path -Parent $firstRoot) "encoded-images"
-}
-[void][IO.Directory]::CreateDirectory($OutputPath)
-$script:OutputRoot = Normalize-FullPath (Resolve-Path -LiteralPath $OutputPath).ProviderPath
-$outputPrefix = $script:OutputRoot + [IO.Path]::DirectorySeparatorChar
-
+# 显式指定的单文件输入若是本工具产物（.optimized. 命名），直接拒绝：这几乎总是把"输出"误当"输入"。
+# 目录扫描则由扫描过滤静默排除（见下方 $items 过滤）。
 foreach ($spec in $script:InputSpecs) {
-    $inputRootForCheck = if ($spec.IsDirectory) { $spec.Path } else { Normalize-FullPath (Split-Path -Parent $spec.Path) }
-    $inputPrefixForCheck = $inputRootForCheck + [IO.Path]::DirectorySeparatorChar
-    if ($script:OutputRoot.Equals($inputRootForCheck, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "输出目录不能与输入根相同：$($script:OutputRoot)"
-    }
-    if ($inputPrefixForCheck.StartsWith($outputPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "输出目录不能是输入目录的父目录，否则下一轮会把输出当输入：$($script:OutputRoot)"
-    }
-    if ($outputPrefix.StartsWith($inputPrefixForCheck, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "输出目录不能位于输入目录之内，否则扫描会把自己的产物当输入：$($script:OutputRoot)"
+    if (-not $spec.IsDirectory -and ([IO.Path]::GetFileName($spec.Path) -match '\.optimized\.')) {
+        throw "输入文件看起来是本工具的产物（.optimized. 命名），不能作为输入：$($spec.Path)"
     }
 }
+
+if ($OutputMode -eq "source" -and -not [string]::IsNullOrWhiteSpace($OutputPath)) {
+    throw "-OutputMode source 与 -OutputPath 不能同时指定；源目录模式会把输出放在每个源文件旁边。"
+}
+
+if ($OutputMode -eq "source") {
+    # 源目录模式：没有集中输出根，产物落在各源文件父目录（命名 <base>.optimized.<target-ext>）。
+    # 日志/CSV/summary 落在第一个输入根的 _logs 下，与视频引擎 source 模式一致；
+    # 输出根位置三检查（同根/父目录/内部）只对集中输出根有意义，source 模式整体跳过。
+    $firstSpec = $script:InputSpecs[0]
+    $script:OutputRoot = if ($firstSpec.IsDirectory) { $firstSpec.Path } else { Normalize-FullPath (Split-Path -Parent $firstSpec.Path) }
+} else {
+    if ([string]::IsNullOrWhiteSpace($OutputPath)) {
+        $firstRoot = if ($script:InputSpecs[0].IsDirectory) { $script:InputSpecs[0].Path } else { Split-Path -Parent $script:InputSpecs[0].Path }
+        $drive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($firstRoot))
+        if ($firstRoot.Equals($drive.TrimEnd('\','/'), [StringComparison]::OrdinalIgnoreCase) -or $firstRoot.Equals($drive, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "输入根是磁盘根目录时必须显式指定 -OutputPath。"
+        }
+        $OutputPath = Join-Path (Split-Path -Parent $firstRoot) "encoded-images"
+    }
+    [void][IO.Directory]::CreateDirectory($OutputPath)
+    $script:OutputRoot = Normalize-FullPath (Resolve-Path -LiteralPath $OutputPath).ProviderPath
+    $outputPrefix = $script:OutputRoot + [IO.Path]::DirectorySeparatorChar
+
+    foreach ($spec in $script:InputSpecs) {
+        $inputRootForCheck = if ($spec.IsDirectory) { $spec.Path } else { Normalize-FullPath (Split-Path -Parent $spec.Path) }
+        $inputPrefixForCheck = $inputRootForCheck + [IO.Path]::DirectorySeparatorChar
+        if ($script:OutputRoot.Equals($inputRootForCheck, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "输出目录不能与输入根相同：$($script:OutputRoot)"
+        }
+        if ($inputPrefixForCheck.StartsWith($outputPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "输出目录不能是输入目录的父目录，否则下一轮会把输出当输入：$($script:OutputRoot)"
+        }
+        if ($outputPrefix.StartsWith($inputPrefixForCheck, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "输出目录不能位于输入目录之内，否则扫描会把自己的产物当输入：$($script:OutputRoot)"
+        }
+    }
+}
+
 
 $logDir = Join-Path $script:OutputRoot "_logs"
 [void][IO.Directory]::CreateDirectory($logDir)
@@ -384,7 +415,7 @@ $script:Mutex = $null
 $script:MutexAcquired = $false
 $script:MutexAbandoned = $false
 $script:MutexName = ""
-if (-not $script:WorkerMode) {
+if (-not $script:WorkerMode -and $OutputMode -ne "source") {
     $mutexSuffix = (Get-StringSha256 $script:OutputRoot).Substring(0, 32)
     foreach ($scope in @("Global", "Local")) {
         $mutexName = "{0}\ffmpeg-batch-encoder-image-{1}" -f $scope, $mutexSuffix
@@ -408,6 +439,8 @@ if (-not $script:WorkerMode) {
     }
 } else {
     # 父进程整批期间持锁，子进程不再抢；抢了必然失败，会把整批误判成 SKIPPED_LOCKED。
+    # source 模式没有集中输出根可锁（视频引擎 source 模式同样不做输出根级锁），也视为已获得；
+    # 同一源树的并发写由编码前碰撞预检 + partial 原子发布兜底。
     $script:MutexAcquired = $true
 }
 
@@ -879,14 +912,21 @@ function Get-OutputExtension([string]$ImageFormat) {
 
 function Get-ImageOutputTarget([object]$Item) {
     $base = [IO.Path]::GetFileNameWithoutExtension($Item.File.Name)
-    $relativeDir = Split-Path -Parent $Item.RelativePath
-    $destDir = if ([string]::IsNullOrWhiteSpace($relativeDir)) {
-        Join-Path $script:OutputRoot $Item.Label
-    } else {
-        Join-Path (Join-Path $script:OutputRoot $Item.Label) $relativeDir
-    }
     $extension = Get-OutputExtension $Item.TargetFormat
-    $dest = Join-Path $destDir ($base + $extension)
+    if ($OutputMode -eq "source") {
+        # 源目录模式：产物落在源文件父目录，命名 <base>.optimized.<target-ext>，
+        # 与视频引擎的 <base>.hevc.mp4 同一思路（PRD §5.2 命名表）。
+        $destDir = Split-Path -Parent $Item.File.FullName
+        $dest = Join-Path $destDir ($base + ".optimized" + $extension)
+    } else {
+        $relativeDir = Split-Path -Parent $Item.RelativePath
+        $destDir = if ([string]::IsNullOrWhiteSpace($relativeDir)) {
+            Join-Path $script:OutputRoot $Item.Label
+        } else {
+            Join-Path (Join-Path $script:OutputRoot $Item.Label) $relativeDir
+        }
+        $dest = Join-Path $destDir ($base + $extension)
+    }
     return [pscustomobject]@{
         Base = $base
         DestDir = $destDir
@@ -995,12 +1035,14 @@ foreach ($index in 0..($script:InputSpecs.Count - 1)) {
     }
 }
 
-# 扫描过滤：_logs、中断残留的 partial 产物都要跳过，否则下一轮会把它们当输入。
+# 扫描过滤：_logs、中断残留的 partial 产物、本工具的 .optimized.* 产物都要跳过，
+# 否则下一轮会把它们当输入（source 模式产物就在源目录里，这条过滤是幂等重跑的关键）。
 $items = @($items | Where-Object {
     $relative = $_.RelativePath
     if ($relative -match '(^|[\\/])_logs([\\/]|$)') { return $false }
     if ($_.File.Name -match '\.partial\.') { return $false }
     if ($_.File.Name -match '\.image-batch\.json$') { return $false }
+    if ($_.File.Name -match '\.optimized\.') { return $false }
     return $true
 })
 
@@ -1688,6 +1730,7 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
         # 清单最后写：产物已落地，写清单失败只会让下次判成 untracked（可重压），不会丢产物。
         $manifestRecord = [ordered]@{
             schemaVersion      = $script:ManifestSchemaVersion
+            outputMode         = $OutputMode
             # 本清单的源指纹口径，便于续跑时审阅："hash" 表示 source.sha256 是本次真实内容哈希。
             fingerprintMode    = [string]$ResumeFingerprint
             imagePolicyVersion = $script:ImagePolicyVersion
@@ -1857,6 +1900,7 @@ function Invoke-ImageWorkerBatch {
         schemaVersion = 1
         runId         = $script:RunId
         settings      = [ordered]@{
+            outputMode         = $OutputMode
             outputRoot         = $script:OutputRoot
             profile            = $Profile
             # 凡是进入 policySignature 的决策都必须随作业文件下发；漏一个就会出现
@@ -1889,28 +1933,36 @@ function Invoke-ImageWorkerBatch {
             $psi.WorkingDirectory = $PSScriptRoot
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
+            # source 模式不能把 -OutputPath 传给 worker（会触发 source+OutputPath 互斥校验）；
+            # worker 从作业文件恢复 outputMode=source 后自己推导各源文件的父目录。
+            $workerArgs = [System.Collections.Generic.List[string]]::new()
             foreach ($argument in @(
                 "-NoLogo", "-NoProfile", "-NonInteractive",
                 "-ExecutionPolicy", "Bypass",
                 "-File", $PSCommandPath,
                 "-InputPath", $script:InputSpecs[0].Path,
-                "-OutputPath", $script:OutputRoot,
                 "-WorkerJobsFile", $jobFile,
                 "-WorkerIndex", $i,
                 "-WorkerCount", $WorkerCount,
                 "-WorkerResultFile", $resultFile,
                 "-WorkerParentPid", $PID,
                 "-RunIdOverride", ($script:RunId + "-w$i")
-            )) { [void]$psi.ArgumentList.Add([string]$argument) }
+            )) { [void]$workerArgs.Add([string]$argument) }
+            if ($OutputMode -eq "source") {
+                [void]$workerArgs.Add("-OutputMode"); [void]$workerArgs.Add("source")
+            } else {
+                [void]$workerArgs.Add("-OutputPath"); [void]$workerArgs.Add($script:OutputRoot)
+            }
             # 子进程不继承父进程的 -VipsPath，必须显式传下去（否则会去默认路径找不到 vips）。
             if (-not [string]::IsNullOrWhiteSpace($VipsPath)) {
-                [void]$psi.ArgumentList.Add("-VipsPath")
-                [void]$psi.ArgumentList.Add($VipsPath)
+                [void]$workerArgs.Add("-VipsPath")
+                [void]$workerArgs.Add($VipsPath)
             }
-            if ($ExitWithCode) { [void]$psi.ArgumentList.Add("-ExitWithCode") }
+            if ($ExitWithCode) { [void]$workerArgs.Add("-ExitWithCode") }
             # 指纹口径必须与父进程一致：否则并发批次里 worker 会按另一种口径判定续跑并写清单。
-            [void]$psi.ArgumentList.Add("-ResumeFingerprint")
-            [void]$psi.ArgumentList.Add($ResumeFingerprint)
+            [void]$workerArgs.Add("-ResumeFingerprint")
+            [void]$workerArgs.Add($ResumeFingerprint)
+            foreach ($argument in $workerArgs) { [void]$psi.ArgumentList.Add([string]$argument) }
 
             $process = [Diagnostics.Process]::new()
             $process.StartInfo = $psi

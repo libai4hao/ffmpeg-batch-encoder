@@ -47,6 +47,7 @@
 - `Test-Image-Regression.ps1`：图片流水线端到端回归——12 组用例、35 项断言，样本现场合成（`gaussnoise` + `bandjoin`），不依赖 FFmpeg；覆盖报表字段、幂等续跑、源指纹、既有产物三态、graphics 直通、格式门禁、输出碰撞、`-WhatIf`、透明转 JPEG、缩放、验证等级与串行/并发逐字节一致
 - `Test-Image-Format-Safety.ps1`：动图/多页（GIF、动画 WebP、注入 acTL 的 APNG）整体跳过、零字节与截断不产半成品、尾部垃圾仍可完整解码、伪装扩展名在编码前拦下，16 项断言（含 `-RequireCompleteFile` 的 5 项）
 - `Test-Image-Filename.ps1`：中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录/全角句点伪扩展名，10 项断言（含怪文件名的幂等续跑）
+- `Test-Image-Source-Output.ps1`：图片源目录输出回归——`-OutputMode external|source` 参数定义、external 行为不变（镜像结构 + `<base>.<ext>`）、source 产物落源文件父目录命名 `<base>.optimized.<ext>`、sidecar 记 `outputMode=source`、重跑 `.optimized.*` 不进候选且既有产物判 `SKIPPED_EXISTS` 字节不变、source 与 `-OutputPath` 同传被拒、`photo.jpg`/`photo.jpeg` 同映射冲突在编码前整批终止、显式传入 `.optimized.` 产物被拒绝，18 项断言
 - `Test-Image-Metadata.ps1`：灰度保持 1 band、CMYK 不自动转 sRGB、alpha 保留且报表标 `HasAlpha`、EXIF Orientation=6 被 autorot 摆正并归一为 1、重编码后相机标签（Make/Model/DateTime）原样保留，11 项断言
 - `Test-Image-Timeout.ps1`：用 csc 现编 vips 桩模拟挂死，验证每文件超时终止、批次不中断、不留半成品与孤儿进程，8 项断言
 - `Test-Image-Tiff.ps1`：TIFF 作为输入格式——单页 8 位/灰度/alpha/CMYK/16 位默认落 PNG 且位深与通道符合预期、多页整份跳过、显式 `-TargetFormat JPEG` 仍受 alpha 底色规则约束、`.TIFF` 大小写与"TIFF 扩展名 + JPEG 内容"的伪装，21 项断言
