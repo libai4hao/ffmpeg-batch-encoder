@@ -1,5 +1,17 @@
 # Changelog
 
+## V3.16.1 — 视频最小收益门槛（2026-12-04）
+
+来源是 V3.16.0 的真实素材实测：`D:\KK_Movies` 那批 1080p 录屏已被压到 0.23–0.33 Mbps，生产脚本 CRF 22/26/28 分别产出源体积的 163%/139%/128%。原实现对"产物比源大"只写一条 `output-larger-than-source` 告警、然后照常发布——也就是花一代有损重编码，把文件变大。
+
+- **新增 `-MinGainPercent`（默认 0 = 关闭）**：产物相对源省下的比例低于门槛就判 `SKIPPED_NOT_SMALLER`、不发布、源文件逐字节不动。默认关是因为视频侧的历史行为是"变大也发布"，且很多片库（高码率母版）确实该压；图片侧 V3.15.3 的默认值 3 不受影响，两侧默认值不同是刻意的，都在文档里写明。要对付上面那类片库就 `-MinGainPercent 3`（或先 `-CRF 30` 试一批）。
+- **判定在发布之前**：成品临时文件已经落盘、完整解码校验通过之后才量体积，门槛块严格位于 `Publish-Output` 之前——发布之后再想撤回只能靠 `-Overwrite`，而那时清单和产物都已经是新的了。跳过路径复用 `finally` 里的临时文件清理，不新增清理分支。
+- **跳过行留下的证据**：CSV 里保留实测体积（`OutputBytes`/`ReductionPercent`）但 `Output` 为空，`SkipReason` 写成 `GAIN_BELOW_THRESHOLD: source=… output=… gain=…% threshold=…%`；事件 `file-skipped-low-gain` 带 `sourceBytes`/`outputBytes`/`gainPercent`/`minGainPercent`，与图片侧同名同字段，`Search-Logs.ps1 -MediaType all` 一次就能捞出两条流水线的低收益文件。`summary` 增 `lowGainSkipCount` 与 `minGainPercent`，批次开始行打印 `收益门槛=`。
+- **不计入需处理状态**：`SKIPPED_NOT_SMALLER` 不进 `$failed` 聚合、不进 `Search-Logs -FailuresOnly`，也不进图片侧那套需处理集合——低收益跳过是保护性决定，不是故障，进了会让每晚批次都报"有失败"，逼用户去处理一个本来就正确的判断。`Search-Logs` 的视频侧状态白名单登记了它，所以仍可按状态检索。
+- **不进 `encoderParamHash`**：门槛只决定"发不发布"，不改变像素，打开它不会让存量产物被判 `SKIPPED_STALE_EXISTING`。`Run-NightBatch` 透传该参数。
+- **实测与回归**：新增 `Test-Video-MinGain.ps1`（20 项断言，真 FFmpeg、不建桩）：门槛关闭时变大照样发布且留 `output-larger-than-source`；门槛 3 时 `SKIPPED_NOT_SMALLER`、零产物、零清单、临时文件已清、事件与 summary 计数一致、退出码 0（下次运行会重试而不是判 `SKIPPED_EXISTS`）；真省 82% 的源照常发布。`Test-Media-Contract` 42 PASS / 1 WARN / 0 FAIL（43 项，新增 7 项：默认关闭、门槛在发布之前、两侧状态与事件同名、不计入需处理、summary/日志痕迹、SkipReason 带实测值、回归脚本在册）。
+- **不改变**：编码参数、CRF、preset、x265 pools/threads、AMF 档位、清单 schemaVersion（仍 1）与 kitVersion（仍 3.8）。
+
 ## V3.16.0 — 线程上限、AMF 质量档与夜间温控（2026-12-04）
 
 来源是 2026-12-04 的外部复核（同时复核了录音转纪要），四条建议逐条落地：AMF 参数偏保守、x265 线程没有实测依据、夜间批次没有温控、性能估算表过期。本轮全部是"新增开关 + 默认值等于历史行为"，不做任何默认参数调优——调优要靠实测，代码只负责让实测可执行。

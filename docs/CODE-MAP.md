@@ -9,7 +9,7 @@
 ## 1. 仓库结构与调用关系
 
 ```
-Compress-Video.ps1        主脚本：一个文件 = 一条流水线（2287 行，唯一有视频编码逻辑的地方）
+Compress-Video.ps1        主脚本：一个文件 = 一条流水线（2316 行，唯一有视频编码逻辑的地方）
 Run-NightBatch.ps1        批次编排：读 night-batch.json（或三个 -XxxInput 参数）串行调用主脚本，透传线程/AMF/温控参数
 Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比速度/体积，不改归档产物
 Invoke-Benchmark-Sweep.ps1 基准矩阵：pools × frame-threads（× AMF 档位）逐组调 Benchmark-Profile 子进程，中位数 + 可选 VMAF
@@ -48,11 +48,11 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 
 ## 2. `Compress-Video.ps1` 分区表
 
-全文件当前 2287 行、39 个函数。下表**不写行号**：脚本每次改动都会整体移位（V3.14 之后加一个开关就漂了 20 行），用「起始锚点」列的原文去搜比记数字可靠；§3 的步骤号同理。
+全文件当前 2316 行、39 个函数。下表**不写行号**：脚本每次改动都会整体移位（V3.14 之后加一个开关就漂了 20 行），用「起始锚点」列的原文去搜比记数字可靠；§3 的步骤号同理。
 
 | 区块 | 起始锚点（搜这段原文） | 作用 |
 |---|---|---|
-| `param` | `[CmdletBinding()]` | 全部 CLI 参数，含 `-MaxShortEdge`、`-StallTimeoutSeconds`、`-VerifyTimeoutSeconds`、`-ProbeTimeoutSeconds`、`-ExcludeAmbiguousExtensions`、`-DecoderThreads`/`-FilterThreads`、`-AmfRateControl`/`-AmfVbaq`/`-AmfPreAnalysis`、温控七参数（`-ThermalMaxC`/`-ThermalResumeC`/`-ThermalPollSeconds`/`-ThermalMaxWaitMinutes`/`-ThermalProbeCommand`/`-ThermalProbeArguments`/`-ThermalRequireSensor`） |
+| `param` | `[CmdletBinding()]` | 全部 CLI 参数，含 `-MaxShortEdge`、`-StallTimeoutSeconds`、`-VerifyTimeoutSeconds`、`-ProbeTimeoutSeconds`、`-ExcludeAmbiguousExtensions`、`-DecoderThreads`/`-FilterThreads`、`-AmfRateControl`/`-AmfVbaq`/`-AmfPreAnalysis`、`-MinGainPercent`、温控七参数（`-ThermalMaxC`/`-ThermalResumeC`/`-ThermalPollSeconds`/`-ThermalMaxWaitMinutes`/`-ThermalProbeCommand`/`-ThermalProbeArguments`/`-ThermalRequireSensor`） |
 | 环境与校验 | `Set-StrictMode -Version Latest` | StrictMode、UTF-8 控制台、ffmpeg/ffprobe 解析、profile 表（live/movie/mmd）、尺寸参数互斥、三段超时阈值校验与温控回差校验（`ThermalResumeC < ThermalMaxC`）、`$script:ProbeTimeoutSeconds` |
 | 路径与运行态 | `function Normalize-FullPath` | `Normalize-FullPath`、`$script:RunId`、CSV 行容器、ETA 状态 |
 | 记账 | `function Write-Log` | `Write-Log`（JSONL 事件）、`Write-SwallowedException`（把 `catch {}` 里的清理失败记成 DEBUG，自身不会抛）、`Save-Report`（CSV，UTF-8 BOM，原子写） |
@@ -177,6 +177,7 @@ V3.15 续跑与稳定性追加：`file-skip-content-changed`（`hash` 口径判 
 | `-VerifyTimeoutSeconds` | `ValidateRange(0,86400)`，默认 0=关闭 | 既有复核、新输出全解码 | 否 | summary + 事件 |
 | `-VerifyExistingDecode` | switch | 既有输出复核段 | 否 | summary 字段 `verifyExistingDecode` |
 | `-Overwrite` / `-KeepFailedTemp` | switch | 四态判定 / 失败清理；**不绕过输出碰撞预检** | 否 | 否 |
+| `-MinGainPercent` | `ValidateRange(0,100)`，默认 0=关闭（**与图片侧默认 3 不同**） | 成品解码校验之后、`Publish-Output` 之前：`(源-产物)/源` 低于门槛 → `SKIPPED_NOT_SMALLER` 且 `return`（`finally` 删临时文件、落 CSV 行） | 否 | 是（CSV `SkipReason`、summary `lowGainSkipCount`/`minGainPercent`、`batch-start`、事件 `file-skipped-low-gain`） |
 | `-ResumeFingerprint` | `ValidateSet(metadata, hash)`，默认 `hash` | 续跑源指纹口径：`hash` 比对 `sourceSha256`，`metadata` 退回只信大小+mtime | 是（`fingerprintMode`） | 是（CSV `FingerprintMode`、summary `resumeFingerprint`、`batch-start` 事件） |
 | `-Recursive` / `-NoProgress` / `-NoDecodeVerify` | switch | 扫描 / 进度 / 结构校验（`NoDecodeVerify` 决定清单的 `fullDecodeVerified`） | `NoDecodeVerify` 结果进清单 | 是（`ValidationLevel`） |
 | `-ExitWithCode` | switch | 末尾 `exit`；默认只写 `$global:FFmpegBatchExitCode` | 否 | 否 |
@@ -200,6 +201,7 @@ V3.15 续跑与稳定性追加：`file-skip-content-changed`（`hash` 口径判 
 | `Test-Stability-Bounds.ps1`（V3.15） | 视频空目录不留悬空休眠请求、正常批次 `keep-awake-on/off` 成对；图片空目录后同根批次不 `SKIPPED_LOCKED`、强杀后接管 abandoned 互斥量并记 `mutex-abandoned-adopted`；`-RequireCompleteFile` 放行有效 JPEG/PNG/WebP、拦下截断 JPEG/PNG；两脚本静态无无界 `WaitForExit()` | 改互斥量/休眠/进程等待/完整性门禁 |
 | `Test-Manifest-Migration.ps1`（V3.15.1） | 旧清单补写：`-WhatIf` 不落盘、补写后 hash 续跑真复用（产物 mtime 不变）、二次运行幂等、源变大 / mtime 变化 / 哈希不符全部拒绝且清单逐字节未变、图片侧同流程 | 改补写工具或清单指纹字段 |
 | `Test-ConvertTo-UtcTicks.ps1`（V3.15.1） | 图片续跑时间戳解析单测（AST 抽取 `ConvertTo-UtcTicks`）：`null`→-1、ISO 串、DateTime、整数 ticks、空白串 | 改 `ConvertTo-UtcTicks` |
+| `Test-Video-MinGain.ps1`（V3.16.1） | 视频侧收益门槛：关闭时变大仍发布并写 `output-larger-than-source`；门槛 3 时 `SKIPPED_NOT_SMALLER`、0 产物、0 清单、临时文件已清、`file-skipped-low-gain` 带 `gainPercent`/`minGainPercent`、summary `lowGainSkipCount=1`、退出码 0；真省 82% 的源照常发布。20 项断言，用真 FFmpeg，不建桩 | 改门槛判定或发布顺序 |
 | `Test-RepairManifest-Roundtrip.ps1`（V3.15.1） | 补写工具的日期保真与产物大小缺失边界：`.0000000Z` 字段不被改写、`SKIP_OUTPUT_SIZE_UNKNOWN` 时清单字节不变 | 改 `Repair-ResumeManifest.ps1` |
 | `Test-Profile-Consistency.ps1`（V3.10.1） | AST 静态提取 `$script:Profiles`（主脚本）与 `$profiles`（Benchmark），与 `profiles.json` 比对集合/CRF/x265 参数/描述，并校验两处 `-Profile` ValidateSet；无需 FFmpeg，约 1 秒 | 改任一 profile 定义 |
 

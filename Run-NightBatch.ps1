@@ -24,6 +24,7 @@ param(
     [ValidateSet("ultrafast","superfast","veryfast","faster","fast","medium","slow","slower","veryslow")][string]$Preset = "slow",
     [switch]$SkipExistingHEVC,
     [switch]$ExcludeAmbiguousExtensions,
+    [ValidateRange(0,100)][int]$MinGainPercent = 0,
     [ValidateRange(1,32)][int]$X265Pools = 8,
     [ValidateRange(1,16)][int]$X265FrameThreads = 2,
     # Decode/filter caps and AMF rate control are forwarded verbatim; the engine owns their meaning
@@ -119,6 +120,7 @@ foreach ($job in $jobs) {
         CRF = $CRF
         X265Pools = $X265Pools
         X265FrameThreads = $X265FrameThreads
+        MinGainPercent = $MinGainPercent
         DecoderThreads = $DecoderThreads
         FilterThreads = $FilterThreads
         AmfRateControl = $AmfRateControl

@@ -1,0 +1,107 @@
+﻿#Requires -Version 7.0
+# 视频侧最小收益门槛（-MinGainPercent）回归。
+#
+# 造两个源：一个已经被压到很小（再压必变大），一个高码率（再压明显变小）。要验证的四件事：
+#   1) 门槛默认 0 时行为不变——产物变大也照常发布，只留 output-larger-than-source 告警；
+#   2) 门槛 3 时变大/几乎不省的产物被判 SKIPPED_NOT_SMALLER，不发布、不写清单、临时文件清掉；
+#   3) 事件 file-skipped-low-gain 带 gainPercent/minGainPercent，可被 Search-Logs 捞到；
+#   4) summary 里 lowGainSkipCount 计数正确（否则"为什么这批没变小"没有答案）。
+#
+# 用真实的 Compress-Video.ps1 跑，不用桩：这条规则的价值就在于它和发布路径的前后顺序。
+
+[CmdletBinding()]
+param(
+    [string]$WorkDirectory = (Join-Path $env:TEMP ("ffmpeg-batch-mingain-test-" + (Get-Date -Format "yyyyMMdd-HHmmss-fff"))),
+    [switch]$KeepWorkDirectory
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+$ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
+$compress = Join-Path $PSScriptRoot "Compress-Video.ps1"
+if (-not (Test-Path -LiteralPath $compress -PathType Leaf)) { throw "找不到主程序：$compress" }
+
+if (Test-Path -LiteralPath $WorkDirectory) {
+    if (@(Get-ChildItem -LiteralPath $WorkDirectory -Force).Count -gt 0) { throw "测试目录必须为空：$WorkDirectory" }
+} else {
+    New-Item -ItemType Directory -Force -Path $WorkDirectory | Out-Null
+}
+$WorkDirectory = (Resolve-Path -LiteralPath $WorkDirectory).Path
+$sourceDir = Join-Path $WorkDirectory "source"
+New-Item -ItemType Directory -Force -Path $sourceDir | Out-Null
+
+$assertions = 0
+function Assert-That([bool]$Condition, [string]$Message) {
+    $script:assertions++
+    if (-not $Condition) { throw "断言失败：$Message" }
+    Write-Host "PASS $Message"
+}
+
+# 6 秒 720p。窄源（CRF 34）用于"再压会变大"；宽源（CRF 4）用于"再压明显变小"。
+$narrow = Join-Path $sourceDir "narrow.mp4"
+$rich = Join-Path $sourceDir "rich.mp4"
+& $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i "testsrc2=size=1280x720:rate=25:duration=6" -f lavfi -i "sine=frequency=440:duration=6" -c:v libx264 -preset veryfast -crf 34 -pix_fmt yuv420p -c:a aac -b:a 96k $narrow
+& $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i "testsrc2=size=1280x720:rate=25:duration=6" -f lavfi -i "sine=frequency=440:duration=6" -c:v libx264 -preset veryfast -crf 4 -pix_fmt yuv420p -c:a aac -b:a 192k $rich
+$narrowBytes = (Get-Item -LiteralPath $narrow).Length
+$richBytes = (Get-Item -LiteralPath $rich).Length
+Assert-That ($narrowBytes -gt 0 -and $richBytes -gt $narrowBytes) "样片生成（窄源 $narrowBytes B，宽源 $richBytes B）"
+
+function Invoke-Batch([string]$InputPath, [string]$OutputDir, [hashtable]$Extra) {
+    $params = @{ InputPath = $InputPath; OutputPath = $OutputDir; Profile = "live"; Preset = "veryfast"; NoProgress = $true }
+    foreach ($k in $Extra.Keys) { $params[$k] = $Extra[$k] }
+    $summary = & $compress @params | Where-Object { $null -ne $_ -and $_.PSObject.Properties["kind"] -and $_.kind -eq "batch-summary" } | Select-Object -Last 1
+    $row = (Import-Csv -LiteralPath $summary.report) | Select-Object -Last 1
+    return [pscustomobject]@{ Summary = $summary; Row = $row; Report = $summary.report; OutputDir = $OutputDir }
+}
+
+$testSucceeded = $false
+try {
+    # ---- 1. 门槛关闭：变大也发布（历史行为） ----
+    $case1 = Invoke-Batch $narrow (Join-Path $WorkDirectory "out-off") @{ CRF = 16 }
+    Assert-That ($case1.Row.Status -eq "SUCCESS") "门槛关闭时变大也发布（状态 $($case1.Row.Status)）"
+    $case1Output = @(Get-ChildItem -LiteralPath $case1.OutputDir -Filter "*.hevc.mp4" -Recurse -File)
+    Assert-That ($case1Output.Count -eq 1) "门槛关闭时产物已落盘"
+    Assert-That ([bool]$case1.Row.LargerThanSource) "门槛关闭时 LargerThanSource 如实为 true"
+    $largerEvents = @(Get-ChildItem -LiteralPath (Join-Path $case1.OutputDir "_logs") -Filter "events-*.jsonl" | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object { $_ -match '"event":"output-larger-than-source"' })
+    Assert-That ($largerEvents.Count -ge 1) "门槛关闭时留下 output-larger-than-source 告警"
+
+    # ---- 2. 门槛 3：变大 → SKIPPED_NOT_SMALLER，不发布 ----
+    $outDir2 = Join-Path $WorkDirectory "out-gate"
+    $case2 = Invoke-Batch $narrow $outDir2 @{ CRF = 16; MinGainPercent = 3 }
+    Assert-That ($case2.Row.Status -eq "SKIPPED_NOT_SMALLER") "门槛 3 时判 SKIPPED_NOT_SMALLER（实际 $($case2.Row.Status)）"
+    Assert-That ([string]::IsNullOrEmpty([string]$case2.Row.Output)) "跳过行不记录 output"
+    Assert-That ($case2.Row.SkipReason -like "GAIN_BELOW_THRESHOLD*") "跳过原因写明门槛（$($case2.Row.SkipReason)）"
+    $case2Outputs = @(Get-ChildItem -LiteralPath $outDir2 -Filter "*.hevc.mp4" -Recurse -File)
+    Assert-That ($case2Outputs.Count -eq 0) "跳过后没有发布任何产物"
+    $case2Manifests = @(Get-ChildItem -LiteralPath $outDir2 -Filter "*.ffmpeg-batch.json" -Recurse -File)
+    Assert-That ($case2Manifests.Count -eq 0) "跳过后没有写清单（下次运行仍会重试而不是判 SKIPPED_EXISTS）"
+    $case2Partial = @(Get-ChildItem -LiteralPath $outDir2 -Filter "*.partial*" -Recurse -File -ErrorAction SilentlyContinue)
+    Assert-That ($case2Partial.Count -eq 0) "跳过后临时文件已清理"
+
+    $lowGainEvents = @(Get-ChildItem -LiteralPath (Join-Path $outDir2 "_logs") -Filter "events-*.jsonl" | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object { $_ -match '"event":"file-skipped-low-gain"' })
+    Assert-That ($lowGainEvents.Count -eq 1) "发出一条 file-skipped-low-gain 事件"
+    $lowGainPayload = $lowGainEvents[0] | ConvertFrom-Json
+    Assert-That ([double]$lowGainPayload.gainPercent -lt 3) "事件里的 gainPercent 低于门槛（$($lowGainPayload.gainPercent)）"
+    Assert-That ([int]$lowGainPayload.minGainPercent -eq 3) "事件里的 minGainPercent 为 3"
+    Assert-That ([long]$lowGainPayload.outputBytes -gt [long]$lowGainPayload.sourceBytes) "事件记录了实际产物大小（大于源）"
+
+    $case2Summary = Get-Content -LiteralPath $case2.Summary.summaryFile -Raw | ConvertFrom-Json
+    Assert-That ([int]$case2Summary.lowGainSkipCount -eq 1) "summary.lowGainSkipCount = 1"
+    Assert-That ([int]$case2Summary.minGainPercent -eq 3) "summary.minGainPercent = 3"
+    Assert-That ($case2.Summary.exitCode -eq 0) "低收益跳过不算失败（退出码 0）"
+
+    # ---- 3. 门槛 3 但确实变小 → 照常发布 ----
+    $case3 = Invoke-Batch $rich (Join-Path $WorkDirectory "out-gain") @{ CRF = 32; MinGainPercent = 3 }
+    Assert-That ($case3.Row.Status -eq "SUCCESS") "明显变小时照常发布（状态 $($case3.Row.Status)）"
+    Assert-That ([double]$case3.Row.ReductionPercent -ge 3) "收益达到门槛（$($case3.Row.ReductionPercent)%）"
+
+    $testSucceeded = $true
+    Write-Host "视频侧最小收益门槛回归通过：$assertions 项断言（关闭时发布并告警 / 开启时跳过且不发布不写清单 / 事件与 summary 计数一致 / 真变小仍发布）。"
+}
+finally {
+    if ($testSucceeded -and -not $KeepWorkDirectory) {
+        Remove-Item -LiteralPath $WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue
+    } elseif (-not $testSucceeded) {
+        Write-Warning "测试未通过，保留现场：$WorkDirectory"
+    }
+}

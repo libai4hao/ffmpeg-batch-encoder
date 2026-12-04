@@ -17,6 +17,13 @@ param(
     [switch]$NoDecodeVerify,
     [switch]$Overwrite,
     [switch]$KeepFailedTemp,
+    # Minimum size gain, in percent, before a freshly encoded output replaces the source file. 0 = off
+    # (default, the historical behaviour: publish even when the result is larger and only log a
+    # warning). CRF is a quality target, not a size guarantee — an already efficient source (low
+    # bitrate H.264, screen capture) can grow 30-60% at CRF 22, and publishing that is strictly worse
+    # than doing nothing. Same semantics and same event as the image side's -MinGainPercent, but off by
+    # default so an existing video archive does not start skipping overnight.
+    [ValidateRange(0,100)][int]$MinGainPercent = 0,
     [switch]$SkipExistingHEVC,
     # Resume fingerprint. "hash" re-reads the source and compares SHA-256, so a replaced file that
     # kept its size and mtime (copy, sync, backup restore, bulk rewrite) is still caught; "metadata"
@@ -1857,6 +1864,23 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $outAudioCount = $verify.AudioCount
         $outSubtitleCount = $verify.SubtitleCount
 
+        # Gain gate, checked on the finished temp file and *before* publish: once Publish-Output has
+        # moved the file and written a manifest, the only way back is -Overwrite. The temp size is the
+        # real result (publish does not re-encode), so this is the same number the CSV would report.
+        $tempBytes = [long](Get-Item -LiteralPath $temp).Length
+        $gainPercent = if ($sourceBytes -gt 0) { [math]::Round((1 - ($tempBytes / [double]$sourceBytes)) * 100, 2) } else { 0.0 }
+        if ($MinGainPercent -gt 0 -and $gainPercent -lt $MinGainPercent) {
+            # The row keeps the measured size so the CSV still shows "would have been X MB", while
+            # Output stays empty (nothing was published) and the temp file is removed by the finally.
+            $outBytes = $tempBytes
+            $outMB = [math]::Round($tempBytes / 1MB, 2)
+            $reduction = $gainPercent
+            $largerThanSource = $tempBytes -gt $sourceBytes
+            $status = "SKIPPED_NOT_SMALLER"
+            $skipReason = "GAIN_BELOW_THRESHOLD: source=$sourceBytes output=$tempBytes gain=$gainPercent% threshold=$MinGainPercent%"
+            Write-Log ("跳过（收益不足）：{0} | {1:N2} MB -> {2:N2} MB（{3:N2}%，门槛 {4}%），不发布，源文件保持原样" -f $File.FullName,$srcMB,$outMB,$gainPercent,$MinGainPercent) "WARN" "file-skipped-low-gain" @{ source=$File.FullName; output=$dest; sourceBytes=$sourceBytes; outputBytes=$tempBytes; gainPercent=$gainPercent; minGainPercent=$MinGainPercent; status=$status }
+            return
+        }
 
         $published = Publish-Output -File $File -Temp $temp -Dest $dest -ManifestPath $manifestPath -Overwrite ([bool]$Overwrite) -SourceBytes ([long]$sourceBytes) -SourceLastWriteUtcTicks ([long]$sourceLastWriteUtcTicks) -SourceSha256 $sourceSha256
         $outBytes = $published.OutputBytes
@@ -2064,7 +2088,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
 $ffmpegVersion = (& $script:FFmpeg -version 2>$null | Select-Object -First 1)
 $script:FFmpegVersion = [string]$ffmpegVersion
-Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | $(if ($Encoder -eq "amf-hevc") { "QP(目标)" } else { "CRF" })=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { [string]$DecoderThreads } else { "默认(全部核)" }) 滤镜线程=$(if ($FilterThreads -gt 0) { [string]$FilterThreads } else { "默认(全部核)" }) | AMF速率控制=$(if ($Encoder -eq "amf-hevc") { "$AmfRateControl vbaq=$([int][bool]$AmfVbaq) pa=$([int][bool]$AmfPreAnalysis)" } else { "不适用" }) | 温控=$(if ($ThermalMaxC -gt 0) { "阈值 $ThermalMaxC℃ / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃（$(if ($ThermalRequireSensor) { "无传感器即停" } else { "无传感器则仅告警" })）" } else { "关闭" }) | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; amfRateControl=$AmfRateControl; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; resumeFingerprint=$ResumeFingerprint }
+Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | Profile=$Profile | Encoder=$Encoder | $(if ($Encoder -eq "amf-hevc") { "QP(目标)" } else { "CRF" })=$CRF | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { [string]$DecoderThreads } else { "默认(全部核)" }) 滤镜线程=$(if ($FilterThreads -gt 0) { [string]$FilterThreads } else { "默认(全部核)" }) | AMF速率控制=$(if ($Encoder -eq "amf-hevc") { "$AmfRateControl vbaq=$([int][bool]$AmfVbaq) pa=$([int][bool]$AmfPreAnalysis)" } else { "不适用" }) | 温控=$(if ($ThermalMaxC -gt 0) { "阈值 $ThermalMaxC℃ / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃（$(if ($ThermalRequireSensor) { "无传感器即停" } else { "无传感器则仅告警" })）" } else { "关闭" }) | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 收益门槛=$(if ($MinGainPercent -gt 0) { "$MinGainPercent%" } else { "关闭" }) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; amfRateControl=$AmfRateControl; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; resumeFingerprint=$ResumeFingerprint }
 $scanTimer = [Diagnostics.Stopwatch]::StartNew()
 $files = @(Get-VideoFiles -Path $resolvedInput -Recurse ([bool]$Recursive) -IsDirectory $inputIsDirectory | Sort-Object FullName)
 $scanTimer.Stop()
@@ -2196,6 +2220,10 @@ try {
         verifiedOutputMB = [math]::Round($verifiedOutputBytes / 1MB,2)
         verifiedReductionPercent = $verifiedReductionPercent
         largerOutputCount = @($successfulRows | Where-Object { $_.LargerThanSource }).Count
+        # Low-gain skips are protective, not failures: the source is untouched and nothing is wrong.
+        # They are counted separately so "why did 40 files not shrink?" has an answer in the summary.
+        lowGainSkipCount = @($script:Rows | Where-Object { $_.Status -eq "SKIPPED_NOT_SMALLER" }).Count
+        minGainPercent = $MinGainPercent
         resolutionBreakdown = $resolutionSummary
         sourceTotalMB = [math]::Round($sourceBytesAll / 1MB,2)
         successfulSourceMB = [math]::Round($successfulSourceBytes / 1MB,2)

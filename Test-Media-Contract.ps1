@@ -392,6 +392,44 @@ if (Test-Path -LiteralPath $nightScript) {
 }
 
 # ----------------------------------------------
+# 11. 发布门槛（视频侧 -MinGainPercent）
+# ----------------------------------------------
+# 视频侧和图片侧的门槛有三处必须对齐，否则"同一批素材两条流水线口径不同"：开关默认值（视频默认
+# 关、图片默认 3，都是历史行为，不能悄悄改）、状态与事件名、以及不进入需处理状态。
+$videoGainParam = [regex]::Match($videoText, '\[ValidateRange\(0,100\)\]\[int\]\$MinGainPercent = (?<default>\d+)')
+$videoGainDefaultOk = $videoGainParam.Success -and $videoGainParam.Groups['default'].Value -eq '0'
+Add-Result "发布门槛" "视频侧门槛默认关闭" "MinGainPercent 默认 0（既有批次行为不变）" $(if ($videoGainParam.Success) { "默认 $($videoGainParam.Groups['default'].Value)" } else { "未找到参数声明" }) $(if ($videoGainDefaultOk) { "PASS" } else { "FAIL" })
+
+# 顺序是这条规则的核心：发布之后再想撤只能靠 -Overwrite，所以门槛必须在 Publish-Output 之前。
+$gateIndex = $videoText.IndexOf('if ($MinGainPercent -gt 0 -and $gainPercent -lt $MinGainPercent)')
+$publishIndex = $videoText.IndexOf('$published = Publish-Output')
+$gateBeforePublish = $gateIndex -gt 0 -and $publishIndex -gt 0 -and $gateIndex -lt $publishIndex
+Add-Result "发布门槛" "门槛在发布之前判定" "门槛块出现在 Publish-Output 调用之前" $(if ($gateIndex -gt 0 -and $publishIndex -gt 0) { if ($gateBeforePublish) { "门槛在前（偏移 $gateIndex < $publishIndex）" } else { "门槛在后（偏移 $gateIndex > $publishIndex）" } } else { "未找到门槛块或发布调用" }) $(if ($gateBeforePublish) { "PASS" } else { "FAIL" })
+
+$videoLowGainStatus = $videoText -match '\$status = "SKIPPED_NOT_SMALLER"'
+$videoLowGainEvent = $videoText -match '"file-skipped-low-gain"'
+$imageLowGainStatus = $imageText -match '"SKIPPED_NOT_SMALLER"'
+$imageLowGainEvent = $imageText -match '"file-skipped-low-gain"'
+$parityOk = $videoLowGainStatus -and $imageLowGainStatus -and $videoLowGainEvent -and $imageLowGainEvent
+Add-Result "发布门槛" "两条流水线状态与事件同名" "SKIPPED_NOT_SMALLER + file-skipped-low-gain" "视频 $(if ($videoLowGainStatus) { "有" } else { "缺" })/$(if ($videoLowGainEvent) { "有" } else { "缺" })；图片 $(if ($imageLowGainStatus) { "有" } else { "缺" })/$(if ($imageLowGainEvent) { "有" } else { "缺" })" $(if ($parityOk) { "PASS" } else { "FAIL" })
+
+# 低收益跳过是保护性跳过，不是故障：进了需处理状态，每晚批次都会被判"有失败"，
+# 用户会被迫去处理一个本来正确的决定。
+$videoAttentionHasLowGain = @($videoAttention) -contains "SKIPPED_NOT_SMALLER"
+Add-Result "发布门槛" "低收益跳过不计入需处理状态" 'SKIPPED_NOT_SMALLER ∉ $failed 聚合' $(if ($videoAttentionHasLowGain) { "被计入（会让退出码为 1）" } else { "未计入（$($videoAttention -join '/')）" }) $(if (-not $videoAttentionHasLowGain) { "PASS" } else { "FAIL" })
+
+$hasLowGainCount = $videoText -match 'lowGainSkipCount\s*=\s*@\(\$script:Rows \| Where-Object \{ \$_.Status -eq "SKIPPED_NOT_SMALLER" \}\)\.Count'
+$hasGainInSummary = $videoText -match 'minGainPercent = \$MinGainPercent'
+$hasGainInBatchStart = $videoText -match 'minGainPercent=\$MinGainPercent'
+Add-Result "发布门槛" "summary 与批次日志留下门槛痕迹" "lowGainSkipCount / minGainPercent / batch-start 字段" "$(if ($hasLowGainCount) { "计数 有" } else { "计数 缺" })/$(if ($hasGainInSummary) { "summary 有" } else { "summary 缺" })/$(if ($hasGainInBatchStart) { "日志 有" } else { "日志 缺" })" $(if ($hasLowGainCount -and $hasGainInSummary -and $hasGainInBatchStart) { "PASS" } else { "FAIL" })
+
+$videoRowHasReason = $videoText -match 'GAIN_BELOW_THRESHOLD: source='
+Add-Result "发布门槛" "跳过行写明实测收益" "SkipReason 带源/产物字节与门槛" $(if ($videoRowHasReason) { "已写入" } else { "未见 SkipReason" }) $(if ($videoRowHasReason) { "PASS" } else { "FAIL" })
+
+$minGainTest = Join-Path $RepoRoot "Test-Video-MinGain.ps1"
+Add-Result "发布门槛" "门槛回归脚本在册" "Test-Video-MinGain.ps1 存在" $(if (Test-Path -LiteralPath $minGainTest) { "存在" } else { "缺失" }) $(if (Test-Path -LiteralPath $minGainTest) { "PASS" } else { "FAIL" })
+
+# ----------------------------------------------
 # 汇总
 # ----------------------------------------------
 $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count

@@ -30,7 +30,8 @@
 - `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`：图片压缩子系统实施规格——方案已定稿、Phase 0/1/2 已落地（`Compress-Image.ps1` 清单、续跑、报表）
 - `docs/IMAGE-FORMAT-POLICY.md`：libvips 8.18.8 能力矩阵与保存契约实测记录（丢 alpha、APNG 不可见、`--vips-fatal` 退出码等）
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
-- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发），29 项断言、秒级完成、不调用 ffmpeg/libvips
+- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛），43 项断言、秒级完成、不调用 ffmpeg/libvips
+- `Test-Video-MinGain.ps1`：视频侧收益门槛端到端回归（真 FFmpeg、6 秒 720p 双源）——关闭时变大仍发布并告警、门槛 3 时零产物零清单且临时文件已清、事件与 summary 计数一致、真省 82% 仍发布，20 项断言
 - `Test-Image-Regression.ps1`：图片流水线端到端回归——12 组用例、35 项断言，样本现场合成（`gaussnoise` + `bandjoin`），不依赖 FFmpeg；覆盖报表字段、幂等续跑、源指纹、既有产物三态、graphics 直通、格式门禁、输出碰撞、`-WhatIf`、透明转 JPEG、缩放、验证等级与串行/并发逐字节一致
 - `Test-Image-Format-Safety.ps1`：动图/多页（GIF、动画 WebP、注入 acTL 的 APNG）整体跳过、零字节与截断不产半成品、尾部垃圾仍可完整解码、伪装扩展名在编码前拦下，16 项断言（含 `-RequireCompleteFile` 的 5 项）
 - `Test-Image-Filename.ps1`：中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录/全角句点伪扩展名，10 项断言（含怪文件名的幂等续跑）
@@ -83,7 +84,7 @@
 | 1440p | 12–27 FPS | 10–22 FPS | 11–24 FPS |
 | 4K/2160p | 5–12 FPS | 4–9 FPS | 5–10 FPS |
 
-CRF 是恒定质量目标，不是固定码率或固定压缩比。输出体积和压缩比例要以真实样片及 CSV 报告为准；颗粒电影、低照度噪点和复杂 MMD 可能明显超过估算。对已经很省的源（低码率 H.264、动画），重压后输出可能反而变大：此时状态仍是 SUCCESS（文件有效），但日志会写 `output-larger-than-source` WARN，CSV 标记 `LargerThanSource=True`，汇总里计入 `largerOutputCount`；这些文件等于白压，应提高 CRF 或直接跳过。
+CRF 是恒定质量目标，不是固定码率或固定压缩比。输出体积和压缩比例要以真实样片及 CSV 报告为准；颗粒电影、低照度噪点和复杂 MMD 可能明显超过估算。对已经很省的源（低码率 H.264、动画），重压后输出可能反而变大：此时状态仍是 SUCCESS（文件有效），但日志会写 `output-larger-than-source` WARN，CSV 标记 `LargerThanSource=True`，汇总里计入 `largerOutputCount`；这些文件等于白压，应提高 CRF 或直接跳过。不想靠人盯就把 `-MinGainPercent` 打开（默认关闭，见 §可选：最小收益门槛），低于门槛的产物不会发布，源文件保持原样。
 
 ## 2. 速度估计与校准
 
@@ -266,6 +267,20 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 `qvbr_quality_level` 与 `qp_i` 不是一个刻度，22 对 22 没有可比性；实测本机 qvbr 比 cqp 慢约 5–7 倍、体积小约 25%，`-vbaq`/`-preanalysis` 开关改不改变产物。换档会改变 `encoderParamHash`：同一输出目录从 cqp 切到 qvbr 会判 `SKIPPED_STALE_EXISTING`，这是对的（旧产物不是新参数的产物），要重压加 `-Overwrite`。
 
+### 可选：最小收益门槛（V3.16.1）
+
+```powershell
+# 默认关闭：产物变大也照常发布，只留 output-larger-than-source 告警
+.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -CRF 24
+
+# 省不到 5% 就不发布，源文件保持原样
+.\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -CRF 24 -MinGainPercent 5
+```
+
+门槛按 `(源字节 - 产物字节) / 源字节` 计算，在成品临时文件解码校验通过之后、`Publish-Output` 之前判定——过了发布点就只能靠 `-Overwrite` 撤，而那时清单已经写成新的了。低于门槛的文件记 `SKIPPED_NOT_SMALLER`（CSV 里保留实测体积、`Output` 为空、`Reason` 写明 `GAIN_BELOW_THRESHOLD` 与两组字节数），临时文件自动删除，源文件不动，下次运行仍会重试。事件 `file-skipped-low-gain` 与图片侧同名同字段，`Search-Logs.ps1` 一次能捞出两侧的低收益文件。
+
+默认 0 而不是图片侧的 3：视频侧的历史行为就是"变大也发布"，而高码率母版确实该压；这个开关是给"已经压到极限的片库"用的（本机那批 0.23–0.33 Mbps 录屏在 CRF 22–28 会膨胀 28–63%，见 `Performance-Estimates.md` 第 9 节）。门槛不进 `encoderParamHash`，打开它不会让存量产物重压；`SKIPPED_NOT_SMALLER` 也不计入需处理状态——保护性跳过不是故障。
+
 ### 一键夜间顺序批次
 
 把 `START-NIGHT-BATCH.example.ps1` 复制为 `START-NIGHT-BATCH.ps1`，修改三个输入目录和输出目录，再运行：
@@ -296,7 +311,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 每个任务必须有 `name`、`input`、`profile`；可选 `output` 覆盖该批次的输出目录（缺省是 `<outputRoot>\<name>`）。用 `-ConfigPath` 指向别的配置文件；配置文件不存在、又没有给 `-LiveInput/-MovieInput/-MmdInput` 时会直接报错，不会静默跑空批次。
 
-该脚本按配置顺序串行处理，不会同时启动多个 x265 任务争抢 CPU；任一批次失败会在最后返回非零退出码。`-Preset`、`-CRF`、`-SkipExistingHEVC`、`-ExcludeAmbiguousExtensions`、`-MaxHeight`/`-MaxShortEdge`、`-X265Pools`/`-X265FrameThreads`、`-DecoderThreads`/`-FilterThreads`、`-AmfRateControl`/`-AmfVbaq`/`-AmfPreAnalysis`、七个温控参数以及三个超时（`-StallTimeoutSeconds`/`-VerifyTimeoutSeconds`/`-ProbeTimeoutSeconds`）都会透传给每个子批次（例如 `-Preset medium -CRF 23 -SkipExistingHEVC`）；某个输入目录里没有视频文件时只记为空批次警告，不计为失败。计划任务必须调用 `pwsh.exe`（PowerShell 7），不要用 `powershell.exe`。
+该脚本按配置顺序串行处理，不会同时启动多个 x265 任务争抢 CPU；任一批次失败会在最后返回非零退出码。`-Preset`、`-CRF`、`-SkipExistingHEVC`、`-ExcludeAmbiguousExtensions`、`-MaxHeight`/`-MaxShortEdge`、`-X265Pools`/`-X265FrameThreads`、`-DecoderThreads`/`-FilterThreads`、`-AmfRateControl`/`-AmfVbaq`/`-AmfPreAnalysis`、`-MinGainPercent`、七个温控参数以及三个超时（`-StallTimeoutSeconds`/`-VerifyTimeoutSeconds`/`-ProbeTimeoutSeconds`）都会透传给每个子批次（例如 `-Preset medium -CRF 23 -SkipExistingHEVC`）；某个输入目录里没有视频文件时只记为空批次警告，不计为失败。计划任务必须调用 `pwsh.exe`（PowerShell 7），不要用 `powershell.exe`。
 
 整批运行期间，主脚本会请求 `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)` 阻止系统空闲睡眠（只挡睡眠，不挡关屏），批次结束或进程退出时自动恢复；被系统拒绝时记 `keep-awake-failed` 警告。Windows 的空闲睡眠不看 CPU 负载，所以这一步对无人值守的整夜批次是必需的。图片流水线（`Compress-Image.ps1`）从 V3.15.2 起是同一实现、同一组事件名，worker 子进程不重复请求。
 
@@ -553,10 +568,10 @@ D:\Encoded\Movies\
 - `-MediaType all/video/image`：按文件名里的 `-image-` 标记分流两条流水线（`events-image-*`、`report-image-*`、`batch-image-*` 归图片，其余归视频）；逐文件诊断日志按后缀判定（`*.vips.log` 归图片、`*.ffmpeg.log` 归视频），所以 `-MediaType image -IncludeFFmpegLogs` 能查到 vips 报错。选具体类型时 `-Status` 与 `-Profile` 的可选值也收窄到那一条流水线
 - `-Profile`：视频 `live/movie/mmd`，图片 `photo/graphics`（`-MediaType all` 时四值都可用）
 - `-ResolutionClass`：SD_BELOW_720P / HD_720P_CLASS / FHD_1080P_CLASS / QHD_1440P_CLASS / UHD_4K_PLUS_CLASS；Report 读取 CSV 的 `ResolutionClass` 列，Event 读取 JSONL 的 `resolutionClass`，旧日志没有该字段时匹配不到（图片侧没有分辨率分档，这一项对图片记录恒不命中）
-- `-Status`：视频侧 SUCCESS、FAILED、ABORTED、PLANNED、SKIPPED_EXISTS、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING、SKIPPED_HDR、SKIPPED_AMBIGUOUS_BT2020、SKIPPED_UNSUPPORTED_FORMAT、SKIPPED_AMF_10BIT、SKIPPED_INTERLACED、SKIPPED_EXISTING_HEVC、SKIPPED_LOCKED、SKIPPED_NOT_MEDIA（旧日志的 SKIPPED_HDR_OR_10BIT 仍可检索）；图片侧在此之外还有 SKIPPED_ANIMATED_OR_MULTIPAGE、SKIPPED_FORMAT_MISMATCH、SKIPPED_POLICY_PASSTHROUGH、SKIPPED_NOT_SMALLER（PLANNED 两侧都有）
+- `-Status`：视频侧 SUCCESS、FAILED、ABORTED、PLANNED、SKIPPED_EXISTS、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING、SKIPPED_HDR、SKIPPED_AMBIGUOUS_BT2020、SKIPPED_UNSUPPORTED_FORMAT、SKIPPED_AMF_10BIT、SKIPPED_INTERLACED、SKIPPED_EXISTING_HEVC、SKIPPED_LOCKED、SKIPPED_NOT_MEDIA、SKIPPED_NOT_SMALLER（V3.16.1 起的低收益跳过；旧日志的 SKIPPED_HDR_OR_10BIT 仍可检索）；图片侧在此之外还有 SKIPPED_ANIMATED_OR_MULTIPAGE、SKIPPED_FORMAT_MISMATCH、SKIPPED_POLICY_PASSTHROUGH（SKIPPED_NOT_SMALLER 与 PLANNED 两侧都有）
 - `-RecordType`：Event（JSONL 事件）、Report（CSV 逐文件报告）、TextLog（无 JSONL 的旧主日志）、FFmpegDiagnostic、VipsDiagnostic（libvips 每文件日志，随 `-IncludeFFmpegLogs` 一起扫）、MalformedEvent
 
-`-FailuresOnly` 与两条流水线的“失败/需处理”口径一致：FAILED、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING 都会命中。JSONL 事件和 CSV 文件报告会以不同 `RecordType` 展示；旧版本没有 JSONL 的批次会回退检索旧 `.log`。图片 CSV 与视频 CSV 的列不同，`Search-Logs.ps1` 按文件名分流后用各自的模板拼 `Details`（视频是 codec/码率/速度，图片是目标格式/尺寸/验证等级）。
+`-FailuresOnly` 与两条流水线的“失败/需处理”口径一致：FAILED、SKIPPED_INVALID_EXISTING、SKIPPED_STALE_EXISTING、SKIPPED_UNTRACKED_EXISTING 都会命中。`SKIPPED_NOT_SMALLER`（收益不足）**不在**其中——它是保护性跳过，源文件完好，进"需处理"只会让每晚批次都报有失败；要看这类文件用 `-Status SKIPPED_NOT_SMALLER` 或 `-Event file-skipped-low-gain`。JSONL 事件和 CSV 文件报告会以不同 `RecordType` 展示；旧版本没有 JSONL 的批次会回退检索旧 `.log`。图片 CSV 与视频 CSV 的列不同，`Search-Logs.ps1` 按文件名分流后用各自的模板拼 `Details`（视频是 codec/码率/速度，图片是目标格式/尺寸/验证等级）。
 
 ```powershell
 # 只看图片批次，列出最近 50 条
@@ -753,13 +768,14 @@ D:\Encoded\Movies\
 
 `Run-NightBatch.ps1` 已经负责聚合三个批次的退出状态，不要给它内部调用的主脚本传入 `-ExitWithCode`。
 
-## 已知限制（V3.16.0）
+## 已知限制（V3.16.1）
 
 - **温控只在文件之间生效**：批次只会停在文件边界，不会因为温度升高中断正在进行的编码——中断一个 40 分钟的 4K 文件是纯损失。单个文件本身就长到会过热时（例如一小时以上的 4K），要靠 `-DecoderThreads`/`-FilterThreads`/`-X265Pools` 降档，而不是靠守护。
 - **温控没有内置传感器**：Linux 上没有 LHM、Windows 上没装 HWiNFO/LHM 时读不到温度。默认只告警一次并继续跑，夜批要硬保护必须显式 `-ThermalRequireSensor`，同时确保探针命令真的能输出 JSON。
 - **`-vbaq` / `-preanalysis` 在本机是空操作**：两种 `-rc` 模式下输出逐字节相同（见 Performance-Estimates.md 第 8 节）。这不是本工程的 bug，是这套 FFmpeg + 6650 XT 的行为；换驱动或换 FFmpeg 版本后需要重测再用。
 - **AMF 的 qvbr 与 cqp 不能互比**：`-qvbr_quality_level` 与 `qp_i` 不是同一刻度，22 对 22 不代表同一质量；换档会让 `encoderParamHash` 变化，存量产物判 `SKIPPED_STALE_EXISTING` 属预期。
 - **基准与正式批次仍是两套代码路径**：`Invoke-Benchmark-Sweep.ps1` 调的是 `Benchmark-Profile.ps1`，音频/字幕/容器映射不参与，所以它给出的 FPS 与码率可以用于选档，但不能当作正式批次的吞吐保证。
+- **收益门槛是事后判定，不能省钱只省文件**：`-MinGainPercent` 要在成品编完并解码校验之后才知道赚不赚，所以被跳过的文件已经花掉了整段编码时间；它拦住的是"白压 + 源被替换成更大的有损产物"，不是拦编码。要避免白跑，先用 `-CRF 30` 之类试一小批（见 Performance-Estimates.md 第 9 节的 CRF 阶梯）。
 - **视频速度区间仍是 V3.8 数据**：换散热、换 FFmpeg 之后没有重测，第 3 节的 FPS 只能当量级参考；重测方法与命令见 Performance-Estimates.md 第 9 节。
 
 ## 已知限制（V3.15.1）
