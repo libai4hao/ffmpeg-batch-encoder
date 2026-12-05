@@ -186,6 +186,13 @@ $script:ManifestSchemaVersion = "3.8"
 # must never re-encode an already verified output.
 $script:ThumbnailTargetBytes = 60 * 1024
 $script:ThumbnailHardMaxBytes = 512 * 1024
+# Cover work runs before the encode and outside the stall/verify watchdogs, and its three quality
+# tiers multiply any hang by three: with the 120 s probe timeout a stuck source cover or a stuck
+# decode check added ~6 minutes to a file that would otherwise finish in seconds. Bound it here:
+# 10 s per ffmpeg call, 20 s for the whole three-tier phase. Over budget the file publishes without
+# a cover (WARN thumbnail-failed, reason THUMBNAIL_TIMEOUT) instead of blocking the batch.
+$script:ThumbnailOpTimeoutSeconds = 10
+$script:ThumbnailPhaseBudgetSeconds = 20
 # ffprobe is the only remaining native call without a watchdog by default: a spun-down USB disk,
 # a dying drive or a disconnected network share blocks the whole batch before the first log line.
 # 120 s is far above any normal local probe while still bounded; 0 restores the wait-forever behavior.
@@ -1609,7 +1616,11 @@ function Export-SourceCover($Path, $CoverStream, [string]$OutJpg, [int]$MaxEdge,
     $rotationFlat = [math]::Abs([double]$geometry.Rotation) -lt 1
     $sarFlat = [math]::Abs([double]$geometry.Sar - 1.0) -lt 0.001
     $canCopy = ($codec -eq "mjpeg") -and ($longEdge -gt 0) -and ($longEdge -le $MaxEdge) -and $rotationFlat -and $sarFlat
-    $timeout = if ($script:ProbeTimeoutSeconds -gt 0) { $script:ProbeTimeoutSeconds } else { 120 }
+    # 封面单步上限 10 秒（不是探测超时）：三档重试会把一次挂起放大三倍。
+    # 单元测试只 dot-source 单个函数、不执行脚本头部，所以带回退值。
+    $timeout = 10
+    $opTimeoutVar = Get-Variable -Name ThumbnailOpTimeoutSeconds -Scope Script -ErrorAction SilentlyContinue
+    if ($null -ne $opTimeoutVar -and [int]$opTimeoutVar.Value -gt 0) { $timeout = [int]$opTimeoutVar.Value }
     if ($canCopy) {
         $copyArgs = @("-hide_banner","-nostdin","-y","-v","error","-i",$Path,"-map",("0:{0}" -f $streamIndex),"-c","copy",$OutJpg)
         $copy = Invoke-LoggedNative $script:FFmpeg $copyArgs $LogPath -TimeoutSeconds $timeout
@@ -1672,7 +1683,11 @@ function New-ThumbnailImage([string]$Path, [double]$Duration, [int]$Percent, [st
         "-q:v",[string]$Quality,
         $OutJpg
     )
-    $timeout = if ($script:ProbeTimeoutSeconds -gt 0) { $script:ProbeTimeoutSeconds } else { 120 }
+    # 封面单步上限 10 秒：长时间挂起只说明这张图/这一帧有问题，重试不会变快。
+    # 单元测试只 dot-source 单个函数、不执行脚本头部，所以带回退值。
+    $timeout = 10
+    $opTimeoutVar = Get-Variable -Name ThumbnailOpTimeoutSeconds -Scope Script -ErrorAction SilentlyContinue
+    if ($null -ne $opTimeoutVar -and [int]$opTimeoutVar.Value -gt 0) { $timeout = [int]$opTimeoutVar.Value }
     $result = Invoke-LoggedNative $script:FFmpeg $arguments $LogPath -TimeoutSeconds $timeout
     if ($result.TimedOut -or $result.ExitCode -ne 0) { return $null }
     if (-not (Test-Path -LiteralPath $OutJpg -PathType Leaf)) { return $null }
@@ -1713,7 +1728,11 @@ function Test-ThumbnailImage([string]$Path, [int]$MaxEdge, [string]$LogPath = ""
         $actualAspect = $width / [double]$height
         if ([math]::Abs($actualAspect - $ExpectedAspect) / $ExpectedAspect -gt 0.02) { return (& $failed "ASPECT_MISMATCH") }
     }
-    $timeout = if ($script:ProbeTimeoutSeconds -gt 0) { $script:ProbeTimeoutSeconds } else { 120 }
+    # 封面单步上限 10 秒：长时间挂起只说明这张图/这一帧有问题，重试不会变快。
+    # 单元测试只 dot-source 单个函数、不执行脚本头部，所以带回退值。
+    $timeout = 10
+    $opTimeoutVar = Get-Variable -Name ThumbnailOpTimeoutSeconds -Scope Script -ErrorAction SilentlyContinue
+    if ($null -ne $opTimeoutVar -and [int]$opTimeoutVar.Value -gt 0) { $timeout = [int]$opTimeoutVar.Value }
     $decode = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$Path,"-frames:v","1","-f","null","NUL") $LogPath -TimeoutSeconds $timeout
     if ($decode.TimedOut -or $decode.ExitCode -ne 0) { return (& $failed "DECODE_FAILED") }
     return [pscustomobject]@{ Ok = $true; Reason = "OK"; Width = $width; Height = $height; Bytes = [long]$bytes; Codec = $codec }
@@ -3070,6 +3089,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             )
             $accepted = $null
             $oversize = $null
+            # 整个封面阶段（三档 × 产出 + 校验）的总预算，防止单步 10 秒上限被三档叠加成半分钟以上。
+            $thumbWatch = [Diagnostics.Stopwatch]::StartNew()
             # 记住"落在 60 KB 目标与 512 KB 硬上限之间"的那张图的真实来源。
             # 不能写回 $verdict.source：它是 Test-ThumbnailImage 造的只读性质对象，StrictMode 下
             # 补一个不存在的属性会抛异常，把一条本来能成功的编码直接判 FAILED。
@@ -3079,6 +3100,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             # source 模式只继承、绝不取帧：源里没有封面就是"本文件不出封面"，这是正常结果不是失败。
             if ($Thumbnail -eq "source" -and $null -eq $sourceCover) { $attempts = @(); $failReason = "SOURCE_HAS_NO_COVER" }
             foreach ($attempt in $attempts) {
+                if ($thumbWatch.Elapsed.TotalSeconds -ge $script:ThumbnailPhaseBudgetSeconds) { $failReason = "THUMBNAIL_TIMEOUT"; break }
                 $produced = $null
                 $producedSource = "none"
                 # auto/source 且源里确有封面：先尝试继承，规范化失败再按模式决定是否取帧。
