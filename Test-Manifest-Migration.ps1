@@ -149,6 +149,41 @@ try {
     Add-Result "视频" "补写后复用旧产物" "SKIPPED_EXISTS" ("$($resumed.Status)/$($resumed.SkipReason)") ($resumed.Status -eq "SKIPPED_EXISTS")
     Add-Result "视频" "产物未被重写" "mtime 不变" ((Get-Item -LiteralPath $outputPath).LastWriteTimeUtc.ToString("o")) ((Get-Item -LiteralPath $outputPath).LastWriteTimeUtc -eq $outputWriteTime)
 
+    # V3.24.0：新增封面字段全部可选。旧清单缺这些字段时，请求封面也只能复用（不许重压），
+    # 并且必须留下 output-without-thumbnail，提示用户用 -Overwrite 或回填脚本补封面。
+    function Set-ManifestFields([string]$Path, [hashtable]$Set, [string[]]$Remove) {
+        $record = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+        foreach ($field in $Remove) {
+            if ($record.PSObject.Properties[$field]) { $record.PSObject.Properties.Remove($field) }
+        }
+        foreach ($field in $Set.Keys) { $record | Add-Member -NotePropertyName $field -NotePropertyValue $Set[$field] -Force }
+        $json = [regex]::Replace(($record | ConvertTo-Json -Depth 5), "(?<!\r)\n", "`r`n")
+        [IO.File]::WriteAllText($Path, $json, (New-Object Text.UTF8Encoding($false)))
+    }
+    function Get-EventLine([string]$OutRoot, [string]$EventName) {
+        $events = Get-ChildItem -LiteralPath (Join-Path $OutRoot "_logs") -Filter "events-*.jsonl" -File |
+            Sort-Object LastWriteTime | Select-Object -Last 1
+        if ($null -eq $events) { return $null }
+        return (Select-String -LiteralPath $events.FullName -Pattern ('"event":"' + [regex]::Escape($EventName) + '"') | Select-Object -First 1)
+    }
+    $thumbnailFields = @("thumbnailMode","thumbnailSource","thumbnailStatus","thumbnailWidth","thumbnailHeight","thumbnailBytes","thumbnailParamHash","outputVideoStreamCount")
+    Set-ManifestFields $manifest @{} $thumbnailFields
+    & $videoScript -InputPath $v1In -OutputPath $v1Out -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Preset veryfast -CRF 34 -Thumbnail frame -NoProgress | Out-Null
+    $legacyThumb = Get-Row $v1Out "clip.mp4"
+    Add-Result "视频" "旧清单无封面字段仍复用" "SKIPPED_EXISTS" ("$($legacyThumb.Status)/$($legacyThumb.SkipReason)") ($legacyThumb.Status -eq "SKIPPED_EXISTS")
+    $noCoverWarn = Get-EventLine $v1Out "output-without-thumbnail"
+    Add-Result "视频" "留下 output-without-thumbnail" "事件存在" ("$([bool]$noCoverWarn)") ($null -ne $noCoverWarn)
+
+    # 清单说封面已建、但封面参数指纹不同：只 WARN，不重压（remux 补写留 V3.24.1）。
+    Set-ManifestFields $manifest @{ thumbnailMode="frame"; thumbnailStatus="created"; thumbnailSource="frame"; thumbnailParamHash=("0" * 64) } @()
+    $preChangeWrite = (Get-Item -LiteralPath $outputPath).LastWriteTimeUtc
+    & $videoScript -InputPath $v1In -OutputPath $v1Out -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Preset veryfast -CRF 34 -Thumbnail frame -NoProgress | Out-Null
+    $changedThumb = Get-Row $v1Out "clip.mp4"
+    Add-Result "视频" "封面参数变化不重压" "SKIPPED_EXISTS" ("$($changedThumb.Status)/$($changedThumb.SkipReason)") ($changedThumb.Status -eq "SKIPPED_EXISTS")
+    $changedWarn = Get-EventLine $v1Out "thumbnail-params-changed"
+    Add-Result "视频" "留下 thumbnail-params-changed" "事件存在" ("$([bool]$changedWarn)") ($null -ne $changedWarn)
+    Add-Result "视频" "封面参数变化未改产物" "mtime 不变" ((Get-Item -LiteralPath $outputPath).LastWriteTimeUtc.ToString("o")) ((Get-Item -LiteralPath $outputPath).LastWriteTimeUtc -eq $preChangeWrite)
+
     # =====================================================================
     Write-Host "[3/6] 视频：二次补写幂等，源变大必须拒绝……"
     $again = Invoke-Repair $v1Out (Join-Path $v1 "repair-again.csv")

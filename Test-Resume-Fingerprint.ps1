@@ -130,6 +130,33 @@ try {
     Add-Result "视频" "旧清单需重压而不是复用" "SKIPPED_STALE_EXISTING" ("$($legacyRow.Status) / $($legacyRow.SkipReason)") ($legacyRow.Status -eq "SKIPPED_STALE_EXISTING" -and $legacyRow.SkipReason -eq "MANIFEST_HAS_NO_SOURCE_SHA256")
 
     # =======================================================================
+    Write-Host "[3b/5] 视频：改封面参数（none -> auto / 改长边）不得触发重压……"
+    # 封面参数只进 thumbnailParamHash，不进 encoderParamHash：V3.24.0 的复用门对它是等值比较，
+    # 一旦混入就会让整库旧清单失效。这里用真机跑一遍，钉死"只换封面选项不重压"。
+    $v4 = Join-Path $WorkDirectory "video-thumbnail-params"
+    $v4In = New-Item -ItemType Directory -Force -Path (Join-Path $v4 "in") | Select-Object -ExpandProperty FullName
+    $v4Out = New-Item -ItemType Directory -Force -Path (Join-Path $v4 "out") | Select-Object -ExpandProperty FullName
+    $clip4 = Join-Path $v4In "clip.mp4"
+    & $ffmpeg -hide_banner -y -v error -f lavfi -i "testsrc2=size=320x240:rate=25" -t 1 -an -c:v libx264 -preset ultrafast -pix_fmt yuv420p $clip4 2>$null
+    & $videoScript -InputPath $v4In -OutputPath $v4Out -Preset veryfast -CRF 34 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Thumbnail none | Out-Null
+    $thumbOffRow = Get-Row $v4Out "clip.mp4"
+    $v4Manifest = (Get-ChildItem -LiteralPath $v4Out -Recurse -Filter "*.ffmpeg-batch.json" -File | Select-Object -First 1).FullName
+    $v4Output = Join-Path $v4Out "clip.hevc.mp4"
+    if (-not (Test-Path -LiteralPath $v4Output)) {
+        $v4Output = (Get-ChildItem -LiteralPath $v4Out -Recurse -File -Filter "*.mp4" | Where-Object { $_.Name -notlike "*.ffmpeg-batch*" } | Select-Object -First 1).FullName
+    }
+    $thumbOffWrite = (Get-Item -LiteralPath $v4Output).LastWriteTimeUtc
+    Add-Result "视频" "首轮按 none 编码" "SUCCESS" $thumbOffRow.Status ($thumbOffRow.Status -eq "SUCCESS")
+    Add-Result "视频" "清单记录 thumbnailMode=none" "none" ([string]$thumbOffRow.ThumbnailMode) ([string]$thumbOffRow.ThumbnailMode -eq "none")
+
+    & $videoScript -InputPath $v4In -OutputPath $v4Out -Preset veryfast -CRF 34 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Thumbnail auto -ThumbnailMaxEdge 480 -ThumbnailQuality 6 | Out-Null
+    $thumbOnRow = Get-Row $v4Out "clip.mp4"
+    Add-Result "视频" "none -> auto 仍复用" "SKIPPED_EXISTS" ("$($thumbOnRow.Status) / $($thumbOnRow.SkipReason)") ($thumbOnRow.Status -eq "SKIPPED_EXISTS")
+    Add-Result "视频" "改封面参数未重写产物" "mtime 不变" ((Get-Item -LiteralPath $v4Output).LastWriteTimeUtc.ToString("o")) ((Get-Item -LiteralPath $v4Output).LastWriteTimeUtc -eq $thumbOffWrite)
+    $v4Record = Get-Content -LiteralPath $v4Manifest -Raw | ConvertFrom-Json
+    Add-Result "视频" "清单未被封面选项改写" "thumbnailMode=none" ([string]$v4Record.thumbnailMode) ([string]$v4Record.thumbnailMode -eq "none")
+
+    # =======================================================================
     if ($null -eq $vipsExe) {
         $skippedVips = $true
         Write-Host "[4/5] 图片段未运行：未找到 vips（-VipsPath 可指定），本次回归不完整。" -ForegroundColor Yellow

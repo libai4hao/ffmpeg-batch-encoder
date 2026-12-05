@@ -104,9 +104,11 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 
 续跑判定读的就是这份文件；新增字段必须给缺省值，否则旧输出会被判 `SKIPPED_STALE_EXISTING`。验证相关的五个键全部是可选的：旧清单缺 `fullDecodeVerified` 时判 `UNKNOWN`，**不得**当成"完整解码通过"。几何五字段缺失时重新探测源文件（§3 步 3 的 `$resumeProbe`），而不是拿 `sourceWidth/Height` 冒充显示尺寸。
 
+V3.24.0 追加 8 个**全部可选**的封面字段：`thumbnailMode`（用户请求的 `none/auto/frame/source`）、`thumbnailSource`（实际来源 `source/frame/none`）、`thumbnailStatus`（`created/failed/none`）、`thumbnailWidth/Height`、`thumbnailBytes`、`thumbnailParamHash`（封面参数指纹，**不进** `encoderParamHash`）、`outputVideoStreamCount`（含 `attached_pic` 的视频流总数）。`kitVersion` 仍是 `3.8`：判断走字段存在性，升级不应把旧清单打成 stale。`thumbnailStatus=failed` 时 `thumbnailMode` 仍写用户请求的模式（如 `auto`），否则下次无法区分"本来要 none"和"auto 失败过"。
+
 ### 4.2 CSV 列（`$script:Rows.Add`）
 
-`CompletedAt`、`Source`、`Output`、`Profile`、`Encoder`、`RequestedEncoder`、`OutputMode`、`CRF`、`Preset`、**`RateControl`、`QualityTarget`、`QpI`、`QpP`**、`SourceCodec`、`SourcePixelFormat`、`BitDepth`、`ChromaSubsampling`、`Width/Height`、`DisplayWidth/Height`、`OutputWidth/Height`、`ResolutionClass`、`OutputResolutionClass`、`MaxHeight`、`MaxShortEdge`、`ScaleFilter`、`FPS`、`DurationSeconds`、`AudioTracks`、`TextSubtitleTracks`、`SourceReportedBitrateMbps`、`SourceBitrateBasis`、`SourceBytes`、`OutputBytes`、`SourceMB`、`OutputMB`、`OutputVideoBitrateMbps`、`OutputTotalBitrateMbps`、`ReductionPercent`、`CompressionRatio`、`LargerThanSource`、`FramesEncoded`、`EncodeFPS`、`RealTimeFactor`、`EncodeSeconds`、`TotalElapsedSeconds`、`ProjectedMinutesPerSourceHour`、`EstimateSampleSeconds`、`EstimateSampleElapsedSeconds`、`EstimateRealtimeFactor`、`EstimatedEncodeSeconds`、`EstimatedOutputMB`、`EstimatedReductionPercent`、`EstimatedBatchRemainingSeconds`、`EstimatedBatchFinishAt`、`Status`、`SkipReason`、`Error`、**`ValidationLevel`、`FingerprintMode`**、`FFmpegLog`。
+`CompletedAt`、`Source`、`Output`、`Profile`、`Encoder`、`RequestedEncoder`、`OutputMode`、`CRF`、`Preset`、**`RateControl`、`QualityTarget`、`QpI`、`QpP`**、`SourceCodec`、`SourcePixelFormat`、`BitDepth`、`ChromaSubsampling`、`Width/Height`、`DisplayWidth/Height`、`OutputWidth/Height`、`ResolutionClass`、`OutputResolutionClass`、`MaxHeight`、`MaxShortEdge`、`ScaleFilter`、`FPS`、`DurationSeconds`、`AudioTracks`、`TextSubtitleTracks`、`SourceReportedBitrateMbps`、`SourceBitrateBasis`、`SourceBytes`、`OutputBytes`、`SourceMB`、`OutputMB`、`OutputVideoBitrateMbps`、`OutputTotalBitrateMbps`、`ReductionPercent`、`CompressionRatio`、`LargerThanSource`、`FramesEncoded`、`EncodeFPS`、`RealTimeFactor`、`EncodeSeconds`、`TotalElapsedSeconds`、`ProjectedMinutesPerSourceHour`、`EstimateSampleSeconds`、`EstimateSampleElapsedSeconds`、`EstimateRealtimeFactor`、`EstimatedEncodeSeconds`、`EstimatedOutputMB`、`EstimatedReductionPercent`、`EstimatedBatchRemainingSeconds`、`EstimatedBatchFinishAt`、`Status`、`SkipReason`、`Error`、**`ValidationLevel`、`FingerprintMode`**、`FFmpegLog`、**`ThumbnailMode`、`ThumbnailSource`、`ThumbnailBytes`**（V3.24.0 追加，固定在末尾；复用行填清单里的实际值）。
 
 `Output` 只在 `SUCCESS` / `SKIPPED_EXISTS` 时填值，其余为空。`ValidationLevel` 只有 `FULL_DECODE` / `STRUCTURE_ONLY` / `UNKNOWN` 三值，`SUCCESS` 行也可以是 `STRUCTURE_ONLY`（`-NoDecodeVerify`），别按 `Status` 推断验证强度。
 
@@ -114,7 +116,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 
 ### 4.3 summary JSON（`$summary`）
 
-批次级：`runId`、起止时间、`elapsedSeconds`、输入输出根、编码参数（含 `rateControl`、`qualityTarget`、`maxShortEdge`、`stallTimeoutSeconds`、`verifyTimeoutSeconds`、`probeTimeoutSeconds`、`resumeFingerprint`）、`filesFound/success/failed/skipped`、字节汇总、**`verifiedFileCount`（清单与结构匹配数，不是"完整解码数"）**、`manifestMatchedFileCount`、`fullDecodeVerifiedFileCount`、`structureOnlyFileCount`、`unverifiedFileCount`、`validationBreakdown{fullDecode,structureOnly,unknown}`、`resolutionBreakdown`、`report/log/events` 三个产物路径。
+批次级：`runId`、起止时间、`elapsedSeconds`、输入输出根、编码参数（含 `rateControl`、`qualityTarget`、`maxShortEdge`、`stallTimeoutSeconds`、`verifyTimeoutSeconds`、`probeTimeoutSeconds`、`resumeFingerprint`）、`filesFound/success/failed/skipped`、字节汇总、**`verifiedFileCount`（清单与结构匹配数，不是"完整解码数"）**、`manifestMatchedFileCount`、`fullDecodeVerifiedFileCount`、`structureOnlyFileCount`、`unverifiedFileCount`、`validationBreakdown{fullDecode,structureOnly,unknown}`、`resolutionBreakdown`、**`thumbnailCreated` / `thumbnailReused` / `thumbnailFailed`**（V3.24.0：本批新生成 / 复用已有产物 / 尝试失败后按无封面发布）、`report/log/events` 三个产物路径。
 
 `fullDecodeVerifiedFileCount` 才是"这台机器真的把输出完整解码过一遍"的数量；`verifiedFileCount` 与它不相等是正常现象。
 
@@ -127,6 +129,8 @@ V3.10 新增/常用事件：`probe-timeout`（ffprobe 超时，本文件 `FAILED
 V3.15 新增：`keep-awake-on` / `keep-awake-off`（防休眠请求与恢复）、`keep-awake-failed`（系统拒绝，批次仍会跑但可能被空闲睡眠挂起）、`file-skip-not-media`（ffprobe 判定不是媒体，`SKIPPED_NOT_MEDIA`）、`file-aborted`（Ctrl+C 中断本文件）、`batch-aborted`（批次被中断，补写的 summary 带 `aborted: true`）、`swallowed-exception`（原先裸 `catch {}` 吞掉的清理异常，DEBUG 级，payload 带 `context` / `error`）、`plan-decision`（`-Plan` 干跑的单文件决策：输出尺寸、类别、缩放表达式、音轨/字幕数）。
 
 V3.15 续跑与稳定性追加：`file-skip-content-changed`（`hash` 口径判 stale 的 WARN，payload 带 `reason`）、`process-kill-timeout`（进程等待到上限后强杀，`context` 说明是哪一处等待）、`process-kill-unreaped`（强杀后 10 秒仍未退出，该文件按 `FAILED` 记账）、`mutex-abandoned-adopted`（图片侧接管被强杀实例留下的 abandoned 输出根互斥量）。
+
+V3.24.0 封面事件：`thumbnail-created`（成功出图，payload 带 `thumbnailSource`、`width/height`、`thumbnailBytes`、`seekSeconds`、`mode`）、`thumbnail-failed`（WARN，按无封面发布，文件状态不变）、`thumbnail-skipped-no-source-cover`（`-Thumbnail source` 且源里没有封面，属正常结果）、`output-without-thumbnail`（WARN，旧清单没封面字段，本次请求了封面但只复用不重压）、`thumbnail-params-changed`（WARN，封面指纹与清单不同，V3.24.0 只记录不重压）、`thumbnail-failed-existing`（WARN，清单记录上次失败，复用时不再自动重试）。
 
 ## 5. 状态与跳过原因
 

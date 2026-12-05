@@ -305,6 +305,9 @@ $script:ThermalSensorMissingLogged = $false
 $script:ThermalLhmLogged = $false
 $script:ThermalHalted = $false
 $script:ThermalPauseCount = 0
+# 封面失败的计数：CSV 只有 Mode/Source/Bytes 三列（方案 §5.6），状态不上行，因此单独累计，
+# 供 summary.thumbnailFailed 使用。-Plan 与 none 模式不会触碰这个计数器。
+$script:ThumbnailFailedCount = 0
 
 
 function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "log", [hashtable]$Data = $null, [switch]$Key, [string]$Tone = "") {
@@ -394,7 +397,7 @@ function Write-QueueProgress([string]$Stage, [double]$Percent, [hashtable]$Extra
     }
 }
 
-function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = "", [string]$ManifestPath = "", [string]$ValidationLevel = "") {
+function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = "", [string]$ManifestPath = "", [string]$ValidationLevel = "", [hashtable]$Thumbnail = $null) {
     if (-not ($script:QueueActive -and -not [string]::IsNullOrEmpty($QueueResultPath))) { return }
     try {
         $record = [ordered]@{
@@ -407,6 +410,8 @@ function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [st
             jobId = $QueueJobId
             runId = $script:RunId
         }
+        # 可选字段：V3.24.0 之前的队列结果没有 thumbnail，读取方必须按缺省处理。
+        if ($null -ne $Thumbnail) { $record["thumbnail"] = $Thumbnail }
         $tmp = $QueueResultPath + ".tmp"
         [IO.File]::WriteAllText($tmp, ($record | ConvertTo-Json -Compress), ([System.Text.UTF8Encoding]::new($false)))
         Move-Item -LiteralPath $tmp -Destination $QueueResultPath -Force
@@ -2338,12 +2343,16 @@ function Test-ExistingOutput {
         [string]$ManifestPath,
         [long]$SourceBytes,
         [string]$CurrentEncoderParamHash,
+        [string]$CurrentThumbnailParamHash = "",
+        [string]$ThumbnailMode = "none",
         [string]$ResumeFingerprint = "hash",
         [int]$Index = 1,
         [int]$Total = 1
     )
     $dest = $Dest; $manifestPath = $ManifestPath; $sourceBytes = $SourceBytes
     $currentEncoderParamHash = $CurrentEncoderParamHash
+    $currentThumbnailParamHash = $CurrentThumbnailParamHash
+    $thumbnailMode = $ThumbnailMode
     $resumeFingerprint = $ResumeFingerprint
     $status = $null
     $skipReason = $null
@@ -2355,6 +2364,9 @@ function Test-ExistingOutput {
     $outputResolutionClass = $null; $validationLevel = $null; $outBitrateMbps = $null
     $outputPixelFormat = $null; $outputProfile = $null; $bitDepth = $null
     $audioCount = $null; $subtitleCount = $null
+    # 复用行的封面信息来自清单（文件已存在，不再生成）；缺字段保持 $null，CSV 如实留空。
+    $thumbMode = $null; $thumbSource = $null; $thumbBytes = $null
+    $thumbStatus = $null; $thumbWidth = $null; $thumbHeight = $null
         try {
             $File.Refresh()
             if (-not $File.Exists) { throw "源文件已不存在：$($File.FullName)" }
@@ -2549,6 +2561,32 @@ function Test-ExistingOutput {
                         $bitDepth = if ($existingOutputPixFmt -match "(?i)(10|12|14|16)") { [int]([regex]::Match($existingOutputPixFmt, "(10|12|14|16)").Value) } else { 8 }
                         $audioCount = $existingAudioCount
                         $subtitleCount = $existingSubtitleCount
+                        # ---- V3.24.0 封面复用判定（§5.5） ----
+                        # 封面不是复用键：参数变了只提醒，不重压；旧清单没有封面字段也照常复用，
+                        # 否则升级到 V3.24.0 会把整库打到 SKIPPED_STALE_EXISTING / 全量重压。
+                        $manifestThumbMode = [string](Get-ObjectField $existingManifest "thumbnailMode" "")
+                        $manifestThumbStatus = [string](Get-ObjectField $existingManifest "thumbnailStatus" "")
+                        $manifestThumbSource = [string](Get-ObjectField $existingManifest "thumbnailSource" "")
+                        $manifestThumbHash = [string](Get-ObjectField $existingManifest "thumbnailParamHash" "")
+                        $wantsThumbnail = (-not [string]::IsNullOrEmpty($thumbnailMode)) -and $thumbnailMode -ne "none"
+                        if (-not [string]::IsNullOrEmpty($manifestThumbMode)) {
+                            $thumbMode = $manifestThumbMode
+                            $thumbSource = if ($manifestThumbSource) { $manifestThumbSource } else { "none" }
+                            $thumbStatus = if ($manifestThumbStatus) { $manifestThumbStatus } else { "none" }
+                            $thumbBytes = [long](Get-ObjectField $existingManifest "thumbnailBytes" 0)
+                            $thumbWidth = [int](Get-ObjectField $existingManifest "thumbnailWidth" 0)
+                            $thumbHeight = [int](Get-ObjectField $existingManifest "thumbnailHeight" 0)
+                            if ($wantsThumbnail -and $manifestThumbStatus -eq "created" -and $manifestThumbHash -and $manifestThumbHash -ne $currentThumbnailParamHash) {
+                                Write-Log "已有输出带封面，但封面参数（尺寸/质量/取帧位置）与清单记录不同；V3.24.0 不重压、不补写，按原样复用。需要新封面时用 -Overwrite 或回填脚本：$dest" "WARN" "thumbnail-params-changed" @{ source=$File.FullName; output=$dest; manifestMode=$manifestThumbMode; requestedMode=$thumbnailMode; manifestThumbnailParamHash=$manifestThumbHash; currentThumbnailParamHash=$currentThumbnailParamHash }
+                            } elseif ($wantsThumbnail -and $manifestThumbStatus -eq "failed" -and $thumbnailMode -in @("auto","frame")) {
+                                Write-Log "已有输出上次封面生成失败；本次直接复用、不自动重试（避免每次续跑都重复取帧）。需要封面时用 -Overwrite：$dest" "WARN" "thumbnail-failed-existing" @{ source=$File.FullName; output=$dest; manifestMode=$manifestThumbMode; requestedMode=$thumbnailMode }
+                            }
+                        } elseif ($wantsThumbnail) {
+                            $thumbMode = ""
+                            $thumbStatus = "none"
+                            $thumbSource = "none"
+                            Write-Log "已有输出是 V3.24.0 之前的产物、没有封面；按参数复用、不重压。需要封面时对该文件用 -Overwrite，或用 Add-VideoThumbnail.ps1 回填：$dest" "WARN" "output-without-thumbnail" @{ source=$File.FullName; output=$dest; requestedMode=$thumbnailMode }
+                        }
                         $status = "SKIPPED_EXISTS"
                         $skipReason = if ($VerifyExistingDecode) { "SOURCE_MANIFEST_AND_FULL_DECODE_MATCH" } else { "SOURCE_AND_ENCODING_MANIFEST_MATCH" }
                         Write-Log "跳过（源文件指纹、输出结构及压制参数与清单一致）：$dest" "INFO" "file-skip" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; fullDecodeVerified=[bool]$VerifyExistingDecode; validationLevel=$validationLevel } -Key -Tone note
@@ -2569,7 +2607,7 @@ function Test-ExistingOutput {
             Write-Log "目标文件或来源清单无法验证；不会自动覆盖，请检查后使用 -Overwrite：$dest | $($_.Exception.Message)" "ERROR"
         }
     $metrics = @{}
-    foreach ($metricName in @("outBytes","outMB","ratio","reduction","largerThanSource","duration","width","height","displayWidth","displayHeight","rotation","outputWidth","outputHeight","resolutionClass","outputResolutionClass","validationLevel","outBitrateMbps","outputPixelFormat","outputProfile","bitDepth","audioCount","subtitleCount")) {
+    foreach ($metricName in @("outBytes","outMB","ratio","reduction","largerThanSource","duration","width","height","displayWidth","displayHeight","rotation","outputWidth","outputHeight","resolutionClass","outputResolutionClass","validationLevel","outBitrateMbps","outputPixelFormat","outputProfile","bitDepth","audioCount","subtitleCount","thumbMode","thumbSource","thumbBytes","thumbStatus","thumbWidth","thumbHeight")) {
         $metricValue = Get-Variable -Name $metricName -ValueOnly
         if ($null -ne $metricValue) { $metrics[$metricName] = $metricValue }
     }
@@ -2613,6 +2651,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
     $scaleFilter = ""; $needScale = $false; $sourceColorRange = ""
     # 封面临时文件路径：finally 里无条件引用，必须先初始化（strict mode 下未定义会盖掉原始异常）。
     $thumbCoverPath = ""; $thumbSource = "none"; $thumbStatus = "none"; $thumbBytes = 0L
+    $thumbWidth = 0; $thumbHeight = 0; $thumbMode = [string]$Thumbnail
+    # 封面指纹独立于 encoderParamHash（D2）：改封面参数只影响封面决策与 WARN，不触发重压。
+    $currentThumbnailParamHash = Get-StringSha256 (Get-ThumbnailParamSignature $Thumbnail $ThumbnailPercent $ThumbnailMaxEdge $ThumbnailQuality)
 
 
     try {
@@ -2667,7 +2708,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
 
         if ((Test-Path -LiteralPath $dest) -and -not $Overwrite) {
-            $existing = Test-ExistingOutput -File $File -Dest $dest -ManifestPath $manifestPath -SourceBytes ([long]$sourceBytes) -CurrentEncoderParamHash ([string]$currentEncoderParamHash) -ResumeFingerprint $ResumeFingerprint -Index $Index -Total $Total
+            $existing = Test-ExistingOutput -File $File -Dest $dest -ManifestPath $manifestPath -SourceBytes ([long]$sourceBytes) -CurrentEncoderParamHash ([string]$currentEncoderParamHash) -CurrentThumbnailParamHash ([string]$currentThumbnailParamHash) -ThumbnailMode ([string]$Thumbnail) -ResumeFingerprint $ResumeFingerprint -Index $Index -Total $Total
             if ($null -ne $existing.Status) { $status = $existing.Status }
             if ($null -ne $existing.SkipReason) { $skipReason = $existing.SkipReason }
             foreach ($metricName in $existing.Metrics.Keys) { Set-Variable -Name $metricName -Value $existing.Metrics[$metricName] }
@@ -3049,13 +3090,19 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 $thumbStatus = "created"
                 $thumbSource = if ($null -ne $accepted) { $thumbSource } else { [string]$oversize.source }
                 $thumbBytes = [long]$finalVerdict.Bytes
-                Write-Log ("封面已生成：{0} | 来源={1} | {2}x{3} | {4:N1} KB{5}" -f $File.FullName,$thumbSource,$finalVerdict.Width,$finalVerdict.Height,($thumbBytes/1KB),$(if ($null -eq $accepted) { "（超过 60 KB 目标，已在硬上限内）" } else { "" })) "INFO" "thumbnail-created" @{ source=$File.FullName; thumbnailSource=$thumbSource; thumbnailBytes=$thumbBytes; width=$finalVerdict.Width; height=$finalVerdict.Height; targetBytes=$script:ThumbnailTargetBytes; hardMaxBytes=$script:ThumbnailHardMaxBytes; mode=$Thumbnail; percent=$ThumbnailPercent; maxEdge=$ThumbnailMaxEdge; quality=$ThumbnailQuality }
+                $thumbWidth = [int]$finalVerdict.Width
+                $thumbHeight = [int]$finalVerdict.Height
+                Write-Log ("封面已生成：{0} | 来源={1} | {2}x{3} | {4:N1} KB{5}" -f $File.FullName,$thumbSource,$finalVerdict.Width,$finalVerdict.Height,($thumbBytes/1KB),$(if ($null -eq $accepted) { "（超过 60 KB 目标，已在硬上限内）" } else { "" })) "INFO" "thumbnail-created" @{ source=$File.FullName; output=$dest; thumbnailSource=$thumbSource; thumbnailBytes=$thumbBytes; width=$finalVerdict.Width; height=$finalVerdict.Height; seekSeconds=$(if ($thumbSource -eq "frame") { [double](Get-CoverSeekSeconds $duration $ThumbnailPercent) } else { $null }); targetBytes=$script:ThumbnailTargetBytes; hardMaxBytes=$script:ThumbnailHardMaxBytes; mode=$Thumbnail; percent=$ThumbnailPercent; maxEdge=$ThumbnailMaxEdge; quality=$ThumbnailQuality }
             } else {
                 $thumbSource = "none"
                 try { if (Test-Path -LiteralPath $thumbCandidatePath) { Remove-Item -LiteralPath $thumbCandidatePath -Force } } catch { Write-SwallowedException "delete-failed-cover" $_.Exception.Message }
                 if ($failReason -eq "SOURCE_HAS_NO_COVER") {
                     Write-Log ("源文件没有封面，-Thumbnail source 不为它生成封面（不取帧）：{0}" -f $File.FullName) "INFO" "thumbnail-skipped-no-source-cover" @{ source=$File.FullName; mode=$Thumbnail }
                 } else {
+                    # 状态写 failed 而不是 none：否则下次无法区分"用户本来就要 none"和"auto 曾经失败"，
+                    # 断点续跑会把一次偶发失败永久固化成无封面。
+                    $thumbStatus = "failed"
+                    $script:ThumbnailFailedCount++
                     Write-Log ("封面生成失败，按无封面发布（本文件仍正常编码）：{0} | 模式={1} | 原因={2}" -f $File.FullName,$Thumbnail,$failReason) "WARN" "thumbnail-failed" @{ source=$File.FullName; mode=$Thumbnail; reason=$failReason; maxEdge=$ThumbnailMaxEdge; quality=$ThumbnailQuality }
                 }
             }
@@ -3228,7 +3275,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $published = Publish-Output -File $File -Temp $temp -Dest $dest -ManifestPath $manifestPath -Overwrite ([bool]$Overwrite) -SourceBytes ([long]$sourceBytes) -SourceLastWriteUtcTicks ([long]$sourceLastWriteUtcTicks) -SourceSha256 $sourceSha256
         $outBytes = $published.OutputBytes
         $outMB = $published.OutputMB
-        if ($script:QueueActive) { Write-QueueProgress -Stage "completed" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes; outputBytes=[long]$outBytes } }
+        if ($script:QueueActive) { Write-QueueProgress -Stage "completed" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes; outputBytes=[long]$outBytes; thumbnail=$(if ($thumbStatus -eq "created") { @{ source=[string]$thumbSource; width=[int]$thumbWidth; height=[int]$thumbHeight; bytes=[long]$thumbBytes } } else { $null }) } }
         if ($outBytes -gt 0 -and $sourceBytes -gt 0) {
             $ratio = [math]::Round($sourceBytes / $outBytes, 3)
             $reduction = [math]::Round((1 - ($outBytes / $sourceBytes)) * 100, 2)
@@ -3274,6 +3321,17 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             outputPixelFormat = [string](Get-ObjectField $outVideo[0] "pix_fmt" "")
             outputAudioCount = [int]$outAudioCount
             outputSubtitleCount = [int]$outSubtitleCount
+            # V3.24.0：视频流总数（含 attached_pic 封面）。旧清单没有这个字段，读取方必须按缺省处理，
+            # 因此它只是记录，不参与复用判定。
+            outputVideoStreamCount = [int]$verify.VideoStreamCount
+            # 封面决策全部可选，旧清单缺失即"没有封面信息"（D1：不升 kitVersion，靠字段存在性判断）。
+            thumbnailMode = [string]$Thumbnail
+            thumbnailSource = [string]$thumbSource
+            thumbnailStatus = [string]$thumbStatus
+            thumbnailWidth = [int]$thumbWidth
+            thumbnailHeight = [int]$thumbHeight
+            thumbnailBytes = [long]$thumbBytes
+            thumbnailParamHash = [string]$currentThumbnailParamHash
             x265Pools = $X265Pools
             x265FrameThreads = $X265FrameThreads
             # Rate control is recorded separately from crf: for AMF, crf is a QP baseline (cqp) or the
@@ -3325,7 +3383,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         # say so, and the summary counts it apart from full-decode-verified outputs.
         $validationLevel = if ($NoDecodeVerify) { "STRUCTURE_ONLY" } else { "FULL_DECODE" }
         $estimateNote = if ($estimateCountedInBatchTotal -and $estimatedEncodeSeconds -gt 0) { " | 估时 {0}（实际 {1}，偏差 {2:N0}%）" -f (Format-Clock $estimatedEncodeSeconds),(Format-Clock ($encodeSeconds + $estimateSampleElapsedSeconds)),((($encodeSeconds + $estimateSampleElapsedSeconds) - $estimatedEncodeSeconds) / $estimatedEncodeSeconds * 100) } else { "" }
-        Write-Log ("成功：{0} | {1:N2} MB -> {2:N2} MB | 缩减 {3:N2}% | 压缩比 {4}:1 | 编码器={5} | {6:N2} FPS | 实时倍速 {7:N2}x | 验证={8}{9}" -f $dest,$srcMB,$outMB,$reduction,$ratio,$actualEncoder,$encodeFPS,$realTimeFactor,$validationLevel,$estimateNote) "INFO" "file-success" @{ source=$File.FullName; output=$dest; status="SUCCESS"; index=$Index; total=$Total; resolutionClass=$resolutionClass; outputResolutionClass=$outputResolutionClass; width=$width; height=$height; displayWidth=$displayWidth; displayHeight=$displayHeight; outputWidth=$outputWidth; outputHeight=$outputHeight; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; framesEncoded=$encodedFrameCount; encodeFPS=$encodeFPS; realtimeFactor=$realTimeFactor; encodeSeconds=$encodeSeconds; validationLevel=$validationLevel; actualEncoder=$actualEncoder; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimateDeviationPercent=$(if ($estimateCountedInBatchTotal -and $estimatedEncodeSeconds -gt 0) { [math]::Round((($encodeSeconds + $estimateSampleElapsedSeconds) - $estimatedEncodeSeconds) / $estimatedEncodeSeconds * 100,0) } else { $null }); ffmpegLog=$fileLogPath } -Key -Tone ok
+        $thumbNote = if ($thumbStatus -eq "created") { " | 封面={0}x{1}/{2}KB" -f $thumbWidth,$thumbHeight,[math]::Round($thumbBytes / 1KB, 0) } else { "" }
+        Write-Log ("成功：{0} | {1:N2} MB -> {2:N2} MB | 缩减 {3:N2}% | 压缩比 {4}:1 | 编码器={5} | {6:N2} FPS | 实时倍速 {7:N2}x | 验证={8}{9}{10}" -f $dest,$srcMB,$outMB,$reduction,$ratio,$actualEncoder,$encodeFPS,$realTimeFactor,$validationLevel,$estimateNote,$thumbNote) "INFO" "file-success" @{ source=$File.FullName; output=$dest; status="SUCCESS"; index=$Index; total=$Total; resolutionClass=$resolutionClass; outputResolutionClass=$outputResolutionClass; width=$width; height=$height; displayWidth=$displayWidth; displayHeight=$displayHeight; outputWidth=$outputWidth; outputHeight=$outputHeight; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; framesEncoded=$encodedFrameCount; encodeFPS=$encodeFPS; realtimeFactor=$realTimeFactor; encodeSeconds=$encodeSeconds; validationLevel=$validationLevel; actualEncoder=$actualEncoder; thumbnailMode=[string]$thumbMode; thumbnailSource=[string]$thumbSource; thumbnailStatus=[string]$thumbStatus; thumbnailWidth=[int]$thumbWidth; thumbnailHeight=[int]$thumbHeight; thumbnailBytes=[long]$thumbBytes; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimateDeviationPercent=$(if ($estimateCountedInBatchTotal -and $estimatedEncodeSeconds -gt 0) { [math]::Round((($encodeSeconds + $estimateSampleElapsedSeconds) - $estimatedEncodeSeconds) / $estimatedEncodeSeconds * 100,0) } else { $null }); ffmpegLog=$fileLogPath } -Key -Tone ok
     }
     catch {
         $catchRan = $true
@@ -3435,6 +3494,10 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             ProjectedMinutesPerSourceHour = if ($realTimeFactor -gt 0) { [math]::Round(60 / $realTimeFactor,1) } else { 0 }
             Status = $status; SkipReason = $skipReason; Error = $errorText; ValidationLevel = $validationLevel
             FFmpegLog = if ($fileLogPath -and (Test-Path -LiteralPath $fileLogPath)) { $fileLogPath } else { "" }
+            # V3.24.0 追加列（放末尾，既有列序不变，旧的 SPSS/Excel 视图仍能按列名读取）。
+            ThumbnailMode = [string]$thumbMode
+            ThumbnailSource = [string]$thumbSource
+            ThumbnailBytes = if ($null -ne $thumbBytes) { [long]$thumbBytes } else { 0 }
         })
         Save-Report
         if ($status -eq "ABORTED") {
@@ -3522,6 +3585,11 @@ try {
     $failed = @($script:Rows | Where-Object { $_.Status -in @("FAILED","SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
     $skipped = @($script:Rows | Where-Object { ($_.Status -like "SKIPPED*" -or $_.Status -eq "PLANNED") -and $_.Status -notin @("SKIPPED_INVALID_EXISTING","SKIPPED_STALE_EXISTING","SKIPPED_UNTRACKED_EXISTING") }).Count
     $successfulRows = @($script:Rows | Where-Object Status -eq "SUCCESS")
+    # 封面三项分开计数：created=本次新生成，reused=复用已有产物（未重压），failed=尝试过但降级发布。
+    # 以行上的 ThumbnailStatus 为准，不另立计数器，Ctrl+C 中断路径也能从已写行重算。
+    $thumbnailCreatedRows = @($script:Rows | Where-Object { $_.Status -eq "SUCCESS" -and [long]$_.ThumbnailBytes -gt 0 })
+    $thumbnailReusedRows = @($script:Rows | Where-Object { $_.Status -eq "SKIPPED_EXISTS" -and [long]$_.ThumbnailBytes -gt 0 })
+    $thumbnailFailed = $script:ThumbnailFailedCount
     $verifiedRows = @($script:Rows | Where-Object { $_.Status -in @("SUCCESS","SKIPPED_EXISTS") })
     $sourceBytesAll = [double](Get-SafeSum -Items @($script:Rows.ToArray()) -Property "SourceBytes")
     $successfulSourceBytes = [double](Get-SafeSum -Items $successfulRows -Property "SourceBytes")
@@ -3612,6 +3680,9 @@ try {
         verifiedOutputMB = [math]::Round($verifiedOutputBytes / 1MB,2)
         verifiedReductionPercent = $verifiedReductionPercent
         largerOutputCount = @($successfulRows | Where-Object { $_.LargerThanSource }).Count
+        thumbnailCreated = $thumbnailCreatedRows.Count
+        thumbnailReused = $thumbnailReusedRows.Count
+        thumbnailFailed = $thumbnailFailed
         # Low-gain skips are protective, not failures: the source is untouched and nothing is wrong.
         # They are counted separately so "why did 40 files not shrink?" has an answer in the summary.
         lowGainSkipCount = @($script:Rows | Where-Object { $_.Status -in @("SKIPPED_NOT_SMALLER","SKIPPED_ESTIMATED_LOW_GAIN") }).Count
@@ -3697,7 +3768,7 @@ if ($script:QueueActive) {
     $script:QueueValidationLevel = if (@($script:Rows | Where-Object { $_.Status -eq "SUCCESS" -and $_.ValidationLevel -eq "FULL_DECODE" }).Count -gt 0) { "FULL_DECODE" } else { "" }
     Write-QueueProgress -Stage "completed" -Percent 100
     $queueStatus = if ($global:FFmpegBatchExitCode -eq 0) { "completed" } else { "failed" }
-    Write-QueueResult -ExitCode $global:FFmpegBatchExitCode -Status $queueStatus -Output $script:OutputRoot -ManifestPath $script:CsvFile -ValidationLevel $script:QueueValidationLevel
+    Write-QueueResult -ExitCode $global:FFmpegBatchExitCode -Status $queueStatus -Output $script:OutputRoot -ManifestPath $script:CsvFile -ValidationLevel $script:QueueValidationLevel -Thumbnail @{ created=$thumbnailCreatedRows.Count; reused=$thumbnailReusedRows.Count; failed=$thumbnailFailed }
 }
 if ($ExitWithCode) { exit $global:FFmpegBatchExitCode }
 # The caller (Run-NightBatch, a future status UI) gets the numbers as data instead of reaching into
