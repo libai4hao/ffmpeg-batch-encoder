@@ -48,7 +48,7 @@
 - 全解码验证无超时 → V3.9.0 用 `-VerifyTimeoutSeconds` 解决。
 - 隔行只按 `field_order` 判定 → V3.19.0 用 `unknown` 场序的三窗 `idet` 探测解决（`-InterlaceProbeSeconds`）。
 - 源指纹非内容哈希 → V3.15.0 默认 `-ResumeFingerprint hash`（清单补 `sourceSha256`），`metadata` 模式仅保留给大库快速续跑。
-- libvips 未进 PATH → V3.21.0 把 `D:\Tools\vips\bin` 追加到用户 PATH（备份 `C:\Users\li\path-backup-user-20261204.txt`），新进程直接解析 `vips.exe`/`vipsheader.exe`，图片脚本不再必须传 `-VipsPath`。
+- libvips 未进 PATH → V3.21.0 把 libvips 的 `bin` 目录追加到用户 PATH（原 PATH 已备份），新进程直接解析 `vips.exe`/`vipsheader.exe`，图片脚本不再必须传 `-VipsPath`。
 - 批次净值在省下超过 2 GiB 时崩溃（`[math]::Max(0, <double>)` 绑到 Int32 重载，`2,928,952,063` 字节溢出）→ V3.21.1 用 `Get-VerifiedSavings` 修掉，并加契约断言。
 - Hot Spot / CPU 功耗没有自动读数 → V3.22.0 让采样器直接读 HWiNFO 共享内存（`-ThermalSource auto`），CSV 追加 `ThermalHotspotC`/`ThermalEdgeC`/`CpuPowerW`/`GpuPowerW`，探针与 LHM 仍作回退。V3.22.1 按真机把读取器改对：元素长度/条数取头部值（本机 392/460）、只读打开、`℃` 单位、`GPU Temperature` 当边沿温度、值区偏移自洽推导；真机 12 秒采样拿到 Hot Spot 35–37℃ 与 CPU 封装功耗 44–65 W。免费版 12 小时窗口写进 README 的已知限制。
 
@@ -303,7 +303,7 @@
 - 独立目录复现：输入 `源 目录，标点【一】[二]`、输出 `输出 目录，标点【三】[四]`，含嵌套 `子[目录] 空格，中文`；修复前首个文件报 `Unable to find the specified file`，修复后 2/2 SUCCESS，`-Overwrite` 二次运行同样 2/2。
 - 34 个中文标点/全角符号名字的混合目录：扫描 34、成功 34、失败 0，无 `..mp4`。
 - `Test-Regression.ps1`：8 成功、2 跳过，`[5b/8]` 通过，原有断言不受影响。
-- `Benchmark-Profile.ps1` 在 `C:\Users\li\AppData\Local\Temp\bench 输出[一]，中文` 冒烟通过；`Search-Logs.ps1 -ExportCsv` 导出到 `导出 目录[五]，中文\报告 结果.csv` 通过；`Run-NightBatch.ps1` 输出根 `夜间 输出[六]，中文` 下 Live 7/7 成功、两个空批次按空告警处理。
+- `Benchmark-Profile.ps1` 在 `%TEMP%\bench 输出[一]，中文` 冒烟通过；`Search-Logs.ps1 -ExportCsv` 导出到 `导出 目录[五]，中文\报告 结果.csv` 通过；`Run-NightBatch.ps1` 输出根 `夜间 输出[六]，中文` 下 Live 7/7 成功、两个空批次按空告警处理。
 - 未覆盖：文件名含真实 ASCII 通配符 `*`/`?`（Windows 不允许）；含全角斜杠/反斜杠等极端符号已单独直探 FFprobe 通过，但未纳入自动回归。
 
 

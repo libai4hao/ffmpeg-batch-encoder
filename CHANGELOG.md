@@ -35,7 +35,7 @@ HEVC 产物在没装 HEVC 解码扩展的 Windows 上没有缩略图（外壳要
 
 - **新脚本 `Add-VideoThumbnail.ps1`**：`-c copy` 重封装现有 MP4，追加一条 mjpeg `attached_pic` 流（默认 640 宽、总时长 10% 处取帧、q=4，约 35~45 KB）。不解码视频、不重压，单文件 0.5~1.5 s；HDR 源走 zscale+tonemap。同一目录内原子替换并恢复原创建/修改时间。参数：`-WhatIf` / `-Overwrite` / `-DecodeVerify` / `-Recurse` / `-Include` / `-Percent` / `-MaxWidth` / `-Quality` / `-SidecarDirectory` / `-ReportPath` / `-KeepTemp` / `-TimeoutSeconds`。
 - **清单一致性**：`Test-ExistingOutput` 把 `outputBytes` 当复用键，回填后产物大 30~50 KB，清单不改下次续跑就判 stale 重压。脚本在替换成功后把 `outputBytes` 与 `thumbnailBackfilledUtc/thumbnailWidth/thumbnailHeight/thumbnailBytes` 写回 sidecar（改写前留 `<清单>.bak-<时间戳>`，其余字段原样保留）；清单记录的字节数与回填前产物本就不符时不改，只报 `SIDECAR_SIZE_MISMATCH`。产物与清单分居两地时用 `-SidecarDirectory`。
-- **实测**（i5-13400F + RX 6650 XT，FFmpeg 2026-11-11）：真实 V3.23.0 产物 20 s 切片 0.65 s 出封面；同一文件外壳从 `0x8004B200` 变为 `THUMB 640x360`，缩略图内容即封面（灵能百分百片头字卡）；竖屏源得 360x640；10bit 源正常；已有封面默认跳过，`-Overwrite` 后 `covr` 仍只有 1 份；清单回写后 `outputBytes` 与实际一致、其他字段保留。
+- **实测**（i5-13400F + RX 6650 XT，FFmpeg 2026-11-11）：真实 V3.23.0 产物 20 s 切片 0.65 s 出封面；同一文件外壳从 `0x8004B200` 变为 `THUMB 640x360`，缩略图内容即封面（片头字卡）；竖屏源得 360x640；10bit 源正常；已有封面默认跳过，`-Overwrite` 后 `covr` 仍只有 1 份；清单回写后 `outputBytes` 与实际一致、其他字段保留。
 - **兼容**：脚本 `#Requires -Version 5.1`，PowerShell 5.1 与 7 均实跑通过；CSV 输出 UTF-8 带 BOM。
 - **不变**：`Compress-Video.ps1` 一行业务代码未改，视频编码参数、`encoderParamHash`、清单 `kitVersion`（3.8）、状态枚举全部不变。
 
@@ -85,7 +85,7 @@ V3.22.0 的读取器是按公开文档里的教科书布局写的，真机一接
 - **温度走外部探针**：`-ThermalProbeCommand`/`-ThermalProbeArguments`/`-ThermalJsonField`（默认 `hotspot_c,edge_c,gpu_c,cpu_c`）读任何输出 JSON 的命令，回退 LibreHardwareMonitor `127.0.0.1:8085`；都没有时列留空并在控制台说明，不打印 0 ℃。
 - **真机三路对照（120 s 1080p24 番剧，AMF QP24/26，PID 过滤）**：软解 383.87 FPS / 16.02x，视频引擎峰值 98.31%、3D 12.74%、显存 2952 MB；`-HardwareDecode d3d11va` 286.47 FPS / 11.96x，视频引擎均值 97.98% / 峰值 100.18%、3D 归零、显存 3143 MB；`d3d11va` + `-HardwareScale` 720p 419.07 FPS / 17.49x，视频引擎 99.74%、3D 8.18%、显存 3140 MB、输出 14.89 MB（−50.07%）。**三条路径视频引擎都接近 100%，720p 赢在少编一半像素；软解多出的 12.7% 3D 是 CPU→GPU 上传，硬解零拷贝后消失。**采样器自身开销 <2%（383.87 vs 390.11 FPS 基线）。
 - **新测试 `Test-Gpu-Counters.ps1`**：48 项断言——实例名解析（含 `engtype_video_decode` 下划线写法）、跨实例求和、未知引擎与通用 `video` 引擎都保留、`-ProcessIds` 过滤、给定 PID 无实例判不可用、均值/P95/峰值、温度字段回退，另跑一次 6 秒真实采样校验 CSV 表头、`ProcessMatched`、summary 计数与显存段（无计数器或 `-SkipLive` 时跳过后半段）。
-- **libvips 进用户 PATH**：`D:\Tools\vips\bin` 已追加（备份 `C:\Users\li\path-backup-user-20261204.txt`），图片脚本不再必须传 `-VipsPath`；新开进程可直接解析 `vips.exe`/`vipsheader.exe`（8.18.8）。
+- **libvips 进用户 PATH**：已把 libvips 的 `bin` 目录追加到用户 PATH（原 PATH 已备份），图片脚本不再必须传 `-VipsPath`；新开进程可直接解析 `vips.exe`/`vipsheader.exe`（8.18.8）。
 - **文档**：README 新增"旁路 GPU 采样"小节与两条已知限制（驱动只报合并 video 引擎、温度必须自带探针）；CODE-MAP §1/§7 收录新脚本与新测试；`Performance-Estimates.md` 新增第 16 节；PROJECT-PLAN §6/§7 与 `V3.17-OPTIMIZATION-PLAN` §4.3 第 5 条、REVIEW-HISTORY §2 把该项从"未做"改为已交付。
 - **未改变**：任何编码参数与默认值、`encoderParamHash` 输入、清单 `schemaVersion`（3.8）、`kitVersion`（3.8）、状态枚举。新脚本不进主管线，`auto` 路由保持不变。
 
@@ -126,8 +126,8 @@ V3.22.0 的读取器是按公开文档里的教科书布局写的，真机一接
 
 - **新增 `Test-Docs-Consistency.ps1`（17 项断言）**：把上一轮靠人眼做的一致性审计变成静态契约——41 个 `.ps1` 是否都带 UTF-8 BOM；`Compress-Video.ps1` 的每个参数是否都进了 `CODE-MAP` §6 参数表，且表里没有幽灵参数；状态枚举与 §5 状态表双向对齐；每个 `Test-*.ps1` 是否都出现在 README 与 `CODE-MAP`；VERSION/README 标题/CHANGELOG 三处版本号是否一致且 `VERSION.txt` 有当前版本说明段；`Write-Log` 的事件名是否都是 kebab-case。首次运行就抓到四条真实缺口：`-DecoderThreads`/`-FilterThreads`/`-IncludeHevcNamedSources`/`-SkipIfEstimatedGainBelowThreshold` 在参数表里没有落点（已补）。
 - **`.gitignore` 补 `.review/` 与 `encoded/`**：本地审查资料此前每次提交都要手动 `':!.review'` 排除，漏一次就会把外部补丁副本带进仓库。
-- **README 示例去掉本机绝对路径**：`-VipsPath "D:\Tools\vips\bin"` 改成占位符，公开仓库不写某台机器的盘符路径。
-- **图片侧实测澄清**：libvips 8.18.8 已装在本机 `D:\Tools\vips\bin`，此前"本机没装 libvips、图片测试跑不了"的结论是错的——真实原因是它不在 `PATH` 上，而测试既支持 `-VipsPath` 也支持 `VIPS_HOME`。补上 PATH 后 13 个图片/混合测试全部通过：图片回归 36、格式安全 16、文件名 10、元数据 11、超时 8、TIFF 21、BMP 17、HEIF/AVIF 16、基准 14、稳定性边界 12、清单补写与续跑指纹各通过。
+- **README 示例去掉本机绝对路径**：`-VipsPath "C:\vips\bin"` 改成占位符，公开仓库不写某台机器的盘符路径。
+- **图片侧实测澄清**：libvips 8.18.8 已装在本机 `C:\vips\bin`，此前"本机没装 libvips、图片测试跑不了"的结论是错的——真实原因是它不在 `PATH` 上，而测试既支持 `-VipsPath` 也支持 `VIPS_HOME`。补上 PATH 后 13 个图片/混合测试全部通过：图片回归 36、格式安全 16、文件名 10、元数据 11、超时 8、TIFF 21、BMP 17、HEIF/AVIF 16、基准 14、稳定性边界 12、清单补写与续跑指纹各通过。
 - **未改变**：任何编码行为、参数默认值、清单 schema。
 
 ## V3.18.1 — 代码与文档一致性修订（2026-12-04）
@@ -191,7 +191,7 @@ V3.22.0 的读取器是按公开文档里的教科书布局写的，真机一接
 
 ## V3.16.1 — 视频最小收益门槛（2026-12-04）
 
-来源是 V3.16.0 的真实素材实测：`D:\KK_Movies` 那批 1080p 录屏已被压到 0.23–0.33 Mbps，生产脚本 CRF 22/26/28 分别产出源体积的 163%/139%/128%。原实现对"产物比源大"只写一条 `output-larger-than-source` 告警、然后照常发布——也就是花一代有损重编码，把文件变大。
+来源是 V3.16.0 的真实素材实测：`D:\Media\Recordings` 那批 1080p 录屏已被压到 0.23–0.33 Mbps，生产脚本 CRF 22/26/28 分别产出源体积的 163%/139%/128%。原实现对"产物比源大"只写一条 `output-larger-than-source` 告警、然后照常发布——也就是花一代有损重编码，把文件变大。
 
 - **新增 `-MinGainPercent`（默认 0 = 关闭）**：产物相对源省下的比例低于门槛就判 `SKIPPED_NOT_SMALLER`、不发布、源文件逐字节不动。默认关是因为视频侧的历史行为是"变大也发布"，且很多片库（高码率母版）确实该压；图片侧 V3.15.3 的默认值 3 不受影响，两侧默认值不同是刻意的，都在文档里写明。要对付上面那类片库就 `-MinGainPercent 3`（或先 `-CRF 30` 试一批）。
 - **判定在发布之前**：成品临时文件已经落盘、完整解码校验通过之后才量体积，门槛块严格位于 `Publish-Output` 之前——发布之后再想撤回只能靠 `-Overwrite`，而那时清单和产物都已经是新的了。跳过路径复用 `finally` 里的临时文件清理，不新增清理分支。

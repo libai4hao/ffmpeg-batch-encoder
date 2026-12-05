@@ -10,7 +10,7 @@
     result JSON 原子写、status/exitCode 一致；取消退出码 90 + status=cancelled + 无半正式文件；
     progress 写失败降级继续编码；result 写失败不影响真实退出码。
 .EXAMPLE
-    .\Test-Queue-Machine-Interface.ps1 -VipsPath "D:\Tools\vips\bin"
+    .\Test-Queue-Machine-Interface.ps1 -VipsPath "C:\vips\bin"
 #>
 [CmdletBinding()]
 param(

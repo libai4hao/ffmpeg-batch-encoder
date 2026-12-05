@@ -14,7 +14,7 @@
 .\Test-Environment.ps1 -Sample "D:\Videos\sample.mp4"   # 顺带用一个样片走一遍真实编码
 
 # 图片侧：libvips 8.18.8，vips.exe 与 vipsheader.exe 必须同目录
-.\Test-Image-Environment.ps1 -VipsPath "D:\Tools\vips\bin"
+.\Test-Image-Environment.ps1 -VipsPath "C:\vips\bin"
 ```
 
 两个脚本都返回退出码 `0` 表示这台机器能跑，`1` 会逐条说明哪项不符。常见坑：`vipsheader.exe` 从别的版本目录借来用会被拒绝；libvips 构建缺 ImageMagick 时 BMP 读不了（`magickload` 失败），缺 `libde265` 时 HEIC 直接 `SKIPPED_UNSUPPORTED_FORMAT`。
@@ -22,11 +22,11 @@
 `-VipsPath` 可以给 `bin` 目录，也可以直接给 `vips.exe`；不给时按 `VIPS_HOME` → `PATH` 找。**vips 不在 PATH 时，每条图片命令都得带 `-VipsPath`（连 `-WhatIf` 也要，参数校验发生在扫描之前）**，建议先设一次环境变量省掉重复：
 
 ```powershell
-$env:VIPS_HOME = "D:\Tools\vips"     # 脚本会去找 <VIPS_HOME>\bin\vips.exe
-[Environment]::SetEnvironmentVariable("VIPS_HOME", "D:\Tools\vips", "User")   # 永久
+$env:VIPS_HOME = "C:\vips"     # 脚本会去找 <VIPS_HOME>\bin\vips.exe
+[Environment]::SetEnvironmentVariable("VIPS_HOME", "C:\vips", "User")   # 永久
 ```
 
-V3.21.0 起本机已把 `D:\Tools\vips\bin` 写进用户 PATH（备份在 `C:\Users\li\path-backup-user-20261204.txt`），新开的终端不用再带 `-VipsPath`，上面的 `VIPS_HOME` 只是给别人机器或换安装位置时用。
+V3.21.0 起把 libvips 的 `bin` 目录写进了用户 PATH（原 PATH 已备份），新开的终端不用再带 `-VipsPath`，上面的 `VIPS_HOME` 只是给别人机器或换安装位置时用。
 
 ## 二、视频：先干跑，再开跑
 
@@ -258,7 +258,7 @@ Register-ScheduledTask -TaskName "fbe-night" -Action $action -Trigger $trigger -
 
 ## 八、要改默认值时
 
-1. **图片**：改 `image-profiles.json`，立即生效。改完跑一次 `.\Test-Image-Benchmark.ps1 -VipsPath "D:\Tools\vips\bin"` 确认报告自洽。
+1. **图片**：改 `image-profiles.json`，立即生效。改完跑一次 `.\Test-Image-Benchmark.ps1 -VipsPath "C:\vips\bin"` 确认报告自洽。
 2. **视频**：profile 定义在 `Compress-Video.ps1`、`Run-NightBatch.ps1`、`Benchmark-Profile.ps1` 三处，改任一处都要同步另外两处，然后 `.\Test-Profile-Consistency.ps1`。
 3. **换默认值前先量**：`Benchmark-Profile.ps1`（视频）/ `Benchmark-Image-Profile.ps1`（图片）跑矩阵，别凭手感。图片基准有两个限制：一次只测一个输入根；目标格是 JPEG 时必须给 `-AlphaBackground`。
 
@@ -275,8 +275,8 @@ Register-ScheduledTask -TaskName "fbe-night" -Action $action -Trigger $trigger -
 ```powershell
 .\Test-Regression.ps1                    # 视频主回归，14 步，约 40 秒
 .\Test-Media-Contract.ps1                # 两条流水线与 Search-Logs 的状态/命名/列契约，秒级
-.\Test-Image-Regression.ps1 -VipsPath "D:\Tools\vips\bin"    # 图片主回归
-.\Test-Image-Benchmark.ps1 -VipsPath "D:\Tools\vips\bin"
+.\Test-Image-Regression.ps1 -VipsPath "C:\vips\bin"    # 图片主回归
+.\Test-Image-Benchmark.ps1 -VipsPath "C:\vips\bin"
 .\Test-Filename-Punctuation.ps1
 .\Test-Audio-Subtitles-Rotation.ps1
 .\Test-Stall-Watchdog.ps1                # 以下四项需要 dotnet SDK 编译挂起桩，只有运行时会自动跳过

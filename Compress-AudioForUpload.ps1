@@ -68,15 +68,15 @@
 
 .EXAMPLE
     # 把一整个录音目录压到单文件 250MB 以下（最常用）
-    .\Compress-AudioForUpload.ps1 -InputPath 'D:\录音\11111'
+    .\Compress-AudioForUpload.ps1 -InputPath 'D:\Audio\Recordings'
 
 .EXAMPLE
     # 只规划，不产出：先看哪些文件会被切片
-    .\Compress-AudioForUpload.ps1 -InputPath 'D:\录音\11111' -WhatIf
+    .\Compress-AudioForUpload.ps1 -InputPath 'D:\Audio\Recordings' -WhatIf
 
 .EXAMPLE
     # 更省：64k 单声道、上限 100MB，够不到就切
-    .\Compress-AudioForUpload.ps1 -InputPath 'D:\录音\11111' -MaxSizeMB 100 -OutputPath 'D:\录音\上传'
+    .\Compress-AudioForUpload.ps1 -InputPath 'D:\Audio\Recordings' -MaxSizeMB 100 -OutputPath 'D:\Audio\Uploads'
 
 .NOTES
     版本 3.23.2。PowerShell 5.1 与 7 均支持（5.1 没有 ProcessStartInfo.ArgumentList，命令行自行拼引用）。

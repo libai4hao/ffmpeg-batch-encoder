@@ -301,7 +301,7 @@ Media Batch Encoder（仓库现有定位的扩展）
 ```powershell
 .\Compress-Image.ps1 -InputPath "D:\Photos" -OutputPath "D:\Compressed" -Profile photo -Recursive
 .\Compress-Image.ps1 -InputPath "D:\Photos\a.jpg" -OutputPath "D:\Compressed" -MaxLongEdge 2560
-.\Compress-Image.ps1 -InputPath "D:\Photos","E:\Camera" -InputName Portrait,"Camera" `
+.\Compress-Image.ps1 -InputPath "D:\Photos","D:\Camera" -InputName Portrait,"Camera" `
     -OutputPath "D:\Compressed" -TargetFormat WebP -WebPQuality 84 -Recursive
 ```
 

@@ -3,7 +3,7 @@
 > 状态：**Phase 0 已完成**（2026-11-30）。本文是 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` 的地基，冲突时以本文的实测为准。
 > 实测环境：Windows 11 x64、16 逻辑核；libvips `vips-8.18.8`，Windows 预编译包 `vips-dev-x64-all-8.18.8.zip`。
 > 复现：`.\Test-Image-Environment.ps1 -VipsPath <vips.exe 或所在目录>`（28 项 PASS / 1 项 WARN / 0 项 FAIL 即视为通过）。
-> 本文不含本机绝对路径：示例统一写 `D:\Tools\vips\bin\vips.exe` 这类占位符。
+> 本文不含本机绝对路径：示例统一写 `C:\vips\bin\vips.exe` 这类占位符。
 
 ---
 
@@ -80,7 +80,7 @@ vips magickload example.heic   → Magick: NoDecodeDelegateForThisImageFormat，
 
 ## 4. 保存契约实测
 
-每行都给出了复现命令（占位路径），`$V` 代表 `D:\Tools\vips\bin\vips.exe`。
+每行都给出了复现命令（占位路径），`$V` 代表 `C:\vips\bin\vips.exe`。
 
 ### 4.1 Alpha
 
@@ -291,13 +291,13 @@ vips -l dcrawload → 注册，覆盖 3fr/ari/arw/cap/cr2/cr3/crw/dcr/dng/erf/ff
 
 ```powershell
 # 全量（含并发与内存，约 15 秒）
-.\Test-Image-Environment.ps1 -VipsPath "D:\Tools\vips\bin"
+.\Test-Image-Environment.ps1 -VipsPath "C:\vips\bin"
 
 # 只要契约，不测性能
-.\Test-Image-Environment.ps1 -VipsPath "D:\Tools\vips\bin" -SkipTiming
+.\Test-Image-Environment.ps1 -VipsPath "C:\vips\bin" -SkipTiming
 
 # 保留全部样本，用于人工核对
-.\Test-Image-Environment.ps1 -VipsPath "D:\Tools\vips\bin" -WorkRoot "D:\Temp\vips-env" -KeepArtifacts
+.\Test-Image-Environment.ps1 -VipsPath "C:\vips\bin" -WorkRoot "D:\Temp\vips-env" -KeepArtifacts
 ```
 
 判定口径：`FAIL=0` 即通过，`WARN` 需人工确认（版本不一致、线程收益为 0 属预期 WARN）。脚本退出码 0/1，可直接串进 CI 或夜间批次的预检。

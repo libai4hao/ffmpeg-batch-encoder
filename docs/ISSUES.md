@@ -10,12 +10,12 @@
 ```text
 任务：给 ffmpeg-batch-encoder 增加"复制音频流解码失败"的归因与兜底，避免源里零点几秒的坏包让整片 FAILED。
 
-仓库：D:\Project\my\vibe-work\ffmpeg-batch-encoder
+仓库：ffmpeg-batch-encoder（本仓库根目录）
 分支：main（原 feature/v3.23.0-phase1 已合并）
 涉及文件：Compress-Video.ps1（Test-OutputMatchesPlan 全解码校验段、音频映射 -c:a:N copy 分支）、README/CHANGELOG/docs/CODE-MAP.md
 
 背景（已实测确认，不需要重新论证）：
-- 批次 20261205-003541-701-6ad06afe 处理 E:\番剧\灵能百分百③\06.mp4 时，编码成功、视频已转码，但发布前全解码校验退出码 -1094995529（FFmpeg AVERROR_INVALIDDATA），整片判 FAILED、产物未提交。
+- 批次 20261205-003541-701-6ad06afe 处理 D:\Media\Anime\ep06.mp4 时，编码成功、视频已转码，但发布前全解码校验退出码 -1094995529（FFmpeg AVERROR_INVALIDDATA），整片判 FAILED、产物未提交。
 - 原因是音轨走 -c:a:0 copy，把源里 47 个坏 AAC 包原样搬进产物；报错为 "channel element 0.0 duplicate"。
 - 源文件本身同段也有问题：15:21.9–15:22.9 之间视频 58 个样本 NAL 长度字段为 0（容器声明 34049 帧，实际可解 34023 帧，缺 26 帧≈1.04s），音频同窗口 47 个包被拒解。
 - 该 1 秒落在闪白过场，播放器直接跳过，用户观感正常；所以"能播"与"码流有坏段"同时成立。
@@ -34,7 +34,7 @@
 - 代码注释与文档沿用仓库现有中文风格；改完同步 README 参数表、docs/CODE-MAP.md、CHANGELOG。
 
 验收：
-- 用 E:\番剧\灵能百分百③\06.mp4 做样本：开启兜底时应产出 aac 重编码产物并通过严格解码；关闭兜底时行为与今天一致（FAILED + 同一事件）。
+- 用 D:\Media\Anime\ep06.mp4 做样本：开启兜底时应产出 aac 重编码产物并通过严格解码；关闭兜底时行为与今天一致（FAILED + 同一事件）。
 - Test-Media-Contract.ps1、Test-Regression.ps1、Test-Verify-Timeout.ps1 全绿。
 ```
 
@@ -49,7 +49,7 @@
 
 现状与已验证证据：
 - H.264 的 06.mp4 用 IShellItemImageFactory::GetImage(SIIGBF_THUMBNAILONLY) 能取到 768x432 位图。
-- HEVC 文件全部失败：E:\番剧\灵能百分百③\01.hevc.mp4（本次产物）、D:\Encoded\Movies\04.hevc.mp4 与 Combiner.hevc.mp4（旧产物）均返回 COMException 0x8004B200，即外壳没有可用缩略图 provider。
+- HEVC 文件全部失败：D:\Media\Anime\ep01.hevc.mp4（本次产物）、D:\Encoded\Movies\04.hevc.mp4 与 Combiner.hevc.mp4（旧产物）均返回 COMException 0x8004B200，即外壳没有可用缩略图 provider。
 - 历史产物与本次产物表现一致，说明与本轮编码参数无关。
 - Get-AppxPackage 中只有 Microsoft.VP9VideoExtensions 与 Microsoft.AV1VideoExtension，没有任何 HEVC 扩展；C:\Windows\System32 下也没有 *hevc* 组件。
 - winget 可查到 Microsoft Store 的 HEVC Video Extensions（ID 9NMZLZ57R3T7，付费）；免费 OEM 版 9N4WGH0Z6VHQ 查不到；第三方 Icaros（Xanashi.Icaros）与 K-Lite 可用。
@@ -65,7 +65,7 @@
 
 约束：
 - 不买任何付费软件前先征求同意；不卸载现有的 VP9/AV1 扩展。
-- 不修改、不重新编码任何视频文件；不动 E:\番剧 下的素材。
+- 不修改、不重新编码任何视频文件；不动 D:\Media\Anime 下的素材。
 - 只改与缩略图/解码器相关的安装与设置，其它系统设置不碰。
 
 验收：

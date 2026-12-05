@@ -26,7 +26,7 @@
     跳过并发一致性用例（机器很忙时可省一轮时间）。
 
 .EXAMPLE
-    .\Test-Image-Regression.ps1 -VipsPath "D:\Tools\vips\bin"
+    .\Test-Image-Regression.ps1 -VipsPath "C:\vips\bin"
 
 .EXAMPLE
     .\Test-Image-Regression.ps1 -KeepArtifacts -SkipConcurrency

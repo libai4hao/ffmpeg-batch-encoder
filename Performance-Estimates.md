@@ -120,7 +120,7 @@ FPS 是编码处理帧率，不是实时倍速。实时倍速 = 源片段时长 
 
 ## 9. 真实素材实测（1080p 录屏，2026-12-04）
 
-素材：`D:\KK_Movies` 三份 1080p H.264 录屏（VFR ≈15 fps，整片码率 0.23–0.33 Mbps，时长 49–164 分钟）。样段取 `kk 2024-06-06 20-21-26.mp4` 的 `00:10:00` 起，profile `live`（CRF22，preset slow）。这类素材是"已经压得很狠的文本/静态画面"，与实拍运动镜头不是一回事，结论别跨类套用。
+素材：`D:\Media\Recordings` 三份 1080p H.264 录屏（VFR ≈15 fps，整片码率 0.23–0.33 Mbps，时长 49–164 分钟）。样段取 `kk 2024-06-06 20-21-26.mp4` 的 `00:10:00` 起，profile `live`（CRF22，preset slow）。这类素材是"已经压得很狠的文本/静态画面"，与实拍运动镜头不是一回事，结论别跨类套用。
 
 **A. 线程矩阵（60 s 样段，每组 1 次）**
 
@@ -202,7 +202,7 @@ FPS 是编码处理帧率，不是实时倍速。实时倍速 = 源片段时长 
 
 ```powershell
 .\Invoke-Benchmark-Sweep.ps1 -InputFile D:\samples\live-1080p.mp4 -Pools 8 -FrameThreads 2 `
-    -SampleSeconds 120 -Repeat 3 -Vmaf -FFmpegDirectory D:\dev\ffmpeg-9.1\bin -OutputDirectory .\bench\ff91
+    -SampleSeconds 120 -Repeat 3 -Vmaf -FFmpegDirectory C:\ffmpeg\bin -OutputDirectory .\bench\ff91
 ```
 
 4. **音频路径**：9.1 重写了 AAC。用同一批含 AAC 输出的样本各压一次，比较容器体积与 `-b:a` 实际命中率（`ffprobe -show_streams` 的 `bit_rate`）；若目标码率漂移超过 10%，再决定是否调整第 5 章之外的分档。

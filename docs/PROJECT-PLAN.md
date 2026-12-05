@@ -147,7 +147,7 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 3. **HDR 只读标注**：不改画面，只在 CSV/manifest 标出 HDR 类型与峰值亮度。**已被 V3.19.0 超越**：HDR10 不只是标注，而是直通编码并重写 SEI；CSV 里仍缺 HDR 类型列，属剩余小项。
 4. **AMF 质量对齐**：CQP 与 x265 CRF 不可比，需要固定片源的质量-码率曲线。**基本完成**：V3.18.0 给了 5 个 QP 档的 VMAF/体积/码率，V3.20.0 补了课程录屏与高动态短视频两类内容，仍缺多片源统计曲线。
 5. ~~**GPU 引擎/显存/温度采样**~~：**已交付（V3.21.0）**。`Measure-Gpu-Counters.ps1` 旁路采样 Engine 占用、专用显存与温度，实测回答"硬解更快却测不出"的疑问——AMD 驱动只报 `engtype_video`（编解码合并）+ `engtype_3d`，软解路径多出 12.7% 的 3D 上传开销，硬解零拷贝后归零，三条路径视频引擎都接近 100%。温度仍需外部探针（本机无 HWiNFO/LHM）。
-6. **libvips 进 PATH**：**已完成（V3.21.0）**。`D:\Tools\vips\bin` 已追加到用户 PATH（备份 `C:\Users\li\path-backup-user-20261204.txt`），图片脚本不再需要每次传 `-VipsPath`；新开进程即可解析 `vips.exe`/`vipsheader.exe`。
+6. **libvips 进 PATH**：**已完成（V3.21.0）**。已把 libvips 的 `bin` 目录追加到用户 PATH（原 PATH 已备份），图片脚本不再需要每次传 `-VipsPath`；新开进程即可解析 `vips.exe`/`vipsheader.exe`。
 7. **GPU 采样器跟随编码进程自动停**：现在只有固定 `-DurationSeconds`，所以要手工估时长。计划加 `-UntilProcessId`（或 `-UntilProcessName`）：进程存在就继续采，进程消失后补一个尾样本再收尾，省掉"采到一半编码已结束"的空行。
 8. ~~**HWiNFO 共享内存适配**~~：**已交付（V3.22.0）**。`-ThermalSource auto` 默认读 `Global\HWiNFO_SENS_SM2`，按标签取 Hot Spot / Edge / CPU Package / CPU Package Power / GPU Power，CSV 追加 `ThermalHotspotC`/`ThermalEdgeC`/`CpuPowerW`/`GpuPowerW`，探针与 LHM 仍作回退。踩到的坑：元素长度与条数都是头部给的（本机 392/460，教材式 264/316/320 只是旧变体）、这块内存只授读权限、温度单位是 `℃` 而不是 `°C`、免费版共享内存只在启动后 12 小时内有效。
 

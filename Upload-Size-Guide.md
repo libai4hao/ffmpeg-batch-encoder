@@ -18,16 +18,16 @@
 
 ```powershell
 # 最常用：整个录音目录压到单文件 250MB 以下，产物落 <输入根>\压缩
-.\Compress-AudioForUpload.ps1 -InputPath 'D:\录音\11111'
+.\Compress-AudioForUpload.ps1 -InputPath 'D:\Audio\Recordings'
 
 # 先看打算怎么做，不产出（零文件：不建目录、不写报表）
-.\Compress-AudioForUpload.ps1 -InputPath 'D:\录音\11111' -WhatIf
+.\Compress-AudioForUpload.ps1 -InputPath 'D:\Audio\Recordings' -WhatIf
 
 # 上限更狠、码率更低
-.\Compress-AudioForUpload.ps1 -InputPath 'D:\录音\11111' -MaxSizeMB 100 -BitrateKbps 48 -MinBitrateKbps 24
+.\Compress-AudioForUpload.ps1 -InputPath 'D:\Audio\Recordings' -MaxSizeMB 100 -BitrateKbps 48 -MinBitrateKbps 24
 
 # 只想要 64k 单声道，不许切片：塞不下就判 FAILED，让人来决策
-.\Compress-AudioForUpload.ps1 -InputPath 'D:\录音\11111' -SplitMode never -ExitWithCode
+.\Compress-AudioForUpload.ps1 -InputPath 'D:\Audio\Recordings' -SplitMode never -ExitWithCode
 ```
 
 ## 3. 判据：从字节反推码率
@@ -140,13 +140,13 @@
 
 ```powershell
 # 1. 规划
-.\Compress-AudioForUpload.ps1 -InputPath 'D:\录音\11111' -WhatIf
+.\Compress-AudioForUpload.ps1 -InputPath 'D:\Audio\Recordings' -WhatIf
 
-# 2. 执行（产物 D:\录音\11111\压缩\*.upload64k.mp3 + _logs\upload-*.csv）
-.\Compress-AudioForUpload.ps1 -InputPath 'D:\录音\11111' -ExitWithCode
+# 2. 执行（产物 D:\Audio\Recordings\压缩\*.upload64k.mp3 + _logs\upload-*.csv）
+.\Compress-AudioForUpload.ps1 -InputPath 'D:\Audio\Recordings' -ExitWithCode
 
 # 3. 逐个核对大小与时长
-Get-ChildItem 'D:\录音\11111\压缩' -Filter '*.upload*.mp3' | ForEach-Object {
+Get-ChildItem 'D:\Audio\Recordings\压缩' -Filter '*.upload*.mp3' | ForEach-Object {
     $d = & ffprobe -v error -show_entries format=duration -of csv=p=0 $_.FullName
     '{0}  {1} MB  {2:N1} 分钟' -f $_.Name, [math]::Round($_.Length / 1MB, 2), ([double]$d / 60)
 }

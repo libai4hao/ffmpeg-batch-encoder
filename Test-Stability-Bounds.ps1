@@ -23,7 +23,7 @@
     测试工作目录，默认在 %TEMP% 下新建。
 
 .EXAMPLE
-    .\Test-Stability-Bounds.ps1 -VipsPath 'D:\Tools\vips\bin'
+    .\Test-Stability-Bounds.ps1 -VipsPath 'C:\vips\bin'
 #>
 param(
     [string]$VipsPath = $env:VIPS_PATH,

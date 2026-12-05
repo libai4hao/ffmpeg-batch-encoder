@@ -31,10 +31,10 @@
     跳过并发耗时测试（约需 10 秒，纯信息性，不影响判定）。
 
 .EXAMPLE
-    .\Test-Image-Environment.ps1 -VipsPath "D:\Tools\vips\bin"
+    .\Test-Image-Environment.ps1 -VipsPath "C:\vips\bin"
 
 .EXAMPLE
-    .\Test-Image-Environment.ps1 -VipsPath "D:\Tools\vips\bin\vips.exe" -KeepArtifacts -Verbose
+    .\Test-Image-Environment.ps1 -VipsPath "C:\vips\bin\vips.exe" -KeepArtifacts -Verbose
 #>
 
 [CmdletBinding()]

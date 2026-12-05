@@ -25,7 +25,7 @@
     保留工作目录（排查失败用）。
 
 .EXAMPLE
-    .\Test-Image-Tiff.ps1 -VipsPath "D:\Tools\vips\bin"
+    .\Test-Image-Tiff.ps1 -VipsPath "C:\vips\bin"
 #>
 [CmdletBinding()]
 param(

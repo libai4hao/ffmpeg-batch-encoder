@@ -381,7 +381,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 .\Run-NightBatch.ps1 -LiveInput "D:\Videos\Live" -OutputRoot "D:\Encoded" -Recursive -NoProgress `
     -ThermalMaxC 85 -ThermalRequireSensor `
     -ThermalProbeCommand "python" `
-    -ThermalProbeArguments "D:\Project\my\vibe-work\录音转纪要\工具箱\_温控传感器.py"
+    -ThermalProbeArguments "<工具目录>\_温控传感器.py"
 ```
 
 规则与取舍：
@@ -781,7 +781,7 @@ D:\Encoded\Movies\
 .\Test-Image-Environment.ps1 -VipsPath "<vips 解压目录>\bin"
 ```
 
-`-VipsPath` 可以给 `bin` 目录，也可以直接给 `vips.exe`。查找顺序是 `-VipsPath` → 环境变量 `VIPS_HOME`（找 `<VIPS_HOME>\bin\vips.exe`，再找 `<VIPS_HOME>\vips.exe`）→ PATH；三处都没有就报错并提示怎么给。`vipsheader.exe` 必须与 `vips.exe` 同目录、版本一致，跨目录拼两个版本会被拒绝。门禁退出码 0 表示这台机器能按方案里的契约跑，1 表示版本或保存契约不符（会逐条说明哪项不符）。**本机已把 `D:\Tools\vips\bin` 追加到用户 PATH（V3.21.0），所以下面所有命令都可以省略 `-VipsPath`**；改完 PATH 需要新开一个进程才生效，当前终端仍是旧环境。
+`-VipsPath` 可以给 `bin` 目录，也可以直接给 `vips.exe`。查找顺序是 `-VipsPath` → 环境变量 `VIPS_HOME`（找 `<VIPS_HOME>\bin\vips.exe`，再找 `<VIPS_HOME>\vips.exe`）→ PATH；三处都没有就报错并提示怎么给。`vipsheader.exe` 必须与 `vips.exe` 同目录、版本一致，跨目录拼两个版本会被拒绝。门禁退出码 0 表示这台机器能按方案里的契约跑，1 表示版本或保存契约不符（会逐条说明哪项不符）。**若已把 libvips 的 `bin` 目录加入用户 PATH（V3.21.0 起支持），下面所有命令都可以省略 `-VipsPath`**；改完 PATH 需要新开一个进程才生效，当前终端仍是旧环境。
 
 拍照素材重压、截图保真，分别用 `photo` 与 `graphics` 两档：
 
@@ -883,15 +883,15 @@ D:\Encoded\Movies\
 **回归**：上面这些行为由九个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、截断、伪装扩展名，16 项）、`Test-Image-Filename.ps1`（怪文件名，10 项）、`Test-Image-Metadata.ps1`（灰度/CMYK/alpha/方向/相机标签，11 项）、`Test-Image-Timeout.ps1`（悬挂 vips 桩，8 项）、`Test-Image-Tiff.ps1`（TIFF 输入，21 项）、`Test-Image-Bmp.ps1`（BMP 输入，17 项）、`Test-Image-Heif-Avif.ps1`（AVIF 输入 / HEIC 拒绝 / 变大事件，16 项）、`Test-Image-Benchmark.ps1`（基准报告，14 项）：
 
 ```powershell
-.\Test-Image-Regression.ps1 -VipsPath "D:\Tools\vips\bin"
-.\Test-Image-Format-Safety.ps1 -VipsPath "D:\Tools\vips\bin"
-.\Test-Image-Filename.ps1 -VipsPath "D:\Tools\vips\bin"
-.\Test-Image-Metadata.ps1 -VipsPath "D:\Tools\vips\bin"
+.\Test-Image-Regression.ps1 -VipsPath "C:\vips\bin"
+.\Test-Image-Format-Safety.ps1 -VipsPath "C:\vips\bin"
+.\Test-Image-Filename.ps1 -VipsPath "C:\vips\bin"
+.\Test-Image-Metadata.ps1 -VipsPath "C:\vips\bin"
 .\Test-Image-Timeout.ps1
-.\Test-Image-Tiff.ps1 -VipsPath "D:\Tools\vips\bin"
-.\Test-Image-Bmp.ps1 -VipsPath "D:\Tools\vips\bin"
-.\Test-Image-Heif-Avif.ps1 -VipsPath "D:\Tools\vips\bin"
-.\Test-Image-Benchmark.ps1 -VipsPath "D:\Tools\vips\bin"
+.\Test-Image-Tiff.ps1 -VipsPath "C:\vips\bin"
+.\Test-Image-Bmp.ps1 -VipsPath "C:\vips\bin"
+.\Test-Image-Heif-Avif.ps1 -VipsPath "C:\vips\bin"
+.\Test-Image-Benchmark.ps1 -VipsPath "C:\vips\bin"
 ```
 
 退出码 0 表示全 PASS（九个脚本合计 148 项，逐条打印期望值/实际值，两分钟内跑完），1 表示有 FAIL 或环境不可用。`-KeepArtifacts` 保留工作目录（默认成功后清理）；`Test-Image-Regression.ps1` 另有 `-SkipConcurrency` 跳过并发那一组。
