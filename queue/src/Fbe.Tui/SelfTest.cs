@@ -65,6 +65,7 @@ public static class SelfTest
             CorePathParsingChecks();
             CoreKeyChecks();
             CoreDispatchWiringCheck(state, repoRoot, logs);
+            CoreGateChecks(state, repoRoot, logs);
             CoreChunkChecks(state, repoRoot, logs, work, videoDir);
             CoreMirrorRootChecks(state, repoRoot, logs, work);
             CoreModeChecks(state, repoRoot, logs, videoDir, mixedDir);
@@ -142,10 +143,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 44;
+    public const int CoreCheckCount = 48;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 64;
+    public const int EngineCheckCount = 68;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -452,6 +453,60 @@ public static class SelfTest
         Add("队列", "TUI 建的服务自带派发线程（漏掉就是永远 Idle）",
             !plainHasWorker && tui.IsWorkerRunning,
             $"裸服务 worker={plainHasWorker}，TUI 服务 worker={tui.IsWorkerRunning}");
+    }
+
+    /// <summary>
+    /// 压制门禁：派发前先验输出目录可写，失败时把引擎自己喊的那句话透出来。
+    /// V3.25.11 之前 8 个段各起一次 pwsh、各报一次 Access denied，界面上只剩"result.json 缺失"。
+    /// </summary>
+    private static void CoreGateChecks(string state, string repoRoot, string logs)
+    {
+        var dir = Path.Combine(state, "gate");
+        Directory.CreateDirectory(dir);
+
+        Add("门禁", "可写目录探针通过", QueueService.CanWriteDirectory(dir), dir);
+
+        var blocker = Path.Combine(dir, "not-a-dir");
+        File.WriteAllText(blocker, "x");
+        var blocked = Path.Combine(blocker, "child");
+        Add("门禁", "父路径是文件时探针判为不可写", !QueueService.CanWriteDirectory(blocked), blocked);
+
+        var log = Path.Combine(dir, "engine-fail.log");
+        File.WriteAllLines(log, new[]
+        {
+            "[queue] 启动 Video job=abc",
+            "\u001b[31;1mCompress-Video.ps1: 调用“CreateDirectory”时发生异常：“Access to the path 'D:\\x\\_logs' is denied.”\u001b[0m",
+            ""
+        });
+        var tail = EngineRunner.ReadErrorTail(log);
+        Add("门禁", "失败原因从引擎日志尾部提取（去 ANSI、跳过 [queue] 行）",
+            tail is not null && tail.Contains("Access to the path") && !tail.Contains("[queue]"),
+            tail ?? "(null)");
+
+        // Start() 拒绝启动：输出根本落不下去时，段必须留在 Pending，并给一条能照着做的提示。
+        var inDir = Path.Combine(state, "gate-in");
+        Directory.CreateDirectory(inDir);
+        var input = Path.Combine(inDir, "a.mp4");
+        File.WriteAllBytes(input, Encoding.UTF8.GetBytes("fbe-selftest gate"));
+        var gateStore = new QueueStore(Path.Combine(state, "gate-start"));
+        using var gateService = QueueTui.CreateService(gateStore, repoRoot, logs);
+        var messages = new List<string>();
+        gateService.Message += m => { lock (messages) messages.Add(m); };
+        gateService.Add(new[] { input }, new BatchSettings
+        {
+            OutputMode = "external",
+            OutputRoot = blocked,          // 父路径是文件：CreateDirectory 必然失败
+            VideoProfile = "live",
+            VideoMinGainPercent = 0
+        });
+        gateService.Start();
+        Thread.Sleep(300);
+        var stillPending = gateService.CurrentBatch?.Segments.All(s => s.State == SegmentState.Pending) ?? false;
+        var gateSaid = false;
+        lock (messages) gateSaid = messages.Any(m => m.Contains("不可写") && m.Contains("--out"));
+        Add("门禁", "输出目录不可写时 Start 拒绝派发并给出改法",
+            stillPending && gateSaid,
+            $"段数={gateService.CurrentBatch?.Segments.Count ?? -1} 状态={string.Join(",", gateService.CurrentBatch?.Segments.Select(s => s.State) ?? Array.Empty<SegmentState>())} 批次={gateService.CurrentBatch?.State} / 提示含改法={gateSaid}");
     }
 
     private static void CoreChunkChecks(string state, string repoRoot, string logs, string work, string videoDir)

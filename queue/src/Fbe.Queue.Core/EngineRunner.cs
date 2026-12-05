@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -40,6 +40,9 @@ public sealed class EngineOutcome
     public bool ResultMissing { get; init; }
     public bool Killed { get; init; }
     public string? LogPath { get; init; }
+
+    /// <summary>result.json 缺失时引擎自己喊的最后一句（从队列日志尾部提取），用来代替"result.json 缺失"这种空话。</summary>
+    public string? ErrorTail { get; init; }
 
     /// <summary>引擎 result.json 的 files[]（V3.25.0）：每个输入文件一行结果。单文件运行也可能带。</summary>
     public IReadOnlyList<EngineFileResult> Files { get; init; } = Array.Empty<EngineFileResult>();
@@ -374,8 +377,40 @@ public sealed class EngineRunner
             ResultMissing = result is null,
             Killed = job.Killed,
             LogPath = logPath,
+            ErrorTail = result is null ? ReadErrorTail(logPath) : null,
             Files = result is null ? Array.Empty<EngineFileResult>() : result.Files
         };
+    }
+
+    /// <summary>
+    /// 引擎没写 result.json 时，日志尾部通常已经有真实原因（权限、参数、脚本异常）。
+    /// 取最后一条不是 [queue] 自己的行，去掉 ANSI，截断到 300 字符。
+    /// </summary>
+    public static string? ReadErrorTail(string logPath)
+    {
+        try
+        {
+            if (!File.Exists(logPath)) return null;
+            var lines = File.ReadLines(logPath).TakeLast(40).ToArray();
+            for (var i = lines.Length - 1; i >= 0; i--)
+            {
+                var text = StripAnsi(lines[i]).Trim();
+                if (text.Length == 0) continue;
+                if (text.StartsWith("[queue]", StringComparison.Ordinal)) continue;
+                return text.Length <= 300 ? text : text.Substring(0, 300) + "…";
+            }
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string StripAnsi(string text)
+    {
+        if (text.IndexOf('\u001b') < 0) return text;
+        return System.Text.RegularExpressions.Regex.Replace(text, "\u001b\\[[0-9;]*m", "");
     }
 
     private static int SafeExitCode(Process process)

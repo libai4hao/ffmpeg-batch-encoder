@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 
 namespace Fbe.Queue.Core;
 
@@ -18,6 +18,12 @@ public sealed class QueueService : IDisposable
 
     private Task? _worker;
     private bool _paused;
+
+    /// <summary>
+    /// 当前批次是否被 F5（Start）放行过。加文件只排队不放行：
+    /// 常驻 worker 起来以后，如果 add 就直接派发，用户还没来得及看模式和输出方式，压制就已经开始了（V3.25.11）。
+    /// </summary>
+    private bool _released;
     private RunGroup? _runningGroup;
     private bool _disposed;
 
@@ -316,6 +322,7 @@ public sealed class QueueService : IDisposable
                 batch.Settings.MirrorRoot = MediaKinds.CommonAncestor(scan.Candidates.Select(c => c.Path));
             }
             _snapshot.CurrentBatch = batch;
+            _released = false;      // 新批次默认不放行，等 F5（Start）确认模式与输出方式后再跑
             AddSegmentsLocked(batch, scan.Candidates);
 
             return new AddOutcome
@@ -533,15 +540,86 @@ public sealed class QueueService : IDisposable
 
     public void Start()
     {
+        var unwritable = Array.Empty<string>();
+        lock (_gate)
+        {
+            var batch = _snapshot.CurrentBatch;
+            if (batch is not null)
+            {
+                unwritable = UnwritableTargetDirsLocked(batch).ToArray();
+                if (unwritable.Length > 0)
+                {
+                    // 门禁：源目录不可写时，别把整批丢给引擎。
+                    // 以前是 8 个段各起一个 pwsh、各报一次 Access denied，全都埋在 queue-*.log 里，
+                    // 界面上只剩一句"result.json 缺失"（V3.25.11）。
+                    var hint = string.Equals(batch.Settings.OutputMode, "external", StringComparison.OrdinalIgnoreCase)
+                        ? "换一个可写目录（--out <目录>）再试。"
+                        : $"源文件旁模式要求源目录可写；改选输出到可写目录（--out <目录>）再试。";
+                    Raise($"输出目录不可写，未开始：{string.Join("；", unwritable)}。{hint}");
+                    Changed?.Invoke();
+                }
+            }
+        }
+        if (unwritable.Length > 0) return;
+
         lock (_gate)
         {
             _paused = false;
+            _released = true;
             RecomputeLocked();
             _store.Save(_snapshot);
         }
         _signal.Release();
         Raise("开始派发队列。");
         Changed?.Invoke();
+    }
+
+    /// <summary>
+    /// 派发前要落地的目录：外部输出为输出根；源文件旁为每个待处理段的源目录。
+    /// </summary>
+    private List<string> UnwritableTargetDirsLocked(Batch batch)
+    {
+        var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.Equals(batch.Settings.OutputMode, "external", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!string.IsNullOrWhiteSpace(batch.Settings.OutputRoot)) dirs.Add(batch.Settings.OutputRoot);
+        }
+        else
+        {
+            foreach (var segment in batch.Segments)
+            {
+                if (segment.State != SegmentState.Pending) continue;
+                foreach (var input in segment.Inputs)
+                {
+                    var dir = Path.GetDirectoryName(input);
+                    if (!string.IsNullOrWhiteSpace(dir)) dirs.Add(dir);
+                }
+            }
+        }
+        return dirs.Where(d => !CanWriteDirectory(d)).ToList();
+    }
+
+    /// <summary>
+    /// 在目录里建一个探针子目录再删掉——和引擎的 `_logs` 是同一类操作，
+    /// 比"写个文件"更接近真实失败点；也顺手覆盖了同名文件被占用的情形。
+    /// </summary>
+    public static bool CanWriteDirectory(string dir)
+    {
+        var probe = Path.Combine(dir, ".fbe-write-probe-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+        try
+        {
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            Directory.CreateDirectory(probe);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            try { if (Directory.Exists(probe)) Directory.Delete(probe); } catch { /* 权限不足时删不掉，留着也比吞掉异常好 */ }
+        }
     }
 
     public void Pause()
@@ -732,7 +810,7 @@ public sealed class QueueService : IDisposable
             lock (_gate)
             {
                 var current = _snapshot.CurrentBatch;
-                if (!_paused && current is not null && current.HasActiveSegments())
+                if (!_paused && _released && current is not null && current.HasActiveSegments())
                 {
                     var pending = current.Segments.Where(s => s.State == SegmentState.Pending).ToList();
                     if (pending.Count > 0)
@@ -864,7 +942,11 @@ public sealed class QueueService : IDisposable
 
             var note = new StringBuilder();
             if (outcome.Killed) note.Append("取消超时，进程树已终止；");
-            if (outcome.ResultMissing) note.Append("result.json 缺失；");
+            if (outcome.ResultMissing)
+            {
+                note.Append("result.json 缺失；");
+                if (!string.IsNullOrWhiteSpace(outcome.ErrorTail)) note.Append($"引擎报错：{outcome.ErrorTail}；");
+            }
             if (outcome.LogPath is not null) note.Append($"日志 {outcome.LogPath}");
 
             if (file is not null)

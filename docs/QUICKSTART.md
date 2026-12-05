@@ -35,6 +35,10 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 
 启动后按三步走：**F6 选模式**（列表，↑↓ + Enter）→ **F10 选输出方式**（源文件旁 / 指定目录）→ **Enter 加文件或文件夹** → **F5 开始**。第一次启动时如果还没选过模式，会直接把模式列表摆出来；选完若输出方式还没定，接着问输出方式。
 
+加文件只是排队，**不会自己开跑**：新批次、重启后的批次都要按一次 `F5` 才派发。`F5` 前会先验目标目录
+（源文件旁就是源目录）能不能建子目录——不能就不派发，直接把路径和改法打出来（换 `--out <可写目录>`）；
+这样不会出现"8 个段各失败一次、界面上只写 result.json 缺失"的情况。
+
 `--state-dir` / `--log-dir` 默认在 `%LOCALAPPDATA%\FFmpegBatchEncoder\` 下。若该位置不可写（受管环境常见），程序会自动依次退到 `%APPDATA%`、用户目录、`%TEMP%`，最后退到**程序目录旁的 `.fbe-queue\`**，并把实际使用的路径打在启动信息里；也可以用 `--state-dir` / `--log-dir` 自己指定。注意状态目录决定「看到的是哪个队列」，换目录等于换一个队列。
 
 | 功能键            | 字母        | 作用                                       |
@@ -42,7 +46,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `Enter` / `F2` | `a`       | 添加文件 / 文件夹（也可把文件拖进终端窗口，等于粘贴路径）           |
 | `F6`           | `m`       | 选模式（列表：实拍 / 电影 / MMD / 图片 / 音频，数字键可直选）   |
 | `F10`          | `o`       | 选输出方式（源文件旁 / 指定目录…）                      |
-| `F5`           | `s`       | 开始派发（路径输入行开着也能按；空队列会提示先加文件）           |
+| `F5`           | `s`       | 开始派发本批（路径输入行开着也能按；空队列会提示先加文件；目标目录不可写会直接拒绝并提示改法） |
 | `F7`           | `p`       | 暂停 / 继续（只停派发下一段，当前 FFmpeg 不受影响）          |
 | `F8` / `F9`    | `c` / `C` | 取消当前段 / 取消整批（F9 要按两次，3 秒内生效）              |
 | `F3`           | `r`       | 重试失败、中断、取消的段                             |
@@ -122,8 +126,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 
 ```powershell
 .\Test-Docs-Consistency.ps1                                    # 25 项：文档/代码/版本/计数一致性
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest           # 44 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines # 64 项，含三引擎真实端到端
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest           # 48 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines # 68 项，含三引擎真实端到端
 ```
 
 队列自检要写临时目录：`%TEMP%` 不可写时会自动退到程序目录旁的 `.fbe-queue\`（并打印一行提示），所以不用先手动改 `$env:TEMP`。

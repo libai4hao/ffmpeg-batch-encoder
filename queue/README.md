@@ -25,8 +25,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe                                         # 启动 TUI
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 44 项
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 64 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 48 项
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 68 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -75,7 +75,7 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 | `Enter` / `F2` | `a` | 添加文件/文件夹（入队） |
 | `F6` | `m` | 选模式（列表：实拍 / 电影 / MMD / 图片 / 音频；↑↓ + Enter，数字键直选，Esc 取消） |
 | `F10` | `o` | 选输出方式（源文件旁 / 指定目录…；选目录后进入路径输入行，输错 Esc 取消） |
-| `F5` | `s` | 开始派发（输入行开着也有效：先提交框里的路径再开始；空队列/已跑完会给提示） |
+| `F5` | `s` | 开始派发本批（输入行开着也有效：先提交框里的路径再开始；空队列/已跑完会给提示；目标目录不可写会拒绝并给出改法） |
 | `F7` | `p` | 暂停 / 继续（只停止派发下一段，当前 FFmpeg 不受影响） |
 | `F8` | `c` | 取消当前段（写取消文件；引擎在阶段边界退出 90，超时 30s 终止进程树） |
 | `F9` | `C` | 取消整批（当前段取消 + 其余 Pending 标记取消，批次结束释放类型锁）；要按两次，3 秒内有效 |
@@ -99,6 +99,11 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 - **R4 不移动源文件**：导入只读 `FileInfo` 元数据，不 Copy/Move/Rename/Delete，不建硬链接或符号链接；
   队列状态只写状态目录；引擎只读源文件。
 - **R5 一个活动批次**：单 Worker，一次一个 Segment；批次全部终态后释放类型锁，可切换类型。
+- **R6 派发门禁**（V3.25.11）：加文件只排队，批次由 `Start`（TUI 的 `F5`）放行——新批次与重启后的批次
+  都停在待处理。`Start` 之前先实测目标目录：external 验输出根，`OutputMode=source` 验每个待处理段的源目录，
+  办法是在里面建一个探针子目录再删掉（和引擎建 `_logs` 同一类操作）。任何一处不可写就**整批不派发**、
+  段保持 Pending，并把不可写路径与改法打出来（换 `--out <可写目录>`）。
+  引擎没写 `result.json` 时，段的说明带引擎自己喊的最后一句（去 ANSI、跳过 `[queue]` 行、截 300 字）。
 
 ## 5. 实现要点
 
@@ -154,9 +159,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=44 engines=64 -->
+<!-- queue-selftest: core=48 engines=68 -->
 
-`fbe-queue selftest`（44 项核心）与 `fbe-queue selftest --engines`（共 64 项）覆盖：
+`fbe-queue selftest`（48 项核心）与 `fbe-queue selftest --engines`（共 68 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未设输出根时入队提示、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、
