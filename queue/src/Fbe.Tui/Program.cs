@@ -68,11 +68,31 @@ public static class Program
             }
         }
 
-        stateDir ??= QueueStore.DefaultStateDir;
-        logDir ??= Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "FFmpegBatchEncoder", "logs");
+        var stateNote = "";
+        var logNote = "";
+        var stateFellBack = false;
+        var logFellBack = false;
+        stateDir ??= ResolveDefaultDir("queue", out stateNote, out stateFellBack);
+        logDir ??= ResolveDefaultDir("logs", out logNote, out logFellBack);
         repoRoot ??= ResolveRepoRoot();
+
+        if (stateDir is null || logDir is null)
+        {
+            Console.Error.WriteLine("无法准备队列的可写目录：");
+            Console.Error.WriteLine($"  状态目录：{stateNote}");
+            Console.Error.WriteLine($"  日志目录：{logNote}");
+            Console.Error.WriteLine("请用 --state-dir <可写目录> --log-dir <可写目录> 指定，例如：");
+            Console.Error.WriteLine(@"  fbe-queue --state-dir D:\fbe-state --log-dir D:\fbe-logs");
+            return 2;
+        }
+
+        if (stateFellBack || logFellBack)
+        {
+            Console.Error.WriteLine($"注意：默认位置（%LOCALAPPDATA%\\FFmpegBatchEncoder）不可写，已改用：");
+            Console.Error.WriteLine($"  状态目录：{stateDir}");
+            Console.Error.WriteLine($"  日志目录：{logDir}");
+            Console.Error.WriteLine("想换位置请用 --state-dir / --log-dir。");
+        }
 
         if (repoRoot is null)
         {
@@ -82,32 +102,106 @@ public static class Program
 
         var command = rest.Count == 0 ? "tui" : rest[0].ToLowerInvariant();
 
-        switch (command)
+        try
         {
-            case "help":
-            case "--help":
-            case "-h":
-                return Usage();
-
-            case "add":
-                return AddCommand(stateDir, repoRoot, logDir, rest.Skip(1).ToList(), chunkSize, mode, output);
-
-            case "status":
-                return StatusCommand(stateDir);
-
-            case "selftest":
+            switch (command)
             {
-                string? workRoot = null;
-                var idx = rest.IndexOf("--work");
-                if (idx >= 0 && idx + 1 < rest.Count) workRoot = rest[idx + 1];
-                return SelfTest.Run(stateDir, repoRoot, logDir, rest.Contains("--engines"), rest.Contains("--keep"), workRoot);
+                case "help":
+                case "--help":
+                case "-h":
+                    return Usage();
+
+                case "add":
+                    return AddCommand(stateDir, repoRoot, logDir, rest.Skip(1).ToList(), chunkSize, mode, output);
+
+                case "status":
+                    return StatusCommand(stateDir);
+
+                case "selftest":
+                {
+                    string? workRoot = null;
+                    var idx = rest.IndexOf("--work");
+                    if (idx >= 0 && idx + 1 < rest.Count) workRoot = rest[idx + 1];
+                    return SelfTest.Run(stateDir, repoRoot, logDir, rest.Contains("--engines"), rest.Contains("--keep"), workRoot);
+                }
+
+                case "tui":
+                    return QueueTui.Run(stateDir, repoRoot, logDir, chunkSize, mode, output);
+
+                default:
+                    return Usage($"未知命令：{command}");
             }
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            // 目录被策略/ACL 挡住时不要甩堆栈（用户会看到一串 "at System.IO..."，终端还可能把续行当命令执行）
+            Console.Error.WriteLine($"没有访问权限：{ex.Message}");
+            Console.Error.WriteLine($"当前状态目录：{stateDir}");
+            Console.Error.WriteLine($"当前日志目录：{logDir}");
+            Console.Error.WriteLine("请用 --state-dir / --log-dir 指到可写目录后重试。");
+            return 2;
+        }
+        catch (IOException ex)
+        {
+            Console.Error.WriteLine($"磁盘访问失败：{ex.Message}");
+            return 2;
+        }
+    }
 
-            case "tui":
-                return QueueTui.Run(stateDir, repoRoot, logDir, chunkSize, mode, output);
+    /// <summary>
+    /// 默认状态/日志目录：优先 %LOCALAPPDATA%，不可写时依次退到 %APPDATA%、用户目录、Temp，
+    /// 最后退到程序目录旁的 .fbe-queue（bin/ 已被 queue/.gitignore 忽略）。
+    /// 受管环境里常见"整个用户目录都不可建，只有项目盘可写"，这一步把崩溃换成一条能照做的提示。
+    /// </summary>
+    private static string? ResolveDefaultDir(string leaf, out string note, out bool fellBack)
+    {
+        var primary = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var bases = new[]
+        {
+            primary,
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Path.GetTempPath(),
+            Path.Combine(AppContext.BaseDirectory, ".fbe-queue")
+        };
 
-            default:
-                return Usage($"未知命令：{command}");
+        var tried = new List<string>();
+        var index = 0;
+        foreach (var baseDir in bases)
+        {
+            if (string.IsNullOrWhiteSpace(baseDir)) { index++; continue; }
+            // 最后一项本身就是落点，不再拼一层 FFmpegBatchEncoder
+            var candidate = index == bases.Length - 1
+                ? Path.Combine(baseDir, leaf)
+                : Path.Combine(baseDir, "FFmpegBatchEncoder", leaf);
+            tried.Add(candidate);
+            if (TryPrepareWritable(candidate))
+            {
+                note = candidate;
+                fellBack = index > 0;
+                return candidate;
+            }
+            index++;
+        }
+
+        fellBack = false;
+        note = tried.Count == 0 ? "(没有可用的默认位置)" : "都不可写：" + string.Join("；", tried);
+        return null;
+    }
+
+    private static bool TryPrepareWritable(string dir)
+    {
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var probe = Path.Combine(dir, ".fbe-write-probe");
+            File.WriteAllText(probe, "x");
+            try { File.Delete(probe); } catch { /* 删不掉不影响"可写"的判定 */ }
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 

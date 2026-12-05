@@ -23,9 +23,8 @@ public static class SelfTest
     public static int Run(string stateDir, string repoRoot, string logDir, bool withEngines, bool keep, string? workRoot = null)
     {
         var work = string.IsNullOrWhiteSpace(workRoot)
-            ? Path.Combine(Path.GetTempPath(), "fbe-selftest-" + Guid.NewGuid().ToString("N")[..8])
-            : Path.Combine(Path.GetFullPath(workRoot), "fbe-selftest-" + Guid.NewGuid().ToString("N")[..8]);
-        Directory.CreateDirectory(work);
+            ? CreateWorkDir(Path.GetTempPath())
+            : CreateWorkDir(Path.GetFullPath(workRoot));
         var state = Path.Combine(work, "state");
         var logs = Path.Combine(work, "logs");
         var inputs = Path.Combine(work, "in");
@@ -115,6 +114,28 @@ public static class SelfTest
         }
 
         return fail == 0 ? 0 : 1;
+    }
+
+    /// <summary>
+    /// 自检工作目录：优先 baseDir；不可写（受管环境里 %TEMP% 常被拒）就退到程序目录旁的 .fbe-queue，
+    /// 这样 `fbe-queue selftest` 不用先手动改 $env:TEMP 也能跑。
+    /// </summary>
+    private static string CreateWorkDir(string baseDir)
+    {
+        var name = "fbe-selftest-" + Guid.NewGuid().ToString("N")[..8];
+        var primary = Path.Combine(baseDir, name);
+        try
+        {
+            Directory.CreateDirectory(primary);
+            return primary;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            var fallback = Path.Combine(AppContext.BaseDirectory, ".fbe-queue", name);
+            Directory.CreateDirectory(fallback);
+            Console.WriteLine($"自检：{baseDir} 不可写（{ex.GetType().Name}），改用 {fallback}");
+            return fallback;
+        }
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>

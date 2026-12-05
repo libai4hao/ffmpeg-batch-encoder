@@ -43,6 +43,10 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 `--mode` / `--output` / `--chunk-size` 都写进**默认设置**，只对之后新建的批次生效；已入队的批次设置在建批时冻结。
 TUI 正在运行时，`add --mode … --output …` 通过命名管道把这两个值交给持有队列的实例写入，仍然是单写入者。
 
+默认目录（V3.25.6）：`%LOCALAPPDATA%\FFmpegBatchEncoder\…` 建不出来时，依次退到 `%APPDATA%`、用户目录、`%TEMP%`，
+最后退到程序目录旁的 `.fbe-queue\`（`bin/` 已被忽略），并把实际路径打在启动信息里——受管环境里整个用户目录都可能不可写。
+自检的临时工作目录走同一套回退，所以不必先改 `$env:TEMP`。
+
 ## 2. 入队方式（拖动 = 粘贴路径）
 
 | 入口 | 用法 |

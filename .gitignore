@@ -30,3 +30,6 @@ encoded/
 
 # 提交信息临时文件
 .commitmsg.tmp
+
+# 临时构建输出（标准 bin 被占用时的旁路构建）
+.tmp-build/

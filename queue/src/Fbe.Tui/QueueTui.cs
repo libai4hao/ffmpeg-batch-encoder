@@ -59,7 +59,8 @@ public static class QueueTui
         Application.Init();
         try
         {
-            var win = new Window { Title = "FFmpeg Batch Queue" };
+            // 状态目录写进标题：多开/换 --state-dir 时能一眼看出在看哪个队列。
+            var win = new Window { Title = $"FFmpeg Batch Queue — 状态 {stateDir}" };
 
             var status = new Label { X = 1, Y = 0, Width = Dim.Fill(1), Text = "" };
             var current = new Label { X = 1, Y = 1, Width = Dim.Fill(1), Text = "" };

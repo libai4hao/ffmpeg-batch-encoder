@@ -1,5 +1,24 @@
 ﻿# Changelog
 
+## V3.25.6 — 默认目录不可写时不再崩在启动（2026-12-05）
+
+`fbe-queue --mode video --output "D:\Encoded"` 启动即抛未处理异常：
+
+```text
+Unhandled exception. System.UnauthorizedAccessException: Access to the path 'C:\Users\li\AppData\Local\FFmpegBatchEncoder\queue' is denied.
+   at Fbe.Queue.Core.QueueStore..ctor(String stateDir) … QueueTui.Run … Program.Main
+```
+
+控制台把堆栈的续行当成命令继续执行（`Unhandled: 术语 'Unhandled' 不会被识别…`）。根因：默认状态/日志目录只是字符串拼接，
+没验证过可写；用户目录对进程只读时（受管沙箱、受限令牌、重定向 profile）在建目录这一步就死，界面根本没起来。
+
+- **默认目录回退**：依次探测 `%LOCALAPPDATA%` → `%APPDATA%` → 用户目录 → `%TEMP%` → **程序目录旁的 `.fbe-queue\`**
+  （`queue/.gitignore` 已忽略），用「建目录 + 写探针文件」实际验证，回退时把最终路径打在启动信息里。
+- **全都不可写**：退出码 2，列出尝试过的路径和可直接复制的 `--state-dir` / `--log-dir` 示例，不再甩堆栈。
+- **入口统一兜底**：`Main` 的命令分发包了 `UnauthorizedAccessException` / `IOException`，只输出一行原因 + 当前两个目录。
+- **自检临时目录同样回退**：`fbe-queue selftest` 不再需要先改 `$env:TEMP`（实测默认不可写时退到 `.fbe-queue`，38/38）。
+- **TUI 标题带状态目录**：两个 `--state-dir` 不同的实例一眼能区分。
+
 ## V3.25.5 — 队列模式预设 + 输出根，快速使用文档（2026-12-05）
 
 修掉「TUI 开箱跑不了一批」：原来只有 `--state-dir / --repo / --log-dir / --chunk-size` 四个选项，
