@@ -746,7 +746,14 @@ public sealed class EngineRunner
         try
         {
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            if (stream.Length <= offset) return offset;
+            // progress 被截断/轮转（长度反而变短）时从头重读；否则 offset 会永远卡在旧长度之后，
+            // 后续所有进度都读不到。残留的半行也要丢掉，避免和新文件拼成坏行。
+            if (stream.Length < offset)
+            {
+                offset = 0;
+                remainder.Clear();
+            }
+            if (stream.Length == offset) return offset;
             stream.Seek(offset, SeekOrigin.Begin);
 
             var buffer = new byte[stream.Length - offset];
@@ -787,6 +794,7 @@ public sealed class EngineRunner
             double? percent = null, fps = null, speed = null, eta = null;
             int? index = null, total = null;
             string? encoder = null;
+            string? status = null, skipReason = null, output = null, validationLevel = null;
             long? sourceBytes = null, outputBytes = null;
 
             if (root.TryGetProperty("stage", out var stageEl) && stageEl.ValueKind == JsonValueKind.String)
@@ -807,6 +815,14 @@ public sealed class EngineRunner
                 eta = etaEl.GetDouble();
             if (root.TryGetProperty("encoder", out var encoderEl) && encoderEl.ValueKind == JsonValueKind.String)
                 encoder = encoderEl.GetString();
+            if (root.TryGetProperty("status", out var statusEl) && statusEl.ValueKind == JsonValueKind.String)
+                status = statusEl.GetString();
+            if (root.TryGetProperty("skipReason", out var reasonEl) && reasonEl.ValueKind == JsonValueKind.String)
+                skipReason = reasonEl.GetString();
+            if (root.TryGetProperty("output", out var outputEl) && outputEl.ValueKind == JsonValueKind.String)
+                output = outputEl.GetString();
+            if (root.TryGetProperty("validationLevel", out var validationEl) && validationEl.ValueKind == JsonValueKind.String)
+                validationLevel = validationEl.GetString();
             if (root.TryGetProperty("sourceBytes", out var sb) && sb.ValueKind == JsonValueKind.Number)
                 sourceBytes = sb.GetInt64();
             if (root.TryGetProperty("outputBytes", out var ob) && ob.ValueKind == JsonValueKind.Number)
@@ -837,6 +853,25 @@ public sealed class EngineRunner
                 if (encoder is not null) segment.Encoder = encoder;
                 if (sourceBytes.HasValue) segment.SourceBytes = sourceBytes.Value;
                 if (outputBytes.HasValue) segment.OutputBytes = outputBytes.Value;
+
+                // V3.27.0：逐文件事件让分块组里的每张图/每个视频在引擎返回前就有结局。
+                // 组内某个文件完成后再崩溃/强杀时，队列不会把已完成的文件一起改判中断。
+                if (string.Equals(stage, "file-start", StringComparison.OrdinalIgnoreCase))
+                {
+                    segment.StartedUtc = DateTime.UtcNow;
+                }
+                else if (string.Equals(stage, "file-done", StringComparison.OrdinalIgnoreCase))
+                {
+                    segment.FinishedUtc = DateTime.UtcNow;
+                    if (!string.IsNullOrWhiteSpace(status))
+                    {
+                        segment.FileStatus = status;
+                        segment.State = QueueService.ClassifyFileStatus(status);
+                    }
+                    if (skipReason is not null) segment.SkipReason = skipReason;
+                    if (output is not null) segment.OutputPath = string.IsNullOrWhiteSpace(output) ? null : output;
+                    if (validationLevel is not null) segment.ValidationLevel = validationLevel;
+                }
             }
         }
         catch

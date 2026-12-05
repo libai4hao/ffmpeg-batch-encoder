@@ -24,6 +24,8 @@ public enum SegmentState
     Pending,
     Running,
     Completed,
+    /// <summary>引擎正常返回、但判定为跳过（SKIPPED_*，且不属于需人工处理的那几种）。</summary>
+    Skipped,
     Failed,
     Cancelled,
     Interrupted
@@ -43,7 +45,7 @@ public enum BatchState
 public static class SegmentStateExtensions
 {
     public static bool IsTerminal(this SegmentState state) =>
-        state is SegmentState.Completed or SegmentState.Failed or SegmentState.Cancelled or SegmentState.Interrupted;
+        state is SegmentState.Completed or SegmentState.Skipped or SegmentState.Failed or SegmentState.Cancelled or SegmentState.Interrupted;
 
     public static bool IsActive(this SegmentState state) =>
         state is SegmentState.Pending or SegmentState.Running;
@@ -126,11 +128,12 @@ public sealed class Segment
     /// 引擎的 reason 是自由文本：视频写 <c>GAIN_BELOW_THRESHOLD…</c>、<c>HDR_OR_DOLBY_VISION…</c>，
     /// 音频成功写"已发布"、跳过写"有损源…不做归档转码"。两种口径混用会同时误报两类（V3.26.0 的教训）。
     /// </summary>
-    public bool IsSkipped => State == SegmentState.Completed
-                             && (FileStatus is { Length: > 0 } status
-                                 ? status.StartsWith("SKIPPED", StringComparison.OrdinalIgnoreCase)
-                                 : SkipReason is { Length: > 0 } reason
-                                   && reason.StartsWith("SKIPPED", StringComparison.OrdinalIgnoreCase));
+    public bool IsSkipped => State == SegmentState.Skipped
+                             || (State == SegmentState.Completed
+                                 && (FileStatus is { Length: > 0 } status
+                                     ? status.StartsWith("SKIPPED", StringComparison.OrdinalIgnoreCase)
+                                     : SkipReason is { Length: > 0 } reason
+                                       && reason.StartsWith("SKIPPED", StringComparison.OrdinalIgnoreCase)));
 }
 
 /// <summary>入队时锁定的设置快照；全局默认变更只影响之后新建的批次。</summary>
@@ -320,6 +323,7 @@ public sealed class Batch
             switch (segment.State)
             {
                 case SegmentState.Completed when segment.IsSkipped: skipped++; break;
+                case SegmentState.Skipped: skipped++; break;
                 case SegmentState.Completed: ok++; break;
                 case SegmentState.Failed: failed++; break;
                 case SegmentState.Cancelled: cancelled++; break;

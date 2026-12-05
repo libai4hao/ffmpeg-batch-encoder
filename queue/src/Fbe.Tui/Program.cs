@@ -573,7 +573,7 @@ public static class Program
         else
         {
             Console.WriteLine($"当前批次：{batch.KindSummary()} / {batch.State} / 段数 {batch.Segments.Count}");
-            Console.WriteLine($"  完成 {batch.CountOf(SegmentState.Completed)} · 失败 {batch.CountOf(SegmentState.Failed)} · " +
+            Console.WriteLine($"  完成 {batch.CountOf(SegmentState.Completed)} · 跳过 {batch.CountOf(SegmentState.Skipped)} · 失败 {batch.CountOf(SegmentState.Failed)} · " +
                               $"取消 {batch.CountOf(SegmentState.Cancelled)} · 中断 {batch.CountOf(SegmentState.Interrupted)} · " +
                               $"等待 {batch.CountOf(SegmentState.Pending)} · 运行 {batch.CountOf(SegmentState.Running)}");
             foreach (var segment in batch.Segments.Take(20))

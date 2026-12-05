@@ -209,7 +209,7 @@ function Get-AudioProbe {
         SampleRate = [string]$first.sample_rate
         Channels = [int]$first.channels
         BitDepth = $bitDepth
-        DurationSeconds = [double]($doc.format.duration ?? 0)
+        DurationSeconds = [double]$doc.format.duration
         AudioTracks = $audio.Count
         HasAttachedPic = $hasPic
     }
@@ -760,6 +760,7 @@ foreach ($file in $candidates) {
     $idx++
     # 协作取消检查点：文件边界（Review Focus #3：不留半正式文件）
     if (Test-QueueCancelled) { $script:QueueCancelRequested = $true; break }
+    Write-QueueProgress -Stage 'file-start' -Percent (($idx - 1) / $total * 100) -Extra @{ source = $file.FullName; index = $idx; total = $total }
     $pct = $idx / $total * 100
     $extra = @{
         OutputBytes = ''; GainPercent = ''; LargerThanSource = 'False'; ValidationLevel = ''; OutputPath = ''
@@ -890,6 +891,15 @@ foreach ($file in $candidates) {
         ValidationLevel = $extra.ValidationLevel
         OutputPath = $extra.OutputPath
     })
+    # V3.27.0：逐文件结局事件，分块组的段不必等整组结束才落状态。
+    if ($script:QueueActive) {
+        $doneOutput = if ($plan.Status -in @('COMPLETED', 'SKIPPED_EXISTS')) { [string]$extra.OutputPath } else { '' }
+        Write-QueueProgress -Stage 'file-done' -Percent 100 -Extra @{
+            source = $file.FullName; index = $idx; total = $total
+            status = $plan.Status; skipReason = [string]$plan.Reason
+            output = $doneOutput; validationLevel = [string]$extra.ValidationLevel
+        }
+    }
 }
 
 # ---- 报表与汇总 ----
@@ -898,8 +908,8 @@ $rows | Export-Csv -LiteralPath $reportPath -NoTypeInformation -Encoding utf8BOM
 $completed = @($rows | Where-Object Status -eq 'COMPLETED').Count
 $skipped = @($rows | Where-Object { $_.Status -like 'SKIPPED_*' }).Count
 # shortcut: 空集管道 Measure-Object 结果为 $null，StrictMode 下 .Sum 会抛——先判空再求和
-$srcBytes = if ($rows.Count -gt 0) { [long](($rows | Measure-Object -Property SourceBytes -Sum).Sum ?? 0) } else { 0 }
-$outBytes = if ($completed -gt 0) { [long](($rows | Where-Object Status -eq 'COMPLETED' | Measure-Object -Property OutputBytes -Sum).Sum ?? 0) } else { 0 }
+$srcBytes = if ($rows.Count -gt 0) { [long](($rows | Measure-Object -Property SourceBytes -Sum).Sum) } else { 0 }
+$outBytes = if ($completed -gt 0) { [long](($rows | Where-Object Status -eq 'COMPLETED' | Measure-Object -Property OutputBytes -Sum).Sum) } else { 0 }
 $reduction = if ($srcBytes -gt 0) { [math]::Round((1 - $outBytes / $srcBytes) * 100, 2) } else { 0 }
 $summary = [ordered]@{
     schemaVersion = 1
@@ -921,7 +931,11 @@ $summary | ConvertTo-Json | Set-Content -LiteralPath $summaryPath -Encoding utf8
 Write-Event -Event 'batch-summary' -File '' -Extra @{ completed = $completed; skipped = $skipped; failed = $failed }
 
 $byStatus = @{}
-foreach ($r in $rows) { $byStatus[$r.Status] = 1 + ($byStatus[$r.Status] ?? 0) }
+foreach ($r in $rows) {
+    $seen = $byStatus[$r.Status]
+    if ($null -eq $seen) { $seen = 0 }
+    $byStatus[$r.Status] = 1 + $seen
+}
 Write-Host ""
 Write-Host ("音频批次完成$(if ($WhatIf) { '（计划模式）' } else { '' })：共 {0} 个候选，报表 {1}" -f $rows.Count, $reportPath)
 foreach ($kv in $byStatus.GetEnumerator() | Sort-Object Name) {

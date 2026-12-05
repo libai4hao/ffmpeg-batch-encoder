@@ -657,6 +657,22 @@ function Get-QueueFileResults {
     })
 }
 
+function Write-ImageFileDone([object]$Row, [int]$Index, [int]$Total) {
+    # V3.27.0：逐文件结局。worker 模式下不传队列四参数，只有父进程会走到这里。
+    if (-not $script:QueueActive) { return }
+    if ([string]$Row.Reason -eq "队列请求取消") { return }
+    $hasOutput = $Row.Status -in @("SUCCESS", "SKIPPED_EXISTS")
+    Write-QueueProgress "file-done" 100 @{
+        source          = [string]$Row.Source
+        index           = [int]$Index
+        total           = [int]$Total
+        status          = [string]$Row.Status
+        skipReason      = [string]$Row.Reason
+        output          = if ($hasOutput) { [string]$Row.Dest } else { "" }
+        validationLevel = [string]$Row.ValidationLevel
+    }
+}
+
 function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = "", [string]$ManifestPath = "", [string]$ValidationLevel = "", [object[]]$Files = $null) {
     if (-not ($script:QueueActive -and -not [string]::IsNullOrWhiteSpace($QueueResultPath))) { return }
     $record = [ordered]@{
@@ -2373,6 +2389,7 @@ if (-not $script:MutexAcquired) {
                 break
             }
             Write-QueueProgress "probe" ((($index - 1) / [math]::Max(1, $work.Count)) * 100.0) @{ encoder = "libvips" }
+            Write-QueueProgress "file-start" 0 @{ source = $entry.Item.File.FullName; index = $index; total = $work.Count }
         }
         if (-not [string]::IsNullOrEmpty($entry.Status)) {
             $row = New-Row $entry.Item $entry.Status $entry.Reason
@@ -2384,6 +2401,7 @@ if (-not $script:MutexAcquired) {
             }
             $row.CompletedAt = (Get-Date).ToString("o")
             $script:Rows.Add($row)
+            Write-ImageFileDone $row $index $work.Count
             Add-CsvRow $row
             Write-Log ("跳过 [{0}/{1}] {2}：{3}" -f $index, $work.Count, $entry.Item.RelativePath, $entry.Reason) "WARN" "file-skipped" @{ source = $entry.Item.File.FullName; status = $entry.Status }
             continue
@@ -2392,6 +2410,7 @@ if (-not $script:MutexAcquired) {
         $row = Invoke-OneImage $entry $index $work.Count
         $row.CompletedAt = (Get-Date).ToString("o")
         $script:Rows.Add($row)
+        Write-ImageFileDone $row $index $work.Count
         Add-CsvRow $row
     }
 } else {

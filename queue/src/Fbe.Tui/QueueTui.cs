@@ -859,6 +859,7 @@ public static class QueueTui
         SegmentState.Pending => "…",
         SegmentState.Running => "▶",
         SegmentState.Completed => "✓",
+        SegmentState.Skipped => "↷",
         SegmentState.Failed => "✗",
         SegmentState.Cancelled => "■",
         SegmentState.Interrupted => "!",
@@ -901,6 +902,7 @@ public static class QueueTui
                 return $"[{icon}] {name}  {segment.Percent:0.0}% {segment.Stage}".TrimEnd();
 
             case SegmentState.Completed when segment.IsSkipped:
+            case SegmentState.Skipped:
                 return $"[{icon}] {name}  跳过 {Shorten(segment.SkipReason, 48)}".TrimEnd();
 
             case SegmentState.Completed:

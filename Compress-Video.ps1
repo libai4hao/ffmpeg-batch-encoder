@@ -3784,7 +3784,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $rateControl = if ($isAmfRateControl) { if ($AmfRateControl -eq "qvbr") { "QVBR" } else { "CQP" } } else { "CRF" }
         $qpI = if ($isAmfRateControl -and $AmfRateControl -ne "qvbr") { $AmfQpI } else { "" }
         $qpP = if ($isAmfRateControl -and $AmfRateControl -ne "qvbr") { $AmfQpP } else { "" }
-        $script:Rows.Add([pscustomobject]@{
+        $row = [pscustomobject]@{
             CompletedAt = (Get-Date).ToString("o")
             Source = $File.FullName
             Output = if ($status -in @("SUCCESS","SKIPPED_EXISTS")) { $dest } else { "" }
@@ -3814,7 +3814,18 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             ThumbnailMode = [string]$thumbMode
             ThumbnailSource = [string]$thumbSource
             ThumbnailBytes = if ($null -ne $thumbBytes) { [long]$thumbBytes } else { 0 }
-        })
+        }
+        $script:Rows.Add($row)
+        # V3.27.0：逐文件结局事件。分块组里先完成的文件不必等整组结束；组中途崩溃时，
+        # 队列按这条事件保留它的真实状态，而不是把整组都改判中断。
+        if ($script:QueueActive -and $status -ne "ABORTED") {
+            Write-QueueProgress -Stage "file-done" -Percent 100 -Extra @{
+                source = $File.FullName; index = $Index; total = $Total
+                status = $status; skipReason = $skipReason
+                output = $(if ($status -in @("SUCCESS","SKIPPED_EXISTS")) { $dest } else { "" })
+                validationLevel = $validationLevel
+            }
+        }
         Save-Report
         if ($status -eq "ABORTED") {
             Write-Log "文件处理被中断（未提交输出）：$($File.FullName)" "WARN" "file-aborted" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; reason="interrupted" }
@@ -3887,6 +3898,7 @@ try {
             break
         }
         if (-not $NoProgress) { Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status ("准备文件 {0}/{1}：{2}" -f ($i+1),$files.Count,$file.Name) -PercentComplete (($i / [double]$files.Count) * 100) }
+        if ($script:QueueActive) { Write-QueueProgress -Stage "file-start" -Percent 0 -Extra @{ source = $file.FullName; index = ($i + 1); total = $files.Count } }
         Invoke-One -File $file -Index ($i+1) -Total $files.Count
         $done = $i + 1
         if (-not $NoProgress) {

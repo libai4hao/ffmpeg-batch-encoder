@@ -500,6 +500,7 @@ public sealed class QueueService : IDisposable
         {
             RejectAll(accepted, scan, RejectReason.OutputRootLocked,
                 "与本批已有文件不在同一个盘根下，无法共用输出镜像根；请先完成本批，或改用 source 输出模式");
+            accepted.Clear();   // 只从 scan.Candidates 移除不够：调用方按 accepted.Count 判断整次拒绝
             return "新加入的文件与本批不在同一个盘根下，已全部拒绝。";
         }
 
@@ -1118,10 +1119,11 @@ public sealed class QueueService : IDisposable
         }
     }
 
-    private static void ApplyGroupOutcomeLocked(RunGroup group, EngineOutcome outcome)
+    internal static void ApplyGroupOutcomeLocked(RunGroup group, EngineOutcome outcome)
     {
         // 引擎没给逐文件结果（V3.24 之前的引擎）且只有一个段：退回批次级判定，行为与旧版一致。
-        if (outcome.Files.Count == 0 && group.Segments.Count == 1)
+        // 但若这一段已经被 file-done 落了终态，就继续走下面的逐段逻辑，别让批次级判定把它覆盖掉。
+        if (outcome.Files.Count == 0 && group.Segments.Count == 1 && !group.Segments[0].State.IsTerminal())
         {
             ApplyOutcomeLocked(group.Segments[0], outcome);
             return;
@@ -1142,7 +1144,7 @@ public sealed class QueueService : IDisposable
 
         foreach (var segment in group.Segments)
         {
-            segment.FinishedUtc = DateTime.UtcNow;
+            segment.FinishedUtc ??= DateTime.UtcNow;
             segment.ExitCode = outcome.ExitCode;
             segment.EngineStatus = outcome.Status;
             segment.RunId = outcome.RunId;
@@ -1154,6 +1156,10 @@ public sealed class QueueService : IDisposable
                 var key = SafeFullPath(input);
                 if (key is not null && byPath.TryGetValue(key, out var hit)) { file = hit; break; }
             }
+
+            // 引擎在运行中已经用 file-done 给出结局的段（V3.27.0）：result.json 缺失时
+            // 不能再按"没跑过"改判 Failed/Interrupted。已经完成/失败的文件是真结局。
+            var earlyDone = segment.State.IsTerminal() && segment.State != SegmentState.Cancelled;
 
             var note = new StringBuilder();
             if (outcome.Abandoned) note.Append("强杀后进程仍未退出，已放弃等待（可能有残留进程与临时文件）；");
@@ -1179,6 +1185,10 @@ public sealed class QueueService : IDisposable
                 segment.Message = (detail.ToString() + note).TrimEnd('；');
                 segment.State = ClassifyFileStatus(file.Status);
             }
+            else if (earlyDone)
+            {
+                segment.Message = ("逐文件事件已给出结局，保留该状态；" + note).TrimEnd('；');
+            }
             else if (outcome.Abandoned)
             {
                 // 强杀没生效：不能记 Cancelled（会让人以为"已按要求停掉"），也不能记 Failed（引擎没说失败）。
@@ -1199,14 +1209,14 @@ public sealed class QueueService : IDisposable
     }
 
     /// <summary>把引擎的逐文件状态映射成段状态。口径与引擎自己的统计一致：
-    /// SUCCESS/COMPLETED/PLANNED 与普通 SKIPPED_* 视为完成；FAILED 与四种"需人工处理"的
-    /// SKIPPED_*（INVALID/STALE/UNTRACKED_EXISTING、LOCKED）视为失败。</summary>
+    /// SUCCESS/COMPLETED/PLANNED 视为完成；普通 SKIPPED_* 视为 Skipped；
+    /// FAILED 与四种"需人工处理"的 SKIPPED_*（INVALID/STALE/UNTRACKED_EXISTING、LOCKED）视为失败。</summary>
     internal static SegmentState ClassifyFileStatus(string status)
     {
         var s = (status ?? "").Trim().ToUpperInvariant();
         if (s is "SUCCESS" or "COMPLETED" or "PLANNED") return SegmentState.Completed;
         if (s is "SKIPPED_INVALID_EXISTING" or "SKIPPED_STALE_EXISTING" or "SKIPPED_UNTRACKED_EXISTING" or "SKIPPED_LOCKED") return SegmentState.Failed;
-        if (s.StartsWith("SKIPPED")) return SegmentState.Completed;
+        if (s.StartsWith("SKIPPED")) return SegmentState.Skipped;
         return SegmentState.Failed;
     }
 
@@ -1236,7 +1246,7 @@ public sealed class QueueService : IDisposable
     {
         foreach (var segment in group.Segments)
         {
-            if (segment.State != SegmentState.Completed) continue;
+            if (segment.State is not (SegmentState.Completed or SegmentState.Skipped)) continue;
             if (segment.SourceBytes is null or <= 0 && segment.Inputs.Count == 1)
             {
                 segment.SourceBytes = TryFileLength(segment.Inputs[0]);
@@ -1295,17 +1305,17 @@ public sealed class QueueService : IDisposable
     }
 
     /// <summary>
-    /// 保存快照但不让异常拖死工作线程（V3.26.1）：杀软/索引服务占着 queue-v1.json 时，
-    /// File.Replace 会抛 IOException；worker 任务没有观察者，异常会静默死掉、界面还在但什么都不跑。
+    /// 快照落盘重试：只对 IO/权限这类瞬时错误退避重试，4 次仍失败就回报一次，
+    /// 主流程继续（内存状态还在，下次变更会再试）。抽成纯函数便于故障注入自检。
     /// </summary>
-    private void SaveSnapshotSafe(string context)
+    internal static bool TrySaveWithRetry(Action save, Action<Exception> onFinalFailure)
     {
         for (var attempt = 1; attempt <= 4; attempt++)
         {
             try
             {
-                _store.Save(_snapshot);
-                return;
+                save();
+                return true;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -1314,11 +1324,20 @@ public sealed class QueueService : IDisposable
                     Thread.Sleep(50 * attempt);
                     continue;
                 }
-                try { _store.AppendEvent("snapshot-save-failed", new { context, error = ex.Message }); } catch { /* 事件写失败不影响主流程 */ }
-                Raise($"队列状态保存失败（{context}）：{ex.Message}；将继续尝试，下次状态变化时重试。");
-                return;
+                onFinalFailure(ex);
+                return false;
             }
         }
+        return false;
+    }
+
+    private void SaveSnapshotSafe(string context)
+    {
+        TrySaveWithRetry(() => _store.Save(_snapshot), ex =>
+        {
+            try { _store.AppendEvent("snapshot-save-failed", new { context, error = ex.Message }); } catch { /* 事件写失败不影响主流程 */ }
+            Raise($"队列状态保存失败（{context}）：{ex.Message}；将继续尝试，下次状态变化时重试。");
+        });
     }
 
     private void RecomputeLocked()

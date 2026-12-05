@@ -1,5 +1,23 @@
 # Changelog
 
+## V3.27.0 — 逐文件结局、Skipped 状态、跨卷 Add 修复（2026-12-06）
+
+第八批：把分块组从"整组一个结局"推进到逐文件结局，并清掉 P2 的几处边界。
+
+- **逐文件事件**：三个引擎在每文件开始/结束时写 `file-start` / `file-done`（`source/index/total/status/skipReason/output/validationLevel`）。
+  `EngineRunner.ApplyProgressLine` 在 `file-done` 时立即落段状态；`ApplyGroupOutcomeLocked` 对已经是终态的段不再改判——
+  同组后一个文件崩了，前一个已完成的文件不会跟着变成 Failed/Interrupted。进程级崩溃时当前/未跑文件仍会失败，这是已知限制。
+- **`SegmentState.Skipped`**：普通 `SKIPPED_*`（不含 `INVALID/STALE/UNTRACKED_EXISTING`、`LOCKED`）成为独立终态，
+  列表用 `↷`，汇总单独计"跳过"；旧快照只有 `Completed + FileStatus` 时仍由 `IsSkipped` 识别，不需要迁移。
+- **跨卷 Add 修复**：`ApplyMirrorRootLocked` 拒绝候选时只清了 `scan.Candidates`，本地 `accepted` 仍非空，调用方于是照样追加了一段。
+  现在 `accepted.Clear()`，整次追加真正变成 no-op；新增服务级自检（本批已有 E 盘段 + 新加 C 盘文件）。
+- **进度截断保护**：progress 文件变短（轮转/截断）时 `ReadProgress` 归零 offset 并丢弃半行，不再卡在旧长度之后。
+- **快照重试故障注入**：`SaveSnapshotSafe` 的 4 次退避重试抽成 `TrySaveWithRetry`；自检注入 IO 异常，验证第 3 次成功、连续 4 次只回报一次且不抛出。
+- **引擎路径逻辑自动测试**：新增 `Test-Engine-PathLogic.ps1`，用 AST 从三个引擎里取出真实的 `Get-CommonAncestorDir`，
+  各跑 8 个用例（同目录、兄弟目录、卷根、跨卷、同/不同 UNC 共享、单文件、大小写），不执行引擎主体；pwsh 7 与 5.1 均通过。
+- **5.1 解析**：移除 `Compress-Audio.ps1` 里剩余的 `??`，5.1 至少能解析；引擎仍按 README 要求用 pwsh 7 运行。
+- **回归**：`selftest` 110/110、`selftest --engines` 131/131、`Test-Docs-Consistency` 27/27、`Test-Engine-PathLogic` 3×8。
+
 ## V3.26.2 — 图片逐文件结果、一图一段（2026-12-06）
 
 第七批：把图片从"整批一个状态"改成逐文件可见，并修掉由此暴露的图片进度字节串段。

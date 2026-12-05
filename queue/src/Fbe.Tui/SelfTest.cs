@@ -151,10 +151,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 106;
+    public const int CoreCheckCount = 110;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 127;
+    public const int EngineCheckCount = 131;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1304,8 +1304,31 @@ public static class SelfTest
             !string.Equals(MediaKinds.VolumeKey(@"D:\a\x.mp4"), MediaKinds.VolumeKey(@"E:\c\z.mp4"), StringComparison.OrdinalIgnoreCase),
             $"{MediaKinds.VolumeKey(@"D:\a\x.mp4")} / {MediaKinds.VolumeKey(@"E:\c\z.mp4")}");
 
+        // V3.27.0：服务级 Add——本批已有 E 盘段时，外部镜像根扩不到 C 盘，新文件必须整次拒绝。
+        var crossState = Path.Combine(work, "crossvol-state");
+        var crossStore = new QueueStore(crossState);
+        crossStore.Save(new QueueSnapshot
+        {
+            LockedMediaKind = MediaKind.Video,
+            CurrentBatch = new Batch
+            {
+                MediaKind = MediaKind.Video,
+                Settings = new BatchSettings { OutputMode = "external", OutputRoot = outDir },
+                Segments = { new Segment { Kind = MediaKind.Video, Inputs = { @"E:\seed\seed.mp4" } } }
+            }
+        });
+        WriteDummy(dDir, "crossvol.mp4");
+        using var crossService = new QueueService(crossStore, repoRoot, logs);
+        var crossAdded = crossService.Add(new[] { Path.Combine(dDir, "crossvol.mp4") });
+        Add("跨卷 Add", "已有 E 盘段时外部镜像根无法扩到 C 盘，新文件整次拒绝且批次不变",
+            crossAdded.AcceptedCount == 0
+            && crossAdded.Import.Rejected.Any(r => r.Reason == RejectReason.OutputRootLocked)
+            && crossService.CurrentBatch?.Segments.Count == 1,
+            $"接受={crossAdded.AcceptedCount} 拒绝={crossAdded.Import.Rejected.Count} 段={crossService.CurrentBatch?.Segments.Count}");
+
         var skipCases = new[]
         {
+            (Segment: new Segment { State = SegmentState.Skipped }, Expected: true, Name: "独立 Skipped 状态"),
             (Segment: new Segment { State = SegmentState.Completed, FileStatus = "SKIPPED_NOT_SMALLER" }, Expected: true, Name: "逐文件 status=SKIPPED_*"),
             (Segment: new Segment { State = SegmentState.Completed, SkipReason = "GAIN_BELOW_THRESHOLD: source=1 output=2" }, Expected: false, Name: "视频收益不足的 reason 不是 SKIPPED 前缀"),
             (Segment: new Segment { State = SegmentState.Completed, FileStatus = "COMPLETED", SkipReason = "GAIN_BELOW_THRESHOLD" }, Expected: false, Name: "有 status 时不被旧 reason 带偏"),
@@ -1318,7 +1341,7 @@ public static class SelfTest
         var statusCases = new[]
         {
             (Status: "SUCCESS", Expected: SegmentState.Completed),
-            (Status: "SKIPPED_NOT_SMALLER", Expected: SegmentState.Completed),
+            (Status: "SKIPPED_NOT_SMALLER", Expected: SegmentState.Skipped),
             (Status: "SKIPPED_LOCKED", Expected: SegmentState.Failed),
             (Status: "FAILED", Expected: SegmentState.Failed)
         };
@@ -1336,6 +1359,83 @@ public static class SelfTest
             string.IsNullOrEmpty(progressA.Stage) && progressA.Percent == 0
             && progressB.Stage == "encode" && Math.Abs(progressB.Percent - 50) < 0.01,
             $"A={progressA.Stage}/{progressA.Percent} B={progressB.Stage}/{progressB.Percent}");
+
+        // V3.27.0：分块组里先完成的文件不能被“整组失败/取消”改判。
+        var earlyA = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\p\x.mp4" } };
+        var earlyB = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\p\y.mp4" } };
+        var earlyGroup = new RunGroup { Segments = new[] { earlyA, earlyB } };
+        EngineRunner.ApplyProgressLine(
+            "{\"stage\":\"file-done\",\"percent\":100,\"source\":\"D:\\\\p\\\\x.mp4\",\"index\":1,\"total\":2,\"status\":\"COMPLETED\"}",
+            earlyGroup);
+        QueueService.ApplyGroupOutcomeLocked(earlyGroup, new EngineOutcome
+        {
+            ExitCode = 1,
+            Status = "failed",
+            ResultMissing = true,
+            Killed = true
+        });
+        var singleEarly = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\p\solo.mp4" } };
+        var singleGroup = new RunGroup { Segments = new[] { singleEarly } };
+        EngineRunner.ApplyProgressLine(
+            "{\"stage\":\"file-done\",\"percent\":100,\"source\":\"D:\\\\p\\\\solo.mp4\",\"index\":1,\"total\":1,\"status\":\"COMPLETED\"}",
+            singleGroup);
+        QueueService.ApplyGroupOutcomeLocked(singleGroup, new EngineOutcome
+        {
+            ExitCode = 1,
+            Status = "failed",
+            ResultMissing = true,
+            Killed = true
+        });
+        Add("逐文件结局", "file-done 已完成的段在整组被杀/无 result 时保持完成，单段早返回也不例外",
+            earlyA.State == SegmentState.Completed && earlyB.State == SegmentState.Cancelled
+            && singleEarly.State == SegmentState.Completed,
+            $"A={earlyA.State}/{earlyA.FileStatus} B={earlyB.State}/{earlyB.FileStatus} solo={singleEarly.State}");
+
+        // V3.27.0：progress 文件被截断/轮转后必须从头重读，不能卡在旧 offset 之后。
+        var truncPath = Path.Combine(Path.GetTempPath(), $"fbe-progress-{Guid.NewGuid():N}.jsonl");
+        var truncSegment = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\p\z.mp4" } };
+        double truncPercent = -1;
+        long truncEnd = -1;
+        long truncLength = -1;
+        try
+        {
+            File.WriteAllText(truncPath, "{\"stage\":\"probe\",\"percent\":11}\n{\"stage\":\"encode\",\"percent\":33}\n");
+            var truncRemainder = new List<byte>();
+            var firstEnd = EngineRunner.ReadProgress(truncPath, 0, truncRemainder,
+                new RunGroup { Segments = new[] { truncSegment } }, s => truncPercent = s.Percent);
+            File.WriteAllText(truncPath, "{\"stage\":\"encode\",\"percent\":22}\n");
+            truncLength = new FileInfo(truncPath).Length;
+            truncEnd = EngineRunner.ReadProgress(truncPath, firstEnd, truncRemainder,
+                new RunGroup { Segments = new[] { truncSegment } }, s => truncPercent = s.Percent);
+        }
+        finally
+        {
+            if (File.Exists(truncPath)) File.Delete(truncPath);
+        }
+        Add("进度截断", "progress 变短（轮转/截断）后 offset 归零重读，最终百分比来自新文件",
+            Math.Abs(truncPercent - 22) < 0.01 && truncEnd == truncLength,
+            $"percent={truncPercent} end={truncEnd}/{truncLength}");
+
+        // V3.27.0：快照保存的瞬时错误重试与最终失败回报（故障注入）。
+        var saveCalls = 0;
+        var saveFinalFailures = 0;
+        var saveRecovered = QueueService.TrySaveWithRetry(() =>
+        {
+            saveCalls++;
+            if (saveCalls < 3) throw new IOException("injected");
+        }, _ => saveFinalFailures++);
+        var alwaysCalls = 0;
+        var alwaysFinalFailures = 0;
+        var saveGaveUp = !QueueService.TrySaveWithRetry(() =>
+        {
+            alwaysCalls++;
+            throw new IOException("always");
+        }, _ => alwaysFinalFailures++);
+        Add("快照重试", "IO 失败第 3 次成功；连续 4 次失败只回报一次且不抛出",
+            saveRecovered && saveCalls == 3 && saveFinalFailures == 0
+            && saveGaveUp && alwaysCalls == 4 && alwaysFinalFailures == 1,
+            $"recovered={saveRecovered} calls={saveCalls}/{saveFinalFailures} "
+            + $"gaveUp={saveGaveUp} always={alwaysCalls}/{alwaysFinalFailures}");
 
         var retryStore = new QueueStore(Path.Combine(state, "vol-retry"));
         using var retryService = new QueueService(retryStore, repoRoot, logs);
@@ -1595,14 +1695,16 @@ public static class SelfTest
         }
 
         var finalBatch = service.CurrentBatch;
+        // 段先变终态、worker 随后才 Recompute 释放类型锁；这里给锁一个很短的收尾窗口，避免读早一拍。
+        for (var i = 0; i < 30 && service.LockedMediaKind != MediaKind.None; i++) Thread.Sleep(100);
         Add("引擎 E2", "运行中追加同类型（当前 FFmpeg 不重启）",
             appended, appended ? "追加成功" : "未观察到运行中追加");
         Add("引擎 E3", "运行中加其它类型被拒绝",
             rejectedOther, rejectedOther ? "图片被拒绝" : "未观察到拒绝");
-        Add("引擎 E1", "音频批次全部完成且类型锁释放",
-            finalBatch is not null && finalBatch.Segments.All(s => s.State == SegmentState.Completed)
+        Add("引擎 E1", "音频批次全部结束（完成或跳过）且类型锁释放",
+            finalBatch is not null && finalBatch.Segments.All(s => s.State is SegmentState.Completed or SegmentState.Skipped)
             && service.LockedMediaKind == MediaKind.None,
-            $"完成 {finalBatch?.CountOf(SegmentState.Completed)} / 共 {finalBatch?.Segments.Count}，锁={service.LockedMediaKind}");
+            $"完成 {finalBatch?.CountOf(SegmentState.Completed)} + 跳过 {finalBatch?.CountOf(SegmentState.Skipped)} / 共 {finalBatch?.Segments.Count}，锁={service.LockedMediaKind}");
 
         var audioAfter = SnapshotHashes(audioDir);
         var audioChanged = audioBefore.Keys.Where(k => audioAfter.GetValueOrDefault(k) != audioBefore[k]).ToList();
@@ -1678,8 +1780,8 @@ public static class SelfTest
         service.Start();
         WaitForIdle(service, TimeSpan.FromMinutes(4));
         var imageBatch = service.CurrentBatch;
-        var imageDone = imageBatch?.Segments.All(s => s.State == SegmentState.Completed) ?? false;
-        Add("引擎 E6", "图片批次完成（libvips）",
+        var imageDone = imageBatch?.Segments.All(s => s.State is SegmentState.Completed or SegmentState.Skipped) ?? false;
+        Add("引擎 E6", "图片批次正常结束（成功或跳过，libvips）",
             imageAdd.AcceptedCount == 1 && imageDone,
             $"状态：{string.Join(",", imageBatch?.Segments.Select(s => $"{s.State}/exit={s.ExitCode}") ?? Array.Empty<string>())}");
 
