@@ -198,6 +198,77 @@ foreach ($spec in $countedTests) {
     Assert-That ($issues.Count -eq 0) ("计数 / {0}" -f $name) ("TEST-COUNT=$declared 静态=$staticCount 文档=" + (($docFound | Sort-Object -Unique) -join "/") + "；" + ($issues -join "；"))
 }
 
+# ----------------------------------------------
+# 8. 队列：SelfTest 项数的单一事实源 ↔ queue/README ↔ CODE-MAP；queue/ 源码要有地图
+# ----------------------------------------------
+# queue/ 是 C#，既不进 §6 参数表也不进 Test-*.ps1 清单，所以单独建两条契约：
+# (a) 自检项数的唯一出处是 SelfTest.cs 的 CoreCheckCount / EngineCheckCount，
+#     queue/README 与 CODE-MAP §11 用 `<!-- queue-selftest: core=N engines=M -->` 标记引用它，
+#     正文里的"N 项"也必须同值（数字写死不报错，写错了才报）；
+# (b) queue/src 下每个 .cs 都必须出现在 CODE-MAP 里，新增文件不许偷偷脱离地图。
+$queueReadmePath = Join-Path $repo "queue\README.md"
+$selfTestPath = Join-Path $repo "queue\src\Fbe.Tui\SelfTest.cs"
+$queueSrcDir = Join-Path $repo "queue\src"
+$queueFilesPresent = (Test-Path -LiteralPath $queueReadmePath -PathType Leaf) -and
+                     (Test-Path -LiteralPath $selfTestPath -PathType Leaf) -and
+                     (Test-Path -LiteralPath $queueSrcDir -PathType Container)
+
+if (-not $queueFilesPresent) {
+    Assert-That $false "队列 / 关键文件存在" "缺 queue/README.md、queue/src 或 SelfTest.cs"
+} else {
+    $selfTestText = Get-Content -LiteralPath $selfTestPath -Raw
+    $queueReadme = Get-Content -LiteralPath $queueReadmePath -Raw
+    $coreMatch = [regex]::Match($selfTestText, 'public\s+const\s+int\s+CoreCheckCount\s*=\s*(\d+)')
+    $engineMatch = [regex]::Match($selfTestText, 'public\s+const\s+int\s+EngineCheckCount\s*=\s*(\d+)')
+    $coreDeclared = if ($coreMatch.Success) { [int]$coreMatch.Groups[1].Value } else { -1 }
+    $engineDeclared = if ($engineMatch.Success) { [int]$engineMatch.Groups[1].Value } else { -1 }
+
+    $issues = @()
+    if ($coreDeclared -lt 0 -or $engineDeclared -lt 0) { $issues += "SelfTest.cs 缺 CoreCheckCount / EngineCheckCount 声明" }
+
+    foreach ($docPair in @(@{ Label = "queue/README"; Body = $queueReadme }, @{ Label = "CODE-MAP"; Body = $map })) {
+        $markers = @([regex]::Matches($docPair["Body"], 'queue-selftest:\s*core=(\d+)\s+engines=(\d+)'))
+        if ($markers.Count -ne 1) {
+            $issues += "$($docPair["Label"]) 的 queue-selftest 标记 $($markers.Count) 个（应为 1）"
+            continue
+        }
+        $mc = [int]$markers[0].Groups[1].Value
+        $me = [int]$markers[0].Groups[2].Value
+        if ($coreDeclared -ge 0 -and ($mc -ne $coreDeclared -or $me -ne $engineDeclared)) {
+            $issues += "$($docPair["Label"]) 标记 core=$mc engines=$me，代码声明 $coreDeclared/$engineDeclared"
+        }
+    }
+
+    # 正文数字：queue/README 的两处写法都必须落在声明值上
+    if ($coreDeclared -ge 0) {
+        $prosePatterns = @(
+            '核心逻辑\s*(\d+)\s*项',
+            '（(\d+)\s*项核心）',
+            '共\s*(\d+)\s*项'
+        )
+        foreach ($pattern in $prosePatterns) {
+            foreach ($m in [regex]::Matches($queueReadme, $pattern)) {
+                $value = [int]$m.Groups[1].Value
+                if ($value -ne $coreDeclared -and $value -ne $engineDeclared) {
+                    $issues += "queue/README 正文写 $value 项（模式 $pattern），与声明 $coreDeclared/$engineDeclared 都不符"
+                }
+            }
+        }
+    }
+
+    Assert-That ($issues.Count -eq 0) "队列 / 自检项数与 SelfTest 声明一致（README + CODE-MAP）" (
+        "声明 core=$coreDeclared engines=$engineDeclared；" + ($issues -join "；"))
+
+    $csFiles = @(Get-ChildItem -LiteralPath $queueSrcDir -Recurse -Filter "*.cs" -File |
+        Where-Object { $_.FullName -notmatch '\\(obj|bin)\\' } | ForEach-Object { $_.Name } | Sort-Object -Unique)
+    $missingInMap = @($csFiles | Where-Object { $map -notmatch [regex]::Escape($_) })
+    Assert-That ($csFiles.Count -gt 5 -and $missingInMap.Count -eq 0) "队列 / queue/ 的 C# 源码都在 CODE-MAP" (
+        "源码 $($csFiles.Count) 个；未收录：" + ($missingInMap -join ", "))
+
+    Assert-That ($readme -match [regex]::Escape('queue/README.md')) "队列 / 根 README 指向 queue/README.md" (
+        "README 没有 queue/README.md 的入口，用户找不到队列前端文档")
+}
+
 $total = $passed + $failures.Count
 if ($failures.Count -gt 0) {
     Write-Host ""

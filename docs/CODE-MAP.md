@@ -241,7 +241,7 @@ V3.20.0 现状：默认仍是 AMF 硬件编码 + CPU 解码/`scale`/`bwdif`；`-
 | `Test-Hdr-And-Hardware.ps1`（V3.19.0） | HDR10 直通与硬解参数：分数→整数换算（色度 1/50000、亮度 1/10000）、master-display/max-cll 拼装与字段缺失、`New-FfmpegArgs` 的 `-hwaccel` 必须在 `-i` 之前、AMF 零拷贝 `-pix_fmt d3d11`、`vpp_amf` 路径不写 `-pix_fmt`、x265 不加 `-hwaccel_output_format`；再用真实 x265 样片端到端验证输出 VUI 与 mastering/CLL SEI 逐值还原，31 项断言 | 改 HDR 分类、SEI 解析或硬解参数装配 |
 | `Test-Encoder-Fallback.ps1`（V3.17.1） | `Get-EncoderFallbackVerdict` 七类 stderr 的 Allowed/Class、IO 与 amf 特征同时出现时以 IO 为准、22 项断言、不调 FFmpeg | 改 AMF 回退条件 |
 | `Test-Estimate-Sampling.ps1`（V3.18.0 / V3.20.0） | `Get-MedianValue`（奇数/偶数/空/含 0 与负数/单点异常）、`Get-EstimateSampleOffsets`（1/2/3/4/5 点的百分比与偏移、窗口不越界、15% 媒体预算与可调收紧、退化输入）与 `Test-EstimateSampleCostBudget`（快编码器短片收手、长片继续、慢编码器采满、速度未知不阻塞）、42 项断言、不调 FFmpeg | 改采样点位置、媒体预算、启动开销校正或成本闸门 |
-| `Test-Docs-Consistency.ps1`（V3.18.2） | 文档与代码一致性契约：BOM 覆盖、§6 参数表双向、§5 状态表双向、测试清单三处对齐、版本号三处一致、事件名 kebab-case、测试脚本 `# TEST-COUNT` 与 README/CODE-MAP 的"N 项"一致（Test-Media-Contract 因断言在分支/循环里，只比文档与标记、不比静态行数），22 项断言、不调 FFmpeg/libvips | 加参数、加状态、加测试、改版本号、改 Write-Log 事件名或改断言行数之后 |
+| `Test-Docs-Consistency.ps1`（V3.18.2） | 文档与代码一致性契约：BOM 覆盖、§6 参数表双向、§5 状态表双向、测试清单三处对齐、版本号三处一致、事件名 kebab-case、测试脚本 `# TEST-COUNT` 与 README/CODE-MAP 的"N 项"一致（Test-Media-Contract 因断言在分支/循环里，只比文档与标记、不比静态行数），并校验 queue/ 的自检项数标记与源码清单，25 项断言、不调 FFmpeg/libvips | 加参数、加状态、加测试、改版本号、改 Write-Log 事件名或改断言行数之后 |
 | `Test-Video-MinGain.ps1`（V3.16.1） | 视频侧收益门槛：关闭时变大仍发布并写 `output-larger-than-source`；门槛 3 时 `SKIPPED_NOT_SMALLER`、0 产物、0 清单、临时文件已清、`file-skipped-low-gain` 带 `gainPercent`/`minGainPercent`、summary `lowGainSkipCount=1`、退出码 0；真省 82% 的源照常发布。20 项断言，用真 FFmpeg，不建桩 | 改门槛判定或发布顺序 |
 | `Test-Thermal-Guard.ps1`（V3.16.2） | 取值规则单测（AST 抽取 `Get-HottestTemperatureField`：两路取最热、只点名一路、字符串数字、缺字段、读 0、空列表）＋真实批次端到端（探针先 95 ℃ 后 45 ℃ → `thermal-pause`/`thermal-resume`、两文件完成、退出码 0；探针不可读 + `-ThermalRequireSensor` → 停机、零行、退出码 1）。17 项断言 | 改 `Get-ThermalReading` / `Wait-ThermalHeadroom` |
 | `Test-Thumbnail.ps1`（V3.24.0） | 封面回归（函数级 AST 抽取 17 个函数 + 双流端到端）：`Get-PrimaryVideoStream(s)` 跳过 `attached_pic`、`Get-CoverStream` 无封面返回 `$null`、长边上限（16:9→640x360 / 9:16→360x640 / 4:3→640x480 / 小源不放大 / 变形像素按显示宽高比 / 偶数边）、取帧位置夹取、`thumbnailParamHash` 源串（`none` 忽略全部、`source` 忽略百分比）、`Export-SourceCover`（PNG 重编成 mjpeg、超限缩放、合规 JPEG 直通不再编码）、`New-ThumbnailImage`（横屏/竖屏）、`Test-ThumbnailImage`（截断图判失败、方图不比对画幅、frame 模式仍比对画幅）、`Export-SourceCover` 的 512 KB 硬上限回退（超限直通图删除后重编、不再三档复制同一张）、旧产物缺封面只汇总一条 WARN，53 项断言（含真跑引擎的双流端到端与偏大封面 60~512 KB 用例）、合成样本自建自清 | 改取流入口、封面几何、规范化、指纹或校验 |
@@ -450,14 +450,27 @@ Phase 2 追加的续跑与记账项：
 | 父进程被强杀 | 运行中杀掉父 pwsh | 6 s 后无残留 worker（子进程每文件前查父 PID，消失即 `exit 1`） |
 | 并发期间第二实例 | 第一批并发运行中，对同一输出根再起一批 | 第二批整批 `SKIPPED_LOCKED`、exit=0（父进程持锁，worker 不参与抢锁） |
 
+## 11. 队列前端（`queue/`，C#，V3.25.0 起）
 
+引擎之外的第二套代码：常驻单类型队列，源码在 `queue/`，使用说明见 `queue/README.md`。
+它是**前端**，只通过三个引擎的队列参数（`-QueueJobId` / `-QueueProgressPath` / `-QueueResultPath` /
+`-CancelFilePath`，V3.25.0 起加 `-InputListPath` / `-MirrorRoot`）驱动引擎，不改引擎的编码行为。
 
+<!-- queue-selftest: core=33 engines=51 -->
 
+| 文件 | 职责 | 改动时的连带面 |
+|---|---|---|
+| `Fbe.Queue.Core/QueueService.cs` | 单类型锁、单 Worker 调度、追加/取消/重试/清理、崩溃对账、保留策略入口 `ApplyRetentionLocked` | 任何状态机改动都要跑 `fbe-queue selftest`（核心 33 项） |
+| `Fbe.Queue.Core/QueueStore.cs` | `queue-v1.json` 原子快照（Replace + `.bak`）、`queue-events.jsonl` 追加与 8 MiB 轮转、`jobs/` 目录 | 改快照结构要兼容旧文件；改后缀要同步 `Retention.JobFileSuffixes` |
+| `Fbe.Queue.Core/Retention.cs` | 保留策略纯函数：`HistoryLimit = 30` 裁剪、jobs 文件删除计划 | 只认四种队列后缀，别扩成"删目录里的东西" |
+| `Fbe.Queue.Core/ImportService.cs` | 路径/目录导入、类型识别、产物排除、稳定判定（整批一次窗口） | 改排除规则要对照 `MediaKinds.IsToolOutput` |
+| `Fbe.Queue.Core/EngineRunner.cs` | 拼引擎命令行、启动 pwsh 子进程、读 progress/result、取消与进程树终止 | 参数拼装是引擎契约的唯一出口，见 §6 |
+| `Fbe.Queue.Core/MediaKinds.cs` | 扩展名分类、工具产物判定、`IsUnder` / `CommonAncestor` 路径工具 | 盘根/UNC 边界都有自检盯着 |
+| `Fbe.Queue.Core/Models.cs` | 快照模型（`QueueSnapshot` / `Batch` / `Segment` / `BatchSettings`）、拒绝原因枚举 | 加字段走 `DefaultIgnoreCondition`，旧快照缺字段要有缺省 |
+| `Fbe.Queue.Core/JobObject.cs` | 进程 Job Object 绑定，父进程消失时带走子进程树 | 改这里会影响"取消后无残留"的断言 |
+| `Fbe.Tui/Program.cs` | 命令行入口（`tui` / `add` / `status` / `selftest` / `help`）、单实例 Mutex + 命名管道 | `add` 的"抢不到实例就退出 2"是单写入者约定，别绕过 |
+| `Fbe.Tui/QueueTui.cs` | Terminal.Gui 界面、功能键、定时刷新（从 `SegmentsSnapshot()` 取数） | 不要在定时器里直接枚举 `CurrentBatch.Segments` |
+| `Fbe.Tui/SelfTest.cs` | 核心 + 真实引擎自检；项数的单一事实源 `CoreCheckCount` / `EngineCheckCount` | 加断言必须同步这两个常量、`queue/README.md` 与本文的 `queue-selftest` 标记 |
 
-
-
-
-
-
-
-
+不变量（改动前先读）：单写入者（TUI 持 Mutex，`add` 只通过管道投递）；快照原子替换，绝不写源目录；
+批次设置在建批时冻结；保留最近 30 个批次、只删队列自己的 jobs 文件；事件流两文件封顶 8 MiB。

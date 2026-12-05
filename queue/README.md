@@ -127,6 +127,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 
 ## 7. 自检覆盖
 
+<!-- queue-selftest: core=33 engines=51 -->
+
 `fbe-queue selftest`（33 项核心）与 `fbe-queue selftest --engines`（共 51 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、分块派发（默认 `ChunkSize=1`、单文件分组仍走 `-InputPath`、多文件分组改用

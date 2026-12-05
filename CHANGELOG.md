@@ -1,5 +1,15 @@
 ﻿# Changelog
 
+## V3.25.3 — 一致性契约扩到队列（2026-12-05）
+
+`Test-Docs-Consistency.ps1` 过去只看 PowerShell 那一半：`queue/`（约 2600 行 C# 加自己的 README）怎么漂都不报警，自检项数也只能靠人工核对。这一版把队列纳入契约，代码行为与引擎行为都没改。
+
+- **自检项数的单一事实源**：`SelfTest.cs` 声明 `CoreCheckCount = 33` / `EngineCheckCount = 51`；运行时若实际执行项数与声明不符，直接返回 2 并提示"加断言后同步更新常量、queue/README 与 CODE-MAP 标记"——忘了同步，自检本身就会失败。
+- **标记对账**：`queue/README.md` 与 `CODE-MAP` §11 各有一条 `<!-- queue-selftest: core=33 engines=51 -->`，`Test-Docs-Consistency.ps1` 拿它跟上面两个常量、以及正文里的"核心逻辑 N 项 / 共 M 项"逐一对齐；正文写死也照样校验数值。
+- **`queue/` 进代码地图**：`CODE-MAP` 新增 §11「队列前端（`queue/`，C#）」——每个源文件一行（职责 + 改动时的连带面）+ 不变量（单写入者、原子快照、批次设置冻结、保留 30 个批次、事件流封顶 8 MiB）。断言会检查 `queue/src` 下每个 `.cs` 都在 `CODE-MAP` 里，新增文件不许脱离地图。
+- **根 README 加入口**：文档清单指向 `queue/README.md`（以前只能靠自己摸到 `queue/`）。
+- **测试**：`Test-Docs-Consistency.ps1` 22 → **25** 项断言（队列项数一致、源码在地图、README 有入口）；故意把 `queue/README.md` 的标记改成 `core=34` 验证过确实会红。`fbe-queue selftest` 33/33 与 `--engines`（51 项）不变。
+
 ## V3.25.2 — 队列保留策略：只留最近 30 个批次（2026-12-05）
 
 补齐 V3.25.0 复核剩下的最后一条 P2-6（jobs / 事件 / 快照没有清理策略）。取舍按用户决定：**保留最近 30 个批次**。

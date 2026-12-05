@@ -102,8 +102,25 @@ public static class SelfTest
         var fail = Results.Count(c => !c.Pass);
         Console.WriteLine();
         Console.WriteLine($"自检结果：PASS {pass} / FAIL {fail}（共 {Results.Count} 项）");
+
+        // 项数的单一事实源（Test-Docs-Consistency 会拿它跟 queue/README 与 CODE-MAP 对账）。
+        // 加/删断言时同步改这两个常量，忘了就会在这里红。
+        var expected = withEngines ? EngineCheckCount : CoreCheckCount;
+        if (Results.Count != expected)
+        {
+            Console.WriteLine($"自检项数与声明不符：实际 {Results.Count} 项，声明 {expected} 项" +
+                              "（改断言后同步更新 SelfTest.CoreCheckCount / EngineCheckCount，以及 queue/README 与 CODE-MAP 的 queue-selftest 标记）");
+            return 2;
+        }
+
         return fail == 0 ? 0 : 1;
     }
+
+    /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
+    public const int CoreCheckCount = 33;
+
+    /// <summary>含真实引擎端到端的项数。</summary>
+    public const int EngineCheckCount = 51;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
