@@ -18,6 +18,8 @@ public static class Program
         string? repoRoot = null;
         string? logDir = null;
         int? chunkSize = null;
+        string? mode = null;
+        string? output = null;
         var rest = new List<string>();
 
         for (var i = 0; i < args.Length; i++)
@@ -35,6 +37,22 @@ public static class Program
                 case "--log-dir":
                     if (i + 1 >= args.Length) return Usage("--log-dir 需要目录参数");
                     logDir = args[++i];
+                    break;
+                case "--mode":
+                    if (i + 1 >= args.Length) return Usage("--mode 需要模式名");
+                    mode = args[++i];
+                    if (Modes.Find(mode) is null) return Usage($"未知模式：{mode}；可选 {Modes.Ids}");
+                    break;
+                case "--output":
+                    if (i + 1 >= args.Length) return Usage("--output 需要目录参数");
+                    try
+                    {
+                        output = Path.GetFullPath(args[++i]);
+                    }
+                    catch (Exception ex)
+                    {
+                        return Usage($"--output 不是有效路径：{ex.Message}");
+                    }
                     break;
                 case "--chunk-size":
                     if (i + 1 >= args.Length) return Usage("--chunk-size 需要整数参数");
@@ -72,7 +90,7 @@ public static class Program
                 return Usage();
 
             case "add":
-                return AddCommand(stateDir, repoRoot, logDir, rest.Skip(1).ToList(), chunkSize);
+                return AddCommand(stateDir, repoRoot, logDir, rest.Skip(1).ToList(), chunkSize, mode, output);
 
             case "status":
                 return StatusCommand(stateDir);
@@ -86,7 +104,7 @@ public static class Program
             }
 
             case "tui":
-                return QueueTui.Run(stateDir, repoRoot, logDir, chunkSize);
+                return QueueTui.Run(stateDir, repoRoot, logDir, chunkSize, mode, output);
 
             default:
                 return Usage($"未知命令：{command}");
@@ -105,16 +123,27 @@ public static class Program
               fbe-queue status                   打印队列快照摘要
               fbe-queue selftest [--engines]     验收自检（--engines 用真实引擎跑端到端）
 
+            模式（预设，--mode 或 TUI 里按 F6 循环）：
+              video          视频 · 实拍（live，收益门槛 5%）
+              video-movie    视频 · 电影（movie）
+              video-mmd      视频 · MMD（mmd）
+              image          图片 · 照片（photo，目标格式 Source）
+              audio          音频 · 归档（archive，收益门槛 2%）
+              模式只决定用哪个引擎和哪套 profile/门槛；输出位置仍由 --output 决定。
+
             选项：
               --state-dir <目录>   队列状态目录（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\queue）
               --log-dir <目录>     队列日志目录（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\logs）
               --repo <目录>        引擎脚本所在仓库根目录（默认自动向上查找）
+              --mode <模式名>      设置模式（写入默认设置，只对之后新建的批次生效；见上）
+              --output <目录>      设置输出根目录（external 模式必需：产物 = 输出根 + 源相对路径）
               --chunk-size <N>     视频/音频一次派发最多合并 N 个文件（默认 1 = 每文件一个进程）；
                                    只对之后新建的批次生效，已入队的批次设置已锁定
 
             TUI 按键（功能键为主，中文输入法会吞掉单字母）：
-              Enter/F2 添加  F5 开始  F7 暂停/继续  F8 取消当前  F9 取消整批  F3 重试  F4 清理  F12 退出
-              （英文输入下 a s p c C r x q 同样可用）
+              Enter/F2 添加  F5 开始  F7 暂停/继续  F8 取消当前  F9 取消整批  F3 重试  F4 清理
+              F6 切换模式  F10 设置输出目录  F12 退出
+              （英文输入下 a s p c C r x m o q 同样可用）
             """);
         return error is null ? 0 : 1;
     }
@@ -144,7 +173,23 @@ public static class Program
         return "FbeQueue-" + hash;
     }
 
-    private static int AddCommand(string stateDir, string repoRoot, string logDir, List<string> paths, int? chunkSize)
+    /// <summary>
+    /// 把命令行覆盖项写进默认设置（模式 / 输出根 / 分块大小）。只在建批时被克隆走，
+    /// 所以对已在跑的批次没有影响——这一点在 usage 和文档里都写明。
+    /// </summary>
+    public static void ApplyOverrides(QueueService service, string? mode, string? output, int? chunkSize)
+    {
+        if (mode is null && output is null && chunkSize is null) return;
+        service.UpdateDefaults(d =>
+        {
+            if (chunkSize is > 0) d.ChunkSize = chunkSize.Value;
+            if (mode is not null && Modes.Find(mode) is { } preset) preset.Apply(d);
+            if (!string.IsNullOrWhiteSpace(output)) d.OutputRoot = Path.GetFullPath(output);
+        });
+    }
+
+    private static int AddCommand(string stateDir, string repoRoot, string logDir, List<string> paths,
+        int? chunkSize, string? mode, string? output)
     {
         var inputs = new List<string>();
         foreach (var p in paths) inputs.AddRange(MediaKinds.SplitInputLine(p));
@@ -154,8 +199,8 @@ public static class Program
             return 2;
         }
 
-        // 已有实例 → 走命名管道，保证单写入者
-        if (TrySendToRunningInstance(stateDir, inputs, out var response))
+        // 已有实例 → 走命名管道，保证单写入者；模式和输出根一起带过去，由持有队列的实例写入默认设置
+        if (TrySendToRunningInstance(stateDir, inputs, mode, output, out var response))
         {
             Console.WriteLine(response);
             return 0;
@@ -192,9 +237,11 @@ public static class Program
         {
             var store = new QueueStore(stateDir);
             using var service = new QueueService(store, repoRoot, logDir);
-            if (chunkSize is > 0) service.UpdateDefaults(d => d.ChunkSize = chunkSize.Value);
+            ApplyOverrides(service, mode, output, chunkSize);
             var outcome = service.Add(inputs);
             Console.WriteLine(outcome.Message);
+            Console.WriteLine($"模式：{Modes.Describe(service.Defaults.Mode)}");
+            Console.WriteLine($"输出根：{(string.IsNullOrWhiteSpace(service.Defaults.OutputRoot) ? "(未设置)" : service.Defaults.OutputRoot)}");
             Console.WriteLine($"队列状态目录：{store.StateDir}");
             return outcome.AcceptedCount > 0 || outcome.Import.Rejected.Count == 0 ? 0 : 1;
         }
@@ -205,7 +252,7 @@ public static class Program
         }
     }
 
-    private static bool TrySendToRunningInstance(string stateDir, List<string> inputs, out string response)
+    private static bool TrySendToRunningInstance(string stateDir, List<string> inputs, string? mode, string? output, out string response)
     {
         response = "";
         var pipeName = PipeNameFor(stateDir);
@@ -213,7 +260,7 @@ public static class Program
         {
             using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut);
             client.Connect(1500);
-            var request = JsonSerializer.Serialize(new { paths = inputs });
+            var request = JsonSerializer.Serialize(new { paths = inputs, mode, output });
             var writer = new StreamWriter(client, new UTF8Encoding(false)) { AutoFlush = true };
             writer.WriteLine(request);
             var reader = new StreamReader(client, Encoding.UTF8);
@@ -247,6 +294,8 @@ public static class Program
 
         Console.WriteLine($"状态目录：{store.StateDir}");
         Console.WriteLine($"类型锁：{(snapshot.LockedMediaKind == MediaKind.None ? "无（Idle）" : MediaKinds.KindLabel(snapshot.LockedMediaKind))}");
+        Console.WriteLine($"模式：{Modes.Describe(snapshot.Defaults.Mode)}");
+        Console.WriteLine($"输出根：{(string.IsNullOrWhiteSpace(snapshot.Defaults.OutputRoot) ? "(未设置，external 模式无法派发)" : snapshot.Defaults.OutputRoot)}");
 
         var batch = snapshot.CurrentBatch;
         if (batch is null)

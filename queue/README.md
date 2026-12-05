@@ -21,10 +21,11 @@ queue/
 ```powershell
 dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe            # 启动 TUI
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe --mode video --output D:\Encoded
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 33 项
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 51 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 38 项
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 56 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -35,7 +36,12 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--state-dir` | 队列状态目录（`queue-v1.json`、`queue-events.jsonl`、`jobs/`） | `%LOCALAPPDATA%\FFmpegBatchEncoder\queue` |
 | `--log-dir` | 队列日志目录（每任务 `queue-<jobId>.log`） | `%LOCALAPPDATA%\FFmpegBatchEncoder\logs` |
 | `--repo` | 引擎脚本所在仓库根目录 | 自动查找 |
+| `--mode` | 模式预设：`video` / `video-movie` / `video-mmd` / `image` / `audio` | 未设置（沿用字段默认） |
+| `--output` | 输出根目录（external 模式必需，产物 = 输出根 + 源相对路径） | 空 |
 | `--chunk-size` | 视频/音频一次派发最多合并 N 个文件（1~500） | 1（每文件一个进程） |
+
+`--mode` / `--output` / `--chunk-size` 都写进**默认设置**，只对之后新建的批次生效；已入队的批次设置在建批时冻结。
+TUI 正在运行时，`add --mode … --output …` 通过命名管道把这两个值交给持有队列的实例写入，仍然是单写入者。
 
 ## 2. 入队方式（拖动 = 粘贴路径）
 
@@ -57,7 +63,9 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | 功能键 | 字母 | 作用 |
 |---|---|---|
 | `Enter` / `F2` | `a` | 添加文件/文件夹（入队） |
-| `F5` | `s` | 开始派发 |
+| `F6` | `m` | 循环切换模式（视频·实拍 → 视频·电影 → 视频·MMD → 图片 → 音频） |
+| `F10` | `o` | 设置输出目录（自动创建，写进默认设置；输错 Esc 取消） |
+| `F5` | `s` | 开始派发（未设输出根时拦下并跳到输出目录输入行） |
 | `F7` | `p` | 暂停 / 继续（只停止派发下一段，当前 FFmpeg 不受影响） |
 | `F8` | `c` | 取消当前段（写取消文件；引擎在阶段边界退出 90，超时 30s 终止进程树） |
 | `F9` | `C` | 取消整批（当前段取消 + 其余 Pending 标记取消，批次结束释放类型锁） |
@@ -69,6 +77,10 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 
 ## 4. 核心规则（与推荐方案一致）
 
+- **R0 模式与输出根**（V3.25.5）：模式只决定引擎与 profile/门槛（`BatchSettings.Mode` + 对应字段），
+  输出位置由 `OutputRoot` 单独决定。选了模式后，其它类型的输入按项拒绝（`RejectReason.ModeMismatch`）并提示切模式，
+  不会触发 R3 的「整批打回」——用户拖一个混合目录进来时，该进队列的照进。
+  未设输出根就入队时，`Add` 的返回消息带明确提示；TUI 在 F5 与首次启动时都会把焦点落到输出目录输入行。
 - **R1 单类型锁**：首次成功添加决定类型并加锁；锁未释放前其它类型在入口直接拒绝，不入队、不建批次。
 - **R2 同类型追加**：追加为批次尾部的新 Pending Segment；当前 Segment 的 FFmpeg 不重启、不注入。
 - **R3 混合输入**：队列为空时混合类型整次拒绝并列出各类数量；已锁定时只接受同类型。
@@ -123,15 +135,19 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 - 图片转 JPEG 时前端自动传 `-AlphaBackground "255 255 255"`（引擎要求，否则启动即报错）。
 - 图片任务由队列强制 `-MaxWorkers 1`。
 - 引擎日志仍在各自输出目录的 `_logs`；队列日志在 `--log-dir`。
-- Terminal.Gui 2.6 的静态 `Application` API 已标记过时（编译有 5 条 CS0618 警告），后续可迁移到 `IApplication`。
+- Terminal.Gui 2.6 的静态 `Application` API 已标记过时（编译有 6 条 CS0618 警告），后续可迁移到 `IApplication`。
+- 自检里「淘汰批次的 jobs 文件删除」这一条：受管沙箱/安全软件可能把 `File.Delete` 变成"返回成功但文件仍在"
+  （重命名、复制正常），此时该项改按事件里 `deletedJobFiles` 计数对账，并在详情里标 `删除生效=False`。
+  真实环境（用户自己双击/终端运行）不受影响。
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=33 engines=51 -->
+<!-- queue-selftest: core=38 engines=56 -->
 
-`fbe-queue selftest`（33 项核心）与 `fbe-queue selftest --engines`（共 51 项）覆盖：
+`fbe-queue selftest`（38 项核心）与 `fbe-queue selftest --engines`（共 56 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
-崩溃对账、路径解析、分块派发（默认 `ChunkSize=1`、单文件分组仍走 `-InputPath`、多文件分组改用
+崩溃对账、路径解析、模式预设（只写自己那类参数、F6 循环顺序、混合目录按项拒绝、未设输出根时入队提示、模式随默认设置持久化）、
+分块派发（默认 `ChunkSize=1`、单文件分组仍走 `-InputPath`、多文件分组改用
 `-InputListPath` 且列表落在 jobs 目录/无 BOM）、音频/视频/图片真实引擎端到端、运行中追加、
 运行中拒绝其它类型、取消当前段（exit 90 / Cancelled）、取消后无 partial 残留、
 `ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定整批只等一次、保留策略（裁到 30 个批次 / 只删已知后缀的陈旧 jobs 文件 / 启动收敛 / `history-pruned` 留痕）、全程源文件 SHA-256 不变、

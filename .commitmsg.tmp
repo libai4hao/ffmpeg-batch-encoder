@@ -1,0 +1,25 @@
+feat: V3.25.5 队列模式预设 + 输出根 + 快速使用文档
+
+问题：fbe-queue 开箱跑不了一批。Program 只有 --state-dir/--repo/--log-dir/--chunk-size，
+QueueTui 只调 service.Add(paths)，没有任何设置 OutputRoot 或 profile 的入口；
+EngineRunner 在 external 模式遇到空 OutputRoot 直接抛「必须先设置输出根目录」，
+唯一能跑的办法是手改 queue-v1.json。
+
+- 新增 Core/Modes.cs：模式把「引擎 + profile + 收益门槛」打包成一个名字
+  video(live,5%) / video-movie(movie) / video-mmd(mmd) / image(photo+Source) / audio(archive,2%)，
+  Apply 只写自己那类字段，不碰 OutputMode/OutputRoot/ChunkSize
+- BatchSettings.Mode（空 = 旧行为，旧快照照常加载）
+- QueueService 按模式筛选候选：混进来的其它类型逐项拒绝（新 RejectReason.ModeMismatch），
+  不再触发 R3 整批打回；external 且无 OutputRoot 时入队消息直接提示
+- CLI：--mode / --output（校验取值），add 经命名管道交给持有队列的实例写入，单写入者不变；
+  status 打印模式与输出根
+- TUI：F6 循环模式、F10 设输出根（复用同一输入行，带用途标记）、首次启动落到输出根输入行、
+  F5 未设根时拦下并跳过去；状态栏显示模式与输出；字母回退 m/o
+- 文档：新增 docs/QUICKSTART.md（脚本/CLI/TUI 五分钟）；根 README 清单、queue/README 选项与按键表、
+  CODE-MAP §11（含 Modes.cs 一行）、CLI-AND-TUI 的现状段与 33→38 计数
+- 自检：核心 33→38、含引擎 51→56（模式只写自己那类字段、F6 循环、混合目录按项拒绝、
+  未设输出根提示且设好后静默、模式重载保留）
+- 保留策略那条自检加「删除是否真生效」探测：受管沙箱里 File.Delete 返回成功但文件仍在
+  （重命名/复制正常，基线代码同样红），改为按 history-pruned 的 deletedJobFiles 对账并标 删除生效=False
+
+验证：fbe-queue selftest 38/38、selftest --engines 56/56、Test-Docs-Consistency 25/25。

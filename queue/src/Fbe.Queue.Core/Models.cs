@@ -96,6 +96,13 @@ public sealed class Segment
 /// <summary>入队时锁定的设置快照；全局默认变更只影响之后新建的批次。</summary>
 public sealed class BatchSettings
 {
+    /// <summary>
+    /// 模式（预设）名，见 <see cref="Modes"/>：video / video-movie / video-mmd / image / audio。
+    /// 空字符串 = 未选模式（沿用各自字段的默认值，与旧快照行为一致）。
+    /// 模式只决定引擎与 profile/门槛，输出目录仍由 OutputRoot 单独决定。
+    /// </summary>
+    public string Mode { get; set; } = "";
+
     /// <summary>external = 镜像到 OutputRoot；source = 产物写在源文件旁（不同文件名）。</summary>
     public string OutputMode { get; set; } = "external";
     public string OutputRoot { get; set; } = "";
@@ -174,7 +181,9 @@ public enum RejectReason
     InOutputRoot,
     OutputRootLocked,
     TypeMismatch,
-    MixedKinds
+    MixedKinds,
+    /// <summary>选了模式（video/image/audio），本次输入里混着别的类型：按模式逐项拒绝并点名。</summary>
+    ModeMismatch
 }
 
 public sealed class ImportReject

@@ -185,6 +185,26 @@ public sealed class QueueService : IDisposable
             _store.Save(_snapshot);
         }
 
+        // external 模式没有输出根时，引擎会在派发那一刻才抛错（EngineRunner 的守卫）。
+        // 入队这一步就先说清楚，别让用户以为"加进去了就等结果"。
+        var effectiveOutputMode = settings?.OutputMode ?? _snapshot.Defaults.OutputMode;
+        var effectiveOutputRoot = CurrentBatch?.Settings.OutputRoot ?? settings?.OutputRoot ?? _snapshot.Defaults.OutputRoot;
+        if (outcome.AcceptedCount > 0
+            && string.Equals(effectiveOutputMode, "external", StringComparison.OrdinalIgnoreCase)
+            && string.IsNullOrWhiteSpace(effectiveOutputRoot))
+        {
+            outcome = new AddOutcome
+            {
+                Import = outcome.Import,
+                BatchCreated = outcome.BatchCreated,
+                Appended = outcome.Appended,
+                WholeRejected = outcome.WholeRejected,
+                AcceptedCount = outcome.AcceptedCount,
+                Message = outcome.Message +
+                          "\n⚠ 还没有设置输出目录：external 模式在派发时会直接报错。请先设置（TUI 按 F10，或 `fbe-queue add --output <目录>`）。"
+            };
+        }
+
         _store.AppendEvent("add", new
         {
             accepted = outcome.AcceptedCount,
@@ -216,6 +236,25 @@ public sealed class QueueService : IDisposable
                 Message = "已在队列中（Pending/Running）"
             });
             scan.KindCounts[candidate.Kind] = Math.Max(0, scan.CountOf(candidate.Kind) - 1);
+        }
+
+        // 模式（预设）先筛一遍：选了"视频"模式又拖进图片时，按项拒绝并点名，
+        // 而不是让后面的 R3 混合整次拒绝把视频也一起打回去。
+        var mode = Modes.Find(settings?.Mode ?? _snapshot.Defaults.Mode);
+        if (mode is not null && mode.Kind != MediaKind.None)
+        {
+            foreach (var candidate in scan.Candidates.Where(c => c.Kind != mode.Kind).ToList())
+            {
+                scan.Candidates.Remove(candidate);
+                scan.KindCounts[candidate.Kind] = Math.Max(0, scan.CountOf(candidate.Kind) - 1);
+                scan.Rejected.Add(new ImportReject
+                {
+                    Path = candidate.Path,
+                    Kind = candidate.Kind,
+                    Reason = RejectReason.ModeMismatch,
+                    Message = $"当前模式是「{mode.Label}」，{MediaKinds.KindLabel(candidate.Kind)}不入队；请切到{MediaKinds.KindLabel(candidate.Kind)}模式后单独添加"
+                });
+            }
         }
 
         if (scan.Candidates.Count == 0)
@@ -463,6 +502,7 @@ public sealed class QueueService : IDisposable
         RejectReason.InOutputRoot => "位于输出根内",
         RejectReason.TypeMismatch => "类型与当前批次不符",
         RejectReason.MixedKinds => "混合类型",
+        RejectReason.ModeMismatch => "与当前模式不符",
         _ => reason.ToString()
     };
 

@@ -15,7 +15,8 @@ namespace Fbe.Tui;
 /// </summary>
 public static class QueueTui
 {
-    public static int Run(string stateDir, string repoRoot, string logDir, int? chunkSize = null)
+    public static int Run(string stateDir, string repoRoot, string logDir, int? chunkSize = null,
+        string? mode = null, string? output = null)
     {
         var instanceKey = Program.PipeNameFor(stateDir);
         Mutex mutex;
@@ -38,8 +39,8 @@ public static class QueueTui
 
         var store = new QueueStore(stateDir);
         using var service = new QueueService(store, repoRoot, logDir);
-        // 分块大小只影响之后新建的批次（设置在入队时锁定），改默认值不会动正在跑的批次。
-        if (chunkSize is > 0) service.UpdateDefaults(d => d.ChunkSize = chunkSize.Value);
+        // 模式/输出根/分块大小只影响之后新建的批次（设置在入队时锁定），改默认值不会动正在跑的批次。
+        Program.ApplyOverrides(service, mode, output, chunkSize);
 
         var messages = new List<string>();
         void PushMessage(string m)
@@ -75,7 +76,7 @@ public static class QueueTui
                 X = 1,
                 Y = Pos.AnchorEnd(1),
                 Width = Dim.Fill(1),
-                Text = "[Enter/F2] 添加  [F5] 开始  [F7] 暂停/继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [F12] 退出   （英文输入下 a s p c C r x q 同样可用）"
+                Text = "[Enter/F2] 添加  [F6] 模式  [F10] 输出目录  [F5] 开始  [F7] 暂停/继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [F12] 退出"
             };
 
             win.Add(status, current, bar, list, batchInfo, messageBox, inputLabel, input, hint);
@@ -93,7 +94,13 @@ public static class QueueTui
                 var stateText = batch is null
                     ? "队列为空"
                     : $"{MediaKinds.KindLabel(batch.MediaKind)}批次 {StateLabel(batch.State, paused)}";
-                status.Text = $"状态：{stateText}    {lockText}    段数 {segments.Length}    已暂停：{(paused ? "是" : "否")}";
+                var defaults = service.Defaults;
+                var modeLabel = Modes.Find(defaults.Mode)?.Label ?? "未设置";
+                var outputLabel = string.Equals(defaults.OutputMode, "source", StringComparison.OrdinalIgnoreCase)
+                    ? "源文件旁"
+                    : (string.IsNullOrWhiteSpace(defaults.OutputRoot) ? "(未设置)" : defaults.OutputRoot);
+                status.Text = $"状态：{stateText}    {lockText}    模式 {modeLabel}    输出 {outputLabel}    " +
+                              $"段数 {segments.Length}    已暂停：{(paused ? "是" : "否")}";
 
                 var running = service.RunningSegment;
                 if (running is null)
@@ -153,7 +160,7 @@ public static class QueueTui
                         lastListSignature = "";
                         list.Source = new ListWrapper<string>(new System.Collections.ObjectModel.ObservableCollection<string>());
                     }
-                    batchInfo.Text = "批次：无（按 Enter 或 F2 添加文件或文件夹；把文件拖到本窗口可粘贴路径）";
+                    batchInfo.Text = "批次：无（Enter/F2 添加文件或文件夹；F6 换模式；F10 设输出目录；可把文件拖到本窗口粘贴路径）";
                 }
 
                 string[] recent;
@@ -164,11 +171,20 @@ public static class QueueTui
                 messageBox.Text = string.Join("\n", recent);
             }
 
-            void ShowInput()
+            // 同一行输入框两用：add = 入队路径；output = 设置输出根。靠 purpose 区分，避免再堆一套控件。
+            var inputPurpose = "add";
+
+            void ShowInput(string purpose)
             {
+                inputPurpose = purpose;
+                inputLabel.Text = purpose == "output" ? "输出目录：" : "路径：";
+                inputLabel.X = 1;
+                input.X = purpose == "output" ? 13 : 7;
                 inputLabel.Visible = true;
                 input.Visible = true;
-                input.Text = "";
+                input.Text = purpose == "output"
+                    ? (string.IsNullOrWhiteSpace(service.Defaults.OutputRoot) ? "" : service.Defaults.OutputRoot)
+                    : "";
                 input.SetFocus();
             }
 
@@ -177,13 +193,80 @@ public static class QueueTui
                 inputLabel.Visible = false;
                 input.Visible = false;
                 input.Text = "";
+                inputPurpose = "add";
                 win.SetFocus();
+            }
+
+            bool NeedsOutputRoot() =>
+                string.Equals(service.Defaults.OutputMode, "external", StringComparison.OrdinalIgnoreCase)
+                && string.IsNullOrWhiteSpace(service.Defaults.OutputRoot);
+
+            void CycleMode()
+            {
+                var next = Modes.Next(service.Defaults.Mode);
+                service.UpdateDefaults(d => next.Apply(d));
+                PushMessage($"模式 → {next.Label}（{next.Summary}）" +
+                            (service.CurrentBatch is null ? "" : "；当前批次设置已锁定，只影响之后新建的批次"));
+                Refresh();
+            }
+
+            /// <summary>开始前拦住"没输出根"：引擎会在派发那一刻抛错，那时用户只看到失败段。</summary>
+            void StartIfReady()
+            {
+                if (NeedsOutputRoot())
+                {
+                    PushMessage("还没设置输出目录：external 模式必须有输出根，按 F10 设置后再按 F5。");
+                    ShowInput("output");
+                    Refresh();
+                    return;
+                }
+                service.Start();
             }
 
             void SubmitInput()
             {
-                var paths = MediaKinds.SplitInputLine(input.Text ?? "");
+                var text = input.Text?.ToString() ?? "";
+                var purpose = inputPurpose;
                 HideInput();
+
+                if (purpose == "output")
+                {
+                    var raw = text.Trim().Trim('"');
+                    if (raw.Length == 0)
+                    {
+                        PushMessage("未输入输出目录，已取消。");
+                        return;
+                    }
+                    string full;
+                    try
+                    {
+                        full = Path.GetFullPath(raw);
+                    }
+                    catch (Exception ex)
+                    {
+                        PushMessage($"路径无效：{ex.Message}");
+                        return;
+                    }
+                    try
+                    {
+                        Directory.CreateDirectory(full);
+                    }
+                    catch (Exception ex)
+                    {
+                        PushMessage($"无法创建输出目录：{ex.Message}");
+                        return;
+                    }
+                    service.UpdateDefaults(d =>
+                    {
+                        d.OutputMode = "external";
+                        d.OutputRoot = full;
+                    });
+                    PushMessage($"输出根 → {full}");
+                    Refresh();
+                    return;
+                }
+
+                var paths = MediaKinds.SplitInputLine(text);
                 if (paths.Count == 0)
                 {
                     PushMessage("未输入路径。");
@@ -210,8 +293,10 @@ public static class QueueTui
                 if (input.Visible) return;
 
                 // 先判功能键/回车：中文输入法激活时单字母会被输入法拦截，功能键不会。
-                if (key.Equals(Key.Enter) || key.Equals(Key.F2)) { ShowInput(); return; }
-                if (key.Equals(Key.F5)) { service.Start(); return; }
+                if (key.Equals(Key.Enter) || key.Equals(Key.F2)) { ShowInput("add"); return; }
+                if (key.Equals(Key.F6)) { CycleMode(); return; }
+                if (key.Equals(Key.F10)) { ShowInput("output"); return; }
+                if (key.Equals(Key.F5)) { StartIfReady(); return; }
                 if (key.Equals(Key.F7)) { if (service.IsPaused) service.Start(); else service.Pause(); return; }
                 if (key.Equals(Key.F8)) { service.CancelCurrent(); return; }
                 if (key.Equals(Key.F9)) { service.CancelBatch(); return; }
@@ -224,11 +309,19 @@ public static class QueueTui
                 {
                     case 'a':
                     case 'A':
-                        ShowInput();
+                        ShowInput("add");
+                        break;
+                    case 'm':
+                    case 'M':
+                        CycleMode();
+                        break;
+                    case 'o':
+                    case 'O':
+                        ShowInput("output");
                         break;
                     case 's':
                     case 'S':
-                        service.Start();
+                        StartIfReady();
                         break;
                     case 'p':
                     case 'P':
@@ -255,9 +348,21 @@ public static class QueueTui
                 }
             };
 
+            var startupPrompted = false;
             Application.AddTimeout(TimeSpan.FromMilliseconds(500), () =>
             {
                 Refresh();
+                // 首次启动：没选模式或没设输出根就直接落到输入行，避免"按 F5 才发现在派发时抛错"
+                if (!startupPrompted)
+                {
+                    startupPrompted = true;
+                    if (NeedsOutputRoot())
+                    {
+                        PushMessage("首次使用：先按 F6 选模式（可选），在这里填输出目录，回车确认；Esc 取消。引擎的 external 模式必须有输出根。");
+                        ShowInput("output");
+                        Refresh();
+                    }
+                }
                 return true;
             });
 
@@ -328,6 +433,8 @@ public static class QueueTui
                 if (!string.IsNullOrWhiteSpace(line))
                 {
                     var paths = new List<string>();
+                    string? mode = null;
+                    string? output = null;
                     try
                     {
                         using var doc = JsonDocument.Parse(line);
@@ -339,11 +446,32 @@ public static class QueueTui
                                 if (!string.IsNullOrWhiteSpace(value)) paths.Add(value);
                             }
                         }
+                        // 命令行带 --mode / --output 时由持有队列的实例写默认设置：单写入者约定不能破。
+                        if (doc.RootElement.TryGetProperty("mode", out var modeElement) && modeElement.ValueKind == JsonValueKind.String)
+                        {
+                            mode = modeElement.GetString();
+                        }
+                        if (doc.RootElement.TryGetProperty("output", out var outputElement) && outputElement.ValueKind == JsonValueKind.String)
+                        {
+                            output = outputElement.GetString();
+                        }
                     }
                     catch
                     {
                         // 非 JSON 请求按纯文本路径处理
                         paths.AddRange(MediaKinds.SplitInputLine(line));
+                    }
+
+                    if (mode is not null || output is not null)
+                    {
+                        try
+                        {
+                            Program.ApplyOverrides(service, mode, output, null);
+                        }
+                        catch (Exception ex)
+                        {
+                            log($"应用 --mode/--output 失败：{ex.Message}");
+                        }
                     }
 
                     var outcome = service.Add(paths);

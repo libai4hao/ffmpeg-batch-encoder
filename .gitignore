@@ -24,3 +24,6 @@ encoded/
 
 # git worktree 隔离工作区
 .worktrees/
+
+# 本地临时自检/探针工作目录（selftest 的 TEMP 指向这里）
+.tmp-review/

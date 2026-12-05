@@ -185,7 +185,9 @@ notepad .\night-batch.json
 
 - 引擎脚本：没有 TUI、没有菜单、没有键盘交互；`grep Read-Host` 为空。
 - 控制台只有"进度条 + 关键行"：以 `◆` 开头的行是本批任务、编码策略、每文件结果、批次净值；`-NoColor` 或重定向时是纯文本。
-- 队列前端：`queue/` 下的 `fbe-queue`（.NET 10 + Terminal.Gui）已实现 MVP，用法见 `queue/README.md`；
+- 队列前端：`queue/` 下的 `fbe-queue`（.NET 10 + Terminal.Gui）已实现 MVP，用法见 `queue/README.md`，
+  最快上手见 `docs/QUICKSTART.md`；V3.25.5 起带**模式预设**（`--mode` / TUI 里 F6）与**输出根**（`--output` / F10），
+  第一次开箱即可跑完一批，不用再手改队列快照。
   它消费的就是下面的机器接口，引擎侧无改动。
 
 ### 4.2 队列机器接口（三个引擎共用）
@@ -214,7 +216,7 @@ progress 字段：`stage`、`percent`、`fps`、`speed`、`etaSeconds`、`encode
 result 字段：`exitCode`、`status`（`completed` / `failed` / `cancelled`）、`output`、`skipReason`、`manifestPath`、`validationLevel`、`jobId`、`runId`，
 以及 V3.25.0 起的 `files[]`（`path` / `status` / `output` / `skipReason` / `validationLevel`，每个输入文件一条）。
 
-行为约定（`Test-Queue-Machine-Interface.ps1` 33 项锁死）：
+行为约定（`Test-Queue-Machine-Interface.ps1` 38 项锁死）：
 
 - 取消：引擎在 probe/编码/校验/发布阶段边界检查取消文件，退出码 **90**、`status=cancelled`，不留半成品，源文件 SHA-256 不变。
 - progress 写失败（目录不存在等）：记 `queue-progress-write-failed`，**降级继续编码**，不影响结果。

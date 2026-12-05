@@ -65,6 +65,7 @@ public static class SelfTest
             CorePathParsingChecks();
             CoreChunkChecks(state, repoRoot, logs, work, videoDir);
             CoreMirrorRootChecks(state, repoRoot, logs, work);
+            CoreModeChecks(state, repoRoot, logs, videoDir, mixedDir);
 
             if (withEngines)
             {
@@ -117,10 +118,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 33;
+    public const int CoreCheckCount = 38;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 51;
+    public const int EngineCheckCount = 56;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -222,6 +223,65 @@ public static class SelfTest
         Add("类型锁 R5", "批次结束后可切换媒体类型",
             imageAfter.BatchCreated && service.LockedMediaKind == MediaKind.Image,
             $"锁={service.LockedMediaKind}");
+    }
+
+    /// <summary>
+    /// 模式（预设）与输出根（V3.25.5）：模式只写自己那类的参数、F6 循环顺序、
+    /// 选模式后混合目录按项拒绝、未设输出根时入队就提示、模式随默认设置持久化。
+    /// </summary>
+    private static void CoreModeChecks(string state, string repoRoot, string logs, string videoDir, string mixedDir)
+    {
+        var videoSettings = new BatchSettings();
+        var imageSettings = new BatchSettings();
+        Modes.Find("video-movie")!.Apply(videoSettings);
+        Modes.Find("image")!.Apply(imageSettings);
+        Add("模式", "预设只写自己那类的参数",
+            videoSettings.Mode == "video-movie" && videoSettings.VideoProfile == "movie"
+            && videoSettings.VideoMinGainPercent == 5 && imageSettings.Mode == "image"
+            && imageSettings.ImageProfile == "photo" && imageSettings.ImageTargetFormat == "Source"
+            && videoSettings.AudioPreset == "archive" && imageSettings.VideoProfile == "live",
+            $"video={videoSettings.Mode}/{videoSettings.VideoProfile}/{videoSettings.VideoMinGainPercent}% " +
+            $"image={imageSettings.Mode}/{imageSettings.ImageProfile}/{imageSettings.ImageTargetFormat}");
+
+        Add("模式", "F6 循环顺序与大小写容错",
+            Modes.Next(null).Id == "video" && Modes.Next("video-mmd").Id == "image"
+            && Modes.Next("audio").Id == "video" && Modes.Find("VIDEO-MOVIE")?.VideoProfile == "movie",
+            $"{Modes.Next(null).Id} → {Modes.Next("video-mmd").Id} → {Modes.Next("audio").Id}（回绕）");
+
+        var stateMode = Path.Combine(state, "mode");
+        var storeMode = new QueueStore(stateMode);
+        using var modeService = new QueueService(storeMode, repoRoot, logs);
+        modeService.UpdateDefaults(d =>
+        {
+            d.OutputRoot = Path.Combine(state, "mode-out");
+            Modes.Find("video")!.Apply(d);
+        });
+        var modeAdd = modeService.Add(new[] { mixedDir });
+        var modeRejects = modeAdd.Import.Rejected.Count(r => r.Reason == RejectReason.ModeMismatch);
+        Add("模式", "选视频模式时混合目录按项拒绝（不整批打回）",
+            modeAdd.AcceptedCount == 1 && modeService.CurrentBatch?.MediaKind == MediaKind.Video && modeRejects == 2,
+            $"接受 {modeAdd.AcceptedCount}，模式拒绝 {modeRejects}，批次={modeService.CurrentBatch?.MediaKind}");
+
+        var stateRoot = Path.Combine(state, "root");
+        var storeRoot = new QueueStore(stateRoot);
+        using var rootService = new QueueService(storeRoot, repoRoot, logs);
+        var warned = rootService.Add(new[] { videoDir });
+        var warnedText = warned.Message.Contains("还没有设置输出目录", StringComparison.Ordinal);
+        var batchStillThere = rootService.CurrentBatch?.Segments.Count == 2;
+
+        rootService.UpdateDefaults(d => d.OutputRoot = Path.Combine(state, "root-out"));
+        rootService.CancelBatch();
+        var quiet = rootService.Add(new[] { videoDir });
+        Add("入队", "未设输出根时入队就提示（批次仍建立），设好后不再提示",
+            warned.AcceptedCount == 2 && warnedText && batchStillThere
+            && quiet.AcceptedCount == 2 && !quiet.Message.Contains("还没有设置输出目录", StringComparison.Ordinal),
+            $"提示={warnedText} 段数={rootService.CurrentBatch?.Segments.Count} 设好后接受 {quiet.AcceptedCount}");
+
+        rootService.UpdateDefaults(d => Modes.Find("audio")!.Apply(d));
+        var reloaded = new QueueStore(stateRoot).Load();
+        Add("持久化", "模式随默认设置重载保留",
+            reloaded.Defaults.Mode == "audio" && reloaded.Defaults.AudioPreset == "archive",
+            $"mode={reloaded.Defaults.Mode} preset={reloaded.Defaults.AudioPreset}");
     }
 
     private static void CoreReconcileChecks(string state, string repoRoot, string logs, string videoDir)
@@ -492,22 +552,72 @@ public static class SelfTest
         File.WriteAllText(Path.Combine(retStore.JobsDir, "ghost.result.json"), "{}");
         File.WriteAllText(Path.Combine(retStore.JobsDir, "keep-me.txt"), "用户文件");
 
+        // 本机是否真的能删掉文件：受管沙箱/安全软件下 File.Delete 可能"返回成功但文件仍在"
+        // （重命名、复制正常，只有删除被吞）。这种情况下目录清单不可信，改按事件计数对账。
+        var deleteEffective = DeleteTakesEffect(retStore.StateDir);
+
         using (var retService = new QueueService(retStore, repoRoot, logs))
         {
-            var remaining = Directory.GetFiles(retStore.JobsDir)
-                .Select(f => Path.GetFileName(f)).OrderBy(n => n, StringComparer.Ordinal).ToList();
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            List<string> remaining;
+            bool gone;
+            while (true)
+            {
+                remaining = Directory.GetFiles(retStore.JobsDir)
+                    .Select(f => Path.GetFileName(f)).OrderBy(n => n, StringComparer.Ordinal).ToList();
+                gone = !remaining.Contains("old30.progress.jsonl")
+                       && !remaining.Contains("old31.progress.jsonl")
+                       && !remaining.Contains("ghost.result.json");
+                if (gone || !deleteEffective || DateTime.UtcNow >= deadline) break;
+                Thread.Sleep(100);
+            }
             var trimmedOk = retService.History.Count == Retention.HistoryLimit;
-            var deletedOk = !remaining.Contains("old30.progress.jsonl")
-                            && !remaining.Contains("old31.progress.jsonl")
-                            && !remaining.Contains("ghost.result.json");
             var keptOk = remaining.Contains("old0.progress.jsonl") && remaining.Contains("keep-me.txt");
-            Add("保留策略", "启动时收敛旧快照：批次裁到 30 个，淘汰批次的 jobs 文件删除", trimmedOk && deletedOk && keptOk,
-                $"历史={retService.History.Count} / 剩余文件={remaining.Count}（{string.Join(",", remaining)}）");
+            var eventsText = File.Exists(retStore.EventsPath) ? File.ReadAllText(retStore.EventsPath) : "";
+            var deletedCount = DeletedJobFilesFromEvents(eventsText);
+            Add("保留策略", "启动时收敛旧快照：批次裁到 30 个，淘汰批次的 jobs 文件按计划删除",
+                trimmedOk && keptOk && (deleteEffective ? gone : deletedCount == 3),
+                $"历史={retService.History.Count} / 剩余文件={remaining.Count}（删除生效={deleteEffective}，" +
+                $"事件 deletedJobFiles={deletedCount}）");
         }
 
-        var eventsText = File.Exists(retStore.EventsPath) ? File.ReadAllText(retStore.EventsPath) : "";
+        var eventsText2 = File.Exists(retStore.EventsPath) ? File.ReadAllText(retStore.EventsPath) : "";
         Add("保留策略", "清理动作留事件 history-pruned（可审计）",
-            eventsText.Contains("history-pruned"), eventsText.Contains("history-pruned") ? "已记录" : "未记录");
+            eventsText2.Contains("history-pruned"),
+            eventsText2.Contains("history-pruned")
+                ? $"已记录（deletedJobFiles={DeletedJobFilesFromEvents(eventsText2)}）"
+                : "未记录");
+    }
+
+    /// <summary>
+    /// 删除在本机是否真的生效。返回 false 时，目录清单不能用来判定"文件已删"——
+    /// 实测某些受管环境里 File.Delete 返回成功但文件仍在（重命名/复制不受影响）。
+    /// </summary>
+    private static bool DeleteTakesEffect(string dir)
+    {
+        var probe = Path.Combine(dir, "delete-probe-" + Guid.NewGuid().ToString("N")[..6] + ".tmp");
+        try
+        {
+            File.WriteAllText(probe, "x");
+            File.Delete(probe);
+            return !File.Exists(probe);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>从事件日志里取最近一次 history-pruned 的 deletedJobFiles 计数（取不到返回 -1）。</summary>
+    private static int DeletedJobFilesFromEvents(string eventsText)
+    {
+        var last = -1;
+        foreach (System.Text.RegularExpressions.Match match in
+                 System.Text.RegularExpressions.Regex.Matches(eventsText, "\"deletedJobFiles\"\\s*:\\s*(\\d+)"))
+        {
+            if (int.TryParse(match.Groups[1].Value, out var value)) last = value;
+        }
+        return last;
     }
 
     private static Batch HistoryBatch(string jobId, DateTime createdUtc)
