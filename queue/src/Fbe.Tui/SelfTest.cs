@@ -1,0 +1,504 @@
+using System.Security.Cryptography;
+using System.Text;
+using Fbe.Queue.Core;
+
+namespace Fbe.Tui;
+
+/// <summary>
+/// 验收自检：对应《推荐方案-TUI-单类型批次》§11 与 PRD §11.1。
+/// 默认只跑核心逻辑（不启动引擎）；--engines 追加真实引擎端到端。
+/// </summary>
+public static class SelfTest
+{
+    private sealed class Check
+    {
+        public string Area { get; init; } = "";
+        public string Name { get; init; } = "";
+        public bool Pass { get; init; }
+        public string Detail { get; init; } = "";
+    }
+
+    private static readonly List<Check> Results = new();
+
+    public static int Run(string stateDir, string repoRoot, string logDir, bool withEngines, bool keep, string? workRoot = null)
+    {
+        var work = string.IsNullOrWhiteSpace(workRoot)
+            ? Path.Combine(Path.GetTempPath(), "fbe-selftest-" + Guid.NewGuid().ToString("N")[..8])
+            : Path.Combine(Path.GetFullPath(workRoot), "fbe-selftest-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(work);
+        var state = Path.Combine(work, "state");
+        var logs = Path.Combine(work, "logs");
+        var inputs = Path.Combine(work, "in");
+        Directory.CreateDirectory(inputs);
+
+        Console.WriteLine($"自检工作目录：{work}");
+        Console.WriteLine($"引擎仓库：{repoRoot}");
+        Console.WriteLine(withEngines ? "模式：核心 + 真实引擎端到端" : "模式：仅核心逻辑（加 --engines 跑真实引擎）");
+        Console.WriteLine();
+
+        try
+        {
+            var videoDir = MakeDir(inputs, "video");
+            var imageDir = MakeDir(inputs, "image");
+            var audioDir = MakeDir(inputs, "audio");
+            var mixedDir = MakeDir(inputs, "mixed");
+            var outputDir = MakeDir(inputs, "outputs");
+
+            WriteDummy(videoDir, "v1.mp4");
+            WriteDummy(videoDir, "v2.mkv");
+            WriteDummy(imageDir, "i1.jpg");
+            WriteDummy(imageDir, "i2.png");
+            WriteDummy(audioDir, "a1.wav");
+            WriteDummy(mixedDir, "m1.mp4");
+            WriteDummy(mixedDir, "m2.jpg");
+            WriteDummy(mixedDir, "m3.wav");
+            WriteDummy(outputDir, "x.hevc.mp4");
+            WriteDummy(outputDir, "y.optimized.jpg");
+            WriteDummy(outputDir, "z.ffmpeg-batch.json");
+            WriteDummy(outputDir, "real.jpg");
+
+            var before = SnapshotHashes(inputs);
+
+            CoreImportChecks(videoDir, imageDir, audioDir, outputDir);
+            CoreTypeLockChecks(state, repoRoot, logs, videoDir, imageDir, audioDir, mixedDir);
+            CoreReconcileChecks(state, repoRoot, logs, videoDir);
+            CorePathParsingChecks();
+
+            if (withEngines)
+            {
+                EngineChecks(state, repoRoot, logs, work, inputs, before);
+            }
+
+            var after = SnapshotHashes(inputs);
+            var changed = before.Keys.Where(k => !after.TryGetValue(k, out var v) || v != before[k]).ToList();
+            Add("源文件保护", "全部自检前后源文件 SHA-256 不变", changed.Count == 0,
+                changed.Count == 0 ? $"{before.Count} 个文件全部一致" : $"变化：{string.Join(", ", changed.Take(5))}");
+        }
+        catch (Exception ex)
+        {
+            Add("自检", "执行未抛异常", false, ex.ToString());
+        }
+        finally
+        {
+            if (!keep && Directory.Exists(work))
+            {
+                try { Directory.Delete(work, true); } catch { /* 忽略 */ }
+            }
+            else if (Directory.Exists(work))
+            {
+                Console.WriteLine($"保留工作目录：{work}");
+            }
+        }
+
+        Console.WriteLine();
+        foreach (var check in Results)
+        {
+            Console.WriteLine($"  [{(check.Pass ? "PASS" : "FAIL")}] {check.Area} :: {check.Name}（{check.Detail}）");
+        }
+
+        var pass = Results.Count(c => c.Pass);
+        var fail = Results.Count(c => !c.Pass);
+        Console.WriteLine();
+        Console.WriteLine($"自检结果：PASS {pass} / FAIL {fail}（共 {Results.Count} 项）");
+        return fail == 0 ? 0 : 1;
+    }
+
+    private static void Add(string area, string name, bool pass, string detail) =>
+        Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
+
+    // ---------------- 核心逻辑 ----------------
+
+    private static void CoreImportChecks(string videoDir, string imageDir, string audioDir, string outputDir)
+    {
+        var importer = new ImportService();
+        var options = new ImportOptions { StableSeconds = 0 };
+
+        var video = importer.Scan(new[] { videoDir }, options);
+        Add("导入", "目录递归按扩展名分类（视频）",
+            video.Candidates.Count == 2 && video.CountOf(MediaKind.Video) == 2,
+            $"{video.Candidates.Count} 个候选 / {video.DescribeKinds()}");
+
+        var image = importer.Scan(new[] { imageDir }, options);
+        Add("导入", "目录递归按扩展名分类（图片）",
+            image.Candidates.Count == 2 && image.CountOf(MediaKind.Image) == 2,
+            image.DescribeKinds());
+
+        var audio = importer.Scan(new[] { audioDir }, options);
+        Add("导入", "目录递归按扩展名分类（音频）",
+            audio.Candidates.Count == 1 && audio.CountOf(MediaKind.Audio) == 1,
+            audio.DescribeKinds());
+
+        var outputs = importer.Scan(new[] { outputDir }, options);
+        var toolOutputs = outputs.Rejected.Count(r => r.Reason == RejectReason.ToolOutput);
+        Add("导入", "排除本工具产物与 sidecar",
+            outputs.Candidates.Count == 1 && toolOutputs == 3,
+            $"候选 {outputs.Candidates.Count}（应为 1 real.jpg）/ 产物拒绝 {toolOutputs}（应为 3）");
+
+        var single = importer.Scan(new[] { Path.Combine(videoDir, "v1.mp4") }, options);
+        Add("导入", "单文件入队", single.Candidates.Count == 1, $"{single.Candidates.Count} 个候选");
+
+        var missing = importer.Scan(new[] { Path.Combine(videoDir, "nope.mp4") }, options);
+        Add("导入", "不存在路径被拒绝",
+            missing.Candidates.Count == 0 && missing.Rejected.Any(r => r.Reason == RejectReason.NotFound),
+            $"{missing.Rejected.Count} 个拒绝");
+
+        var unsupported = MakeTempUnsupported(videoDir);
+        var unsup = importer.Scan(new[] { unsupported }, options);
+        Add("导入", "不支持类型被拒绝",
+            unsup.Candidates.Count == 0 && unsup.Rejected.Any(r => r.Reason == RejectReason.Unsupported),
+            unsup.Rejected.FirstOrDefault()?.Message ?? "");
+    }
+
+    private static void CoreTypeLockChecks(string state, string repoRoot, string logs,
+        string videoDir, string imageDir, string audioDir, string mixedDir)
+    {
+        var stateA = Path.Combine(state, "a");
+        var storeA = new QueueStore(stateA);
+        using var service = new QueueService(storeA, repoRoot, logs);
+
+        var mixed = service.Add(new[] { mixedDir });
+        Add("类型锁 R3", "空队列混合输入整次拒绝",
+            mixed.WholeRejected && mixed.AcceptedCount == 0 && service.CurrentBatch is null,
+            $"拒绝 {mixed.Import.Rejected.Count} 个，批次：{(service.CurrentBatch is null ? "未创建" : "已创建")}");
+
+        var first = service.Add(new[] { videoDir });
+        Add("类型锁 R1", "首次成功添加决定类型并加锁",
+            first.BatchCreated && service.LockedMediaKind == MediaKind.Video && service.CurrentBatch?.Segments.Count == 2,
+            $"锁={service.LockedMediaKind}，段数={service.CurrentBatch?.Segments.Count}");
+
+        var audioTry = service.Add(new[] { audioDir });
+        Add("类型锁 R1", "运行/未释放时加入音频被直接拒绝",
+            audioTry.AcceptedCount == 0 && audioTry.Import.Rejected.All(r => r.Reason == RejectReason.TypeMismatch)
+            && service.CurrentBatch?.Segments.Count == 2 && service.LockedMediaKind == MediaKind.Video,
+            $"接受 {audioTry.AcceptedCount}，拒绝 {audioTry.Import.Rejected.Count}，段数 {service.CurrentBatch?.Segments.Count}");
+
+        var imageTry = service.Add(new[] { imageDir });
+        Add("类型锁 R1", "加入图片被直接拒绝且不入队",
+            imageTry.AcceptedCount == 0 && service.CurrentBatch?.Segments.Count == 2,
+            imageTry.Message.Replace("\n", " | "));
+
+        var append = service.Add(new[] { Path.Combine(videoDir, "v1.mp4"), Path.Combine(videoDir, "v2.mkv") });
+        Add("去重 G7", "同类型重复路径被拒绝",
+            append.AcceptedCount == 0 && append.Import.Rejected.All(r => r.Reason == RejectReason.Duplicate),
+            $"接受 {append.AcceptedCount}，重复拒绝 {append.Import.Rejected.Count}");
+
+        Add("持久化", "快照与事件日志落在状态目录",
+            File.Exists(storeA.SnapshotPath) && File.Exists(storeA.EventsPath),
+            $"snapshot={File.Exists(storeA.SnapshotPath)} events={File.Exists(storeA.EventsPath)}");
+
+        var reloaded = new QueueStore(stateA).Load();
+        Add("持久化", "快照可重载且保留批次",
+            reloaded.CurrentBatch?.MediaKind == MediaKind.Video && reloaded.CurrentBatch.Segments.Count == 2,
+            $"锁={reloaded.LockedMediaKind}，段数={reloaded.CurrentBatch?.Segments.Count}");
+
+        // 单类型锁在批次全部终态后释放（用重试/取消路径验证状态机）
+        service.CancelBatch();
+        var afterCancel = service.CurrentBatch;
+        Add("取消整批", "Pending 段标记取消且锁释放",
+            afterCancel is not null && afterCancel.Segments.All(s => s.State == SegmentState.Cancelled)
+            && service.LockedMediaKind == MediaKind.None,
+            $"锁={service.LockedMediaKind}，状态={afterCancel?.State}");
+
+        var imageAfter = service.Add(new[] { imageDir });
+        Add("类型锁 R5", "批次结束后可切换媒体类型",
+            imageAfter.BatchCreated && service.LockedMediaKind == MediaKind.Image,
+            $"锁={service.LockedMediaKind}");
+    }
+
+    private static void CoreReconcileChecks(string state, string repoRoot, string logs, string videoDir)
+    {
+        var stateB = Path.Combine(state, "b");
+        var store = new QueueStore(stateB);
+
+        // 手工造一个"上次崩溃"的快照：Running 段必须变 Interrupted，不能静默 Completed
+        var snapshot = new QueueSnapshot
+        {
+            LockedMediaKind = MediaKind.Video,
+            CurrentBatch = new Batch
+            {
+                MediaKind = MediaKind.Video,
+                State = BatchState.Running,
+                Segments =
+                {
+                    new Segment
+                    {
+                        Inputs = { Path.Combine(videoDir, "v1.mp4") },
+                        State = SegmentState.Running,
+                        JobId = "deadbeef"
+                    },
+                    new Segment
+                    {
+                        Inputs = { Path.Combine(videoDir, "v2.mkv") },
+                        State = SegmentState.Pending
+                    }
+                }
+            }
+        };
+        store.Save(snapshot);
+
+        using var service = new QueueService(store, repoRoot, logs);
+        var batch = service.CurrentBatch;
+        var running = batch?.Segments.FirstOrDefault(s => s.State == SegmentState.Interrupted);
+        Add("崩溃对账", "Running 段重启后变 Interrupted（不误标 Completed）",
+            running is not null && batch!.Segments.All(s => s.State != SegmentState.Completed),
+            running?.Message ?? "未找到 Interrupted 段");
+        Add("崩溃对账", "Pending 段保留、锁按活动段重算",
+            batch?.CountOf(SegmentState.Pending) == 1 && service.LockedMediaKind == MediaKind.Video,
+            $"锁={service.LockedMediaKind}，Pending={batch?.CountOf(SegmentState.Pending)}");
+    }
+
+    private static void CorePathParsingChecks()
+    {
+        var parsed = MediaKinds.SplitInputLine("\"D:\\a b\\1.mp4\" \"D:\\c\\2.mkv\" D:\\d\\3.mp4");
+        Add("输入解析", "终端拖放粘贴的多路径可解析",
+            parsed.Count == 3 && parsed[0] == "D:\\a b\\1.mp4",
+            string.Join(" | ", parsed));
+    }
+
+    // ---------------- 真实引擎端到端 ----------------
+
+    private static void EngineChecks(string state, string repoRoot, string logs, string work, string inputs,
+        Dictionary<string, string> before)
+    {
+        var stateC = Path.Combine(state, "c");
+        var store = new QueueStore(stateC);
+        using var service = new QueueService(store, repoRoot, logs);
+
+        var audioDir = Path.Combine(work, "in-audio");
+        Directory.CreateDirectory(audioDir);
+        for (var i = 1; i <= 3; i++)
+        {
+            RunFfmpeg($"-y -hide_banner -loglevel error -f lavfi -i sine=frequency={400 + i * 20}:duration=3:sample_rate=44100 \"{Path.Combine(audioDir, $"a{i}.wav")}\"");
+        }
+
+        var extraAudio = Path.Combine(work, "in-audio-extra");
+        Directory.CreateDirectory(extraAudio);
+        RunFfmpeg($"-y -hide_banner -loglevel error -f lavfi -i sine=frequency=880:duration=3:sample_rate=44100 \"{Path.Combine(extraAudio, "b1.wav")}\"");
+
+        var videoDir = Path.Combine(work, "in-video");
+        Directory.CreateDirectory(videoDir);
+        RunFfmpeg($"-y -hide_banner -loglevel error -f lavfi -i testsrc=duration=2:size=160x120:rate=10 -f lavfi -i sine=frequency=440:duration=2 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \"{Path.Combine(videoDir, "v1.mp4")}\"");
+
+        var imageDir = Path.Combine(work, "in-image");
+        Directory.CreateDirectory(imageDir);
+        RunFfmpeg($"-y -hide_banner -loglevel error -f lavfi -i testsrc=size=640x480:rate=1 -frames:v 1 \"{Path.Combine(imageDir, "i1.jpg")}\"");
+
+        var outRoot = Path.Combine(work, "out");
+        Directory.CreateDirectory(outRoot);
+
+        var settings = new BatchSettings
+        {
+            OutputMode = "external",
+            OutputRoot = outRoot,
+            AudioPreset = "archive",
+            VideoProfile = "live",
+            VideoMinGainPercent = 0,
+            ImageProfile = "photo"
+        };
+
+        var audioBefore = SnapshotHashes(audioDir);
+        var videoBefore = SnapshotHashes(videoDir);
+        var imageBefore = SnapshotHashes(imageDir);
+
+        // E1 音频端到端 + 运行中追加 + 运行中拒绝其它类型
+        var add = service.Add(new[] { audioDir }, settings);
+        Add("引擎 E1", "音频入队（每文件一个 Segment）",
+            add.AcceptedCount == 3 && service.CurrentBatch?.Segments.Count == 3,
+            $"接受 {add.AcceptedCount}");
+
+        service.StartWorker();
+        service.Start();
+
+        var appended = false;
+        var rejectedOther = false;
+        var deadline = DateTime.UtcNow.AddMinutes(3);
+        while (DateTime.UtcNow < deadline)
+        {
+            var batch = service.CurrentBatch;
+            if (batch is null) break;
+            var running = batch.Segments.Any(s => s.State == SegmentState.Running);
+
+            if (running && !appended)
+            {
+                var appendOutcome = service.Add(new[] { extraAudio }, settings);
+                appended = appendOutcome.Appended && appendOutcome.AcceptedCount == 1;
+            }
+
+            if (running && !rejectedOther)
+            {
+                var otherOutcome = service.Add(new[] { imageDir }, settings);
+                rejectedOther = otherOutcome.AcceptedCount == 0 &&
+                                otherOutcome.Import.Rejected.Any(r => r.Reason == RejectReason.TypeMismatch);
+            }
+
+            if (!batch.HasActiveSegments()) break;
+            Thread.Sleep(300);
+        }
+
+        var finalBatch = service.CurrentBatch;
+        Add("引擎 E2", "运行中追加同类型（当前 FFmpeg 不重启）",
+            appended, appended ? "追加成功" : "未观察到运行中追加");
+        Add("引擎 E3", "运行中加其它类型被拒绝",
+            rejectedOther, rejectedOther ? "图片被拒绝" : "未观察到拒绝");
+        Add("引擎 E1", "音频批次全部完成且类型锁释放",
+            finalBatch is not null && finalBatch.Segments.All(s => s.State == SegmentState.Completed)
+            && service.LockedMediaKind == MediaKind.None,
+            $"完成 {finalBatch?.CountOf(SegmentState.Completed)} / 共 {finalBatch?.Segments.Count}，锁={service.LockedMediaKind}");
+
+        var audioAfter = SnapshotHashes(audioDir);
+        var audioChanged = audioBefore.Keys.Where(k => audioAfter.GetValueOrDefault(k) != audioBefore[k]).ToList();
+        Add("源文件保护", "音频编码前后源 SHA-256 不变", audioChanged.Count == 0,
+            audioChanged.Count == 0 ? $"{audioBefore.Count} 个文件一致" : string.Join(", ", audioChanged));
+
+        var audioOutputs = Directory.Exists(outRoot)
+            ? Directory.GetFiles(outRoot, "*.flac", SearchOption.AllDirectories).Length
+            : 0;
+        Add("引擎 E1", "音频产物已发布", audioOutputs >= 1, $"{audioOutputs} 个 .flac");
+
+        // E4 取消当前段
+        var cancelDir = Path.Combine(work, "in-cancel");
+        Directory.CreateDirectory(cancelDir);
+        for (var i = 1; i <= 6; i++)
+        {
+            RunFfmpeg($"-y -hide_banner -loglevel error -f lavfi -i sine=frequency={300 + i * 30}:duration=30:sample_rate=44100 \"{Path.Combine(cancelDir, $"c{i}.wav")}\"");
+        }
+
+        service.Add(new[] { cancelDir }, settings);
+        service.Start();
+        var sawRunning = false;
+        var cancelDeadline = DateTime.UtcNow.AddSeconds(60);
+        while (DateTime.UtcNow < cancelDeadline)
+        {
+            if (service.RunningSegment is not null) { sawRunning = true; break; }
+            Thread.Sleep(100);
+        }
+
+        service.CancelCurrent();
+        var cancelledSeen = false;
+        var pendingKept = false;
+        var cancelWait = DateTime.UtcNow.AddMinutes(2);
+        while (DateTime.UtcNow < cancelWait)
+        {
+            var batch = service.CurrentBatch;
+            if (batch is null) break;
+            if (batch.Segments.Any(s => s.State == SegmentState.Cancelled)) cancelledSeen = true;
+            if (batch.Segments.Any(s => s.State == SegmentState.Pending)) pendingKept = true;
+            if (!batch.HasActiveSegments()) break;
+            Thread.Sleep(300);
+        }
+
+        Add("引擎 E4", "取消当前段生效（exit 90 / Cancelled）",
+            sawRunning && cancelledSeen, $"运行中={sawRunning}，出现 Cancelled={cancelledSeen}");
+        Add("引擎 E4", "取消后其余 Pending 段保留", pendingKept, $"Pending 保留={pendingKept}");
+
+        var leftovers = Directory.Exists(outRoot)
+            ? Directory.GetFiles(outRoot, "*", SearchOption.AllDirectories)
+                .Count(p => Path.GetFileName(p).Contains(".partial.", StringComparison.OrdinalIgnoreCase))
+            : 0;
+        Add("引擎 E4", "取消后无 partial 半成品残留", leftovers == 0, $"{leftovers} 个 partial");
+
+        service.CancelBatch();
+
+        // E5 视频端到端
+        var videoAdd = service.Add(new[] { videoDir }, settings);
+        service.Start();
+        WaitForIdle(service, TimeSpan.FromMinutes(4));
+        var videoBatch = service.CurrentBatch;
+        Add("引擎 E5", "视频批次完成",
+            videoAdd.AcceptedCount == 1 && videoBatch is not null
+            && videoBatch.Segments.All(s => s.State == SegmentState.Completed),
+            $"状态：{string.Join(",", videoBatch?.Segments.Select(s => $"{s.State}/exit={s.ExitCode}") ?? Array.Empty<string>())}");
+
+        var videoAfter = SnapshotHashes(videoDir);
+        var videoChanged = videoBefore.Keys.Where(k => videoAfter.GetValueOrDefault(k) != videoBefore[k]).ToList();
+        Add("源文件保护", "视频编码前后源 SHA-256 不变", videoChanged.Count == 0,
+            videoChanged.Count == 0 ? $"{videoBefore.Count} 个文件一致" : string.Join(", ", videoChanged));
+
+        // E6 图片端到端（需要 libvips）
+        var imageAdd = service.Add(new[] { imageDir }, settings);
+        service.Start();
+        WaitForIdle(service, TimeSpan.FromMinutes(4));
+        var imageBatch = service.CurrentBatch;
+        var imageDone = imageBatch?.Segments.All(s => s.State == SegmentState.Completed) ?? false;
+        Add("引擎 E6", "图片批次完成（libvips）",
+            imageAdd.AcceptedCount == 1 && imageDone,
+            $"状态：{string.Join(",", imageBatch?.Segments.Select(s => $"{s.State}/exit={s.ExitCode}") ?? Array.Empty<string>())}");
+
+        var imageAfter = SnapshotHashes(imageDir);
+        var imageChanged = imageBefore.Keys.Where(k => imageAfter.GetValueOrDefault(k) != imageBefore[k]).ToList();
+        Add("源文件保护", "图片压缩前后源 SHA-256 不变", imageChanged.Count == 0,
+            imageChanged.Count == 0 ? $"{imageBefore.Count} 个文件一致" : string.Join(", ", imageChanged));
+
+        // 队列状态不写进源目录
+        var stateFilesInInputs = Directory.Exists(inputs)
+            ? Directory.GetFiles(inputs, "queue-v1.json", SearchOption.AllDirectories).Length
+            : 0;
+        Add("源文件保护", "队列快照不写入源目录", stateFilesInInputs == 0, $"{stateFilesInInputs} 个快照");
+    }
+
+    private static void WaitForIdle(QueueService service, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            var batch = service.CurrentBatch;
+            if (batch is null || !batch.HasActiveSegments()) return;
+            Thread.Sleep(300);
+        }
+    }
+
+    // ---------------- 工具 ----------------
+
+    private static string MakeDir(string root, string name)
+    {
+        var dir = Path.Combine(root, name);
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private static void WriteDummy(string dir, string name)
+    {
+        var path = Path.Combine(dir, name);
+        File.WriteAllBytes(path, Encoding.UTF8.GetBytes("fbe-selftest " + name));
+    }
+
+    private static string MakeTempUnsupported(string dir)
+    {
+        var path = Path.Combine(dir, "note.pdf");
+        File.WriteAllBytes(path, Encoding.UTF8.GetBytes("%PDF-1.4 fbe-selftest"));
+        return path;
+    }
+
+    private static Dictionary<string, string> SnapshotHashes(string root)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!Directory.Exists(root)) return map;
+        foreach (var file in Directory.GetFiles(root, "*", SearchOption.AllDirectories))
+        {
+            using var stream = File.OpenRead(file);
+            map[file] = Convert.ToHexString(SHA256.HashData(stream));
+        }
+        return map;
+    }
+
+    private static void RunFfmpeg(string arguments)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = "ffmpeg",
+            Arguments = arguments,
+            UseShellExecute = false,
+            RedirectStandardError = true,
+            RedirectStandardOutput = true,
+            CreateNoWindow = true
+        };
+        using var process = System.Diagnostics.Process.Start(psi)!;
+        process.StandardOutput.ReadToEnd();
+        var err = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        if (process.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"ffmpeg 生成素材失败（exit={process.ExitCode}）：{err}");
+        }
+    }
+}

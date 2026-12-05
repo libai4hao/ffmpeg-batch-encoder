@@ -1,0 +1,5 @@
+# 构建产物与自检工作目录：不进仓库
+bin/
+obj/
+.selftest/
+*.user

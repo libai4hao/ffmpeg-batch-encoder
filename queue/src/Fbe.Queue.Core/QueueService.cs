@@ -1,0 +1,684 @@
+using System.Text;
+
+namespace Fbe.Queue.Core;
+
+/// <summary>
+/// 队列核心：单类型锁 + 单 Worker 调度 + 追加/取消/重试/清理 + 崩溃对账。
+/// 规则见 docs/../推荐方案-TUI-单类型批次.md（R1–R5）。
+/// </summary>
+public sealed class QueueService : IDisposable
+{
+    private readonly object _gate = new();
+    private readonly QueueStore _store;
+    private readonly ImportService _importer = new();
+    private readonly EngineRunner _runner;
+    private readonly QueueSnapshot _snapshot;
+    private readonly SemaphoreSlim _signal = new(0);
+    private readonly CancellationTokenSource _cts = new();
+
+    private Task? _worker;
+    private bool _paused;
+    private Segment? _runningSegment;
+    private bool _disposed;
+
+    public event Action<string>? Message;
+    public event Action? Changed;
+
+    public QueueService(QueueStore store, string repoRoot, string logDir, string? pwshPath = null)
+    {
+        _store = store;
+        _runner = new EngineRunner(store, repoRoot, logDir, pwshPath);
+        _snapshot = store.Load();
+        Reconcile();
+    }
+
+    public EngineRunner Runner => _runner;
+
+    // ---------------- 只读视图（UI 读取；结构性变更都在锁内） ----------------
+
+    public MediaKind LockedMediaKind { get { lock (_gate) return _snapshot.LockedMediaKind; } }
+    public bool IsPaused { get { lock (_gate) return _paused; } }
+    public Batch? CurrentBatch { get { lock (_gate) return _snapshot.CurrentBatch; } }
+    public IReadOnlyList<Batch> History { get { lock (_gate) return _snapshot.History.ToList(); } }
+    public Segment? RunningSegment { get { lock (_gate) return _runningSegment; } }
+    public BatchSettings Defaults { get { lock (_gate) return _snapshot.Defaults; } }
+
+    public void UpdateDefaults(Action<BatchSettings> mutate)
+    {
+        lock (_gate)
+        {
+            mutate(_snapshot.Defaults);
+            _store.Save(_snapshot);
+        }
+        Changed?.Invoke();
+    }
+
+    public void StartWorker()
+    {
+        _worker ??= Task.Run(WorkerLoopAsync);
+    }
+
+    // ---------------- 启动对账 ----------------
+
+    private void Reconcile()
+    {
+        lock (_gate)
+        {
+            var interrupted = 0;
+            var batch = _snapshot.CurrentBatch;
+            if (batch is not null)
+            {
+                foreach (var segment in batch.Segments.Where(s => s.State == SegmentState.Running))
+                {
+                    // 崩溃恢复：Running 绝不静默变 Completed（PRD §11.1）
+                    segment.State = SegmentState.Interrupted;
+                    segment.FinishedUtc = DateTime.UtcNow;
+                    segment.Message = "应用上次异常退出，未确认完成；可重试。";
+                    interrupted++;
+                }
+            }
+
+            RecomputeLocked();
+            _store.Save(_snapshot);
+            if (interrupted > 0)
+            {
+                _store.AppendEvent("reconcile-interrupted", new { count = interrupted });
+                Raise($"启动对账：{interrupted} 个运行中任务标记为 Interrupted。");
+            }
+        }
+    }
+
+    // ---------------- 入队（追加） ----------------
+
+    public AddOutcome Add(IEnumerable<string> inputs, BatchSettings? settings = null)
+    {
+        var inputList = inputs.Where(i => !string.IsNullOrWhiteSpace(i)).ToList();
+        var known = KnownPaths();
+        var outputRoot = CurrentBatch?.Settings.OutputRoot ?? Defaults.OutputRoot;
+
+        // 扫描在锁外进行，避免大目录导入卡住界面
+        var scan = _importer.Scan(inputList, new ImportOptions
+        {
+            Recursive = settings?.Recursive ?? Defaults.Recursive,
+            StableSeconds = 2,
+            OutputRoot = string.IsNullOrWhiteSpace(outputRoot) ? null : outputRoot,
+            KnownPaths = known
+        });
+
+        AddOutcome outcome;
+        lock (_gate)
+        {
+            outcome = ApplyAddLocked(scan, settings);
+            RecomputeLocked();
+            _store.Save(_snapshot);
+        }
+
+        _store.AppendEvent("add", new
+        {
+            accepted = outcome.AcceptedCount,
+            rejected = outcome.Import.Rejected.Count,
+            batchCreated = outcome.BatchCreated,
+            appended = outcome.Appended,
+            wholeRejected = outcome.WholeRejected,
+            lockedMediaKind = _snapshot.LockedMediaKind.ToString()
+        });
+
+        Raise(outcome.Message);
+        Changed?.Invoke();
+        if (outcome.AcceptedCount > 0) _signal.Release();
+        return outcome;
+    }
+
+    private AddOutcome ApplyAddLocked(ImportResult scan, BatchSettings? settings)
+    {
+        // 扫描期间队列可能变化：再做一次去重
+        var knownNow = KnownPathsLocked();
+        foreach (var candidate in scan.Candidates.Where(c => knownNow.Contains(c.Path)).ToList())
+        {
+            scan.Candidates.Remove(candidate);
+            scan.Rejected.Add(new ImportReject
+            {
+                Path = candidate.Path,
+                Kind = candidate.Kind,
+                Reason = RejectReason.Duplicate,
+                Message = "已在队列中（Pending/Running）"
+            });
+            scan.KindCounts[candidate.Kind] = Math.Max(0, scan.CountOf(candidate.Kind) - 1);
+        }
+
+        if (scan.Candidates.Count == 0)
+        {
+            return new AddOutcome
+            {
+                Import = scan,
+                Message = BuildNoCandidateMessage(scan)
+            };
+        }
+
+        var kinds = scan.KindCounts.Where(kv => kv.Value > 0).Select(kv => kv.Key).ToList();
+        var locked = _snapshot.LockedMediaKind;
+
+        if (locked == MediaKind.None)
+        {
+            if (kinds.Count > 1)
+            {
+                // R3：队列为空时混合输入整次拒绝，避免"悄悄只选一类"
+                foreach (var candidate in scan.Candidates)
+                {
+                    scan.Rejected.Add(new ImportReject
+                    {
+                        Path = candidate.Path,
+                        Kind = candidate.Kind,
+                        Reason = RejectReason.MixedKinds,
+                        Message = "混合类型输入整次拒绝"
+                    });
+                }
+                var rejectedKinds = scan.DescribeKinds();
+                scan.Candidates.Clear();
+                scan.KindCounts.Clear();
+                return new AddOutcome
+                {
+                    Import = scan,
+                    WholeRejected = true,
+                    Message = "一次只能加入一类，请分别添加视频、图片或音频。\n" +
+                              $"本次已拒绝：{rejectedKinds}。"
+                };
+            }
+
+            var kind = kinds[0];
+            ArchiveIfFinishedLocked();
+            var batch = new Batch
+            {
+                MediaKind = kind,
+                State = BatchState.Idle,
+                Settings = settings?.Clone() ?? Defaults.Clone()
+            };
+            _snapshot.CurrentBatch = batch;
+            AddSegmentsLocked(batch, scan.Candidates);
+
+            return new AddOutcome
+            {
+                Import = scan,
+                BatchCreated = true,
+                AcceptedCount = scan.Candidates.Count,
+                Message = $"已新建{MediaKinds.KindLabel(kind)}批次：{scan.DescribeKinds()}。" + RejectTail(scan)
+            };
+        }
+
+        // 已锁定：只接受同类型，其它类型逐项拒绝并汇总
+        var accepted = new List<ImportCandidate>();
+        foreach (var candidate in scan.Candidates)
+        {
+            if (candidate.Kind == locked)
+            {
+                accepted.Add(candidate);
+            }
+            else
+            {
+                scan.Rejected.Add(new ImportReject
+                {
+                    Path = candidate.Path,
+                    Kind = candidate.Kind,
+                    Reason = RejectReason.TypeMismatch,
+                    Message = $"当前批次是{MediaKinds.KindLabel(locked)}，不能加入{MediaKinds.KindLabel(candidate.Kind)}"
+                });
+            }
+        }
+
+        var rejectedSummary = DescribeRejectedKinds(scan);
+        scan.Candidates.Clear();
+        scan.KindCounts.Clear();
+        foreach (var candidate in accepted)
+        {
+            scan.Candidates.Add(candidate);
+            scan.KindCounts[candidate.Kind] = scan.CountOf(candidate.Kind) + 1;
+        }
+
+        var current = _snapshot.CurrentBatch;
+        if (accepted.Count == 0 || current is null)
+        {
+            return new AddOutcome
+            {
+                Import = scan,
+                WholeRejected = accepted.Count == 0,
+                Message = $"当前批次是「{MediaKinds.KindLabel(locked)}」，不能加入其它类型。\n" +
+                          $"请等{MediaKinds.KindLabel(locked)}批次完成，或取消整个批次后再切换类型。\n" +
+                          $"本次已拒绝：{rejectedSummary}。"
+            };
+        }
+
+        current.AppendedCount++;
+        AddSegmentsLocked(current, accepted);
+
+        return new AddOutcome
+        {
+            Import = scan,
+            Appended = true,
+            AcceptedCount = accepted.Count,
+            Message = $"已追加 {accepted.Count} 个{MediaKinds.KindLabel(locked)}到当前批次尾部（当前任务不受影响）。" +
+                      (rejectedSummary.Length > 0 ? $"\n本次已拒绝：{rejectedSummary}。" : string.Empty)
+        };
+    }
+
+    private void AddSegmentsLocked(Batch batch, List<ImportCandidate> candidates)
+    {
+        if (batch.MediaKind == MediaKind.Image)
+        {
+            // 图片引擎 -InputPath 是 string[]：本次添加的全部图片放进一个 Segment
+            batch.Segments.Add(new Segment { Inputs = candidates.Select(c => c.Path).ToList() });
+            return;
+        }
+
+        // 视频/音频：每文件一个 Segment（引擎只接受单文件或单目录，避免重复扫描）
+        foreach (var candidate in candidates)
+        {
+            batch.Segments.Add(new Segment { Inputs = new List<string> { candidate.Path } });
+        }
+    }
+
+    private static string DescribeRejectedKinds(ImportResult scan)
+    {
+        var video = scan.Rejected.Count(r => r.Reason == RejectReason.TypeMismatch && r.Kind == MediaKind.Video);
+        var image = scan.Rejected.Count(r => r.Reason == RejectReason.TypeMismatch && r.Kind == MediaKind.Image);
+        var audio = scan.Rejected.Count(r => r.Reason == RejectReason.TypeMismatch && r.Kind == MediaKind.Audio);
+        var parts = new List<string>();
+        if (video > 0) parts.Add($"{video} 个视频");
+        if (image > 0) parts.Add($"{image} 个图片");
+        if (audio > 0) parts.Add($"{audio} 个音频");
+        var other = scan.Rejected.Count(r => r.Reason != RejectReason.TypeMismatch);
+        if (other > 0) parts.Add($"{other} 个其它（不支持/重复/工具产物）");
+        return parts.Count == 0 ? "0 个" : string.Join("、", parts);
+    }
+
+    private static string RejectTail(ImportResult scan)
+    {
+        if (scan.Rejected.Count == 0) return string.Empty;
+        var unsupported = scan.Rejected.Count(r => r.Reason == RejectReason.Unsupported);
+        var duplicate = scan.Rejected.Count(r => r.Reason == RejectReason.Duplicate);
+        var toolOutput = scan.Rejected.Count(r => r.Reason == RejectReason.ToolOutput);
+        var unstable = scan.Rejected.Count(r => r.Reason == RejectReason.Unstable);
+        var parts = new List<string>();
+        if (unsupported > 0) parts.Add($"不支持 {unsupported}");
+        if (duplicate > 0) parts.Add($"重复 {duplicate}");
+        if (toolOutput > 0) parts.Add($"工具产物 {toolOutput}");
+        if (unstable > 0) parts.Add($"写入中 {unstable}");
+        var rest = scan.Rejected.Count - unsupported - duplicate - toolOutput - unstable;
+        if (rest > 0) parts.Add($"其它 {rest}");
+        return $"\n已跳过：{string.Join("、", parts)}。";
+    }
+
+    private static string BuildNoCandidateMessage(ImportResult scan)
+    {
+        if (scan.Rejected.Count == 0) return "没有可入队的文件。";
+        var lines = new List<string> { "没有可入队的文件。" };
+        foreach (var group in scan.Rejected.GroupBy(r => r.Reason))
+        {
+            lines.Add($"- {ReasonLabel(group.Key)}：{group.Count()} 个（例：{Path.GetFileName(group.First().Path)}）");
+        }
+        return string.Join("\n", lines);
+    }
+
+    private static string ReasonLabel(RejectReason reason) => reason switch
+    {
+        RejectReason.NotFound => "路径不存在或无法读取",
+        RejectReason.Unsupported => "不支持的类型",
+        RejectReason.ToolOutput => "本工具产物/sidecar",
+        RejectReason.Duplicate => "已在队列中",
+        RejectReason.Unstable => "文件仍在写入",
+        RejectReason.InOutputRoot => "位于输出根内",
+        RejectReason.TypeMismatch => "类型与当前批次不符",
+        RejectReason.MixedKinds => "混合类型",
+        _ => reason.ToString()
+    };
+
+    private HashSet<string> KnownPaths()
+    {
+        lock (_gate) return KnownPathsLocked();
+    }
+
+    private HashSet<string> KnownPathsLocked()
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var batch = _snapshot.CurrentBatch;
+        if (batch is null) return set;
+        foreach (var segment in batch.Segments.Where(s => s.State.IsActive()))
+        {
+            foreach (var input in segment.Inputs) set.Add(input);
+        }
+        return set;
+    }
+
+    // ---------------- 控制 ----------------
+
+    public void Start()
+    {
+        lock (_gate)
+        {
+            _paused = false;
+            RecomputeLocked();
+            _store.Save(_snapshot);
+        }
+        _signal.Release();
+        Raise("开始派发队列。");
+        Changed?.Invoke();
+    }
+
+    public void Pause()
+    {
+        lock (_gate)
+        {
+            _paused = true;
+            RecomputeLocked();
+            _store.Save(_snapshot);
+        }
+        Raise("已暂停派发（当前正在编码的任务继续）。");
+        Changed?.Invoke();
+    }
+
+    public void CancelCurrent()
+    {
+        Segment? running;
+        lock (_gate) running = _runningSegment;
+        if (running is null)
+        {
+            Raise("当前没有运行中的任务。");
+            return;
+        }
+
+        // 直接写取消文件：即使引擎进程尚未注册到 runner 也不会丢（避免启动竞态）
+        var ok = WriteCancelFile(running);
+        _runner.RequestCancel(running);   // 已注册时顺便启动宽限计时
+        _store.AppendEvent("cancel-current", new { segmentId = running.Id, requested = ok });
+        Raise(ok
+            ? $"已请求取消：{running.DisplayName}（引擎在阶段边界退出，超时 {_runner.CancelGraceSeconds}s 则终止进程树）。"
+            : "取消请求写入失败。");
+        Changed?.Invoke();
+    }
+
+    private static bool WriteCancelFile(Segment segment)
+    {
+        if (string.IsNullOrWhiteSpace(segment.CancelPath)) return false;
+        try
+        {
+            File.WriteAllText(segment.CancelPath, "cancel");
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public void CancelBatch()
+    {
+        lock (_gate)
+        {
+            var batch = _snapshot.CurrentBatch;
+            if (batch is null)
+            {
+                Raise("当前没有批次。");
+                return;
+            }
+
+            foreach (var segment in batch.Segments.Where(s => s.State == SegmentState.Pending))
+            {
+                segment.State = SegmentState.Cancelled;
+                segment.FinishedUtc = DateTime.UtcNow;
+                segment.Message = "批次被取消";
+            }
+            batch.State = BatchState.Cancelled;
+            RecomputeLocked();
+            _store.Save(_snapshot);
+        }
+
+        var running = _runningSegment;
+        if (running is not null)
+        {
+            WriteCancelFile(running);
+            _runner.RequestCancel(running);
+        }
+        _store.AppendEvent("cancel-batch", new { });
+        Raise("已取消整个批次；类型锁将在当前任务结束后释放。");
+        Changed?.Invoke();
+    }
+
+    public void RetryFailed()
+    {
+        int count;
+        lock (_gate)
+        {
+            var batch = _snapshot.CurrentBatch;
+            if (batch is null)
+            {
+                Raise("当前没有批次。");
+                return;
+            }
+
+            count = 0;
+            foreach (var segment in batch.Segments.Where(s =>
+                         s.State is SegmentState.Failed or SegmentState.Interrupted or SegmentState.Cancelled))
+            {
+                segment.State = SegmentState.Pending;
+                segment.Attempt++;
+                segment.JobId = null;
+                segment.ProgressPath = null;
+                segment.ResultPath = null;
+                segment.CancelPath = null;
+                segment.StartedUtc = null;
+                segment.FinishedUtc = null;
+                segment.ExitCode = null;
+                segment.EngineStatus = null;
+                segment.SkipReason = null;
+                segment.Message = null;
+                segment.OutputPath = null;
+                segment.Percent = 0;
+                segment.Stage = "";
+                count++;
+            }
+
+            if (count > 0)
+            {
+                if (batch.State is BatchState.Completed or BatchState.Cancelled) batch.State = BatchState.Idle;
+                RecomputeLocked();
+                _store.Save(_snapshot);
+            }
+        }
+
+        if (count == 0)
+        {
+            Raise("没有可重试的失败/中断/取消任务。");
+            return;
+        }
+
+        _store.AppendEvent("retry", new { count });
+        Raise($"已重新排队 {count} 个任务（不复用旧 partial）。");
+        _signal.Release();
+        Changed?.Invoke();
+    }
+
+    public void ClearFinished()
+    {
+        lock (_gate)
+        {
+            var batch = _snapshot.CurrentBatch;
+            if (batch is null) return;
+
+            batch.Segments.RemoveAll(s => s.State.IsTerminal());
+            if (batch.Segments.Count == 0)
+            {
+                _snapshot.History.Insert(0, batch);
+                while (_snapshot.History.Count > 20) _snapshot.History.RemoveAt(_snapshot.History.Count - 1);
+                _snapshot.CurrentBatch = null;
+            }
+
+            RecomputeLocked();
+            _store.Save(_snapshot);
+        }
+
+        _store.AppendEvent("clear-finished", new { });
+        Raise("已清理完成项（只影响队列展示，不删除任何媒体、sidecar 或报告）。");
+        Changed?.Invoke();
+    }
+
+    private void ArchiveIfFinishedLocked()
+    {
+        var batch = _snapshot.CurrentBatch;
+        if (batch is null) return;
+        if (batch.HasActiveSegments()) return;
+
+        _snapshot.History.Insert(0, batch);
+        while (_snapshot.History.Count > 20) _snapshot.History.RemoveAt(_snapshot.History.Count - 1);
+        _snapshot.CurrentBatch = null;
+    }
+
+    // ---------------- 调度 ----------------
+
+    private async Task WorkerLoopAsync()
+    {
+        while (!_cts.IsCancellationRequested)
+        {
+            Segment? next = null;
+            Batch? batch = null;
+
+            lock (_gate)
+            {
+                var current = _snapshot.CurrentBatch;
+                if (!_paused && current is not null && current.HasActiveSegments())
+                {
+                    next = current.Segments.FirstOrDefault(s => s.State == SegmentState.Pending);
+                    if (next is not null)
+                    {
+                        batch = current;
+                        next.State = SegmentState.Running;
+                        next.StartedUtc = DateTime.UtcNow;
+                        next.JobId = Guid.NewGuid().ToString("N");
+                        next.ProgressPath = Path.Combine(_store.JobsDir, next.JobId + ".progress.jsonl");
+                        next.ResultPath = Path.Combine(_store.JobsDir, next.JobId + ".result.json");
+                        next.CancelPath = Path.Combine(_store.JobsDir, next.JobId + ".cancel");
+                        _runningSegment = next;
+                        RecomputeLocked();
+                        _store.Save(_snapshot);
+                    }
+                }
+            }
+
+            if (next is null || batch is null)
+            {
+                try { await _signal.WaitAsync(TimeSpan.FromMilliseconds(500), _cts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+                continue;
+            }
+
+            _store.AppendEvent("segment-start", new { segmentId = next.Id, jobId = next.JobId, inputs = next.Inputs });
+
+            EngineOutcome outcome;
+            try
+            {
+                outcome = await _runner.RunAsync(batch, next, _ => { }, _cts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                outcome = new EngineOutcome { ExitCode = -1, Status = "failed", ResultMissing = true };
+                Raise($"任务异常：{next.DisplayName} — {ex.Message}");
+            }
+
+            lock (_gate)
+            {
+                ApplyOutcomeLocked(next, outcome);
+                if (ReferenceEquals(_runningSegment, next)) _runningSegment = null;
+                RecomputeLocked();
+                _store.Save(_snapshot);
+            }
+
+            _store.AppendEvent("segment-finish", new
+            {
+                segmentId = next.Id,
+                jobId = next.JobId,
+                exitCode = outcome.ExitCode,
+                status = outcome.Status,
+                state = next.State.ToString()
+            });
+
+            Raise($"{next.DisplayName} → {next.State}（exit={outcome.ExitCode}）。");
+            Changed?.Invoke();
+        }
+    }
+
+    private static void ApplyOutcomeLocked(Segment segment, EngineOutcome outcome)
+    {
+        segment.FinishedUtc = DateTime.UtcNow;
+        segment.ExitCode = outcome.ExitCode;
+        segment.EngineStatus = outcome.Status;
+        segment.OutputPath = outcome.Output;
+        segment.SkipReason = outcome.SkipReason;
+        segment.ManifestPath = outcome.ManifestPath;
+        segment.ValidationLevel = outcome.ValidationLevel;
+        segment.RunId = outcome.RunId;
+
+        var note = new StringBuilder();
+        if (outcome.Killed) note.Append("取消超时，进程树已终止；");
+        if (outcome.ResultMissing) note.Append("result.json 缺失；");
+        if (!string.IsNullOrWhiteSpace(outcome.SkipReason)) note.Append($"skipReason={outcome.SkipReason}；");
+        if (!string.IsNullOrWhiteSpace(outcome.ValidationLevel)) note.Append($"验证={outcome.ValidationLevel}；");
+        if (outcome.LogPath is not null) note.Append($"日志 {outcome.LogPath}");
+        segment.Message = note.ToString().TrimEnd('；');
+
+        segment.State = outcome.Killed
+            ? SegmentState.Cancelled
+            : outcome.ExitCode == 90 || string.Equals(outcome.Status, "cancelled", StringComparison.OrdinalIgnoreCase)
+                ? SegmentState.Cancelled
+                : outcome.ExitCode == 0
+                    ? SegmentState.Completed
+                    : SegmentState.Failed;
+    }
+
+    private void RecomputeLocked()
+    {
+        var batch = _snapshot.CurrentBatch;
+        if (batch is null)
+        {
+            _snapshot.LockedMediaKind = MediaKind.None;
+            return;
+        }
+
+        var anyRunning = batch.Segments.Any(s => s.State == SegmentState.Running);
+        var anyPending = batch.Segments.Any(s => s.State == SegmentState.Pending);
+
+        if (anyRunning || anyPending)
+        {
+            batch.State = _paused ? BatchState.Paused : (anyRunning ? BatchState.Running : BatchState.Idle);
+        }
+        else if (batch.State != BatchState.Cancelled)
+        {
+            batch.State = BatchState.Completed;
+        }
+
+        // R1/R5：批次全部终态即释放类型锁，队列回到 Idle，可切换媒体类型
+        _snapshot.LockedMediaKind = batch.HasActiveSegments() ? batch.MediaKind : MediaKind.None;
+    }
+
+    private void Raise(string message)
+    {
+        try { Message?.Invoke(message); } catch { /* UI 异常不影响队列 */ }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        _cts.Cancel();
+        try { _worker?.Wait(TimeSpan.FromSeconds(5)); } catch { /* 忽略 */ }
+
+        var running = _runningSegment;
+        if (running is not null)
+        {
+            // 退出前请求协作取消，避免留下半成品
+            WriteCancelFile(running);
+            _runner.RequestCancel(running);
+        }
+
+        _cts.Dispose();
+        _signal.Dispose();
+    }
+}

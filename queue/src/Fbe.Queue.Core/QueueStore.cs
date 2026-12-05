@@ -1,0 +1,110 @@
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Fbe.Queue.Core;
+
+/// <summary>
+/// 队列持久化：queue-v1.json 原子快照 + queue-events.jsonl 追加事件。
+/// 只写 StateLocation（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\queue），绝不写源目录。
+/// </summary>
+public sealed class QueueStore
+{
+    private readonly object _gate = new();
+
+    public string StateDir { get; }
+    public string SnapshotPath => Path.Combine(StateDir, "queue-v1.json");
+    public string BackupPath => SnapshotPath + ".bak";
+    public string EventsPath => Path.Combine(StateDir, "queue-events.jsonl");
+    public string JobsDir => Path.Combine(StateDir, "jobs");
+
+    public static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        Converters = { new JsonStringEnumConverter() },
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    public QueueStore(string stateDir)
+    {
+        StateDir = Path.GetFullPath(stateDir);
+        Directory.CreateDirectory(StateDir);
+        Directory.CreateDirectory(JobsDir);
+    }
+
+    public static string DefaultStateDir => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "FFmpegBatchEncoder", "queue");
+
+    public QueueSnapshot Load()
+    {
+        lock (_gate)
+        {
+            foreach (var candidate in new[] { SnapshotPath, BackupPath })
+            {
+                if (!File.Exists(candidate)) continue;
+                try
+                {
+                    var json = File.ReadAllText(candidate, Encoding.UTF8);
+                    var snapshot = JsonSerializer.Deserialize<QueueSnapshot>(json, JsonOptions);
+                    if (snapshot is not null) return snapshot;
+                }
+                catch (Exception ex)
+                {
+                    // 坏快照不静默丢弃：改名留证，再退到 .bak
+                    var quarantine = candidate + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+                    try { File.Move(candidate, quarantine, true); } catch { /* 尽力而为 */ }
+                    AppendEventLocked("snapshot-corrupt", new { path = candidate, error = ex.Message });
+                }
+            }
+
+            return new QueueSnapshot();
+        }
+    }
+
+    public void Save(QueueSnapshot snapshot)
+    {
+        lock (_gate)
+        {
+            snapshot.SavedUtc = DateTime.UtcNow;
+            var tmp = SnapshotPath + ".tmp";
+            var json = JsonSerializer.Serialize(snapshot, JsonOptions);
+            File.WriteAllText(tmp, json, new UTF8Encoding(false));
+
+            if (File.Exists(SnapshotPath))
+            {
+                // Replace = 原子替换并把旧文件留成 .bak
+                File.Replace(tmp, SnapshotPath, BackupPath, ignoreMetadataErrors: true);
+            }
+            else
+            {
+                File.Move(tmp, SnapshotPath);
+            }
+        }
+    }
+
+    public void AppendEvent(string type, object payload) => AppendEventLocked(type, payload);
+
+    private void AppendEventLocked(string type, object payload)
+    {
+        lock (_gate)
+        {
+            var line = JsonSerializer.Serialize(new
+            {
+                timestampUtc = DateTime.UtcNow.ToString("O"),
+                type,
+                payload
+            }, JsonOptions);
+            try
+            {
+                File.AppendAllText(EventsPath, line + Environment.NewLine, new UTF8Encoding(false));
+            }
+            catch
+            {
+                // 事件日志写失败不影响队列主流程（与引擎 progress 写失败降级同理）
+            }
+        }
+    }
+}

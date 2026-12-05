@@ -1,0 +1,114 @@
+# fbe-queue：媒体队列 TUI 前端（MVP）
+
+适用基线：仓库 V3.24.0（引擎层队列机器接口已交付）。
+设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
+以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
+
+本目录是**独立于 PowerShell 引擎的 .NET 10 前端**：
+
+```text
+queue/
+  src/Fbe.Queue.Core/    队列核心（前端无关）：模型、原子快照、导入、类型锁、调度、引擎适配、崩溃对账
+  src/Fbe.Tui/           Terminal.Gui 2.6 前端 + 命令行入口（fbe-queue）
+```
+
+引擎脚本（`Compress-Video.ps1` / `Compress-Image.ps1` / `Compress-Audio.ps1`）**一行未改**，
+前端只通过已交付的四个队列参数驱动它们。
+
+## 1. 构建与运行
+
+```powershell
+dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe            # 启动 TUI
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 20 项
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端
+```
+
+需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
+引擎仓库根目录自动向上查找，也可用 `--repo <目录>` 指定。
+
+| 选项 | 含义 | 默认 |
+|---|---|---|
+| `--state-dir` | 队列状态目录（`queue-v1.json`、`queue-events.jsonl`、`jobs/`） | `%LOCALAPPDATA%\FFmpegBatchEncoder\queue` |
+| `--log-dir` | 队列日志目录（每任务 `queue-<jobId>.log`） | `%LOCALAPPDATA%\FFmpegBatchEncoder\logs` |
+| `--repo` | 引擎脚本所在仓库根目录 | 自动查找 |
+
+## 2. 入队方式（拖动 = 粘贴路径）
+
+| 入口 | 用法 |
+|---|---|
+| TUI 内 | 按 `Enter` 或 `F2`，输入或粘贴路径，回车；可一次多行/多路径 |
+| 终端拖入 | 把文件或文件夹拖到 Windows Terminal 窗口，终端会粘贴路径，回车即入队 |
+| 命令行 | `fbe-queue add <路径...>`；已有实例时通过命名管道转交，不会启动第二个实例 |
+
+说明：终端拖入是"拖到终端 = 粘贴路径"，不是 OLE 拖放；多文件时终端会粘贴多个带引号路径，
+`MediaKinds.SplitInputLine` 负责解析。**要真正的资源管理器松手入队，需要 WPF 前端**
+（Queue.Core 可直接复用，见《WPF-vs-TUI 方案评估》）。
+
+## 3. TUI 按键
+
+功能键为主，字母为辅：**中文输入法激活时，单字母会被输入法候选栏吞掉**（实测按 `a` 只会弹出
+候选栏、命令不进应用），功能键和回车不受影响。日常建议用功能键；字母键在英文输入下同样可用。
+
+| 功能键 | 字母 | 作用 |
+|---|---|---|
+| `Enter` / `F2` | `a` | 添加文件/文件夹（入队） |
+| `F5` | `s` | 开始派发 |
+| `F7` | `p` | 暂停 / 继续（只停止派发下一段，当前 FFmpeg 不受影响） |
+| `F8` | `c` | 取消当前段（写取消文件；引擎在阶段边界退出 90，超时 30s 终止进程树） |
+| `F9` | `C` | 取消整批（当前段取消 + 其余 Pending 标记取消，批次结束释放类型锁） |
+| `F3` | `r` | 重试失败/中断/取消的段（新 attempt，不复用旧 partial） |
+| `F4` | `x` | 清理完成项（只影响队列展示，不删媒体、sidecar 或报告） |
+| `F12` | `q` | 退出 |
+
+路径输入行里同样建议切到英文输入，或直接拖入/粘贴路径（粘贴不受输入法影响）。
+
+## 4. 核心规则（与推荐方案一致）
+
+- **R1 单类型锁**：首次成功添加决定类型并加锁；锁未释放前其它类型在入口直接拒绝，不入队、不建批次。
+- **R2 同类型追加**：追加为批次尾部的新 Pending Segment；当前 Segment 的 FFmpeg 不重启、不注入。
+- **R3 混合输入**：队列为空时混合类型整次拒绝并列出各类数量；已锁定时只接受同类型。
+- **R4 不移动源文件**：导入只读 `FileInfo` 元数据，不 Copy/Move/Rename/Delete，不建硬链接或符号链接；
+  队列状态只写状态目录；引擎只读源文件。
+- **R5 一个活动批次**：单 Worker，一次一个 Segment；批次全部终态后释放类型锁，可切换类型。
+
+## 5. 实现要点
+
+- **快照原子写**：`queue-v1.json.tmp` → `File.Replace`（旧文件留成 `.bak`）；坏快照改名留证后回退 `.bak`。
+- **事件日志**：`queue-events.jsonl` 追加（add / segment-start / segment-finish / cancel-* / retry / reconcile）。
+- **导入过滤**：跳过 reparse point、隐藏/系统、`.` 开头目录、`_logs`、`_ffmpeg-reports`、输出根子树，
+  以及本工具产物（`*.hevc.mp4`、`*.optimized.*`、`*.archive.flac`、`*.portable.m4a`、`*.compact.opus`、
+  `*.partial.*`）与 sidecar；最近写入的文件做稳定判定（2 秒内大小/mtime 不变才入队）。
+- **去重**：规范化完整路径 + 大小写不敏感，仅与当前批次 Pending/Running 段比较。
+- **引擎调用**：`pwsh -NoProfile -NonInteractive -File <引擎> … -ExitWithCode -QueueJobId … -QueueProgressPath …
+  -QueueResultPath … -CancelFilePath …`；参数用 `ArgumentList` 传递，不拼 shell。
+- **进程树**：Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），取消超时或应用退出不留孤儿 ffmpeg。
+- **进度**：增量 tail progress JSONL，只更新内存，不每次重写快照。
+- **崩溃对账**：启动时 `Running` 段一律标 `Interrupted`（绝不静默标 Completed），`Pending` 保留。
+
+## 6. MVP 范围与已知限制
+
+做：单实例 TUI、路径/命令行/终端拖入入队、目录递归、单类型锁与拒绝提示、开始/暂停/取消/重试/清理、
+原子快照、事件日志、崩溃恢复、源文件只读。
+
+未做（后续）：真 OLE 拖放（需 WPF）、跨类型排队（按决策直接拒绝）、多 Worker 并发、
+报告 Review Bundle、精确 ETA、视频/音频 `-InputListPath`（当前视频/音频每文件一个 Segment）。
+
+已知限制：
+
+- 取消是协作式的：引擎在阶段边界检查取消文件；超时后前端终止进程树，此时引擎来不及清理的
+  `*.partial.*` 不会被前端删除（partial 不带 jobId，前端不做猜测性删除），只记日志。
+- 图片转 JPEG 时前端自动传 `-AlphaBackground "255 255 255"`（引擎要求，否则启动即报错）。
+- 图片任务由队列强制 `-MaxWorkers 1`。
+- 引擎日志仍在各自输出目录的 `_logs`；队列日志在 `--log-dir`。
+- Terminal.Gui 2.6 的静态 `Application` API 已标记过时（编译有 5 条 CS0618 警告），后续可迁移到 `IApplication`。
+
+## 7. 自检覆盖
+
+`fbe-queue selftest`（20 项核心）与 `fbe-queue selftest --engines`（共 34 项）覆盖：
+导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
+崩溃对账、路径解析、音频/视频/图片真实引擎端到端、运行中追加、运行中拒绝其它类型、
+取消当前段（exit 90 / Cancelled）、取消后无 partial 残留、全程源文件 SHA-256 不变、
+队列快照不写入源目录。
