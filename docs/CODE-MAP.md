@@ -470,7 +470,7 @@ Phase 2 追加的续跑与记账项：
 | `Fbe.Queue.Core/Models.cs` | 快照模型（`QueueSnapshot` / `Batch` / `Segment` / `BatchSettings`）、拒绝原因枚举 | 加字段走 `DefaultIgnoreCondition`，旧快照缺字段要有缺省 |
 | `Fbe.Queue.Core/JobObject.cs` | 进程 Job Object 绑定，父进程消失时带走子进程树 | 改这里会影响"取消后无残留"的断言 |
 | `Fbe.Tui/Program.cs` | 命令行入口（`tui` / `add` / `status` / `selftest` / `help`，第一个位置参数是模式时等价 `add`）、`Parse` 解析（`--mode` / `--out` / `--here`）、`ApplyOverrides` 写默认设置、`OutputModeText` 统一文案、单实例 Mutex + 命名管道 | `add` 的"抢不到实例就退出 2"是单写入者约定，别绕过；新增选项要同步 `Program.Usage` 与 `queue/README.md` 选项表 |
-| `Fbe.Tui/QueueTui.cs` | Terminal.Gui 界面、功能键（F6 模式选择面板 / F10 输出方式面板）、首次启动「模式 → 输出方式」两问向导、定时刷新（从 `SegmentsSnapshot()` 取数） | 不要在定时器里直接枚举 `CurrentBatch.Segments`；开始派发前必须过 `NeedsOutputRoot()` 守卫 |
+| `Fbe.Tui/QueueTui.cs` | Terminal.Gui 界面、功能键（F6 模式选择面板 / F10 输出方式面板，输入行开着时功能键仍生效）、首次启动「模式 → 输出方式」两问向导、定时刷新（从 `SegmentsSnapshot()` 取数） | 不要在定时器里直接枚举 `CurrentBatch.Segments`；开始派发前必须过 `NeedsOutputRoot()` 守卫 |
 | `Fbe.Tui/SelfTest.cs` | 核心 + 真实引擎自检；项数的单一事实源 `CoreCheckCount` / `EngineCheckCount` | 加断言必须同步这两个常量、`queue/README.md` 与本文的 `queue-selftest` 标记 |
 
 不变量（改动前先读）：单写入者（TUI 持 Mutex，`add` 只通过管道投递）；快照原子替换，绝不写源目录；

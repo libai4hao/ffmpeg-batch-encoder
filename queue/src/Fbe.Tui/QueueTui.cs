@@ -319,13 +319,32 @@ public static class QueueTui
             /// <summary>开始前拦住"没输出根"：引擎会在派发那一刻抛错，那时用户只看到失败段。</summary>
             void StartIfReady()
             {
+                if (pickerList.Visible) return;   // 面板的键处理会再调进来，别重复弹
+
+                var batch = service.CurrentBatch;
+                var pending = batch?.CountOf(SegmentState.Pending) ?? 0;
+                var running = batch?.CountOf(SegmentState.Running) ?? 0;
+
+                // 任何一次 F5 都要有回音：空队列时以前是"什么都没发生"
+                if (batch is null || (pending == 0 && running == 0))
+                {
+                    PushMessage(batch is null
+                        ? "队列是空的：先按 Enter/F2 添加文件或文件夹（把文件拖进本窗口也行），再按 F5。"
+                        : "当前批次没有待处理的段：Enter 追加文件，或 F4 清理已完成项后重新入队。");
+                    Refresh();
+                    return;
+                }
+
                 if (NeedsOutputRoot())
                 {
                     PushMessage("还没说产物放哪：选「源文件旁」或「指定目录」（F10），再按 F5。");
                     OpenOutputPicker();
                     return;
                 }
+
                 service.Start();
+                PushMessage($"开始派发：{pending} 个待处理段。");
+                Refresh();
             }
 
             void SubmitInput()
@@ -395,9 +414,39 @@ public static class QueueTui
 
             win.KeyDown += (_, key) =>
             {
-                if (input.Visible) return;
+                // 输入行开着时，过去是一律 return：于是「路径：」框还在屏幕上按 F5 就完全没反应
+                // （用户看到的就是"按 F5 不动"）。改成：功能键照常生效，F5 顺便把已输入的路径提交掉。
+                if (input.Visible)
+                {
+                    if (!IsFunctionKey(key)) return;
+                    if (key.Equals(Key.F5))
+                    {
+                        SubmitInput();
+                        StartIfReady();
+                        key.Handled = true;
+                        return;
+                    }
+                    HideInput();
+                }
+
                 // 选择面板开着时，功能键不许穿透去触发开始/取消
-                if (pickerList.Visible) { HandlePickerKey(key); key.Handled = true; return; }
+                if (pickerList.Visible)
+                {
+                    if (HandlePickerKey(key))
+                    {
+                        key.Handled = true;
+                        return;
+                    }
+                    // F5 = 确认当前这一项再继续；其它功能键先收起面板再照常执行
+                    if (key.Equals(Key.F5))
+                    {
+                        ApplyPicker();
+                        StartIfReady();
+                        key.Handled = true;
+                        return;
+                    }
+                    ClosePicker();
+                }
 
                 // 先判功能键/回车：中文输入法激活时单字母会被输入法拦截，功能键不会。
                 if (key.Equals(Key.Enter) || key.Equals(Key.F2)) { ShowInput("add"); return; }
@@ -491,8 +540,13 @@ public static class QueueTui
         return 0;
     }
 
-    private static string ProfileText(Batch batch) => batch.MediaKind switch
-    {
+    /// <summary>F1–F12。输入行开着时只有功能键还要能被窗口接住（字母必须留给输入框）。</summary>
+    private static bool IsFunctionKey(Key key) =>
+        key.Equals(Key.F1) || key.Equals(Key.F2) || key.Equals(Key.F3) || key.Equals(Key.F4)
+        || key.Equals(Key.F5) || key.Equals(Key.F6) || key.Equals(Key.F7) || key.Equals(Key.F8)
+        || key.Equals(Key.F9) || key.Equals(Key.F10) || key.Equals(Key.F11) || key.Equals(Key.F12);
+
+    private static string ProfileText(Batch batch) => batch.MediaKind switch    {
         MediaKind.Video => batch.Settings.VideoProfile,
         MediaKind.Image => $"{batch.Settings.ImageProfile}/{batch.Settings.ImageTargetFormat}",
         MediaKind.Audio => batch.Settings.AudioPreset,
