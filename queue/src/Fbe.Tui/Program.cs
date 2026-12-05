@@ -14,59 +14,13 @@ public static class Program
 {
     public static int Main(string[] args)
     {
-        string? stateDir = null;
-        string? repoRoot = null;
-        string? logDir = null;
-        int? chunkSize = null;
-        string? mode = null;
-        string? output = null;
-        var rest = new List<string>();
+        var parsed = Parse(args);
+        if (parsed.Error is not null) return Usage(parsed.Error);
+        if (parsed.Command == "help") return Usage();
 
-        for (var i = 0; i < args.Length; i++)
-        {
-            switch (args[i])
-            {
-                case "--state-dir":
-                    if (i + 1 >= args.Length) return Usage("--state-dir 需要目录参数");
-                    stateDir = args[++i];
-                    break;
-                case "--repo":
-                    if (i + 1 >= args.Length) return Usage("--repo 需要目录参数");
-                    repoRoot = args[++i];
-                    break;
-                case "--log-dir":
-                    if (i + 1 >= args.Length) return Usage("--log-dir 需要目录参数");
-                    logDir = args[++i];
-                    break;
-                case "--mode":
-                    if (i + 1 >= args.Length) return Usage("--mode 需要模式名");
-                    mode = args[++i];
-                    if (Modes.Find(mode) is null) return Usage($"未知模式：{mode}；可选 {Modes.Ids}");
-                    break;
-                case "--output":
-                    if (i + 1 >= args.Length) return Usage("--output 需要目录参数");
-                    try
-                    {
-                        output = Path.GetFullPath(args[++i]);
-                    }
-                    catch (Exception ex)
-                    {
-                        return Usage($"--output 不是有效路径：{ex.Message}");
-                    }
-                    break;
-                case "--chunk-size":
-                    if (i + 1 >= args.Length) return Usage("--chunk-size 需要整数参数");
-                    if (!int.TryParse(args[++i], out var parsedChunk) || parsedChunk < 1 || parsedChunk > 500)
-                    {
-                        return Usage("--chunk-size 必须是 1~500 的整数");
-                    }
-                    chunkSize = parsedChunk;
-                    break;
-                default:
-                    rest.Add(args[i]);
-                    break;
-            }
-        }
+        var stateDir = parsed.StateDir;
+        var repoRoot = parsed.RepoRoot;
+        var logDir = parsed.LogDir;
 
         var stateNote = "";
         var logNote = "";
@@ -100,33 +54,25 @@ public static class Program
             return 2;
         }
 
-        var command = rest.Count == 0 ? "tui" : rest[0].ToLowerInvariant();
+        var command = parsed.Command;
 
         try
         {
             switch (command)
             {
-                case "help":
-                case "--help":
-                case "-h":
-                    return Usage();
-
                 case "add":
-                    return AddCommand(stateDir, repoRoot, logDir, rest.Skip(1).ToList(), chunkSize, mode, output);
+                    return AddCommand(stateDir, repoRoot, logDir, parsed.Paths, parsed.ChunkSize,
+                        parsed.Mode, parsed.Output, parsed.OutputMode);
 
                 case "status":
                     return StatusCommand(stateDir);
 
                 case "selftest":
-                {
-                    string? workRoot = null;
-                    var idx = rest.IndexOf("--work");
-                    if (idx >= 0 && idx + 1 < rest.Count) workRoot = rest[idx + 1];
-                    return SelfTest.Run(stateDir, repoRoot, logDir, rest.Contains("--engines"), rest.Contains("--keep"), workRoot);
-                }
+                    return SelfTest.Run(stateDir, repoRoot, logDir, parsed.Flags.Contains("--engines"),
+                        parsed.Flags.Contains("--keep"), parsed.WorkDir);
 
                 case "tui":
-                    return QueueTui.Run(stateDir, repoRoot, logDir, chunkSize, mode, output);
+                    return QueueTui.Run(stateDir, repoRoot, logDir, parsed.ChunkSize, parsed.Mode, parsed.Output, parsed.OutputMode);
 
                 default:
                     return Usage($"未知命令：{command}");
@@ -145,6 +91,145 @@ public static class Program
         {
             Console.Error.WriteLine($"磁盘访问失败：{ex.Message}");
             return 2;
+        }
+    }
+
+    /// <summary>
+    /// 命令行解析（单独抽出来是为了自检能直接跑：不用起进程、不用建队列）。
+    /// 设计目标是"三步就够"：
+    ///   1. 干什么      —— 第一个词直接是模式名（video / movie / mmd / image / audio 及其别名）
+    ///   2. 输出在哪    —— --out 目录，或 --here（产物写在源文件旁）
+    ///   3. 入队        —— fbe-queue movie "D:\in" --out "D:\Encoded"
+    /// 第一个词是已存在的文件/目录时当路径处理，不会被误判成模式。
+    /// </summary>
+    public static ParsedArgs Parse(string[] args)
+    {
+        var parsed = new ParsedArgs();
+
+        for (var i = 0; i < args.Length; i++)
+        {
+            var token = args[i];
+            switch (token)
+            {
+                case "help":
+                case "--help":
+                case "-h":
+                    parsed.Command = "help";
+                    break;
+                case "--state-dir":
+                    if (i + 1 >= args.Length) return parsed.Fail("--state-dir 需要目录参数");
+                    parsed.StateDir = args[++i];
+                    break;
+                case "--repo":
+                    if (i + 1 >= args.Length) return parsed.Fail("--repo 需要目录参数");
+                    parsed.RepoRoot = args[++i];
+                    break;
+                case "--log-dir":
+                    if (i + 1 >= args.Length) return parsed.Fail("--log-dir 需要目录参数");
+                    parsed.LogDir = args[++i];
+                    break;
+                case "--mode":
+                    if (i + 1 >= args.Length) return parsed.Fail("--mode 需要模式名");
+                    var modeArg = args[++i];
+                    if (Modes.Find(modeArg) is not { } presetArg)
+                    {
+                        return parsed.Fail($"未知模式：{modeArg}；可选 {Modes.Ids}");
+                    }
+                    parsed.Mode = presetArg.Id;
+                    break;
+                case "--output":
+                case "--out":
+                {
+                    if (i + 1 >= args.Length) return parsed.Fail($"{token} 需要目录参数");
+                    try
+                    {
+                        parsed.Output = Path.GetFullPath(args[++i]);
+                    }
+                    catch (Exception ex)
+                    {
+                        return parsed.Fail($"{token} 不是有效路径：{ex.Message}");
+                    }
+                    break;
+                }
+                case "--here":
+                case "--same-dir":
+                case "--source":
+                    parsed.OutputMode = "source";
+                    break;
+                case "--chunk-size":
+                {
+                    if (i + 1 >= args.Length) return parsed.Fail("--chunk-size 需要整数参数");
+                    if (!int.TryParse(args[++i], out var parsedChunk) || parsedChunk < 1 || parsedChunk > 500)
+                    {
+                        return parsed.Fail("--chunk-size 必须是 1~500 的整数");
+                    }
+                    parsed.ChunkSize = parsedChunk;
+                    break;
+                }
+                case "--work":
+                    if (i + 1 >= args.Length) return parsed.Fail("--work 需要目录参数");
+                    parsed.WorkDir = args[++i];
+                    break;
+                default:
+                    if (token.StartsWith('-')) parsed.Flags.Add(token);
+                    else parsed.Positional.Add(token);
+                    break;
+            }
+        }
+
+        if (parsed.Error is not null) return parsed;
+        if (parsed.Command == "help") return parsed;
+
+        if (parsed.Output is not null && parsed.OutputMode == "source")
+        {
+            return parsed.Fail("--out 与 --here 只能选一个：要么指定输出根，要么写在源文件旁");
+        }
+
+        if (parsed.Positional.Count == 0)
+        {
+            parsed.Command = "tui";
+            return parsed;
+        }
+
+        var first = parsed.Positional[0];
+        if (Modes.Find(first) is { } preset && !File.Exists(first) && !Directory.Exists(first))
+        {
+            // 压制视频 → 模式 → 输出方式：第一个词就是模式
+            parsed.Mode ??= preset.Id;
+            parsed.Command = "add";
+            parsed.Paths.AddRange(parsed.Positional.Skip(1));
+            return parsed;
+        }
+
+        parsed.Command = first.ToLowerInvariant();
+        parsed.Paths.AddRange(parsed.Positional.Skip(1));
+        return parsed;
+    }
+
+    /// <summary>命令行解析结果。Paths 只放命令参数，模式名已被摘出去。</summary>
+    public sealed class ParsedArgs
+    {
+        public string? StateDir { get; set; }
+        public string? RepoRoot { get; set; }
+        public string? LogDir { get; set; }
+        public string? Mode { get; set; }
+        public string? Output { get; set; }
+
+        /// <summary>"source" = 产物写在源文件旁；null = 未指定（沿用默认设置）。</summary>
+        public string? OutputMode { get; set; }
+
+        public int? ChunkSize { get; set; }
+        public string? WorkDir { get; set; }
+        public string Command { get; set; } = "tui";
+        public List<string> Positional { get; } = new();
+        public List<string> Paths { get; } = new();
+        public List<string> Flags { get; } = new();
+        public string? Error { get; set; }
+
+        internal ParsedArgs Fail(string message)
+        {
+            Error = message;
+            return this;
         }
     }
 
@@ -209,34 +294,45 @@ public static class Program
     {
         if (error is not null) Console.Error.WriteLine(error);
         Console.WriteLine("""
-            fbe-queue — FFmpeg Batch Encoder 队列前端（TUI）
+            fbe-queue — FFmpeg Batch Encoder 队列前端
 
-            用法：
+            三步就够：干什么（模式）→ 输出在哪（输出方式）→ 入队
+              fbe-queue movie "D:\in" --out "D:\Encoded"    视频·电影，产物镜像到输出根
+              fbe-queue video "D:\in" --here                视频·实拍，产物写在源文件旁（不覆盖）
+              fbe-queue image "D:\pics" --out "D:\Out"      图片·照片
+              fbe-queue                                      启动 TUI：F6 选模式 → F10 选输出方式 → Enter 加文件
+
+            命令：
               fbe-queue                          启动 TUI（常驻队列；把文件/文件夹拖到终端窗口即粘贴路径）
-              fbe-queue add <路径...>            入队（已有实例时通过命名管道转交；未运行则直接写入队列快照）
-              fbe-queue status                   打印队列快照摘要
-              fbe-queue selftest [--engines]     验收自检（--engines 用真实引擎跑端到端）
+              fbe-queue <模式> <路径...>          等价于 add，并把模式一起定下（见下）
+              fbe-queue add <路径...>             入队，沿用上次的模式与输出方式
+              fbe-queue status                    队列摘要（含模式与输出方式）
+              fbe-queue selftest [--engines]      验收自检（--engines 用真实引擎跑端到端）
 
-            模式（预设，--mode 或 TUI 里按 F6 循环）：
-              video          视频 · 实拍（live，收益门槛 5%）
-              video-movie    视频 · 电影（movie）
-              video-mmd      视频 · MMD（mmd）
-              image          图片 · 照片（photo，目标格式 Source）
-              audio          音频 · 归档（archive，收益门槛 2%）
-              模式只决定用哪个引擎和哪套 profile/门槛；输出位置仍由 --output 决定。
+            模式（Id 与短名都能敲；TUI 里 F6 是列表选择，不再是盲循环）：
+              video        （live / 实拍）    视频 · 实拍，收益门槛 5%
+              video-movie  （movie / 电影）   视频 · 电影
+              video-mmd    （mmd）            视频 · MMD
+              image        （photo / 照片）   图片 · 照片，目标格式 Source
+              audio        （archive / 音频） 音频 · 归档，收益门槛 2%
 
-            选项：
+            输出方式（二选一，默认沿用上次）：
+              --out <目录>    指定输出根：产物 = 输出根 + 源相对路径（external）
+              --here          写在源文件旁：同目录、换文件名，绝不覆盖源（source）
+              TUI 里 F10 打开同样的二选一；选"指定目录"时才需要填路径。
+
+            其它选项：
               --state-dir <目录>   队列状态目录（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\queue）
               --log-dir <目录>     队列日志目录（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\logs）
               --repo <目录>        引擎脚本所在仓库根目录（默认自动向上查找）
-              --mode <模式名>      设置模式（写入默认设置，只对之后新建的批次生效；见上）
-              --output <目录>      设置输出根目录（external 模式必需：产物 = 输出根 + 源相对路径）
+              --mode <模式名>      显式指定模式（与第一个位置参数等价）
               --chunk-size <N>     视频/音频一次派发最多合并 N 个文件（默认 1 = 每文件一个进程）；
                                    只对之后新建的批次生效，已入队的批次设置已锁定
+              以上覆盖项都只写"默认设置"，对已在跑的批次没有影响。
 
             TUI 按键（功能键为主，中文输入法会吞掉单字母）：
               Enter/F2 添加  F5 开始  F7 暂停/继续  F8 取消当前  F9 取消整批  F3 重试  F4 清理
-              F6 切换模式  F10 设置输出目录  F12 退出
+              F6 选模式  F10 选输出方式  F12 退出
               （英文输入下 a s p c C r x m o q 同样可用）
             """);
         return error is null ? 0 : 1;
@@ -268,22 +364,39 @@ public static class Program
     }
 
     /// <summary>
-    /// 把命令行覆盖项写进默认设置（模式 / 输出根 / 分块大小）。只在建批时被克隆走，
+    /// 把命令行覆盖项写进默认设置（模式 / 输出方式 / 输出根 / 分块大小）。只在建批时被克隆走，
     /// 所以对已在跑的批次没有影响——这一点在 usage 和文档里都写明。
+    /// --out 与 --here 互斥（Parse 已拦），这里按"给了根就是 external、给了 source 就是源旁"落。
     /// </summary>
-    public static void ApplyOverrides(QueueService service, string? mode, string? output, int? chunkSize)
+    public static void ApplyOverrides(QueueService service, string? mode, string? output, int? chunkSize,
+        string? outputMode = null)
     {
-        if (mode is null && output is null && chunkSize is null) return;
+        if (mode is null && output is null && chunkSize is null && string.IsNullOrWhiteSpace(outputMode)) return;
         service.UpdateDefaults(d =>
         {
             if (chunkSize is > 0) d.ChunkSize = chunkSize.Value;
             if (mode is not null && Modes.Find(mode) is { } preset) preset.Apply(d);
-            if (!string.IsNullOrWhiteSpace(output)) d.OutputRoot = Path.GetFullPath(output);
+            if (!string.IsNullOrWhiteSpace(output))
+            {
+                d.OutputRoot = Path.GetFullPath(output);
+                d.OutputMode = "external";
+            }
+            if (string.Equals(outputMode, "source", StringComparison.OrdinalIgnoreCase))
+            {
+                d.OutputMode = "source";
+            }
         });
     }
 
+    /// <summary>输出方式的一句话（TUI 状态栏、CLI 回显、status 共用）。</summary>
+    public static string OutputModeText(BatchSettings settings)
+    {
+        if (string.Equals(settings.OutputMode, "source", StringComparison.OrdinalIgnoreCase)) return "源文件旁";
+        return string.IsNullOrWhiteSpace(settings.OutputRoot) ? "指定目录（未设置）" : $"指定目录 {settings.OutputRoot}";
+    }
+
     private static int AddCommand(string stateDir, string repoRoot, string logDir, List<string> paths,
-        int? chunkSize, string? mode, string? output)
+        int? chunkSize, string? mode, string? output, string? outputMode)
     {
         var inputs = new List<string>();
         foreach (var p in paths) inputs.AddRange(MediaKinds.SplitInputLine(p));
@@ -293,8 +406,8 @@ public static class Program
             return 2;
         }
 
-        // 已有实例 → 走命名管道，保证单写入者；模式和输出根一起带过去，由持有队列的实例写入默认设置
-        if (TrySendToRunningInstance(stateDir, inputs, mode, output, out var response))
+        // 已有实例 → 走命名管道，保证单写入者；模式/输出方式/输出根一起带过去，由持有队列的实例写入默认设置
+        if (TrySendToRunningInstance(stateDir, inputs, mode, output, outputMode, out var response))
         {
             Console.WriteLine(response);
             return 0;
@@ -331,11 +444,11 @@ public static class Program
         {
             var store = new QueueStore(stateDir);
             using var service = new QueueService(store, repoRoot, logDir);
-            ApplyOverrides(service, mode, output, chunkSize);
+            ApplyOverrides(service, mode, output, chunkSize, outputMode);
             var outcome = service.Add(inputs);
             Console.WriteLine(outcome.Message);
             Console.WriteLine($"模式：{Modes.Describe(service.Defaults.Mode)}");
-            Console.WriteLine($"输出根：{(string.IsNullOrWhiteSpace(service.Defaults.OutputRoot) ? "(未设置)" : service.Defaults.OutputRoot)}");
+            Console.WriteLine($"输出方式：{OutputModeText(service.Defaults)}");
             Console.WriteLine($"队列状态目录：{store.StateDir}");
             return outcome.AcceptedCount > 0 || outcome.Import.Rejected.Count == 0 ? 0 : 1;
         }
@@ -346,7 +459,8 @@ public static class Program
         }
     }
 
-    private static bool TrySendToRunningInstance(string stateDir, List<string> inputs, string? mode, string? output, out string response)
+    private static bool TrySendToRunningInstance(string stateDir, List<string> inputs, string? mode, string? output,
+        string? outputMode, out string response)
     {
         response = "";
         var pipeName = PipeNameFor(stateDir);
@@ -354,7 +468,7 @@ public static class Program
         {
             using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut);
             client.Connect(1500);
-            var request = JsonSerializer.Serialize(new { paths = inputs, mode, output });
+            var request = JsonSerializer.Serialize(new { paths = inputs, mode, output, outputMode });
             var writer = new StreamWriter(client, new UTF8Encoding(false)) { AutoFlush = true };
             writer.WriteLine(request);
             var reader = new StreamReader(client, Encoding.UTF8);
@@ -389,7 +503,7 @@ public static class Program
         Console.WriteLine($"状态目录：{store.StateDir}");
         Console.WriteLine($"类型锁：{(snapshot.LockedMediaKind == MediaKind.None ? "无（Idle）" : MediaKinds.KindLabel(snapshot.LockedMediaKind))}");
         Console.WriteLine($"模式：{Modes.Describe(snapshot.Defaults.Mode)}");
-        Console.WriteLine($"输出根：{(string.IsNullOrWhiteSpace(snapshot.Defaults.OutputRoot) ? "(未设置，external 模式无法派发)" : snapshot.Defaults.OutputRoot)}");
+        Console.WriteLine($"输出方式：{OutputModeText(snapshot.Defaults)}");
 
         var batch = snapshot.CurrentBatch;
         if (batch is null)

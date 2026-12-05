@@ -1,5 +1,23 @@
 ﻿# Changelog
 
+## V3.25.7 — CLI 与 TUI 归到「任务 → 模式 → 输出方式」（2026-12-05）
+
+V3.25.5 给了模式预设和输出根，但两个入口都还要用户自己搬管道：CLI 要写 `add <路径> --mode video-movie --output <目录>`；
+TUI 的 F6 是五个模式**盲循环**，选项看不见；而且**两边都没有办法选「产物写在源文件旁」**（`OutputMode=source`），
+只能手改 `queue-v1.json`。
+
+- **模式短名**：`live` / `实拍`、`movie` / `电影`、`mmd`、`photo` / `照片`、`archive` / `音频`，Id 与短名都认，大小写不敏感。
+- **第一个位置参数就是模式**：`fbe-queue movie "D:\in" --out "D:\Encoded"`，等价于
+  `add "D:\in" --mode video-movie --output "D:\Encoded"`；这个词是磁盘上真实存在的文件/目录时仍按路径处理。
+- **输出方式二选一**：`--out`（=`--output`）镜像到输出根，`--here`（=`--same-dir`）写在源文件旁；同时给会被明确拒绝。
+  `status`、`add` 回显、TUI 状态栏统一用同一句话（`源文件旁` / `指定目录 X`）。
+- **TUI 改成选择面板**：F6 列出五个模式（↑↓ + Enter，数字键直选），F10 问「源文件旁 / 指定目录… / 取消」，
+  只有选「指定目录」才落到路径输入行。首次启动按「模式 → 输出方式」两问走一遍；F5 的守卫改成弹出输出方式面板，
+  不再把人丢进一个输入框。选择面板的按键标了 Handled，避免同一个 Enter 继续冒泡把路径输入行顶出来。
+- **自检** 38 → 41 核心 / 56 → 59（别名解析、模式优先的命令行解析、`--out` 与 `--here` 互斥、`--here` 落 source 再 `--out` 落 external 且不冲掉模式）。
+- **文档**：`docs/QUICKSTART.md` 按三步重写（原文的段落和表格被空行割断了），`queue/README.md` 选项表与按键表、
+  `docs/CLI-AND-TUI-USAGE.md` §4.1、`docs/CODE-MAP.md` §11 同步。
+
 ## V3.25.6 — 默认目录不可写时不再崩在启动（2026-12-05）
 
 `fbe-queue --mode video --output "D:\Encoded"` 启动即抛未处理异常：

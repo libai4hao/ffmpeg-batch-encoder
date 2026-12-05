@@ -186,8 +186,9 @@ notepad .\night-batch.json
 - 引擎脚本：没有 TUI、没有菜单、没有键盘交互；`grep Read-Host` 为空。
 - 控制台只有"进度条 + 关键行"：以 `◆` 开头的行是本批任务、编码策略、每文件结果、批次净值；`-NoColor` 或重定向时是纯文本。
 - 队列前端：`queue/` 下的 `fbe-queue`（.NET 10 + Terminal.Gui）已实现 MVP，用法见 `queue/README.md`，
-  最快上手见 `docs/QUICKSTART.md`；V3.25.5 起带**模式预设**（`--mode` / TUI 里 F6）与**输出根**（`--output` / F10），
-  第一次开箱即可跑完一批，不用再手改队列快照。
+  最快上手见 `docs/QUICKSTART.md`。入口按「干什么 → 输出在哪」两步组织：
+  命令行 `fbe-queue movie D:\in --out D:\Encoded` / `fbe-queue video D:\in --here`（第一个词就是模式，`--out` 与 `--here` 二选一）；
+  TUI 里 F6 是模式列表、F10 是输出方式（源文件旁 / 指定目录），首次启动按这两问走一遍就能开跑，不用手改队列快照。
   它消费的就是下面的机器接口，引擎侧无改动。
 
 ### 4.2 队列机器接口（三个引擎共用）

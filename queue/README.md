@@ -20,12 +20,13 @@ queue/
 
 ```powershell
 dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe            # 启动 TUI
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe --mode video --output D:\Encoded
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe movie D:\Videos\2026 --out D:\Encoded   # 视频·电影 → 输出根
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe video D:\Videos\2026 --here              # 视频·实拍 → 源文件旁
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe                                         # 启动 TUI
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 38 项
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 56 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 41 项
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 59 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -36,12 +37,17 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--state-dir` | 队列状态目录（`queue-v1.json`、`queue-events.jsonl`、`jobs/`） | `%LOCALAPPDATA%\FFmpegBatchEncoder\queue` |
 | `--log-dir` | 队列日志目录（每任务 `queue-<jobId>.log`） | `%LOCALAPPDATA%\FFmpegBatchEncoder\logs` |
 | `--repo` | 引擎脚本所在仓库根目录 | 自动查找 |
-| `--mode` | 模式预设：`video` / `video-movie` / `video-mmd` / `image` / `audio` | 未设置（沿用字段默认） |
-| `--output` | 输出根目录（external 模式必需，产物 = 输出根 + 源相对路径） | 空 |
+| `--mode` | 模式预设：`video` / `video-movie` / `video-mmd` / `image` / `audio`，也认 `movie` / `mmd` / `photo` / `archive` 等短名 | 未设置（沿用字段默认） |
+| `--out` / `--output` | 输出根目录（external：产物 = 输出根 + 源相对路径） | 空 |
+| `--here` / `--same-dir` | 输出方式改 `source`：产物写在源文件旁（同目录、换文件名，不覆盖源），不需要输出根 | external |
 | `--chunk-size` | 视频/音频一次派发最多合并 N 个文件（1~500） | 1（每文件一个进程） |
 
-`--mode` / `--output` / `--chunk-size` 都写进**默认设置**，只对之后新建的批次生效；已入队的批次设置在建批时冻结。
-TUI 正在运行时，`add --mode … --output …` 通过命名管道把这两个值交给持有队列的实例写入，仍然是单写入者。
+**第一个位置参数可以直接是模式名**：`fbe-queue movie D:\in --out D:\Encoded` 等价于
+`fbe-queue add D:\in --mode video-movie --output D:\Encoded`。判据是这个词不是已存在的文件/目录，
+所以真的有个叫 `video` 的目录时照旧当路径。`--out` 与 `--here` 互斥，同时给会被拒。
+
+`--mode` / `--out` / `--here` / `--chunk-size` 都写进**默认设置**，只对之后新建的批次生效；已入队的批次设置在建批时冻结。
+TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值交给持有队列的实例写入，仍然是单写入者。
 
 默认目录（V3.25.6）：`%LOCALAPPDATA%\FFmpegBatchEncoder\…` 建不出来时，依次退到 `%APPDATA%`、用户目录、`%TEMP%`，
 最后退到程序目录旁的 `.fbe-queue\`（`bin/` 已被忽略），并把实际路径打在启动信息里——受管环境里整个用户目录都可能不可写。
@@ -53,7 +59,7 @@ TUI 正在运行时，`add --mode … --output …` 通过命名管道把这两�
 |---|---|
 | TUI 内 | 按 `Enter` 或 `F2`，输入或粘贴路径，回车；可一次多行/多路径 |
 | 终端拖入 | 把文件或文件夹拖到 Windows Terminal 窗口，终端会粘贴路径，回车即入队 |
-| 命令行 | `fbe-queue add <路径...>`；已有实例时通过命名管道转交，不会启动第二个实例 |
+| 命令行 | `fbe-queue add <路径...>` 或 `fbe-queue <模式> <路径...>`；已有实例时通过命名管道转交，不会启动第二个实例 |
 
 说明：终端拖入是"拖到终端 = 粘贴路径"，不是 OLE 拖放；多文件时终端会粘贴多个带引号路径，
 `MediaKinds.SplitInputLine` 负责解析。**要真正的资源管理器松手入队，需要 WPF 前端**
@@ -67,9 +73,9 @@ TUI 正在运行时，`add --mode … --output …` 通过命名管道把这两�
 | 功能键 | 字母 | 作用 |
 |---|---|---|
 | `Enter` / `F2` | `a` | 添加文件/文件夹（入队） |
-| `F6` | `m` | 循环切换模式（视频·实拍 → 视频·电影 → 视频·MMD → 图片 → 音频） |
-| `F10` | `o` | 设置输出目录（自动创建，写进默认设置；输错 Esc 取消） |
-| `F5` | `s` | 开始派发（未设输出根时拦下并跳到输出目录输入行） |
+| `F6` | `m` | 选模式（列表：实拍 / 电影 / MMD / 图片 / 音频；↑↓ + Enter，数字键直选，Esc 取消） |
+| `F10` | `o` | 选输出方式（源文件旁 / 指定目录…；选目录后进入路径输入行，输错 Esc 取消） |
+| `F5` | `s` | 开始派发（输出方式还没定时拦下并弹出输出方式选择） |
 | `F7` | `p` | 暂停 / 继续（只停止派发下一段，当前 FFmpeg 不受影响） |
 | `F8` | `c` | 取消当前段（写取消文件；引擎在阶段边界退出 90，超时 30s 终止进程树） |
 | `F9` | `C` | 取消整批（当前段取消 + 其余 Pending 标记取消，批次结束释放类型锁） |
@@ -81,10 +87,11 @@ TUI 正在运行时，`add --mode … --output …` 通过命名管道把这两�
 
 ## 4. 核心规则（与推荐方案一致）
 
-- **R0 模式与输出根**（V3.25.5）：模式只决定引擎与 profile/门槛（`BatchSettings.Mode` + 对应字段），
-  输出位置由 `OutputRoot` 单独决定。选了模式后，其它类型的输入按项拒绝（`RejectReason.ModeMismatch`）并提示切模式，
-  不会触发 R3 的「整批打回」——用户拖一个混合目录进来时，该进队列的照进。
-  未设输出根就入队时，`Add` 的返回消息带明确提示；TUI 在 F5 与首次启动时都会把焦点落到输出目录输入行。
+- **R0 模式与输出方式**（V3.25.5 / V3.25.7）：模式只决定引擎与 profile/门槛（`BatchSettings.Mode` + 对应字段），
+  输出方式单独定（`OutputMode=external` + `OutputRoot`，或 `OutputMode=source` 写源文件旁）。选了模式后，
+  其它类型的输入按项拒绝（`RejectReason.ModeMismatch`）并提示切模式，不会触发 R3 的「整批打回」——
+  用户拖一个混合目录进来时，该进队列的照进。没定输出方式就入队时，`Add` 的返回消息带明确提示；
+  TUI 在 F5 与首次启动时都会把焦点落到输出方式选择（external 且无输出根时才算"没定"）。
 - **R1 单类型锁**：首次成功添加决定类型并加锁；锁未释放前其它类型在入口直接拒绝，不入队、不建批次。
 - **R2 同类型追加**：追加为批次尾部的新 Pending Segment；当前 Segment 的 FFmpeg 不重启、不注入。
 - **R3 混合输入**：队列为空时混合类型整次拒绝并列出各类数量；已锁定时只接受同类型。
@@ -146,11 +153,12 @@ TUI 正在运行时，`add --mode … --output …` 通过命名管道把这两�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=38 engines=56 -->
+<!-- queue-selftest: core=41 engines=59 -->
 
-`fbe-queue selftest`（38 项核心）与 `fbe-queue selftest --engines`（共 56 项）覆盖：
+`fbe-queue selftest`（41 项核心）与 `fbe-queue selftest --engines`（共 59 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
-崩溃对账、路径解析、模式预设（只写自己那类参数、F6 循环顺序、混合目录按项拒绝、未设输出根时入队提示、模式随默认设置持久化）、
+崩溃对账、路径解析、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未设输出根时入队提示、模式随默认设置持久化）、
+命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、
 分块派发（默认 `ChunkSize=1`、单文件分组仍走 `-InputPath`、多文件分组改用
 `-InputListPath` 且列表落在 jobs 目录/无 BOM）、音频/视频/图片真实引擎端到端、运行中追加、
 运行中拒绝其它类型、取消当前段（exit 90 / Cancelled）、取消后无 partial 残留、

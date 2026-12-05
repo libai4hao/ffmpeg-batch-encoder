@@ -12,6 +12,12 @@ public sealed class ModePreset
     public required string Label { get; init; }
     public required MediaKind Kind { get; init; }
 
+    /// <summary>
+    /// 命令行/输入行里的短名。用户想说的是"电影模式"，不该逼他记 video-movie；
+    /// 这些别名与 Id 一样能被 Parse 与 TUI 选择面板接受（大小写不敏感）。
+    /// </summary>
+    public string[] Aliases { get; init; } = Array.Empty<string>();
+
     public string VideoProfile { get; init; } = "";
     public int VideoMinGainPercent { get; init; }
     public string ImageProfile { get; init; } = "";
@@ -48,6 +54,11 @@ public sealed class ModePreset
         MediaKind.Audio => $"音频 · {AudioPreset} · 收益门槛 {AudioMinGainPercent}%",
         _ => Label
     };
+
+    /// <summary>选择面板/usage 里的一行：短名在前，长 Id 在后，用户两种都能敲。</summary>
+    public string MenuLine => Aliases.Length == 0
+        ? $"{Label}   {Id}   {Summary}"
+        : $"{Label}   {Id}（{string.Join(" / ", Aliases)}）   {Summary}";
 }
 
 public static class Modes
@@ -61,34 +72,43 @@ public static class Modes
         new()
         {
             Id = "video", Label = "视频 · 实拍", Kind = MediaKind.Video,
+            Aliases = new[] { "live", "实拍" },
             VideoProfile = "live", VideoMinGainPercent = 5
         },
         new()
         {
             Id = "video-movie", Label = "视频 · 电影", Kind = MediaKind.Video,
+            Aliases = new[] { "movie", "电影" },
             VideoProfile = "movie", VideoMinGainPercent = 5
         },
         new()
         {
             Id = "video-mmd", Label = "视频 · MMD", Kind = MediaKind.Video,
+            Aliases = new[] { "mmd" },
             VideoProfile = "mmd", VideoMinGainPercent = 5
         },
         new()
         {
             Id = "image", Label = "图片 · 照片", Kind = MediaKind.Image,
+            Aliases = new[] { "photo", "照片" },
             ImageProfile = "photo", ImageTargetFormat = "Source"
         },
         new()
         {
             Id = "audio", Label = "音频 · 归档", Kind = MediaKind.Audio,
+            Aliases = new[] { "archive", "音频" },
             AudioPreset = "archive", AudioMinGainPercent = 2
         }
     };
 
+    /// <summary>按 Id 或别名找模式（大小写不敏感）。"movie" / "电影" / "video-movie" 等价。</summary>
     public static ModePreset? Find(string? id)
     {
         if (string.IsNullOrWhiteSpace(id)) return null;
-        return All.FirstOrDefault(m => string.Equals(m.Id, id.Trim(), StringComparison.OrdinalIgnoreCase));
+        var key = id.Trim();
+        return All.FirstOrDefault(m =>
+            string.Equals(m.Id, key, StringComparison.OrdinalIgnoreCase)
+            || m.Aliases.Any(a => string.Equals(a, key, StringComparison.OrdinalIgnoreCase)));
     }
 
     /// <summary>F6 循环用：没选过模式时落到第一个，选过就下一个（到头回第一个）。</summary>

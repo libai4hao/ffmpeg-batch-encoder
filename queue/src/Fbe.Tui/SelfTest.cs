@@ -139,10 +139,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 38;
+    public const int CoreCheckCount = 41;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 56;
+    public const int EngineCheckCount = 59;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -264,10 +264,17 @@ public static class SelfTest
             $"video={videoSettings.Mode}/{videoSettings.VideoProfile}/{videoSettings.VideoMinGainPercent}% " +
             $"image={imageSettings.Mode}/{imageSettings.ImageProfile}/{imageSettings.ImageTargetFormat}");
 
-        Add("模式", "F6 循环顺序与大小写容错",
+        Add("模式", "循环顺序与大小写容错",
             Modes.Next(null).Id == "video" && Modes.Next("video-mmd").Id == "image"
             && Modes.Next("audio").Id == "video" && Modes.Find("VIDEO-MOVIE")?.VideoProfile == "movie",
             $"{Modes.Next(null).Id} → {Modes.Next("video-mmd").Id} → {Modes.Next("audio").Id}（回绕）");
+
+        Add("模式", "短名/别名解析（movie、电影、photo、archive）",
+            Modes.Find("movie")?.Id == "video-movie" && Modes.Find("电影")?.Id == "video-movie"
+            && Modes.Find("mmd")?.Id == "video-mmd" && Modes.Find("photo")?.Id == "image"
+            && Modes.Find("archive")?.Id == "audio" && Modes.Find("实拍")?.Id == "video",
+            $"movie→{Modes.Find("movie")?.Id} 电影→{Modes.Find("电影")?.Id} " +
+            $"photo→{Modes.Find("photo")?.Id} archive→{Modes.Find("archive")?.Id}");
 
         var stateMode = Path.Combine(state, "mode");
         var storeMode = new QueueStore(stateMode);
@@ -303,6 +310,37 @@ public static class SelfTest
         Add("持久化", "模式随默认设置重载保留",
             reloaded.Defaults.Mode == "audio" && reloaded.Defaults.AudioPreset == "archive",
             $"mode={reloaded.Defaults.Mode} preset={reloaded.Defaults.AudioPreset}");
+
+        // ---- 三步化命令行：第一个词是模式 = add；--out / --here 决定输出方式 ----
+        var cliOut = Path.Combine(state, "cli-out");
+        var cli = Program.Parse(new[] { "movie", videoDir, "--out", cliOut });
+        var cliHere = Program.Parse(new[] { "video", videoDir, "--here" });
+        var cliAdd = Program.Parse(new[] { "add", videoDir, "--mode", "mmd" });
+        var cliConflict = Program.Parse(new[] { "movie", videoDir, "--out", cliOut, "--here" });
+        var cliStatus = Program.Parse(new[] { "status" });
+        Add("CLI", "第一个词是模式即 add，--out / --here 决定输出方式",
+            cli.Command == "add" && cli.Mode == "video-movie" && cli.Output is not null
+            && cli.Paths.Count == 1
+            && cliHere.Command == "add" && cliHere.Mode == "video" && cliHere.OutputMode == "source"
+            && cliAdd.Command == "add" && cliAdd.Mode == "video-mmd"
+            && cliConflict.Error is not null && cliStatus.Command == "status",
+            $"movie→{cli.Mode}/{cli.Paths.Count} 路径 --here→{cliHere.OutputMode} " +
+            $"冲突被拒={cliConflict.Error is not null} status={cliStatus.Command}");
+
+        var stateOut = Path.Combine(state, "outmode");
+        var storeOut = new QueueStore(stateOut);
+        using var outService = new QueueService(storeOut, repoRoot, logs);
+        Program.ApplyOverrides(outService, "movie", null, null, "source");
+        var asSource = outService.Defaults.OutputMode;
+        Program.ApplyOverrides(outService, null, Path.Combine(state, "outmode-out"), null, null);
+        Add("输出方式", "--here 落 source，--out 落 external 且写输出根（模式不被冲掉）",
+            asSource == "source"
+            && outService.Defaults.OutputMode == "external"
+            && outService.Defaults.OutputRoot.EndsWith("outmode-out", StringComparison.OrdinalIgnoreCase)
+            && outService.Defaults.Mode == "video-movie"
+            && Program.OutputModeText(outService.Defaults).StartsWith("指定目录", StringComparison.Ordinal),
+            $"先 source={asSource} → 再 {outService.Defaults.OutputMode}/{outService.Defaults.OutputRoot} " +
+            $"mode={outService.Defaults.Mode}");
     }
 
     private static void CoreReconcileChecks(string state, string repoRoot, string logs, string videoDir)

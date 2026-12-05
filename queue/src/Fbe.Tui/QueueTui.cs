@@ -16,7 +16,7 @@ namespace Fbe.Tui;
 public static class QueueTui
 {
     public static int Run(string stateDir, string repoRoot, string logDir, int? chunkSize = null,
-        string? mode = null, string? output = null)
+        string? mode = null, string? output = null, string? outputMode = null)
     {
         var instanceKey = Program.PipeNameFor(stateDir);
         Mutex mutex;
@@ -40,7 +40,7 @@ public static class QueueTui
         var store = new QueueStore(stateDir);
         using var service = new QueueService(store, repoRoot, logDir);
         // 模式/输出根/分块大小只影响之后新建的批次（设置在入队时锁定），改默认值不会动正在跑的批次。
-        Program.ApplyOverrides(service, mode, output, chunkSize);
+        Program.ApplyOverrides(service, mode, output, chunkSize, outputMode);
 
         var messages = new List<string>();
         void PushMessage(string m)
@@ -72,15 +72,24 @@ public static class QueueTui
 
             var inputLabel = new Label { X = 1, Y = Pos.AnchorEnd(2), Text = "路径：", Visible = false };
             var input = new TextField { X = 7, Y = Pos.AnchorEnd(2), Width = Dim.Fill(1), Visible = false };
+
+            // 选择面板：覆盖在列表上的一块，不需要嵌套 Application.Run（嵌套跑窗口在 TUI 里最容易出问题）。
+            // 模式 / 输出方式都用它——比原来 F6 盲循环好，用户看得见全部选项和自己正在选什么。
+            var pickerLabel = new Label { X = 3, Y = 3, Width = Dim.Fill(4), Text = "", Visible = false };
+            var pickerList = new ListView
+            {
+                X = 3, Y = 4, Width = Dim.Fill(4), Height = 10, Visible = false, CanFocus = true
+            };
+
             var hint = new Label
             {
                 X = 1,
                 Y = Pos.AnchorEnd(1),
                 Width = Dim.Fill(1),
-                Text = "[Enter/F2] 添加  [F6] 模式  [F10] 输出目录  [F5] 开始  [F7] 暂停/继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [F12] 退出"
+                Text = "[Enter/F2] 添加  [F6] 模式  [F10] 输出方式  [F5] 开始  [F7] 暂停/继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [F12] 退出"
             };
 
-            win.Add(status, current, bar, list, batchInfo, messageBox, inputLabel, input, hint);
+            win.Add(status, current, bar, list, batchInfo, messageBox, inputLabel, input, pickerLabel, pickerList, hint);
 
             var lastListSignature = "";
 
@@ -97,9 +106,7 @@ public static class QueueTui
                     : $"{MediaKinds.KindLabel(batch.MediaKind)}批次 {StateLabel(batch.State, paused)}";
                 var defaults = service.Defaults;
                 var modeLabel = Modes.Find(defaults.Mode)?.Label ?? "未设置";
-                var outputLabel = string.Equals(defaults.OutputMode, "source", StringComparison.OrdinalIgnoreCase)
-                    ? "源文件旁"
-                    : (string.IsNullOrWhiteSpace(defaults.OutputRoot) ? "(未设置)" : defaults.OutputRoot);
+                var outputLabel = Program.OutputModeText(defaults);
                 status.Text = $"状态：{stateText}    {lockText}    模式 {modeLabel}    输出 {outputLabel}    " +
                               $"段数 {segments.Length}    已暂停：{(paused ? "是" : "否")}";
 
@@ -202,23 +209,120 @@ public static class QueueTui
                 string.Equals(service.Defaults.OutputMode, "external", StringComparison.OrdinalIgnoreCase)
                 && string.IsNullOrWhiteSpace(service.Defaults.OutputRoot);
 
-            void CycleMode()
+            // ---------------- 选择面板（模式 / 输出方式） ----------------
+            var pickerPurpose = "";
+
+            void ClosePicker()
             {
-                var next = Modes.Next(service.Defaults.Mode);
-                service.UpdateDefaults(d => next.Apply(d));
-                PushMessage($"模式 → {next.Label}（{next.Summary}）" +
-                            (service.CurrentBatch is null ? "" : "；当前批次设置已锁定，只影响之后新建的批次"));
+                pickerPurpose = "";
+                pickerLabel.Visible = false;
+                pickerList.Visible = false;
+                win.SetFocus();
                 Refresh();
             }
+
+            void OpenPicker(string purpose, string title, string[] items, int selected)
+            {
+                pickerPurpose = purpose;
+                pickerLabel.Text = $"{title}   ↑↓ 选择 · Enter 确认 · Esc 取消（也可直接按数字）";
+                pickerList.Source = new ListWrapper<string>(
+                    new System.Collections.ObjectModel.ObservableCollection<string>(items));
+                pickerList.SelectedItem = Math.Clamp(selected, 0, Math.Max(0, items.Length - 1));
+                pickerLabel.Visible = true;
+                pickerList.Visible = true;
+                pickerList.SetFocus();
+                Refresh();
+            }
+
+            void OpenModePicker()
+            {
+                var items = Modes.All.Select((m, i) => $"{i + 1}. {m.MenuLine}").ToArray();
+                var current = Modes.Find(service.Defaults.Mode) is { } preset ? Modes.All.ToList().IndexOf(preset) : -1;
+                OpenPicker("mode", "模式（干什么）：", items, current < 0 ? 0 : current);
+            }
+
+            void OpenOutputPicker()
+            {
+                var items = new[]
+                {
+                    "1. 源文件旁（同目录、换文件名，绝不覆盖源）",
+                    "2. 指定目录…（产物镜像到输出根）",
+                    "3. 取消"
+                };
+                var selected = string.Equals(service.Defaults.OutputMode, "source", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+                OpenPicker("output", "输出方式（产物放哪）：", items, selected);
+            }
+
+            void ApplyPicker()
+            {
+                var purpose = pickerPurpose;
+                var index = pickerList.SelectedItem ?? -1;
+
+                if (purpose == "mode")
+                {
+                    if (index < 0 || index >= Modes.All.Count) { ClosePicker(); return; }
+                    var preset = Modes.All[index];
+                    service.UpdateDefaults(d => preset.Apply(d));
+                    PushMessage($"模式 → {preset.Label}（{preset.Summary}）" +
+                                (service.CurrentBatch is null ? "" : "；当前批次设置已锁定，只影响之后新建的批次"));
+                    ClosePicker();
+                    // 第二步：模式定了但还没说产物放哪，直接接着问，省掉"按 F5 才发现在派发时报错"
+                    if (NeedsOutputRoot()) OpenOutputPicker();
+                    return;
+                }
+
+                if (purpose == "output")
+                {
+                    if (index == 0)
+                    {
+                        service.UpdateDefaults(d => d.OutputMode = "source");
+                        PushMessage("输出方式 → 源文件旁（同目录、换文件名，不覆盖源）");
+                        ClosePicker();
+                        return;
+                    }
+                    if (index == 1)
+                    {
+                        ClosePicker();
+                        PushMessage("输出方式 → 指定目录：填输出根，回车确认；Esc 取消。");
+                        ShowInput("output");
+                        return;
+                    }
+                    ClosePicker();
+                }
+            }
+
+            bool HandlePickerKey(Key key)
+            {
+                if (!pickerList.Visible) return false;
+                if (key.Equals(Key.Esc)) { ClosePicker(); return true; }
+                if (key.Equals(Key.Enter) || key.AsRune.Value is '\r' or '\n') { ApplyPicker(); return true; }
+                var digit = key.AsRune.Value;
+                if (digit is >= '1' and <= '9')
+                {
+                    var index = digit - '1';
+                    if (pickerList.Source is { } source && index < source.Count)
+                    {
+                        pickerList.SelectedItem = index;
+                        ApplyPicker();
+                    }
+                    return true;
+                }
+                return false;
+            }
+
+            pickerList.KeyDown += (_, key) =>
+            {
+                // 必须标 Handled：否则同一个 Enter 会继续冒泡到窗口，确认模式后顺手把路径输入行打开
+                if (HandlePickerKey(key)) key.Handled = true;
+            };
 
             /// <summary>开始前拦住"没输出根"：引擎会在派发那一刻抛错，那时用户只看到失败段。</summary>
             void StartIfReady()
             {
                 if (NeedsOutputRoot())
                 {
-                    PushMessage("还没设置输出目录：external 模式必须有输出根，按 F10 设置后再按 F5。");
-                    ShowInput("output");
-                    Refresh();
+                    PushMessage("还没说产物放哪：选「源文件旁」或「指定目录」（F10），再按 F5。");
+                    OpenOutputPicker();
                     return;
                 }
                 service.Start();
@@ -292,11 +396,13 @@ public static class QueueTui
             win.KeyDown += (_, key) =>
             {
                 if (input.Visible) return;
+                // 选择面板开着时，功能键不许穿透去触发开始/取消
+                if (pickerList.Visible) { HandlePickerKey(key); key.Handled = true; return; }
 
                 // 先判功能键/回车：中文输入法激活时单字母会被输入法拦截，功能键不会。
                 if (key.Equals(Key.Enter) || key.Equals(Key.F2)) { ShowInput("add"); return; }
-                if (key.Equals(Key.F6)) { CycleMode(); return; }
-                if (key.Equals(Key.F10)) { ShowInput("output"); return; }
+                if (key.Equals(Key.F6)) { OpenModePicker(); return; }
+                if (key.Equals(Key.F10)) { OpenOutputPicker(); return; }
                 if (key.Equals(Key.F5)) { StartIfReady(); return; }
                 if (key.Equals(Key.F7)) { if (service.IsPaused) service.Start(); else service.Pause(); return; }
                 if (key.Equals(Key.F8)) { service.CancelCurrent(); return; }
@@ -314,11 +420,11 @@ public static class QueueTui
                         break;
                     case 'm':
                     case 'M':
-                        CycleMode();
+                        OpenModePicker();
                         break;
                     case 'o':
                     case 'O':
-                        ShowInput("output");
+                        OpenOutputPicker();
                         break;
                     case 's':
                     case 'S':
@@ -353,15 +459,19 @@ public static class QueueTui
             Application.AddTimeout(TimeSpan.FromMilliseconds(500), () =>
             {
                 Refresh();
-                // 首次启动：没选模式或没设输出根就直接落到输入行，避免"按 F5 才发现在派发时抛错"
                 if (!startupPrompted)
                 {
                     startupPrompted = true;
-                    if (NeedsOutputRoot())
+                    // 首次启动按"模式 → 输出方式"两步问，问完直接 Enter 加文件就能跑
+                    if (string.IsNullOrWhiteSpace(service.Defaults.Mode))
                     {
-                        PushMessage("首次使用：先按 F6 选模式（可选），在这里填输出目录，回车确认；Esc 取消。引擎的 external 模式必须有输出根。");
-                        ShowInput("output");
-                        Refresh();
+                        PushMessage("第一次用：先选模式（↑↓ + Enter，Esc 跳过）。");
+                        OpenModePicker();
+                    }
+                    else if (NeedsOutputRoot())
+                    {
+                        PushMessage("还没说产物放哪：选「源文件旁」或「指定目录」。");
+                        OpenOutputPicker();
                     }
                 }
                 return true;
@@ -436,6 +546,7 @@ public static class QueueTui
                     var paths = new List<string>();
                     string? mode = null;
                     string? output = null;
+                    string? outputMode = null;
                     try
                     {
                         using var doc = JsonDocument.Parse(line);
@@ -456,6 +567,10 @@ public static class QueueTui
                         {
                             output = outputElement.GetString();
                         }
+                        if (doc.RootElement.TryGetProperty("outputMode", out var outputModeElement) && outputModeElement.ValueKind == JsonValueKind.String)
+                        {
+                            outputMode = outputModeElement.GetString();
+                        }
                     }
                     catch
                     {
@@ -463,15 +578,15 @@ public static class QueueTui
                         paths.AddRange(MediaKinds.SplitInputLine(line));
                     }
 
-                    if (mode is not null || output is not null)
+                    if (mode is not null || output is not null || outputMode is not null)
                     {
                         try
                         {
-                            Program.ApplyOverrides(service, mode, output, null);
+                            Program.ApplyOverrides(service, mode, output, null, outputMode);
                         }
                         catch (Exception ex)
                         {
-                            log($"应用 --mode/--output 失败：{ex.Message}");
+                            log($"应用 --mode/--out/--here 失败：{ex.Message}");
                         }
                     }
 
