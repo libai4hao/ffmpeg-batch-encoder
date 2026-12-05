@@ -1,5 +1,18 @@
 # Changelog
 
+## V3.24.0 — 内嵌封面默认开启（2026-12-05）
+
+没装 HEVC 视频扩展的 Windows 上，本工具压出来的 `.hevc.mp4` 在资源管理器里是"空白图标"，和坏文件长得一样：外壳要解一帧才知道画什么，而它解不了 HEVC。V3.24.0 让每条产物自带一张 `attached_pic` 静帧，外壳直接取封面，不解码视频。
+
+- **默认 `-Thumbnail auto`**：优先继承源文件自己的封面（PNG 也会被规范成 mjpeg；超长边才重编），源里没有或读不出来就回退到 10% 处取帧。`frame` 强制取帧，`source` 只继承（源没封面就不出封面，不报错），`none` 完全恢复 V3.23 的输出字节。长边 640（竖屏落在高度上，不拉横），JPEG q=4，目标 60 KB、硬上限 512 KB；超目标先降 q 两档、再缩长边到 75%，每一档都要真解码通过才采用；失败只记 WARN 并按无封面发布，不让一张图拖垮一条本来能成功的编码。
+- **参数作用域是硬要求，不是风格**：封面是第二条视频流，主视频的 `-vf`/`-c:v`/`-pix_fmt`/`profile`/`tag`/颜色/帧率全部限域到 `:v:0`，封面 `-map` 排在音频/字幕之后、`-c:v:1 copy -disposition:v:1 attached_pic`。实测两个只读参数看不出来的坑：封面 `-i` 排在主视频 `-map` 之后会被解析成该 `-map` 的选项（`Error parsing options`）；AMF 分支漏了不限流的 `-c:v` 会把封面重编成 hevc，mp4 直接拒绝（`Could not find tag for codec hevc`），而端到端一直在悄悄回退 x265。
+- **升级不重压**：清单加 8 个可选字段（`thumbnailMode/Source/Status`、`Width/Height/Bytes`、`thumbnailParamHash`、`outputVideoStreamCount`），`kitVersion` 保持 3.8；封面参数只进独立的 `thumbnailParamHash`，绝不进 `encoderParamHash`。旧清单缺封面字段时照常复用并 WARN `output-without-thumbnail`；只改封面参数只记 `thumbnail-params-changed`（remux 补写留 V3.24.1）；上次失败不自动重试。`auto` 失败时 `thumbnailMode` 仍写 `auto` + `thumbnailStatus=failed`，否则下次分不清"本来就要 none"。
+- **报表**：CSV 末尾追加 `ThumbnailMode/ThumbnailSource/ThumbnailBytes`（既有列序不动），summary 加 `thumbnailCreated/Reused/Failed`，控制台 `file-success` 行尾带 `| 封面=640x360/38KB`，队列 progress/result 带可选 `thumbnail` 对象。
+- **回填脚本按事务重做** `Add-VideoThumbnail.ps1`：临时文件带本次运行唯一后缀；取引擎同款 `Global\FFmpegBatch_<sha256(产物)>` 互斥（拿不到判 `SKIPPED_LOCKED`）；不再静默删旧备份（旧固定名 `.thumb.tmp.bak` 只改名让位）；`published` 紧跟 `File.Replace`；时间戳、可选全解码、清单写回全部成功后才删备份；清单失败/发布后异常会把备份换回原处（换不回来才记 `FAILED_AFTER_PUBLISH` 并保留备份）；清单补齐 `thumbnailMode/Source/Status`、`thumbnailParamHash`、`outputVideoStreamCount`。`-MaxWidth` 更名 `-MaxEdge`（保留别名），与引擎的长边语义一致。
+- **测试**：`Test-Thumbnail.ps1` 46 项（新增真跑引擎的双流端到端：恰 2 条视频流、封面 mjpeg+attached_pic、`none` 回到单流）；`Test-Manifest-Migration` 覆盖"旧清单无封面字段仍复用"与"封面指纹变化不重压"；`Test-Resume-Fingerprint` 覆盖 `none→auto` 不重压；`Test-Media-Contract` 第 14 节锁"不限流的视频选项为 0"。
+
+**已知限制**：封面参数变化不会补写已有产物（V3.24.1 的 remux 路径，当前用 `-Overwrite` 或回填脚本）；资源管理器有缩略图缓存，验收时改名或清 `thumbcache` 再看；封面是画面内容，敏感素材用 `-Thumbnail none` 或 `-ThumbnailPercent` 换位置。
+
 ## V3.23.2 — 上传体积压缩脚本与指南（2026-12-05）
 
 需求不是"归档"也不是"给 ASR 用"：某个上传口只收 ≤250 MB 的文件，而手机录音是 320 kbps 立体声，一条 6.7 小时的会议录音就 920 MB。`Compress-Audio.ps1` 明确拒绝有损→有损，ASR 侧的 16k 归一化只管时长不管体积，所以单开一个引擎而不是加预设。
