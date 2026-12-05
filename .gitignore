@@ -27,3 +27,6 @@ encoded/
 
 # 本地临时自检/探针工作目录（selftest 的 TEMP 指向这里）
 .tmp-review/
+
+# 提交信息临时文件
+.commitmsg.tmp
