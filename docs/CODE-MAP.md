@@ -178,6 +178,10 @@ V3.20.0 现状：默认仍是 AMF 硬件编码 + CPU 解码/`scale`/`bwdif`；`-
 外部进程一律走 `Invoke-AudioNative`（V3.25.13）：探测、编码、framemd5、全解码四处都有超时，
 配置为 `-ProbeTimeoutSeconds`（默认 120）/`-EncodeTimeoutSeconds`（默认 -1=时长×6）/`-VerifyTimeoutSeconds`（默认 -1=时长×3），
 超时与取消都强杀进程树，卡死不再等于整批停住。
+FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐帧读 `framemd5`、一次只持有一行，
+第一帧不一致就收工并杀两个进程；比对前两侧都加 `-af asetnsamples=n=4096:p=1` 统一分帧
+（WAV 解码 4096 样本/帧、FLAC 按编码块默认 1024，不统一会把同内容判成不一致）。
+帧数不同（多帧/缺帧）同样算失败；0 帧也算失败，不能"空输出=无损"。
 
 ## 6. 参数落点
 
@@ -204,7 +208,7 @@ V3.20.0 现状：默认仍是 AMF 硬件编码 + CPU 解码/`scale`/`bwdif`；`-
 | `-Plan` | switch | 分辨率决策之后、磁盘预检之前：打印决策并 `return`，不建临时文件、不调 ffmpeg | 否 | 否（summary `plan`、事件 `plan-decision`） |
 | `-ExcludeAmbiguousExtensions` | switch，默认关 | 扫描（`Get-VideoFiles`）：排除 ts/mts/mpe；显式单文件不走该过滤 | 否 | 事件 `ambiguous-extensions-excluded` |
 | `-X265Pools` / `-X265FrameThreads` | `ValidateRange(1,32)` / `(1,16)` | `-x265-params`，并入 `encoderParamHash` | 是 | 是 |
-| `-DecoderThreads` / `-FilterThreads` | `ValidateRange(0,16)`，0=交给 FFmpeg（全部逻辑核） | `-threads`（`-i` 之前）/ `-filter_threads`（滤镜图之前）；不进 `encoderParamHash` | 否 | summary、`batch-start` |
+| `-DecoderThreads` / `-FilterThreads` | `ValidateRange(-1,64)`，默认 -1=自动（逻辑核数一半，落在 2..8），0=交给 FFmpeg（全部逻辑核），>0=固定 | `-threads`（`-i` 之前）/ `-filter_threads`（滤镜图之前）；不进 `encoderParamHash`；队列用 `BatchSettings.DecoderThreads/FilterThreads` 透传 | 否 | summary、`batch-start`（自动档标注「自动:半核」） |
 | `-IncludeHevcNamedSources` | switch，默认关；只在 `-OutputMode source` 有意义 | `Get-VideoFiles` 的名字过滤：真实源若确实叫 `*.hevc.mp4` 需显式包含 | 否 | 关键行「已排除 N 个本工具产物或残留文件」 |
 | `-SkipIfEstimatedGainBelowThreshold` | switch，默认关 | 采样预估之后、完整编码之前：预估收益不足就跳过并写 `SKIPPED_ESTIMATED_LOW_GAIN` | 否 | `preflight-low-gain-risk`、`file-skipped-estimated-low-gain` |
 | `-ProgressRefreshSeconds` | `ValidateRange(1,60)` | 进度刷新；同时决定看门狗下限 | 否 | 否 |
@@ -244,7 +248,7 @@ V3.20.0 现状：默认仍是 AMF 硬件编码 + CPU 解码/`scale`/`bwdif`；`-
 | `Test-Hdr-And-Hardware.ps1`（V3.19.0） | HDR10 直通与硬解参数：分数→整数换算（色度 1/50000、亮度 1/10000）、master-display/max-cll 拼装与字段缺失、`New-FfmpegArgs` 的 `-hwaccel` 必须在 `-i` 之前、AMF 零拷贝 `-pix_fmt d3d11`、`vpp_amf` 路径不写 `-pix_fmt`、x265 不加 `-hwaccel_output_format`；再用真实 x265 样片端到端验证输出 VUI 与 mastering/CLL SEI 逐值还原，31 项断言 | 改 HDR 分类、SEI 解析或硬解参数装配 |
 | `Test-Encoder-Fallback.ps1`（V3.17.1） | `Get-EncoderFallbackVerdict` 七类 stderr 的 Allowed/Class、IO 与 amf 特征同时出现时以 IO 为准、22 项断言、不调 FFmpeg | 改 AMF 回退条件 |
 | `Test-Estimate-Sampling.ps1`（V3.18.0 / V3.20.0） | `Get-MedianValue`（奇数/偶数/空/含 0 与负数/单点异常）、`Get-EstimateSampleOffsets`（1/2/3/4/5 点的百分比与偏移、窗口不越界、15% 媒体预算与可调收紧、退化输入）与 `Test-EstimateSampleCostBudget`（快编码器短片收手、长片继续、慢编码器采满、速度未知不阻塞）、42 项断言、不调 FFmpeg | 改采样点位置、媒体预算、启动开销校正或成本闸门 |
-| `Test-Docs-Consistency.ps1`（V3.18.2） | 文档与代码一致性契约：BOM 覆盖、§6 参数表双向、§5 状态表双向、测试清单三处对齐、版本号三处一致、事件名 kebab-case、测试脚本 `# TEST-COUNT` 与 README/CODE-MAP 的"N 项"一致（Test-Media-Contract 因断言在分支/循环里，只比文档与标记、不比静态行数），并校验 queue/ 的自检项数标记与源码清单，25 项断言、不调 FFmpeg/libvips | 加参数、加状态、加测试、改版本号、改 Write-Log 事件名或改断言行数之后 |
+| `Test-Docs-Consistency.ps1`（V3.18.2） | 文档与代码一致性契约：BOM 覆盖、§6 参数表双向、§5 状态表双向、测试清单三处对齐、版本号三处一致、事件名 kebab-case、测试脚本 `# TEST-COUNT` 与 README/CODE-MAP 的"N 项"一致（Test-Media-Contract 因断言在分支/循环里，只比文档与标记、不比静态行数），并校验 queue/ 的自检项数标记、源码清单与适用基线，26 项断言、不调 FFmpeg/libvips | 加参数、加状态、加测试、改版本号、改 Write-Log 事件名或改断言行数之后 |
 | `Test-Video-MinGain.ps1`（V3.16.1） | 视频侧收益门槛：关闭时变大仍发布并写 `output-larger-than-source`；门槛 3 时 `SKIPPED_NOT_SMALLER`、0 产物、0 清单、临时文件已清、`file-skipped-low-gain` 带 `gainPercent`/`minGainPercent`、summary `lowGainSkipCount=1`、退出码 0；真省 82% 的源照常发布；门槛关闭（`-MinGainPercent 0`）时预检不越权——只发 `preflight-larger-output-estimate`，不发 `preflight-low-gain-risk`、不因 `-SkipIfEstimatedGainBelowThreshold` 跳过。26 项断言，用真 FFmpeg，不建桩 | 改门槛判定或发布顺序 |
 | `Test-Thermal-Guard.ps1`（V3.16.2） | 取值规则单测（AST 抽取 `Get-HottestTemperatureField`：两路取最热、只点名一路、字符串数字、缺字段、读 0、空列表）＋真实批次端到端（探针先 95 ℃ 后 45 ℃ → `thermal-pause`/`thermal-resume`、两文件完成、退出码 0；探针不可读 + `-ThermalRequireSensor` → 停机、零行、退出码 1）。17 项断言 | 改 `Get-ThermalReading` / `Wait-ThermalHeadroom` |
 | `Test-Thumbnail.ps1`（V3.24.0） | 封面回归（函数级 AST 抽取 17 个函数 + 双流端到端）：`Get-PrimaryVideoStream(s)` 跳过 `attached_pic`、`Get-CoverStream` 无封面返回 `$null`、长边上限（16:9→640x360 / 9:16→360x640 / 4:3→640x480 / 小源不放大 / 变形像素按显示宽高比 / 偶数边）、取帧位置夹取、`thumbnailParamHash` 源串（`none` 忽略全部、`source` 忽略百分比）、`Export-SourceCover`（PNG 重编成 mjpeg、超限缩放、合规 JPEG 直通不再编码）、`New-ThumbnailImage`（横屏/竖屏）、`Test-ThumbnailImage`（截断图判失败、方图不比对画幅、frame 模式仍比对画幅）、`Export-SourceCover` 的 512 KB 硬上限回退（超限直通图删除后重编、不再三档复制同一张）、旧产物缺封面只汇总一条 WARN，53 项断言（含真跑引擎的双流端到端与偏大封面 60~512 KB 用例）、合成样本自建自清 | 改取流入口、封面几何、规范化、指纹或校验 |
@@ -288,7 +292,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不抽公共模块、不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家。
 
-**实现状态（Phase 2 / Phase 3 / Phase 4 / 受限并发 / Phase 5 部分均已交付）**：`Compress-Image.ps1` 2183 行、45 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发、与视频侧一致的防休眠都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 57 项断言并把 10.4 的触点、并发限流与 policy 参数透传变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（16 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（11 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（16 项）、`Test-Image-Benchmark.ps1`（14 项）均于 2026-12-01 交付，首轮全绿，合计 148 项。Phase 4 已交付：`Benchmark-Image-Profile.ps1`（矩阵跑真实流水线 + PSNR/SSIM + 峰值内存采样，输出 CSV/JSON/Markdown），首轮结果在 `docs/IMAGE-QUALITY-BENCHMARK.md`。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
+**实现状态（Phase 2 / Phase 3 / Phase 4 / 受限并发 / Phase 5 部分均已交付）**：`Compress-Image.ps1` 2183 行、45 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发、与视频侧一致的防休眠都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 60 项断言并把 10.4 的触点、并发限流与 policy 参数透传变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（16 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（11 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（16 项）、`Test-Image-Benchmark.ps1`（14 项）均于 2026-12-01 交付，首轮全绿，合计 148 项。Phase 4 已交付：`Benchmark-Image-Profile.ps1`（矩阵跑真实流水线 + PSNR/SSIM + 峰值内存采样，输出 CSV/JSON/Markdown），首轮结果在 `docs/IMAGE-QUALITY-BENCHMARK.md`。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
 
 ### 10.1 `Compress-Image.ps1` 分区
 
@@ -377,7 +381,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | `Test-Resume-Fingerprint.ps1` | 视频与图片两侧的续跑指纹口径（同长同 mtime 篡改、`metadata` 弱口径、旧清单兼容） | 已交付（16 项，2026-12-05 全绿） |
 | `Test-Stability-Bounds.ps1` | 空输入不悬空、强杀接管互斥量、完整性门禁 fail-closed、静态无界等待检查（跨两条流水线） | 已交付（12 项，2026-12-03 全绿） |
 | `Test-Manifest-Migration.ps1` | 旧清单指纹补写工具的安全边界（只补同源条目、拒绝时零改动、补写后真复用） | 已交付（28 项，2026-12-05 全绿） |
-| `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流 + policy 参数随作业下发（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（57 项，当前 56 PASS / 1 WARN，2026-12-05） |
+| `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流 + policy 参数随作业下发（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（60 项，当前 59 PASS / 1 WARN，2026-12-05） |
 | `Test-Audio-Routing.ps1` | 音频引擎探测与预设路由：参数块 AST（`-OutputMode`/`-Preset` ValidateSet 与默认值）、WAV→`PLANNED`/flac、有损 MP3→`SKIPPED_ALREADY_LOSSY`、裸 FLAC→`SKIPPED_ALREADY_OPTIMAL`、损坏文件→`SKIPPED_UNSUPPORTED` 且 Reason 带原因、attached_pic 封面 MP3 不算视频流、MKA 双 FLAC 轨→`PLANNED` 且 `AudioTracks=2`、本工具产物（`.archive.flac` 等）不进候选、`portable-aac`/`compact-opus`/`preserve` 路由、external 缺 `-OutputPath` 与 source+`-OutputPath` 同传均拒绝 | 已交付（15 项，2026-12-05 全绿） |
 | `Test-Audio-Encode.ps1` | 音频引擎编码/验证/发布：external archive 镜像产物 + CSV 行 `COMPLETED`/`OutputBytes`/`GainPercent`、sidecar 字段齐全、测试侧独立 framemd5 一致、CSV/JSONL/summary 三件套；重跑 `SKIPPED_EXISTS`、删 sidecar `SKIPPED_UNTRACKED_EXISTING` 不覆盖 exit=1；source 模式；`-AudioMinGainPercent 99` 与白噪声变大→`SKIPPED_LOW_GAIN`/`LargerThanSource=True` 零产物；1MHz WAV 失败→`FAILED` 只清本 RunId partial；`portable-aac` 发布；MKA 封面保留 attached_pic | 已交付（15 项，2026-12-05 全绿） |
 | `Test-Queue-Machine-Interface.ps1` | 三引擎队列机器接口：`-QueueJobId`/`-QueueProgressPath`/`-QueueResultPath`/`-CancelFilePath` 四参数——progress JSONL（stage/percent/fps/speed/etaSeconds/encoder/sourceBytes/outputBytes/timestampUtc/jobId）字段齐全且 percent 单调不减、result JSON（exitCode/status/output/skipReason/manifestPath/validationLevel/jobId/runId）`completed`/`exitCode=0`、`QueueJobId` 为空时路径参数全部失效（CLI 行为不变）、编码中途 cancel → `exit=90` + `cancelled` + 0 个 `.partial.` + 源不变、progress/result 目录写入失败只记 WARN 事件不影响真实退出码；V3.25.0 追加 `-InputListPath` 列表模式（注释/空行/重复条目忽略、`files[]` 两条逐文件结果）与 `-InputPath`/`-InputListPath` 互斥（同时给或都不给都报错退出）；V3.25.1 追加 Run 10 `-MirrorRoot`（同批含子目录时 `out\a1.archive.flac` + `out\sub\a1.archive.flac`、单独跑子目录文件仍落 `out\sub\a1.archive.flac`、不给根时退回自动根、根不是祖先报错、目录模式传根报错） | 已交付（38 项，2026-12-05 全绿） |
@@ -459,21 +463,21 @@ Phase 2 追加的续跑与记账项：
 它是**前端**，只通过三个引擎的队列参数（`-QueueJobId` / `-QueueProgressPath` / `-QueueResultPath` /
 `-CancelFilePath`，V3.25.0 起加 `-InputListPath` / `-MirrorRoot`）驱动引擎，不改引擎的编码行为。
 
-<!-- queue-selftest: core=58 engines=78 -->
+<!-- queue-selftest: core=72 engines=92 -->
 
 | 文件 | 职责 | 改动时的连带面 |
 |---|---|---|
-| `Fbe.Queue.Core/QueueService.cs` | 单类型锁、单 Worker 调度（`StartWorker()` 起线程、`IsWorkerRunning` 可查；`Start()` 放行 + 派发前验目标目录可写 `CanWriteDirectory`，前端必须起线程）、追加/取消/重试/清理、崩溃对账、保留策略入口 `ApplyRetentionLocked`、模式筛选与未设输出方式的入队提示 | 任何状态机改动都要跑 `fbe-queue selftest`（核心 49 项） |
+| `Fbe.Queue.Core/QueueService.cs` | 单类型锁、单 Worker 调度（`StartWorker()` 起线程、`IsWorkerRunning` 可查；`Start()` 放行 + 派发前验目标目录可写 `CanWriteDirectory`，前端必须起线程）、追加/取消/重试/清理、崩溃对账、保留策略入口 `ApplyRetentionLocked`、模式筛选与未设输出方式的入队提示 | 任何状态机改动都要跑 `fbe-queue selftest`（核心 72 项） |
 | `Fbe.Queue.Core/Modes.cs` | 模式（预设）：`video` / `video-movie` / `video-mmd` / `image` / `audio` → 引擎 + profile + 收益门槛；`Apply` 只写自己那类字段；`Aliases` 供命令行短名（movie / 电影 / photo / archive），`MenuLine` 供 TUI 选择列表 | 增删模式要同步 `Program.Usage` 的模式表、`queue/README.md` 与 `docs/QUICKSTART.md`；profile 取值必须仍在引擎 `ValidateSet` 里 |
 | `Fbe.Queue.Core/QueueStore.cs` | `queue-v1.json` 原子快照（Replace + `.bak`）、`queue-events.jsonl` 追加与 8 MiB 轮转、`jobs/` 目录 | 改快照结构要兼容旧文件；改后缀要同步 `Retention.JobFileSuffixes` |
 | `Fbe.Queue.Core/Retention.cs` | 保留策略纯函数：`HistoryLimit = 30` 裁剪、jobs 文件删除计划 | 只认四种队列后缀，别扩成"删目录里的东西" |
-| `Fbe.Queue.Core/ImportService.cs` | 路径/目录导入、类型识别、产物排除、稳定判定（整批一次窗口） | 改排除规则要对照 `MediaKinds.IsToolOutput` |
+| `Fbe.Queue.Core/ImportService.cs` | 路径/目录导入、类型识别、产物排除、稳定判定（整批一次窗口 + `StableSamples` 多次采样 + `ForceUnstable` 强制收） | 改排除规则要对照 `MediaKinds.IsToolOutput`；强制收的条目记在 `ImportResult.UnstableAccepted`，不能混进正常候选 |
 | `Fbe.Queue.Core/EngineRunner.cs` | 拼引擎命令行、启动 pwsh 子进程、读 progress/result、取消与进程树终止 | 参数拼装是引擎契约的唯一出口，见 §6 |
 | `Fbe.Queue.Core/MediaKinds.cs` | 扩展名分类、工具产物判定、`IsUnder` / `CommonAncestor` 路径工具 | 盘根/UNC 边界都有自检盯着 |
-| `Fbe.Queue.Core/Models.cs` | 快照模型（`QueueSnapshot` / `Batch` / `Segment` / `BatchSettings`）、拒绝原因枚举 | 加字段走 `DefaultIgnoreCondition`，旧快照缺字段要有缺省 |
+| `Fbe.Queue.Core/Models.cs` | 快照模型（`QueueSnapshot` / `Batch` / `Segment` / `BatchSettings`）、拒绝原因枚举、展示口径（`Batch.Summarize` + `BatchSummary`、`Segment.RatioPercent` / `Elapsed` / `IsSkipped` / `FailureReason`） | 加字段走 `DefaultIgnoreCondition`，旧快照缺字段要有缺省；`Summarize` 是纯函数，改口径要同步 `SelfTest` 的展示断言 |
 | `Fbe.Queue.Core/JobObject.cs` | 进程 Job Object 绑定，父进程消失时带走子进程树 | 改这里会影响"取消后无残留"的断言 |
-| `Fbe.Tui/Program.cs` | 命令行入口（`tui` / `add` / `status` / `selftest` / `help`，第一个位置参数是模式时等价 `add`）、`Parse` 解析（`--mode` / `--out` / `--here`）、`ApplyOverrides` 写默认设置、`OutputModeText` 统一文案、单实例 Mutex + 命名管道 | `add` 的"抢不到实例就退出 2"是单写入者约定，别绕过；新增选项要同步 `Program.Usage` 与 `queue/README.md` 选项表 |
-| `Fbe.Tui/QueueTui.cs` | Terminal.Gui 界面、功能键（键位表 `MapFunctionKey` / `MapLetter` 驱动，F1 帮助、F6 模式面板、F10 输出方式面板；输入行开着时功能键仍生效，面板开着时字母不穿透）、首次启动「模式 → 输出方式」两问向导、定时刷新（从 `SegmentsSnapshot()` 取数） | 服务一律经 `QueueTui.CreateService` 创建（内部 `StartWorker()`，漏了队列就永远 Idle）；批次只由 `Start` 放行（`_released`），加文件不会自动开跑；不要在定时器里直接枚举 `CurrentBatch.Segments`；开始派发前必须过 `NeedsOutputRoot()` 守卫 |
+| `Fbe.Tui/Program.cs` | 命令行入口（`tui` / `add` / `status` / `selftest` / `help`，第一个位置参数是模式时等价 `add`）、`Parse` 解析（`--mode` / `--out` / `--here` / `--force-unstable`）、`ApplyOverrides` 写默认设置、`OutputModeText` 统一文案、单实例 Mutex + 命名管道 | `add` 的"抢不到实例就退出 2"是单写入者约定，别绕过；新增选项要同步 `Program.Usage` 与 `queue/README.md` 选项表 |
+| `Fbe.Tui/QueueTui.cs` | Terminal.Gui 界面、功能键（键位表 `MapFunctionKey` / `MapLetter` 驱动，F1 帮助、F6 模式面板、F10 输出方式面板；输入行开着时功能键仍生效，面板开着时字母不穿透）、首次启动「模式 → 输出方式」两问向导、定时刷新（从 `SegmentsSnapshot()` 取数）、列表行与汇总行（`BuildSegmentLine` / `BuildSummaryLine` / `FormatSpan` / `FormatBytes`） | 服务一律经 `QueueTui.CreateService` 创建（内部 `StartWorker()`，漏了队列就永远 Idle）；批次只由 `Start` 放行（`_released`），加文件不会自动开跑；不要在定时器里直接枚举 `CurrentBatch.Segments`；开始派发前必须过 `NeedsOutputRoot()` 守卫 |
 | `Fbe.Tui/SelfTest.cs` | 核心 + 真实引擎自检；项数的单一事实源 `CoreCheckCount` / `EngineCheckCount` | 加断言必须同步这两个常量、`queue/README.md` 与本文的 `queue-selftest` 标记 |
 
 不变量（改动前先读）：单写入者（TUI 持 Mutex，`add` 只通过管道投递）；快照原子替换，绝不写源目录；

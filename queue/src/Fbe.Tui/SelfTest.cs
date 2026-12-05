@@ -64,6 +64,9 @@ public static class SelfTest
             CoreReconcileChecks(state, repoRoot, logs, videoDir);
             CorePathParsingChecks();
             CoreKeyChecks();
+            CoreMetricsChecks();
+            CoreThreadChecks(state, repoRoot, logs, work);
+            CoreStableChecks(work);
             CoreDispatchWiringCheck(state, repoRoot, logs);
             CoreGateChecks(state, repoRoot, logs);
             CoreCancelFallbackChecks(state, repoRoot, logs, work, videoDir);
@@ -144,10 +147,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 58;
+    public const int CoreCheckCount = 72;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 78;
+    public const int EngineCheckCount = 92;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -444,6 +447,198 @@ public static class SelfTest
             && QueueTui.ResolveCancelCurrent(now, now.AddSeconds(3)) == QueueTui.CancelCurrentAction.Kill
             && QueueTui.ResolveCancelCurrent(now.AddSeconds(3), now.AddSeconds(3)) == QueueTui.CancelCurrentAction.Cancel,
             "未武装→取消；武装中→强杀；窗口过期→取消");
+    }
+
+    /// <summary>
+    /// 列表与汇总的渲染口径（V3.25.14）：完成的文件要给出比率+耗时，失败的给出关键原因，
+    /// 汇总要给出总耗时、成功/跳过/总数、总节省空间。这些是纯函数，直接断言，不用起界面。
+    /// </summary>
+    private static void CoreMetricsChecks()
+    {
+        var now = new DateTime(2026, 12, 5, 12, 0, 0, DateTimeKind.Utc);
+        var done = new Segment
+        {
+            State = SegmentState.Completed,
+            Inputs = { @"D:\in\a.mp4" },
+            SourceBytes = 1000,
+            OutputBytes = 380,
+            StartedUtc = now.AddSeconds(-10),
+            FinishedUtc = now.AddSeconds(-8)
+        };
+        var skipped = new Segment
+        {
+            State = SegmentState.Completed,
+            Inputs = { @"D:\in\b.mp4" },
+            SkipReason = "SKIPPED_ALREADY_HEVC",
+            StartedUtc = now.AddSeconds(-8),
+            FinishedUtc = now.AddSeconds(-7)
+        };
+        var failed = new Segment
+        {
+            State = SegmentState.Failed,
+            Inputs = { @"D:\in\c.mp4" },
+            FailureReason = "ffprobe 探测超时（120 秒）：源文件或所在磁盘/网络共享无响应",
+            StartedUtc = now.AddSeconds(-7),
+            FinishedUtc = now.AddSeconds(-1)
+        };
+        var pending = new Segment { State = SegmentState.Pending, Inputs = { @"D:\in\d.mp4" } };
+
+        var batch = new Batch { MediaKind = MediaKind.Video };
+        batch.Segments.AddRange(new[] { done, skipped, failed, pending });
+
+        var summary = batch.Summarize(now);
+        Add("展示", "完成行给出压制比率与耗时",
+            QueueTui.BuildSegmentLine(done, now).Contains("比率 38%", StringComparison.Ordinal)
+            && QueueTui.BuildSegmentLine(done, now).Contains("2s", StringComparison.Ordinal),
+            QueueTui.BuildSegmentLine(done, now));
+        Add("展示", "失败行给出关键原因（过长截断，不让一行吃掉整个屏幕）",
+            QueueTui.BuildSegmentLine(failed, now).Contains("失败：ffprobe 探测超时", StringComparison.Ordinal)
+            && QueueTui.BuildSegmentLine(failed, now).Length <= 120,
+            QueueTui.BuildSegmentLine(failed, now));
+        Add("展示", "跳过行单独标注原因，不混进成功数",
+            QueueTui.BuildSegmentLine(skipped, now).Contains("跳过", StringComparison.Ordinal) && summary.Skipped == 1,
+            QueueTui.BuildSegmentLine(skipped, now));
+        Add("展示", "批次汇总：成功/跳过/失败/待处理/总数与总耗时",
+            summary.Ok == 1 && summary.Skipped == 1 && summary.Failed == 1 && summary.Pending == 1
+            && summary.Total == 4 && Math.Abs(summary.Elapsed.TotalSeconds - 9) < 0.001,
+            $"ok={summary.Ok} skip={summary.Skipped} fail={summary.Failed} pending={summary.Pending} total={summary.Total} 耗时={summary.Elapsed.TotalSeconds}s");
+        Add("展示", "总节省空间只算已完成且有双端字节的段",
+            summary.SavedBytes == 620,
+            $"{summary.SavedBytes} 字节（期望 620）");
+        Add("展示", "汇总行含总耗时、成功/跳过/总数与总节省",
+            QueueTui.BuildSummaryLine(summary).Contains("耗时 9s", StringComparison.Ordinal)
+            && QueueTui.BuildSummaryLine(summary).Contains("成功 1", StringComparison.Ordinal)
+            && QueueTui.BuildSummaryLine(summary).Contains("共 4", StringComparison.Ordinal)
+            && QueueTui.BuildSummaryLine(summary).Contains("总节省 620 B", StringComparison.Ordinal),
+            QueueTui.BuildSummaryLine(summary));
+        Add("展示", "字节按 MB/GB 显示（1 GB 起用 GB，其余用 MB）",
+            QueueTui.FormatBytes(700L * 1024 * 1024) == "700.0 MB"
+            && QueueTui.FormatBytes(3L * 1024 * 1024 * 1024) == "3.00 GB"
+            && QueueTui.FormatBytes(1536L * 1024 * 1024) == "1.50 GB",
+            $"{QueueTui.FormatBytes(700L * 1024 * 1024)} / {QueueTui.FormatBytes(3L * 1024 * 1024 * 1024)}");
+        Add("展示", "输出变大时汇总显示体积增加而不是负节省",
+            QueueTui.BuildSummaryLine(new BatchSummary(1, 0, 0, 0, 0, 0, -2L * 1024 * 1024, TimeSpan.FromMinutes(2)))
+                .Contains("总体积增加 2.0 MB", StringComparison.Ordinal),
+            QueueTui.BuildSummaryLine(new BatchSummary(1, 0, 0, 0, 0, 0, -2L * 1024 * 1024, TimeSpan.FromMinutes(2))));
+    }
+
+    /// <summary>
+    /// 线程预算（V3.25.14）：引擎 -1=自动半核、0=交给 ffmpeg 默认、&gt;0=固定；队列必须原样透传。
+    /// 以前两处默认都是"全部核"、队列还不传，解码 + 滤镜 + 硬件编码同时满载会把长批次推过高温保护。
+    /// </summary>
+    private static void CoreThreadChecks(string state, string repoRoot, string logs, string work)
+    {
+        static string ValueOf(List<string> args, string name)
+        {
+            var i = args.IndexOf(name);
+            return i >= 0 && i + 1 < args.Count ? args[i + 1] : "<missing>";
+        }
+
+        var defaults = new BatchSettings();
+        Add("线程预算", "解码/滤镜线程默认 -1（自动半核，不默认吃满全部核）",
+            defaults.DecoderThreads == -1 && defaults.FilterThreads == -1,
+            $"decoder={defaults.DecoderThreads} filter={defaults.FilterThreads}");
+
+        var store = new QueueStore(Path.Combine(state, "thread"));
+        var runner = new EngineRunner(store, repoRoot, logs);
+        var outRoot = Path.Combine(work, "out-thread-core");
+        Directory.CreateDirectory(outRoot);
+        var batch = new Batch
+        {
+            MediaKind = MediaKind.Video,
+            Settings = new BatchSettings
+            {
+                OutputMode = "external",
+                OutputRoot = outRoot,
+                VideoProfile = "live",
+                VideoMinGainPercent = 0
+            }
+        };
+        var seg = new Segment { Inputs = { Path.Combine(work, "t.mp4") } };
+        batch.Segments.Add(seg);
+        var group = new RunGroup { Segments = new[] { seg } };
+
+        var defArgs = runner.BuildArguments(batch, group, "job-thread-1", "p.json", "r.json", "c.flag");
+        var defDecoder = ValueOf(defArgs, "-DecoderThreads");
+        var defFilter = ValueOf(defArgs, "-FilterThreads");
+        Add("线程预算", "队列显式透传 -DecoderThreads/-FilterThreads（口径与引擎一致）",
+            defDecoder == "-1" && defFilter == "-1", $"decoder={defDecoder} filter={defFilter}");
+
+        batch.Settings.DecoderThreads = 3;
+        batch.Settings.FilterThreads = 2;
+        var setArgs = runner.BuildArguments(batch, group, "job-thread-2", "p.json", "r.json", "c.flag");
+        var setDecoder = ValueOf(setArgs, "-DecoderThreads");
+        var setFilter = ValueOf(setArgs, "-FilterThreads");
+        Add("线程预算", "自定义线程数原样透传（不缩放、不改写）",
+            setDecoder == "3" && setFilter == "2", $"decoder={setDecoder} filter={setFilter}");
+    }
+
+    /// <summary>
+    /// 稳定文件判定（V3.25.14）：窗口内多次采样，抓"拷贝中途停顿"；--force-unstable 可以强行收下。
+    /// </summary>
+    private static void CoreStableChecks(string work)
+    {
+        var dir = Path.Combine(work, "stable-core");
+        Directory.CreateDirectory(dir);
+        var mover = new ImportService();
+        var options = new ImportOptions
+        {
+            StableSeconds = 1,
+            StableSamples = 3,
+            KnownPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        };
+
+        static string MakeGrowing(DirectoryInfo d, string name, int writeMilliseconds)
+        {
+            var path = Path.Combine(d.FullName, name);
+            File.WriteAllBytes(path, new byte[1024]);
+            var stop = DateTime.UtcNow.AddMilliseconds(writeMilliseconds);
+            Task.Run(() =>
+            {
+                while (DateTime.UtcNow < stop)
+                {
+                    try
+                    {
+                        using var fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+                        fs.Write(new byte[256]);
+                        fs.Flush();
+                    }
+                    catch { /* 采样期间被删/被锁都算"不稳定" */ }
+                    Thread.Sleep(100);
+                }
+            });
+            return path;
+        }
+
+        var growing = MakeGrowing(new DirectoryInfo(dir), "growing.mp4", 1600);
+
+        var strict = mover.Scan(new[] { growing }, options);
+        Add("稳定判定", "多次采样抓住仍在写入的文件（不再只比两个点）",
+            strict.Candidates.Count == 0
+            && strict.Rejected.Any(r => r.Reason == RejectReason.Unstable
+                                        && r.Message.Contains("次采样", StringComparison.Ordinal)),
+            strict.Rejected.Count == 0 ? "没有拒绝项" : strict.Rejected[0].Message);
+
+        var growingForce = MakeGrowing(new DirectoryInfo(dir), "growing-force.mp4", 4000);
+        var forced = mover.Scan(new[] { growingForce }, new ImportOptions
+        {
+            StableSeconds = 1,
+            StableSamples = 3,
+            ForceUnstable = true,
+            KnownPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        });
+        Add("稳定判定", "ForceUnstable 强行收下并单独记账（与正常候选分开）",
+            forced.Candidates.Count == 1 && forced.UnstableAccepted.Count == 1
+            && forced.Candidates[0].Path.Equals(growingForce, StringComparison.OrdinalIgnoreCase),
+            $"候选={forced.Candidates.Count} 强制={forced.UnstableAccepted.Count}");
+
+        var settled = Path.Combine(dir, "settled.mp4");
+        File.WriteAllBytes(settled, new byte[2048]);
+        File.SetLastWriteTimeUtc(settled, DateTime.UtcNow.AddMinutes(-5));
+        var pass = mover.Scan(new[] { settled }, options);
+        Add("稳定判定", "已经定下来的文件正常通过（不误判）",
+            pass.Candidates.Count == 1 && pass.UnstableAccepted.Count == 0,
+            $"候选={pass.Candidates.Count} 拒绝={pass.Rejected.Count}");
     }
 
     /// <summary>

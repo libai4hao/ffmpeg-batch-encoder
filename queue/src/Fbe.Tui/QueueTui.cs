@@ -65,9 +65,10 @@ public static class QueueTui
             var status = new Label { X = 1, Y = 0, Width = Dim.Fill(1), Text = "" };
             var current = new Label { X = 1, Y = 1, Width = Dim.Fill(1), Text = "" };
             var bar = new ProgressBar { X = 1, Y = 2, Width = Dim.Fill(1), Height = 1, Fraction = 0f };
-            var list = new ListView { X = 1, Y = 3, Width = Dim.Fill(1), Height = Dim.Fill(8), CanFocus = false };
+            var list = new ListView { X = 1, Y = 3, Width = Dim.Fill(1), Height = Dim.Fill(9), CanFocus = false };
 
-            var batchInfo = new Label { X = 1, Y = Pos.AnchorEnd(7), Width = Dim.Fill(1), Text = "" };
+            // 两行：批次配置 + 汇总（总耗时 / 成功·跳过·失败 / 总节省）。AnchorEnd(8) 让出两行且不压住 messageBox。
+            var batchInfo = new Label { X = 1, Y = Pos.AnchorEnd(8), Width = Dim.Fill(1), Height = 2, Text = "" };
             var messageBox = new Label { X = 1, Y = Pos.AnchorEnd(6), Width = Dim.Fill(1), Height = 4, Text = "" };
 
             var inputLabel = new Label { X = 1, Y = Pos.AnchorEnd(2), Text = "路径：", Visible = false };
@@ -126,20 +127,9 @@ public static class QueueTui
 
                 if (batch is not null)
                 {
+                    var now = DateTime.UtcNow;
                     var lines = new List<string>(segments.Length);
-                    foreach (var segment in segments)
-                    {
-                        var extra = segment.State switch
-                        {
-                            SegmentState.Running => $"{segment.Percent:0.0}% {segment.Stage}",
-                            SegmentState.Completed => "完成",
-                            SegmentState.Failed => $"失败 exit={segment.ExitCode}",
-                            SegmentState.Cancelled => "已取消",
-                            SegmentState.Interrupted => "中断（未确认完成）",
-                            _ => "等待"
-                        };
-                        lines.Add($"[{StateIcon(segment.State)}] {segment.DisplayName}  {extra}");
-                    }
+                    foreach (var segment in segments) lines.Add(BuildSegmentLine(segment, now));
 
                     var signature = string.Join("\n", lines);
                     if (signature != lastListSignature)
@@ -154,12 +144,9 @@ public static class QueueTui
                     var output = string.Equals(s.OutputMode, "source", StringComparison.OrdinalIgnoreCase)
                         ? "源文件旁"
                         : (string.IsNullOrWhiteSpace(s.OutputRoot) ? "(未设置输出根)" : s.OutputRoot);
-                    int Count(SegmentState state) => segments.Count(x => x.State == state);
                     batchInfo.Text =
-                        $"批次：{MediaKinds.KindLabel(batch.MediaKind)} / {ProfileText(batch)} / 输出 {output} / 已追加 {batch.AppendedCount}    " +
-                        $"完成 {Count(SegmentState.Completed)} · 失败 {Count(SegmentState.Failed)} · " +
-                        $"取消 {Count(SegmentState.Cancelled)} · 中断 {Count(SegmentState.Interrupted)} · " +
-                        $"等待 {Count(SegmentState.Pending)}";
+                        $"批次：{MediaKinds.KindLabel(batch.MediaKind)} / {ProfileText(batch)} / 输出 {output} / 已追加 {batch.AppendedCount}\n" +
+                        BuildSummaryLine(batch.Summarize(now));
                 }
                 else
                 {
@@ -703,6 +690,88 @@ public static class QueueTui
         _ => "?"
     };
 
+    /// <summary>耗时的短写法：秒级不补零，分钟级补两位秒，小时级省掉秒。</summary>
+    internal static string FormatSpan(TimeSpan span)
+    {
+        if (span < TimeSpan.Zero) span = TimeSpan.Zero;
+        if (span.TotalSeconds < 1) return "<1s";
+        if (span.TotalMinutes < 1) return $"{span.TotalSeconds:0}s";
+        if (span.TotalHours < 1) return $"{span.Minutes}m{span.Seconds:00}s";
+        return $"{(int)span.TotalHours}h{span.Minutes:00}m";
+    }
+
+    /// <summary>字节的短写法：按人习惯的 MB/GB，负值保留符号（输出变大时会用到）。</summary>
+    internal static string FormatBytes(long bytes)
+    {
+        const double kb = 1024.0, mb = kb * 1024, gb = mb * 1024;
+        var abs = Math.Abs(bytes);
+        if (abs >= gb) return $"{bytes / gb:0.00} GB";
+        if (abs >= mb) return $"{bytes / mb:0.0} MB";
+        if (abs >= kb) return $"{bytes / kb:0} KB";
+        return $"{bytes} B";
+    }
+
+    /// <summary>
+    /// 单行渲染。完成的文件给出"比率 + 耗时"，失败的给出"关键原因"，运行中仍显示进度。
+    /// 抽成纯函数是为了自检能直接断言这几个分支，不必真跑一遍界面。
+    /// </summary>
+    internal static string BuildSegmentLine(Segment segment, DateTime nowUtc)
+    {
+        var icon = StateIcon(segment.State);
+        var name = segment.DisplayName;
+
+        switch (segment.State)
+        {
+            case SegmentState.Running:
+                return $"[{icon}] {name}  {segment.Percent:0.0}% {segment.Stage}".TrimEnd();
+
+            case SegmentState.Completed when segment.IsSkipped:
+                return $"[{icon}] {name}  跳过 {Shorten(segment.SkipReason, 48)}".TrimEnd();
+
+            case SegmentState.Completed:
+            {
+                var parts = new List<string>();
+                if (segment.RatioPercent is { } ratio) parts.Add($"比率 {ratio:0}%");
+                if (segment.Elapsed(nowUtc) is { } elapsed) parts.Add(FormatSpan(elapsed));
+                return parts.Count == 0 ? $"[{icon}] {name}  完成" : $"[{icon}] {name}  {string.Join(" · ", parts)}";
+            }
+
+            case SegmentState.Failed:
+            {
+                var reason = Shorten(segment.FailureReason, 72);
+                return string.IsNullOrWhiteSpace(reason)
+                    ? $"[{icon}] {name}  失败 exit={segment.ExitCode}"
+                    : $"[{icon}] {name}  失败：{reason}";
+            }
+
+            case SegmentState.Cancelled:
+                return $"[{icon}] {name}  已取消";
+
+            case SegmentState.Interrupted:
+                return $"[{icon}] {name}  中断（未确认完成）";
+
+            default:
+                return $"[{icon}] {name}  等待";
+        }
+    }
+
+    /// <summary>底部汇总：总耗时、成功/跳过/失败/取消/待处理与总数、总节省空间。</summary>
+    internal static string BuildSummaryLine(BatchSummary summary)
+    {
+        var saved = summary.SavedBytes >= 0
+            ? $"总节省 {FormatBytes(summary.SavedBytes)}"
+            : $"总体积增加 {FormatBytes(-summary.SavedBytes)}";
+        return $"耗时 {FormatSpan(summary.Elapsed)}    成功 {summary.Ok} · 跳过 {summary.Skipped} · " +
+               $"失败 {summary.Failed} · 取消 {summary.Cancelled} · 待处理 {summary.Pending} / 共 {summary.Total}    {saved}";
+    }
+
+    private static string Shorten(string? text, int max)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        var flat = text.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return flat.Length <= max ? flat : flat[..max] + "…";
+    }
+
     private static string FormatEta(double seconds)
     {
         if (seconds < 0) return "--";
@@ -729,6 +798,7 @@ public static class QueueTui
                     string? mode = null;
                     string? output = null;
                     string? outputMode = null;
+                    var forceUnstable = false;
                     try
                     {
                         using var doc = JsonDocument.Parse(line);
@@ -753,6 +823,12 @@ public static class QueueTui
                         {
                             outputMode = outputModeElement.GetString();
                         }
+                        // --force-unstable：命令行明确要求"还在写入的文件也收"，跟着请求一起带过来。
+                        if (doc.RootElement.TryGetProperty("forceUnstable", out var forceElement)
+                            && (forceElement.ValueKind == JsonValueKind.True || forceElement.ValueKind == JsonValueKind.False))
+                        {
+                            forceUnstable = forceElement.GetBoolean();
+                        }
                     }
                     catch
                     {
@@ -772,7 +848,7 @@ public static class QueueTui
                         }
                     }
 
-                    var outcome = service.Add(paths);
+                    var outcome = service.Add(paths, forceUnstable: forceUnstable);
                     await writer.WriteLineAsync(outcome.Message.Replace("\n", " | ")).ConfigureAwait(false);
                 }
 

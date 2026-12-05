@@ -1,4 +1,4 @@
-# FFmpeg Multi-Resolution Batch Encoding Kit — V3.25.13
+# FFmpeg Multi-Resolution Batch Encoding Kit — V3.25.14
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -36,14 +36,14 @@
 - `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`：图片压缩子系统实施规格——方案已定稿、Phase 0/1/2 已落地（`Compress-Image.ps1` 清单、续跑、报表）
 - `docs/IMAGE-FORMAT-POLICY.md`：libvips 8.18.8 能力矩阵与保存契约实测记录（丢 alpha、APNG 不可见、`--vips-fatal` 退出码等）
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
-- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛，以及批次净值超过 2 GiB 不溢出），57 项、秒级完成、不调用 ffmpeg/libvips
+- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛，以及批次净值超过 2 GiB 不溢出），60 项、秒级完成、不调用 ffmpeg/libvips
 - `Test-Video-Source-Output.ps1`：源目录输出与编码前 ETA 端到端回归（原文件 SHA-256 不变、sidecar、二次扫描排除、CSV/JSONL 估时）
 - `Test-Interlace-Policy.ps1`：隔行策略回归（tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED`、逐行源不加滤镜、unknown 场序按逐行处理），13 项断言
 - `Test-Interlace-Detection.ps1`：unknown 场序的 `idet` 探测单测——判据边界（19% 逐行 / 21% 隔行、<20 帧证据不足、TFF/BFF 悬殊定 `tt`/`bb`、接近定 `tb`）、三点取样位置递增且不越界、1 秒片窗口夹到 0、退化输入返回空，另有合成隔行/逐行样片跑真实 `idet` 验证计数可解析、方向正确、读不到源安静返回 `$null`，24 项断言
 - `Test-Hdr-And-Hardware.ps1`：HDR10 直通与硬解参数——ffprobe 分数到 x265 整数（色度 1/50000、亮度 1/10000）的换算与 master-display/max-cll 拼装、`-hwaccel` 必须位于 `-i` 之前、AMF 零拷贝用 `-pix_fmt d3d11`、`vpp_amf` 路径不写 `-pix_fmt`，并用真实 x265 样片端到端验证输出 VUI 与 mastering/CLL SEI 逐值还原，31 项断言
 - `Test-Encoder-Fallback.ps1`：AMF→x265 回退分类单测（磁盘满/写权限/源文件损坏不回退，编码器初始化失败与未知原因回退，IO 与编码器特征同时出现时以 IO 为准），22 项断言，不需要 FFmpeg
 - `Test-Estimate-Sampling.ps1`：多点采样体积预估单测——中位数在单点异常（片头标题卡/动作戏）下不被带偏、1–5 点的取样百分比与偏移、窗口不越界、15% 媒体预算可收紧、按编码耗时占比的成本闸门、退化输入，42 项断言，纯函数、不需要 FFmpeg
-- `Test-Docs-Consistency.ps1`：文档与代码的一致性契约——41 个 `.ps1` 是否都带 UTF-8 BOM、`Compress-Video.ps1` 的每个参数是否都进了 `CODE-MAP` §6 参数表（且表里没有幽灵参数）、状态枚举与 §5 状态表双向对齐、每个 `Test-*.ps1` 是否都出现在 README 与 `CODE-MAP`、VERSION/README 标题/CHANGELOG 三处版本号是否一致、`Write-Log` 的事件名是否都是 kebab-case、测试脚本的 `# TEST-COUNT` 与 README/`CODE-MAP` 写的"N 项"是否一致（防止计数漂移），以及 `queue/` 那头：`SelfTest.cs` 的项数声明 ↔ `queue/README.md` 与 `CODE-MAP` §11 的 `queue-selftest` 标记 ↔ 正文数字、`queue/src` 的每个 `.cs` 都在 `CODE-MAP`、根 README 指向 `queue/README.md`，25 项断言、秒级完成
+- `Test-Docs-Consistency.ps1`：文档与代码的一致性契约——41 个 `.ps1` 是否都带 UTF-8 BOM、`Compress-Video.ps1` 的每个参数是否都进了 `CODE-MAP` §6 参数表（且表里没有幽灵参数）、状态枚举与 §5 状态表双向对齐、每个 `Test-*.ps1` 是否都出现在 README 与 `CODE-MAP`、VERSION/README 标题/CHANGELOG 三处版本号是否一致、`Write-Log` 的事件名是否都是 kebab-case、测试脚本的 `# TEST-COUNT` 与 README/`CODE-MAP` 写的"N 项"是否一致（防止计数漂移），以及 `queue/` 那头：`SelfTest.cs` 的项数声明 ↔ `queue/README.md` 与 `CODE-MAP` §11 的 `queue-selftest` 标记 ↔ 正文数字、`queue/src` 的每个 `.cs` 都在 `CODE-MAP`、根 README 指向 `queue/README.md`、`queue/README` 的适用基线是否等于 VERSION，26 项断言、秒级完成
 - `Test-Gpu-Counters.ps1`：GPU 采样器单测——计数器实例名解析（含下划线写法）、按引擎类型跨实例求和、未知引擎与 AMD 通用 `video` 引擎都保留、`-ProcessIds` 过滤、PID 不存在判为不可用、均值/P95/峰值、温度字段回退、HWiNFO 共享内存解析（头部给出的元素长度 392/460 与旧版 316/320、值区偏移自洽推导、℃ 单位、签名校验）与合成映射端到端，另跑一次 6 秒真实采样（无计数器或 `-SkipLive` 时跳过），111 项断言（其中 8 项来自真实采样）
 - `Test-Resume-Fingerprint.ps1`：续跑源指纹回归——同长度同 mtime 的内容改写被 `hash` 模式识破、`metadata` 模式退回弱指纹、旧清单没有 `sourceSha256` 判 `SKIPPED_STALE_EXISTING`（图片段需 libvips，缺库时退出码 2 而非失败）
 - `Test-Video-MinGain.ps1`：视频侧收益门槛端到端回归（真 FFmpeg、6 秒 720p 双源）——关闭时变大仍发布并告警、门槛 3 时零产物零清单且临时文件已清、事件与 summary 计数一致、真省 82% 仍发布、门槛关闭时预检不越权（只发 preflight-larger-output-estimate，不发 preflight-low-gain-risk、不跳过），26 项断言

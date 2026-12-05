@@ -7,6 +7,18 @@ public sealed class ImportOptions
     /// <summary>稳定文件判定：最近写入的文件间隔这么多秒读两次大小/mtime，不一致则拒绝入队。0 = 关闭。</summary>
     public int StableSeconds { get; init; } = 2;
 
+    /// <summary>
+    /// 稳定窗口内的采样次数（含第 0 次）。只看两点的判断会被"拷贝中途刚好停顿"骗过，
+    /// 默认 3 次：1 s 间隔下能抓住大多数"忽停忽续"的写入。
+    /// </summary>
+    public int StableSamples { get; init; } = 3;
+
+    /// <summary>
+    /// 仍然在变化的文件也收进队列（强制加入）。用在"确认它就是最终文件、只是 mtime 还没落定"的场合；
+    /// 收进去的候选会记进 <see cref="ImportResult.UnstableAccepted"/>，和正常候选分开。
+    /// </summary>
+    public bool ForceUnstable { get; init; }
+
     /// <summary>输出根：其子树内的文件不再作为源导入（避免把产物当源）。</summary>
     public string? OutputRoot { get; init; }
 
@@ -71,40 +83,63 @@ public sealed class ImportService
             });
         }
 
-        // 稳定文件判定（V3.25.1）：原来是每个"刚写入"的文件各睡 StableSeconds —— 刚拷完一个目录
-        // 20 个文件就是 40 秒无响应，TUI 主线程和管道线程全被拖住。现在整批只等一次，
-        // 然后统一复核可疑文件；仍然是"两次观测不一致就拒绝"，语义不变。
+        // 稳定文件判定（V3.25.1 → V3.25.14）：整批只等待一遍（不是每个文件各睡一次），
+        // 但在窗口内多次采样，而不是只看两点。只看两点有一个真实误判：拷贝工具在两次采样之间
+        // 刚好停顿（校验块、换盘、系统缓存刷盘）时，大小和 mtime 都没变，文件其实还在写。
+        // 现在按 StableSeconds 均分成 StableSamples 次观测，任意一次变化就判不稳定；
+        // 确实要收正在写的文件时，ForceUnstable 把它登记为"强制加入"，和正常候选分开记账。
         if (recent.Count > 0 && options.StableSeconds > 0)
         {
-            Thread.Sleep(options.StableSeconds * 1000);
-            foreach (var candidate in recent)
+            var rounds = Math.Max(2, options.StableSamples);
+            var intervalMs = Math.Max(100, options.StableSeconds * 1000 / (rounds - 1));
+            var unstable = new List<(ImportCandidate Candidate, string Path, string Message)>();
+            var seenUnstable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (var round = 1; round < rounds && recent.Count > 0; round++)
             {
-                FileInfo? again = null;
-                try { again = new FileInfo(candidate.Path); again.Refresh(); }
-                catch { again = null; }
-                if (again is null || !again.Exists)
+                Thread.Sleep(intervalMs);
+                for (var i = recent.Count - 1; i >= 0; i--)
                 {
-                    result.Candidates.Remove(candidate);
-                    result.Rejected.Add(new ImportReject
+                    var candidate = recent[i];
+                    if (seenUnstable.Contains(candidate.Path)) { recent.RemoveAt(i); continue; }
+
+                    FileInfo? again = null;
+                    try { again = new FileInfo(candidate.Path); again.Refresh(); }
+                    catch { again = null; }
+
+                    if (again is null || !again.Exists)
                     {
-                        Path = candidate.Path,
-                        Kind = candidate.Kind,
-                        Reason = RejectReason.NotFound,
-                        Message = "等待稳定期间文件消失"
-                    });
+                        unstable.Add((candidate, candidate.Path, "等待稳定期间文件消失"));
+                        seenUnstable.Add(candidate.Path);
+                        recent.RemoveAt(i);
+                        continue;
+                    }
+                    if (again.Length != candidate.Length || again.LastWriteTimeUtc != candidate.LastWriteUtc)
+                    {
+                        unstable.Add((candidate, candidate.Path,
+                            $"第 {round + 1} 次采样仍在变化（{candidate.Length} → {again.Length} 字节），稍后再加入"));
+                        seenUnstable.Add(candidate.Path);
+                        recent.RemoveAt(i);
+                    }
+                }
+            }
+
+            foreach (var item in unstable)
+            {
+                if (options.ForceUnstable)
+                {
+                    // 候选本来就在 Candidates 里：只是不再剔除，另外记一笔让人知道它是"强制收的"。
+                    result.UnstableAccepted.Add(item.Candidate);
                     continue;
                 }
-                if (again.Length != candidate.Length || again.LastWriteTimeUtc != candidate.LastWriteUtc)
+                result.Candidates.Remove(item.Candidate);
+                result.Rejected.Add(new ImportReject
                 {
-                    result.Candidates.Remove(candidate);
-                    result.Rejected.Add(new ImportReject
-                    {
-                        Path = candidate.Path,
-                        Kind = candidate.Kind,
-                        Reason = RejectReason.Unstable,
-                        Message = "文件仍在写入（大小或修改时间变化），稍后再加入"
-                    });
-                }
+                    Path = item.Path,
+                    Kind = item.Candidate.Kind,
+                    Reason = RejectReason.Unstable,
+                    Message = item.Message
+                });
             }
         }
 

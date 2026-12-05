@@ -390,18 +390,103 @@ function Invoke-AudioEncode {
 }
 
 # ---- 验证（技术方案 §9.3：无损 framemd5 逐流比对，有损全解码无错）----
-function Get-AudioStreamMd5 {
-    param([string]$Path, [double]$DurationSeconds = 0)
+function Get-FrameMd5Hash {
+    # framemd5 的数据行形如 "0, 0, 0, 1024, 4096, <32位hash>"；表头行（# 开头）返回 $null。
+    param([string]$Line)
+    if ([string]::IsNullOrWhiteSpace($Line) -or $Line.StartsWith('#')) { return $null }
+    $m = [regex]::Match($Line, '([0-9a-fA-F]{32})\s*$')
+    if (-not $m.Success) { return $null }
+    return $m.Groups[1].Value.ToLowerInvariant()
+}
+
+function Test-AudioMd5Equal {
+    # 两个 framemd5 流式逐帧比对：任何时刻只持有一行，内存不随帧数增长。
+    # 不一致立刻收工并杀两个进程；帧数不同（多帧/缺帧）也算不一致。
+    param([string]$SourcePath, [string]$OutputPath, [double]$DurationSeconds = 0)
     $limit = Resolve-StageTimeout -Configured $VerifyTimeoutSeconds -DurationSeconds $DurationSeconds -Factor 3 -Minimum 180
-    $result = Invoke-AudioNative -FilePath $script:FFmpeg -TimeoutSeconds $limit -Stage 'verify-md5' -Arguments @(
-        '-v', 'error', '-i', $Path, '-map', '0:a', '-f', 'framemd5', '-')
-    if ($result.TimedOut) {
-        Write-Event -Event 'audio-verify-md5-timeout' -File $Path -Extra @{ level = 'error'; timeoutSeconds = $limit }
-        return $null
+
+    # 必须统一分帧再算哈希：WAV 解码常给 4096 样本/帧，FLAC 解码按编码块大小（可能 1024），
+    # 逐帧比对前先 asetnsamples 成固定 4096，否则同一段音频会因为帧边界不同被判成不一致。
+    $args1 = @('-v', 'error', '-i', $SourcePath, '-map', '0:a', '-af', 'asetnsamples=n=4096:p=1', '-f', 'framemd5', '-')
+    $args2 = @('-v', 'error', '-i', $OutputPath, '-map', '0:a', '-af', 'asetnsamples=n=4096:p=1', '-f', 'framemd5', '-')
+
+    $p1 = [Diagnostics.Process]::new()
+    $p2 = [Diagnostics.Process]::new()
+    foreach ($pair in @(@($p1, $args1), @($p2, $args2))) {
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $script:FFmpeg
+        foreach ($a in $pair[1]) { $psi.ArgumentList.Add([string]$a) }
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch { }
+        $pair[0].StartInfo = $psi
     }
-    if ($result.ExitCode -ne 0) { return $null }
-    $out = $result.Output
-    return ([regex]::Matches($out, '[0-9a-f]{32}') | ForEach-Object { $_.Value }) -join ','
+
+    $frames = 0
+    $reason = ''
+    $timedOut = $false
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        if (-not $p1.Start()) { return @{ Ok = $false; Reason = '无法启动源文件 framemd5 校验进程'; Frames = 0 } }
+        if (-not $p2.Start()) { Stop-AudioProcessTree -Process $p1 -Context 'verify-md5-start'; return @{ Ok = $false; Reason = '无法启动输出文件 framemd5 校验进程'; Frames = 0 } }
+        try { $p1.PriorityClass = 'BelowNormal' } catch { }
+        try { $p2.PriorityClass = 'BelowNormal' } catch { }
+
+        $err1 = $p1.StandardError.ReadToEndAsync()
+        $err2 = $p2.StandardError.ReadToEndAsync()
+        $r1 = $p1.StandardOutput
+        $r2 = $p2.StandardOutput
+        $t1 = $null
+        $t2 = $null
+
+        while ($true) {
+            if ($null -eq $t1) { $t1 = $r1.ReadLineAsync() }
+            if ($null -eq $t2) { $t2 = $r2.ReadLineAsync() }
+
+            if (-not [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($t1, $t2), 250)) {
+                # 两个进程都在等 IO 时也不能无限等：超时就双双掐掉。
+                if ($sw.Elapsed.TotalSeconds -ge $limit) { $timedOut = $true; $reason = "framemd5 校验超时（$limit 秒）"; break }
+                if (Test-QueueCancelled) { $reason = '校验期间收到取消'; break }
+                continue
+            }
+
+            $line1 = $null; $line2 = $null
+            try { $line1 = $t1.GetAwaiter().GetResult(); $line2 = $t2.GetAwaiter().GetResult() } catch { $reason = "读取 framemd5 输出失败：$($_.Exception.Message)"; break }
+            $t1 = $null; $t2 = $null
+
+            if ($null -eq $line1 -and $null -eq $line2) { break }              # 两边同时结束
+            if ($null -eq $line1 -or $null -eq $line2) {
+                $reason = "帧数不一致（源=$(if ($null -eq $line1) { '已结束' } else { '还有帧' })，输出=$(if ($null -eq $line2) { '已结束' } else { '还有帧' })，第 $($frames + 1) 帧处）"
+                break
+            }
+
+            $h1 = Get-FrameMd5Hash $line1
+            $h2 = Get-FrameMd5Hash $line2
+            if ($null -eq $h1 -or $null -eq $h2) { continue }                   # 表头/空行不计帧
+
+            $frames++
+            if ($h1 -ne $h2) { $reason = "第 $frames 帧哈希不一致（源 $h1 / 输出 $h2）"; break }
+        }
+    } finally {
+        $sw.Stop()
+        foreach ($p in @($p1, $p2)) {
+            try { if (-not $p.HasExited) { $p.Kill($true) } } catch { }
+            $p.Dispose()
+        }
+    }
+
+    if ($timedOut) {
+        Write-Event -Event 'audio-verify-md5-timeout' -File $OutputPath -Extra @{ level = 'error'; timeoutSeconds = $limit }
+        return @{ Ok = $false; Reason = $reason; Frames = $frames }
+    }
+    if ($reason) {
+        Write-Event -Event 'audio-verify-md5-mismatch' -File $OutputPath -Extra @{ level = 'error'; frames = $frames; reason = $reason }
+        return @{ Ok = $false; Reason = $reason; Frames = $frames }
+    }
+    if ($frames -eq 0) { return @{ Ok = $false; Reason = 'framemd5 没有产生任何帧，无法证明无损'; Frames = 0 } }
+    return @{ Ok = $true; Reason = ''; Frames = $frames }
 }
 
 function Test-AudioDecodable {
@@ -423,10 +508,9 @@ function Test-AudioDecodable {
 function Test-AudioVerified {
     param([System.IO.FileInfo]$File, [hashtable]$Target, [string]$PlanName, [double]$DurationSeconds = 0)
     if ($PlanName -eq 'flac') {
-        $srcMd5 = Get-AudioStreamMd5 -Path $File.FullName -DurationSeconds $DurationSeconds
-        $outMd5 = Get-AudioStreamMd5 -Path $Target.Partial -DurationSeconds $DurationSeconds
-        if ($null -eq $srcMd5 -or -not $srcMd5 -or $srcMd5 -ne $outMd5) {
-            return @{ Ok = $false; Reason = 'framemd5 逐流比对不一致或校验超时（输出非无损）' }
+        $cmp = Test-AudioMd5Equal -SourcePath $File.FullName -OutputPath $Target.Partial -DurationSeconds $DurationSeconds
+        if (-not $cmp.Ok) {
+            return @{ Ok = $false; Reason = "framemd5 逐流比对未通过（输出非无损）：$($cmp.Reason)" }
         }
         return @{ Ok = $true; Reason = '' }
     }

@@ -201,6 +201,12 @@ public sealed class EngineRunner
                 args.Add(settings.ProbeTimeoutSeconds.ToString());
                 args.Add("-StallTimeoutSeconds");
                 args.Add(settings.StallTimeoutSeconds.ToString());
+                // 线程数同样要显式传：引擎默认 -1（半核），但 -1 是"自动"而不是"不传"，
+                // 这里传过去才能保证宿主机换核数、机器不同都按同一口径。0 才表示交给 ffmpeg 默认。
+                args.Add("-DecoderThreads");
+                args.Add(settings.DecoderThreads.ToString());
+                args.Add("-FilterThreads");
+                args.Add(settings.FilterThreads.ToString());
                 break;
 
             case MediaKind.Image:
@@ -523,11 +529,11 @@ public sealed class EngineRunner
     /// 引擎没写 result.json 时，日志尾部通常已经有真实原因（权限、参数、脚本异常）。
     /// 取最后一条不是 [queue] 自己的行，去掉 ANSI，截断到 300 字符。
     /// </summary>
-    public static string? ReadErrorTail(string logPath)
+    public static string? ReadErrorTail(string? logPath)
     {
         try
         {
-            if (!File.Exists(logPath)) return null;
+            if (string.IsNullOrWhiteSpace(logPath) || !File.Exists(logPath)) return null;
             var lines = File.ReadLines(logPath).TakeLast(40).ToArray();
             for (var i = lines.Length - 1; i >= 0; i--)
             {

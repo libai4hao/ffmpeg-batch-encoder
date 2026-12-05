@@ -56,8 +56,8 @@ param(
     # logical core unless these are set. 0 keeps FFmpeg's own default (all cores) and is the
     # historical behaviour. Slice threading does not change the pixels, so these two are NOT part of
     # encoderParamHash: adding a cap must not re-encode an already verified archive.
-    [ValidateRange(0,64)][int]$DecoderThreads = 0,
-    [ValidateRange(0,64)][int]$FilterThreads = 0,
+    [ValidateRange(-1,64)][int]$DecoderThreads = -1,   # -1=自动(半核) 0=交给 ffmpeg 默认
+    [ValidateRange(-1,64)][int]$FilterThreads = -1,    # 同上
     # AMF rate control. CQP uses independent QP I/P controls (defaults 24/26); these are not x265
     # CRF values. QVBR uses -CRF as its quality-level input. Quality/QP values are included in the
     # encoder signature so a changed AMF tier cannot silently reuse an output encoded with other settings.
@@ -208,6 +208,25 @@ $script:ThumbnailPhaseBudgetSeconds = 20
 # a dying drive or a disconnected network share blocks the whole batch before the first log line.
 # 120 s is far above any normal local probe while still bounded; 0 restores the wait-forever behavior.
 $script:ProbeTimeoutSeconds = $ProbeTimeoutSeconds
+# 线程默认值（V3.25.14）：-1 = 自动（逻辑核数一半，落在 2..8），0 = 不传、让 ffmpeg 自选（等于全部核），>0 = 固定值。
+# 默认走自动而不是"全部核"：解码与滤镜是 CPU 侧最吃满的两段，和独显满载叠在一起会把长批次推到高温保护之外
+# （本机实测高负载长跑会掉电）。半核足够喂满 AMF/x265，编码器本身还有 -threads/pools 自己的并行。
+$script:DecoderThreadsAuto = $false
+$script:FilterThreadsAuto = $false
+if ($DecoderThreads -eq -1) {
+    $script:DecoderThreadsAuto = $true
+    $DecoderThreads = [Math]::Max(2, [Math]::Min(8, [int][Math]::Ceiling([Environment]::ProcessorCount / 2.0)))
+}
+if ($FilterThreads -eq -1) {
+    $script:FilterThreadsAuto = $true
+    $FilterThreads = [Math]::Max(2, [Math]::Min(8, [int][Math]::Ceiling([Environment]::ProcessorCount / 2.0)))
+}
+
+# 日志里要一眼看出"是自动推导出来的还是人手填的"，以及 0 表示交给 ffmpeg 而不是 0 个线程。
+$threadText = @{
+    Decoder = if ($DecoderThreads -gt 0) { "$DecoderThreads" + $(if ($script:DecoderThreadsAuto) { '（自动:半核）' } else { '' }) } else { 'ffmpeg 默认(全部核)' }
+    Filter  = if ($FilterThreads -gt 0) { "$FilterThreads" + $(if ($script:FilterThreadsAuto) { '（自动:半核）' } else { '' }) } else { 'ffmpeg 默认(全部核)' }
+}
 if ($CRF -le 0) { $CRF = [int]$script:Profiles[$Profile].CRF }
 if ($MaxShortEdge -gt 0 -and $MaxHeight -gt 0) {
     throw "MaxShortEdge 与 MaxHeight 不能同时指定：前者按短边限制（横屏与竖屏像素预算一致），后者按高度限制（保留旧行为）。请只保留一个。"
@@ -2363,9 +2382,28 @@ function Publish-Output {
                 } catch [System.PlatformNotSupportedException], [System.IO.IOException], [System.UnauthorizedAccessException] {
                     # ReplaceFile 只在 NTFS/ReFS 上可用：exFAT/FAT32 移动硬盘、部分 SMB 共享会直接拒绝，
                     # 而 -OutputPath 指向这类卷是预期用法（磁盘空间检查对 UNC 也是显式放行的）。
-                    # 回退到覆盖式移动：非原子，进程若正好在此刻被杀会短暂缺目标文件，所以留事件。
-                    Write-Log "原子替换不可用（$($_.Exception.GetType().Name)），改用覆盖式移动：$dest" "WARN" "publish-replace-fallback" @{ output = $dest; error = $_.Exception.Message }
-                    Move-Item -LiteralPath $temp -Destination $dest -Force
+                    # 回退到"先备份旧文件、再移动"：Move-Item -Force 跨卷时是复制+删除，磁盘写满
+                    # 或进程被杀会留下半截目标文件。以前没有备份，这一步失败就是"旧文件没了、新文件也不完整"。
+                    Write-Log "原子替换不可用（$($_.Exception.GetType().Name)），改用带备份的覆盖式移动：$dest" "WARN" "publish-replace-fallback" @{ output = $dest; error = $_.Exception.Message }
+                    $backup = "$dest.fbe-bak-$(Get-Date -Format 'yyyyMMdd-HHmmss-fff')"
+                    Move-Item -LiteralPath $dest -Destination $backup -Force
+                    try {
+                        Move-Item -LiteralPath $temp -Destination $dest
+                    }
+                    catch {
+                        # 回滚：宁可留着旧文件，也不要让目标目录里"什么都没有"。
+                        try { if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force } } catch { Write-SwallowedException "publish-rollback-clean" $_.Exception.Message }
+                        try {
+                            Move-Item -LiteralPath $backup -Destination $dest -Force
+                            Write-Log "覆盖式发布失败，已回滚旧文件：$dest" "ERROR" "publish-rollback" @{ output = $dest; backup = $backup; error = $_.Exception.Message }
+                        }
+                        catch {
+                            Write-Log "覆盖式发布失败且回滚失败，旧文件仍在 $backup" "ERROR" "publish-rollback-failed" @{ output = $dest; backup = $backup; error = $_.Exception.Message }
+                        }
+                        throw
+                    }
+                    try { Remove-Item -LiteralPath $backup -Force }
+                    catch { Write-Log "旧文件备份未能删除（不影响本次产物）：$backup" "WARN" "publish-backup-orphan" @{ backup = $backup } }
                 }
             }
             else { throw "目标文件已存在：$dest" }
@@ -3766,7 +3804,7 @@ Write-Log "保护策略：$guardText" "INFO" "batch-start-guard" @{ minGainPerce
 if ($Plan -and $script:SourceOutputMode) {
     Write-Log "计划模式不写入源目录：计划报表与日志位于 $logDir" "INFO" "plan-log-location" @{ logDir=$logDir; inputRoot=$script:InputRoot } -Key -Tone note
 }
-Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | OutputMode=$OutputMode | Profile=$Profile | Encoder=$Encoder | 速率控制=$(if ($Encoder -eq "auto") { "AUTO(8-bit SDR AMF / 10-bit x265)" } elseif ($Encoder -eq "amf-hevc") { "AMF $AmfRateControl" } else { "x265 CRF" }) | AMF速率控制=$(if ($Encoder -ne "x265") { "$AmfRateControl quality=$AmfQuality qp=$AmfQpI/$AmfQpP vbaq=$([int][bool]$AmfVbaq) pa=$([int][bool]$AmfPreAnalysis)" } else { "不适用" }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { [string]$DecoderThreads } else { "默认(全部核)" }) 滤镜线程=$(if ($FilterThreads -gt 0) { [string]$FilterThreads } else { "默认(全部核)" }) | 隔行=$InterlacePolicy | 预估采样=${EstimateSampleSeconds}s | 温控=$(if ($ThermalMaxC -gt 0) { "阈值 $ThermalMaxC℃ / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃（$(if ($ThermalRequireSensor) { "无传感器即停" } else { "无传感器则仅告警" })）" } else { "关闭" }) | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 收益门槛=$(if ($MinGainPercent -gt 0) { "$MinGainPercent%" } else { "关闭" }) | 预估收益不足时跳过=$([bool]$SkipIfEstimatedGainBelowThreshold) | 解码验证超时=$(if ($VerifyTimeoutSeconds -eq -1) { "自动(按时长)" } elseif ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "DEBUG" "batch-start-params" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; resumeFingerprint=$ResumeFingerprint; interlaceProbeSeconds=$InterlaceProbeSeconds; hardwareDecode=$HardwareDecode; hardwareScale=[bool]$HardwareScale }
+Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | OutputMode=$OutputMode | Profile=$Profile | Encoder=$Encoder | 速率控制=$(if ($Encoder -eq "auto") { "AUTO(8-bit SDR AMF / 10-bit x265)" } elseif ($Encoder -eq "amf-hevc") { "AMF $AmfRateControl" } else { "x265 CRF" }) | AMF速率控制=$(if ($Encoder -ne "x265") { "$AmfRateControl quality=$AmfQuality qp=$AmfQpI/$AmfQpP vbaq=$([int][bool]$AmfVbaq) pa=$([int][bool]$AmfPreAnalysis)" } else { "不适用" }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$($threadText.Decoder) 滤镜线程=$($threadText.Filter) | 隔行=$InterlacePolicy | 预估采样=${EstimateSampleSeconds}s | 温控=$(if ($ThermalMaxC -gt 0) { "阈值 $ThermalMaxC℃ / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃（$(if ($ThermalRequireSensor) { "无传感器即停" } else { "无传感器则仅告警" })）" } else { "关闭" }) | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 收益门槛=$(if ($MinGainPercent -gt 0) { "$MinGainPercent%" } else { "关闭" }) | 预估收益不足时跳过=$([bool]$SkipIfEstimatedGainBelowThreshold) | 解码验证超时=$(if ($VerifyTimeoutSeconds -eq -1) { "自动(按时长)" } elseif ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "DEBUG" "batch-start-params" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; resumeFingerprint=$ResumeFingerprint; interlaceProbeSeconds=$InterlaceProbeSeconds; hardwareDecode=$HardwareDecode; hardwareScale=[bool]$HardwareScale }
 $scanTimer = [Diagnostics.Stopwatch]::StartNew()
 if ($script:ListMode) {
     $files = @($script:ListFiles | ForEach-Object { $_ })

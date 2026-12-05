@@ -332,6 +332,7 @@ public static class Program
               --mode <模式名>      显式指定模式（与第一个位置参数等价）
               --chunk-size <N>     视频/音频一次派发最多合并 N 个文件（默认 1 = 每文件一个进程）；
                                    只对之后新建的批次生效，已入队的批次设置已锁定
+              --force-unstable     稳定判定没过（仍在写入）的文件也收进队列；会在消息里单独点名
               以上覆盖项都只写"默认设置"，对已在跑的批次没有影响。
 
             TUI 按键（功能键为主，中文输入法会吞掉单字母）：
@@ -410,7 +411,7 @@ public static class Program
     }
 
     private static int AddCommand(string stateDir, string repoRoot, string logDir, List<string> paths,
-        int? chunkSize, string? mode, string? output, string? outputMode)
+        int? chunkSize, string? mode, string? output, string? outputMode, bool forceUnstable = false)
     {
         var inputs = new List<string>();
         foreach (var p in paths) inputs.AddRange(MediaKinds.SplitInputLine(p));
@@ -421,7 +422,7 @@ public static class Program
         }
 
         // 已有实例 → 走命名管道，保证单写入者；模式/输出方式/输出根一起带过去，由持有队列的实例写入默认设置
-        if (TrySendToRunningInstance(stateDir, inputs, mode, output, outputMode, out var response))
+        if (TrySendToRunningInstance(stateDir, inputs, mode, output, outputMode, forceUnstable, out var response))
         {
             Console.WriteLine(response);
             return 0;
@@ -459,7 +460,7 @@ public static class Program
             var store = new QueueStore(stateDir);
             using var service = new QueueService(store, repoRoot, logDir);
             ApplyOverrides(service, mode, output, chunkSize, outputMode);
-            var outcome = service.Add(inputs);
+            var outcome = service.Add(inputs, forceUnstable: forceUnstable);
             Console.WriteLine(outcome.Message);
             Console.WriteLine($"模式：{Modes.Describe(service.Defaults.Mode)}");
             Console.WriteLine($"输出方式：{OutputModeText(service.Defaults)}");
@@ -474,7 +475,7 @@ public static class Program
     }
 
     private static bool TrySendToRunningInstance(string stateDir, List<string> inputs, string? mode, string? output,
-        string? outputMode, out string response)
+        string? outputMode, bool forceUnstable, out string response)
     {
         response = "";
         var pipeName = PipeNameFor(stateDir);
@@ -482,7 +483,7 @@ public static class Program
         {
             using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut);
             client.Connect(1500);
-            var request = JsonSerializer.Serialize(new { paths = inputs, mode, output, outputMode });
+            var request = JsonSerializer.Serialize(new { paths = inputs, mode, output, outputMode, forceUnstable });
             var writer = new StreamWriter(client, new UTF8Encoding(false)) { AutoFlush = true };
             writer.WriteLine(request);
             var reader = new StreamReader(client, Encoding.UTF8);

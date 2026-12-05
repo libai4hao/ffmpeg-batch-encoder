@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-# TEST-COUNT: 57
+# TEST-COUNT: 60
 
 <#
 .SYNOPSIS
@@ -355,10 +355,15 @@ Add-Result "并发" "policy 参数随作业下发" "settings 含 quality + minGa
 # ----------------------------------------------
 # 这三组都有同一个风险：参数加了、默认值变了，就会在无人察觉的情况下改变既有批次的产出或
 # 运行方式。所以断言分两半——"开关存在"和"默认值等于历史行为"。
-$decoderDefault = [regex]::Match($videoText, '\[ValidateRange\(0,64\)\]\[int\]\$DecoderThreads = (?<default>\d+)')
-$filterDefault = [regex]::Match($videoText, '\[ValidateRange\(0,64\)\]\[int\]\$FilterThreads = (?<default>\d+)')
-$threadDefaultsOk = $decoderDefault.Success -and $decoderDefault.Groups['default'].Value -eq '0' -and $filterDefault.Success -and $filterDefault.Groups['default'].Value -eq '0'
-Add-Result "线程" "解码/滤镜线程默认不限制" "两参数默认 0（= FFmpeg 默认）" $(if ($decoderDefault.Success -and $filterDefault.Success) { "DecoderThreads=$($decoderDefault.Groups['default'].Value)；FilterThreads=$($filterDefault.Groups['default'].Value)" } else { "未找到参数声明" }) $(if ($threadDefaultsOk) { "PASS" } else { "FAIL" })
+# V3.25.14 起默认 -1（自动：逻辑核数一半，落在 2..8）。默认 0 是"交给 FFmpeg = 全部核"，解码+滤镜+
+# 硬件编码同时吃满会把长批次推过温控；0 仍保留为"显式交给 FFmpeg"，>0 固定值。
+$decoderDefault = [regex]::Match($videoText, '\[ValidateRange\(-1,64\)\]\[int\]\$DecoderThreads = (?<default>-?\d+)')
+$filterDefault = [regex]::Match($videoText, '\[ValidateRange\(-1,64\)\]\[int\]\$FilterThreads = (?<default>-?\d+)')
+$threadDefaultsOk = $decoderDefault.Success -and $decoderDefault.Groups['default'].Value -eq '-1' -and $filterDefault.Success -and $filterDefault.Groups['default'].Value -eq '-1'
+Add-Result "线程" "解码/滤镜线程默认自动半核" "两参数默认 -1（自动：核数一半，2..8）；0 = FFmpeg 默认" $(if ($decoderDefault.Success -and $filterDefault.Success) { "DecoderThreads=$($decoderDefault.Groups['default'].Value)；FilterThreads=$($filterDefault.Groups['default'].Value)" } else { "未找到参数声明" }) $(if ($threadDefaultsOk) { "PASS" } else { "FAIL" })
+$threadAutoHelper = ($videoText -match '\$DecoderThreads -eq -1') -and ($videoText -match '\[Environment\]::ProcessorCount')
+$threadAutoLog = $videoText.Contains('（自动:半核）')
+Add-Result "线程" "自动档真的解析成半数核并写进日志" 'ProcessorCount ÷ 2（2..8）+ batch-start 标注（自动:半核）' $(if ($threadAutoHelper -and $threadAutoLog) { "解析与日志都在" } else { "解析 $(if ($threadAutoHelper) { "有" } else { "缺" })/日志 $(if ($threadAutoLog) { "有" } else { "缺" })" }) $(if ($threadAutoHelper -and $threadAutoLog) { "PASS" } else { "FAIL" })
 
 $hasFilterThreadsArg = $videoText -match '\$ffArgs\.Add\("-filter_threads"\)'
 $hasDecoderThreadsArg = $videoText -match '\$ffArgs\.Add\("-threads"\)'
@@ -423,6 +428,18 @@ $publishIndex = $videoText.IndexOf('$published = Publish-Output')
 $gateBeforePublish = $gateIndex -gt 0 -and $publishIndex -gt 0 -and $gateIndex -lt $publishIndex
 Add-Result "发布门槛" "门槛在发布之前判定" "门槛块出现在 Publish-Output 调用之前" $(if ($gateIndex -gt 0 -and $publishIndex -gt 0) { if ($gateBeforePublish) { "门槛在前（偏移 $gateIndex < $publishIndex）" } else { "门槛在后（偏移 $gateIndex > $publishIndex）" } } else { "未找到门槛块或发布调用" }) $(if ($gateBeforePublish) { "PASS" } else { "FAIL" })
 
+# 覆盖发布的回退路径（V3.25.14）：ReplaceFile 在 exFAT/FAT32/SMB 上不可用，回退到 Move-Item -Force。
+# 跨卷时那是"复制 + 删除"，磁盘写满或进程被杀会留下半截目标文件，所以必须先备份旧文件、失败能回滚。
+$fallbackAnchor = $videoText.IndexOf('publish-replace-fallback')
+$backupMakeIndex = $videoText.IndexOf('$backup = "$dest.fbe-bak-')
+$fallbackMoveIndex = $videoText.IndexOf('Move-Item -LiteralPath $temp -Destination $dest', [Math]::Max(0, $backupMakeIndex))
+$rollbackEvent = $videoText.Contains('publish-rollback"')
+$rollbackFailedEvent = $videoText.Contains('publish-rollback-failed"')
+$rollbackMove = $videoText.Contains('Move-Item -LiteralPath $backup -Destination $dest -Force')
+$publishTxnOk = $fallbackAnchor -gt 0 -and $backupMakeIndex -gt $fallbackAnchor -and $fallbackMoveIndex -gt $backupMakeIndex
+Add-Result "发布事务" "覆盖回退先备份旧文件再移动" 'publish-replace-fallback → .fbe-bak 备份 → Move-Item 新文件' $(if ($publishTxnOk) { "顺序正确（$backupMakeIndex → $fallbackMoveIndex）" } else { "回退路径缺备份或顺序不对" }) $(if ($publishTxnOk) { "PASS" } else { "FAIL" })
+$publishRollbackOk = $rollbackEvent -and $rollbackMove -and $rollbackFailedEvent
+Add-Result "发布事务" "覆盖失败回滚旧文件并留事件" 'publish-rollback / publish-rollback-failed 且把备份移回目标' $(if ($publishRollbackOk) { "回滚链路完整" } else { "回滚事件 $(if ($rollbackEvent) { "有" } else { "缺" })/回滚移动 $(if ($rollbackMove) { "有" } else { "缺" })/失败事件 $(if ($rollbackFailedEvent) { "有" } else { "缺" })" }) $(if ($publishRollbackOk) { "PASS" } else { "FAIL" })
 $videoLowGainStatus = $videoText -match '\$status = "SKIPPED_NOT_SMALLER"'
 $videoLowGainEvent = $videoText -match '"file-skipped-low-gain"'
 $imageLowGainStatus = $imageText -match '"SKIPPED_NOT_SMALLER"'

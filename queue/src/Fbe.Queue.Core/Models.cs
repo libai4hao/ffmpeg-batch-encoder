@@ -75,6 +75,9 @@ public sealed class Segment
     public string? ValidationLevel { get; set; }
     public string? RunId { get; set; }
 
+    /// <summary>失败的关键原因（一行，给列表用）。完整过程仍在 Message 与引擎日志里。</summary>
+    public string? FailureReason { get; set; }
+
     // 运行期进度（只更新内存，不每次重写快照）
     public string Stage { get; set; } = "";
     public double Percent { get; set; }
@@ -91,6 +94,17 @@ public sealed class Segment
         1 => Path.GetFileName(Inputs[0]),
         _ => $"{Path.GetFileName(Inputs[0])} 等 {Inputs.Count} 个文件"
     };
+
+    /// <summary>压制比率（输出/源，百分数）。任一字节数缺失时返回 null——不猜一个看起来像真的数字。</summary>
+    public double? RatioPercent =>
+        SourceBytes is > 0 && OutputBytes is > 0 ? OutputBytes.Value * 100.0 / SourceBytes.Value : null;
+
+    /// <summary>本文件耗时。运行中按"到现在"算，所以列表里能实时涨。</summary>
+    public TimeSpan? Elapsed(DateTime nowUtc) =>
+        StartedUtc is { } started ? (FinishedUtc ?? nowUtc) - started : null;
+
+    /// <summary>完成但被跳过（引擎给了 SKIPPED_* 原因）：不和真正压成的文件混在一起计数。</summary>
+    public bool IsSkipped => State == SegmentState.Completed && !string.IsNullOrWhiteSpace(SkipReason);
 }
 
 /// <summary>入队时锁定的设置快照；全局默认变更只影响之后新建的批次。</summary>
@@ -126,6 +140,15 @@ public sealed class BatchSettings
 
     /// <summary>音频编码超时秒数。-1 = 自动（引擎按时长推导），0 = 不限时。</summary>
     public int EncodeTimeoutSeconds { get; set; } = -1;
+
+    /// <summary>
+    /// 解码线程数。-1 = 自动（引擎取逻辑核数一半，落在 2..8），0 = 不传、交给 ffmpeg 默认（全部核），>0 = 固定。
+    /// 队列以前完全不传，等于默认吃满全部核；解码 + 滤镜 + 硬件编码同时满载会把长批次推过高温保护。
+    /// </summary>
+    public int DecoderThreads { get; set; } = -1;
+
+    /// <summary>滤镜线程数，取值含义同 <see cref="DecoderThreads"/>。</summary>
+    public int FilterThreads { get; set; } = -1;
 
     public string ImageProfile { get; set; } = "photo";
     public string ImageTargetFormat { get; set; } = "Source";
@@ -170,6 +193,61 @@ public sealed class Batch
 
     public int CountOf(SegmentState state) => Segments.Count(s => s.State == state);
     public bool HasActiveSegments() => Segments.Any(s => s.State.IsActive());
+
+    /// <summary>
+    /// 批次汇总：成功 / 跳过 / 失败 / 取消 / 中断 / 待处理、总耗时、总节省字节。
+    /// 抽成纯函数（带 nowUtc 参数）是为了让自检能断言口径，而不是靠读界面猜。
+    /// 耗时 = 最早开始 → 最晚结束；还没跑完时右端取 now，界面上能看到它一直涨。
+    /// 节省空间按已完成且有双端字节的段累加，输出变大的文件贡献负值——报喜不报忧会骗人。
+    /// </summary>
+    public BatchSummary Summarize(DateTime nowUtc)
+    {
+        int ok = 0, skipped = 0, failed = 0, cancelled = 0, interrupted = 0, pending = 0;
+        long saved = 0;
+        DateTime? firstStart = null;
+        DateTime? lastFinish = null;
+
+        foreach (var segment in Segments)
+        {
+            switch (segment.State)
+            {
+                case SegmentState.Completed when segment.IsSkipped: skipped++; break;
+                case SegmentState.Completed: ok++; break;
+                case SegmentState.Failed: failed++; break;
+                case SegmentState.Cancelled: cancelled++; break;
+                case SegmentState.Interrupted: interrupted++; break;
+                default: pending++; break;
+            }
+
+            if (segment.StartedUtc is { } started && (firstStart is null || started < firstStart)) firstStart = started;
+            if (segment.FinishedUtc is { } finished && (lastFinish is null || finished > lastFinish)) lastFinish = finished;
+
+            if (segment.State == SegmentState.Completed
+                && segment.SourceBytes is > 0
+                && segment.OutputBytes is > 0)
+            {
+                saved += segment.SourceBytes.Value - segment.OutputBytes.Value;
+            }
+        }
+
+        var elapsed = firstStart is null ? TimeSpan.Zero : (lastFinish ?? nowUtc) - firstStart.Value;
+        return new BatchSummary(ok, skipped, failed, cancelled, interrupted, pending, saved, elapsed);
+    }
+}
+
+/// <summary>一次批次汇总的纯数据（见 <see cref="Batch.Summarize"/>）。</summary>
+public readonly record struct BatchSummary(
+    int Ok,
+    int Skipped,
+    int Failed,
+    int Cancelled,
+    int Interrupted,
+    int Pending,
+    long SavedBytes,
+    TimeSpan Elapsed)
+{
+    public int Total => Ok + Skipped + Failed + Cancelled + Interrupted + Pending;
+    public int Done => Total - Pending;
 }
 
 public sealed class QueueSnapshot
@@ -223,6 +301,9 @@ public sealed class ImportResult
 {
     public List<ImportCandidate> Candidates { get; } = new();
     public List<ImportReject> Rejected { get; } = new();
+
+    /// <summary>强制加入的候选（稳定判定没过，但调用方明确要求收）：Candidates 里也包含它们。</summary>
+    public List<ImportCandidate> UnstableAccepted { get; } = new();
     public Dictionary<MediaKind, int> KindCounts { get; } = new();
 
     public int CountOf(MediaKind kind) => KindCounts.TryGetValue(kind, out var n) ? n : 0;

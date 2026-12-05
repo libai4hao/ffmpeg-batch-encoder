@@ -200,7 +200,7 @@ public sealed class QueueService : IDisposable
 
     // ---------------- 入队（追加） ----------------
 
-    public AddOutcome Add(IEnumerable<string> inputs, BatchSettings? settings = null)
+    public AddOutcome Add(IEnumerable<string> inputs, BatchSettings? settings = null, bool forceUnstable = false)
     {
         var inputList = inputs.Where(i => !string.IsNullOrWhiteSpace(i)).ToList();
         var known = KnownPaths();
@@ -211,6 +211,8 @@ public sealed class QueueService : IDisposable
         {
             Recursive = settings?.Recursive ?? Defaults.Recursive,
             StableSeconds = 2,
+            StableSamples = 3,
+            ForceUnstable = forceUnstable,
             OutputRoot = string.IsNullOrWhiteSpace(outputRoot) ? null : outputRoot,
             KnownPaths = known
         });
@@ -247,11 +249,21 @@ public sealed class QueueService : IDisposable
         {
             accepted = outcome.AcceptedCount,
             rejected = outcome.Import.Rejected.Count,
+            unstableAccepted = outcome.Import.UnstableAccepted.Count,
             batchCreated = outcome.BatchCreated,
             appended = outcome.Appended,
             wholeRejected = outcome.WholeRejected,
             lockedMediaKind = _snapshot.LockedMediaKind.ToString()
         });
+
+        // 强制收的条目必须在场（用户是按 F8/--force-unstable 明确要求的），但不能悄悄混进正常候选里。
+        if (outcome.Import.UnstableAccepted.Count > 0)
+        {
+            var names = string.Join("、", outcome.Import.UnstableAccepted.Take(3).Select(c => Path.GetFileName(c.Path)));
+            var more = outcome.Import.UnstableAccepted.Count > 3 ? $" 等 {outcome.Import.UnstableAccepted.Count} 个" : "";
+            _store.AppendEvent("add-unstable-accepted", new { count = outcome.Import.UnstableAccepted.Count });
+            Raise($"强制加入了仍在写入的文件：{names}{more}（未等稳定判定，可能在压制时仍在变化）");
+        }
 
         Raise(outcome.Message);
         Changed?.Invoke();
@@ -956,6 +968,13 @@ public sealed class QueueService : IDisposable
             lock (_gate)
             {
                 ApplyGroupOutcomeLocked(group, outcome);
+                // 失败原因与字节指标是"给人看"的两件事，统一在结果落定后补一次：
+                // 引擎的 result.json 只给状态和路径，真正的原因在引擎日志尾部，产物大小得问文件系统。
+                if (group.Segments.Any(s => s.State == SegmentState.Failed))
+                {
+                    FillFailureReasonsLocked(group, outcome.ErrorTail ?? EngineRunner.ReadErrorTail(outcome.LogPath));
+                }
+                HydrateMetricsLocked(group);
                 if (ReferenceEquals(_runningGroup, group)) _runningGroup = null;
                 RecomputeLocked();
                 _store.Save(_snapshot);
@@ -1070,6 +1089,50 @@ public sealed class QueueService : IDisposable
         if (string.IsNullOrWhiteSpace(path)) return null;
         try { return Path.GetFullPath(path); }
         catch { return null; }
+    }
+
+    /// <summary>失败段补一行"能看懂的原因"：优先引擎给的 skipReason，其次日志尾部，最后才是拼接出来的 Message。</summary>
+    private static void FillFailureReasonsLocked(RunGroup group, string? engineTail)
+    {
+        foreach (var segment in group.Segments.Where(s => s.State == SegmentState.Failed))
+        {
+            var reason = new[] { segment.SkipReason, segment.FailureReason, engineTail, segment.Message }
+                .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+            segment.FailureReason = reason?.Trim();
+        }
+    }
+
+    /// <summary>
+    /// 补齐源/产物字节数。进度行里的 outputBytes 是编码中的临时文件大小，发布后不一定等于最终产物，
+    /// 所以完成的段一律以磁盘上的真实产物为准；读不到就保持原值（宁可没比率，也不报一个错数字）。
+    /// </summary>
+    private static void HydrateMetricsLocked(RunGroup group)
+    {
+        foreach (var segment in group.Segments)
+        {
+            if (segment.State != SegmentState.Completed) continue;
+            if (segment.SourceBytes is null or <= 0 && segment.Inputs.Count == 1)
+            {
+                segment.SourceBytes = TryFileLength(segment.Inputs[0]);
+            }
+            if (segment.OutputBytes is null or <= 0 && !string.IsNullOrWhiteSpace(segment.OutputPath))
+            {
+                segment.OutputBytes = TryFileLength(segment.OutputPath);
+            }
+        }
+    }
+
+    private static long? TryFileLength(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? info.Length : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static void ApplyOutcomeLocked(Segment segment, EngineOutcome outcome)

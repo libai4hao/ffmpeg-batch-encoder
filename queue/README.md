@@ -1,6 +1,6 @@
-# fbe-queue：媒体队列 TUI 前端（MVP）
+﻿# fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.25.13（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.25.14（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -25,8 +25,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe                                         # 启动 TUI
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 58 项
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 78 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 72 项
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 92 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -41,6 +41,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--out` / `--output` | 输出根目录（external：产物 = 输出根 + 源相对路径） | 空 |
 | `--here` / `--same-dir` | 输出方式改 `source`：产物写在源文件旁（同目录、换文件名，不覆盖源），不需要输出根 | external |
 | `--chunk-size` | 视频/音频一次派发最多合并 N 个文件（1~500） | 1（每文件一个进程） |
+| `--force-unstable` | 稳定判定没过（仍在写入）的文件也收进队列，记进 `UnstableAccepted` 并单独提示 | 关 |
 
 **第一个位置参数可以直接是模式名**：`fbe-queue movie D:\in --out D:\Encoded` 等价于
 `fbe-queue add D:\in --mode video-movie --output D:\Encoded`。判据是这个词不是已存在的文件/目录，
@@ -117,7 +118,7 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 - **事件日志**：`queue-events.jsonl` 追加（add / segment-start / segment-finish / cancel-* / retry / reconcile）。
 - **导入过滤**：跳过 reparse point、隐藏/系统、`.` 开头目录、`_logs`、`_ffmpeg-reports`、输出根子树，
   以及本工具产物（`*.hevc.mp4`、`*.optimized.*`、`*.archive.flac`、`*.portable.m4a`、`*.compact.opus`、
-  `*.partial.*`）与 sidecar；最近写入的文件做稳定判定（2 秒内大小/mtime 不变才入队）。
+  `*.partial.*`）与 sidecar；最近写入的文件做稳定判定（2 秒窗口内按 `StableSamples`=3 次采样，任一次大小/mtime 变化就拒绝；`--force-unstable` 可强行收下，单独记 `UnstableAccepted`）。
 - **去重**：规范化完整路径 + 大小写不敏感，仅与当前批次 Pending/Running 段比较。
 - **引擎调用**：`pwsh -NoProfile -NonInteractive -File <引擎> … -ExitWithCode -QueueJobId … -QueueProgressPath …
   -QueueResultPath … -CancelFilePath …`；参数用 `ArgumentList` 传递，不拼 shell。
@@ -125,8 +126,25 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
   绑定失败（嵌套作业、受限环境）会记一条降级警告，并把 `JobAssigned=false` 留在 `RunningJob` 上——
   取消回退靠这个状态选路，不靠 `TerminateJobObject` 的返回值（作业为空时它同样返回 TRUE）。
 - **进度**：增量 tail progress JSONL，只更新内存，不每次重写快照。
+- **线程口径**：视频任务显式带 `-DecoderThreads` / `-FilterThreads`（`BatchSettings`，默认 -1 = 引擎取半数核），不再让引擎吃满全部核。
 - **崩溃对账**：启动时 `Running` 段一律标 `Interrupted`（绝不静默标 Completed），`Pending` 保留。
 
+### 列表行与汇总行（V3.25.14）
+
+列表每行 = 状态标记 + 文件名 + 结果。压完就带数字，不用再翻日志：
+
+| 段状态 | 行尾显示 | 例 |
+|---|---|---|
+| 跑着 | 进度百分比 + 当前阶段 | `a.mp4  62%  encode` |
+| 完成 | 压制比率 + 耗时 | `a.mp4  比率 38% · 12s` |
+| 跳过 | 跳过原因（`SKIPPED_*`） | `b.mp4  跳过 SKIPPED_ALREADY_HEVC` |
+| 失败 | 关键原因，截到 72 字符 | `c.mp4  失败：ffprobe 探测超时（120 秒）…` |
+| 取消 / 中断 | 各自文案 | `d.mp4  已取消` |
+
+列表下方第二行是批次汇总：`耗时 9s  成功 1 · 跳过 1 · 失败 1 · 取消 0 · 待处理 1 / 共 4  总节省 620 MB`。
+跳过单独计数，不并进成功；节省按"已完成且源/产物都读到长度"的段累加，整批变大时写"总体积增加 X"。
+口径来自 `Batch.Summarize`（纯函数）与 `Segment.RatioPercent` / `Elapsed`；产物长度用发布后的真实文件补，
+失败原因按 跳过原因 → 引擎日志尾 → 段消息 取值。
 ### 三种取消，边界要分清
 
 | 动作 | 入口 | 当前文件 | 临时产物 | 用户可见结果 |
@@ -181,9 +199,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=58 engines=78 -->
+<!-- queue-selftest: core=72 engines=92 -->
 
-`fbe-queue selftest`（58 项核心）与 `fbe-queue selftest --engines`（共 78 项）覆盖：
+`fbe-queue selftest`（72 项核心）与 `fbe-queue selftest --engines`（共 92 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未设输出根时入队提示、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、
@@ -192,5 +210,5 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 运行中拒绝其它类型、取消当前段（exit 90 / Cancelled）、取消后无 partial 残留、
 取消回退（作业对象绑定失败仍能强杀、绑定成功但 Terminate 失败时回退进程树、强杀只执行一次、未注册组不谎报成功、
 强杀清理只删登记的 `*.partial*` 而不碰真实产物与未登记文件）、
-`ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定整批只等一次、保留策略（裁到 30 个批次 / 只删已知后缀的陈旧 jobs 文件 / 启动收敛 / `history-pruned` 留痕）、全程源文件 SHA-256 不变、
+`ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定（整批只等一个窗口 + 多次采样抓住仍在写入的文件 + ForceUnstable 收下并单独记账）、展示口径（完成行比率/耗时、失败行关键原因、跳过单独计数、汇总行总耗时与成功/跳过/失败/待处理/共 N/总节省、输出变大写体积增加、字节按 MB 或 GB 格式化）、线程口径（默认 -1 自动半核、队列显式透传、自定义值不改写）、保留策略（裁到 30 个批次 / 只删已知后缀的陈旧 jobs 文件 / 启动收敛 / `history-pruned` 留痕）、全程源文件 SHA-256 不变、
 队列快照不写入源目录。

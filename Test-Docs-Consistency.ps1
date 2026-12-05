@@ -267,6 +267,12 @@ if (-not $queueFilesPresent) {
 
     Assert-That ($readme -match [regex]::Escape('queue/README.md')) "队列 / 根 README 指向 queue/README.md" (
         "README 没有 queue/README.md 的入口，用户找不到队列前端文档")
+    # 适用基线这一行以前没有任何契约：queue/README 写 V3.24.0 而仓库已经 V3.25.13 时，
+    # 25/25 照样全绿。基线是"这份文档按哪版引擎接口写的"唯一声明，必须跟着 VERSION.txt 走。
+    $baselineMatch = [regex]::Match($queueReadme, '适用基线：仓库 V([0-9]+\.[0-9]+\.[0-9]+)')
+    Assert-That ($baselineMatch.Success -and $baselineMatch.Groups[1].Value -eq $vVersion)
+        "队列 / queue/README 的适用基线与 VERSION 一致"
+        ("README 基线=$(if ($baselineMatch.Success) { $baselineMatch.Groups[1].Value } else { '未声明' }) VERSION=$vVersion")
 }
 
 $total = $passed + $failures.Count
