@@ -54,9 +54,11 @@ $script:FFprobe = (Get-Command ffprobe).Source
 $script:ProbeTimeoutSeconds = 120
 $script:LogFile = ""
 $script:ThumbnailHardMaxBytes = 512 * 1024
+$script:ThumbnailTargetBytes = 60 * 1024
 
 $videoText = Get-Content -LiteralPath $target -Raw
 Assert-That ($videoText -match '(?m)^\$script:ThumbnailHardMaxBytes\s*=\s*512\s*\*\s*1024\s*$') '常量 / 硬上限 512 KB 与脚本一致' 'Compress-Video.ps1 里找不到 $script:ThumbnailHardMaxBytes = 512 * 1024'
+Assert-That ($videoText -match '(?m)^\$script:ThumbnailTargetBytes\s*=\s*60\s*\*\s*1024\s*$') '常量 / 软目标 60 KB 与脚本一致' 'Compress-Video.ps1 里找不到 $script:ThumbnailTargetBytes = 60 * 1024'
 
 foreach ($name in @(
         'Get-ObjectField', 'Get-ResolutionClass', 'Get-DisplayGeometry', 'Wait-ProcessExitBounded',
@@ -246,6 +248,41 @@ try {
         $noneCovers = @($noneStreams | Where-Object { [string](Get-ObjectField $_ 'codec_type' '') -eq 'video' -and [int](Get-ObjectField (Get-ObjectField $_ 'disposition') 'attached_pic' 0) -eq 1 })
         Assert-That ($noneCovers.Count -eq 0) '端到端 / none 不写封面流' "covers=$($noneCovers.Count)"
     }
+
+    # ---------------------------------------------------------------- 10. 偏大封面
+    # "封面 60 KB~512 KB"走的是"偏大但可用"分支：这里曾给只读结果对象补 source 属性，
+    # StrictMode 下直接抛异常，整条编码 FAILED。函数级断言永远碰不到，只能真跑引擎。
+    $bigCover = Join-Path $work 'big-cover.jpg'
+    Invoke-Ffmpeg @('-hide_banner','-nostdin','-y','-v','error','-f','lavfi','-i','testsrc2=size=1920x1080:rate=1','-frames:v','1','-q:v','1',$bigCover)
+    $bigBytes = (Get-Item -LiteralPath $bigCover).Length
+    Assert-That ($bigBytes -gt $script:ThumbnailTargetBytes -and $bigBytes -le $script:ThumbnailHardMaxBytes) '偏大封面 / 样本落在 60KB~512KB' ("{0:N0} KB" -f ($bigBytes / 1KB))
+
+    $bigIn = Join-Path $work 'big-in'
+    New-Item -ItemType Directory -Path $bigIn | Out-Null
+    $bigSource = Join-Path $bigIn 'with-big-cover.mp4'
+    Invoke-Ffmpeg @('-hide_banner','-nostdin','-y','-v','error','-i',$landscape,'-i',$bigCover,'-map','0:v','-map','1:v','-c','copy','-disposition:v:1','attached_pic',$bigSource)
+    $bigOut = Join-Path $work 'big-out'
+    & $pwshExe -NoProfile -File $engine -InputPath $bigIn -OutputPath $bigOut -Encoder x265 -Preset ultrafast -CRF 34 -MinGainPercent 0 -EstimateSampleSeconds 0 -Thumbnail source -ThumbnailMaxEdge 1920 -NoProgress 2>&1 | Out-Null
+    $bigFile = Join-Path $bigOut 'with-big-cover.hevc.mp4'
+    Assert-That ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $bigFile)) '偏大封面 / 文件仍成功' "exit=$LASTEXITCODE"
+    if (Test-Path -LiteralPath $bigFile) {
+        $bigStreams = @(Get-ObjectField (Get-Probe $bigFile) 'streams' @())
+        $bigCovers = @($bigStreams | Where-Object { [int](Get-ObjectField (Get-ObjectField $_ 'disposition') 'attached_pic' 0) -eq 1 })
+        Assert-That ($bigCovers.Count -eq 1) '偏大封面 / 封面没有丢' "covers=$($bigCovers.Count)"
+    }
+
+    # 可直通的 JPEG 也可能超过 512 KB 硬上限：必须改走重编，而不是三档都复制同一张
+    $hugeCover = Join-Path $work 'huge-cover.jpg'
+    Invoke-Ffmpeg @('-hide_banner','-nostdin','-y','-v','error','-f','lavfi','-i','nullsrc=s=1920x1080,geq=random(1)*255:128:128','-frames:v','1','-q:v','1',$hugeCover)
+    $hugeBytes = (Get-Item -LiteralPath $hugeCover).Length
+    Assert-That ($hugeBytes -gt $script:ThumbnailHardMaxBytes) '超硬上限 / 样本确实超过 512KB' ("{0:N0} KB" -f ($hugeBytes / 1KB))
+    $hugeSource = Join-Path $work 'with-huge-cover.mp4'
+    Invoke-Ffmpeg @('-hide_banner','-nostdin','-y','-v','error','-i',$landscape,'-i',$hugeCover,'-map','0:v','-map','1:v','-c','copy','-disposition:v:1','attached_pic',$hugeSource)
+    $hugeStream = Get-CoverStream @(Get-ObjectField (Get-Probe $hugeSource) 'streams' @())
+    $hugeOutJpg = Join-Path $work 'huge-normalized.jpg'
+    $hugeExported = Export-SourceCover -Path $hugeSource -CoverStream $hugeStream -OutJpg $hugeOutJpg -MaxEdge 1920 -Quality 4 -LogPath ''
+    Assert-That ($null -ne $hugeExported -and $hugeExported.Normalized) '超硬上限 / 改走重编而不是直通' ("normalized=$(if ($null -ne $hugeExported) { $hugeExported.Normalized } else { 'null' })")
+    Assert-That ($null -ne $hugeExported -and $hugeExported.Bytes -lt $hugeBytes) '超硬上限 / 重编后确实变小（体积由调用方三档阶梯兜底）' ("{0:N0} KB -> {1:N0} KB" -f ($hugeBytes / 1KB), $(if ($null -ne $hugeExported) { $hugeExported.Bytes / 1KB } else { 0 }))
 }
 finally {
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }

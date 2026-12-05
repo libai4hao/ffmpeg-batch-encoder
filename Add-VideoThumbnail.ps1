@@ -609,9 +609,11 @@ function Invoke-BackfillOne([System.IO.FileInfo]$File) {
         # 清单成功之前不能删备份：它是回滚的唯一依据。
         $result.Sidecar = Update-SidecarOutputBytes -File $File -PreviousBytes $originalBytes -NewBytes $result.OutputBytes -CoverInfo $cover -OutputVideoStreamCount ($primaryStreams.Count + 1) -ThumbnailParamHash $thumbnailParamHash
         if ($result.Sidecar -in @("NO_SIDECAR", "SIDECAR_SIZE_MISMATCH")) {
-            # 没有可信清单可改：产物已带封面，但保留备份并报告修复态，不替一个过期清单背书。
+            # 没有可信清单可改：产物已带封面，但清单对不上，下一批不会认这条产物。
+            # 保留备份并明确告知"拒收"后果，别让用户以为只是少写了一个字段。
             $result.BackupPath = $backup
-            Write-Warning ("{0}：清单状态 {1}，已保留备份 {2}" -f $File.Name, $result.Sidecar, $backup)
+            $consequence = if ($result.Sidecar -eq "NO_SIDECAR") { "下一批会判 SKIPPED_UNTRACKED_EXISTING 并拒收" } else { "下一批会判 SKIPPED_INVALID_EXISTING 并拒收" }
+            Write-Warning ("{0}：清单状态 {1}，{2}；备份保留在 {3}" -f $File.Name, $result.Sidecar, $consequence, $backup)
         } elseif ($KeepBackup) {
             # 唯一副本的归档：替换前的原文件留在原地，确认无误后自己删。
             $result.BackupPath = $backup

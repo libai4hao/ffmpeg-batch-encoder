@@ -36,7 +36,7 @@
 - `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`：图片压缩子系统实施规格——方案已定稿、Phase 0/1/2 已落地（`Compress-Image.ps1` 清单、续跑、报表）
 - `docs/IMAGE-FORMAT-POLICY.md`：libvips 8.18.8 能力矩阵与保存契约实测记录（丢 alpha、APNG 不可见、`--vips-fatal` 退出码等）
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
-- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛，以及批次净值超过 2 GiB 不溢出），54 项、秒级完成、不调用 ffmpeg/libvips
+- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛，以及批次净值超过 2 GiB 不溢出），57 项、秒级完成、不调用 ffmpeg/libvips
 - `Test-Video-Source-Output.ps1`：源目录输出与编码前 ETA 端到端回归（原文件 SHA-256 不变、sidecar、二次扫描排除、CSV/JSONL 估时）
 - `Test-Interlace-Policy.ps1`：隔行策略回归（tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED`、逐行源不加滤镜、unknown 场序按逐行处理），13 项断言
 - `Test-Interlace-Detection.ps1`：unknown 场序的 `idet` 探测单测——判据边界（19% 逐行 / 21% 隔行、<20 帧证据不足、TFF/BFF 悬殊定 `tt`/`bb`、接近定 `tb`）、三点取样位置递增且不越界、1 秒片窗口夹到 0、退化输入返回空，另有合成隔行/逐行样片跑真实 `idet` 验证计数可解析、方向正确、读不到源安静返回 `$null`，24 项断言
@@ -448,19 +448,19 @@ V3.23 及更早的 `.hevc.mp4` 在没装 HEVC 视频扩展的 Windows 上没有�
 
 ```powershell
 # 默认就是 auto：优先继承源封面，没有就取 10% 处一帧
-.\Compress-Video.ps1 -InputPath "E:\番剧" -OutputPath "D:\Encoded" -Profile live -Recursive
+.\Compress-Video.ps1 -InputPath "D:\Media\Anime" -OutputPath "D:\Encoded" -Profile live -Recursive
 
 # 只继承源封面，源里没有就不出封面（不取帧）
-.\Compress-Video.ps1 -InputPath "E:\番剧" -OutputPath "D:\Encoded" -Recursive -Thumbnail source
+.\Compress-Video.ps1 -InputPath "D:\Media\Anime" -OutputPath "D:\Encoded" -Recursive -Thumbnail source
 
-# 完全关掉：输出字节与 V3.23 一致；敏感素材也用它
-.\Compress-Video.ps1 -InputPath "E:\番剧" -OutputPath "D:\Encoded" -Recursive -Thumbnail none
+# 完全关掉：不加封面流，输出流集合与 V3.23 相同；敏感素材也用它
+.\Compress-Video.ps1 -InputPath "D:\Media\Anime" -OutputPath "D:\Encoded" -Recursive -Thumbnail none
 
 # 换取帧位置 / 长边 / JPEG 质量（默认 10% / 640 / 4）
 .\Compress-Video.ps1 ... -Thumbnail frame -ThumbnailPercent 25 -ThumbnailMaxEdge 480 -ThumbnailQuality 6
 ```
 
-- **尺寸与体积**：长边上限 640，按封面自身宽高比缩放，竖屏落在高度上（360x640），小图不放大；目标 60 KB、硬上限 512 KB；超目标先降质量两档、再缩长边到 75%，每档都真解码通过才采用。单文件通常只加 15~40 KB。
+- **尺寸与体积**：长边上限 640，按封面自身宽高比缩放，竖屏落在高度上（360x640），小图不放大；目标 60 KB、硬上限 512 KB；超目标先降质量（q+3、q+6），第三档再把长边缩到 75%，每档都真解码通过才采用。单文件通常只加 11~43 KB（本机 9 集实测）。
 - **失败不拖累编码**：取帧/继承失败一律 WARN `thumbnail-failed`、按无封面发布，文件本身仍 `SUCCESS`。
 - **老产物不重压**：V3.24.0 之前压出来的文件不会为了封面重跑。续跑时按其清单正常复用并 WARN `output-without-thumbnail`；要补封面用下面的回填脚本，或对该文件 `-Overwrite`。只改封面参数也只 WARN `thumbnail-params-changed`（remux 补写留 V3.24.1）。
 - **怎么确认生效**：`ffprobe -show_entries stream=index,codec_name:stream_disposition=attached_pic <文件>` 应看到第二条 `mjpeg` 且 `attached_pic=1`；资源管理器里如果还是旧图/空白，是缩略图缓存——改个文件名或清 `thumbcache` 再看，不是没写进去。
@@ -545,7 +545,7 @@ Get-Content D:\Encoded\Movies\_logs\events-*.jsonl | ForEach-Object { $_ | Conve
 
 真正需要它的是视频：V3.14 的视频清单没有 `sourceSha256`，不补就得重压。图片旧清单本来就带 `source.sha256` 和 ISO 时间串，实测用 `c14e584` 的脚本产出清单、再用 V3.15.1 续跑，直接 `SKIPPED_EXISTS`、0 字节重压；对图片而言补写只是把时间戳换成整数 ticks 并留下口径标记，可选。
 
-边界：它无法分辨"同大小、同 mtime、内容被换过"的源——那正是 metadata 口径的信任级别，所以建议先 `-WhatIf`。对应回归是 `Test-Manifest-Migration.ps1`（23 项；缺 libvips 时图片侧用例跳过并以退出码 2 结束，视频侧照常断言）。
+边界：它无法分辨"同大小、同 mtime、内容被换过"的源——那正是 metadata 口径的信任级别，所以建议先 `-WhatIf`。对应回归是 `Test-Manifest-Migration.ps1`（28 项；缺 libvips 时图片侧用例跳过并以退出码 2 结束，视频侧照常断言）。
 
 ### 给已有产物补写封面（V3.23.1，V3.24.0 按事务重做）
 
@@ -562,15 +562,15 @@ HEVC 产物在**没装 HEVC 解码扩展**的 Windows 上没有缩略图：外�
 .\Add-VideoThumbnail.ps1 -Path "D:\Encoded\Movies" -Percent 25 -MaxEdge 480
 ```
 
-它是 `-c copy` 重封装，不解码视频、不重压，单文件 0.5~1.5 s；封面默认 640 长边、总时长 10% 处取帧、JPEG q=4，约 15~45 KB（1 小时片源也只加这么多）。10% 而不是第 0 帧，是为了避开黑场和版权页；HDR 源会走 zscale+tonemap，否则封面发灰。默认只碰 `*.hevc.mp4`，`-Include "*.mp4"` 才处理全部 MP4。
+它是 `-c copy` 重封装，不解码视频、不重压，单文件 0.5~1.5 s；封面默认 640 长边、总时长 10% 处取帧、JPEG q=4，约 11~43 KB（本机 9 集实测；1 小时片源也只加这么多）。10% 而不是第 0 帧，是为了避开黑场和版权页；HDR 源会走 zscale+tonemap，否则封面发灰。默认只碰 `*.hevc.mp4`，`-Include "*.mp4"` 才处理全部 MP4。
 
 **改的是用户唯一副本，所以按事务做**：每个目标先取引擎同款互斥 `Global\FFmpegBatch_<sha256(产物)>`（拿不到判 `SKIPPED_LOCKED`，不排队）；临时文件与备份都带本次运行的唯一后缀；旧版固定名 `.thumb.tmp.bak` 残留只改名让位，不删；`File.Replace` 成功后立即置 `published`，时间戳恢复、可选 `-DecodeVerify`、清单写回全部成功后才删备份；清单失败或发布后异常会把备份换回原处（换不回来才记 `FAILED_AFTER_PUBLISH` 并保留备份）。`-KeepBackup` 可无条件保留原件。
 
-**清单必须一起改，否则白干**：`Test-ExistingOutput` 把 `outputBytes` 当复用键，回填后产物变大，清单不改，下次续跑直接判 stale、整批重压。脚本写回 `outputBytes`、`thumbnailBackfilledUtc` 与 V3.24.0 契约字段（`thumbnailMode/Source/Status=created`、`thumbnailWidth/Height/Bytes`、`thumbnailParamHash`、`outputVideoStreamCount`）；清单里的封面指纹与引擎算法一致，回填后续跑是干净的 `SKIPPED_EXISTS`，不会冒 `thumbnail-params-changed`。如果清单记录的字节数与回填前的产物本来就不一致，它不改清单，只报 `SIDECAR_SIZE_MISMATCH` 并保留备份。产物与清单分居两地时用 `-SidecarDirectory` 指过去，按文件名查找。
+**清单必须一起改，否则白干**：`Test-ExistingOutput` 把 `outputBytes` 当复用键，回填后产物变大，清单不改，下次续跑直接判 stale、整批重压。脚本写回 `outputBytes`、`thumbnailBackfilledUtc` 与 V3.24.0 契约字段（`thumbnailMode/Source/Status=created`、`thumbnailWidth/Height/Bytes`、`thumbnailParamHash`、`outputVideoStreamCount`）；清单里的封面指纹与引擎算法一致，回填后续跑是干净的 `SKIPPED_EXISTS`，不会冒 `thumbnail-params-changed`。如果清单记录的字节数与回填前的产物本来就不一致，它不改清单，只报 `SIDECAR_SIZE_MISMATCH` 并保留备份；找不到清单则报 `NO_SIDECAR`。这两种情况都意味着**下一批会拒收该产物**：有清单但字节对不上判 `SKIPPED_INVALID_EXISTING`，完全没清单判 `SKIPPED_UNTRACKED_EXISTING`，引擎不会覆盖它。产物与清单分居两地时用 `-SidecarDirectory` 指过去，按文件名查找。
 
 边界：已有封面默认跳过，`-Overwrite` 才替换（替换时先脱掉旧封面，产物里始终只有 1 份 `covr`）。替换是同一目录内的原子替换并恢复原创建/修改时间，但 **SHA-256 会变**——自己用哈希校验归档的，把这一步排在校验之后。资源管理器有缩略图缓存，补完还是旧图就改个名或清 `thumbcache` 再看。想关掉预览里的画面内容，用 `-Percent` 换个不敏感的位置，或者干脆别跑。
 
-实测（本机 i5-13400F + RX 6650 XT）：20 s 切片 0.65 s 出封面，外壳从 `0x8004B200` 变成 `THUMB 640x360`；竖屏源得 360x640；10bit 源正常。脚本 `#Requires -Version 5.1`，5.1 与 7 均实跑通过（互斥体与唯一后缀在 5.1 上同样可用）。
+实测（本机 i5-13400F + RX 6650 XT）：20 s 切片 0.65 s 出封面，外壳从 `0x8004B200` 变成 `THUMB 640x360`；竖屏源得 360x640；10bit 源正常。脚本 `#Requires -Version 5.1`；事务化重做后在 5.1 上只实跑过 `-WhatIf`（参数解析、候选枚举、`WOULD_ADD` 判定），真实写入路径由 pwsh 7 验证——5.1 上互斥体与唯一后缀的用法本身没有 7 专属语法，但未再跑整批写盘。
 
 ### 探测超时（V3.10）
 

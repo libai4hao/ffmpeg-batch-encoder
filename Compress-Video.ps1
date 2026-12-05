@@ -310,6 +310,9 @@ $script:ThermalPauseCount = 0
 # 封面失败的计数：CSV 只有 Mode/Source/Bytes 三列（方案 §5.6），状态不上行，因此单独累计，
 # 供 summary.thumbnailFailed 使用。-Plan 与 none 模式不会触碰这个计数器。
 $script:ThumbnailFailedCount = 0
+# 旧产物缺封面的次数（V3.24.0 之前压的）。每个文件仍留一条 INFO 事件，但控制台只在批次结束时
+# 汇总成一条 WARN：升级后第一次续跑整库，逐文件 WARN 会把真正的告警淹掉。
+$script:ThumbnailMissingCount = 0
 
 
 function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "log", [hashtable]$Data = $null, [switch]$Key, [string]$Tone = "") {
@@ -1606,22 +1609,31 @@ function Export-SourceCover($Path, $CoverStream, [string]$OutJpg, [int]$MaxEdge,
     $rotationFlat = [math]::Abs([double]$geometry.Rotation) -lt 1
     $sarFlat = [math]::Abs([double]$geometry.Sar - 1.0) -lt 0.001
     $canCopy = ($codec -eq "mjpeg") -and ($longEdge -gt 0) -and ($longEdge -le $MaxEdge) -and $rotationFlat -and $sarFlat
-    if ($canCopy) {
-        $arguments = @("-hide_banner","-nostdin","-y","-v","error","-i",$Path,"-map",("0:{0}" -f $streamIndex),"-c","copy",$OutJpg)
-    } else {
-        $target = Get-ThumbnailTargetSize $geometry $MaxEdge
-        $arguments = @(
-            "-hide_banner","-nostdin","-y","-v","error",
-            "-i",$Path,
-            "-map",("0:{0}" -f $streamIndex),
-            "-frames:v","1",
-            "-vf",("scale={0}:{1}:flags=lanczos,setsar=1" -f $target.Width, $target.Height),
-            "-c:v","mjpeg",
-            "-q:v",[string]$Quality,
-            $OutJpg
-        )
-    }
     $timeout = if ($script:ProbeTimeoutSeconds -gt 0) { $script:ProbeTimeoutSeconds } else { 120 }
+    if ($canCopy) {
+        $copyArgs = @("-hide_banner","-nostdin","-y","-v","error","-i",$Path,"-map",("0:{0}" -f $streamIndex),"-c","copy",$OutJpg)
+        $copy = Invoke-LoggedNative $script:FFmpeg $copyArgs $LogPath -TimeoutSeconds $timeout
+        if (-not $copy.TimedOut -and $copy.ExitCode -eq 0 -and (Test-Path -LiteralPath $OutJpg -PathType Leaf)) {
+            $copyBytes = (Get-Item -LiteralPath $OutJpg).Length
+            if ($copyBytes -gt 0 -and $copyBytes -le $script:ThumbnailHardMaxBytes) {
+                return [pscustomobject]@{ Path = $OutJpg; Bytes = [long]$copyBytes; SourceCodec = $codec; Normalized = $false }
+            }
+            # "长边合规"不等于"体积合规"：q1 的大图直通后仍会超过 512 KB 硬上限，三档重试只会
+            # 反复复制同一张，最后稳定没有封面。降到重编分支去缩放/降质。
+            try { Remove-Item -LiteralPath $OutJpg -Force } catch { Write-SwallowedException "delete-oversize-copy" $_.Exception.Message }
+        }
+    }
+    $target = Get-ThumbnailTargetSize $geometry $MaxEdge
+    $arguments = @(
+        "-hide_banner","-nostdin","-y","-v","error",
+        "-i",$Path,
+        "-map",("0:{0}" -f $streamIndex),
+        "-frames:v","1",
+        "-vf",("scale={0}:{1}:flags=lanczos,setsar=1" -f $target.Width, $target.Height),
+        "-c:v","mjpeg",
+        "-q:v",[string]$Quality,
+        $OutJpg
+    )
     $result = Invoke-LoggedNative $script:FFmpeg $arguments $LogPath -TimeoutSeconds $timeout
     if ($result.TimedOut -or $result.ExitCode -ne 0) { return $null }
     if (-not (Test-Path -LiteralPath $OutJpg -PathType Leaf)) { return $null }
@@ -1631,7 +1643,7 @@ function Export-SourceCover($Path, $CoverStream, [string]$OutJpg, [int]$MaxEdge,
         Path = $OutJpg
         Bytes = [long]$bytes
         SourceCodec = $codec
-        Normalized = (-not $canCopy)
+        Normalized = $true
     }
 }
 
@@ -2587,7 +2599,8 @@ function Test-ExistingOutput {
                             $thumbMode = ""
                             $thumbStatus = "none"
                             $thumbSource = "none"
-                            Write-Log "已有输出是 V3.24.0 之前的产物、没有封面；按参数复用、不重压。需要封面时对该文件用 -Overwrite，或用 Add-VideoThumbnail.ps1 回填：$dest" "WARN" "output-without-thumbnail" @{ source=$File.FullName; output=$dest; requestedMode=$thumbnailMode }
+                            Write-Log "已有输出是 V3.24.0 之前的产物、没有封面；按参数复用、不重压。需要封面时对该文件用 -Overwrite，或用 Add-VideoThumbnail.ps1 回填：$dest" "INFO" "output-without-thumbnail" @{ source=$File.FullName; output=$dest; requestedMode=$thumbnailMode }
+                            $script:ThumbnailMissingCount++
                         }
                         $status = "SKIPPED_EXISTS"
                         $skipReason = if ($VerifyExistingDecode) { "SOURCE_MANIFEST_AND_FULL_DECODE_MATCH" } else { "SOURCE_AND_ENCODING_MANIFEST_MATCH" }
@@ -3057,6 +3070,11 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             )
             $accepted = $null
             $oversize = $null
+            # 记住"落在 60 KB 目标与 512 KB 硬上限之间"的那张图的真实来源。
+            # 不能写回 $verdict.source：它是 Test-ThumbnailImage 造的只读性质对象，StrictMode 下
+            # 补一个不存在的属性会抛异常，把一条本来能成功的编码直接判 FAILED。
+            $oversizeSource = "none"
+            $acceptedSource = "none"
             $failReason = ""
             # source 模式只继承、绝不取帧：源里没有封面就是"本文件不出封面"，这是正常结果不是失败。
             if ($Thumbnail -eq "source" -and $null -eq $sourceCover) { $attempts = @(); $failReason = "SOURCE_HAS_NO_COVER" }
@@ -3072,6 +3090,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                     $produced = New-ThumbnailImage -Path $File.FullName -Duration $duration -Percent $ThumbnailPercent -OutJpg $thumbCandidatePath -MaxEdge ([int]$attempt.Edge) -Quality ([int]$attempt.Quality) -VideoStream $v -VideoOrdinal 0 -LogPath $thumbLogPath
                     if ($null -ne $produced) { $producedSource = "frame" } else { $failReason = "FRAME_EXTRACT_FAILED" }
                 }
+                # source 模式没有回退路径：同一张读不出的封面重试三次只是多跑三次 ffmpeg。
+                if ($null -eq $produced -and $Thumbnail -eq "source" -and $null -ne $sourceCover) { break }
                 if ($null -eq $produced) { continue }
                 $verdict = Test-ThumbnailImage -Path $thumbCandidatePath -MaxEdge ([int]$attempt.Edge) -LogPath $thumbLogPath -ExpectedAspect $outputAspect -RequireAspectMatch ($producedSource -eq "frame")
                 if (-not $verdict.Ok) {
@@ -3079,18 +3099,19 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                     try { Remove-Item -LiteralPath $thumbCandidatePath -Force } catch { Write-SwallowedException "delete-invalid-cover" $_.Exception.Message }
                     continue
                 }
-                $thumbSource = $producedSource
                 $thumbBytes = [long]$verdict.Bytes
-                if ($thumbBytes -le $script:ThumbnailTargetBytes) { $accepted = $verdict; break }
+                if ($thumbBytes -le $script:ThumbnailTargetBytes) {
+                    $accepted = $verdict; $acceptedSource = $producedSource; break
+                }
                 # 落在"目标与硬上限之间"：先记住，继续试更省的一档；所有档都超目标就用它（可用但偏大）。
                 $oversize = $verdict
-                $oversize.source = $producedSource
+                $oversizeSource = $producedSource
             }
             $finalVerdict = if ($null -ne $accepted) { $accepted } else { $oversize }
             if ($null -ne $finalVerdict) {
                 $thumbCoverPath = $thumbCandidatePath
                 $thumbStatus = "created"
-                $thumbSource = if ($null -ne $accepted) { $thumbSource } else { [string]$oversize.source }
+                $thumbSource = if ($null -ne $accepted) { $acceptedSource } else { $oversizeSource }
                 $thumbBytes = [long]$finalVerdict.Bytes
                 $thumbWidth = [int]$finalVerdict.Width
                 $thumbHeight = [int]$finalVerdict.Height
@@ -3592,6 +3613,10 @@ try {
     $thumbnailCreatedRows = @($script:Rows | Where-Object { $_.Status -eq "SUCCESS" -and [long]$_.ThumbnailBytes -gt 0 })
     $thumbnailReusedRows = @($script:Rows | Where-Object { $_.Status -eq "SKIPPED_EXISTS" -and [long]$_.ThumbnailBytes -gt 0 })
     $thumbnailFailed = $script:ThumbnailFailedCount
+    $thumbnailMissing = $script:ThumbnailMissingCount
+    if ($thumbnailMissing -gt 0) {
+        Write-Log ("本批有 {0} 个已有产物没有封面（V3.24.0 之前的输出）；已按参数复用、未重压。需要封面时对这些文件用 -Overwrite 或跑 Add-VideoThumbnail.ps1" -f $thumbnailMissing) "WARN" "thumbnail-missing-summary" @{ count=$thumbnailMissing } -Key
+    }
     $verifiedRows = @($script:Rows | Where-Object { $_.Status -in @("SUCCESS","SKIPPED_EXISTS") })
     $sourceBytesAll = [double](Get-SafeSum -Items @($script:Rows.ToArray()) -Property "SourceBytes")
     $successfulSourceBytes = [double](Get-SafeSum -Items $successfulRows -Property "SourceBytes")
@@ -3685,6 +3710,7 @@ try {
         thumbnailCreated = $thumbnailCreatedRows.Count
         thumbnailReused = $thumbnailReusedRows.Count
         thumbnailFailed = $thumbnailFailed
+        thumbnailMissing = $thumbnailMissing
         # Low-gain skips are protective, not failures: the source is untouched and nothing is wrong.
         # They are counted separately so "why did 40 files not shrink?" has an answer in the summary.
         lowGainSkipCount = @($script:Rows | Where-Object { $_.Status -in @("SKIPPED_NOT_SMALLER","SKIPPED_ESTIMATED_LOW_GAIN") }).Count
