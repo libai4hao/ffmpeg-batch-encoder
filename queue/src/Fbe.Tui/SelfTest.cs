@@ -1,6 +1,7 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Text;
 using Fbe.Queue.Core;
+using Terminal.Gui.Input;
 
 namespace Fbe.Tui;
 
@@ -62,6 +63,7 @@ public static class SelfTest
             CoreTypeLockChecks(state, repoRoot, logs, videoDir, imageDir, audioDir, mixedDir);
             CoreReconcileChecks(state, repoRoot, logs, videoDir);
             CorePathParsingChecks();
+            CoreKeyChecks();
             CoreChunkChecks(state, repoRoot, logs, work, videoDir);
             CoreMirrorRootChecks(state, repoRoot, logs, work);
             CoreModeChecks(state, repoRoot, logs, videoDir, mixedDir);
@@ -139,10 +141,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 41;
+    public const int CoreCheckCount = 43;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 59;
+    public const int EngineCheckCount = 61;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -394,6 +396,44 @@ public static class SelfTest
     }
 
     // ---------------- 分块派发（V3.25.0：-InputListPath） ----------------
+
+    /// <summary>
+    /// 按键映射：TUI 的键位是"字符不进窗口就不会失灵"的那套约定，改成表驱动后可以直接断言，
+    /// 不用靠人手一个个按（V3.25.9 复核"其他按键"时补的）。
+    /// </summary>
+    private static void CoreKeyChecks()
+    {
+        Add("按键", "功能键映射（Enter/F1–F12）",
+            QueueTui.MapFunctionKey(Key.Enter) == QueueTui.UiCommand.AddInput
+            && QueueTui.MapFunctionKey(Key.F1) == QueueTui.UiCommand.Help
+            && QueueTui.MapFunctionKey(Key.F2) == QueueTui.UiCommand.AddInput
+            && QueueTui.MapFunctionKey(Key.F3) == QueueTui.UiCommand.Retry
+            && QueueTui.MapFunctionKey(Key.F4) == QueueTui.UiCommand.Clear
+            && QueueTui.MapFunctionKey(Key.F5) == QueueTui.UiCommand.Start
+            && QueueTui.MapFunctionKey(Key.F6) == QueueTui.UiCommand.ModePicker
+            && QueueTui.MapFunctionKey(Key.F7) == QueueTui.UiCommand.TogglePause
+            && QueueTui.MapFunctionKey(Key.F8) == QueueTui.UiCommand.CancelCurrent
+            && QueueTui.MapFunctionKey(Key.F9) == QueueTui.UiCommand.CancelBatch
+            && QueueTui.MapFunctionKey(Key.F10) == QueueTui.UiCommand.OutputPicker
+            && QueueTui.MapFunctionKey(Key.F11) == QueueTui.UiCommand.None
+            && QueueTui.MapFunctionKey(Key.F12) == QueueTui.UiCommand.Quit,
+            "Enter/F2→添加 F1→帮助 F3→重试 F4→清理 F5→开始 F6→模式 F7→暂停 F8→取消当前 F9→取消整批 F10→输出 F11→留给终端 F12→退出");
+
+        Add("按键", "字母回退映射（c 与 C 不同义，未绑定键不动作）",
+            QueueTui.MapLetter('a') == QueueTui.UiCommand.AddInput
+            && QueueTui.MapLetter('M') == QueueTui.UiCommand.ModePicker
+            && QueueTui.MapLetter('o') == QueueTui.UiCommand.OutputPicker
+            && QueueTui.MapLetter('s') == QueueTui.UiCommand.Start
+            && QueueTui.MapLetter('p') == QueueTui.UiCommand.TogglePause
+            && QueueTui.MapLetter('c') == QueueTui.UiCommand.CancelCurrent
+            && QueueTui.MapLetter('C') == QueueTui.UiCommand.CancelBatch
+            && QueueTui.MapLetter('r') == QueueTui.UiCommand.Retry
+            && QueueTui.MapLetter('x') == QueueTui.UiCommand.Clear
+            && QueueTui.MapLetter('q') == QueueTui.UiCommand.Quit
+            && QueueTui.MapLetter('z') == QueueTui.UiCommand.None
+            && QueueTui.MapLetter('1') == QueueTui.UiCommand.None,
+            "a/m/o/s/p/c/C/r/x/q 全部命中；z 与数字不触发任何动作");
+    }
 
     private static void CoreChunkChecks(string state, string repoRoot, string logs, string work, string videoDir)
     {

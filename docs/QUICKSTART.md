@@ -44,12 +44,13 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `F10`          | `o`       | 选输出方式（源文件旁 / 指定目录…）                      |
 | `F5`           | `s`       | 开始派发（路径输入行开着也能按；空队列会提示先加文件）           |
 | `F7`           | `p`       | 暂停 / 继续（只停派发下一段，当前 FFmpeg 不受影响）          |
-| `F8` / `F9`    | `c` / `C` | 取消当前段 / 取消整批                             |
+| `F8` / `F9`    | `c` / `C` | 取消当前段 / 取消整批（F9 要按两次，3 秒内生效）              |
 | `F3`           | `r`       | 重试失败、中断、取消的段                             |
 | `F4`           | `x`       | 清理已完成项（不删媒体、sidecar、报告）                  |
+| `F1`           | —         | 按键帮助（键位表 + 当前状态下的注意事项）                   |
 | `F12`          | `q`       | 退出                                       |
 
-中文输入法激活时单字母会被候选栏吞掉，日常用功能键；路径输入行直接粘贴或拖入不受影响。输入行开着时功能键仍然有效：`F5` 会先把框里的路径提交掉，再开始派发；`Esc` 取消输入。
+中文输入法激活时单字母会被候选栏吞掉，日常用功能键；路径输入行直接粘贴或拖入不受影响。输入行开着时功能键仍然有效：`F5` 会先把框里的路径提交掉，再开始派发；`Esc` 取消输入。选择面板开着时字母键不生效（防止误触 `c` / `q` 取消或退出），只用 `↑↓` / 数字 / `Enter` / `Esc`。
 
 ### 模式（预设）对照
 
@@ -121,8 +122,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 
 ```powershell
 .\Test-Docs-Consistency.ps1                                    # 25 项：文档/代码/版本/计数一致性
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest           # 41 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines # 59 项，含三引擎真实端到端
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest           # 43 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines # 61 项，含三引擎真实端到端
 ```
 
 队列自检要写临时目录：`%TEMP%` 不可写时会自动退到程序目录旁的 `.fbe-queue\`（并打印一行提示），所以不用先手动改 `$env:TEMP`。

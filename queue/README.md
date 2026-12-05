@@ -25,8 +25,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe                                         # 启动 TUI
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 41 项
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 59 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 43 项
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 61 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -78,12 +78,13 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 | `F5` | `s` | 开始派发（输入行开着也有效：先提交框里的路径再开始；空队列/已跑完会给提示） |
 | `F7` | `p` | 暂停 / 继续（只停止派发下一段，当前 FFmpeg 不受影响） |
 | `F8` | `c` | 取消当前段（写取消文件；引擎在阶段边界退出 90，超时 30s 终止进程树） |
-| `F9` | `C` | 取消整批（当前段取消 + 其余 Pending 标记取消，批次结束释放类型锁） |
+| `F9` | `C` | 取消整批（当前段取消 + 其余 Pending 标记取消，批次结束释放类型锁）；要按两次，3 秒内有效 |
 | `F3` | `r` | 重试失败/中断/取消的段（新 attempt，不复用旧 partial） |
 | `F4` | `x` | 清理完成项（只影响队列展示，不删媒体、sidecar 或报告） |
+| `F1` | — | 按键帮助（键位表 + 当前状态下的注意事项） |
 | `F12` | `q` | 退出 |
 
-路径输入行里同样建议切到英文输入，或直接拖入/粘贴路径（粘贴不受输入法影响）。
+路径输入行里同样建议切到英文输入，或直接拖入/粘贴路径（粘贴不受输入法影响）。输入行开着时功能键仍生效（`F5` 先提交框里的路径再开始）；选择面板开着时字母键不穿透，避免误触 `c`（取消当前）或 `q`（退出）。
 
 ## 4. 核心规则（与推荐方案一致）
 
@@ -153,12 +154,12 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=41 engines=59 -->
+<!-- queue-selftest: core=43 engines=61 -->
 
-`fbe-queue selftest`（41 项核心）与 `fbe-queue selftest --engines`（共 59 项）覆盖：
+`fbe-queue selftest`（43 项核心）与 `fbe-queue selftest --engines`（共 61 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未设输出根时入队提示、模式随默认设置持久化）、
-命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、
+命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、
 分块派发（默认 `ChunkSize=1`、单文件分组仍走 `-InputPath`、多文件分组改用
 `-InputListPath` 且列表落在 jobs 目录/无 BOM）、音频/视频/图片真实引擎端到端、运行中追加、
 运行中拒绝其它类型、取消当前段（exit 90 / Cancelled）、取消后无 partial 残留、

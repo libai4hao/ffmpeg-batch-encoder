@@ -209,8 +209,10 @@ public static class QueueTui
                 string.Equals(service.Defaults.OutputMode, "external", StringComparison.OrdinalIgnoreCase)
                 && string.IsNullOrWhiteSpace(service.Defaults.OutputRoot);
 
-            // ---------------- 选择面板（模式 / 输出方式） ----------------
+            // ---------------- 选择面板（模式 / 输出方式 / 帮助） ----------------
             var pickerPurpose = "";
+            // 取消整批的二次确认窗口：第一次按只发提示，3 秒内再按才真的取消
+            var cancelBatchArmedUntil = DateTime.MinValue;
 
             void ClosePicker()
             {
@@ -257,6 +259,12 @@ public static class QueueTui
             {
                 var purpose = pickerPurpose;
                 var index = pickerList.SelectedItem ?? -1;
+
+                if (purpose == "help")
+                {
+                    ClosePicker();
+                    return;
+                }
 
                 if (purpose == "mode")
                 {
@@ -414,31 +422,40 @@ public static class QueueTui
 
             win.KeyDown += (_, key) =>
             {
-                // 输入行开着时，过去是一律 return：于是「路径：」框还在屏幕上按 F5 就完全没反应
-                // （用户看到的就是"按 F5 不动"）。改成：功能键照常生效，F5 顺便把已输入的路径提交掉。
+                var isFunction = IsFunctionKey(key);
+                var command = MapFunctionKey(key);
+
+                // 输入行开着：字符留给输入框，功能键照常生效
+                // （V3.25.8 之前这里是一律 return，于是"路径："框一开着按 F5 就完全没反应）
                 if (input.Visible)
                 {
-                    if (!IsFunctionKey(key)) return;
-                    if (key.Equals(Key.F5))
+                    if (!isFunction) return;
+                    if (command == UiCommand.Start)
                     {
-                        SubmitInput();
+                        SubmitInput();        // 先把框里的路径提交掉，再开始
                         StartIfReady();
                         key.Handled = true;
                         return;
                     }
+                    var hadText = !string.IsNullOrWhiteSpace(input.Text?.ToString());
                     HideInput();
+                    if (hadText) PushMessage("已放弃输入行里未提交的内容。");
                 }
-
-                // 选择面板开着时，功能键不许穿透去触发开始/取消
-                if (pickerList.Visible)
+                else if (pickerList.Visible)
                 {
                     if (HandlePickerKey(key))
                     {
                         key.Handled = true;
                         return;
                     }
+                    // 面板开着时字母不穿透：否则按 c 会直接取消当前任务、按 q 直接退出
+                    if (!isFunction)
+                    {
+                        key.Handled = true;
+                        return;
+                    }
                     // F5 = 确认当前这一项再继续；其它功能键先收起面板再照常执行
-                    if (key.Equals(Key.F5))
+                    if (command == UiCommand.Start)
                     {
                         ApplyPicker();
                         StartIfReady();
@@ -447,62 +464,64 @@ public static class QueueTui
                     }
                     ClosePicker();
                 }
-
-                // 先判功能键/回车：中文输入法激活时单字母会被输入法拦截，功能键不会。
-                if (key.Equals(Key.Enter) || key.Equals(Key.F2)) { ShowInput("add"); return; }
-                if (key.Equals(Key.F6)) { OpenModePicker(); return; }
-                if (key.Equals(Key.F10)) { OpenOutputPicker(); return; }
-                if (key.Equals(Key.F5)) { StartIfReady(); return; }
-                if (key.Equals(Key.F7)) { if (service.IsPaused) service.Start(); else service.Pause(); return; }
-                if (key.Equals(Key.F8)) { service.CancelCurrent(); return; }
-                if (key.Equals(Key.F9)) { service.CancelBatch(); return; }
-                if (key.Equals(Key.F3)) { service.RetryFailed(); return; }
-                if (key.Equals(Key.F4)) { service.ClearFinished(); return; }
-                if (key.Equals(Key.F12)) { Application.RequestStop(win); return; }
-
-                var ch = key.AsRune.Value;
-                switch (ch)
+                else if (command == UiCommand.None && !isFunction)
                 {
-                    case 'a':
-                    case 'A':
+                    command = MapLetter((char)key.AsRune.Value);
+                }
+
+                ExecuteCommand(command);
+            };
+
+            void ExecuteCommand(UiCommand command)
+            {
+                switch (command)
+                {
+                    case UiCommand.AddInput:
                         ShowInput("add");
                         break;
-                    case 'm':
-                    case 'M':
+                    case UiCommand.ModePicker:
                         OpenModePicker();
                         break;
-                    case 'o':
-                    case 'O':
+                    case UiCommand.OutputPicker:
                         OpenOutputPicker();
                         break;
-                    case 's':
-                    case 'S':
+                    case UiCommand.Start:
                         StartIfReady();
                         break;
-                    case 'p':
-                    case 'P':
+                    case UiCommand.TogglePause:
                         if (service.IsPaused) service.Start(); else service.Pause();
                         break;
-                    case 'c':
+                    case UiCommand.CancelCurrent:
                         service.CancelCurrent();
                         break;
-                    case 'C':
-                        service.CancelBatch();
+                    case UiCommand.CancelBatch:
+                        // 取消整批会把所有 Pending 标成取消，要求 3 秒内再按一次
+                        if (DateTime.UtcNow < cancelBatchArmedUntil)
+                        {
+                            cancelBatchArmedUntil = DateTime.MinValue;
+                            service.CancelBatch();
+                        }
+                        else
+                        {
+                            cancelBatchArmedUntil = DateTime.UtcNow.AddSeconds(3);
+                            PushMessage("再按一次 F9（或 C）确认取消整批，3 秒内有效。");
+                            Refresh();
+                        }
                         break;
-                    case 'r':
-                    case 'R':
+                    case UiCommand.Retry:
                         service.RetryFailed();
                         break;
-                    case 'x':
-                    case 'X':
+                    case UiCommand.Clear:
                         service.ClearFinished();
                         break;
-                    case 'q':
-                    case 'Q':
+                    case UiCommand.Help:
+                        OpenPicker("help", "按键（Esc 关闭）：", KeyHelpLines, 0);
+                        break;
+                    case UiCommand.Quit:
                         Application.RequestStop(win);
                         break;
                 }
-            };
+            }
 
             var startupPrompted = false;
             Application.AddTimeout(TimeSpan.FromMilliseconds(500), () =>
@@ -539,6 +558,75 @@ public static class QueueTui
 
         return 0;
     }
+
+    /// <summary>F1 帮助面板里的按键表（也是这份 TUI 的按键契约，改键要一起改这里和文档）。</summary>
+    private static readonly string[] KeyHelpLines =
+    {
+        "Enter / F2      添加文件或文件夹（可一次多行；把文件拖进窗口等于粘贴路径）",
+        "F5              开始派发（输入行开着时：先提交框里的路径再开始）",
+        "F7              暂停 / 继续派发（正在编码的那个任务不会被打断）",
+        "F8              取消当前段",
+        "F9              取消整批（要按两次，3 秒内有效）",
+        "F3              重试失败 / 中断 / 取消的段（不复用旧 partial）",
+        "F4              清理已完成项（只影响队列展示，不删媒体）",
+        "F6              选模式：实拍 / 电影 / MMD / 图片 / 音频",
+        "F10             选输出方式：源文件旁 / 指定目录…",
+        "F1              本帮助",
+        "F12             退出（队列快照已落盘，重开即恢复）",
+        "Esc             关闭面板 / 放弃输入行",
+        "字母（英文输入）a 添加  m 模式  o 输出  s 开始  p 暂停  c 取消当前  C 取消整批  r 重试  x 清理  q 退出",
+        "注意：中文输入法会吞掉单字母；面板开着时字母不生效，避免误触取消"
+    };
+
+    /// <summary>一个按键想干的事。抽成枚举是为了能在自检里直接断言映射，不靠人手点。</summary>
+    public enum UiCommand
+    {
+        None,
+        AddInput,
+        ModePicker,
+        OutputPicker,
+        Start,
+        TogglePause,
+        CancelCurrent,
+        CancelBatch,
+        Retry,
+        Clear,
+        Help,
+        Quit
+    }
+
+    /// <summary>功能键/回车的映射。功能键不吃输入法，是日常主路径。</summary>
+    public static UiCommand MapFunctionKey(Key key)
+    {
+        if (key.Equals(Key.Enter) || key.Equals(Key.F2)) return UiCommand.AddInput;
+        if (key.Equals(Key.F1)) return UiCommand.Help;
+        if (key.Equals(Key.F3)) return UiCommand.Retry;
+        if (key.Equals(Key.F4)) return UiCommand.Clear;
+        if (key.Equals(Key.F5)) return UiCommand.Start;
+        if (key.Equals(Key.F6)) return UiCommand.ModePicker;
+        if (key.Equals(Key.F7)) return UiCommand.TogglePause;
+        if (key.Equals(Key.F8)) return UiCommand.CancelCurrent;
+        if (key.Equals(Key.F9)) return UiCommand.CancelBatch;
+        if (key.Equals(Key.F10)) return UiCommand.OutputPicker;
+        if (key.Equals(Key.F12)) return UiCommand.Quit;
+        return UiCommand.None;   // F11 留给终端自己（全屏），不抢
+    }
+
+    /// <summary>字母回退（英文输入下可用；中文输入法会吞掉）。大小写都认，'C' 与 'c' 语义不同。</summary>
+    public static UiCommand MapLetter(char ch) => ch switch
+    {
+        'a' or 'A' => UiCommand.AddInput,
+        'm' or 'M' => UiCommand.ModePicker,
+        'o' or 'O' => UiCommand.OutputPicker,
+        's' or 'S' => UiCommand.Start,
+        'p' or 'P' => UiCommand.TogglePause,
+        'c' => UiCommand.CancelCurrent,
+        'C' => UiCommand.CancelBatch,
+        'r' or 'R' => UiCommand.Retry,
+        'x' or 'X' => UiCommand.Clear,
+        'q' or 'Q' => UiCommand.Quit,
+        _ => UiCommand.None
+    };
 
     /// <summary>F1–F12。输入行开着时只有功能键还要能被窗口接住（字母必须留给输入框）。</summary>
     private static bool IsFunctionKey(Key key) =>
