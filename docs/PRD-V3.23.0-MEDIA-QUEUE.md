@@ -2,10 +2,11 @@
 
 > 文档类型：Product Requirements Document（产品需求文档）
 > 文档编号：PRD-FBE-3.23.0
-> 版本：1.0
+> 版本：1.1
 > 状态：**待评审 / 未实现**
-> 基线校准：2026-12-04 按仓库 V3.22.1 复核更新；第一阶段（引擎层）实现计划见 docs/superpowers/plans/2026-12-04-v3.23.0-phase1-engine-layer.md。
-> 产品基线：V3.22.1（PowerShell 7 + FFmpeg + libvips）
+> 需求修订（2026-12-05）：拖放只是入队入口，不移动/复制/改名源文件；队列采用**单类型锁**，一个批次只处理一种媒体类型，未释放前其它类型直接拒绝，不做跨类型排队。
+> 基线校准：2026-12-05 按仓库 V3.24.0 复核更新；第一阶段（引擎层）已交付，见 docs/superpowers/plans/2026-12-04-v3.23.0-phase1-engine-layer.md。
+> 产品基线：V3.24.0（PowerShell 7 + FFmpeg + libvips）
 > 关联技术方案：`V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`
 > 关联输出规范：`OUTPUT-AND-REVIEW-ARTIFACTS.md`
 
@@ -49,8 +50,8 @@ V3.23.0 目标是增加一个可选的 Windows 桌面队列前端，并保持 CL
 
 | ID | 目标 | 验收方向 |
 |---|---|---|
-| G-01 | 处理运行中可以继续添加视频、图片和独立音频 | 当前任务不受影响，新增项可靠进入 Pending |
-| G-02 | 支持 Explorer 文件/文件夹拖放 | 多选、混合类型、递归扫描均可用 |
+| G-01 | 处理运行中可以继续添加与当前批次同类型的媒体 | 当前任务不受影响，新增项作为 Pending Segment 追加；其它类型直接拒绝 |
+| G-02 | 支持 Explorer 文件/文件夹拖放 | 多选、目录递归可用；混合类型输入按单类型锁拒绝，不拆批 |
 | G-03 | 队列可以暂停派发、继续、取消、重排、重试 | 状态机和事件日志准确，无任务丢失/重复 |
 | G-04 | 视频/图片/音频均可选择输出到源目录 | 输出路径预览正确，源文件字节不变 |
 | G-05 | 支持外部输出目录并保留相对路径结构 | 多源目录不发生文件名冲突 |
@@ -87,7 +88,7 @@ V3.23.0 目标是增加一个可选的 Windows 桌面队列前端，并保持 CL
 |---|---|---|---|
 | Video | `Compress-Video.ps1` | 现有支持的视频容器及 codec 能力边界 | GPU 优先自动路由；保持视频内嵌音轨处理规则 |
 | Image | `Compress-Image.ps1` | 当前 libvips 构建已验证的静态图片格式；动画/多页/不支持格式仍按现有策略跳过 | 复用 photo/graphics profile、格式/alpha/元数据策略和图片 manifest |
-| Audio | 新增 `Compress-Audio.ps1` | FFprobe 能识别且 FFmpeg build 能解码的独立音频格式 | WAV/PCM/AIFF/ALAC 等无损源优先 FLAC；有损转换必须显式选择 |
+| Audio | 复用已交付的 `Compress-Audio.ps1` | FFprobe 能识别且 FFmpeg build 能解码的独立音频格式 | WAV/PCM/AIFF/ALAC 等无损源优先 FLAC；有损转换必须显式选择 |
 
 视频容器内的音轨属于 Video Job，不拆成独立 Audio Job。只包含封面图 attached picture 的音频文件仍应识别为 Audio，不得误判为 Video。
 
@@ -111,18 +112,19 @@ V3.23.0 目标是增加一个可选的 Windows 桌面队列前端，并保持 CL
 1. 启动桌面端，执行环境检测：PowerShell 7、FFmpeg、FFprobe、libvips、AMF 可用性及输出盘空间。
 2. 用户设置视频、图片、音频各自的输出位置策略。
 3. 用户选择报告保存策略和保留期限（默认不自动删除报告）。
-4. 用户拖放文件/文件夹，系统后台探测并给出导入摘要。
-5. 用户确认导入；队列立即显示 Pending 项。
+4. 用户拖放文件/文件夹，系统后台探测并给出导入摘要；首次成功添加确定媒体类型并加锁。
+5. 用户确认导入；队列显示 Pending Segment，其它类型在此时直接拒绝。
 6. 点击“开始队列”，系统按单 Worker 顺序执行。
 
 ### 4.2 正在处理时追加任务
 
-1. 当前 Job 状态为 Running。
-2. 用户继续拖入若干视频、图片或音频文件。
+1. 当前批次状态为 Running，类型锁已绑定（例如视频）。
+2. 用户继续添加文件：只有同类型文件被接受；音频、图片等其它类型直接拒绝并提示"当前批次是视频，请等批次完成或取消整批后切换"。
 3. Import Service 在后台探测，不启动第二个编码器样本任务。
-4. UI 显示新增、重复、不支持、探测失败的数量。
-5. 新任务进入 Pending 队尾，当前 FFmpeg 进程不被重启或打断。
-6. 当前任务完成后，Scheduler 读取最新队列快照并启动下一条 Pending。
+4. UI 显示新增、重复、不支持、探测失败、类型不符被拒绝的数量。
+5. 同类型新任务作为 Pending Segment 追加到当前批次尾部；当前 FFmpeg 进程不被重启或打断。
+6. 当前 Segment 完成后，Scheduler 读取最新队列快照并启动下一个 Pending Segment。
+7. 批次所有 Segment 进入终态后释放类型锁，队列回到 Idle，才能添加另一类型。
 
 ### 4.3 源目录输出
 
@@ -175,11 +177,11 @@ UI 设置区提供三种位置：
 
 同目录下文件名冲突时，默认不自动覆盖、不静默加随机后缀；将该 Job 标记为 `OutputConflict`，UI 给出“改名 / 选其他目录 / 仅在已有输出确属本工具且指纹匹配时复用”的操作。
 
-### 5.3 对当前引擎的改造要求
+### 5.3 对当前引擎的复用要求
 
-- **视频**：V3.17.0 已有 `-OutputMode source`，V3.23 需将其接入 GUI 设置、输出预览和 Queue Job 参数快照。
-- **图片**：当前 `Compress-Image.ps1` 仍要求独立 `OutputPath`，且禁止输出根等于/位于输入目录中；因此“图片源目录输出”是新增需求，必须改为逐文件 `Get-ImageOutputTarget` 支持 `OutputMode=source`，不能声称当前已支持。
-- **音频**：新引擎从首版支持 `source` 与 `external` 两种输出位置。
+- **视频**：已有 `-OutputMode source`，V3.23 需将其接入前端设置、输出预览和 Queue Segment 参数快照。
+- **图片**：`Compress-Image.ps1` 已支持 `-OutputMode source`（`Test-Image-Source-Output.ps1` 覆盖），产物落在源文件旁 `<base>.optimized.<ext>`；V3.23 直接复用，并按 Batch 做目标碰撞预检。
+- **音频**：`Compress-Audio.ps1` 已支持 `source` 与 `external` 两种输出位置，直接复用。
 - 各引擎必须使用同一套输出冲突语义，但保持媒体专属 sidecar 和验证规则，不合并为一个不透明 manifest。
 
 ### 5.4 永不覆盖与递归排除
@@ -274,6 +276,8 @@ Reports/<RunId>/
 
 ### 7.1 状态
 
+本文的 Job 指 Batch 内的 Segment；Batch 创建时绑定唯一 `MediaKind`，Batch 全部 Segment 终态后释放类型锁。
+
 `Discovered → Probing → Ready → Pending → Estimating → Running → Verifying → Publishing → Completed`。
 
 另有 `Paused`、`Cancelled`、`Interrupted`、`Failed`、`SkippedLowGain`、`SkippedExists`、`SkippedUnsupported`、`OutputConflict`、`SourceChanged`。
@@ -282,14 +286,16 @@ Reports/<RunId>/
 
 ### 7.2 调度
 
-- 首发 `MaxActiveJobs=1`，视频、图片、音频共用一个 Queue Worker。
-- 新任务加入队尾；等待任务可上移/下移；Running 项不能重排。
+- 首发 `MaxActiveJobs=1`；Queue Worker 一次只服务一个 Batch，而每个 Batch 只绑定一种媒体类型。
+- 同类型新任务作为 Pending Segment 追加到当前 Batch 尾部；其它类型在导入入口直接拒绝，不建 Batch、不入队。
+- 等待 Segment 可上移/下移；Running 项不能重排。
 - 图片引擎即使支持 `-MaxWorkers`，由 Queue Worker 调用时默认强制为 1；未来经过独立稳定性验证后才考虑启用受限图片并行。
 - 当前任务运行时不再启动新的 GPU 试编码；新入队任务先使用历史基准给 ETA，轮到执行再校准。
+- Batch 全部 Segment 进入终态后释放类型锁；释放前不允许切换媒体类型。
 
 ### 7.3 追加任务导入摘要
 
-每次导入显示：新增数量、重复数量、已完成数量、不支持数量、探测失败数量、文件夹扫描进度。导入与探测必须异步，不冻结主窗口。
+每次导入显示：新增数量、重复数量、已完成数量、不支持数量、探测失败数量、类型不符被拒绝数量、文件夹扫描进度。导入与探测必须异步，不冻结主窗口。
 
 ---
 
@@ -311,6 +317,7 @@ Reports/<RunId>/
 | 设置 | 推荐初始值 |
 |---|---|
 | `MaxActiveJobs` | 1，首发锁定 |
+| `MediaTypeLock` | 单类型锁；Batch 结束前拒绝其它媒体类型 |
 | `RecursiveFolderImport` | 开启 |
 | `WaitForStableSource` | 开启 |
 | `DuplicatePolicy` | Skip |
@@ -328,10 +335,10 @@ Reports/<RunId>/
 
 主窗口分为：
 
-1. 顶部环境状态：GPU/AMF 状态、FFmpeg/FFprobe/libvips 版本、输出磁盘空间、当前队列状态。
-2. 拖放区：视频、图片、音频、文件夹；显示支持类型说明。
-3. 队列控制：添加文件/目录、开始、暂停、继续、停止当前、清理完成。
-4. 队列表：文件名、类型、源位置、目标位置、Profile、编码器/格式、进度、ETA、预计/实际收益、状态。
+1. 顶部环境状态：GPU/AMF 状态、FFmpeg/FFprobe/libvips 版本、输出磁盘空间、当前批次类型与类型锁状态。
+2. 拖放区：只接受与当前批次同类型的文件/文件夹；队列为空时一次只能加入一类，混合输入整次拒绝并列出各类数量。
+3. 队列控制：添加文件/目录、开始、暂停、继续、停止当前、取消整批、清理完成。
+4. 队列表：按 Batch 分组（批次类型、状态），批次内按 Segment/文件显示源位置、目标位置、Profile、编码器/格式、进度、ETA、预计/实际收益、状态。
 5. 当前任务详情：当前阶段、FPS/speed、温度/功耗可用情况、日志摘要。
 6. 报告与历史：RunId、批次汇总、过滤、打开报告、导出 Review Bundle。
 7. 设置：各媒体输出位置、报告保存位置、递归、收益门槛、视频/图片/音频 profile。
@@ -343,6 +350,8 @@ Reports/<RunId>/
 ## 10. 非功能需求
 
 - **安全**：UI 使用 `ProcessStartInfo.ArgumentList`，禁止 `Invoke-Expression` / `cmd /c` 拼接用户路径；源文件只读；目标路径冲突 fail-closed。
+- **不移动源文件**：导入只记录路径与元数据，不 Copy/Move/Rename/Delete；队列数据写 `%LOCALAPPDATA%`，不写源目录。
+- **单类型批次**：Batch 绑定 `MediaKind`；同类型可追加 Segment，其它类型在入口拒绝；批次结束前不切换类型。
 - **稳定**：单实例锁、Windows Job Object 管理子进程树、原子队列快照、partial 清理、崩溃恢复。
 - **兼容**：现有 CLI、`Run-NightBatch.ps1` 和已有 manifest 不因桌面队列而强制迁移；新参数可选。
 - **可观测**：机器协议使用 Progress JSONL / Result JSON / CancelFile，不解析本地化控制台文本作为主要接口。
@@ -356,11 +365,15 @@ Reports/<RunId>/
 
 ### 11.1 动态队列
 
-- [ ] 视频 A 运行中，拖入视频 B、图片 C、音频 D；A 不重启，B/C/D 进入 Pending。
-- [ ] A 完成后 B/C/D 按队列次序执行；新增任务没有丢失/重复。
-- [ ] 队列暂停时可继续追加；Resume 后才派发。
-- [ ] 取消当前任务后，后续 Pending 不丢失；FFmpeg 进程树退出，JobId partial 清理。
+- [ ] 视频 A 运行中，拖入视频 B：A 不重启，B 作为 Pending Segment 追加。
+- [ ] 视频 A 运行中，拖入图片 C、音频 D：直接拒绝，不建批次、不入队、不复制；提示当前类型锁。
+- [ ] 视频批次全部完成后释放类型锁，才能添加图片 C 或音频 D。
+- [ ] 混合输入（视频+图片+音频）在队列为空时整次拒绝，列出各类数量；已锁定时只接受同类型。
+- [ ] 队列暂停时可继续追加同类型；Resume 后才派发。
+- [ ] 取消当前任务后，后续 Pending Segment 不丢失；FFmpeg 进程树退出，JobId partial 清理。
+- [ ] 取消整批后释放类型锁，可切换媒体类型。
 - [ ] 应用在 Running 期间强退，重启后任务为 Interrupted，不能误标 Completed。
+- [ ] 导入前后源文件 `Length/LastWriteTimeUtc/SHA-256` 不变；队列快照不写入源目录。
 
 ### 11.2 源目录与外部目录输出
 
@@ -377,7 +390,7 @@ Reports/<RunId>/
 
 - [ ] Central / SourceRoot / Custom 报告位置都能生成完整 RunId 报告。
 - [ ] 每个终态任务在 CSV 和 JSONL 中有唯一 JobId、源/输出路径、参数快照、时间、字节、收益和验证字段。
-- [ ] Run Summary 同时汇总 Video/Image/Audio，按媒体类型分组不混淆单位和质量口径。
+- [ ] Run Summary 按当前 Batch 的媒体类型汇总；跨类型对比走历史报告，不混用单位和质量口径。
 - [ ] Review Bundle 可解压并独立读取；包含环境、参数、报告，不含媒体数据。
 - [ ] 路径脱敏选项生效；报告默认不自动清理。
 - [ ] 改变会影响输出像素/字节的参数后，策略签名变化；只改报告路径/日志保留不导致重压。
@@ -397,13 +410,13 @@ Reports/<RunId>/
 |---|---|---|---:|
 | M0 PRD/接口冻结 | 输出路径、队列状态、报告 schema、音频策略 | PRD + 技术设计 + JSON 契约 | 1–1.5 人日 |
 | M1 Queue.Core | 状态机、单 Worker、去重/重排、JSON 持久化 | 可单测队列核心 | 2–3 人日 |
-| M2 引擎机器接口 | Video/Image/Audio 的 Progress/Result/Cancel 接口 | 三类引擎适配器 | 2–4 人日 |
-| M3 输出路径统一 | Image SourceDirectory、Video GUI 参数映射、Audio 输出策略、碰撞预检 | 输出策略与源文件保护 | 2–3 人日 |
+| M2 引擎机器接口 | Video/Image/Audio 的 Progress/Result/Cancel 接口（已交付）；桌面侧适配器 | 引擎契约 + 适配器 | 0.5–1 人日 |
+| M3 输出路径统一 | Image SourceDirectory（已交付）、Video GUI 参数映射、Audio 输出策略、碰撞预检 | 输出策略与源文件保护 | 1–1.5 人日 |
 | M4 报告/复盘 | RunId 报告、Review Bundle、检索和路径脱敏 | CSV/JSONL/JSON/Markdown/ZIP | 1.5–2.5 人日 |
-| M5 WPF UI | 拖放、队列表、设置、历史报告、交互控制 | 桌面前端 | 2–3 人日 |
+| M5 前端 UI | 拖放/路径输入、队列表、设置、历史报告、交互控制；WPF 或 TUI | 桌面前端 | WPF 2–3；TUI 1–1.5 |
 | M6 恢复/验收/打包 | 崩溃恢复、真实素材回归、发布包 | Windows x64 发布版 | 2–3 人日 |
 
-总计初步估算 **11.5–19 人日**。相较此前仅 Video+Audio 队列方案增加了图片引擎适配、图片源目录输出和跨媒体复盘报告。工作量为开发估算，不是承诺工期；质量取决于真实 Windows/AMF/libvips 回归。
+按 V3.24.0 基线重估：**核心队列 MVP（入队/追加/取消/恢复）TUI 4–6 人日、WPF 7–9 人日；含报告/Review Bundle/完整验收 TUI 8–12 人日、WPF 9–14 人日**。引擎接口、图片源目录输出、独立音频引擎已完成，不再重复计入。工作量为开发估算，不是承诺工期；质量取决于真实 Windows/AMF/libvips 回归。
 
 ---
 
@@ -426,7 +439,9 @@ Reports/<RunId>/
 
 | 决策 | 结论 | 原因 |
 |---|---|---|
-| 桌面技术 | .NET 10 WPF + Queue.Core | 原生 Windows 拖放、后台进程和队列线程模型较直接 |
+| 桌面技术 | .NET 10 WPF + Queue.Core；TUI 为轻量备选，共用 Queue.Core | 原生 Windows 拖放、后台进程和队列线程模型较直接；拖放非必须时 TUI 成本更低 |
+| 媒体类型边界 | 单类型锁，一个 Batch 只处理一种类型；其它类型直接拒绝 | 避免混排导致参数/输出/进度口径混乱，行为可预期 |
+| 拖放语义 | 只是入队入口，不移动/复制/改名源文件 | 源文件安全，队列只存引用 |
 | 媒体输出与报告分离 | 必须 | 源目录可放媒体，但不应被迫散落大量日志 |
 | 源目录输出 | Video/Image/Audio 分类型可选 | 便于边处理边复核，并保留原件 |
 | Image 是否进入队列 | 纳入首发 | 项目已存在 `Compress-Image.ps1`，不应在桌面队列中人为缺席 |
