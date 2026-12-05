@@ -111,7 +111,7 @@ public static class QueueTui
                 var lockText = locked == MediaKind.None ? "锁：无（Idle）" : $"锁：{MediaKinds.KindLabel(locked)}";
                 var stateText = batch is null
                     ? "队列为空"
-                    : $"{MediaKinds.KindLabel(batch.MediaKind)}批次 {StateLabel(batch.State, paused)}";
+                    : $"{batch.KindSummary()}批次 {StateLabel(batch.State, paused)}";
                 var defaults = service.Defaults;
                 var modeLabel = Modes.Find(defaults.Mode)?.Label ?? "未设置";
                 var outputLabel = Program.OutputModeText(defaults);
@@ -152,7 +152,7 @@ public static class QueueTui
                         ? "源文件旁"
                         : (string.IsNullOrWhiteSpace(s.OutputRoot) ? "(未设置输出根)" : s.OutputRoot);
                     batchInfo.Text =
-                        $"批次：{MediaKinds.KindLabel(batch.MediaKind)} / {ProfileText(batch)} / 输出 {output} / 已追加 {batch.AppendedCount}\n" +
+                        $"批次：{batch.KindSummary()} / {ProfileText(batch)} / 输出 {output} / 已追加 {batch.AppendedCount}\n" +
                         BuildSummaryLine(batch.Summarize(now));
                     visibleLines = lines.ToArray();
                 }
@@ -839,6 +839,7 @@ public static class QueueTui
         MediaKind.Video => batch.Settings.VideoProfile,
         MediaKind.Image => $"{batch.Settings.ImageProfile}/{batch.Settings.ImageTargetFormat}",
         MediaKind.Audio => batch.Settings.AudioPreset,
+        MediaKind.Mixed => $"视频 {batch.Settings.VideoProfile} · 图片 {batch.Settings.ImageProfile} · 音频 {batch.Settings.AudioPreset}",
         _ => "-"
     };
 

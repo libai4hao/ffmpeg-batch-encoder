@@ -100,7 +100,7 @@ public static class Program
     /// <summary>
     /// 命令行解析（单独抽出来是为了自检能直接跑：不用起进程、不用建队列）。
     /// 设计目标是"三步就够"：
-    ///   1. 干什么      —— 第一个词直接是模式名（video / movie / mmd / image / audio 及其别名）
+    ///   1. 干什么      —— 第一个词直接是模式名（video / movie / mmd / image / audio / mixed 及其别名）
     ///   2. 输出在哪    —— --out 目录，或 --here（产物写在源文件旁）
     ///   3. 入队        —— fbe-queue movie "D:\in" --out "D:\Encoded"
     /// 第一个词是已存在的文件/目录时当路径处理，不会被误判成模式。
@@ -572,7 +572,7 @@ public static class Program
         }
         else
         {
-            Console.WriteLine($"当前批次：{MediaKinds.KindLabel(batch.MediaKind)} / {batch.State} / 段数 {batch.Segments.Count}");
+            Console.WriteLine($"当前批次：{batch.KindSummary()} / {batch.State} / 段数 {batch.Segments.Count}");
             Console.WriteLine($"  完成 {batch.CountOf(SegmentState.Completed)} · 失败 {batch.CountOf(SegmentState.Failed)} · " +
                               $"取消 {batch.CountOf(SegmentState.Cancelled)} · 中断 {batch.CountOf(SegmentState.Interrupted)} · " +
                               $"等待 {batch.CountOf(SegmentState.Pending)} · 运行 {batch.CountOf(SegmentState.Running)}");

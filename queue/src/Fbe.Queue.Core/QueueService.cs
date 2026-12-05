@@ -308,8 +308,9 @@ public sealed class QueueService : IDisposable
 
         // 模式（预设）先筛一遍：选了"视频"模式又拖进图片时，按项拒绝并点名，
         // 而不是让后面的 R3 混合整次拒绝把视频也一起打回去。
+        // 混合模式（V3.26.0）不筛：它存在的意义就是三类一起装。
         var mode = Modes.Find(settings?.Mode ?? _snapshot.Defaults.Mode);
-        if (mode is not null && mode.Kind != MediaKind.None)
+        if (mode is not null && mode.Kind is not (MediaKind.None or MediaKind.Mixed))
         {
             foreach (var candidate in scan.Candidates.Where(c => c.Kind != mode.Kind).ToList())
             {
@@ -339,7 +340,12 @@ public sealed class QueueService : IDisposable
 
         if (locked == MediaKind.None)
         {
-            if (kinds.Count > 1)
+            // 混合模式（V3.26.0）：显式选了 mixed 才允许一次装多类。
+            // 没选模式却混着拖进来时仍按 R3 整次拒绝——那是"用户没想清楚"，不是"用户要混合"。
+            var mixedRequested = mode?.Kind == MediaKind.Mixed;
+            var batchKind = kinds.Count > 1 ? MediaKind.Mixed : kinds[0];
+
+            if (kinds.Count > 1 && !mixedRequested)
             {
                 // R3：队列为空时混合输入整次拒绝，避免"悄悄只选一类"
                 foreach (var candidate in scan.Candidates)
@@ -360,15 +366,15 @@ public sealed class QueueService : IDisposable
                     Import = scan,
                     WholeRejected = true,
                     Message = "一次只能加入一类，请分别添加视频、图片或音频。\n" +
+                              "想把它们放进同一批：按 F6 选「混合 · 视频+图片+音频」模式（命令行 `--mode mixed`）再添加。\n" +
                               $"本次已拒绝：{rejectedKinds}。"
                 };
             }
 
-            var kind = kinds[0];
             ArchiveIfFinishedLocked();
             var batch = new Batch
             {
-                MediaKind = kind,
+                MediaKind = batchKind,
                 State = BatchState.Idle,
                 Settings = settings?.Clone() ?? Defaults.Clone()
             };
@@ -381,20 +387,23 @@ public sealed class QueueService : IDisposable
             _released = false;      // 新批次默认不放行，等 F5（Start）确认模式与输出方式后再跑
             AddSegmentsLocked(batch, scan.Candidates);
 
+            var described = scan.DescribeKinds();
             return new AddOutcome
             {
                 Import = scan,
                 BatchCreated = true,
                 AcceptedCount = scan.Candidates.Count,
-                Message = $"已新建{MediaKinds.KindLabel(kind)}批次：{scan.DescribeKinds()}。" + RejectTail(scan)
+                Message = batchKind == MediaKind.Mixed
+                    ? $"已新建混合批次：{described}，派发时各走各的引擎。" + RejectTail(scan)
+                    : $"已新建{MediaKinds.KindLabel(batchKind)}批次：{described}。" + RejectTail(scan)
             };
         }
 
-        // 已锁定：只接受同类型，其它类型逐项拒绝并汇总
+        // 已锁定：混合批次什么类型都收；单类型批次只收同类型，其它逐项拒绝并汇总
         var accepted = new List<ImportCandidate>();
         foreach (var candidate in scan.Candidates)
         {
-            if (candidate.Kind == locked)
+            if (locked == MediaKind.Mixed || candidate.Kind == locked)
             {
                 accepted.Add(candidate);
             }
@@ -451,10 +460,24 @@ public sealed class QueueService : IDisposable
             Import = scan,
             Appended = true,
             AcceptedCount = accepted.Count,
-            Message = $"已追加 {accepted.Count} 个{MediaKinds.KindLabel(locked)}到当前批次尾部（当前任务不受影响）。" +
+            Message = $"已追加 {accepted.Count} 个{DescribeAcceptedKinds(accepted)}到当前批次尾部（当前任务不受影响）。" +
                       rootNote +
                       (rejectedSummary.Length > 0 || scan.Rejected.Count > 0 ? $"\n本次已拒绝：{rejectedSummary}。" : string.Empty)
         };
+    }
+
+    /// <summary>追加结果里"追加了什么类型"的一句话：混合批次里一次可能同时追加两类。</summary>
+    private static string DescribeAcceptedKinds(List<ImportCandidate> accepted)
+    {
+        var parts = new List<string>();
+        foreach (var kind in new[] { MediaKind.Video, MediaKind.Image, MediaKind.Audio })
+        {
+            var n = accepted.Count(c => c.Kind == kind);
+            if (n > 0) parts.Add($"{MediaKinds.KindLabel(kind)} {n}");
+        }
+        return parts.Count <= 1
+            ? MediaKinds.KindLabel(accepted.FirstOrDefault()?.Kind ?? MediaKind.None)
+            : $"文件（{string.Join("、", parts)}）";
     }
 
     /// <summary>
@@ -505,17 +528,29 @@ public sealed class QueueService : IDisposable
 
     private void AddSegmentsLocked(Batch batch, List<ImportCandidate> candidates)
     {
-        if (batch.MediaKind == MediaKind.Image)
+        // 按类型分组建段（V3.26.0）：混合批次里一次添加可能同时有视频、图片、音频。
+        // 图片：引擎 -InputPath 是 string[]，本次添加的全部图片放进一个 Segment；
+        // 视频/音频：每文件一个 Segment（引擎只接受单文件或单目录，避免重复扫描）。
+        foreach (var group in candidates.GroupBy(c => c.Kind))
         {
-            // 图片引擎 -InputPath 是 string[]：本次添加的全部图片放进一个 Segment
-            batch.Segments.Add(new Segment { Inputs = candidates.Select(c => c.Path).ToList() });
-            return;
-        }
+            if (group.Key == MediaKind.Image)
+            {
+                batch.Segments.Add(new Segment
+                {
+                    Kind = MediaKind.Image,
+                    Inputs = group.Select(c => c.Path).ToList()
+                });
+                continue;
+            }
 
-        // 视频/音频：每文件一个 Segment（引擎只接受单文件或单目录，避免重复扫描）
-        foreach (var candidate in candidates)
-        {
-            batch.Segments.Add(new Segment { Inputs = new List<string> { candidate.Path } });
+            foreach (var candidate in group)
+            {
+                batch.Segments.Add(new Segment
+                {
+                    Kind = group.Key,
+                    Inputs = new List<string> { candidate.Path }
+                });
+            }
         }
     }
 
@@ -906,6 +941,22 @@ public sealed class QueueService : IDisposable
 
     // ---------------- 调度 ----------------
 
+    /// <summary>
+    /// 本次派发要合成一组的段（V3.26.0）。混合批次里不同类型的段绝不能塞进同一个引擎调用：
+    /// 一次 -InputListPath 只对应一个引擎脚本。所以只取与队首同类型的段；
+    /// 图片本来就"一个段带多个文件"，永远单独一组。
+    /// </summary>
+    internal static List<Segment> PickGroup(Batch batch, IReadOnlyList<Segment> pending, int chunkSize)
+    {
+        var first = pending[0];
+        var kind = batch.KindOf(first);
+        if (kind == MediaKind.Image) return new List<Segment> { first };
+
+        var same = pending.Where(s => batch.KindOf(s) == kind).ToList();
+        var take = chunkSize > 1 ? Math.Min(chunkSize, same.Count) : 1;
+        return same.Take(take).ToList();
+    }
+
     private async Task WorkerLoopAsync()
     {
         while (!_cts.IsCancellationRequested)
@@ -922,14 +973,8 @@ public sealed class QueueService : IDisposable
                     if (pending.Count > 0)
                     {
                         // R5：一次一个分组。ChunkSize=1 时就是 V3.24 的"每文件一个进程"；
-                        // >1 时把连续的 Pending 段合成一次 -InputListPath 调用，省掉每文件的 pwsh+ffmpeg 启动开销。
-                        var take = 1;
-                        if (current.MediaKind != MediaKind.Image && current.Settings.ChunkSize > 1)
-                        {
-                            take = Math.Min(current.Settings.ChunkSize, pending.Count);
-                        }
-
-                        var picked = pending.Take(take).ToList();
+                        // >1 时把同类型连续的 Pending 段合成一次 -InputListPath 调用，省掉每文件的启动开销。
+                        var picked = PickGroup(current, pending, current.Settings.ChunkSize);
                         var jobId = Guid.NewGuid().ToString("N");
                         var progressPath = Path.Combine(_store.JobsDir, jobId + ".progress.jsonl");
                         var resultPath = Path.Combine(_store.JobsDir, jobId + ".result.json");

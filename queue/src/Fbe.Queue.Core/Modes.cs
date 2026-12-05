@@ -43,6 +43,16 @@ public sealed class ModePreset
                 settings.AudioPreset = AudioPreset;
                 settings.AudioMinGainPercent = AudioMinGainPercent;
                 break;
+            case MediaKind.Mixed:
+                // 混合模式（V3.26.0）：三类参数各写一份默认值，引擎按段的类型取自己那几项。
+                // 少写一项就会出现"图片段跑的是上一个视频模式的残留 profile"这类跨类型串味。
+                settings.VideoProfile = VideoProfile;
+                settings.VideoMinGainPercent = VideoMinGainPercent;
+                settings.ImageProfile = ImageProfile;
+                settings.ImageTargetFormat = ImageTargetFormat;
+                settings.AudioPreset = AudioPreset;
+                settings.AudioMinGainPercent = AudioMinGainPercent;
+                break;
         }
     }
 
@@ -64,6 +74,7 @@ public sealed class ModePreset
         MediaKind.Video => $"视频 · {VideoProfile} · 收益门槛 {VideoMinGainPercent}%",
         MediaKind.Image => $"图片 · {ImageProfile}/{ImageTargetFormat}",
         MediaKind.Audio => $"音频 · {AudioPreset} · 收益门槛 {AudioMinGainPercent}%",
+        MediaKind.Mixed => $"视频 {VideoProfile} · 图片 {ImageProfile} · 音频 {AudioPreset}（一批可混装）",
         _ => Label
     };
 
@@ -109,6 +120,16 @@ public static class Modes
         {
             Id = "audio", Label = "音频 · 归档", Kind = MediaKind.Audio,
             Aliases = new[] { "archive", "音频" },
+            AudioPreset = "archive", AudioMinGainPercent = 2
+        },
+        new()
+        {
+            // 混合模式（V3.26.0）：一个批次同时装视频 / 图片 / 音频，派发时按段的类型各走各的引擎。
+            // 类型不再由"批次"决定，所以 Kind 用 Mixed 这个哨兵，锁与追加判定都按它走。
+            Id = "mixed", Label = "混合 · 视频+图片+音频", Kind = MediaKind.Mixed,
+            Aliases = new[] { "mix", "混合" },
+            VideoProfile = "live", VideoMinGainPercent = 5,
+            ImageProfile = "photo", ImageTargetFormat = "Source",
             AudioPreset = "archive", AudioMinGainPercent = 2
         }
     };

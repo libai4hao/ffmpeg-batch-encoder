@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -127,12 +127,22 @@ public sealed class EngineRunner
         _ => throw new InvalidOperationException("未知的媒体类型")
     };
 
+    /// <summary>这一组段的媒体类型；老快照的段没有 Kind 时退回批次类型。</summary>
+    internal static MediaKind KindOfGroup(Batch batch, RunGroup group)
+    {
+        if (group.Segments.Count == 0) return batch.MediaKind;
+        return batch.KindOf(group.Segments[0]);
+    }
+
     public List<string> BuildArguments(Batch batch, RunGroup group, string jobId, string progressPath, string resultPath, string cancelPath)
     {
         var settings = batch.Settings;
+        // 引擎按"这一组的类型"选（V3.26.0）：混合批次里组内段全是同一类型，
+        // 图片段走 Compress-Image、音频段走 Compress-Audio，互不串味。
+        var kind = KindOfGroup(batch, group);
         var args = new List<string>
         {
-            "-NoProfile", "-NonInteractive", "-File", ScriptFor(batch.MediaKind)
+            "-NoProfile", "-NonInteractive", "-File", ScriptFor(kind)
         };
 
         var inputs = group.Segments.SelectMany(s => s.Inputs).ToList();
@@ -157,7 +167,7 @@ public sealed class EngineRunner
         {
             if (inputs.Count != 1)
             {
-                throw new InvalidOperationException($"{MediaKinds.KindLabel(batch.MediaKind)} 分组里没有输入文件。");
+                throw new InvalidOperationException($"{MediaKinds.KindLabel(kind)} 分组里没有输入文件。");
             }
             args.Add("-InputPath");
             args.Add(inputs[0]);
@@ -189,7 +199,7 @@ public sealed class EngineRunner
             }
         }
 
-        switch (batch.MediaKind)
+        switch (kind)
         {
             case MediaKind.Video:
                 args.Add("-Profile");
@@ -423,7 +433,7 @@ public sealed class EngineRunner
             LogLine(logPath, "[queue] 警告：AssignProcessToJobObject 失败，进程树保护降级（取消回退将用 process.Kill）。");
         }
 
-        LogLine(logPath, $"[queue] 启动 {batch.MediaKind} job={jobId}");
+        LogLine(logPath, $"[queue] 启动 {batch.KindOf(group.Segments[0])} job={jobId}");
         LogLine(logPath, "[queue] 参数：" + string.Join(" ", args.Select(Quote)));
 
         var outTask = DrainAsync(process.StandardOutput, logPath);

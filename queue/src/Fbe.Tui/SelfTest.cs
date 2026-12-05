@@ -74,10 +74,12 @@ public static class SelfTest
             CoreChunkChecks(state, repoRoot, logs, work, videoDir);
             CoreMirrorRootChecks(state, repoRoot, logs, work);
             CoreModeChecks(state, repoRoot, logs, videoDir, mixedDir);
+            CoreMixedBatchChecks(state, repoRoot, logs, videoDir, mixedDir);
 
             if (withEngines)
             {
                 EngineChecks(state, repoRoot, logs, work, inputs, before);
+                EngineMixedChecks(state, repoRoot, logs, work);
             }
 
             var after = SnapshotHashes(inputs);
@@ -148,10 +150,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 80;
+    public const int CoreCheckCount = 88;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 100;
+    public const int EngineCheckCount = 109;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -273,10 +275,11 @@ public static class SelfTest
             $"video={videoSettings.Mode}/{videoSettings.VideoProfile}/{videoSettings.VideoMinGainPercent}% " +
             $"image={imageSettings.Mode}/{imageSettings.ImageProfile}/{imageSettings.ImageTargetFormat}");
 
-        Add("模式", "循环顺序与大小写容错",
+        Add("模式", "循环顺序与大小写容错（video → image → audio → mixed（回绕））",
             Modes.Next(null).Id == "video" && Modes.Next("video-mmd").Id == "image"
-            && Modes.Next("audio").Id == "video" && Modes.Find("VIDEO-MOVIE")?.VideoProfile == "movie",
-            $"{Modes.Next(null).Id} → {Modes.Next("video-mmd").Id} → {Modes.Next("audio").Id}（回绕）");
+            && Modes.Next("image").Id == "audio" && Modes.Next("audio").Id == "mixed"
+            && Modes.Next("mixed").Id == "video" && Modes.Find("VIDEO-MOVIE")?.VideoProfile == "movie",
+            $"{Modes.Next(null).Id} → {Modes.Next("video-mmd").Id} → {Modes.Next("image").Id} → {Modes.Next("audio").Id} → {Modes.Next("mixed").Id}（回绕）");
 
         Add("模式", "短名/别名解析（movie、电影、photo、archive）",
             Modes.Find("movie")?.Id == "video-movie" && Modes.Find("电影")?.Id == "video-movie"
@@ -409,6 +412,93 @@ public static class SelfTest
             && cliSwitch.Defaults.OutputRoot.EndsWith("cli-switch-out", StringComparison.OrdinalIgnoreCase)
             && cliSwitch.Defaults.Mode == "audio",
             $"换模式后 cleared={clearedByMode} → 带 --out 后 {cliSwitch.Defaults.OutputMode}/{cliSwitch.Defaults.OutputRoot}");
+    }
+
+    /// <summary>
+    /// 混合模式（V3.26.0）：一批同时装视频/图片/音频。重点是三件事——
+    /// 预设三类参数都写全、段自带类型且锁记「混合」、派发分组与选引擎绝不跨类型。
+    /// </summary>
+    private static void CoreMixedBatchChecks(string state, string repoRoot, string logs, string videoDir, string mixedDir)
+    {
+        var preset = Modes.Find("mixed")!;
+        var settings = new BatchSettings();
+        preset.Apply(settings);
+        Add("混合模式", "预设一次写全三类参数（视频/图片/音频）",
+            preset.Kind == MediaKind.Mixed && settings.Mode == "mixed"
+            && settings.VideoProfile == "live" && settings.VideoMinGainPercent == 5
+            && settings.ImageProfile == "photo" && settings.ImageTargetFormat == "Source"
+            && settings.AudioPreset == "archive" && settings.AudioMinGainPercent == 2,
+            $"mode={settings.Mode} v={settings.VideoProfile} i={settings.ImageProfile} a={settings.AudioPreset}");
+
+        // mixed 目录：m1.mp4 + m2.jpg + m3.wav
+        var mixedState = Path.Combine(state, "mixed-batch");
+        var mixedStore = new QueueStore(mixedState);
+        using var service = new QueueService(mixedStore, repoRoot, logs);
+        service.UpdateDefaults(d =>
+        {
+            preset.Apply(d);
+            OutputSettings.UseExternal(d, Path.Combine(state, "mixed-out"));
+        });
+
+        var created = service.Add(new[] { mixedDir });
+        var batch = service.CurrentBatch;
+        Add("混合模式", "一个批次同时装下视频/图片/音频，锁记为「混合」",
+            created.BatchCreated && created.AcceptedCount == 3 && batch is not null
+            && batch.MediaKind == MediaKind.Mixed && service.LockedMediaKind == MediaKind.Mixed
+            && batch.Segments.Count == 3
+            && batch.KindsUsed().SequenceEqual(new[] { MediaKind.Video, MediaKind.Image, MediaKind.Audio })
+            && batch.Segments.All(s => s.Kind != MediaKind.None),
+            $"接受 {created.AcceptedCount} / 段 {batch?.Segments.Count} / 锁 {service.LockedMediaKind} / " +
+            $"类型 {string.Join(",", batch?.KindsUsed() ?? new List<MediaKind>())}");
+
+        Add("混合模式", "批次行读作「混合（视频 1 / 图片 1 / 音频 1）」",
+            batch is not null && batch.KindSummary().Contains("混合", StringComparison.Ordinal)
+            && batch.KindSummary().Contains("视频 1", StringComparison.Ordinal)
+            && batch.KindSummary().Contains("音频 1", StringComparison.Ordinal),
+            batch?.KindSummary() ?? "");
+
+        // 追加：混合批次里什么类型都收，锁不因追加而改变
+        var appended = service.Add(new[] { Path.Combine(videoDir, "v1.mp4") });
+        Add("混合模式", "混合批次里追加任意类型都收（不再按单类型拒绝）",
+            appended.AcceptedCount == 1 && service.CurrentBatch?.Segments.Count == 4
+            && service.LockedMediaKind == MediaKind.Mixed,
+            $"接受 {appended.AcceptedCount} / 段 {service.CurrentBatch?.Segments.Count} / 锁 {service.LockedMediaKind}");
+
+        // 派发分组：-ChunkSize 再大也不能把不同类型塞进同一个引擎调用
+        var mixedBatch = service.CurrentBatch!;
+        var pending = mixedBatch.Segments.Where(s => s.State == SegmentState.Pending).ToList();
+        var group = QueueService.PickGroup(mixedBatch, pending, 4);
+        Add("混合模式", "派发分组只取同类型段（ChunkSize=4 也不会跨类型合并）",
+            group.Count == 2 && group.All(s => mixedBatch.KindOf(s) == MediaKind.Video),
+            $"{group.Count} 段，类型 {string.Join(",", group.Select(s => mixedBatch.KindOf(s)))}");
+
+        var imageSegment = mixedBatch.Segments.First(s => mixedBatch.KindOf(s) == MediaKind.Image);
+        var imageGroup = QueueService.PickGroup(mixedBatch, new[] { imageSegment }, 4);
+        Add("混合模式", "图片段永远单独成组（本来就是一个段带多个文件）",
+            imageGroup.Count == 1 && ReferenceEquals(imageGroup[0], imageSegment),
+            $"{imageGroup.Count} 段");
+
+        // 同一个混合批次里，两个段各自选到自己的引擎脚本
+        var runner = new EngineRunner(mixedStore, repoRoot, logs);
+        var imageArgs = runner.BuildArguments(mixedBatch,
+            new RunGroup { Segments = new[] { imageSegment } }, "mixed-img", "p.json", "r.json", "c.flag");
+        var audioSegment = mixedBatch.Segments.First(s => mixedBatch.KindOf(s) == MediaKind.Audio);
+        var audioArgs = runner.BuildArguments(mixedBatch,
+            new RunGroup { Segments = new[] { audioSegment } }, "mixed-audio", "p.json", "r.json", "c.flag");
+        Add("混合模式", "同一批里图片段走 Compress-Image、音频段走 Compress-Audio",
+            imageArgs[3].EndsWith("Compress-Image.ps1", StringComparison.OrdinalIgnoreCase)
+            && imageArgs.Contains("-MaxWorkers")
+            && audioArgs[3].EndsWith("Compress-Audio.ps1", StringComparison.OrdinalIgnoreCase)
+            && audioArgs.Contains("-Preset"),
+            $"image→{Path.GetFileName(imageArgs[3])} audio→{Path.GetFileName(audioArgs[3])}");
+
+        // 快照往返：段类型与「混合」锁都要留得住（否则重启后按批次类型派发就全错）
+        var reloaded = new QueueStore(mixedState).Load();
+        Add("混合模式", "快照往返保留每段类型与「混合」锁",
+            reloaded.CurrentBatch?.MediaKind == MediaKind.Mixed
+            && reloaded.LockedMediaKind == MediaKind.Mixed
+            && reloaded.CurrentBatch.KindsUsed().Count == 3,
+            $"锁={reloaded.LockedMediaKind} 类型数={reloaded.CurrentBatch?.KindsUsed().Count}");
     }
 
     private static void CoreReconcileChecks(string state, string repoRoot, string logs, string videoDir)
@@ -1517,6 +1607,61 @@ public static class SelfTest
             Add("引擎 E8", "TUI 服务产出文件落地", tuiOutputs.Length >= 1,
                 tuiOutputs.Length == 0 ? "输出目录为空" : string.Join(", ", tuiOutputs.Select(Path.GetFileName)));
         }
+    }
+
+    /// <summary>
+    /// 混合批次端到端（V3.26.0，只在 --engines 下跑）：真起三个引擎，确认"一批三类"
+    /// 不是只在模型里成立——视频/图片/音频各自派发、各自产出、各自回填结果。
+    /// </summary>
+    private static void EngineMixedChecks(string state, string repoRoot, string logs, string work)
+    {
+        var media = Path.Combine(work, "in-mixed-real");
+        Directory.CreateDirectory(media);
+        RunFfmpeg($"-y -hide_banner -loglevel error -f lavfi -i testsrc=duration=2:size=160x120:rate=10 " +
+                  $"-f lavfi -i sine=frequency=440:duration=2 -c:v libx264 -preset ultrafast -pix_fmt yuv420p " +
+                  $"-c:a aac -shortest \"{Path.Combine(media, "mv.mp4")}\"");
+        // 图片样本要用"压得动"的图：testsrc 那种纯色块重压后反而更大，会被 SKIPPED_NOT_SMALLER 跳过。
+        RunFfmpeg($"-y -hide_banner -loglevel error -f lavfi -i \"nullsrc=s=800x600,geq=random(1)*255:128:128\" " +
+                  $"-frames:v 1 -q:v 1 \"{Path.Combine(media, "mi.jpg")}\"");
+        RunFfmpeg($"-y -hide_banner -loglevel error -f lavfi -i sine=frequency=660:duration=2:sample_rate=44100 \"{Path.Combine(media, "ma.wav")}\"");
+
+        var outRoot = Path.Combine(work, "out-mixed");
+        var store = new QueueStore(Path.Combine(state, "mixed-real"));
+        using var service = new QueueService(store, repoRoot, logs);
+        var settings = new BatchSettings
+        {
+            OutputMode = "external",
+            OutputRoot = outRoot,
+            VideoMinGainPercent = 0,
+            AudioMinGainPercent = 0
+        };
+        Modes.Find("mixed")!.Apply(settings);
+
+        var add = service.Add(new[] { media }, settings);
+        service.StartWorker();
+        service.Start();
+        WaitForIdle(service, TimeSpan.FromMinutes(4));
+
+        var segments = service.CurrentBatch?.Segments ?? new List<Segment>();
+        var completed = segments.Count(s => s.State == SegmentState.Completed);
+        var outputs = segments.Select(s => s.OutputPath ?? "").ToList();
+        // 图片引擎在列表模式下不回填逐文件 output（顶层 output 为空），产物只能按命名规则去盘上找：
+        // external 模式保持原文件名镜像到输出根。
+        var imageOutput = Path.Combine(outRoot, "mi.jpg");
+        var imageSource = new FileInfo(Path.Combine(media, "mi.jpg"));
+        var imageDone = File.Exists(imageOutput)
+                        && new FileInfo(imageOutput).Length > 0
+                        && new FileInfo(imageOutput).Length != imageSource.Length;
+        var summary = service.CurrentBatch?.Summarize(DateTime.UtcNow) ?? default;
+        Add("混合模式 E2", "混合批次一次跑完视频/图片/音频并各自落盘",
+            add.BatchCreated && add.AcceptedCount == 3 && segments.Count == 3 && completed == 3
+            && summary.Ok == 3 && summary.Skipped == 0
+            && outputs.Any(p => p.EndsWith(".hevc.mp4", StringComparison.OrdinalIgnoreCase) && File.Exists(p))
+            && outputs.Any(p => p.EndsWith(".archive.flac", StringComparison.OrdinalIgnoreCase) && File.Exists(p))
+            && imageDone,
+            $"接受 {add.AcceptedCount} / 完成 {completed} / ok={summary.Ok} skip={summary.Skipped} / " +
+            string.Join(" | ", segments.Select(s => $"{s.Kind}:{s.State}:{Path.GetFileName(s.OutputPath ?? "")}")) +
+            $" | image={imageDone}");
     }
 
     private static void WaitForIdle(QueueService service, TimeSpan timeout)

@@ -63,6 +63,7 @@ public static class MediaKinds
         MediaKind.Video => "视频",
         MediaKind.Image => "图片",
         MediaKind.Audio => "音频",
+        MediaKind.Mixed => "混合",
         _ => "未知"
     };
 

@@ -2,14 +2,20 @@ using System.Text.Json.Serialization;
 
 namespace Fbe.Queue.Core;
 
-/// <summary>媒体类型。队列同一时刻只允许一种类型处于活动批次（单类型锁）。</summary>
+/// <summary>
+/// 媒体类型。队列同一时刻只允许一个批次处于活动状态（类型锁）；
+/// 混合模式（V3.26.0）下批次的类型记为 <see cref="Mixed"/>，锁也按"混合"记，
+/// 于是同批可以同时装视频、图片、音频，逐段按自己的类型派发给对应引擎。
+/// </summary>
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum MediaKind
 {
     None,
     Video,
     Image,
-    Audio
+    Audio,
+    /// <summary>批次级哨兵：本批不只一种类型。段自己的 Kind 永远是具体类型。</summary>
+    Mixed
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -52,6 +58,12 @@ public sealed class Segment
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public List<string> Inputs { get; set; } = new();
+
+    /// <summary>
+    /// 本段的媒体类型（V3.26.0）。混合批次里同一批可以有不同的 Kind，派发时按它选引擎；
+    /// 单类型批次也一律填上——老快照没有这个字段，读回来是 None，用 <see cref="Batch.KindOf"/> 兜底。
+    /// </summary>
+    public MediaKind Kind { get; set; } = MediaKind.None;
     public SegmentState State { get; set; } = SegmentState.Pending;
     public int Attempt { get; set; } = 1;
 
@@ -103,8 +115,14 @@ public sealed class Segment
     public TimeSpan? Elapsed(DateTime nowUtc) =>
         StartedUtc is { } started ? (FinishedUtc ?? nowUtc) - started : null;
 
-    /// <summary>完成但被跳过（引擎给了 SKIPPED_* 原因）：不和真正压成的文件混在一起计数。</summary>
-    public bool IsSkipped => State == SegmentState.Completed && !string.IsNullOrWhiteSpace(SkipReason);
+    /// <summary>
+    /// 完成但被跳过（引擎给了 <c>SKIPPED_*</c> 原因）：不和真正压成的文件混在一起计数。
+    /// 只认 SKIPPED 前缀（V3.26.0）：引擎的 reason 字段也拿来放说明性文字——音频成功后写的是"已发布"，
+    /// 以前整批成功的音频在汇总里全显示成"跳过"，用户以为一个文件都没处理。
+    /// </summary>
+    public bool IsSkipped => State == SegmentState.Completed
+                             && SkipReason is { Length: > 0 } reason
+                             && reason.StartsWith("SKIPPED", StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>入队时锁定的设置快照；全局默认变更只影响之后新建的批次。</summary>
@@ -237,6 +255,44 @@ public sealed class Batch
 
     public int CountOf(SegmentState state) => Segments.Count(s => s.State == state);
     public bool HasActiveSegments() => Segments.Any(s => s.State.IsActive());
+
+    /// <summary>混合批次（V3.26.0）：批次类型记为 Mixed，段各自带具体类型。</summary>
+    public bool IsMixed => MediaKind == MediaKind.Mixed;
+
+    /// <summary>
+    /// 某一段的媒体类型。老快照（V3.25.x 及更早）的段没有 Kind 字段，读回是 None，
+    /// 这时退回批次类型；混合批次的段不可能缺 Kind（建段时就写死）。
+    /// </summary>
+    public MediaKind KindOf(Segment segment) =>
+        segment.Kind != MediaKind.None
+            ? segment.Kind
+            : (IsMixed ? MediaKind.None : MediaKind);
+
+    /// <summary>本批实际出现的类型，固定按 视频 → 图片 → 音频 的顺序，便于比对与展示。</summary>
+    public IReadOnlyList<MediaKind> KindsUsed()
+    {
+        var used = new List<MediaKind>();
+        foreach (var kind in new[] { MediaKind.Video, MediaKind.Image, MediaKind.Audio })
+        {
+            if (Segments.Any(s => KindOf(s) == kind)) used.Add(kind);
+        }
+        return used;
+    }
+
+    /// <summary>一句话的类型说明：单类型给"视频"，混合给"混合（视频 2 / 图片 5 / 音频 1）"。</summary>
+    public string KindSummary()
+    {
+        var counts = new List<string>();
+        foreach (var kind in new[] { MediaKind.Video, MediaKind.Image, MediaKind.Audio })
+        {
+            var n = Segments.Count(s => KindOf(s) == kind);
+            if (n > 0) counts.Add($"{MediaKinds.KindLabel(kind)} {n}");
+        }
+        if (counts.Count == 0) return MediaKinds.KindLabel(MediaKind);
+        return IsMixed || counts.Count > 1
+            ? $"混合（{string.Join(" / ", counts)}）"
+            : MediaKinds.KindLabel(MediaKind);
+    }
 
     /// <summary>
     /// 批次汇总：成功 / 跳过 / 失败 / 取消 / 中断 / 待处理、总耗时、总节省字节。
