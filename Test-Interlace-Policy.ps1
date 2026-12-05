@@ -53,7 +53,7 @@ try {
     $autoOutput = Join-Path $autoDir "interlaced-tt.hevc.mp4"
     Assert-True (Test-Path -LiteralPath $autoOutput) "auto 未产出 $autoOutput"
     $autoLog = Get-Content -LiteralPath (Join-Path $autoDir "_logs" (Split-Path -Leaf $autoSummary.log)) -Raw
-    Assert-True ($autoLog -match '-vf bwdif=mode=send_frame') "auto 的 ffmpeg 参数里没有 bwdif send_frame"
+    Assert-True ($autoLog -match '-filter:v:0 bwdif=mode=send_frame') "auto 的 ffmpeg 参数里没有 bwdif send_frame"
     Assert-True ($autoLog -match 'parity=auto') "bwdif 未按声明场序自动选 parity"
     if (Test-Path -LiteralPath $autoOutput) {
         $outField = Get-FieldOrder $autoOutput
@@ -78,7 +78,7 @@ try {
     Assert-True ($progRow.Status -eq "SUCCESS") "逐行源应为 SUCCESS，实际 $($progRow.Status)"
     $progLog = Get-Content -LiteralPath (Join-Path $progDir "_logs" (Split-Path -Leaf $progSummary.log)) -Raw
     # Match the filter chain, not the word: the batch header line mentions "bwdif" as policy text.
-    Assert-True ($progLog -notmatch '-vf bwdif') "逐行源被加上了 bwdif（会损失垂直细节）"
+    Assert-True ($progLog -notmatch '-filter:v:0 bwdif') "逐行源被加上了 bwdif（会损失垂直细节）"
 
     # 4) unknown field order warns and passes through instead of guessing.
     $unknownSource = Join-Path $WorkDirectory "unknown-field.mp4"

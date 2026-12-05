@@ -89,7 +89,8 @@ $hdrParams = [string]$hdrArgs[[array]::IndexOf($hdrArgs, "-x265-params") + 1]
 Assert-That ($hdrParams -like "*master-display=G(13250,34500)*") "HDR10 参数应带 master-display，实际 $hdrParams"
 Assert-That ($hdrParams -like "*max-cll=1000,400*") "HDR10 参数应带 max-cll"
 Assert-That ($hdrParams -like "*hdr10=1*" -and $hdrParams -like "*repeat-headers=1*") "HDR10 参数应带 hdr10=1 与 repeat-headers=1"
-Assert-That ([array]::IndexOf($hdrArgs, "-color_trc") -ge 0) "HDR10 输出必须显式写 -color_trc smpte2084"
+$trcIndex = [array]::IndexOf($hdrArgs, "-color_trc:v:0")
+Assert-That ($trcIndex -ge 0 -and $hdrArgs[$trcIndex + 1] -eq "smpte2084") "HDR10 输出必须显式写 -color_trc:v:0 smpte2084"
 $plainPlan = New-Plan -Encoder "x265"
 $plainParams = [string]([string[]]$plainPlan.Arguments)[[array]::IndexOf([string[]]$plainPlan.Arguments, "-x265-params") + 1]
 Assert-That ($plainParams -notlike "*master-display*" -and $plainParams -notlike "*hdr10=1*") "非 HDR 文件不应写入 HDR10 参数"
@@ -100,17 +101,17 @@ $inputIndex = [array]::IndexOf($hwAmf, "-i")
 Assert-That ($hwIndex -ge 0 -and $hwIndex -lt $inputIndex) "-hwaccel 必须在 -i 之前（它是输入选项），实际 $hwIndex vs $inputIndex"
 Assert-That ($hwAmf[$hwIndex + 1] -eq "d3d11va") "-hwaccel 的值应为 d3d11va"
 Assert-That ([array]::IndexOf($hwAmf, "-hwaccel_output_format") -ge 0 -and $hwAmf[[array]::IndexOf($hwAmf, "-hwaccel_output_format") + 1] -eq "d3d11") "AMF 零拷贝需要 -hwaccel_output_format d3d11"
-$pixFmtIndex = [array]::IndexOf($hwAmf, "-pix_fmt")
-Assert-That ($pixFmtIndex -ge 0 -and $hwAmf[$pixFmtIndex + 1] -eq "d3d11") "AMF 零拷贝时 -pix_fmt 必须是 d3d11（写 nv12 会被编码器拒绝）"
+$pixFmtIndex = [array]::IndexOf($hwAmf, "-pix_fmt:v:0")
+Assert-That ($pixFmtIndex -ge 0 -and $hwAmf[$pixFmtIndex + 1] -eq "d3d11") "AMF 零拷贝时 -pix_fmt:v:0 必须是 d3d11（写 nv12 会被编码器拒绝）"
 
 $hwScale = [string[]](New-Plan -Encoder "amf-hevc" -Hw "d3d11va" -HwScale $true -NeedScale $true).Arguments
-$vfIndex = [array]::IndexOf($hwScale, "-vf")
-Assert-That ($vfIndex -ge 0 -and $hwScale[$vfIndex + 1] -eq "vpp_amf=w=1280:h=720") "GPU 缩放应走 vpp_amf 且宽高完整，实际 $(if ($vfIndex -ge 0) { $hwScale[$vfIndex + 1] })"
-Assert-That ([array]::IndexOf($hwScale, "-pix_fmt") -lt 0) "vpp_amf 路径不能显式给 -pix_fmt（会与 AMF 表面格式冲突）"
+$vfIndex = [array]::IndexOf($hwScale, "-filter:v:0")
+Assert-That ($vfIndex -ge 0 -and $hwScale[$vfIndex + 1] -eq "vpp_amf=w=1280:h=720") "GPU 缩放应走 -filter:v:0 vpp_amf 且宽高完整，实际 $(if ($vfIndex -ge 0) { $hwScale[$vfIndex + 1] })"
+Assert-That ([array]::IndexOf($hwScale, "-pix_fmt:v:0") -lt 0) "vpp_amf 路径不能显式给 -pix_fmt:v:0（会与 AMF 表面格式冲突）"
 
 $swAmf = [string[]](New-Plan -Encoder "amf-hevc").Arguments
 Assert-That ([array]::IndexOf($swAmf, "-hwaccel") -lt 0) "默认（软件解码）不应出现 -hwaccel"
-Assert-That ($swAmf[[array]::IndexOf($swAmf, "-pix_fmt") + 1] -eq "nv12") "软件解码的 AMF 路径保持 -pix_fmt nv12"
+Assert-That ($swAmf[[array]::IndexOf($swAmf, "-pix_fmt:v:0") + 1] -eq "nv12") "软件解码的 AMF 路径保持 -pix_fmt:v:0 nv12"
 
 $hwX265 = [string[]](New-Plan -Encoder "x265" -Hw "d3d11va").Arguments
 Assert-That ([array]::IndexOf($hwX265, "-hwaccel_output_format") -lt 0) "x265 路径不加 -hwaccel_output_format（帧要下载回软件）"
