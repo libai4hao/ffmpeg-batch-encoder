@@ -198,22 +198,46 @@ UI 设置区提供三种位置：
 
 ## 6. 复盘、报告与迭代需求
 
-### 6.1 报告路径与媒体输出路径分离
+### 6.1 报告、日志与队列 JSON 的路径分离
 
-媒体文件写入源目录，不代表所有日志都必须散落在每个媒体文件夹。输出设置必须有两个互相独立的维度：
+媒体文件写入源目录，不代表所有日志/JSON 都必须散落在每个媒体文件夹。输出设置必须把四类产物分开：
 
 - `MediaOutputLocation`：压制后的媒体文件放在哪里。
-- `ReportLocation`：CSV、JSONL、summary、日志和复盘报告放在哪里。
+- `ReportLocation`：CSV、JSONL、summary、Markdown 和复盘报告放在哪里。
+- `LogLocation`：队列运行日志、引擎文本日志和诊断日志放在哪里。
+- `StateLocation`：`queue-v1.json`、`queue-events.jsonl`、队列锁等运行时 JSON 放在哪里。
 
-`ReportLocation` 提供：
+| 路径 | 默认 | 可配置方式 |
+|---|---|---|
+| `StateLocation` | `%LOCALAPPDATA%\FFmpegBatchEncoder\queue` | 配置 `paths.stateDir` 或 CLI `--state-dir`；一个实例绑定一个 StateLocation |
+| `LogLocation` | `%LOCALAPPDATA%\FFmpegBatchEncoder\logs`；CLI 默认保持各引擎 `_logs` | 配置 `paths.logDir` 或 CLI `--log-dir` |
+| `ReportLocation` | `Central`（`%LOCALAPPDATA%\FFmpegBatchEncoder\Reports\<RunId>`） | `Central` / `SourceRoot` / `Custom`，或 CLI `--report-location` + `--report-dir` |
+| 产物 sidecar | 与产物同目录 | **不可配置**：`.ffmpeg-batch.json` / `.image-batch.json` / `.audio-batch.json` 是续跑身份，移动会导致重压或误判 |
 
-| 模式 | 默认/行为 |
+`ReportLocation` 三种模式：
+
+| 模式 | 行为 |
 |---|---|
 | `Central` | 桌面端默认：`%LOCALAPPDATA%\FFmpegBatchEncoder\Reports\<RunId>`；集中管理、不污染媒体目录 |
-| `SourceRoot` | 在每个输入根目录下写入隐藏/专用 `_ffmpeg-reports\<RunId>`；适合报告与素材一起备份 |
+| `SourceRoot` | 在每个输入根目录下写入专用 `_ffmpeg-reports\<RunId>`；适合报告与素材一起备份 |
 | `Custom` | 用户指定报告根目录；按 RunId 分批次保存 |
 
-CLI 现有 `_logs` 位置保持兼容；新桌面队列优先使用 Central。源目录输出时，是否将报告复制到 SourceRoot 由用户明确开启，不能因为选择 SourceDirectory 就自动在每个目录创建报告目录。
+优先级：**CLI 参数 > 配置文件 `paths.*` > 默认值**。相对路径按配置文件所在目录解析；支持环境变量展开。目录不存在时自动创建；不可写、盘符不存在或 UNC 断开时记 WARN 并回退默认目录，不因此中止编码。
+
+CLI 现有 `_logs` 位置保持兼容；桌面队列优先使用 Central。源目录输出时，是否把报告复制到 SourceRoot 由用户明确开启，不能因为选择 SourceDirectory 就自动在每个目录创建报告目录。
+
+配置文件示例：
+
+```json
+{
+  "paths": {
+    "stateDir": "D:\\FBE\\state",
+    "logDir": "D:\\FBE\\logs",
+    "reportLocation": "Custom",
+    "reportDir": "D:\\FBE\\reports"
+  }
+}
+```
 
 ### 6.2 每个 Job 必须保留的数据
 
@@ -241,6 +265,8 @@ Reports/<RunId>/
   benchmark-summary.json        # 有基准数据时
   logs/                         # 按 JobId / 引擎保存的必要诊断日志
 ```
+
+`Reports/` 是 `ReportLocation` 的根：默认 Central，可改 SourceRoot 或自定义目录。队列运行日志默认写 `LogLocation`（`%LOCALAPPDATA%\FFmpegBatchEncoder\logs`）；报告包内 `logs/` 只收集该 RunId 所需的诊断副本。队列运行时 JSON 不在 Reports 下，走 `StateLocation`。
 
 逐文件输出旁仍保留媒体引擎自己的 sidecar：
 
@@ -306,9 +332,11 @@ Reports/<RunId>/
 | 设置 | 推荐初始值 | 说明 |
 |---|---|---|
 | 视频输出位置 | `MirrorDirectory`（兼容现有默认） | 用户可改为 SourceDirectory |
-| 图片输出位置 | `MirrorDirectory`（兼容现有默认） | V3.23 需要新增 SourceDirectory 实现 |
+| 图片输出位置 | `MirrorDirectory`（兼容现有默认） | 已支持 SourceDirectory，直接复用 |
 | 音频输出位置 | `MirrorDirectory` | 用户可按无损/便携预设覆盖 |
-| 报告位置 | `Central` | 避免源目录散落日志 |
+| 状态目录 `StateLocation` | `%LOCALAPPDATA%\FFmpegBatchEncoder\queue` | `queue-v1.json`、`queue-events.jsonl`、队列锁 |
+| 日志目录 `LogLocation` | `%LOCALAPPDATA%\FFmpegBatchEncoder\logs` | 队列/引擎诊断日志；可指定任意可写目录 |
+| 报告位置 | `Central` | CSV/JSONL/summary/Markdown/Review Bundle；可自定义 |
 | 保留原文件 | 强制开启 | 不提供关闭选项 |
 | 覆盖未登记目标 | 禁止 | 仅可复用本工具已验证的产物 |
 
@@ -341,7 +369,7 @@ Reports/<RunId>/
 4. 队列表：按 Batch 分组（批次类型、状态），批次内按 Segment/文件显示源位置、目标位置、Profile、编码器/格式、进度、ETA、预计/实际收益、状态。
 5. 当前任务详情：当前阶段、FPS/speed、温度/功耗可用情况、日志摘要。
 6. 报告与历史：RunId、批次汇总、过滤、打开报告、导出 Review Bundle。
-7. 设置：各媒体输出位置、报告保存位置、递归、收益门槛、视频/图片/音频 profile。
+7. 设置：各媒体输出位置、状态目录、日志目录、报告位置/目录、递归、收益门槛、视频/图片/音频 profile；路径变更需校验可写，并在导入预览中显示实际落点。
 
 拖放区只负责输入，不作为输出设置。输出路径必须在设置页和导入预览中均可见，避免用户以为文件会输出到某个目录。
 
@@ -350,7 +378,8 @@ Reports/<RunId>/
 ## 10. 非功能需求
 
 - **安全**：UI 使用 `ProcessStartInfo.ArgumentList`，禁止 `Invoke-Expression` / `cmd /c` 拼接用户路径；源文件只读；目标路径冲突 fail-closed。
-- **不移动源文件**：导入只记录路径与元数据，不 Copy/Move/Rename/Delete；队列数据写 `%LOCALAPPDATA%`，不写源目录。
+- **不移动源文件**：导入只记录路径与元数据，不 Copy/Move/Rename/Delete；队列数据写 `StateLocation`（默认 `%LOCALAPPDATA%`），不写源目录。
+- **路径可配置**：`StateLocation`、`LogLocation`、`ReportLocation` 可由配置/CLI 指定；启动时校验可写，失败回退默认并告警；sidecar manifest 固定在产物旁，不随路径设置移动。
 - **单类型批次**：Batch 绑定 `MediaKind`；同类型可追加 Segment，其它类型在入口拒绝；批次结束前不切换类型。
 - **稳定**：单实例锁、Windows Job Object 管理子进程树、原子队列快照、partial 清理、崩溃恢复。
 - **兼容**：现有 CLI、`Run-NightBatch.ps1` 和已有 manifest 不因桌面队列而强制迁移；新参数可选。
@@ -374,6 +403,10 @@ Reports/<RunId>/
 - [ ] 取消整批后释放类型锁，可切换媒体类型。
 - [ ] 应用在 Running 期间强退，重启后任务为 Interrupted，不能误标 Completed。
 - [ ] 导入前后源文件 `Length/LastWriteTimeUtc/SHA-256` 不变；队列快照不写入源目录。
+- [ ] 自定义 `StateLocation`：`queue-v1.json`、`queue-events.jsonl`、队列锁都落在指定目录；默认路径不生成副本。
+- [ ] 自定义 `LogLocation` / `ReportLocation`：队列日志、引擎日志、CSV/JSONL/summary/Markdown 落在指定目录；产物 sidecar 仍在产物旁。
+- [ ] 目录不存在时自动创建；不可写/UNC 断开时回退默认目录并记 WARN，编码不中断。
+- [ ] 路径含空格、中文、`[]`、超长路径时可用；第二个实例不能抢占同一 `StateLocation`。
 
 ### 11.2 源目录与外部目录输出
 
