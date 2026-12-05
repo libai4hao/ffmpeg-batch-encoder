@@ -29,6 +29,7 @@ public sealed class ImportService
     {
         var result = new ImportResult();
         var seenInThisScan = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var recent = new List<ImportCandidate>();
 
         foreach (var raw in inputs)
         {
@@ -52,13 +53,13 @@ public sealed class ImportService
 
             if (Directory.Exists(full))
             {
-                ScanDirectory(full, options, result, seenInThisScan);
+                ScanDirectory(full, options, result, seenInThisScan, recent);
                 continue;
             }
 
             if (File.Exists(full))
             {
-                ConsiderFile(full, options, result, seenInThisScan);
+                ConsiderFile(full, options, result, seenInThisScan, recent);
                 continue;
             }
 
@@ -70,6 +71,43 @@ public sealed class ImportService
             });
         }
 
+        // 稳定文件判定（V3.25.1）：原来是每个"刚写入"的文件各睡 StableSeconds —— 刚拷完一个目录
+        // 20 个文件就是 40 秒无响应，TUI 主线程和管道线程全被拖住。现在整批只等一次，
+        // 然后统一复核可疑文件；仍然是"两次观测不一致就拒绝"，语义不变。
+        if (recent.Count > 0 && options.StableSeconds > 0)
+        {
+            Thread.Sleep(options.StableSeconds * 1000);
+            foreach (var candidate in recent)
+            {
+                FileInfo? again = null;
+                try { again = new FileInfo(candidate.Path); again.Refresh(); }
+                catch { again = null; }
+                if (again is null || !again.Exists)
+                {
+                    result.Candidates.Remove(candidate);
+                    result.Rejected.Add(new ImportReject
+                    {
+                        Path = candidate.Path,
+                        Kind = candidate.Kind,
+                        Reason = RejectReason.NotFound,
+                        Message = "等待稳定期间文件消失"
+                    });
+                    continue;
+                }
+                if (again.Length != candidate.Length || again.LastWriteTimeUtc != candidate.LastWriteUtc)
+                {
+                    result.Candidates.Remove(candidate);
+                    result.Rejected.Add(new ImportReject
+                    {
+                        Path = candidate.Path,
+                        Kind = candidate.Kind,
+                        Reason = RejectReason.Unstable,
+                        Message = "文件仍在写入（大小或修改时间变化），稍后再加入"
+                    });
+                }
+            }
+        }
+
         foreach (var candidate in result.Candidates)
         {
             result.KindCounts[candidate.Kind] = result.CountOf(candidate.Kind) + 1;
@@ -78,7 +116,8 @@ public sealed class ImportService
         return result;
     }
 
-    private void ScanDirectory(string root, ImportOptions options, ImportResult result, HashSet<string> seen)
+    private void ScanDirectory(string root, ImportOptions options, ImportResult result, HashSet<string> seen,
+        List<ImportCandidate> recent)
     {
         var stack = new Stack<string>();
         stack.Push(root);
@@ -87,10 +126,12 @@ public sealed class ImportService
         {
             var dir = stack.Pop();
 
-            IEnumerable<string> entries;
+            string[] entries;
             try
             {
-                entries = Directory.EnumerateFileSystemEntries(dir);
+                // 必须是急切求值：EnumerateFileSystemEntries 是惰性的，目录读取发生在 MoveNext，
+                // 也就是下面的 foreach 里——放在 try 外，一个拒绝访问的子目录会让整个 Add 抛出。
+                entries = Directory.GetFileSystemEntries(dir);
             }
             catch (Exception ex)
             {
@@ -140,12 +181,13 @@ public sealed class ImportService
                     continue;
                 }
 
-                ConsiderFile(info.FullName, options, result, seen);
+                ConsiderFile(info.FullName, options, result, seen, recent);
             }
         }
     }
 
-    private void ConsiderFile(string fullPath, ImportOptions options, ImportResult result, HashSet<string> seen)
+    private void ConsiderFile(string fullPath, ImportOptions options, ImportResult result, HashSet<string> seen,
+        List<ImportCandidate> recent)
     {
         if (MediaKinds.IsToolOutput(fullPath))
         {
@@ -200,32 +242,18 @@ public sealed class ImportService
             return;
         }
 
-        // 稳定文件判定：刚写入的文件（下载/拷贝中）间隔读两次，不一致就拒绝入队
-        if (options.StableSeconds > 0 && info.LastWriteTimeUtc > DateTime.UtcNow.AddSeconds(-120))
-        {
-            var length = info.Length;
-            var mtime = info.LastWriteTimeUtc;
-            Thread.Sleep(options.StableSeconds * 1000);
-            info.Refresh();
-            if (info.Length != length || info.LastWriteTimeUtc != mtime)
-            {
-                result.Rejected.Add(new ImportReject
-                {
-                    Path = fullPath,
-                    Kind = kind,
-                    Reason = RejectReason.Unstable,
-                    Message = "文件仍在写入（大小或修改时间变化），稍后再加入"
-                });
-                return;
-            }
-        }
-
-        result.Candidates.Add(new ImportCandidate
+        // 刚写入的文件（下载/拷贝中）先记账，扫描结束后整批统一等待并复核一次（见 Scan）。
+        var candidate = new ImportCandidate
         {
             Path = fullPath,
             Kind = kind,
             Length = info.Length,
             LastWriteUtc = info.LastWriteTimeUtc
-        });
+        };
+        result.Candidates.Add(candidate);
+        if (options.StableSeconds > 0 && info.LastWriteTimeUtc > DateTime.UtcNow.AddSeconds(-120))
+        {
+            recent.Add(candidate);
+        }
     }
 }

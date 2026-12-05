@@ -64,6 +64,7 @@ public static class SelfTest
             CoreReconcileChecks(state, repoRoot, logs, videoDir);
             CorePathParsingChecks();
             CoreChunkChecks(state, repoRoot, logs, work, videoDir);
+            CoreMirrorRootChecks(state, repoRoot, logs, work);
 
             if (withEngines)
             {
@@ -301,6 +302,124 @@ public static class SelfTest
         Add("分块派发", "多文件分组改用 -InputListPath（列表落在队列 jobs 目录、UTF-8 无 BOM）",
             listIdx >= 0 && lines.Length == 2 && noBom && inJobsDir && !groupArgs.Contains("-InputPath"),
             $"列表 {lines.Length} 行 / BOM={!noBom} / 在 jobs 目录={inJobsDir}");
+    }
+
+    // ---------------- 镜像根与图片批（V3.25.1） ----------------
+
+    private static void CoreMirrorRootChecks(string state, string repoRoot, string logs, string work)
+    {
+        var inRoot = Path.Combine(work, "in-mirror");
+        var sub = Path.Combine(inRoot, "sub");
+        Directory.CreateDirectory(sub);
+        WriteDummy(inRoot, "m1.mp4");
+        WriteDummy(sub, "m2.mp4");
+        var outRoot = Path.Combine(work, "out-mirror");
+        Directory.CreateDirectory(outRoot);
+
+        var store = new QueueStore(Path.Combine(state, "mirror"));
+        using var service = new QueueService(store, repoRoot, logs);
+        var settings = new BatchSettings
+        {
+            OutputMode = "external",
+            OutputRoot = outRoot,
+            VideoProfile = "live",
+            VideoMinGainPercent = 0,
+            ChunkSize = 2
+        };
+        service.Add(new[] { inRoot }, settings);
+
+        var batch = service.CurrentBatch;
+        var expected = MediaKinds.Normalize(inRoot);
+        Add("镜像根", "建批时把批次根固定成入队集合的公共父目录",
+            batch is not null && string.Equals(batch.Settings.MirrorRoot, expected, StringComparison.OrdinalIgnoreCase),
+            $"MirrorRoot={batch?.Settings.MirrorRoot}（期望 {expected}）");
+
+        var runner = new EngineRunner(store, repoRoot, logs);
+        string ArgAfter(List<string> args, string name)
+        {
+            var idx = args.IndexOf(name);
+            return idx >= 0 && idx + 1 < args.Count ? args[idx + 1] : "";
+        }
+
+        if (batch is not null && batch.Segments.Count == 2)
+        {
+            var one = runner.BuildArguments(batch, new RunGroup { Segments = new[] { batch.Segments[0] } },
+                "mirror-one", "p.json", "r.json", "c.flag");
+            var two = runner.BuildArguments(batch, new RunGroup { Segments = batch.Segments.ToArray() },
+                "mirror-two", "p.json", "r.json", "c.flag");
+            var rootOne = ArgAfter(one, "-MirrorRoot");
+            var rootTwo = ArgAfter(two, "-MirrorRoot");
+            Add("镜像根", "单文件与合并派发都走列表且 -MirrorRoot 相同（产物路径与分组无关）",
+                one.Contains("-InputListPath") && two.Contains("-InputListPath")
+                && rootOne.Length > 0 && string.Equals(rootOne, rootTwo, StringComparison.OrdinalIgnoreCase),
+                $"{rootOne} / {rootTwo}");
+        }
+        else
+        {
+            Add("镜像根", "单文件与合并派发都走列表且 -MirrorRoot 相同（产物路径与分组无关）", false,
+                $"段数={batch?.Segments.Count}（期望 2）");
+        }
+
+        // 批次已开始（模拟第一段已完成）后，加入根外的文件：根扩展（只增不减），不拒绝、不重复产出
+        if (batch is not null && batch.Segments.Count > 0)
+        {
+            batch.Segments[0].State = SegmentState.Completed;
+            var outside = Path.Combine(work, "in-mirror-outside");
+            Directory.CreateDirectory(outside);
+            WriteDummy(outside, "m9.mp4");
+            var appended = service.Add(new[] { outside });
+            var widenedRoot = batch.Settings.MirrorRoot;
+            Add("镜像根", "批次开始后追加根外文件：根扩展到公共父目录（不拒绝已有能力）",
+                appended.AcceptedCount == 1
+                && appended.Import.Rejected.All(r => r.Reason != RejectReason.OutputRootLocked)
+                && string.Equals(widenedRoot, MediaKinds.Normalize(work), StringComparison.OrdinalIgnoreCase),
+                $"接受 {appended.AcceptedCount} / 新根={widenedRoot}");
+        }
+
+        // 图片：一次 Add 的多张图（含同名）必须走 -InputListPath，而不是 N 个 -InputPath 根
+        var imgState = new QueueStore(Path.Combine(state, "mirror-img"));
+        using var imgService = new QueueService(imgState, repoRoot, logs);
+        var dirA = Path.Combine(work, "in-img-a");
+        var dirB = Path.Combine(work, "in-img-b");
+        Directory.CreateDirectory(dirA);
+        Directory.CreateDirectory(dirB);
+        WriteDummy(dirA, "IMG_0001.jpg");
+        WriteDummy(dirB, "IMG_0001.jpg");
+        var imgOut = Path.Combine(work, "out-mirror-img");
+        Directory.CreateDirectory(imgOut);
+        imgService.Add(new[] { Path.Combine(dirA, "IMG_0001.jpg"), Path.Combine(dirB, "IMG_0001.jpg") },
+            new BatchSettings { OutputMode = "external", OutputRoot = imgOut, ImageProfile = "photo" });
+        var imgBatch = imgService.CurrentBatch;
+        if (imgBatch is not null)
+        {
+            var imgRunner = new EngineRunner(imgState, repoRoot, logs);
+            var imgArgs = imgRunner.BuildArguments(imgBatch,
+                new RunGroup { Segments = imgBatch.Segments.ToArray() }, "mirror-img", "p.json", "r.json", "c.flag");
+            var imgInputs = imgBatch.Segments.Sum(s => s.Inputs.Count);
+            Add("图片批", "两个同名图合成一个 -InputListPath（不再每图一个输入根）",
+                imgBatch.Segments.Count == 1 && imgInputs == 2
+                && imgArgs.Contains("-InputListPath") && !imgArgs.Contains("-InputPath"),
+                $"段数={imgBatch.Segments.Count} / 文件={imgInputs} / 列表={imgArgs.Contains("-InputListPath")}");
+            var imgRoot = MediaKinds.CommonAncestor(new[] { Path.Combine(dirA, "IMG_0001.jpg"), Path.Combine(dirB, "IMG_0001.jpg") });
+            Add("图片批", "同名图的镜像根是父目录（产物按相对路径落盘，不撞名）",
+                string.Equals(imgRoot, MediaKinds.Normalize(work), StringComparison.OrdinalIgnoreCase)
+                && string.Equals(imgBatch.Settings.MirrorRoot, imgRoot, StringComparison.OrdinalIgnoreCase),
+                $"根={imgBatch.Settings.MirrorRoot}");
+        }
+
+        // 稳定判定：N 个刚写入的文件只等一轮窗口，而不是每个文件各睡一次
+        var stableDir = Path.Combine(work, "in-stable");
+        Directory.CreateDirectory(stableDir);
+        WriteDummy(stableDir, "s1.mp4");
+        WriteDummy(stableDir, "s2.mp4");
+        WriteDummy(stableDir, "s3.mp4");
+        var stableStore = new QueueStore(Path.Combine(state, "stable"));
+        using var stableService = new QueueService(stableStore, repoRoot, logs);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        stableService.Add(new[] { stableDir });
+        sw.Stop();
+        Add("稳定判定", "一次 Add 只等一轮稳定窗口（3 个新文件 ≈ 2 秒，不是 6 秒）",
+            sw.Elapsed < TimeSpan.FromSeconds(4.5), $"{sw.Elapsed.TotalSeconds:0.0}s");
     }
 
     // ---------------- 真实引擎端到端 ----------------

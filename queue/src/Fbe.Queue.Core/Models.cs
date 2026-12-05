@@ -116,9 +116,19 @@ public sealed class BatchSettings
     /// 视频/音频一次派发最多合并多少个文件（V3.25.0 的 -InputListPath）。
     /// 1 = 每文件一个引擎进程（V3.24 行为，进程启动开销最大但取消/重试粒度最细）。
     /// >1 = 连续 Pending 段合成一次调用，引擎在文件边界检查取消；逐文件结果由 result.files 映射回各段。
-    /// 图片忽略此项（引擎本来就收 string[]）。
+    /// 图片忽略此项：一次 Add 的全部图片本来就合成一个 Segment（引擎收 -InputListPath）。
     /// </summary>
     public int ChunkSize { get; set; } = 1;
+
+    /// <summary>
+    /// 本批次的镜像根（V3.25.1）：列表模式下产物路径 = OutputRoot + 相对该根的路径。
+    /// 必须在建批时固定，否则同一文件会随 -ChunkSize 分组落到不同子目录
+    /// （分块派发刚上线时就是这样：a.mp4 + sub\b.mp4 同组时 b 落 out\sub\b.hevc.mp4，
+    /// 单独跑却落 out\b.hevc.mp4，重跑即产生第二份产物）。
+    /// 批次开始派发后锁定：之后追加的文件若不在该根下，逐项拒绝而不是悄悄挪动别人的输出位置。
+    /// 空字符串 = 交给引擎按本次调用的公共父目录推导（只在不走队列、手工调引擎时才发生）。
+    /// </summary>
+    public string MirrorRoot { get; set; } = "";
 
     public BatchSettings Clone() => (BatchSettings)MemberwiseClone();
 }
@@ -162,6 +172,7 @@ public enum RejectReason
     Duplicate,
     Unstable,
     InOutputRoot,
+    OutputRootLocked,
     TypeMismatch,
     MixedKinds
 }

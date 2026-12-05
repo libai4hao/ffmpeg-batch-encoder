@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 33
+# TEST-COUNT: 38
 <#
 .SYNOPSIS
     Test-Queue-Machine-Interface.ps1 — V3.23.0 三引擎机器接口测试（Task 5）。
@@ -470,6 +470,55 @@ try {
         $none = Invoke-Engine $script:AudioScript @("-OutputPath", (Join-Path $work "out-audio-9b"), "-ExitWithCode")
         $noneOk = $none.ExitCode -ne 0 -and $none.Output -match "必须且只能"
         Add-Result "Run 9" "两个参数都不给" "非 0 退出 + 报『必须且只能』" "exit=$($none.ExitCode)" $(if ($noneOk) { "PASS" } else { "FAIL" })
+    }
+
+    # ------------------------------------------------------------------ Run 10
+    Test-Case "Run 10：-MirrorRoot 钉住镜像根（V3.25.1，产物路径与分组无关）" {
+        # 目录结构：in-mirror\a1.wav 与 in-mirror\sub\b1.wav —— 只把 sub\b1.wav 单独跑会落到
+        # out\b1.archive.flac；有 -MirrorRoot 时必须落到 out\sub\b1.archive.flac，与同批跑等其他文件时一致。
+        $mirrorIn = Join-Path $work "in-mirror"
+        New-AudioMaterial -Dir $mirrorIn -Count 1 -Seconds 1
+        $subDir = Join-Path $mirrorIn "sub"
+        New-AudioMaterial -Dir $subDir -Count 1 -Seconds 1
+        $subWav = Join-Path $subDir "a1.wav"
+        $rootWav = Join-Path $mirrorIn "a1.wav"
+
+        $listBoth = Join-Path $work "m10-both.txt"
+        [IO.File]::WriteAllText($listBoth, ($rootWav + "`n" + $subWav + "`n"), [Text.UTF8Encoding]::new($false))
+        $listSub = Join-Path $work "m10-sub.txt"
+        [IO.File]::WriteAllText($listSub, ($subWav + "`n"), [Text.UTF8Encoding]::new($false))
+
+        $outBoth = Join-Path $work "out-mirror-both"
+        $both = Invoke-Engine $script:AudioScript @(
+            "-InputListPath", $listBoth, "-MirrorRoot", $mirrorIn, "-OutputPath", $outBoth, "-ExitWithCode")
+        $nestedOut = Join-Path $outBoth "sub\a1.archive.flac"
+        $rootOut = Join-Path $outBoth "a1.archive.flac"
+        $bothOk = $both.ExitCode -eq 0 -and (Test-Path -LiteralPath $nestedOut) -and (Test-Path -LiteralPath $rootOut)
+        Add-Result "Run 10" "同批两个文件（含子目录）" "out\a1.archive.flac + out\sub\a1.archive.flac" "exit=$($both.ExitCode) 嵌套产物=$(Test-Path -LiteralPath $nestedOut)" $(if ($bothOk) { "PASS" } else { "FAIL" })
+
+        $outSub = Join-Path $work "out-mirror-sub"
+        $single = Invoke-Engine $script:AudioScript @(
+            "-InputListPath", $listSub, "-MirrorRoot", $mirrorIn, "-OutputPath", $outSub, "-ExitWithCode")
+        $singleNested = Join-Path $outSub "sub\a1.archive.flac"
+        $singleOk = $single.ExitCode -eq 0 -and (Test-Path -LiteralPath $singleNested)
+        Add-Result "Run 10" "单独跑子目录文件" "仍落 out\sub\a1.archive.flac（不落到 out 根）" "exit=$($single.ExitCode) 路径=$(if ($singleOk) { 'sub\a1.archive.flac' } else { (Get-ChildItem -LiteralPath $outSub -Recurse -Filter '*.flac' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName.Substring($outSub.Length + 1) }) -join ',' })" $(if ($singleOk) { "PASS" } else { "FAIL" })
+
+        $outAuto = Join-Path $work "out-mirror-auto"
+        $auto = Invoke-Engine $script:AudioScript @(
+            "-InputListPath", $listSub, "-OutputPath", $outAuto, "-ExitWithCode")
+        $autoFlat = Join-Path $outAuto "a1.archive.flac"
+        $autoOk = $auto.ExitCode -eq 0 -and (Test-Path -LiteralPath $autoFlat) -and -not (Test-Path -LiteralPath (Join-Path $outAuto "sub\a1.archive.flac"))
+        Add-Result "Run 10" "不给 -MirrorRoot 时仍按自动根" "单文件自动根 -> out\a1.archive.flac（对照组）" "exit=$($auto.ExitCode) 扁平产物=$(Test-Path -LiteralPath $autoFlat)" $(if ($autoOk) { "PASS" } else { "FAIL" })
+
+        $badRoot = Invoke-Engine $script:AudioScript @(
+            "-InputListPath", $listBoth, "-MirrorRoot", (Join-Path $work "not-an-ancestor"), "-OutputPath", (Join-Path $work "out-mirror-bad"), "-ExitWithCode")
+        $badOk = $badRoot.ExitCode -ne 0 -and $badRoot.Output -match "必须是列表里每个条目的父目录"
+        Add-Result "Run 10" "根不是条目的祖先" "非 0 退出 + 报『必须是列表里每个条目的父目录』" "exit=$($badRoot.ExitCode)" $(if ($badOk) { "PASS" } else { "FAIL" })
+
+        $dirMode = Invoke-Engine $script:AudioScript @(
+            "-InputPath", $mirrorIn, "-MirrorRoot", $mirrorIn, "-OutputPath", (Join-Path $work "out-mirror-dir"), "-ExitWithCode")
+        $dirOk = $dirMode.ExitCode -ne 0 -and $dirMode.Output -match "只在 -InputListPath 下生效"
+        Add-Result "Run 10" "目录模式传 -MirrorRoot" "非 0 退出 + 报『只在 -InputListPath 下生效』" "exit=$($dirMode.ExitCode)" $(if ($dirOk) { "PASS" } else { "FAIL" })
     }
 }
 finally {

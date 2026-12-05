@@ -106,17 +106,18 @@ public sealed class EngineRunner
         };
 
         var inputs = group.Segments.SelectMany(s => s.Inputs).ToList();
+        var sourceMode = string.Equals(settings.OutputMode, "source", StringComparison.OrdinalIgnoreCase);
+        // external 模式且已固定镜像根时，单个文件也走 -InputListPath：-InputPath 的镜像根是
+        // "该文件的父目录"，于是 sub\b.mp4 单独跑会落 out\b.hevc.mp4、和别的文件同组却落
+        // out\sub\b.hevc.mp4——同一批的产物路径又跟分组绑上了。统一走列表 + 显式根才真正解耦。
+        var useInputList = inputs.Count > 1 || (!sourceMode && !string.IsNullOrWhiteSpace(settings.MirrorRoot));
 
-        if (batch.MediaKind == MediaKind.Image)
+        if (useInputList)
         {
-            // 图片引擎 -InputPath 是 string[]：一个 Segment 带多个路径
-            args.Add("-InputPath");
-            args.AddRange(inputs);
-        }
-        else if (inputs.Count > 1)
-        {
-            // V3.25.0：视频/音频一次跑多个散落文件。列表文件放在队列自己的 jobs 目录，
-            // 不写源目录（源目录只读是硬规则）；引擎按行读取，绝对路径一行一个。
+            // 一次跑多个文件（视频/音频的 -ChunkSize>1，图片把一个 Segment 的全部文件），
+            // 或 external 模式固定镜像根后的单文件。
+            // 列表文件放在队列自己的 jobs 目录，不写源目录（源目录只读是硬规则）；
+            // 引擎按行读取，绝对路径一行一个。
             var listPath = Path.Combine(_store.JobsDir, jobId + ".inputlist.txt");
             File.WriteAllText(listPath, string.Join(Environment.NewLine, inputs) + Environment.NewLine, new UTF8Encoding(false));
             args.Add("-InputListPath");
@@ -132,7 +133,7 @@ public sealed class EngineRunner
             args.Add(inputs[0]);
         }
 
-        if (string.Equals(settings.OutputMode, "source", StringComparison.OrdinalIgnoreCase))
+        if (sourceMode)
         {
             args.Add("-OutputMode");
             args.Add("source");
@@ -145,6 +146,13 @@ public sealed class EngineRunner
             }
             args.Add("-OutputPath");
             args.Add(settings.OutputRoot);
+            if (useInputList && !string.IsNullOrWhiteSpace(settings.MirrorRoot))
+            {
+                // 镜像根在建批时固定：分块怎么分都不会改变某个文件的产物路径。
+                // 只在列表模式下传（引擎对 -InputPath + -MirrorRoot 会直接报错拒绝）。
+                args.Add("-MirrorRoot");
+                args.Add(settings.MirrorRoot);
+            }
         }
 
         switch (batch.MediaKind)
@@ -326,7 +334,13 @@ public sealed class EngineRunner
                 }
 
                 if (process.HasExited) break;
-                try { await Task.Delay(200, ct).ConfigureAwait(false); }
+                // 取消后 ct 已废弃，Task.Delay(200, ct) 会立刻抛异常，循环退化成"读进度文件 +
+                // 查进程"的满负荷空转（最长 CancelGraceSeconds 秒）。给退避用一个永远不取消的 token。
+                try
+                {
+                    var waitToken = ct.IsCancellationRequested ? CancellationToken.None : ct;
+                    await Task.Delay(200, waitToken).ConfigureAwait(false);
+                }
                 catch (OperationCanceledException) { /* 下一轮写取消文件 */ }
             }
 

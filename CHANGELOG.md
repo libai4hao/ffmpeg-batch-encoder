@@ -1,4 +1,16 @@
-# Changelog
+﻿# Changelog
+
+## V3.25.1 — V3.25.0 复核修复：输出布局与分组无关（2026-12-05）
+
+V3.25.0 的四个 P1 都指向同一个根子：**同一个源文件，跟着不同的"同行者"走，会落到不同的产物路径**。本版把这条路钉死，并顺手关掉复核里能直接验证的 P2。
+
+- **P1-1 分块改变输出布局 + 跨分块同名互相占位**：`in\a.mp4` + `in\sub\b.mp4` 同跑落 `out\a.hevc.mp4` + `out\sub\b.hevc.mp4`，单跑 `b.mp4` 却落 `out\b.hevc.mp4`；反过来先落 `out\a.hevc.mp4` 的 `sub\a.mp4` 会让随后单独跑的 `a.mp4` 撞成 `SKIPPED_STALE_EXISTING`（闸门有效，但提示语误导）。修法：三个引擎新增 **`-MirrorRoot`**（只在 `-InputListPath` 下有效，必须是绝对路径且是每个条目的祖先，否则启动即报错并列出前 3 个越界条目），队列在**建批时**把 `BatchSettings.MirrorRoot` 钉成整批的公共父目录，`EngineRunner.BuildArguments` 统一"多文件或 external+有根 → `-InputListPath`"，于是**任何分组下的产物路径都等于单文件模式下的路径**。追加新文件时根**只增不减**地扩展（批次已开始也照样接受，已完成项位置不变、未开始的段跟着新根走），只有跨盘求不出公共根才拒绝（`OutputRootLocked`）。
+- **P1-2 图片批整批失败**：队列把整批图片塞进一个 Segment，`-InputPath a\IMG_0001.jpg,b\IMG_0001.jpg` 直接抛"输入根标签重复"、连 result.json 都不写；不同名时又是每图一层目录。修法：图片引擎新增 **`-InputListPath`**（与 `-InputPath` 互斥，列表模式整批一个镜像根、`Label` 留空、按相对根路径落盘），队列按媒体根分组，同名图变成 `out\100\IMG_0001.jpg` / `out\101\IMG_0001.jpg`，与"加一个目录"的布局一致；列表模式跳过 `.optimized.` 产物并补一条 `input-list-entries-skipped` WARN。
+- **P1-3 界面冻结**：`ImportService` 原来对每个文件 `Thread.Sleep(2s)` 判断稳定性。改成扫描时记账"最近写入"，整批只 Sleep 一次再复核（`ConsiderFile` 增加 `recent` 参数），并改用急切枚举 `Directory.GetFileSystemEntries`。
+- **P1-4 双写快照**：`fbe-queue add` 在管道超时后直接写快照，绕过了单写入者约定。现在先抢实例 Mutex（`Global\`/`Local\` + `PipeNameFor`），2 秒抢不到就报"队列实例正在处理上一个请求"并退出 2；管道 Connect 600→1500ms，`TrySendToRunningInstance` 加 catch-all。
+- **P2 收口**：`RecomputeLocked` 让 `Cancelled` 保持粘性（不再被后续 Completed 覆盖）；取消后退避用 `CancellationToken.None`（不再 30 秒空转），`Dispose` 先请求取消再等 worker、未停则不 Dispose CTS/Semaphore；`QueueTui.Refresh` 改从 `SegmentsSnapshot()` 计数，消除与管道线程 `List.Add` 的枚举竞态；`Get-CommonAncestorDir` 修掉"只剩盘符"与 `$keep -eq 0` 两个边界（不再产出 `D:\D:`）；`IsToolOutput` 的 `.partial.` 改为只匹配文件名；列表模式过滤掉落在输出目录里的自身产物；旧快照经 `MigrateMirrorRoot()` 补根。
+- **测试**：`fbe-queue selftest` 核心 23 → **29**（新增镜像根 3 项：建批固定根、单文件与合并派发同根、批次开始后追加根外文件时根扩展；图片同名图合成一个 `-InputListPath`；图片镜像根；稳定判定耗时 < 4.5s），`--engines` 41 → **47** 项全绿；`Test-Queue-Machine-Interface.ps1` 33 → **38** 项（新增 Run 10 `-MirrorRoot`：同批含子目录的产物布局、单独跑子目录文件仍落同一相对路径、不给根时退回自动根作对照、根不是祖先/目录模式传根都在启动报错）；`Test-Docs-Consistency.ps1` 22 项全绿（`CODE-MAP` §6 收录 `-MirrorRoot`，图片 `-InputListPath` 并入同一行）。
+- **未做**：job/事件/快照的保留清理策略（P2-6）需要产品取舍，留待下一轮。
 
 ## V3.25.0 — 队列前端与引擎列表输入（2026-12-05）
 

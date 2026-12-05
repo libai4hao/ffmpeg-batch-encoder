@@ -21,6 +21,9 @@ param(
     # V3.25.0：一次运行处理多个散落文件。UTF-8 文本，一行一个文件路径，空行与 # 开头行忽略。
     # 与 -InputPath 互斥（必须且只能给一个）。列表不扫描目录，镜像根取所有条目的公共父目录。
     [string]$InputListPath = "",
+    # V3.25.1：显式镜像根，只在 -InputListPath 下生效（队列固定批次根用）。
+    # 不给则用所有条目的公共父目录；给了就必须是每个条目的祖先，否则启动即抛错。
+    [string]$MirrorRoot = "",
     [string]$OutputPath = "",                           # external 模式必填
     [ValidateSet("external","source")][string]$OutputMode = "external",
     [ValidateSet("archive","preserve","portable-aac","compact-opus")][string]$Preset = "archive",
@@ -59,6 +62,9 @@ $script:FFmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 $hasInputPath = -not [string]::IsNullOrWhiteSpace($InputPath)
 $hasInputList = -not [string]::IsNullOrWhiteSpace($InputListPath)
 if ($hasInputPath -eq $hasInputList) { throw "必须且只能指定 -InputPath 或 -InputListPath 之一。" }
+if (-not [string]::IsNullOrWhiteSpace($MirrorRoot) -and -not $hasInputList) {
+    throw "-MirrorRoot 只在 -InputListPath 下生效：目录模式与单文件模式的镜像根由输入自身决定，不接受覆盖。"
+}
 $script:ListMode = $hasInputList
 $script:ListCandidates = $null
 
@@ -76,9 +82,13 @@ function Get-CommonAncestorDir([string[]]$Paths) {
         $limit = [math]::Min($common.Count, $parts.Count)
         $keep = 0
         while ($keep -lt $limit -and $common[$keep].Equals($parts[$keep], [StringComparison]::OrdinalIgnoreCase)) { $keep++ }
+        # $keep -eq 0：$common[0..-1] 取的是首尾两个元素而不是空，必须在这里收口。
+        if ($keep -eq 0) { return $null }
         $common = @($common[0..($keep - 1)])
     }
     if ($common.Count -eq 0) { return $null }
+    # 只有盘符一个组件时（文件都在盘根），$common[1..0] 会拼出 "D:\D:"，单独返回盘根。
+    if ($common.Count -eq 1) { return ($common[0] + [IO.Path]::DirectorySeparatorChar) }
     return ($common[0] + [IO.Path]::DirectorySeparatorChar + ($common[1..($common.Count - 1)] -join [IO.Path]::DirectorySeparatorChar)).TrimEnd('\','/')
 }
 
@@ -115,10 +125,21 @@ if ($script:ListMode) {
     if ($listItems.Count -eq 0) { throw "输入列表里没有可处理的音频文件：$InputListPath" }
     $script:ListCandidates = $listItems
     $script:ListSkipped = @($listSkipped)
-    $commonRoot = Get-CommonAncestorDir ([string[]]@($listItems | ForEach-Object { $_.FullName }))
-    if ($null -eq $commonRoot) {
-        if ($OutputMode -ne 'source') { throw "列表中的文件跨多个磁盘根目录，无法推导镜像输出根；请改用 -OutputMode source 或分批传入。" }
-        $commonRoot = Split-Path -Parent $listItems[0].FullName
+    if (-not [string]::IsNullOrWhiteSpace($MirrorRoot)) {
+        if (-not [IO.Path]::IsPathRooted($MirrorRoot)) { throw "-MirrorRoot 必须是绝对路径：$MirrorRoot" }
+        $commonRoot = ([IO.Path]::GetFullPath($MirrorRoot)).TrimEnd('\','/')
+        $mirrorPrefix = $commonRoot + [IO.Path]::DirectorySeparatorChar
+        $outside = @($listItems | Where-Object { -not $_.FullName.StartsWith($mirrorPrefix, [StringComparison]::OrdinalIgnoreCase) })
+        if ($outside.Count -gt 0) {
+            $sample = (@($outside | Select-Object -First 3 | ForEach-Object { $_.FullName }) -join "；")
+            throw "-MirrorRoot（$commonRoot）必须是列表里每个条目的父目录或更上层，以下 $($outside.Count) 个条目不在其下：$sample$(if ($outside.Count -gt 3) { ' …' } else { '' })"
+        }
+    } else {
+        $commonRoot = Get-CommonAncestorDir ([string[]]@($listItems | ForEach-Object { $_.FullName }))
+        if ($null -eq $commonRoot) {
+            if ($OutputMode -ne 'source') { throw "列表中的文件跨多个磁盘根目录，无法推导镜像输出根；请改用 -OutputMode source 或分批传入。" }
+            $commonRoot = Split-Path -Parent $listItems[0].FullName
+        }
     }
     $script:InputRoot = $commonRoot
     $InputPath = (Resolve-Path -LiteralPath $InputListPath).Path

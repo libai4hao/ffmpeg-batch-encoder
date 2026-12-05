@@ -161,13 +161,48 @@ public static class Program
             return 0;
         }
 
-        var store = new QueueStore(stateDir);
-        using var service = new QueueService(store, repoRoot, logDir);
-        if (chunkSize is > 0) service.UpdateDefaults(d => d.ChunkSize = chunkSize.Value);
-        var outcome = service.Add(inputs);
-        Console.WriteLine(outcome.Message);
-        Console.WriteLine($"队列状态目录：{store.StateDir}");
-        return outcome.AcceptedCount > 0 || outcome.Import.Rejected.Count == 0 ? 0 : 1;
+        // 管道没连上不等于"没有实例"：TUI 可能正忙（一次导入要等稳定判定），此时它的服务端
+        // 还没有可连接的实例。以前这里会直接开 QueueStore 写快照，于是 TUI 与 CLI 两个写入者
+        // 互相覆盖（丢条目、已取消的段复活）。抢同一个实例锁，抢不到就明确让用户重试。
+        var instanceKey = PipeNameFor(stateDir);
+        Mutex? instanceMutex = null;
+        var owned = false;
+        try
+        {
+            try { instanceMutex = new Mutex(false, "Global\\" + instanceKey); }
+            catch (UnauthorizedAccessException) { instanceMutex = new Mutex(false, "Local\\" + instanceKey); }
+            try { owned = instanceMutex.WaitOne(TimeSpan.FromSeconds(2)); }
+            catch (AbandonedMutexException) { owned = true; }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"无法确认队列实例状态：{ex.Message}");
+            instanceMutex?.Dispose();
+            return 2;
+        }
+
+        if (!owned)
+        {
+            instanceMutex?.Dispose();
+            Console.Error.WriteLine("队列实例正在处理上一个请求（可能在扫描目录），请稍后重试；本次未入队，避免两个写入者互相覆盖。");
+            return 2;
+        }
+
+        try
+        {
+            var store = new QueueStore(stateDir);
+            using var service = new QueueService(store, repoRoot, logDir);
+            if (chunkSize is > 0) service.UpdateDefaults(d => d.ChunkSize = chunkSize.Value);
+            var outcome = service.Add(inputs);
+            Console.WriteLine(outcome.Message);
+            Console.WriteLine($"队列状态目录：{store.StateDir}");
+            return outcome.AcceptedCount > 0 || outcome.Import.Rejected.Count == 0 ? 0 : 1;
+        }
+        finally
+        {
+            try { instanceMutex.ReleaseMutex(); } catch { /* 忽略 */ }
+            instanceMutex.Dispose();
+        }
     }
 
     private static bool TrySendToRunningInstance(string stateDir, List<string> inputs, out string response)
@@ -177,7 +212,7 @@ public static class Program
         try
         {
             using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut);
-            client.Connect(600);
+            client.Connect(1500);
             var request = JsonSerializer.Serialize(new { paths = inputs });
             var writer = new StreamWriter(client, new UTF8Encoding(false)) { AutoFlush = true };
             writer.WriteLine(request);
@@ -195,6 +230,12 @@ public static class Program
         }
         catch (UnauthorizedAccessException)
         {
+            return false;
+        }
+        catch (Exception)
+        {
+            // 管道另一端的形态不受我们控制（半开连接、协议不匹配等）。任何失败都按
+            // "没有可用的运行实例"处理：调用方会去抢实例锁，不会造成双写入者。
             return false;
         }
     }

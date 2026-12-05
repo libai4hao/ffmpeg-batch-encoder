@@ -30,6 +30,27 @@ public sealed class QueueService : IDisposable
         _runner = new EngineRunner(store, repoRoot, logDir, pwshPath);
         _snapshot = store.Load();
         Reconcile();
+        MigrateMirrorRoot();
+    }
+
+    /// <summary>
+    /// V3.25.1 之前建的批次没有 MirrorRoot。升级后继续跑这种批次时，必须补一个稳定的根，
+    /// 否则它会按"每次调用的公共父目录"推导，产物布局又随分组漂移。这里用批次全部输入补一次，
+    /// 只补空值，不动用户已固定的根。
+    /// </summary>
+    private void MigrateMirrorRoot()
+    {
+        var batch = _snapshot.CurrentBatch;
+        if (batch is null) return;
+        if (!string.Equals(batch.Settings.OutputMode, "external", StringComparison.OrdinalIgnoreCase)) return;
+        if (!string.IsNullOrWhiteSpace(batch.Settings.MirrorRoot)) return;
+
+        var inputs = batch.Segments.Where(s => s.Inputs.Count > 0).SelectMany(s => s.Inputs).ToList();
+        if (inputs.Count == 0) return;
+        var root = MediaKinds.CommonAncestor(inputs);
+        if (string.IsNullOrWhiteSpace(root)) return;
+        batch.Settings.MirrorRoot = root;
+        try { _store.Save(_snapshot); } catch { /* 保存失败不影响诊断，下一次写入会带上 */ }
     }
 
     public EngineRunner Runner => _runner;
@@ -41,6 +62,19 @@ public sealed class QueueService : IDisposable
     public Batch? CurrentBatch { get { lock (_gate) return _snapshot.CurrentBatch; } }
     public IReadOnlyList<Batch> History { get { lock (_gate) return _snapshot.History.ToList(); } }
     public Segment? RunningSegment { get { lock (_gate) return _runningGroup?.Segments.FirstOrDefault(); } }
+    /// <summary>
+    /// 当前批次的段快照（副本）。界面必须用它渲染：直接 foreach CurrentBatch.Segments 时，
+    /// 管道线程的 Add 可能在同一刻 list.Add，List&lt;T&gt; 的枚举器会抛"集合已修改"，
+    /// 在 Terminal.Gui 的定时器回调里就是一次崩溃。
+    /// </summary>
+    public Segment[] SegmentsSnapshot()
+    {
+        lock (_gate)
+        {
+            var batch = _snapshot.CurrentBatch;
+            return batch is null ? Array.Empty<Segment>() : batch.Segments.ToArray();
+        }
+    }
     /// <summary>当前分组大小（分块派发时 &gt;1），界面用来提示"这一趟有多个文件"。</summary>
     public int RunningGroupSize { get { lock (_gate) return _runningGroup?.Segments.Count ?? 0; } }
     public BatchSettings Defaults { get { lock (_gate) return _snapshot.Defaults; } }
@@ -195,6 +229,11 @@ public sealed class QueueService : IDisposable
                 State = BatchState.Idle,
                 Settings = settings?.Clone() ?? Defaults.Clone()
             };
+            // 批次根在入队这一刻固定：之后无论 -ChunkSize 怎么分组、分几趟跑，
+            // 每个文件的产物路径都是 OutputRoot + 相对这个根的路径。
+            if (string.Equals(batch.Settings.OutputMode, "external", StringComparison.OrdinalIgnoreCase)) {
+                batch.Settings.MirrorRoot = MediaKinds.CommonAncestor(scan.Candidates.Select(c => c.Path));
+            }
             _snapshot.CurrentBatch = batch;
             AddSegmentsLocked(batch, scan.Candidates);
 
@@ -249,6 +288,17 @@ public sealed class QueueService : IDisposable
             };
         }
 
+        var rootNote = ApplyMirrorRootLocked(current, accepted, scan);
+        if (accepted.Count == 0)
+        {
+            return new AddOutcome
+            {
+                Import = scan,
+                WholeRejected = true,
+                Message = rootNote
+            };
+        }
+
         current.AppendedCount++;
         AddSegmentsLocked(current, accepted);
 
@@ -258,8 +308,55 @@ public sealed class QueueService : IDisposable
             Appended = true,
             AcceptedCount = accepted.Count,
             Message = $"已追加 {accepted.Count} 个{MediaKinds.KindLabel(locked)}到当前批次尾部（当前任务不受影响）。" +
-                      (rejectedSummary.Length > 0 ? $"\n本次已拒绝：{rejectedSummary}。" : string.Empty)
+                      rootNote +
+                      (rejectedSummary.Length > 0 || scan.Rejected.Count > 0 ? $"\n本次已拒绝：{rejectedSummary}。" : string.Empty)
         };
+    }
+
+    /// <summary>
+    /// 追加时的镜像根处理（V3.25.1）：根取"本批全部输入"的公共父目录，只增不减。
+    /// 入队阶段（还没有段开始）追加文件时，根自然扩展到覆盖全部文件，早建/晚建批次得到同一个根；
+    /// 批次已开始后追加别处的文件，根同样扩展——已完成项的产物已经落盘、位置不变，
+    /// 未开始的段按新根落盘（多出几层子目录），既不会重复产出，也不用拒绝用户的追加。
+    /// 唯一拒绝的情况是"跨盘根"：连公共父目录都不存在，无法给整批一个镜像根。
+    /// 返回给用户的补充说明（空字符串 = 无需提示）。
+    /// </summary>
+    private string ApplyMirrorRootLocked(Batch batch, List<ImportCandidate> accepted, ImportResult scan)
+    {
+        if (!string.Equals(batch.Settings.OutputMode, "external", StringComparison.OrdinalIgnoreCase)) return "";
+
+        var all = batch.Segments.SelectMany(s => s.Inputs).Concat(accepted.Select(c => c.Path)).ToList();
+        var widened = MediaKinds.CommonAncestor(all);
+        if (string.IsNullOrWhiteSpace(widened))
+        {
+            RejectAll(accepted, scan, RejectReason.OutputRootLocked,
+                "与本批已有文件不在同一个盘根下，无法共用输出镜像根；请先完成本批，或改用 source 输出模式");
+            return "新加入的文件与本批不在同一个盘根下，已全部拒绝。";
+        }
+
+        var previous = batch.Settings.MirrorRoot;
+        if (string.Equals(widened, previous, StringComparison.OrdinalIgnoreCase)) return "";
+
+        batch.Settings.MirrorRoot = widened;
+        return string.IsNullOrWhiteSpace(previous)
+            ? ""
+            : $"\n输出镜像根已从 {previous} 扩展到 {widened}：已完成项的产物位置不变，未开始的段按新根落盘。";
+    }
+
+    private static void RejectAll(List<ImportCandidate> candidates, ImportResult scan, RejectReason reason, string message)
+    {
+        foreach (var candidate in candidates)
+        {
+            scan.Candidates.Remove(candidate);
+            scan.KindCounts[candidate.Kind] = Math.Max(0, scan.CountOf(candidate.Kind) - 1);
+            scan.Rejected.Add(new ImportReject
+            {
+                Path = candidate.Path,
+                Kind = candidate.Kind,
+                Reason = reason,
+                Message = message
+            });
+        }
     }
 
     private void AddSegmentsLocked(Batch batch, List<ImportCandidate> candidates)
@@ -770,11 +867,17 @@ public sealed class QueueService : IDisposable
         var anyRunning = batch.Segments.Any(s => s.State == SegmentState.Running);
         var anyPending = batch.Segments.Any(s => s.State == SegmentState.Pending);
 
-        if (anyRunning || anyPending)
+        // 已取消的批次必须保持"已取消"：CancelBatch 之后这里曾经把它改回 Running，等最后一段
+        // 跑完又变成 Completed，历史里显示"已完成"，用户会以为整批都压完了。
+        if (batch.State == BatchState.Cancelled)
+        {
+            // 状态不改，只更新锁
+        }
+        else if (anyRunning || anyPending)
         {
             batch.State = _paused ? BatchState.Paused : (anyRunning ? BatchState.Running : BatchState.Idle);
         }
-        else if (batch.State != BatchState.Cancelled)
+        else
         {
             batch.State = BatchState.Completed;
         }
@@ -793,18 +896,25 @@ public sealed class QueueService : IDisposable
         if (_disposed) return;
         _disposed = true;
 
-        _cts.Cancel();
-        try { _worker?.Wait(TimeSpan.FromSeconds(5)); } catch { /* 忽略 */ }
-
+        // 先请求协作取消，再等 worker：反过来的话 worker 只会在 5 秒后再被要求取消。
         var running = _runningGroup;
         if (running is not null && running.Segments.Count > 0)
         {
-            // 退出前请求协作取消，避免留下半成品
             WriteCancelFile(running.Segments[0]);
             _runner.RequestCancel(running);
         }
 
-        _cts.Dispose();
-        _signal.Dispose();
+        _cts.Cancel();
+        var stopped = true;
+        try { stopped = _worker is null || _worker.Wait(TimeSpan.FromSeconds(5)); } catch { stopped = false; }
+
+        // worker 还没停下来就不释放 CTS / 信号量：RunAsync 里还会读 ct.IsCancellationRequested、
+        // 还会 await _signal.WaitAsync，提前 Dispose 只会把"干净退出"换成未观察的 ObjectDisposedException。
+        // 进程退出时这些句柄由操作系统回收。
+        if (stopped)
+        {
+            _cts.Dispose();
+            _signal.Dispose();
+        }
     }
 }

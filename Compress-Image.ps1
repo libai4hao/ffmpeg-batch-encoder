@@ -92,7 +92,13 @@
 
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory=$true)][string[]]$InputPath,
+    # -InputPath 与 -InputListPath 必须且只能给一个（worker 模式例外：worker 只读父进程的作业清单）。
+    [Parameter(Mandatory=$false)][string[]]$InputPath = @(),
+    # V3.25.1：列表输入。UTF-8 文本，一行一个文件；整批当作一个输入根，产物按相对根的路径镜像。
+    # 与 -InputPath 互斥。队列用它把一批散落图片合成一次调用（不再是每图一个根/一层目录）。
+    [string]$InputListPath = "",
+    # V3.25.1：显式镜像根，只在 -InputListPath 下生效（队列固定批次根，避免分块改变产物路径）。
+    [string]$MirrorRoot = "",
     [string]$OutputPath = "",
     # external（默认）= 集中输出目录，行为与 V3.22.1 完全一致；source = 产物落在各源文件父目录，
     # 命名 <base>.optimized.<target-ext>（PRD-V3.23.0 §5.2）。source 与 -OutputPath 互斥。
@@ -193,6 +199,30 @@ function Normalize-FullPath([string]$Path) {
     $rootPath = [IO.Path]::GetPathRoot($full)
     if ($full.Length -gt $rootPath.Length) { return $full.TrimEnd('\','/') }
     return $rootPath
+}
+
+function Get-CommonAncestorDir([string[]]$Paths) {
+    # 列表模式的镜像根：所有条目目录部分的公共前缀；跨盘（无公共根）返回 $null。
+    # 与视频/音频引擎同一实现：$keep = 0 与"只剩盘符"两个边界必须显式收口，
+    # 否则 PowerShell 的 0..-1 / 1..0 切片会拼出 "D:\D:" 这种非法根。
+    if ($Paths.Count -eq 0) { return $null }
+    $common = @((Split-Path -Parent $Paths[0]) -split '[\\/]' | Where-Object { $_ -ne "" })
+    if ($common.Count -eq 0) { return $null }
+    foreach ($path in $Paths) {
+        $dir = Split-Path -Parent $path
+        if ([string]::IsNullOrWhiteSpace($dir)) { return $null }
+        $parts = @($dir -split '[\\/]' | Where-Object { $_ -ne "" })
+        if ($parts.Count -eq 0) { return $null }
+        if ($parts[0] -ne $common[0]) { return $null }
+        $limit = [math]::Min($common.Count, $parts.Count)
+        $keep = 0
+        while ($keep -lt $limit -and $common[$keep].Equals($parts[$keep], [StringComparison]::OrdinalIgnoreCase)) { $keep++ }
+        if ($keep -eq 0) { return $null }
+        $common = @($common[0..($keep - 1)])
+    }
+    if ($common.Count -eq 0) { return $null }
+    if ($common.Count -eq 1) { return ($common[0] + [IO.Path]::DirectorySeparatorChar) }
+    return ($common[0] + [IO.Path]::DirectorySeparatorChar + ($common[1..($common.Count - 1)] -join [IO.Path]::DirectorySeparatorChar)).TrimEnd('\','/')
 }
 
 function Format-Clock([double]$Seconds) {
@@ -337,6 +367,64 @@ if (-not [string]::IsNullOrWhiteSpace($WorkerJobsFile)) {
 # 输出根与日志
 # ---------------------------------------------------------------------------
 $script:InputSpecs = New-Object System.Collections.Generic.List[object]
+# V3.25.1：列表输入（-InputListPath）。队列把一批显式文件交进来时，以前只能拆成 N 个
+# -InputPath 单文件根：多根必须标签唯一（同名图直接抛错），且每张图会被镜像到
+# <Out>\<基名>\<基名>.jpg。列表模式把整批当成一个输入根，产物按相对根的路径镜像，
+# 与"加一个目录"的布局一致；镜像根可由 -MirrorRoot 固定（队列分块时不再随分组漂移）。
+$script:ListMode = -not [string]::IsNullOrWhiteSpace($InputListPath)
+$script:ListItems = $null
+$script:ListSkipped = @()
+$InputPathProvided = @($InputPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -gt 0
+if ($null -eq $workerJob) {
+    if ($InputPathProvided -eq $script:ListMode) { throw "必须且只能指定 -InputPath 或 -InputListPath 之一。" }
+    if (-not [string]::IsNullOrWhiteSpace($MirrorRoot) -and -not $script:ListMode) {
+        throw "-MirrorRoot 只在 -InputListPath 下生效：目录模式与单文件模式的镜像根由输入自身决定，不接受覆盖。"
+    }
+    if ($script:ListMode -and $InputName.Count -gt 0) {
+        throw "-InputName 只用于 -InputPath 的多输入根标签；列表模式整批只有一个镜像根，不接受 -InputName。"
+    }
+}
+
+if ($script:ListMode) {
+    if (-not (Test-Path -LiteralPath $InputListPath -PathType Leaf)) { throw "输入列表文件不存在：$InputListPath" }
+    $listSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $listItems = New-Object System.Collections.Generic.List[object]
+    $listSkipped = New-Object System.Collections.Generic.List[string]
+    foreach ($line in @(Get-Content -LiteralPath $InputListPath -Encoding UTF8)) {
+        $entry = ([string]$line).Trim().Trim('"')
+        if ($entry.Length -eq 0 -or $entry.StartsWith('#')) { continue }
+        if (-not (Test-Path -LiteralPath $entry -PathType Leaf)) { $listSkipped.Add("$entry（不存在）"); continue }
+        $full = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $entry).Path)
+        if (-not $listSeen.Add($full)) { continue }
+        if ($script:ImageExtensions -notcontains [IO.Path]::GetExtension($full).ToLowerInvariant()) { $listSkipped.Add("$full（非图片扩展名）"); continue }
+        if ([IO.Path]::GetFileName($full) -match '\.optimized\.') { $listSkipped.Add("$full（本工具产物）"); continue }
+        $listItems.Add((Get-Item -LiteralPath $full))
+    }
+    if ($listItems.Count -eq 0) { throw "输入列表里没有可处理的图片文件：$InputListPath" }
+    $script:ListItems = $listItems
+    $script:ListSkipped = @($listSkipped)
+    if (-not [string]::IsNullOrWhiteSpace($MirrorRoot)) {
+        if (-not [IO.Path]::IsPathRooted($MirrorRoot)) { throw "-MirrorRoot 必须是绝对路径：$MirrorRoot" }
+        $listRoot = Normalize-FullPath ([IO.Path]::GetFullPath($MirrorRoot))
+        $listRootPrefix = $listRoot.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
+        $outside = @($listItems | Where-Object { -not $_.FullName.StartsWith($listRootPrefix, [StringComparison]::OrdinalIgnoreCase) })
+        if ($outside.Count -gt 0) {
+            $sample = (@($outside | Select-Object -First 3 | ForEach-Object { $_.FullName }) -join "；")
+            throw "-MirrorRoot（$listRoot）必须是列表里每个条目的父目录或更上层，以下 $($outside.Count) 个条目不在其下：$sample$(if ($outside.Count -gt 3) { ' …' } else { '' })"
+        }
+    } else {
+        $listRoot = Get-CommonAncestorDir ([string[]]@($listItems | ForEach-Object { $_.FullName }))
+        if ($null -eq $listRoot) { throw "列表中的文件跨多个磁盘根目录，无法推导镜像输出根；请分批传入或改用 -OutputMode source。" }
+    }
+    $script:InputSpecs.Add([pscustomobject]@{
+        Spec = $InputListPath
+        Path = Normalize-FullPath $listRoot
+        IsDirectory = $true
+        Leaf = ""
+    })
+    # 日志/事件里的"输入"一栏在列表模式下显示列表文件本身。
+    $InputPath = @($InputListPath)
+} else {
 foreach ($entry in $InputPath) {
     if (-not (Test-Path -LiteralPath $entry)) { throw "输入路径不存在：$entry" }
     $resolved = (Resolve-Path -LiteralPath $entry).ProviderPath
@@ -347,6 +435,7 @@ foreach ($entry in $InputPath) {
         IsDirectory = $isDirectory
         Leaf = if ($isDirectory) { Split-Path -Leaf (Normalize-FullPath $resolved) } else { [IO.Path]::GetFileNameWithoutExtension($resolved) }
     })
+}
 }
 if ($InputName.Count -gt 0 -and $InputName.Count -ne $script:InputSpecs.Count) {
     throw "-InputName 的数量（$($InputName.Count)）必须与 -InputPath 的数量（$($script:InputSpecs.Count)）一致。"
@@ -392,7 +481,10 @@ if ($OutputMode -eq "source") {
         if ($inputPrefixForCheck.StartsWith($outputPrefix, [StringComparison]::OrdinalIgnoreCase)) {
             throw "输出目录不能是输入目录的父目录，否则下一轮会把输出当输入：$($script:OutputRoot)"
         }
-        if ($outputPrefix.StartsWith($inputPrefixForCheck, [StringComparison]::OrdinalIgnoreCase)) {
+        # 列表模式不扫描目录，"产物被下一轮当输入"这个前提不存在（视频/音频引擎同样在列表模式
+        # 跳过这条）。镜像根本身常常就是输出根的祖先——例如输入 D:\media\100，输出 D:\media\encoded
+        # ——这里若沿用扫描口径会把合法的队列批次直接拒掉。
+        if (-not $script:ListMode -and $outputPrefix.StartsWith($inputPrefixForCheck, [StringComparison]::OrdinalIgnoreCase)) {
             throw "输出目录不能位于输入目录之内，否则扫描会把自己的产物当输入：$($script:OutputRoot)"
         }
     }
@@ -1057,6 +1149,24 @@ if ($null -ne $workerJob) {
     }
     $planned = @($work | Where-Object { [string]::IsNullOrEmpty($_.Status) })
 } else {
+if ($script:ListMode) {
+    # 列表模式：整批一个镜像根，没有根标签（产物 = 输出根 + 相对根的路径），
+    # 与"加一个目录"的布局一致；同名图不再触发"输入根标签重复"。
+    $items = New-Object System.Collections.Generic.List[object]
+    $listRoot = $script:InputSpecs[0].Path
+    $listRootPrefix = $listRoot.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
+    foreach ($file in $script:ListItems) {
+        $relative = if ($file.FullName.StartsWith($listRootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            $file.FullName.Substring($listRootPrefix.Length)
+        } else { $file.Name }
+        $items.Add([pscustomobject]@{
+            File = $file
+            RelativePath = $relative
+            Label = ""
+            RootPath = $listRoot
+        })
+    }
+} else {
 $useLabel = $script:InputSpecs.Count -gt 1
 $labelSeen = @{}
 $items = New-Object System.Collections.Generic.List[object]
@@ -1098,6 +1208,7 @@ foreach ($index in 0..($script:InputSpecs.Count - 1)) {
         })
     }
 }
+}
 
 # 扫描过滤：_logs、中断残留的 partial 产物、本工具的 .optimized.* 产物都要跳过，
 # 否则下一轮会把它们当输入（source 模式产物就在源目录里，这条过滤是幂等重跑的关键）。
@@ -1121,6 +1232,10 @@ if ($items.Count -eq 0) {
 # ---------------------------------------------------------------------------
 # 预检：探测 + 门禁（不做任何编码）
 # ---------------------------------------------------------------------------
+if ($script:ListMode -and $script:ListSkipped.Count -gt 0) {
+    $sample = (@($script:ListSkipped | Select-Object -First 5) -join '；')
+    Write-Log "输入列表中有 $($script:ListSkipped.Count) 条被跳过（不存在 / 非图片扩展名 / 本工具产物）：$sample$(if ($script:ListSkipped.Count -gt 5) { ' …' } else { '' })" "WARN" "input-list-entries-skipped" @{ count=$script:ListSkipped.Count; sample=$sample }
+}
 Write-Log "批次开始 | 输入=$($InputPath -join '; ') 输出=$($script:OutputRoot) profile=$Profile 目标格式=$TargetFormat 候选=$($items.Count)" "INFO" "batch-start" @{
     input = ($InputPath -join '; ')
     output = $script:OutputRoot

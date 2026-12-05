@@ -13,6 +13,11 @@ param(
     # 不受 -Recursive / -ExcludeAmbiguousExtensions 影响，但输出镜像、碰撞预检、取消与续跑语义
     # 与目录模式完全一致（镜像根取所有条目的公共父目录；跨盘时只能配 -OutputMode source）。
     [string]$InputListPath = "",
+    # V3.25.1：显式镜像根，只在 -InputListPath 下生效。列表模式默认用"所有条目的公共父目录"当镜像根，
+    # 但那个根取决于"这一次和谁凑在一趟里"：队列按 -ChunkSize 分组时，同一文件会随分组变化落到
+    # 不同的输出子目录。调用方（队列）把批次根固定下来传进来，输出路径就与分组解耦。
+    # 给了就必须是每个条目的祖先（或等于其父目录），否则启动即抛错；跨盘列表只能配 -OutputMode source。
+    [string]$MirrorRoot = "",
     [string]$OutputPath = "",
     [ValidateSet("live","movie","mmd")][string]$Profile = "live",
     [ValidateSet("auto","x265","amf-hevc")][string]$Encoder = "auto",
@@ -257,6 +262,9 @@ function Test-VideoFileName([string]$Name) {
 $hasInputPath = -not [string]::IsNullOrWhiteSpace($InputPath)
 $hasInputList = -not [string]::IsNullOrWhiteSpace($InputListPath)
 if ($hasInputPath -eq $hasInputList) { throw "必须且只能指定 -InputPath 或 -InputListPath 之一。" }
+if (-not [string]::IsNullOrWhiteSpace($MirrorRoot) -and -not $hasInputList) {
+    throw "-MirrorRoot 只在 -InputListPath 下生效：目录模式与单文件模式的镜像根由输入自身决定，不接受覆盖。"
+}
 $script:ListMode = $hasInputList
 $script:ListFiles = $null
 
@@ -276,9 +284,15 @@ function Get-CommonAncestorDir([string[]]$Paths) {
         $limit = [math]::Min($common.Count, $parts.Count)
         $keep = 0
         while ($keep -lt $limit -and $common[$keep].Equals($parts[$keep], [StringComparison]::OrdinalIgnoreCase)) { $keep++ }
+        # $keep -eq 0 表示连盘符都不再相同；$common[0..-1] 在 PowerShell 里是"取首尾两个元素"，
+        # 不是空数组，直接切片会把状态改坏，必须在这里收口。
+        if ($keep -eq 0) { return $null }
         $common = @($common[0..($keep - 1)])
     }
     if ($common.Count -eq 0) { return $null }
+    # 只有盘符一个组件（文件都在盘根）时，$common[1..0] 会取到 $null 与盘符本身，
+    # 拼出 "D:\D:" 这种非法根；这里单独返回带分隔符的盘根。
+    if ($common.Count -eq 1) { return ($common[0] + [IO.Path]::DirectorySeparatorChar) }
     return ($common[0] + [IO.Path]::DirectorySeparatorChar + ($common[1..($common.Count - 1)] -join [IO.Path]::DirectorySeparatorChar)).TrimEnd('\','/')
 }
 
@@ -287,6 +301,12 @@ if ($script:ListMode) {
     $listSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $listItems = New-Object System.Collections.Generic.List[object]
     $listSkipped = New-Object System.Collections.Generic.List[string]
+    # 列表模式不扫描目录，但"一键把输出目录也列进来"和"列表里混着上次中断的 partial"仍然很常见：
+    # 这两类由推导产生（不是用户点名要压的文件），按扫描口径排除，避免把产物再压一遍。
+    $listOutputPrefix = ""
+    if ($OutputMode -ne "source" -and -not [string]::IsNullOrWhiteSpace($OutputPath)) {
+        $listOutputPrefix = (Normalize-FullPath $OutputPath).TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
+    }
     foreach ($line in @(Get-Content -LiteralPath $InputListPath -Encoding UTF8)) {
         $entry = ([string]$line).Trim().Trim('"')
         if ($entry.Length -eq 0 -or $entry.StartsWith('#')) { continue }
@@ -294,18 +314,32 @@ if ($script:ListMode) {
         $full = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $entry).Path)
         if (-not $listSeen.Add($full)) { continue }
         if (-not (Test-VideoFileName ([IO.Path]::GetFileName($full)))) { $listSkipped.Add("$full（非视频扩展名）"); continue }
+        if ($listOutputPrefix -and $full.StartsWith($listOutputPrefix, [StringComparison]::OrdinalIgnoreCase)) { $listSkipped.Add("$full（位于输出目录内）"); continue }
+        if ([IO.Path]::GetFileName($full) -match '(?i)\.partial\.mp4(?:\.estimate\.mp4)?$') { $listSkipped.Add("$full（中断残留的临时文件）"); continue }
         $listItems.Add((Get-Item -LiteralPath $full))
     }
     if ($listItems.Count -eq 0) { throw "输入列表里没有可处理的视频文件：$InputListPath" }
     $script:ListFiles = $listItems
     # 日志文件此时还没建好，被跳过的条目先存着，等 Write-Log 可用后统一记一条 WARN。
     $script:ListSkipped = @($listSkipped)
-    $commonRoot = Get-CommonAncestorDir ([string[]]@($listItems | ForEach-Object { $_.FullName }))
-    if ($null -eq $commonRoot) {
-        if ($OutputMode -ne "source") {
-            throw "列表中的文件跨多个磁盘根目录，无法推导镜像输出根；请改用 -OutputMode source 或分批传入。"
+    if (-not [string]::IsNullOrWhiteSpace($MirrorRoot)) {
+        # 显式镜像根：批次根由调用方固定，分块/分组不再改变产物路径。
+        if (-not [IO.Path]::IsPathRooted($MirrorRoot)) { throw "-MirrorRoot 必须是绝对路径：$MirrorRoot" }
+        $commonRoot = Normalize-FullPath $MirrorRoot
+        $mirrorPrefix = $commonRoot.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
+        $outside = @($listItems | Where-Object { -not $_.FullName.StartsWith($mirrorPrefix, [StringComparison]::OrdinalIgnoreCase) })
+        if ($outside.Count -gt 0) {
+            $sample = (@($outside | Select-Object -First 3 | ForEach-Object { $_.FullName }) -join "；")
+            throw "-MirrorRoot（$commonRoot）必须是列表里每个条目的父目录或更上层，以下 $($outside.Count) 个条目不在其下：$sample$(if ($outside.Count -gt 3) { ' …' } else { '' })"
         }
-        $commonRoot = Split-Path -Parent $listItems[0].FullName
+    } else {
+        $commonRoot = Get-CommonAncestorDir ([string[]]@($listItems | ForEach-Object { $_.FullName }))
+        if ($null -eq $commonRoot) {
+            if ($OutputMode -ne "source") {
+                throw "列表中的文件跨多个磁盘根目录，无法推导镜像输出根；请改用 -OutputMode source 或分批传入。"
+            }
+            $commonRoot = Split-Path -Parent $listItems[0].FullName
+        }
     }
     $script:InputRoot = Normalize-FullPath $commonRoot
     $inputIsDirectory = $false

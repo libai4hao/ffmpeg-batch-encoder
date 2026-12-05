@@ -85,6 +85,7 @@ public static class QueueTui
             void Refresh()
             {
                 var batch = service.CurrentBatch;
+                var segments = service.SegmentsSnapshot();
                 var locked = service.LockedMediaKind;
                 var paused = service.IsPaused;
 
@@ -92,7 +93,7 @@ public static class QueueTui
                 var stateText = batch is null
                     ? "队列为空"
                     : $"{MediaKinds.KindLabel(batch.MediaKind)}批次 {StateLabel(batch.State, paused)}";
-                status.Text = $"状态：{stateText}    {lockText}    段数 {(batch?.Segments.Count ?? 0)}    已暂停：{(paused ? "是" : "否")}";
+                status.Text = $"状态：{stateText}    {lockText}    段数 {segments.Length}    已暂停：{(paused ? "是" : "否")}";
 
                 var running = service.RunningSegment;
                 if (running is null)
@@ -110,8 +111,8 @@ public static class QueueTui
 
                 if (batch is not null)
                 {
-                    var lines = new List<string>(batch.Segments.Count);
-                    foreach (var segment in batch.Segments)
+                    var lines = new List<string>(segments.Length);
+                    foreach (var segment in segments)
                     {
                         var extra = segment.State switch
                         {
@@ -138,11 +139,12 @@ public static class QueueTui
                     var output = string.Equals(s.OutputMode, "source", StringComparison.OrdinalIgnoreCase)
                         ? "源文件旁"
                         : (string.IsNullOrWhiteSpace(s.OutputRoot) ? "(未设置输出根)" : s.OutputRoot);
+                    int Count(SegmentState state) => segments.Count(x => x.State == state);
                     batchInfo.Text =
                         $"批次：{MediaKinds.KindLabel(batch.MediaKind)} / {ProfileText(batch)} / 输出 {output} / 已追加 {batch.AppendedCount}    " +
-                        $"完成 {batch.CountOf(SegmentState.Completed)} · 失败 {batch.CountOf(SegmentState.Failed)} · " +
-                        $"取消 {batch.CountOf(SegmentState.Cancelled)} · 中断 {batch.CountOf(SegmentState.Interrupted)} · " +
-                        $"等待 {batch.CountOf(SegmentState.Pending)}";
+                        $"完成 {Count(SegmentState.Completed)} · 失败 {Count(SegmentState.Failed)} · " +
+                        $"取消 {Count(SegmentState.Cancelled)} · 中断 {Count(SegmentState.Interrupted)} · " +
+                        $"等待 {Count(SegmentState.Pending)}";
                 }
                 else
                 {
