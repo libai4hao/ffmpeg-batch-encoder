@@ -13,6 +13,7 @@
 - **复核修复（同日 code review）**：
   - P1：`-Thumbnail source` 遇到 60~512 KB 的源封面会在 `$oversize.source` 上抛 `Exception setting "source"`，整条文件判 `FAILED`、0 产物（`Test-ThumbnailImage` 的成功对象没有 `source` 属性，StrictMode 下赋值即炸）。改为独立变量 `$oversizeSource`/`$acceptedSource`，并补 114 KB 源封面端到端用例。
   - P2：`Export-SourceCover` 只看长边/旋转/SAR 就直通，超 512 KB 的 JPEG 三档都复制同一张、稳定无封面；现在复制后超硬上限即删除并改走重编。`-Thumbnail source` 源封面读不出时不再重复导出三档（`break`）。回填脚本在 `NO_SIDECAR`/`SIDECAR_SIZE_MISMATCH` 时明说下一批会判 `SKIPPED_UNTRACKED_EXISTING`/`SKIPPED_INVALID_EXISTING` 拒收。
+  - 超时收敛：封面在编码前、挂起/验证看门狗之外，原来单步沿用 `-ProbeTimeoutSeconds`（120 秒），三档叠加后源封面读不出或封面解码校验被卡住会给单文件加约 6 分钟。现在封面单步 10 秒、整个三档阶段 20 秒预算，超时按 `thumbnail-failed`（原因 `THUMBNAIL_TIMEOUT`）降级为无封面；`Test-Stall-Watchdog` 394 s→24 s、`Test-Verify-Timeout` 408 s→37 s。
   - 文档：测试计数（Thumbnail 53 / Manifest-Migration 28 / Resume-Fingerprint 16 / Media-Contract 57 / Queue 27）、示例路径去本机真实目录、封面体积实测 11~43 KB、5.1 只跑过 `-WhatIf` 的表述、`FingerprintMode` CSV 列序、`thumbnailMissing` 与 `thumbnail-missing-summary` 入表。
 
 **已知限制**：封面参数变化不会补写已有产物（V3.24.1 的 remux 路径，当前用 `-Overwrite` 或回填脚本）；资源管理器有缩略图缓存，验收时改名或清 `thumbcache` 再看；封面是画面内容，敏感素材用 `-Thumbnail none` 或 `-ThumbnailPercent` 换位置。

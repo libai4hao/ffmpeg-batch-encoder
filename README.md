@@ -462,6 +462,7 @@ V3.23 及更早的 `.hevc.mp4` 在没装 HEVC 视频扩展的 Windows 上没有�
 
 - **尺寸与体积**：长边上限 640，按封面自身宽高比缩放，竖屏落在高度上（360x640），小图不放大；目标 60 KB、硬上限 512 KB；超目标先降质量（q+3、q+6），第三档再把长边缩到 75%，每档都真解码通过才采用。单文件通常只加 11~43 KB（本机 9 集实测）。
 - **失败不拖累编码**：取帧/继承失败一律 WARN `thumbnail-failed`、按无封面发布，文件本身仍 `SUCCESS`。
+- **封面有自己的时间上限**：单步 10 秒、整个三档阶段 20 秒。封面在编码前、两条看门狗之外跑，若沿用 120 秒探测超时，一次挂起就会被三档放大成 6 分钟；超时按 `thumbnail-failed`（原因 `THUMBNAIL_TIMEOUT`）降级为无封面，批次继续。
 - **老产物不重压**：V3.24.0 之前压出来的文件不会为了封面重跑。续跑时按其清单正常复用并 WARN `output-without-thumbnail`；要补封面用下面的回填脚本，或对该文件 `-Overwrite`。只改封面参数也只 WARN `thumbnail-params-changed`（remux 补写留 V3.24.1）。
 - **怎么确认生效**：`ffprobe -show_entries stream=index,codec_name:stream_disposition=attached_pic <文件>` 应看到第二条 `mjpeg` 且 `attached_pic=1`；资源管理器里如果还是旧图/空白，是缩略图缓存——改个文件名或清 `thumbcache` 再看，不是没写进去。
 - **隐私**：封面是画面内容，会出现在缩略图和预览里。默认取 10% 帧（不是首帧），敏感素材用 `-Thumbnail none`，或用 `-ThumbnailPercent` 换一个不敏感的位置。
