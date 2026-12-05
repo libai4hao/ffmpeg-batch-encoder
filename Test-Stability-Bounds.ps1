@@ -92,7 +92,7 @@ try {
     $aIn = Join-Path $WorkDirectory 'A-in'
     $aOut = Join-Path $WorkDirectory 'A-out'
     New-Item -ItemType Directory -Path $aIn, $aOut -Force | Out-Null
-    & $pwshExe -NoProfile -File $videoScript -InputPath $aIn -OutputPath $aOut -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 2>&1 | Out-Null
+    & $pwshExe -NoProfile -File $videoScript -InputPath $aIn -OutputPath $aOut -LogDirectory (Join-Path $aOut '_logs') -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 2>&1 | Out-Null
     $aEvents = Get-LatestEventText (Join-Path $aOut '_logs') 'events-*.jsonl'
     $aOn = ([regex]::Matches($aEvents, 'keep-awake-on')).Count
     $aOff = ([regex]::Matches($aEvents, 'keep-awake-off')).Count
@@ -106,7 +106,7 @@ try {
     $bOut = Join-Path $WorkDirectory 'B-out'
     New-Item -ItemType Directory -Path $bIn, $bOut -Force | Out-Null
     & $ffmpeg -hide_banner -loglevel error -f lavfi -i 'testsrc=size=64x48:rate=5:duration=1' -c:v libx264 -pix_fmt yuv420p (Join-Path $bIn 'clip.mp4') -y 2>&1 | Out-Null
-    & $pwshExe -NoProfile -File $videoScript -InputPath $bIn -OutputPath $bOut -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 2>&1 | Out-Null
+    & $pwshExe -NoProfile -File $videoScript -InputPath $bIn -OutputPath $bOut -LogDirectory (Join-Path $bOut '_logs') -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 2>&1 | Out-Null
     $bEvents = Get-LatestEventText (Join-Path $bOut '_logs') 'events-*.jsonl'
     $bOn = ([regex]::Matches($bEvents, 'keep-awake-on')).Count
     $bOff = ([regex]::Matches($bEvents, 'keep-awake-off')).Count
@@ -127,8 +127,8 @@ try {
         $bmp.Save((Join-Path $cIn 'pic.png'), [Drawing.Imaging.ImageFormat]::Png)
     } finally { $bmp.Dispose() }
 
-    & $pwshExe -NoProfile -File $imageScript -InputPath $cEmpty -OutputPath $cOut -VipsPath $VipsPath 2>&1 | Out-Null
-    & $pwshExe -NoProfile -File $imageScript -InputPath $cIn -OutputPath $cOut -VipsPath $VipsPath 2>&1 | Out-Null
+    & $pwshExe -NoProfile -File $imageScript -InputPath $cEmpty -OutputPath $cOut -LogDirectory (Join-Path $cOut '_logs') -VipsPath $VipsPath 2>&1 | Out-Null
+    & $pwshExe -NoProfile -File $imageScript -InputPath $cIn -OutputPath $cOut -LogDirectory (Join-Path $cOut '_logs') -VipsPath $VipsPath 2>&1 | Out-Null
     $cCsv = (Get-ChildItem -LiteralPath (Join-Path $cOut '_logs') -Filter 'report-image-*.csv' -File | Sort-Object LastWriteTime | Select-Object -Last 1).FullName
     $cStatus = Get-StatusOf $cCsv 'pic.png'
     Check '图片/空目录后同根批次不 LOCKED' (($cStatus -ne "") -and ($cStatus -ne 'SKIPPED_LOCKED')) "status=$cStatus"
@@ -165,7 +165,7 @@ Start-Sleep -Seconds 120
     while (-not (Test-Path -LiteralPath $holderFlag) -and $waited -lt 40) { Start-Sleep -Milliseconds 250; $waited++ }
     $held = Test-Path -LiteralPath $holderFlag
     if ($held) { Stop-Process -Id $holder.Id -Force; Start-Sleep -Milliseconds 1000 }
-    & $pwshExe -NoProfile -File $imageScript -InputPath $cIn -OutputPath $dOut -VipsPath $VipsPath 2>&1 | Out-Null
+    & $pwshExe -NoProfile -File $imageScript -InputPath $cIn -OutputPath $dOut -LogDirectory (Join-Path $dOut '_logs') -VipsPath $VipsPath 2>&1 | Out-Null
     if (-not $witness.HasExited) { Stop-Process -Id $witness.Id -Force }
     $dEvents = Get-LatestEventText (Join-Path $dOut '_logs') 'events-image-*.jsonl'
     $dAdopted = $dEvents -match 'mutex-abandoned-adopted'
@@ -189,7 +189,7 @@ Start-Sleep -Seconds 120
         [Array]::Copy($bytes, $sliced, $keep)
         [IO.File]::WriteAllBytes((Join-Path $eIn $pair[1]), $sliced)
     }
-    & $pwshExe -NoProfile -File $imageScript -InputPath $eIn -OutputPath $eOut -VipsPath $VipsPath -RequireCompleteFile 2>&1 | Out-Null
+    & $pwshExe -NoProfile -File $imageScript -InputPath $eIn -OutputPath $eOut -LogDirectory (Join-Path $eOut '_logs') -VipsPath $VipsPath -RequireCompleteFile 2>&1 | Out-Null
     $eCsv = (Get-ChildItem -LiteralPath (Join-Path $eOut '_logs') -Filter 'report-image-*.csv' -File | Sort-Object LastWriteTime | Select-Object -Last 1).FullName
     foreach ($name in @('ok.jpg', 'ok.png', 'ok.webp')) {
         $status = Get-StatusOf $eCsv $name

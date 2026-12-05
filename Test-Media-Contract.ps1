@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-# TEST-COUNT: 60
+# TEST-COUNT: 65
 
 <#
 .SYNOPSIS
@@ -560,6 +560,40 @@ if ($null -ne $argsFn) {
     Add-Result "封面作用域" "限域项齐全且两条编码器分支都改到" "Compress-Video.ps1 定义 New-FfmpegArgs" "未找到函数" "FAIL"
     Add-Result "封面作用域" "封面 map 排在音频/字幕之后" "Compress-Video.ps1 定义 New-FfmpegArgs" "未找到函数" "FAIL"
 }
+
+# ----------------------------------------------
+# 日志落点契约（V3.25.15）：三个引擎都能被指定落点，默认不再写 _logs
+# ----------------------------------------------
+$imageText = Get-Content -LiteralPath $imageScript -Raw
+$audioScript = Join-Path $RepoRoot "Compress-Audio.ps1"
+$audioText = if (Test-Path -LiteralPath $audioScript -PathType Leaf) { Get-Content -LiteralPath $audioScript -Raw } else { "" }
+$videoHasLogDir = $videoText -match '\[string\]\$LogDirectory'
+$imageHasLogDir = $imageText -match '\[string\]\$LogDirectory'
+# 音频保留旧参数名，靠 Alias 让 -LogDirectory 也能用；老命令行因此不用改
+$audioHasLogDir = ($audioText -match '\[string\]\$LogDir') -and ($audioText -match "\[Alias\('LogDirectory'\)\]")
+Add-Result "日志落点" "三个引擎都接受 -LogDirectory" '视频/图片声明 [string]$LogDirectory，音频以 Alias(LogDirectory) 暴露' "video=$videoHasLogDir image=$imageHasLogDir audio=$audioHasLogDir" $(if ($videoHasLogDir -and $imageHasLogDir -and $audioHasLogDir) { "PASS" } else { "FAIL" })
+
+$noOutputLogs = @('Compress-Video.ps1','Compress-Image.ps1','Compress-Audio.ps1' | Where-Object {
+        $body = Get-Content -LiteralPath (Join-Path $RepoRoot $_) -Raw
+        $body -match 'Join-Path\s+\$script:OutputRoot\s+"?_logs"?' -or $body -match 'Join-Path\s+\$OutputPath\s+''?_logs''?'
+    })
+Add-Result "日志落点" "默认落点不再是 <输出根>\_logs" '三个引擎都没有 Join-Path <输出根> "_logs" 的默认分支' $(if ($noOutputLogs.Count -eq 0) { "已移除" } else { "仍存在：$($noOutputLogs -join ', ')" }) $(if ($noOutputLogs.Count -eq 0) { "PASS" } else { "FAIL" })
+
+$defaultRootOk = ($videoText -match 'FFmpegBatchEncoder') -and ($videoText -match 'LocalApplicationData') -and
+                 ($imageText -match 'FFmpegBatchEncoder') -and ($audioText -match 'FFmpegBatchEncoder')
+Add-Result "日志落点" "默认根是用户级日志根" '三个引擎都用 LocalApplicationData\FFmpegBatchEncoder\logs' $(if ($defaultRootOk) { "一致" } else { "有脚本未用默认根" }) $(if ($defaultRootOk) { "PASS" } else { "FAIL" })
+
+$fallbackOk = ($videoText -match 'ffmpeg-batch-encoder-plan-') -and ($videoText -match 'log-dir-fallback') -and
+              ($imageText -match 'ffmpeg-batch-encoder-image-logs-') -and ($audioText -match 'ffmpeg-batch-encoder-audio-logs-')
+Add-Result "日志落点" "建不出来时降级到临时目录并留痕" '三个引擎都有 %TEMP% 降级路径，视频写 log-dir-fallback 事件' $(if ($fallbackOk) { "齐全" } else { "缺降级或事件" }) $(if ($fallbackOk) { "PASS" } else { "FAIL" })
+
+$runnerPath = Join-Path $RepoRoot "queue\src\Fbe.Queue.Core\EngineRunner.cs"
+$runnerOk = $false
+if (Test-Path -LiteralPath $runnerPath -PathType Leaf) {
+    $runnerText = Get-Content -LiteralPath $runnerPath -Raw
+    $runnerOk = ($runnerText -match '"\-LogDirectory"') -and ($runnerText -match 'Path\.Combine\(_logDir, "jobs", jobId\)')
+}
+Add-Result "日志落点" "队列按 job 指定引擎日志目录" 'EngineRunner 传 -LogDirectory <logDir>\jobs\<jobId>' $(if ($runnerOk) { "已接线" } else { "未接线" }) $(if ($runnerOk) { "PASS" } else { "FAIL" })
 
 # ----------------------------------------------
 # 汇总

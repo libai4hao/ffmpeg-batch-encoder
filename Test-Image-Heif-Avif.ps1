@@ -312,7 +312,7 @@ try {
         if (-not $made) {
             Add-Result "AVIF 默认落 JPEG" "样本生成" "heifsave --compression av1 成功" "本构建没有 AV1 编码器，用例跳过" "SKIP"
         } else {
-            $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+            $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
             $rows = Get-ReportRows $out
             Test-StatusSet "AVIF 默认落 JPEG" $rows @{ "plain.avif" = "SUCCESS" }
 
@@ -358,7 +358,7 @@ try {
             [void][IO.Directory]::CreateDirectory($outPng)
 
             # 目标格式从源推导成 JPEG 时启动期校验不触发，必须由逐文件守卫拦下（不能默认黑底）
-            $strict = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outStrict, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+            $strict = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outStrict, "-LogDirectory", (Join-Path $outStrict "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
             $strictRows = Get-ReportRows $outStrict
             $strictRow = Get-Row $strictRows "alpha.avif"
             $status = if ($strictRow) { [string]$strictRow.Status } else { "(无记录)" }
@@ -366,12 +366,12 @@ try {
             $strictProduced = @(Get-ImageOutputs $outStrict)
             Add-Result "AVIF 带 alpha" "不给底色必须拒绝" "FAILED 且原因含 AlphaBackground、0 产物" "$status / $reason / $($strictProduced.Count) 个产物" $(if ($status -eq "FAILED" -and $reason -like "*AlphaBackground*" -and $strictProduced.Count -eq 0 -and $strict.ExitCode -eq 1) { "PASS" } else { "FAIL" })
 
-            $withBg = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outBg, "-Profile", "photo", "-AlphaBackground", "255 255 255", "-VipsPath", $script:Vips, "-ExitWithCode")
+            $withBg = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outBg, "-LogDirectory", (Join-Path $outBg "_logs"), "-Profile", "photo", "-AlphaBackground", "255 255 255", "-VipsPath", $script:Vips, "-ExitWithCode")
             $bgRow = Get-Row (Get-ReportRows $outBg) "alpha.avif"
             $bgStatus = if ($bgRow) { [string]$bgRow.Status } else { "(无记录)" }
             Add-Result "AVIF 带 alpha" "给白底后转 JPEG" "SUCCESS 且 exit=0" "$bgStatus / exit=$($withBg.ExitCode)" $(if ($bgStatus -eq "SUCCESS" -and $withBg.ExitCode -eq 0) { "PASS" } else { "FAIL" })
 
-            $pngRun = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outPng, "-Profile", "photo", "-TargetFormat", "PNG", "-VipsPath", $script:Vips, "-ExitWithCode")
+            $pngRun = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outPng, "-LogDirectory", (Join-Path $outPng "_logs"), "-Profile", "photo", "-TargetFormat", "PNG", "-VipsPath", $script:Vips, "-ExitWithCode")
             $pngRow = Get-Row (Get-ReportRows $outPng) "alpha.avif"
             $pngStatus = if ($pngRow) { [string]$pngRow.Status } else { "(无记录)" }
             $pngHeader = Get-HeaderFields (Join-Path $outPng "alpha.png")
@@ -389,7 +389,7 @@ try {
         New-HeicContainerSample (Join-Path $src "photo.heic")
         New-HeicContainerSample (Join-Path $src "photo.heif")
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         Test-StatusSet "HEIC 明确拒绝" $rows @{
             "photo.heic" = "SKIPPED_UNSUPPORTED_FORMAT"
@@ -416,7 +416,7 @@ try {
         Remove-TempFile $gray
         Remove-TempFile $plain
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         Test-StatusSet "伪装扩展名" $rows @{ "fake.avif" = "SKIPPED_FORMAT_MISMATCH" }
         $produced = @(Get-ImageOutputs $out)

@@ -328,7 +328,7 @@ try {
         New-AnimatedWebp (Join-Path $src "anim.webp") $tmp
         New-Apng (Join-Path $src "anim.png") $tmp
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         Test-StatusSet "动图与多页" $rows @{
             "anim.gif"  = "SKIPPED_ANIMATED_OR_MULTIPAGE"
@@ -361,7 +361,7 @@ try {
         for ($i = 0; $i -lt $junk.Length; $i++) { $junk[$i] = 0x41 }
         [IO.File]::WriteAllBytes((Join-Path $src "tail.jpg"), [byte[]]($bytes + $junk))
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
 
         $empty = $rows | Where-Object File -eq "empty.jpg"
@@ -397,12 +397,12 @@ try {
         [void][IO.Directory]::CreateDirectory($outLoose)
 
         # 不带开关：与历史行为一致，截断的 JPEG 被 libvips 容错解码后照常发布。
-        $null = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outLoose, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $null = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outLoose, "-LogDirectory", (Join-Path $outLoose "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $looseTrunc = (Get-ReportRows $outLoose) | Where-Object File -eq "trunc.jpg"
         Add-Result "完整性开关" "默认不启用（兼容旧行为）" "trunc.jpg 非 FAILED" "$(if ($looseTrunc) { $looseTrunc.Status } else { '(无记录)' })" $(if ($looseTrunc -and $looseTrunc.Status -ne "FAILED") { "PASS" } else { "FAIL" })
 
         # 打开开关：截断源直接 FAILED、不落产物、exit 1；尾部带垃圾但结束标记齐全的仍然放行。
-        $strict = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outStrict, "-Profile", "photo", "-RequireCompleteFile", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $strict = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outStrict, "-LogDirectory", (Join-Path $outStrict "_logs"), "-Profile", "photo", "-RequireCompleteFile", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $outStrict
         $strictTrunc = $rows | Where-Object File -eq "trunc.jpg"
         $truncStatus = if ($strictTrunc) { [string]$strictTrunc.Status } else { "(无记录)" }
@@ -433,7 +433,7 @@ try {
         New-AnimatedGif $gif $gifTmp
         Copy-Item -LiteralPath $gif -Destination (Join-Path $src "gifnamed.png")
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         Test-StatusSet "伪装扩展名" $rows @{
             "spoof.webp"   = "SKIPPED_FORMAT_MISMATCH"

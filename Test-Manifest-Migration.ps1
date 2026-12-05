@@ -113,11 +113,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "生成视频样片失败" }
     $originalBytes = [IO.File]::ReadAllBytes($clip)
     $originalTicks = (Get-Item -LiteralPath $clip).LastWriteTimeUtc.Ticks
-    & $videoScript -InputPath $v1In -OutputPath $v1Out -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Preset veryfast -CRF 34 -NoProgress | Out-Null
+    & $videoScript -InputPath $v1In -OutputPath $v1Out -LogDirectory (Join-Path $v1Out '_logs') -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Preset veryfast -CRF 34 -NoProgress | Out-Null
     $manifest = (Get-ChildItem -LiteralPath $v1Out -Recurse -Filter "*.ffmpeg-batch.json" -File | Select-Object -First 1).FullName
     Remove-FingerprintFields $manifest "Video"
 
-    & $videoScript -InputPath $v1In -OutputPath $v1Out -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Preset veryfast -CRF 34 -NoProgress | Out-Null
+    & $videoScript -InputPath $v1In -OutputPath $v1Out -LogDirectory (Join-Path $v1Out '_logs') -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Preset veryfast -CRF 34 -NoProgress | Out-Null
     $stale = Get-Row $v1Out "clip.mp4"
     Add-Result "视频" "旧清单判 stale" "SKIPPED_STALE_EXISTING/MANIFEST_HAS_NO_SOURCE_SHA256" ("$($stale.Status)/$($stale.SkipReason)") `
         ($stale.Status -eq "SKIPPED_STALE_EXISTING" -and $stale.SkipReason -eq "MANIFEST_HAS_NO_SOURCE_SHA256")
@@ -145,7 +145,7 @@ try {
         $outputPath = (Get-ChildItem -LiteralPath $v1Out -Recurse -File -Filter "*.mp4" | Where-Object { $_.Name -notlike "*.ffmpeg-batch*" } | Select-Object -First 1).FullName
     }
     $outputWriteTime = (Get-Item -LiteralPath $outputPath).LastWriteTimeUtc
-    & $videoScript -InputPath $v1In -OutputPath $v1Out -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Preset veryfast -CRF 34 -NoProgress | Out-Null
+    & $videoScript -InputPath $v1In -OutputPath $v1Out -LogDirectory (Join-Path $v1Out '_logs') -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Preset veryfast -CRF 34 -NoProgress | Out-Null
     $resumed = Get-Row $v1Out "clip.mp4"
     Add-Result "视频" "补写后复用旧产物" "SKIPPED_EXISTS" ("$($resumed.Status)/$($resumed.SkipReason)") ($resumed.Status -eq "SKIPPED_EXISTS")
     Add-Result "视频" "产物未被重写" "mtime 不变" ((Get-Item -LiteralPath $outputPath).LastWriteTimeUtc.ToString("o")) ((Get-Item -LiteralPath $outputPath).LastWriteTimeUtc -eq $outputWriteTime)
@@ -169,7 +169,7 @@ try {
     }
     $thumbnailFields = @("thumbnailMode","thumbnailSource","thumbnailStatus","thumbnailWidth","thumbnailHeight","thumbnailBytes","thumbnailParamHash","outputVideoStreamCount")
     Set-ManifestFields $manifest @{} $thumbnailFields
-    & $videoScript -InputPath $v1In -OutputPath $v1Out -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Preset veryfast -CRF 34 -Thumbnail frame -NoProgress | Out-Null
+    & $videoScript -InputPath $v1In -OutputPath $v1Out -LogDirectory (Join-Path $v1Out '_logs') -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Preset veryfast -CRF 34 -Thumbnail frame -NoProgress | Out-Null
     $legacyThumb = Get-Row $v1Out "clip.mp4"
     Add-Result "视频" "旧清单无封面字段仍复用" "SKIPPED_EXISTS" ("$($legacyThumb.Status)/$($legacyThumb.SkipReason)") ($legacyThumb.Status -eq "SKIPPED_EXISTS")
     $noCoverWarn = Get-EventLine $v1Out "output-without-thumbnail"
@@ -178,7 +178,7 @@ try {
     # 清单说封面已建、但封面参数指纹不同：只 WARN，不重压（remux 补写留 V3.24.1）。
     Set-ManifestFields $manifest @{ thumbnailMode="frame"; thumbnailStatus="created"; thumbnailSource="frame"; thumbnailParamHash=("0" * 64) } @()
     $preChangeWrite = (Get-Item -LiteralPath $outputPath).LastWriteTimeUtc
-    & $videoScript -InputPath $v1In -OutputPath $v1Out -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Preset veryfast -CRF 34 -Thumbnail frame -NoProgress | Out-Null
+    & $videoScript -InputPath $v1In -OutputPath $v1Out -LogDirectory (Join-Path $v1Out '_logs') -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 -Preset veryfast -CRF 34 -Thumbnail frame -NoProgress | Out-Null
     $changedThumb = Get-Row $v1Out "clip.mp4"
     Add-Result "视频" "封面参数变化不重压" "SKIPPED_EXISTS" ("$($changedThumb.Status)/$($changedThumb.SkipReason)") ($changedThumb.Status -eq "SKIPPED_EXISTS")
     $changedWarn = Get-EventLine $v1Out "thumbnail-params-changed"
@@ -217,11 +217,11 @@ try {
         $i1Out = (New-Item -ItemType Directory -Force -Path (Join-Path $i1 "out")).FullName
         $picture = Join-Path $i1In "pic.png"
         & $ffmpeg -hide_banner -y -v error -f lavfi -i "testsrc2=size=640x480" -frames:v 1 $picture 2>$null
-        & $imageScript -InputPath $i1In -OutputPath $i1Out -TargetFormat JPEG -AlphaBackground "255 255 255" -VipsPath $vipsExe -ExitWithCode | Out-Null
+        & $imageScript -InputPath $i1In -OutputPath $i1Out -LogDirectory (Join-Path $i1Out '_logs') -TargetFormat JPEG -AlphaBackground "255 255 255" -VipsPath $vipsExe -ExitWithCode | Out-Null
         $imageManifest = (Get-ChildItem -LiteralPath $i1Out -Recurse -Filter "*.image-batch.json" -File | Select-Object -First 1).FullName
         Remove-FingerprintFields $imageManifest "Image"
 
-        & $imageScript -InputPath $i1In -OutputPath $i1Out -TargetFormat JPEG -AlphaBackground "255 255 255" -VipsPath $vipsExe -ExitWithCode | Out-Null
+        & $imageScript -InputPath $i1In -OutputPath $i1Out -LogDirectory (Join-Path $i1Out '_logs') -TargetFormat JPEG -AlphaBackground "255 255 255" -VipsPath $vipsExe -ExitWithCode | Out-Null
         $imageStale = Get-Row $i1Out "pic.*"
         Add-Result "图片" "旧清单判 stale" "SKIPPED_STALE_EXISTING" ([string]$imageStale.Status) ($imageStale.Status -eq "SKIPPED_STALE_EXISTING")
 
@@ -232,7 +232,7 @@ try {
 
         $imageOutput = Join-Path $i1Out "pic.jpg"
         $imageWriteTime = (Get-Item -LiteralPath $imageOutput).LastWriteTimeUtc
-        & $imageScript -InputPath $i1In -OutputPath $i1Out -TargetFormat JPEG -AlphaBackground "255 255 255" -VipsPath $vipsExe -ExitWithCode | Out-Null
+        & $imageScript -InputPath $i1In -OutputPath $i1Out -LogDirectory (Join-Path $i1Out '_logs') -TargetFormat JPEG -AlphaBackground "255 255 255" -VipsPath $vipsExe -ExitWithCode | Out-Null
         $imageResumed = Get-Row $i1Out "pic.*"
         Add-Result "图片" "补写后复用旧产物" "SKIPPED_EXISTS" ([string]$imageResumed.Status) ($imageResumed.Status -eq "SKIPPED_EXISTS")
         Add-Result "图片" "产物未被重写" "mtime 不变" ((Get-Item -LiteralPath $imageOutput).LastWriteTimeUtc.ToString("o")) ((Get-Item -LiteralPath $imageOutput).LastWriteTimeUtc -eq $imageWriteTime)

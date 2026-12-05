@@ -268,7 +268,7 @@ try {
         New-RgbJpeg (Join-Path $src "a.jpg")
         New-RgbJpeg (Join-Path $src "子目录\b.jpg")
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-Recursive", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-Recursive", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         Test-StatusSet "external 回归" $rows @{ "a.jpg" = "SUCCESS"; "子目录\b.jpg" = "SUCCESS" }
         Add-Result "external 回归" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
@@ -289,7 +289,7 @@ try {
         New-RgbJpeg (Join-Path $src "a.jpg")
         New-RgbJpeg (Join-Path $src "子目录\b.jpg")
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputMode", "source", "-Profile", "photo", "-Recursive", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputMode", "source", "-Profile", "photo", "-Recursive", "-VipsPath", $script:Vips, "-LogDirectory", (Join-Path $src "_logs"), "-ExitWithCode")
         $rows = Get-ReportRows $src
         Test-StatusSet "source 输出与重跑" $rows @{ "a.jpg" = "SUCCESS"; "子目录\b.jpg" = "SUCCESS" }
         Add-Result "source 输出与重跑" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
@@ -314,7 +314,7 @@ try {
 
         # 断言 5：重跑——.optimized.* 被扫描排除，既有产物判 SKIPPED_EXISTS
         $before = (Get-FileHash -LiteralPath (Join-Path $src "a.optimized.jpg") -Algorithm SHA256).Hash
-        $rerun = Invoke-Compress @("-InputPath", $src, "-OutputMode", "source", "-Profile", "photo", "-Recursive", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $rerun = Invoke-Compress @("-InputPath", $src, "-OutputMode", "source", "-Profile", "photo", "-Recursive", "-VipsPath", $script:Vips, "-LogDirectory", (Join-Path $src "_logs"), "-ExitWithCode")
         $rows2 = Get-ReportRows $src
         Test-StatusSet "source 输出与重跑" $rows2 @{ "a.jpg" = "SKIPPED_EXISTS"; "子目录\b.jpg" = "SKIPPED_EXISTS" }
         $noRescan = -not ($rows2 | Where-Object { $_.File -match '\.optimized\.' })
@@ -334,7 +334,7 @@ try {
         [void][IO.Directory]::CreateDirectory($out)
         New-RgbJpeg (Join-Path $src "a.jpg")
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputMode", "source", "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputMode", "source", "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-LogDirectory", (Join-Path $src "_logs"), "-ExitWithCode")
         $rejected = ($run.ExitCode -ne 0) -and ($run.Output -match '不能同时指定')
         Add-Result "source 与 OutputPath 互斥" "同传被拒绝并说明原因" "exit≠0 且输出含『不能同时指定』" "exit=$($run.ExitCode)" $(if ($rejected) { "PASS" } else { "FAIL" })
         $noOutput = @(Get-ChildItem -LiteralPath $src -File -Filter "*.optimized.*" -ErrorAction SilentlyContinue).Count -eq 0
@@ -351,7 +351,7 @@ try {
         New-RgbJpeg (Join-Path $src "photo.jpg")
         New-RgbJpeg (Join-Path $src "photo.jpeg")
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputMode", "source", "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputMode", "source", "-Profile", "photo", "-VipsPath", $script:Vips, "-LogDirectory", (Join-Path $src "_logs"), "-ExitWithCode")
         $rejected = ($run.ExitCode -ne 0) -and ($run.Output -match '冲突')
         Add-Result "source 冲突预检" "编码前终止并说明冲突" "exit≠0 且输出含『冲突』" "exit=$($run.ExitCode)" $(if ($rejected) { "PASS" } else { "FAIL" })
         $noProduct = @(Get-ChildItem -LiteralPath $src -File | Where-Object Name -match 'optimized|partial').Count -eq 0
@@ -367,7 +367,7 @@ try {
         [void][IO.Directory]::CreateDirectory($src)
         New-RgbJpeg (Join-Path $src "photo.optimized.jpg")
 
-        $run = Invoke-Compress @("-InputPath", (Join-Path $src "photo.optimized.jpg"), "-OutputMode", "source", "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", (Join-Path $src "photo.optimized.jpg"), "-OutputMode", "source", "-Profile", "photo", "-VipsPath", $script:Vips, "-LogDirectory", (Join-Path $src "_logs"), "-ExitWithCode")
         $rejected = ($run.ExitCode -ne 0) -and ($run.Output -match 'optimized')
         Add-Result "拒绝本工具产物作为输入" "显式单文件被拒绝并给原因" "exit≠0 且输出说明 .optimized. 不是候选" "exit=$($run.ExitCode)" $(if ($rejected) { "PASS" } else { "FAIL" })
     }

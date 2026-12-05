@@ -239,7 +239,7 @@ try {
         $res = Join-Path $work "v1-result.json"
         $cancel = Join-Path $work "v1-cancel.flag"
         $run = Invoke-Engine $script:VideoScript @(
-            "-InputPath", $inVideo, "-OutputPath", $outDir, "-ExitWithCode",
+            "-InputPath", $inVideo, "-OutputPath", $outDir, "-LogDirectory", (Join-Path $outDir "_logs"), "-ExitWithCode",
             "-QueueJobId", $job, "-QueueProgressPath", $prog, "-QueueResultPath", $res, "-CancelFilePath", $cancel)
         Add-Result "Run 1" "退出码" "exit=0" "exit=$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
 
@@ -272,7 +272,7 @@ try {
         $res = Join-Path $work "i2-result.json"
         $cancel = Join-Path $work "i2-cancel.flag"
         $run = Invoke-Engine $script:ImageScript @(
-            "-InputPath", $inImage, "-OutputPath", $outDir, "-Profile", "photo", "-Recursive",
+            "-InputPath", $inImage, "-OutputPath", $outDir, "-LogDirectory", (Join-Path $outDir "_logs"), "-Profile", "photo", "-Recursive",
             "-VipsPath", $script:Vips, "-ExitWithCode",
             "-QueueJobId", $job, "-QueueProgressPath", $prog, "-QueueResultPath", $res, "-CancelFilePath", $cancel)
         Add-Result "Run 2" "退出码" "exit=0" "exit=$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
@@ -390,7 +390,7 @@ try {
         $res = Join-Path $work "i6-result.json"
         $cancel = Join-Path $work "i6-cancel.flag"
         $run = Invoke-Engine $script:ImageScript @(
-            "-InputPath", $inImage, "-OutputPath", $outDir, "-Profile", "photo", "-Recursive",
+            "-InputPath", $inImage, "-OutputPath", $outDir, "-LogDirectory", (Join-Path $outDir "_logs"), "-Profile", "photo", "-Recursive",
             "-VipsPath", $script:Vips, "-ExitWithCode",
             "-QueueJobId", $job, "-QueueProgressPath", $badProg, "-QueueResultPath", $res, "-CancelFilePath", $cancel)
         Add-Result "Run 6" "降级继续退出码" "exit=0" "exit=$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
@@ -414,7 +414,7 @@ try {
         $badRes = Join-Path $work "no-such-dir-7" "result.json"
         $cancel = Join-Path $work "v7-cancel.flag"
         $run = Invoke-Engine $script:VideoScript @(
-            "-InputPath", $inVideo, "-OutputPath", $outDir, "-ExitWithCode",
+            "-InputPath", $inVideo, "-OutputPath", $outDir, "-LogDirectory", (Join-Path $outDir "_logs"), "-ExitWithCode",
             "-QueueJobId", $job, "-QueueProgressPath", $prog, "-QueueResultPath", $badRes, "-CancelFilePath", $cancel)
         Add-Result "Run 7" "真实退出码不受影响" "exit=0" "exit=$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
 

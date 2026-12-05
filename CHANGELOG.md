@@ -1,5 +1,39 @@
 # Changelog
 
+## V3.25.15 — 日志不再住进片库、坏环境有据可查（2026-12-05）
+
+第三批：用户提的"日志和 JSON 默认写到默认目录"，外加故障注入回归。
+
+- **日志/JSON 默认目录**（用户需求）：三个引擎不再把 `_logs` 写在输出根（`-OutputMode source` 时
+  甚至写在源目录里）。默认落点统一为
+  `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\<video|image|audio>\<runId>\`，
+  `batch-*.log`、`events-*.jsonl`、`report-*.csv`、`summary-*.json`、ffmpeg/vips 诊断日志全在里面。
+  输出目录只剩产物与 sidecar，镜像、备份、同步工具不会再把日志当数据搬走。
+- **`-LogDirectory` 三个引擎统一**：显式值原样使用（音频侧保留 `-LogDir` 并加同名别名，老命令不改）；
+  `-Plan` / `-WhatIf` 仍走 `%TEMP%`，干跑不留目录。图片侧的 worker 子进程由父进程显式下传同一个目录，
+  不再按自己的 runId 各建一个空日志目录。
+- **建不出来就降级**：权限、漫游配置、盘掉线导致日志目录无法创建时，退到
+  `%TEMP%\ffmpeg-batch-encoder-<engine>-logs-<runId>`，写 `log-dir-fallback` 事件、控制台给一行提示，
+  批次照常跑完——丢报表不该等于丢编码。
+- **队列按 job 归置**：`EngineRunner` 给每个 job 传 `<队列日志根>\jobs\<jobId>`，`queue-<jobId>.log`
+  与引擎报表相邻；不再让每夜几十个 job 在默认日志根里散成互不关联的 runId。
+- **跟随改动**：`Search-Logs.ps1` 默认检索根改成用户级日志根（`-Root` 仍可指旧 `_logs`）；
+  `Run-NightBatch.ps1` 失败提示不再让人"检查各输出目录的 _logs"；`Compress-AudioForUpload.ps1`
+  报表默认落 `...\logs\upload`。
+- **新回归 `Test-Log-Directory.ps1`**（20 项）：三引擎默认落点、输出目录无 `_logs`、
+  显式 `-LogDirectory` 生效、不可写时降级并留提示。
+- **新回归 `Test-Fault-Injection.ps1`**（15 项判定 + 2 项 SKIP）：输出目录 ACL 拒写（逐文件 `FAILED`、
+  退出码 1、无产物、无 partial、秒级返回）、UNC 断链（快速失败且报错带路径）、目标文件被独占锁定
+  （旧文件 SHA-256 不变、无 `.fbe-bak-*`、无 `.partial`）。**磁盘写满（ENOSPC）与跨卷回滚全链路
+  显式标注未覆盖**：前者需要容量受限的卷，后者需要能精确控制 `ReplaceFile` 失败的卷，本机造不出来，
+  不写"假通过"。
+- **既有测试适配**：26 个测试脚本里 50 + 43 处引擎调用改为显式传 `-LogDirectory <输出>\_logs`，
+  断言口径不变（它们测的是编码行为，不是日志位置）；另有 3 处 splat 与 6 处参数数组同步。
+
+回归：`selftest` 72/72、`selftest --engines` 92/92、`Test-Log-Directory` 20/20、
+`Test-Fault-Injection` 15/15（+2 SKIP）、`Test-Media-Contract` 65 项、`Test-Docs-Consistency` 全绿、
+`Test-Regression` 全绿、图片 9 个测试全绿、音频 17/17 与 15/15。
+
 ## V3.25.14 — 列表看得懂、承诺落到引擎（2026-12-05）
 
 第一批把"停"修住了；这一批补"看得见"和复核报告里的四条 P2。

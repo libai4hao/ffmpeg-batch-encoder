@@ -35,17 +35,17 @@ Test-Image-*.ps1              图片环境/回归/元数据/格式安全/路径/
 Run-NightBatch ──► Compress-Video ──► ffmpeg / ffprobe
                        │
                        ├─► 输出：*.mp4 + *.mp4.ffmpeg-batch.json
-                       └─► _logs/：report-*.csv、events-*.jsonl、summary-*.json、ffmpeg-*.log
+                       └─► logs/（%LOCALAPPDATA%\FFmpegBatchEncoder\logs\video\<runId>）：report-*.csv、events-*.jsonl、summary-*.json、ffmpeg-*.log
 
 Benchmark-Profile ──► ffmpeg / ffprobe（独立，不写归档目录）
-Search-Logs       ──► 只读 _logs/
+Search-Logs       ──► 只读日志根（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\logs）
 Add-VideoThumbnail ──► ffmpeg / ffprobe（独立，就地重封装产物，不参与编码）
 Test-*            ──► 调 Compress-Video / Benchmark-Profile 或自建 FFmpeg 桩
 
 [图片流水线]
 Run-ImageBatch ─ ─► Compress-Image ─ ─► vips / vipsheader
                                       ├─► 输出：源格式或显式目标格式 + *.image-batch.json
-                                      └─► _logs/：report-image-*.csv、events-image-*.jsonl、summary-image-*.json、vips-*.log
+                                      └─► logs/（%LOCALAPPDATA%\FFmpegBatchEncoder\logs\image\<runId>）：report-image-*.csv、events-image-*.jsonl、summary-image-*.json、vips-*.log
 Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 ```
 
@@ -124,7 +124,7 @@ V3.24.0 追加 8 个**全部可选**的封面字段：`thumbnailMode`（用户�
 
 每行 `{ timestamp, runId, level, event, message, profile, encoder, crf, preset, …data }`（`data` 的键直接平铺到对象顶层）。排查时先按 `event` 过滤：`batch-start` → `batch-scan` → **`output-path-collision`**（批次被拒）→ `source-probe` → `file-start` → `file-skip*` / `validation-start` → `decode-verify-*` → `file-success` / `file-failed` → `file-finish` → `batch-finish`。
 
-V3.10 新增/常用事件：`probe-timeout`（ffprobe 超时，本文件 `FAILED`）、`output-path-collision`（一对源文件映射到同一输出）、`resume-geometry-probe-failed`（旧清单缺几何字段且重新探测失败，回落编码尺寸并告警）、`ambiguous-extensions-excluded`（开了 `-ExcludeAmbiguousExtensions`，扫描阶段跳过了 ts/mts/mpe，payload 带 `count` 与前 10 个 `sample`）、`file-success`/`file-skip` 的 `validationLevel` 字段。Benchmark 侧有 `benchmark-stalled`（定义在 `Benchmark-Profile.ps1`，日志同样写在 `_logs/`）。
+V3.10 新增/常用事件：`probe-timeout`（ffprobe 超时，本文件 `FAILED`）、`output-path-collision`（一对源文件映射到同一输出）、`resume-geometry-probe-failed`（旧清单缺几何字段且重新探测失败，回落编码尺寸并告警）、`ambiguous-extensions-excluded`（开了 `-ExcludeAmbiguousExtensions`，扫描阶段跳过了 ts/mts/mpe，payload 带 `count` 与前 10 个 `sample`）、`file-success`/`file-skip` 的 `validationLevel` 字段。Benchmark 侧有 `benchmark-stalled`（定义在 `Benchmark-Profile.ps1`）。V3.25.15 起新增 `log-dir-fallback`：日志目录建不出来时退到 `%TEMP%\ffmpeg-batch-encoder-<engine>-logs-<runId>`，payload 带 requested/fallback/error。
 
 V3.15 新增：`keep-awake-on` / `keep-awake-off`（防休眠请求与恢复）、`keep-awake-failed`（系统拒绝，批次仍会跑但可能被空闲睡眠挂起）、`file-skip-not-media`（ffprobe 判定不是媒体，`SKIPPED_NOT_MEDIA`）、`file-aborted`（Ctrl+C 中断本文件）、`batch-aborted`（批次被中断，补写的 summary 带 `aborted: true`）、`swallowed-exception`（原先裸 `catch {}` 吞掉的清理异常，DEBUG 级，payload 带 `context` / `error`）、`plan-decision`（`-Plan` 干跑的单文件决策：输出尺寸、类别、缩放表达式、音轨/字幕数）。
 
@@ -201,6 +201,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `-HardwareDecode` | `off`（默认）/`d3d11va`；本机实测硬解更慢，故默认关 | `New-FfmpegArgs` 在 `-i` 之前插 `-hwaccel d3d11va`；AMF 路径再加 `-hwaccel_output_format d3d11` 并令 `-pix_fmt d3d11`；带 bwdif 或非 h264/hevc/av1/vp9 源按文件退回软解（`hardware-decode-fallback`） | 否 | 关键行 `hardware-decode-enabled`、`batch-start` 的 `hardwareDecode` |
 | `-HardwareScale` | switch；必须同时 `-HardwareDecode d3d11va`，且不能配 `-Encoder x265`（启动即抛错） | AMF 路径把缩放滤镜换成 `vpp_amf=w=..:h=..`（全 GPU，且不再写 `-pix_fmt`）；x265 路径忽略此开关、仍用 CPU Lanczos | 否 | 关键行 `hardware-decode-enabled` 的 `hardwareScale` |
 | `-NoColor` | switch，默认关；另外输出被重定向（`[Console]::IsOutputRedirected`）时也自动关闭 | `Write-Log` 控制台着色（`$script:UseAnsi`/`$script:ToneColor`），关键行加 `◆` 与 `key=$true` | 否 | 日志、JSONL |
+| `-LogDirectory`（V3.25.15；音频侧叫 `LogDir`，两个名字互为别名） | 留空 = `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\<video|image|audio>\<runId>`；显式值原样使用（队列传 `<队列日志根>\jobs\<jobId>`）；`-Plan` / `-WhatIf` 走 `%TEMP%`；目录建不出来降级 `%TEMP%\ffmpeg-batch-encoder-<engine>-logs-<runId>` | 参数解析之后、`$script:RunId` 确定之后解析日志目录；`batch-*.log`、`events-*.jsonl`、`report-*.csv`、`summary-*.json`、ffmpeg/vips 诊断日志全部落在该目录，输出目录不再生成 `_logs` | 否 | 视频 summary 与关键行带 `logDir`；降级时写 `log-dir-fallback` 事件 |
 | `-Profile` / `-Encoder` / `-CRF` / `-Preset` | 内置表 / ValidateSet / `ValidateRange(0,51)`（0=用 profile 值） | 参数装配段 | 是 | 是 |
 | `-MaxHeight` | `[ValidateSet(0,720,1080,1440,2160)]`（绑定期即拒绝其他值） | 分辨率决策 | 是（`maxHeight`） | 是 |
 | `-MaxShortEdge` | 同上；与 `-MaxHeight` 互斥（互相冲突时抛错） | 分辨率决策 | 是（`maxShortEdge`） | 是 |
@@ -256,6 +257,8 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `Test-Profile-Consistency.ps1`（V3.10.1） | AST 静态提取 `$script:Profiles`（主脚本）与 `$profiles`（Benchmark），与 `profiles.json` 比对集合/CRF/x265 参数/描述，并校验两处 `-Profile` ValidateSet；无需 FFmpeg，约 1 秒 | 改任一 profile 定义 |
 | `Test-Gpu-Counters.ps1`（V3.22.1） | `Measure-Gpu-Counters.ps1` 的纯函数（AST 抽取）：实例名解析（`engtype_3d`/`video_decode`/`video_encode`/`copy`/下划线写法/非引擎行）、跨实例求和、未知引擎保留原名、AMD 通用 `video` 引擎不被折叠成 Other、`-ProcessIds` 过滤与"PID 不存在即不可用"、均值/P95/最近秩/峰值、温度字段回退、HWiNFO 共享内存解析（头部给出的元素长度 392/460 与旧版 316/320、值区偏移自洽推导、℃ 单位、签名与截断校验、GPU Fan 不得冒充 GPU 温度）与一条自建 `Local\` 映射的端到端用例；再跑一次 6 秒真实采样验证 CSV 表头、`ProcessMatched`、summary 计数与显存段，111 项断言（其中 8 项跑真实采样，无 GPU Engine 计数器或 `-SkipLive` 时跳过） | 改 `Measure-Gpu-Counters.ps1` 的解析/聚合/统计/温探 |
 
+| `Test-Log-Directory.ps1`（V3.25.15） | 日志落点：三个引擎不传参数时落 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\<video|image|audio>\<runId>`、输出目录不再有 `_logs`、显式 `-LogDirectory` 原样生效、日志目录建不出来时降级 `%TEMP%` 并给出提示，20 项断言 | 改日志落点、`-LogDirectory` 或降级分支 |
+| `Test-Fault-Injection.ps1`（V3.25.15） | 故障注入：输出目录 ACL 拒写（逐文件 FAILED、退出码 1、无产物无 partial、秒级返回）、UNC 断链（快速失败、报错带路径）、目标文件被独占锁定（旧文件 SHA-256 不变、无 `.fbe-bak-*`、无 `.partial`）；ENOSPC 与跨卷回滚全链路显式标注未覆盖，15 项判定 + 2 项 SKIP | 改发布事务、错误路径或日志降级 |
 四条测试自己会造 FFmpeg 桩（`Test-Stall-Watchdog`、`Test-Verify-Timeout`、`Test-Probe-Timeout`、`Test-Benchmark-Stall`），需要 dotnet SDK；缺 SDK 时自动跳过并告警。
 
 ## 8. 改代码的触点清单
@@ -292,7 +295,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不抽公共模块、不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家。
 
-**实现状态（Phase 2 / Phase 3 / Phase 4 / 受限并发 / Phase 5 部分均已交付）**：`Compress-Image.ps1` 2183 行、45 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发、与视频侧一致的防休眠都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 60 项断言并把 10.4 的触点、并发限流与 policy 参数透传变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（16 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（11 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（16 项）、`Test-Image-Benchmark.ps1`（14 项）均于 2026-12-01 交付，首轮全绿，合计 148 项。Phase 4 已交付：`Benchmark-Image-Profile.ps1`（矩阵跑真实流水线 + PSNR/SSIM + 峰值内存采样，输出 CSV/JSON/Markdown），首轮结果在 `docs/IMAGE-QUALITY-BENCHMARK.md`。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
+**实现状态（Phase 2 / Phase 3 / Phase 4 / 受限并发 / Phase 5 部分均已交付）**：`Compress-Image.ps1` 2183 行、45 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发、与视频侧一致的防休眠都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 65 项断言并把 10.4 的触点、并发限流与 policy 参数透传变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（16 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（11 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（16 项）、`Test-Image-Benchmark.ps1`（14 项）均于 2026-12-01 交付，首轮全绿，合计 148 项。Phase 4 已交付：`Benchmark-Image-Profile.ps1`（矩阵跑真实流水线 + PSNR/SSIM + 峰值内存采样，输出 CSV/JSON/Markdown），首轮结果在 `docs/IMAGE-QUALITY-BENCHMARK.md`。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
 
 ### 10.1 `Compress-Image.ps1` 分区
 
@@ -381,7 +384,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | `Test-Resume-Fingerprint.ps1` | 视频与图片两侧的续跑指纹口径（同长同 mtime 篡改、`metadata` 弱口径、旧清单兼容） | 已交付（16 项，2026-12-05 全绿） |
 | `Test-Stability-Bounds.ps1` | 空输入不悬空、强杀接管互斥量、完整性门禁 fail-closed、静态无界等待检查（跨两条流水线） | 已交付（12 项，2026-12-03 全绿） |
 | `Test-Manifest-Migration.ps1` | 旧清单指纹补写工具的安全边界（只补同源条目、拒绝时零改动、补写后真复用） | 已交付（28 项，2026-12-05 全绿） |
-| `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流 + policy 参数随作业下发（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（60 项，当前 59 PASS / 1 WARN，2026-12-05） |
+| `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流 + policy 参数随作业下发（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（65 项，当前 64 PASS / 1 WARN，2026-12-05） |
 | `Test-Audio-Routing.ps1` | 音频引擎探测与预设路由：参数块 AST（`-OutputMode`/`-Preset` ValidateSet 与默认值）、WAV→`PLANNED`/flac、有损 MP3→`SKIPPED_ALREADY_LOSSY`、裸 FLAC→`SKIPPED_ALREADY_OPTIMAL`、损坏文件→`SKIPPED_UNSUPPORTED` 且 Reason 带原因、attached_pic 封面 MP3 不算视频流、MKA 双 FLAC 轨→`PLANNED` 且 `AudioTracks=2`、本工具产物（`.archive.flac` 等）不进候选、`portable-aac`/`compact-opus`/`preserve` 路由、external 缺 `-OutputPath` 与 source+`-OutputPath` 同传均拒绝 | 已交付（15 项，2026-12-05 全绿） |
 | `Test-Audio-Encode.ps1` | 音频引擎编码/验证/发布：external archive 镜像产物 + CSV 行 `COMPLETED`/`OutputBytes`/`GainPercent`、sidecar 字段齐全、测试侧独立 framemd5 一致、CSV/JSONL/summary 三件套；重跑 `SKIPPED_EXISTS`、删 sidecar `SKIPPED_UNTRACKED_EXISTING` 不覆盖 exit=1；source 模式；`-AudioMinGainPercent 99` 与白噪声变大→`SKIPPED_LOW_GAIN`/`LargerThanSource=True` 零产物；1MHz WAV 失败→`FAILED` 只清本 RunId partial；`portable-aac` 发布；MKA 封面保留 attached_pic | 已交付（15 项，2026-12-05 全绿） |
 | `Test-Queue-Machine-Interface.ps1` | 三引擎队列机器接口：`-QueueJobId`/`-QueueProgressPath`/`-QueueResultPath`/`-CancelFilePath` 四参数——progress JSONL（stage/percent/fps/speed/etaSeconds/encoder/sourceBytes/outputBytes/timestampUtc/jobId）字段齐全且 percent 单调不减、result JSON（exitCode/status/output/skipReason/manifestPath/validationLevel/jobId/runId）`completed`/`exitCode=0`、`QueueJobId` 为空时路径参数全部失效（CLI 行为不变）、编码中途 cancel → `exit=90` + `cancelled` + 0 个 `.partial.` + 源不变、progress/result 目录写入失败只记 WARN 事件不影响真实退出码；V3.25.0 追加 `-InputListPath` 列表模式（注释/空行/重复条目忽略、`files[]` 两条逐文件结果）与 `-InputPath`/`-InputListPath` 互斥（同时给或都不给都报错退出）；V3.25.1 追加 Run 10 `-MirrorRoot`（同批含子目录时 `out\a1.archive.flac` + `out\sub\a1.archive.flac`、单独跑子目录文件仍落 `out\sub\a1.archive.flac`、不给根时退回自动根、根不是祖先报错、目录模式传根报错） | 已交付（38 项，2026-12-05 全绿） |

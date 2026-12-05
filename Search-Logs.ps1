@@ -1,7 +1,7 @@
 ﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
-    在 _logs 目录树里检索视频/图片两条流水线的日志、事件与报告。
+    检索视频/图片/音频流水线的日志、事件与报告（默认目录 %LOCALAPPDATA%\FFmpegBatchEncoder\logs）。
 
 .DESCRIPTION
     读取的文件类型：
@@ -19,7 +19,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Root = ".\_logs",
+    [string]$Root = "",   # 留空 = %LOCALAPPDATA%\FFmpegBatchEncoder\logs（V3.25.15 起的引擎默认日志根）
     [string]$Keyword = "",
     [string]$Source = "",
     [string]$Level = "",
@@ -79,7 +79,11 @@ if ($Profile -and $script:ProfileChoices -notcontains $Profile.ToLowerInvariant(
 if ($ResolutionClass -and $script:ResolutionClassChoices -notcontains $ResolutionClass.ToUpperInvariant()) { throw "无效 ResolutionClass：$ResolutionClass；可选 $($script:ResolutionClassChoices -join '/')" }
 if ($RecordType -and @("Event","Report","TextLog","FFmpegDiagnostic","VipsDiagnostic","MalformedEvent") -notcontains $RecordType) { throw "无效 RecordType：$RecordType" }
 if ($PSBoundParameters.ContainsKey("Since") -and $PSBoundParameters.ContainsKey("Until") -and $Since -gt $Until) { throw "Since 不能晚于 Until。" }
-if (-not (Test-Path -LiteralPath $Root)) { throw "检索目录不存在：$Root" }
+# V3.25.15：引擎不再把日志写进输出目录，默认目录改成用户级日志根；显式 -Root 仍可指向旧的 <输出>\_logs。
+if ([string]::IsNullOrWhiteSpace($Root)) {
+    $Root = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'FFmpegBatchEncoder', 'logs')
+}
+if (-not (Test-Path -LiteralPath $Root)) { throw "检索目录不存在：$Root（还没跑过批次，或用 -Root 指向旧的 <输出>\_logs）" }
 # Keep the caller's root: narrowing to <root>\_logs would hide nested batch dirs such as
 # Encoded\Live\_logs when Encoded itself also has a _logs folder.
 $resolvedRoot = (Resolve-Path -LiteralPath $Root).Path

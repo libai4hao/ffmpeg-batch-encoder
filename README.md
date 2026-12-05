@@ -1,4 +1,4 @@
-# FFmpeg Multi-Resolution Batch Encoding Kit — V3.25.14
+# FFmpeg Multi-Resolution Batch Encoding Kit — V3.25.15
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -36,7 +36,7 @@
 - `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`：图片压缩子系统实施规格——方案已定稿、Phase 0/1/2 已落地（`Compress-Image.ps1` 清单、续跑、报表）
 - `docs/IMAGE-FORMAT-POLICY.md`：libvips 8.18.8 能力矩阵与保存契约实测记录（丢 alpha、APNG 不可见、`--vips-fatal` 退出码等）
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
-- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛，以及批次净值超过 2 GiB 不溢出），60 项、秒级完成、不调用 ffmpeg/libvips
+- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛，以及批次净值超过 2 GiB 不溢出），65 项、秒级完成、不调用 ffmpeg/libvips
 - `Test-Video-Source-Output.ps1`：源目录输出与编码前 ETA 端到端回归（原文件 SHA-256 不变、sidecar、二次扫描排除、CSV/JSONL 估时）
 - `Test-Interlace-Policy.ps1`：隔行策略回归（tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED`、逐行源不加滤镜、unknown 场序按逐行处理），13 项断言
 - `Test-Interlace-Detection.ps1`：unknown 场序的 `idet` 探测单测——判据边界（19% 逐行 / 21% 隔行、<20 帧证据不足、TFF/BFF 悬殊定 `tt`/`bb`、接近定 `tb`）、三点取样位置递增且不越界、1 秒片窗口夹到 0、退化输入返回空，另有合成隔行/逐行样片跑真实 `idet` 验证计数可解析、方向正确、读不到源安静返回 `$null`，24 项断言
@@ -104,7 +104,7 @@ AMF 默认 `balanced + CQP QP I/P=24/26`，这是速度/质量的初始配置，
 - `-EstimateSamplePoints 3`（默认）决定取几个窗口：3 点分别落在 10% / 50% / 90% 处，体积取**中位数**外推，避免片头第一帧的静态标题卡（体积很小）或片头动作戏（体积很大）单独决定整部片的预估。实测同一批素材，单点预估是实测值的 0.50–1.49 倍，三点中位数把体积误差压到 −6.4% / +10.9%；5 分钟以内的短片仍可能偏 20% 以上，因为 6 秒窗口之间本身能差 5 倍（见 `Performance-Estimates.md` 第 15 节）。
 - 采样不会比编码还贵：媒体预算按片长的 15% 封顶，真正的闸门是**采样成本不超过本片预计编码耗时的一半**——用已测速度与启动开销判断，不够就提前收手（事件 `sampleStoppedEarly`）。8 分钟以下的片子因此也能采多点（5 分钟片从单点变成 3 点），而 30 秒片在极快编码器上仍只采 1–2 点。设 `-EstimateSamplePoints 1` 即强制单点，`-EstimateSampleSeconds 0` 关闭采样。
 - 耗时预估扣除启动开销：每个窗口是一次独立进程，固定成本（进程启动、解复用、编码器初始化）先用两次极短探针量出来（按编码器缓存，整批只量一次），再从耗时里扣掉。实测 AMF 路径偏差从 −31%～−44%（估得比实际慢）收敛到 +11%～+12%；x265 slow 仍偏乐观约 35%，按 ±40% 看待。
-- `-OutputMode external`（默认）维持原有外部 `-OutputPath`；`-OutputMode source` 将每个输出写到源文件所在目录，统一命名为 `原名.hevc.mp4`，清单为 `原名.hevc.mp4.ffmpeg-batch.json`，日志放在输入根目录 `_logs`。两种模式不能同时传 `-OutputPath`。
+- `-OutputMode external`（默认）维持原有外部 `-OutputPath`；`-OutputMode source` 将每个输出写到源文件所在目录，统一命名为 `原名.hevc.mp4`，清单为 `原名.hevc.mp4.ffmpeg-batch.json`，日志/CSV/JSONL/summary 默认落在 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\video\<runId>`（V3.25.15 起，`-LogDirectory` 可改）。两种模式不能同时传 `-OutputPath`。
 - 源目录模式默认排除 `*.hevc.mp4` 与残留的 `*.partial.mp4(.estimate.mp4)`，避免递归重跑时把自己的产物再次当成源；真实源文件若确实以 `.hevc.mp4` 结尾，可用 `-IncludeHevcNamedSources`。这条名字过滤只作用于源目录模式：外部输出模式里一个恰好叫 `xxx.partial.mp4` 的用户文件仍是正常源，不会被静默丢掉。两种模式下被排除的数量都会写一条 `已排除 N 个本工具产物或残留文件` 的关键行，避免"为什么扫到 0 个文件"没有答案。
 - `-Plan` 与 `-OutputMode source` 同时使用时**不写源目录**：计划报表与日志落在 `%TEMP%\ffmpeg-batch-encoder-plan-<时间戳>`，启动时打印路径（干跑不该在片库里留下 `_logs`）。
 - 预估收益提前跳过是可选的 `-SkipIfEstimatedGainBelowThreshold`，默认关闭，因为片头短样本不能代表整部电影。最终发布前的实际收益门槛默认 5%，与预估无关。
@@ -209,6 +209,12 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 # Benchmark 挂起看门狗（V3.10，需要 dotnet SDK；桩只打一行进度就挂住）：
 .\Test-Benchmark-Stall.ps1
+
+# 日志/JSON 落点（V3.25.15：默认目录、显式 -LogDirectory、不可写降级）：
+.\Test-Log-Directory.ps1
+
+# 故障注入（V3.25.15：输出目录拒写、UNC 断链、目标文件被独占锁定）：
+.\Test-Fault-Injection.ps1
 
 # Profile 三处定义一致性（V3.10.1，静态解析，不需要 FFmpeg）：
 .\Test-Profile-Consistency.ps1
@@ -503,7 +509,7 @@ V3.23 及更早的 `.hevc.mp4` 在没装 HEVC 视频扩展的 Windows 上没有�
 
 ```powershell
 # 只看关键事件（V3.17.1 起）
-Get-Content D:\Encoded\Movies\_logs\events-*.jsonl | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object key
+Get-Content "$env:LOCALAPPDATA\FFmpegBatchEncoder\logs\video\*\events-*.jsonl" | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object key
 
 # 控制台不想上色（例如把输出再转到工单系统）
 .\Compress-Video.ps1 -InputPath "D:\Videos" -OutputPath "D:\Encoded" -Profile movie -NoColor
@@ -670,6 +676,14 @@ D:\Encoded\Movies\
         └── 00002_clip.ffmpeg.log
 ```
 
+**日志落点（V3.25.15）**：三个引擎（视频/图片/音频）的日志、事件流、CSV、summary 默认写到
+`%LOCALAPPDATA%\FFmpegBatchEncoder\logs\<video|image|audio>\<runId>\`，输出目录里不再生成 `_logs`——
+镜像、备份、同步工具不会再把日志当数据搬走。显式 `-LogDirectory <路径>`（音频侧同义参数 `-LogDir`）
+原样使用；队列会为每个 job 传 `<队列日志根>\jobs\<jobId>`，`queue-<jobId>.log` 与引擎日志放在相邻位置。
+日志目录建不出来（权限、漫游配置、盘掉线）时降级到 `%TEMP%\ffmpeg-batch-encoder-<engine>-logs-<runId>`，
+并在控制台与事件里留一条 `log-dir-fallback`，批次照常跑完。`-Plan` / `-WhatIf` 仍走临时目录，不留默认目录。
+`Search-Logs.ps1` 的默认检索根随之改成这个用户级日志根（旧的 `D:\Encoded\_logs` 仍可用 `-Root` 指过去）。
+
 ### 日志内容
 
 - 主日志：批次开始、文件扫描、源媒体参数、跳过原因、错误、编码结果、批次汇总。
@@ -720,7 +734,7 @@ D:\Encoded\Movies\
 .\Search-Logs.ps1 -Root "D:\Encoded" -FailuresOnly -ExportCsv "D:\Encoded\failed-items.csv"
 ```
 
-检索保留你指定的根目录并递归扫描其所有下级 `_logs`，例如 `D:\Encoded` 同时包含根级 `_logs`、`Live\_logs`、`Movies\_logs` 和 `MMD\_logs` 时不会漏掉任何一类。支持的过滤参数：
+不传 `-Root` 时默认扫描 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs`（V3.25.15 起的引擎默认日志根）；传了 `-Root` 就按你给的根递归扫描，例如 `D:\Encoded` 同时包含根级 `_logs`、`Live\_logs`、`Movies\_logs` 和 `MMD\_logs` 时不会漏掉任何一类。支持的过滤参数：
 
 - `-Keyword`、`-Source`、`-Level INFO/WARN/ERROR/DEBUG`、`-Profile`、`-Since`/`-Until`、`-Last`（0 表示不限）、`-FailuresOnly`、`-IncludeFFmpegLogs`、`-ExportCsv`
 - `-MediaType all/video/image`：按文件名里的 `-image-` 标记分流两条流水线（`events-image-*`、`report-image-*`、`batch-image-*` 归图片，其余归视频）；逐文件诊断日志按后缀判定（`*.vips.log` 归图片、`*.ffmpeg.log` 归视频），所以 `-MediaType image -IncludeFFmpegLogs` 能查到 vips 报错。选具体类型时 `-Status` 与 `-Profile` 的可选值也收窄到那一条流水线
@@ -840,11 +854,11 @@ D:\Encoded\Movies\
 日志与视频侧同构，每类文件名都插了 `image` 标记：
 
 ```text
-<OutputPath>\_logs\batch-image-<runId>.log          文本日志
-<OutputPath>\_logs\events-image-<runId>.jsonl       事件流
-<OutputPath>\_logs\report-image-<runId>.csv         逐文件结果（23 列，UTF-8 BOM，边处理边写）
-<OutputPath>\_logs\summary-image-<runId>.json       批次汇总（含 statusBreakdown / validationBreakdown）
-<OutputPath>\_logs\vips-<runId>\<相对路径>.vips.log libvips 原生输出
+%LOCALAPPDATA%\FFmpegBatchEncoder\logs\image\<runId>\batch-image-<runId>.log          文本日志
+%LOCALAPPDATA%\FFmpegBatchEncoder\logs\image\<runId>\events-image-<runId>.jsonl       事件流
+%LOCALAPPDATA%\FFmpegBatchEncoder\logs\image\<runId>\report-image-<runId>.csv         逐文件结果（23 列，UTF-8 BOM，边处理边写）
+%LOCALAPPDATA%\FFmpegBatchEncoder\logs\image\<runId>\summary-image-<runId>.json       批次汇总（含 statusBreakdown / validationBreakdown）
+%LOCALAPPDATA%\FFmpegBatchEncoder\logs\image\<runId>\vips-<runId>\<相对路径>.vips.log libvips 原生输出
 ```
 
 **续跑**：每个产物旁边有一份 `<产物名>.image-batch.json`（例：`photo.jpg.image-batch.json`），记源文件大小/最后修改时间/SHA-256、策略签名、产物结构与宽高、验证等级、libvips 版本。重跑时按五态判定：
@@ -881,7 +895,7 @@ D:\Encoded\Movies\
 - 8 张 24MP 图实测：串行 4.4 s，4 进程 3.3 s（含固定启动开销约 1.2 s），`-Quality 70` 下产物与串行**逐字节相同**、`policySignature` 与 `policy.quality` 也一致；
 - worker 崩溃或被杀时它那片文件不丢：缺失的行按 `FAILED` 记账、退出码 1，原因指向 `worker-image-<runId>-w<i>.console.log`；父进程被中断时子进程发现父 PID 消失会自行退出，不留孤儿进程。
 
-并发时 `_logs` 下会多出 `jobs-image-<runId>.json`（分片作业）、`worker-image-<runId>-w<i>.json`（分片结果）和 `...-w<i>.console.log`；worker 自己的日志/事件仍按 `-image-` 命名，`Search-Logs.ps1 -MediaType image` 照样搜得到。
+并发时日志目录下会多出 `jobs-image-<runId>.json`（分片作业）、`worker-image-<runId>-w<i>.json`（分片结果）和 `...-w<i>.console.log`；worker 自己的日志/事件仍按 `-image-` 命名，`Search-Logs.ps1 -MediaType image` 照样搜得到。
 
 **回归**：上面这些行为由九个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、截断、伪装扩展名，16 项）、`Test-Image-Filename.ps1`（怪文件名，10 项）、`Test-Image-Metadata.ps1`（灰度/CMYK/alpha/方向/相机标签，11 项）、`Test-Image-Timeout.ps1`（悬挂 vips 桩，8 项）、`Test-Image-Tiff.ps1`（TIFF 输入，21 项）、`Test-Image-Bmp.ps1`（BMP 输入，17 项）、`Test-Image-Heif-Avif.ps1`（AVIF 输入 / HEIC 拒绝 / 变大事件，16 项）、`Test-Image-Benchmark.ps1`（基准报告，14 项）：
 
@@ -945,7 +959,7 @@ D:\Encoded\Movies\
 | `-Overwrite` | 允许无条件重压既有产物（含没有 sidecar 的裸产物）；不加时走三态保护。 |
 | `-WhatIf` | 只探测与路由，不编码不发布。 |
 | `-ExitWithCode` | 向调用进程返回真实退出码（0/1/2）。默认把退出码存入 `$global:AudioBatchExitCode` 并返回批次汇总对象。 |
-| `-LogDir` | 日志目录本身。缺省 external = `<OutputPath>\_logs`，source = 第一个输入根的 `_logs`。 |
+| `-LogDir`（别名 `-LogDirectory`） | 日志目录本身。缺省 = `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\audio\<runId>`（V3.25.15 起；`-WhatIf` 走临时目录，建不出来降级 `%TEMP%`）。 |
 
 **三态判定**：每个候选先查既有产物 + sidecar（`*.audio-batch.json`），配对完整且源指纹一致 → `SKIPPED_EXISTS`；参数变化 → `SKIPPED_STALE_EXISTING`；没有 sidecar 的裸产物 → `SKIPPED_UNTRACKED_EXISTING`（不区分 `-Overwrite`，和视频 `source` 模式同款保护）。
 

@@ -81,7 +81,7 @@ if ($n -le 1) { '{"cpu_c": 95.0, "hotspot_c": 30.0}' } else { '{"cpu_c": 45.0, "
 
 function Invoke-Batch([string]$OutputDir, [hashtable]$Extra) {
     $params = @{
-        InputPath = $sourceDir; OutputPath = $OutputDir; Profile = "live"; Preset = "veryfast"
+        InputPath = $sourceDir; OutputPath = $OutputDir; LogDirectory = (Join-Path $OutputDir "_logs"); Profile = "live"; Preset = "veryfast"
         NoProgress = $true; ThermalPollSeconds = 1; ThermalMaxWaitMinutes = 2
         Encoder = "x265"; MinGainPercent = 0; EstimateSampleSeconds = 0
     }

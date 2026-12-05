@@ -75,7 +75,7 @@ V3.21.0 起把 libvips 的 `bin` 目录写进了用户 PATH（原 PATH 已备份
 .\Compress-Video.ps1 -InputPath "D:\Videos\Movies" -OutputMode source -Profile movie -Recursive
 ```
 
-例如 `film.mp4` 输出为 `film.hevc.mp4`，源文件保持不变；旁边的 `.ffmpeg-batch.json` 清单用于续跑识别，输入根目录下 `_logs` 保存本次 CSV/JSONL/日志。递归扫描会自动排除 `.hevc.mp4` 产物和残留 partial/estimate 临时文件。若源文件本身就叫 `name.hevc.mp4`，默认会按生成产物规则排除，可显式加 `-IncludeHevcNamedSources`。
+例如 `film.mp4` 输出为 `film.hevc.mp4`，源文件保持不变；旁边的 `.ffmpeg-batch.json` 清单用于续跑识别；CSV/JSONL/日志默认落在 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\video\<runId>`（V3.25.15 起，输出目录不再有 `_logs`）。递归扫描会自动排除 `.hevc.mp4` 产物和残留 partial/estimate 临时文件。若源文件本身就叫 `name.hevc.mp4`，默认会按生成产物规则排除，可显式加 `-IncludeHevcNamedSources`。
 
 `-MinGainPercent` 默认 5：实际输出至少小 5% 才会发布。旧行为可显式 `-MinGainPercent 0`。`-SkipIfEstimatedGainBelowThreshold` 可按短样本预测提前跳过低收益素材，但电影片头可能不代表正片，因此默认关闭。
 
@@ -164,21 +164,21 @@ notepad .\night-batch.json          # 改 outputRoot 与 jobs 里的 input/profi
 
 ## 四、跑完看什么
 
-两条流水线的日志同名同构，只是图片侧多一个 `-image-` 标记，都落在输出根的 `_logs` 下：
+两条流水线的日志同名同构，只是图片侧多一个 `-image-` 标记；V3.25.15 起默认落在用户级日志根 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\<video|image|audio>\<runId>`，输出目录里不再生成 `_logs`：
 
 ```text
-_logs\batch[-image]-<runId>.log      文本日志（人看的）
-_logs\events[-image]-<runId>.jsonl   事件流（机器看的，含每次决策）
-_logs\report[-image]-<runId>.csv     逐文件结果，边跑边写
-_logs\summary[-image]-<runId>.json   批次汇总
-_logs\vips-<runId>\...               libvips 原生输出（仅图片侧）
+batch[-image]-<runId>.log      文本日志（人看的）
+events[-image]-<runId>.jsonl   事件流（机器看的，含每次决策）
+report[-image]-<runId>.csv     逐文件结果，边跑边写
+summary[-image]-<runId>.json   批次汇总
+vips-<runId>\...               libvips 原生输出（仅图片侧）
 ```
 
 优先看 CSV 和 summary，别去读事件流。控制台上以 `◆` 开头的是关键行（本批任务、编码策略、保护策略、扫描结果、每文件的编码器选择/预估/结果/跳过原因、本批净值、批次结束、产物位置）；其余是过程细节。颜色只在交互式终端出现，重定向或 `-NoColor` 时是纯文本，日志/CSV/JSONL 永远不含转义序列；JSONL 里对应事件带 `"key": true`，可以单独筛。
 
 ```powershell
 # 只要关键事件：编码器路由、预估、收益门槛、跳过原因、批次净值
-Get-Content D:\Encoded\Movies\_logs\events-*.jsonl | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object key
+Get-Content "$env:LOCALAPPDATA\FFmpegBatchEncoder\logs\video\*\events-*.jsonl" | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object key
 ```
 
 常用检索：
@@ -250,7 +250,7 @@ Register-ScheduledTask -TaskName "fbe-night" -Action $action -Trigger $trigger -
 | 图片整批 `SKIPPED_LOCKED` | 是否有另一个实例还在跑同一输出根 | 等它结束；异常退出会留互斥量，重启会话即可 |
 | 图片某文件 `FAILED` 且原因含 `magickload` | libvips 构建缺 ImageMagick | 换构建，或先把 BMP 转成 PNG/JPEG |
 | 图片透明转 JPEG 报缺底色 | 目标格式是 JPEG（含 AVIF 源推导出的 JPEG） | 加 `-AlphaBackground "255 255 255"` |
-| 视频跑到一半不动 | `_logs` 里是否记 `stalled`；`-StallTimeoutSeconds` 是否过小 | 放宽超时，或维持默认让它自动终止 |
+| 视频跑到一半不动 | 默认日志根里是否记 `stalled`；`-StallTimeoutSeconds` 是否过小 | 放宽超时，或维持默认让它自动终止 |
 | 进度条把日志刷爆 | 是否在重定向环境里跑了交互进度 | 加 `-NoProgress` |
 | 中断后留下 `.partial` | 是否被强杀（`Stop-Process`）而非 Ctrl+C | 手动删 `.partial`；正常 Ctrl+C 会自动清 |
 | 产物比源还大 | `file-output-larger-than-source` 事件、（图片）CSV 的 `LargerThanSource` | 图片换 `graphics` 或改格式；视频查是否选错 profile |

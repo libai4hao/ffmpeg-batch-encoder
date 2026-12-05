@@ -65,7 +65,7 @@ pwsh -NoProfile -File .\Test-Image-Environment.ps1
 .\Compress-Video.ps1 -InputPath "D:\Videos\Movies" -OutputMode source -Profile movie -Recursive
 ```
 
-`film.mp4` → `film.hevc.mp4`，源文件不动；清单 `.ffmpeg-batch.json` 与 `_logs` 跟着源目录走。不要再传 `-OutputPath`。
+`film.mp4` → `film.hevc.mp4`，源文件不动；清单 `.ffmpeg-batch.json` 跟着源目录走，日志/CSV 默认落 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\video\<runId>`（V3.25.15 起不再在源目录建 `_logs`）。不要再传 `-OutputPath`。
 
 ### 3.3 夜间顺序批次
 

@@ -99,7 +99,7 @@
 | `-VerifyToleranceSeconds` | 1.0 | 时长容差，切片时每多一片加 0.5 s |
 | `-WhatIf` | 关 | 只规划，零产物 |
 | `-ExitWithCode` | 关 | 有 FAILED 时退出码 1 |
-| `-LogDir` | `<OutputPath>\_logs` | 报表目录 |
+| `-LogDir` | `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\upload`（V3.25.15 起；显式给出则原样使用） | 报表目录 |
 | `-FFmpegPath` / `-FFprobePath` | PATH | 显式指定可执行文件 |
 | `-TimeoutSeconds` | 0 | 单次调用超时，0 = 不超时 |
 
@@ -142,7 +142,7 @@
 # 1. 规划
 .\Compress-AudioForUpload.ps1 -InputPath 'D:\Audio\Recordings' -WhatIf
 
-# 2. 执行（产物 D:\Audio\Recordings\压缩\*.upload64k.mp3 + _logs\upload-*.csv）
+# 2. 执行（产物 D:\Audio\Recordings\压缩\*.upload64k.mp3；报表默认在 %LOCALAPPDATA%\FFmpegBatchEncoder\logs\upload\upload-*.csv）
 .\Compress-AudioForUpload.ps1 -InputPath 'D:\Audio\Recordings' -ExitWithCode
 
 # 3. 逐个核对大小与时长

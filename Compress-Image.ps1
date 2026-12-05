@@ -136,7 +136,10 @@ param(
     [ValidateRange(0,64)][int]$WorkerCount = 0,
     [string]$WorkerResultFile = "",
     [string]$RunIdOverride = "",
-    [ValidateRange(0,2147483647)][int]$WorkerParentPid = 0
+    [ValidateRange(0,2147483647)][int]$WorkerParentPid = 0,
+    # V3.25.15：日志/CSV/summary 默认不再写进输出根，产物目录只剩图片。
+    # 空 = 默认目录（%LOCALAPPDATA%\FFmpegBatchEncoder\logs\image\<runId>）；显式指定则原样使用。
+    [string]$LogDirectory = ""
 )
 
 
@@ -491,9 +494,27 @@ if ($OutputMode -eq "source") {
 }
 
 
-$logDir = Join-Path $script:OutputRoot "_logs"
-[void][IO.Directory]::CreateDirectory($logDir)
 $script:RunId = if ([string]::IsNullOrWhiteSpace($RunIdOverride)) { (Get-Date -Format "yyyyMMdd-HHmmss-fff") + "-" + ([guid]::NewGuid().ToString("N").Substring(0,8)) } else { $RunIdOverride }
+# 日志/报表落点（V3.25.15）：不再写 <输出根>\_logs。默认放用户级日志根，每次运行一个 <runId> 子目录；
+# -LogDirectory 显式指定时原样使用。Worker 子进程带着父进程的 RunIdOverride 启动，因此落在同一目录。
+$logDir = ""
+if (-not [string]::IsNullOrWhiteSpace($LogDirectory)) {
+    $logDir = $LogDirectory
+} elseif ($WhatIf) {
+    # 预检只是"看一眼"，不往默认日志根里堆目录。
+    $logDir = Join-Path ([IO.Path]::GetTempPath()) ("ffmpeg-batch-encoder-image-plan-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+} else {
+    $logDir = Join-Path ([IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), "FFmpegBatchEncoder", "logs", "image")) $script:RunId
+}
+$script:LogDirFallback = $null
+try {
+    [void][IO.Directory]::CreateDirectory($logDir)
+} catch {
+    $failedLogDir = $logDir
+    $logDir = Join-Path ([IO.Path]::GetTempPath()) ("ffmpeg-batch-encoder-image-logs-" + $script:RunId)
+    [void][IO.Directory]::CreateDirectory($logDir)
+    $script:LogDirFallback = @{ requested = $failedLogDir; fallback = $logDir; error = $_.Exception.Message }
+}
 $script:RunStarted = Get-Date
 $script:LogFile = Join-Path $logDir ("batch-image-" + $script:RunId + ".log")
 $script:EventsFile = Join-Path $logDir ("events-image-" + $script:RunId + ".jsonl")
@@ -501,6 +522,9 @@ $script:CsvFile = if ($script:WorkerMode) { "" } else { Join-Path $logDir ("repo
 $script:SummaryFile = Join-Path $logDir ("summary-image-" + $script:RunId + ".json")
 $script:VipsLogDir = Join-Path $logDir ("vips-" + $script:RunId)
 [void][IO.Directory]::CreateDirectory($script:VipsLogDir)
+if ($script:LogDirFallback) {
+    Write-Host "⚠ 日志目录不可写，已退到临时目录：$($script:LogDirFallback.requested) → $($script:LogDirFallback.fallback)" -ForegroundColor Yellow
+}
 $script:Rows = New-Object System.Collections.Generic.List[object]
 $script:CsvEncoding = New-Object Text.UTF8Encoding($true)
 $csvHeader = "File,Status,Reason,Profile,TargetFormat,SourceBytes,OutputBytes,ReductionPercent,SourceWidth,SourceHeight,OutputWidth,OutputHeight,HasAlpha,Orientation,ValidationLevel,LargerThanSource,ElapsedSeconds,SourceSha256,FingerprintMode,Source,Dest,Manifest,VipsLog,CompletedAt"
@@ -2157,7 +2181,10 @@ function Invoke-ImageWorkerBatch {
                 "-WorkerCount", $WorkerCount,
                 "-WorkerResultFile", $resultFile,
                 "-WorkerParentPid", $PID,
-                "-RunIdOverride", ($script:RunId + "-w$i")
+                "-RunIdOverride", ($script:RunId + "-w$i"),
+                # 日志目录必须显式下传：父进程可能用了 -LogDirectory，worker 自己按 RunId 推导会算到别处，
+                # 而且每个 worker 都会在默认日志根下多建一个空目录。
+                "-LogDirectory", $LogDir
             )) { [void]$workerArgs.Add([string]$argument) }
             if ($OutputMode -eq "source") {
                 [void]$workerArgs.Add("-OutputMode"); [void]$workerArgs.Add("source")

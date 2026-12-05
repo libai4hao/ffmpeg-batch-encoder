@@ -46,7 +46,7 @@ try {
 
     # 1) auto (default): deinterlace instead of skipping.
     $autoDir = Join-Path $WorkDirectory "out-auto"
-    $autoSummary = Get-Summary (& $compress -InputPath $ttSource -OutputPath $autoDir -Profile movie -Encoder x265 -CRF 30 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 0 -NoProgress)
+    $autoSummary = Get-Summary (& $compress -InputPath $ttSource -OutputPath $autoDir -LogDirectory (Join-Path $autoDir '_logs') -Profile movie -Encoder x265 -CRF 30 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 0 -NoProgress)
     if (-not $autoSummary) { throw "auto 运行未返回 batch-summary" }
     $autoRow = Import-Csv -LiteralPath $autoSummary.report | Select-Object -Last 1
     Assert-True ($autoRow.Status -eq "SUCCESS") "隔行源在 auto 下应为 SUCCESS，实际 $($autoRow.Status) / $($autoRow.SkipReason)"
@@ -65,7 +65,7 @@ try {
 
     # 2) skip: the old protective behaviour must still be reachable.
     $skipDir = Join-Path $WorkDirectory "out-skip"
-    $skipSummary = Get-Summary (& $compress -InputPath $ttSource -OutputPath $skipDir -Profile movie -Encoder x265 -InterlacePolicy skip -CRF 30 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 0 -NoProgress)
+    $skipSummary = Get-Summary (& $compress -InputPath $ttSource -OutputPath $skipDir -LogDirectory (Join-Path $skipDir '_logs') -Profile movie -Encoder x265 -InterlacePolicy skip -CRF 30 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 0 -NoProgress)
     $skipRow = Import-Csv -LiteralPath $skipSummary.report | Select-Object -Last 1
     Assert-True ($skipRow.Status -eq "SKIPPED_INTERLACED") "InterlacePolicy=skip 应判 SKIPPED_INTERLACED，实际 $($skipRow.Status)"
     Assert-True ($skipRow.SkipReason -match 'field_order=tt') "跳过原因未写明场序：$($skipRow.SkipReason)"
@@ -73,7 +73,7 @@ try {
 
     # 3) progressive must not be touched by the filter chain.
     $progDir = Join-Path $WorkDirectory "out-prog"
-    $progSummary = Get-Summary (& $compress -InputPath $progSource -OutputPath $progDir -Profile movie -Encoder x265 -CRF 30 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 0 -NoProgress)
+    $progSummary = Get-Summary (& $compress -InputPath $progSource -OutputPath $progDir -LogDirectory (Join-Path $progDir '_logs') -Profile movie -Encoder x265 -CRF 30 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 0 -NoProgress)
     $progRow = Import-Csv -LiteralPath $progSummary.report | Select-Object -Last 1
     Assert-True ($progRow.Status -eq "SUCCESS") "逐行源应为 SUCCESS，实际 $($progRow.Status)"
     $progLog = Get-Content -LiteralPath (Join-Path $progDir "_logs" (Split-Path -Leaf $progSummary.log)) -Raw
@@ -84,7 +84,7 @@ try {
     $unknownSource = Join-Path $WorkDirectory "unknown-field.mp4"
     & $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i "testsrc2=size=640x360:rate=25:duration=4" -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p $unknownSource
     $unknownDir = Join-Path $WorkDirectory "out-unknown"
-    $unknownSummary = Get-Summary (& $compress -InputPath $unknownSource -OutputPath $unknownDir -Profile movie -Encoder x265 -CRF 30 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 0 -NoProgress)
+    $unknownSummary = Get-Summary (& $compress -InputPath $unknownSource -OutputPath $unknownDir -LogDirectory (Join-Path $unknownDir '_logs') -Profile movie -Encoder x265 -CRF 30 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 0 -NoProgress)
     $unknownRow = Import-Csv -LiteralPath $unknownSummary.report | Select-Object -Last 1
     Assert-True ($unknownRow.Status -eq "SUCCESS") "unknown 场序应按逐行处理，实际 $($unknownRow.Status)"
 

@@ -261,7 +261,7 @@ try {
             Copy-Item -LiteralPath $seed -Destination $target -Force
         }
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-Recursive", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-Recursive", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
 
         $expected = @{}
@@ -300,7 +300,7 @@ try {
         $fake = Join-Path $src "全角（括号）。jpg"
         Copy-Item -LiteralPath (Join-Path $WorkRoot "names\src\测试 图片[1].jpg") -Destination $fake -Force
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         $extension = [IO.Path]::GetExtension((Split-Path -Leaf $fake))
         $seen = @($rows).Count
@@ -320,7 +320,7 @@ try {
         $before = @{}
         foreach ($case in $script:Cases) { $before[$case.Source] = (Get-Sha256 (Join-Path $out $case.Output)) }
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-Recursive", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-Recursive", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         $expected = @{}
         foreach ($case in $script:Cases) { $expected[$case.Source] = "SKIPPED_EXISTS" }

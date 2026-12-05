@@ -258,6 +258,12 @@ public sealed class EngineRunner
         args.Add("-CancelFilePath");
         args.Add(cancelPath);
 
+        // 引擎自己的日志/CSV/summary 由队列指定落点（V3.25.15）：一个 job 一个子目录，与
+        // queue-<jobId>.log 相邻。不指定的话引擎会按 runId 往 %LOCALAPPDATA% 默认日志根加目录，
+        // 排队跑一夜就是几十个互不关联的 runId，排障时对不上号。
+        args.Add("-LogDirectory");
+        args.Add(Path.Combine(_logDir, "jobs", jobId));
+
         return args;
     }
 

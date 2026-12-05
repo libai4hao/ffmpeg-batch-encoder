@@ -31,7 +31,7 @@ param(
     [switch]$Overwrite,                                 # 无此开关时既有产物走三态保护（见 README §10）
     [switch]$WhatIf,                                    # 只探测与路由，不编码不发布
     [switch]$ExitWithCode,
-    [string]$LogDir = "",
+    [Alias('LogDirectory')][string]$LogDir = "",
     # ---- 队列机器接口（技术方案 §8.4；QueueJobId 为空 = CLI 行为完全不变）----
     [string]$QueueJobId = "",
     [string]$QueueProgressPath = "",   # JSONL 只追加：stage/percent/fps/speed/etaSeconds/encoder/sourceBytes/outputBytes/timestampUtc
@@ -687,18 +687,41 @@ function Write-QueueResult {
     }
 }
 
-# ---- 日志目录 ----
+# ---- 日志目录（V3.25.15：默认不再写进输出/源目录）----
+# 空 = %LOCALAPPDATA%\FFmpegBatchEncoder\logs\audio\<runId>；显式给 -LogDir/-LogDirectory 则原样使用。
+$script:RunId = [guid]::NewGuid().ToString('N')
 if (-not $LogDir) {
-    $LogDir = if ($OutputMode -eq 'external') { Join-Path $OutputPath '_logs' } else { Join-Path $script:InputRoot '_logs' }
+    if ($WhatIf) {
+        # 预检只看一眼，不往默认日志根堆目录。
+        $LogDir = Join-Path ([IO.Path]::GetTempPath()) ("ffmpeg-batch-encoder-audio-plan-{0}" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    } else {
+        $LogDir = Join-Path ([IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'FFmpegBatchEncoder', 'logs', 'audio')) $script:RunId
+    }
 }
-New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+$script:LogDirFallback = $null
+try {
+    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+} catch {
+    $failedLogDir = $LogDir
+    $LogDir = Join-Path ([IO.Path]::GetTempPath()) ("ffmpeg-batch-encoder-audio-logs-{0}" -f $script:RunId)
+    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    $script:LogDirFallback = @{ requested = $failedLogDir; fallback = $LogDir; error = $_.Exception.Message }
+}
 
 # ---- 批次主流程：探测 → 路由 → 编码 → 验证 → 发布（技术方案 §10.2）----
-$script:RunId = [guid]::NewGuid().ToString('N')
 $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')
 $script:EventsPath = Join-Path $LogDir ("events-audio-{0}.jsonl" -f $stamp)
 $reportPath = Join-Path $LogDir ("report-audio-{0}.csv" -f $stamp)
 $summaryPath = Join-Path $LogDir ("summary-audio-{0}.json" -f $stamp)
+
+if ($script:LogDirFallback) {
+    Write-Event -Event 'log-dir-fallback' -File '' -Extra @{
+        level = 'warn'
+        requested = $script:LogDirFallback.requested
+        fallback = $script:LogDirFallback.fallback
+        error = $script:LogDirFallback.error
+    }
+}
 
 if ($script:ListMode -and $script:ListSkipped -and $script:ListSkipped.Count -gt 0) {
     Write-Event -Event 'input-list-entries-skipped' -File '' -Extra @{ level = 'warn'; count = $script:ListSkipped.Count; sample = (@($script:ListSkipped | Select-Object -First 5)) -join '；' }

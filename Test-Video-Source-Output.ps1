@@ -27,7 +27,7 @@ try {
     $sourceHashBefore = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
     $sourceBytesBefore = (Get-Item -LiteralPath $source).Length
 
-    $summary = & $compress -InputPath $sourceDir -OutputMode source -Profile movie -Encoder x265 -CRF 34 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 2 -NoProgress |
+    $summary = & $compress -InputPath $sourceDir -LogDirectory (Join-Path $sourceDir '_logs') -OutputMode source -Profile movie -Encoder x265 -CRF 34 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 2 -NoProgress |
         Where-Object { $null -ne $_ -and $_.PSObject.Properties["kind"] -and $_.kind -eq "batch-summary" } | Select-Object -Last 1
     if (-not $summary) { throw "未返回 batch-summary" }
     if (-not (Test-Path -LiteralPath $output -PathType Leaf)) { throw "源目录输出文件不存在：$output" }
@@ -45,7 +45,7 @@ try {
     if ([double]$report.EstimatedEncodeSeconds -le 0 -or [double]$report.EstimateRealtimeFactor -le 0) { throw "估时/倍速结果不合理" }
 
     # Second directory scan must not treat the generated *.hevc.mp4 file as a source.
-    $summary2 = & $compress -InputPath $sourceDir -OutputMode source -Profile movie -Encoder x265 -CRF 34 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 0 -NoProgress |
+    $summary2 = & $compress -InputPath $sourceDir -LogDirectory (Join-Path $sourceDir '_logs') -OutputMode source -Profile movie -Encoder x265 -CRF 34 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 0 -NoProgress |
         Where-Object { $null -ne $_ -and $_.PSObject.Properties["kind"] -and $_.kind -eq "batch-summary" } | Select-Object -Last 1
     if ([int]$summary2.filesFound -ne 1) { throw "重复扫描把生成输出当成源文件，filesFound=$($summary2.filesFound)" }
     $rows2 = @(Import-Csv -LiteralPath $summary2.report)
@@ -53,7 +53,7 @@ try {
 
     # Explicit external output behaviour remains compatible, but source mode must reject an OutputPath.
     $reject = $false
-    try { & $compress -InputPath $source -OutputMode source -OutputPath (Join-Path $WorkDirectory "external") -Encoder x265 -NoProgress | Out-Null }
+    try { & $compress -InputPath $source -OutputMode source -OutputPath (Join-Path $WorkDirectory "external") -LogDirectory (Join-Path (Join-Path $WorkDirectory "external") '_logs') -Encoder x265 -NoProgress | Out-Null }
     catch { $reject = $_.Exception.Message -match "OutputMode source 与 -OutputPath 不能同时指定" }
     if (-not $reject) { throw "源目录模式未拒绝冲突的 OutputPath" }
 
@@ -67,7 +67,7 @@ try {
     Copy-Item -LiteralPath $source -Destination $collisionTarget
     $collisionHash = (Get-FileHash -LiteralPath $collisionTarget -Algorithm SHA256).Hash
     $collisionRejected = $false
-    try { & $compress -InputPath $collisionDir -OutputMode source -Encoder x265 -CRF 34 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 0 -Overwrite -NoProgress | Out-Null }
+    try { & $compress -InputPath $collisionDir -LogDirectory (Join-Path $collisionDir '_logs') -OutputMode source -Encoder x265 -CRF 34 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 0 -Overwrite -NoProgress | Out-Null }
     catch { $collisionRejected = $_.Exception.Message -match "同目录目标已存在但没有本工具清单" }
     if (-not $collisionRejected) { throw "源目录模式未拒绝没有 provenance sidecar 的既有目标文件" }
     if ((Get-FileHash -LiteralPath $collisionTarget -Algorithm SHA256).Hash -ne $collisionHash) { throw "源目录模式覆盖了没有清单的既有文件" }

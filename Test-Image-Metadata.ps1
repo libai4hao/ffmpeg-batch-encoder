@@ -317,7 +317,7 @@ try {
         Invoke-Vips @("bandjoin_const", $base.Rgb, $rgba, "128") | Out-Null
         Invoke-Vips @("pngsave", $rgba, (ConvertTo-VipsPath (Join-Path $src "alpha.png")), "--compression", "1") | Out-Null
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
 
         $grayHeader = Get-HeaderFields (Join-Path $out "gray.jpg")
@@ -361,7 +361,7 @@ try {
         $srcTagsOk = (Get-FieldValue $srcCamera "exif-ifd0-Make") -eq "HUAWEI" -and (Get-FieldValue $srcCamera "exif-ifd0-Model") -eq "COR-AL10" -and (Get-FieldValue $srcCamera "exif-ifd0-DateTime") -eq "2022:06:08 08:06:03"
         Add-Result "EXIF 方向" "样本带相机标签" "Make=HUAWEI / Model=COR-AL10 / DateTime=2022:06:08 08:06:03" "Make=$(Get-FieldValue $srcCamera 'exif-ifd0-Make') / Model=$(Get-FieldValue $srcCamera 'exif-ifd0-Model') / DateTime=$(Get-FieldValue $srcCamera 'exif-ifd0-DateTime')" $(if ($srcTagsOk) { "PASS" } else { "FAIL" })
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         $row = $rows | Where-Object File -eq "rot6.jpg"
         $rotated = $row -and ([int]$row.OutputWidth -eq 480) -and ([int]$row.OutputHeight -eq 640)

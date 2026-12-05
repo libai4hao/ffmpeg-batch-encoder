@@ -72,7 +72,7 @@ try {
 
     Write-Host "[2/5] 执行批量压制……"
     $global:FFmpegBatchExitCode = 0
-    & $compress -InputPath $sourceDir -OutputPath $outputDir -Profile movie -MaxHeight 0 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
+    & $compress -InputPath $sourceDir -OutputPath $outputDir -LogDirectory (Join-Path $outputDir '_logs') -Profile movie -MaxHeight 0 -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     if ($global:FFmpegBatchExitCode -ne 0) { throw "音轨/字幕/旋转批次返回非零退出码：$global:FFmpegBatchExitCode" }
 
     Write-Host "[3/5] 检查旋转 90° 的输出尺寸……"

@@ -298,7 +298,7 @@ try {
         $out = Join-Path $dir "out"
         1..3 | ForEach-Object { New-NoiseJpeg (Join-Path $src "p$_.jpg") }
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         Add-Result "批量与报表" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
         Test-StatusSet "批量与报表" $rows @{ "p1.jpg" = "SUCCESS"; "p2.jpg" = "SUCCESS"; "p3.jpg" = "SUCCESS" }
@@ -331,7 +331,7 @@ try {
         $before = @{}
         foreach ($name in @("p1.jpg", "p2.jpg", "p3.jpg")) { $before[$name] = (Get-Sha256 (Join-Path $out $name)) }
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         Add-Result "幂等续跑" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
         Test-StatusSet "幂等续跑" $rows @{ "p1.jpg" = "SKIPPED_EXISTS"; "p2.jpg" = "SKIPPED_EXISTS"; "p3.jpg" = "SKIPPED_EXISTS" }
@@ -353,7 +353,7 @@ try {
 
         $target = Join-Path $src "p1.jpg"
         (Get-Item -LiteralPath $target).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(-30)
-        $run1 = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run1 = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows1 = Get-ReportRows $out
         $touched = ($rows1 | Where-Object File -eq "p1.jpg").Status
         Add-Result "源指纹" "只改 mtime 仍复用" "SKIPPED_EXISTS" $touched $(if ($touched -eq "SKIPPED_EXISTS") { "PASS" } else { "FAIL" })
@@ -362,7 +362,7 @@ try {
         $middle = [int]($bytes.Length / 2)
         $bytes[$middle] = [byte](($bytes[$middle] + 97) % 256)
         [IO.File]::WriteAllBytes($target, $bytes)
-        $run2 = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run2 = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows2 = Get-ReportRows $out
         $stale = ($rows2 | Where-Object File -eq "p1.jpg").Status
         Add-Result "源指纹" "同长度篡改判 stale" "SKIPPED_STALE_EXISTING 且 exit=1" "$stale / exit=$($run2.ExitCode)" $(if ($stale -eq "SKIPPED_STALE_EXISTING" -and $run2.ExitCode -eq 1) { "PASS" } else { "FAIL" })
@@ -381,7 +381,7 @@ try {
         $stream.SetLength(1000)
         $stream.Dispose()
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         Test-StatusSet "既有产物异常" $rows @{ "p2.jpg" = "SKIPPED_UNTRACKED_EXISTING"; "p3.jpg" = "SKIPPED_INVALID_EXISTING" }
         Add-Result "既有产物异常" "需处理项给出 exit 1" "1" "$($run.ExitCode)" $(if ($run.ExitCode -eq 1) { "PASS" } else { "FAIL" })
@@ -396,7 +396,7 @@ try {
         $out = Join-Path $dir "out"
         1..2 | ForEach-Object { New-NoiseJpeg (Join-Path $src "g$_.jpg") 800 600 }
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "graphics", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "graphics", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         Test-StatusSet "graphics 直通" $rows @{ "g1.jpg" = "SKIPPED_POLICY_PASSTHROUGH"; "g2.jpg" = "SKIPPED_POLICY_PASSTHROUGH" }
         $produced = @(Get-ChildItem -LiteralPath $out -File -Filter "*.jpg" -ErrorAction SilentlyContinue)
@@ -415,7 +415,7 @@ try {
         New-RgbaPng (Join-Path $src "really.png") 400 300
         Copy-Item -LiteralPath (Join-Path $src "really.png") -Destination (Join-Path $src "fake.jpg")
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         Test-StatusSet "格式门禁" $rows @{
             "ok.jpg"     = "SUCCESS"
@@ -441,7 +441,7 @@ try {
         New-NoiseJpeg (Join-Path $src "same.jpg") 600 400
         New-RgbaPng (Join-Path $src "same.png") 600 400
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-TargetFormat", "PNG", "-AlphaBackground", "255 255 255", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-TargetFormat", "PNG", "-AlphaBackground", "255 255 255", "-VipsPath", $script:Vips, "-ExitWithCode")
         $produced = @(Get-ChildItem -LiteralPath $out -File -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike "*.log" -and $_.Directory.Name -ne "_logs" })
         Add-Result "碰撞预检" "整批拒绝" "退出码非 0 且无产物" "exit=$($run.ExitCode)，产物 $($produced.Count) 个" $(if ($run.ExitCode -ne 0 -and $produced.Count -eq 0) { "PASS" } else { "FAIL" })
     }
@@ -453,14 +453,14 @@ try {
         $dir = New-CaseDir "empty"
         $src = Join-Path $dir "src"
         $out = Join-Path $dir "out"
-        $empty = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $empty = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         Add-Result "空输入与 WhatIf" "空目录退出码" "2" "$($empty.ExitCode)" $(if ($empty.ExitCode -eq 2) { "PASS" } else { "FAIL" })
 
         $dir2 = New-CaseDir "whatif"
         $src2 = Join-Path $dir2 "src"
         $out2 = Join-Path $dir2 "out"
         1..2 | ForEach-Object { New-NoiseJpeg (Join-Path $src2 "w$_.jpg") 600 400 }
-        $whatIf = Invoke-Compress @("-InputPath", $src2, "-OutputPath", $out2, "-Profile", "photo", "-VipsPath", $script:Vips, "-WhatIf", "-ExitWithCode")
+        $whatIf = Invoke-Compress @("-InputPath", $src2, "-OutputPath", $out2, "-LogDirectory", (Join-Path $out2 "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-WhatIf", "-ExitWithCode")
         # -WhatIf 仍然写日志（_logs 在预检前就建好），但绝不能有任何图片产物。
         $images = @(Get-ChildItem -LiteralPath $out2 -File -Recurse -ErrorAction SilentlyContinue |
             Where-Object { $_.Extension -in @(".jpg", ".jpeg", ".png", ".webp") })
@@ -478,11 +478,11 @@ try {
         $out = Join-Path $dir "out"
         New-RgbaPng (Join-Path $src "icon.png") 400 300
 
-        $noBg = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-TargetFormat", "JPEG", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $noBg = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-TargetFormat", "JPEG", "-VipsPath", $script:Vips, "-ExitWithCode")
         $produced = @(Get-ChildItem -LiteralPath $out -File -Filter "*.jpg" -ErrorAction SilentlyContinue)
         Add-Result "透明转 JPEG" "未给底色即拒绝" "退出码非 0 且无产物" "exit=$($noBg.ExitCode)，产物 $($produced.Count)" $(if ($noBg.ExitCode -ne 0 -and $produced.Count -eq 0) { "PASS" } else { "FAIL" })
 
-        $withBg = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-TargetFormat", "JPEG", "-AlphaBackground", "255 255 255", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $withBg = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-TargetFormat", "JPEG", "-AlphaBackground", "255 255 255", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         $status = ($rows | Where-Object File -eq "icon.png").Status
         Add-Result "透明转 JPEG" "给了底色后成功" "SUCCESS" "$status / exit=$($withBg.ExitCode)" $(if ($status -eq "SUCCESS" -and $withBg.ExitCode -eq 0) { "PASS" } else { "FAIL" })
@@ -506,7 +506,7 @@ try {
         New-NoiseJpeg (Join-Path $src "big.jpg") 2400 1600
         New-NoiseJpeg (Join-Path $src "small.jpg") 600 400
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-MaxLongEdge", "800", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-MaxLongEdge", "800", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         $big = $rows | Where-Object File -eq "big.jpg"
         $small = $rows | Where-Object File -eq "small.jpg"
@@ -524,7 +524,7 @@ try {
         $out = Join-Path $dir "out"
         New-NoiseJpeg (Join-Path $src "n1.jpg") 800 600
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-NoDecodeVerify", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-NoDecodeVerify", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         $level = ($rows | Where-Object File -eq "n1.jpg").ValidationLevel
         Add-Result "验证等级" "CSV 记 STRUCTURE_ONLY" "STRUCTURE_ONLY" $level $(if ($level -eq "STRUCTURE_ONLY") { "PASS" } else { "FAIL" })
@@ -535,7 +535,7 @@ try {
         $verified = $manifest.verification.fullDecodeVerified
         Add-Result "验证等级" "清单标记跳过解码" "decodeVerifySkipped=true / fullDecodeVerified=false" "skip=$flag / verified=$verified" $(if ($flag -eq $true -and $verified -eq $false) { "PASS" } else { "FAIL" })
 
-        $resume = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VerifyExistingDecode", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $resume = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VerifyExistingDecode", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows2 = Get-ReportRows $out
         $status = ($rows2 | Where-Object File -eq "n1.jpg").Status
         $manifest2 = [IO.File]::ReadAllText($manifestPath, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
@@ -558,8 +558,8 @@ try {
             # -Quality 会进 policySignature：串行与并发必须用同一个值。V3.15.2 之前 worker 收不到
             # -Quality，并发批次实际按 profile 默认 Q 产出、清单却记 quality=0，这里同时守住"字节相同"
             # 与"签名相同"两件事。
-            $serial = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outSerial, "-Profile", "photo", "-Quality", "70", "-VipsPath", $script:Vips, "-MaxWorkers", "1", "-ExitWithCode")
-            $parallel = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outParallel, "-Profile", "photo", "-Quality", "70", "-VipsPath", $script:Vips, "-MaxWorkers", "2", "-ExitWithCode")
+            $serial = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outSerial, "-LogDirectory", (Join-Path $outSerial "_logs"), "-Profile", "photo", "-Quality", "70", "-VipsPath", $script:Vips, "-MaxWorkers", "1", "-ExitWithCode")
+            $parallel = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outParallel, "-LogDirectory", (Join-Path $outParallel "_logs"), "-Profile", "photo", "-Quality", "70", "-VipsPath", $script:Vips, "-MaxWorkers", "2", "-ExitWithCode")
             Add-Result "并发一致性" "两次运行退出码" "0 / 0" "$($serial.ExitCode) / $($parallel.ExitCode)" $(if ($serial.ExitCode -eq 0 -and $parallel.ExitCode -eq 0) { "PASS" } else { "FAIL" })
 
             $diff = @()

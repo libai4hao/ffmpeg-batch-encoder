@@ -1,6 +1,6 @@
-﻿# fbe-queue：媒体队列 TUI 前端（MVP）
+# fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.25.14（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.25.15（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -191,7 +191,7 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
   `*.partial.*` 不会被前端删除（partial 不带 jobId，前端不做猜测性删除），只记日志。
 - 图片转 JPEG 时前端自动传 `-AlphaBackground "255 255 255"`（引擎要求，否则启动即报错）。
 - 图片任务由队列强制 `-MaxWorkers 1`。
-- 引擎日志仍在各自输出目录的 `_logs`；队列日志在 `--log-dir`。
+- 引擎日志由队列按 job 指定落点：`<--log-dir>\jobs\<jobId>\`（V3.25.15 起，引擎不再往输出目录写 `_logs`）；队列自己的 `queue-<jobId>.log` 在 `<--log-dir>` 根下。
 - Terminal.Gui 2.6 的静态 `Application` API 已标记过时（编译有 6 条 CS0618 警告），后续可迁移到 `IApplication`。
 - 自检里「淘汰批次的 jobs 文件删除」这一条：受管沙箱/安全软件可能把 `File.Delete` 变成"返回成功但文件仍在"
   （重命名、复制正常），此时该项改按事件里 `deletedJobFiles` 计数对账，并在详情里标 `删除生效=False`。

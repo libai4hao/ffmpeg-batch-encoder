@@ -152,7 +152,10 @@ param(
     [string]$QueueJobId = "",
     [string]$QueueProgressPath = "",
     [string]$QueueResultPath = "",
-    [string]$CancelFilePath = ""
+    [string]$CancelFilePath = "",
+    # V3.25.15：日志/CSV/summary/JSONL 默认不再写进输出根，产物目录只剩媒体。
+    # 空 = 默认目录（%LOCALAPPDATA%\FFmpegBatchEncoder\logs\video\<runId>）；显式指定则原样使用。
+    [string]$LogDirectory = ""
 )
 
 
@@ -408,15 +411,32 @@ if (-not $script:SourceOutputMode) {
         throw "输出目录不能位于输入目录之内；若确实需要同目录输出，请使用 -OutputMode source。"
     }
 }
-$logDir = Join-Path $script:OutputRoot "_logs"
-if ($Plan -and $script:SourceOutputMode) {
-    # A dry run over a media library must not leave a _logs folder next to the movies. The plan report
-    # is still produced, just in a scratch location that the run prints at start and at the end.
-    $logDir = Join-Path ([IO.Path]::GetTempPath()) ("ffmpeg-batch-encoder-plan-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
-}
-[void][IO.Directory]::CreateDirectory($logDir)
 $runId = (Get-Date -Format "yyyyMMdd-HHmmss-fff") + "-" + ([guid]::NewGuid().ToString("N").Substring(0,8))
 $script:RunId = $runId
+# 日志/报表的落点（V3.25.15）。以前一律写 <输出根>\_logs：一次扫描之后，照片/影片目录里会多出
+# _logs、ffmpeg-<runId> 一堆东西，镜像与备份工具还会把它们当数据。现在默认放到用户级日志根，
+# 每次运行一个 <runId> 子目录；-LogDirectory 显式指定时原样使用（队列据此按 job 归置）。
+# -Plan 仍然默认走临时目录，避免纯粹"看一眼"就在盘上留目录。
+$logDir = ""
+if (-not [string]::IsNullOrWhiteSpace($LogDirectory)) {
+    $logDir = $LogDirectory
+} elseif ($Plan) {
+    $logDir = Join-Path ([IO.Path]::GetTempPath()) ("ffmpeg-batch-encoder-plan-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+} else {
+    $logRoot = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), "FFmpegBatchEncoder", "logs", "video")
+    $logDir = Join-Path $logRoot $runId
+}
+$script:LogDirFallback = $null
+try {
+    [void][IO.Directory]::CreateDirectory($logDir)
+} catch {
+    # 日志目录建不出来（权限、漫游配置、盘掉线）不该让整批压制失败：退到临时目录，
+    # 日志文件建好之后再补一条 WARN（这里 Write-Log 还没法用）。
+    $failedLogDir = $logDir
+    $logDir = Join-Path ([IO.Path]::GetTempPath()) ("ffmpeg-batch-encoder-logs-" + $script:RunId)
+    [void][IO.Directory]::CreateDirectory($logDir)
+    $script:LogDirFallback = @{ requested = $failedLogDir; fallback = $logDir; error = $_.Exception.Message }
+}
 $script:RunStarted = Get-Date
 $script:LogFile = Join-Path $logDir "batch-$runId.log"
 $script:EventsFile = Join-Path $logDir "events-$runId.jsonl"
@@ -424,6 +444,9 @@ $script:CsvFile = Join-Path $logDir "report-$runId.csv"
 $script:SummaryFile = Join-Path $logDir "summary-$runId.json"
 $script:FfmpegLogDir = Join-Path $logDir "ffmpeg-$runId"
 [void][IO.Directory]::CreateDirectory($script:FfmpegLogDir)
+if ($script:LogDirFallback) {
+    Write-Log "日志目录不可写，已退到临时目录：$($script:LogDirFallback.requested) → $($script:LogDirFallback.fallback)" "WARN" "log-dir-fallback" $script:LogDirFallback
+}
 if ($script:ListMode -and $script:ListSkipped -and $script:ListSkipped.Count -gt 0) {
     Write-Log "输入列表中有 $($script:ListSkipped.Count) 条被跳过（不存在或不是视频扩展名）：$((@($script:ListSkipped | Select-Object -First 5)) -join '；')$(if ($script:ListSkipped.Count -gt 5) { ' …' } else { '' })" "WARN" "input-list-entries-skipped" @{ count=$script:ListSkipped.Count; sample=(@($script:ListSkipped | Select-Object -First 5)) -join '；' }
 }

@@ -202,7 +202,9 @@ if ($thermalStops -gt 0) {
     exit 1
 }
 if ($failedBatches -gt 0 -or $missingInputs -gt 0) {
-    Write-Warning "批次失败=$failedBatches，缺失输入=$missingInputs，空批次=$emptyBatches。请检查各输出目录的 _logs。"
+    # V3.25.15：引擎默认把日志写进 %LOCALAPPDATA%\FFmpegBatchEncoder\logs\video\<runId>，不再落输出目录。
+    $defaultLogRoot = Join-Path ([IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'FFmpegBatchEncoder', 'logs', 'video'))
+    Write-Warning "批次失败=$failedBatches，缺失输入=$missingInputs，空批次=$emptyBatches。日志在默认日志根（按运行时间排序取最新的 runId 子目录）：$defaultLogRoot"
     exit 1
 }
 if ($emptyBatches -gt 0) { Write-Warning "有 $emptyBatches 个批次目录里没有可处理的视频文件；不计为失败。" }

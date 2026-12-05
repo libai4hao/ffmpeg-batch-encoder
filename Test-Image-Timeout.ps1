@@ -228,7 +228,7 @@ try {
         1..2 | ForEach-Object { [IO.File]::WriteAllBytes((Join-Path $src "slow$_.jpg"), $bytes) }
 
         $stopwatch = [Diagnostics.Stopwatch]::StartNew()
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $stubDir, "-FileTimeoutSeconds", "$TimeoutSeconds", "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $stubDir, "-FileTimeoutSeconds", "$TimeoutSeconds", "-ExitWithCode")
         $stopwatch.Stop()
         $elapsed = $stopwatch.Elapsed.TotalSeconds
 

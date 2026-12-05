@@ -322,7 +322,7 @@ try {
         }
         Remove-Item -LiteralPath (Join-Path $src "multi.tif") -Force
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         Test-StatusSet "单页 TIFF 落 PNG" $rows @{
             "rgb8.tif"   = "SUCCESS"
@@ -375,7 +375,7 @@ try {
         New-TiffSamples -WorkDir $tmp
         Copy-Item -LiteralPath (Join-Path $tmp "multi.tif") -Destination (Join-Path $src "multi.tif")
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         Test-StatusSet "多页 TIFF 跳过" $rows @{ "multi.tif" = "SKIPPED_ANIMATED_OR_MULTIPAGE" }
 
@@ -403,12 +403,12 @@ try {
         [void][IO.Directory]::CreateDirectory($outStrict)
         [void][IO.Directory]::CreateDirectory($outAlpha)
 
-        $strict = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outStrict, "-Profile", "photo", "-TargetFormat", "JPEG", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $strict = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outStrict, "-LogDirectory", (Join-Path $outStrict "_logs"), "-Profile", "photo", "-TargetFormat", "JPEG", "-VipsPath", $script:Vips, "-ExitWithCode")
         $strictProduced = @(Get-ImageOutputs $outStrict)
         Add-Result "显式目标格式" "带透明转 JPEG 必须显式给底色" "exit=1 且 0 产物" "exit=$($strict.ExitCode)，$($strictProduced.Count) 个产物" $(if ($strict.ExitCode -eq 1 -and $strictProduced.Count -eq 0) { "PASS" } else { "FAIL" })
         Add-Result "显式目标格式" "提示文案" "输出含 -AlphaBackground" $(if ($strict.Output -like "*-AlphaBackground*") { "含提示" } else { "未提示" }) $(if ($strict.Output -like "*-AlphaBackground*") { "PASS" } else { "FAIL" })
 
-        $withBg = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outAlpha, "-Profile", "photo", "-TargetFormat", "JPEG", "-AlphaBackground", "255 255 255", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $withBg = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outAlpha, "-LogDirectory", (Join-Path $outAlpha "_logs"), "-Profile", "photo", "-TargetFormat", "JPEG", "-AlphaBackground", "255 255 255", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $outAlpha
         $row = Get-Row $rows "alpha.tif"
         $status = if ($row) { [string]$row.Status } else { "(无记录)" }
@@ -435,7 +435,7 @@ try {
         Invoke-Vips @("jpegsave", $rgb, $jpeg, "--Q", "95") | Out-Null
         Copy-Item -LiteralPath (Join-Path $tmp "fake-source.jpg") -Destination (Join-Path $src "fake.tif")
 
-        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
         $rows = Get-ReportRows $out
         Test-StatusSet "扩展名与魔数" $rows @{
             "upper.TIFF" = "SUCCESS"

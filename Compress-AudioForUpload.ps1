@@ -61,7 +61,7 @@
     有 FAILED 时以退出码 1 结束（默认恒为 0，便于在别的脚本里调用）。
 
 .PARAMETER LogDir
-    报表目录，留空 = <OutputPath>\_logs，每次运行写一个 upload-<时间戳>.csv。
+    报表目录，留空 = %LOCALAPPDATA%\FFmpegBatchEncoder\logs\upload，每次运行写一个 upload-<时间戳>.csv。
 
 .PARAMETER TimeoutSeconds
     单次 ffmpeg/ffprobe 调用的超时，默认 0（不超时）。
@@ -350,8 +350,11 @@ else {
 }
 if ($candidates.Count -eq 0) { throw "没有找到可处理的音频文件：$InputPath" }
 
-if (-not $LogDir) { $LogDir = Join-Path $OutputPath '_logs' }
 $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
+# V3.25.15：报表默认不再写进输出目录，落到用户级日志根（%LOCALAPPDATA%\FFmpegBatchEncoder\logs\upload）。
+if (-not $LogDir) {
+    $LogDir = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'FFmpegBatchEncoder', 'logs', 'upload')
+}
 $rows = New-Object System.Collections.Generic.List[object]
 
 function Add-Row {

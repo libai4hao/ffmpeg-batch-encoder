@@ -47,7 +47,7 @@ $richBytes = (Get-Item -LiteralPath $rich).Length
 Assert-That ($narrowBytes -gt 0 -and $richBytes -gt $narrowBytes) "样片生成（窄源 $narrowBytes B，宽源 $richBytes B）"
 
 function Invoke-Batch([string]$InputPath, [string]$OutputDir, [hashtable]$Extra) {
-    $params = @{ InputPath = $InputPath; OutputPath = $OutputDir; Profile = "live"; Preset = "veryfast"; NoProgress = $true; Encoder = "x265"; EstimateSampleSeconds = 0; MinGainPercent = 0 }
+    $params = @{ InputPath = $InputPath; OutputPath = $OutputDir; LogDirectory = (Join-Path $OutputDir "_logs"); Profile = "live"; Preset = "veryfast"; NoProgress = $true; Encoder = "x265"; EstimateSampleSeconds = 0; MinGainPercent = 0 }
     foreach ($k in $Extra.Keys) { $params[$k] = $Extra[$k] }
     $summary = & $compress @params | Where-Object { $null -ne $_ -and $_.PSObject.Properties["kind"] -and $_.kind -eq "batch-summary" } | Select-Object -Last 1
     $row = (Import-Csv -LiteralPath $summary.report) | Select-Object -Last 1
