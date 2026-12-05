@@ -179,6 +179,50 @@ public sealed class BatchSettings
     public BatchSettings Clone() => (BatchSettings)MemberwiseClone();
 }
 
+/// <summary>
+/// 输出方式的三种状态（V3.25.16）：
+///   source  = 产物写在源文件旁；
+///   external= 镜像到 OutputRoot；
+///   空串    = 还没选（换模式后会被重置成这个状态，逼用户重新确认位置）。
+/// 以前只有 source/external 两种，默认 external 且根为空，界面上和"已选 external"分不开：
+/// 用户换了模式却还沿用上一类的输出目录，图片和视频混进同一个根。
+/// 这里把"未选"做成显式状态，TUI/CLI/引擎三处都按同一个判定走。
+/// </summary>
+public static class OutputSettings
+{
+    public const string Unset = "";
+
+    public static bool IsUnset(BatchSettings settings) => string.IsNullOrWhiteSpace(settings.OutputMode);
+
+    public static bool IsSource(BatchSettings settings) =>
+        string.Equals(settings.OutputMode, "source", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsExternal(BatchSettings settings) =>
+        string.Equals(settings.OutputMode, "external", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>需要用户做决定：没选过，或选了指定目录却没填根。</summary>
+    public static bool NeedsDecision(BatchSettings settings) =>
+        IsUnset(settings) || (IsExternal(settings) && string.IsNullOrWhiteSpace(settings.OutputRoot));
+
+    public static void Clear(BatchSettings settings)
+    {
+        settings.OutputMode = Unset;
+        settings.OutputRoot = "";
+    }
+
+    public static void UseSource(BatchSettings settings)
+    {
+        settings.OutputMode = "source";
+        settings.OutputRoot = "";
+    }
+
+    public static void UseExternal(BatchSettings settings, string root)
+    {
+        settings.OutputMode = "external";
+        settings.OutputRoot = root;
+    }
+}
+
 public sealed class Batch
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N");

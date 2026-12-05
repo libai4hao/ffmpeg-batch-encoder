@@ -170,6 +170,10 @@ public sealed class EngineRunner
         }
         else
         {
+            if (OutputSettings.IsUnset(settings))
+            {
+                throw new InvalidOperationException("输出方式未设置：先选「源文件旁」或「指定目录」再派发（TUI 按 F10）。");
+            }
             if (string.IsNullOrWhiteSpace(settings.OutputRoot))
             {
                 throw new InvalidOperationException("external 输出模式必须先设置输出根目录（OutputRoot）。");

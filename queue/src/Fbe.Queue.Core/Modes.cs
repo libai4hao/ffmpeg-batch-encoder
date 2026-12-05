@@ -46,6 +46,18 @@ public sealed class ModePreset
         }
     }
 
+    /// <summary>
+    /// 换模式专用（V3.25.16）：除了套预设，还把输出方式清回"未选"。
+    /// 理由：视频根里塞图片、图片根里塞音频，用户是看不出来的；换模式就该重新确认位置一次。
+    /// 已经存在的批次不受影响——它的设置入队时已锁定，仍是自己的输出根。
+    /// </summary>
+    public void ApplyForModeSwitch(BatchSettings settings)
+    {
+        Apply(settings);
+        OutputSettings.Clear(settings);
+    }
+
+
     /// <summary>状态栏/提示用的一句话（不带媒体类型前缀时也看得懂）。</summary>
     public string Summary => Kind switch
     {

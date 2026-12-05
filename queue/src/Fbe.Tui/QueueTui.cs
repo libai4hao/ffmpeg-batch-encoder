@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Fbe.Queue.Core;
 using Terminal.Gui.App;
+using Terminal.Gui.Drivers;
 using Terminal.Gui.Input;
 using Terminal.Gui.ViewBase;
 using Terminal.Gui.Views;
@@ -56,6 +57,10 @@ public static class QueueTui
         using var pipeCts = new CancellationTokenSource();
         var pipeTask = Task.Run(() => PipeServerLoop(instanceKey, service, PushMessage, pipeCts.Token));
 
+        // 关掉鼠标捕获（V3.25.16）：这套界面没有任何鼠标交互，开着只会让终端把拖选当成
+        // TUI 事件，"选中→复制"就永远不生效。关掉之后 Windows Terminal / conhost 都能原生拖选；
+        // 想整屏抄走也可以按 F11（复制当前视图）。
+        Application.IsMouseDisabled = true;
         Application.Init();
         try
         {
@@ -87,12 +92,14 @@ public static class QueueTui
                 X = 1,
                 Y = Pos.AnchorEnd(1),
                 Width = Dim.Fill(1),
-                Text = "[Enter/F2] 添加  [F6] 模式  [F10] 输出方式  [F5] 开始  [F7] 暂停/继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [F12] 退出"
+                Text = "[Enter/F2] 添加  [F6] 模式  [F10] 输出方式  [F5] 开始  [F7] 暂停/继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [Ctrl+Y] 复制视图  [F12] 退出"
             };
 
             win.Add(status, current, bar, list, batchInfo, messageBox, inputLabel, input, pickerLabel, pickerList, hint);
 
             var lastListSignature = "";
+            // 当前可见的段行（F11 复制用）：Refresh 时同步，保证"复制到的就是看到的"。
+            string[] visibleLines = Array.Empty<string>();
 
             void Refresh()
             {
@@ -147,6 +154,7 @@ public static class QueueTui
                     batchInfo.Text =
                         $"批次：{MediaKinds.KindLabel(batch.MediaKind)} / {ProfileText(batch)} / 输出 {output} / 已追加 {batch.AppendedCount}\n" +
                         BuildSummaryLine(batch.Summarize(now));
+                    visibleLines = lines.ToArray();
                 }
                 else
                 {
@@ -155,6 +163,7 @@ public static class QueueTui
                         lastListSignature = "";
                         list.Source = new ListWrapper<string>(new System.Collections.ObjectModel.ObservableCollection<string>());
                     }
+                    visibleLines = Array.Empty<string>();
                     batchInfo.Text = "批次：无（Enter/F2 添加文件或文件夹；F6 换模式；F10 设输出目录；可把文件拖到本窗口粘贴路径）";
                 }
 
@@ -168,6 +177,8 @@ public static class QueueTui
 
             // 同一行输入框两用：add = 入队路径；output = 设置输出根。靠 purpose 区分，避免再堆一套控件。
             var inputPurpose = "add";
+            // 因为"还没选输出方式"被打回的路径：选完输出方式后自动接着入队，不用用户重敲一遍。
+            var pendingAddText = "";
 
             void ShowInput(string purpose)
             {
@@ -192,9 +203,7 @@ public static class QueueTui
                 win.SetFocus();
             }
 
-            bool NeedsOutputRoot() =>
-                string.Equals(service.Defaults.OutputMode, "external", StringComparison.OrdinalIgnoreCase)
-                && string.IsNullOrWhiteSpace(service.Defaults.OutputRoot);
+            bool NeedsOutputDecision() => OutputSettings.NeedsDecision(service.Defaults);
 
             // ---------------- 选择面板（模式 / 输出方式 / 帮助） ----------------
             var pickerPurpose = "";
@@ -259,12 +268,14 @@ public static class QueueTui
                 {
                     if (index < 0 || index >= Modes.All.Count) { ClosePicker(); return; }
                     var preset = Modes.All[index];
-                    service.UpdateDefaults(d => preset.Apply(d));
-                    PushMessage($"模式 → {preset.Label}（{preset.Summary}）" +
-                                (service.CurrentBatch is null ? "" : "；当前批次设置已锁定，只影响之后新建的批次"));
+                    // 换模式 = 换了一类产物：输出方式回到"未选"，马上要求重新确认位置。
+                    // 已存在批次的设置入队时已锁定，不会被这一步改掉（UpdateDefaults 会跳过空输出方式）。
+                    service.UpdateDefaults(d => preset.ApplyForModeSwitch(d));
+                    PushMessage($"模式 → {preset.Label}（{preset.Summary}）；输出方式已重置，请重新选一次" +
+                                (service.CurrentBatch is null ? "" : "（当前批次设置已锁定，只影响之后新建的批次）"));
+                    pendingAddText = "";
                     ClosePicker();
-                    // 第二步：模式定了但还没说产物放哪，直接接着问，省掉"按 F5 才发现在派发时报错"
-                    if (NeedsOutputRoot()) OpenOutputPicker();
+                    OpenOutputPicker();
                     return;
                 }
 
@@ -272,9 +283,10 @@ public static class QueueTui
                 {
                     if (index == 0)
                     {
-                        service.UpdateDefaults(d => d.OutputMode = "source");
+                        service.UpdateDefaults(d => OutputSettings.UseSource(d));
                         PushMessage("输出方式 → 源文件旁（同目录、换文件名，不覆盖源）");
                         ClosePicker();
+                        FinishOutputSetup();
                         return;
                     }
                     if (index == 1)
@@ -285,6 +297,7 @@ public static class QueueTui
                         return;
                     }
                     ClosePicker();
+                    PushMessage("输出方式仍未选：添加文件或按 F5 前会再问一次。");
                 }
             }
 
@@ -332,9 +345,9 @@ public static class QueueTui
                     return;
                 }
 
-                if (NeedsOutputRoot())
+                if (NeedsOutputDecision())
                 {
-                    PushMessage("还没说产物放哪：选「源文件旁」或「指定目录」（F10），再按 F5。");
+                    PushMessage("还没说产物放哪：先选「源文件旁」或「指定目录」，选完自动回到添加状态。");
                     OpenOutputPicker();
                     return;
                 }
@@ -344,12 +357,70 @@ public static class QueueTui
                 Refresh();
             }
 
+            /// <summary>
+            /// F11：把"现在屏幕上的这些字"整段送进系统剪贴板。TUI 开着时终端把回车/方向键当成界面操作，
+            /// 想抄一段失败原因只能靠鼠标拖选；鼠标捕获又会让拖选失效，于是以前只能截图。
+            /// </summary>
+            void CopyVisibleText()
+            {
+                string[] recent;
+                lock (messages)
+                {
+                    recent = messages.TakeLast(4).ToArray();
+                }
+
+                var text = BuildSnapshotText(DateTime.Now,
+                    status.Text?.ToString() ?? "",
+                    current.Text?.ToString() ?? "",
+                    batchInfo.Text?.ToString() ?? "",
+                    visibleLines,
+                    recent);
+
+                // 先走 clip.exe：Windows 自带、行为确定；Terminal.Gui 的 Clipboard 在部分驱动下
+                // 会"返回成功但剪贴板没变"，所以只把它当兜底。
+                var copied = TryCopyViaClipExe(text);
+                if (!copied)
+                {
+                    try
+                    {
+                        if (Application.Clipboard is { } clipboard) copied = clipboard.TrySetClipboardData(text);
+                    }
+                    catch (Exception ex) { PushMessage($"剪贴板接口不可用：{ex.Message}"); }
+                }
+
+                if (copied)
+                {
+                    PushMessage($"已复制当前视图（{text.Split('\n').Length} 行）到剪贴板。");
+                }
+                else
+                {
+                    PushMessage("剪贴板不可用：可直接用鼠标拖选文字（本版已关闭鼠标捕获），或按住 Shift 拖选。");
+                }
+                Refresh();
+            }
+
             void SubmitInput()
             {
                 var text = input.Text?.ToString() ?? "";
                 var purpose = inputPurpose;
                 HideInput();
+                SubmitText(text, purpose);
+            }
 
+            /// <summary>输出方式定下来之后的收尾：直接进入"添加"状态（不再让用户多按一次 Enter）。</summary>
+            void FinishOutputSetup()
+            {
+                ShowInput("add");
+                if (pendingAddText.Length > 0)
+                {
+                    var text = pendingAddText;
+                    pendingAddText = "";
+                    SubmitText(text, "add");
+                }
+            }
+
+            void SubmitText(string text, string purpose)
+            {
                 if (purpose == "output")
                 {
                     var raw = text.Trim().Trim('"');
@@ -377,12 +448,9 @@ public static class QueueTui
                         PushMessage($"无法创建输出目录：{ex.Message}");
                         return;
                     }
-                    service.UpdateDefaults(d =>
-                    {
-                        d.OutputMode = "external";
-                        d.OutputRoot = full;
-                    });
+                    service.UpdateDefaults(d => OutputSettings.UseExternal(d, full));
                     PushMessage($"输出根 → {full}");
+                    FinishOutputSetup();
                     Refresh();
                     return;
                 }
@@ -391,6 +459,14 @@ public static class QueueTui
                 if (paths.Count == 0)
                 {
                     PushMessage("未输入路径。");
+                    return;
+                }
+                if (NeedsOutputDecision())
+                {
+                    // 先留着重试：输出方式一定下来就自动入队，不让用户把路径再敲一遍。
+                    pendingAddText = text;
+                    PushMessage("先定输出方式：选完会把刚输入的路径直接加入。");
+                    OpenOutputPicker();
                     return;
                 }
                 service.Add(paths);
@@ -413,6 +489,16 @@ public static class QueueTui
             {
                 var isFunction = IsFunctionKey(key);
                 var command = MapFunctionKey(key);
+
+                // Ctrl+Y = 复制当前视图。F11 在 conhost 里会被终端的"全屏"抢走（实测按下去应用收不到），
+                // 所以复制必须再给一个终端不会拦的组合键；Ctrl 组合也不受中文输入法影响。
+                // Ctrl+Y 的 rune 在 Windows 驱动里是控制字符 0x19，三种形态都认。
+                if (IsCopyShortcut(key))
+                {
+                    CopyVisibleText();
+                    key.Handled = true;
+                    return;
+                }
 
                 // 输入行开着：字符留给输入框，功能键照常生效
                 // （V3.25.8 之前这里是一律 return，于是"路径："框一开着按 F5 就完全没反应）
@@ -518,6 +604,9 @@ public static class QueueTui
                     case UiCommand.Help:
                         OpenPicker("help", "按键（Esc 关闭）：", KeyHelpLines, 0);
                         break;
+                    case UiCommand.CopyView:
+                        CopyVisibleText();
+                        break;
                     case UiCommand.Quit:
                         Application.RequestStop(win);
                         break;
@@ -531,16 +620,21 @@ public static class QueueTui
                 if (!startupPrompted)
                 {
                     startupPrompted = true;
-                    // 首次启动按"模式 → 输出方式"两步问，问完直接 Enter 加文件就能跑
+                    // 启动时按"模式 → 输出方式 → 添加"走完一条链；都齐了就直接站在添加状态，
+                    // 打开窗口就能拖/粘路径（Esc 随时收起输入行）。
                     if (string.IsNullOrWhiteSpace(service.Defaults.Mode))
                     {
                         PushMessage("第一次用：先选模式（↑↓ + Enter，Esc 跳过）。");
                         OpenModePicker();
                     }
-                    else if (NeedsOutputRoot())
+                    else if (NeedsOutputDecision())
                     {
-                        PushMessage("还没说产物放哪：选「源文件旁」或「指定目录」。");
+                        PushMessage("还没说产物放哪（换过模式或第一次用）：选「源文件旁」或「指定目录」。");
                         OpenOutputPicker();
+                    }
+                    else
+                    {
+                        ShowInput("add");
                     }
                 }
                 return true;
@@ -583,13 +677,78 @@ public static class QueueTui
         "F3              重试失败 / 中断 / 取消的段（不复用旧 partial）",
         "F4              清理已完成项（只影响队列展示，不删媒体）",
         "F6              选模式：实拍 / 电影 / MMD / 图片 / 音频",
-        "F10             选输出方式：源文件旁 / 指定目录…",
+        "F10             选输出方式：源文件旁 / 指定目录…（换模式后必须重新选一次）",
+        "Ctrl+Y          复制当前视图（状态、批次、队列、最近消息）到系统剪贴板",
+        "F11             同上；Windows Terminal 里 F11 是全屏，会被终端抢走",
         "F1              本帮助",
         "F12             退出（队列快照已落盘，重开即恢复）",
         "Esc             关闭面板 / 放弃输入行",
+        "鼠标            本版关掉了 TUI 鼠标捕获：拖选即终端原生选择，Ctrl+C / 右键复制都可用",
         "字母（英文输入）a 添加  m 模式  o 输出  s 开始  p 暂停  c 取消当前  C 取消整批  r 重试  x 清理  q 退出",
         "注意：中文输入法会吞掉单字母；面板开着时字母不生效，避免误触取消"
     };
+
+    /// <summary>
+    /// F11 复制出来的文本（V3.25.16）。抽成纯函数是为了自检能直接断言"状态、批次、列表、消息都在"，
+    /// 不必真去读剪贴板——剪贴板在 CI/无人值守环境里本来就不该被依赖。
+    /// 只产出纯文本：不带 ANSI 转义、不带框线，粘到聊天窗口/issue 里能直接读。
+    /// </summary>
+    internal static string BuildSnapshotText(DateTime now, string status, string current, string batchInfo,
+        IReadOnlyList<string> items, IReadOnlyList<string> messages)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"FFmpeg Batch Queue 视图快照  {now:yyyy-MM-dd HH:mm:ss}");
+        if (!string.IsNullOrWhiteSpace(status)) sb.AppendLine(status.Trim());
+        if (!string.IsNullOrWhiteSpace(current)) sb.AppendLine(current.Trim());
+
+        foreach (var line in batchInfo.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            sb.AppendLine(line.TrimEnd());
+        }
+
+        if (items.Count > 0)
+        {
+            sb.AppendLine("--- 队列 ---");
+            for (var i = 0; i < items.Count; i++) sb.AppendLine($"{i + 1}. {items[i]}");
+        }
+
+        if (messages.Count > 0)
+        {
+            sb.AppendLine("--- 消息 ---");
+            foreach (var message in messages) sb.AppendLine(message);
+        }
+
+        return sb.ToString().Replace("\r\n", "\n").TrimEnd();
+    }
+
+    /// <summary>F1 帮助文本（自检直接断言键位契约，避免帮助与映射悄悄脱节）。</summary>
+    internal static string KeyHelpText => string.Join("\n", KeyHelpLines);
+
+    /// <summary>
+    /// clip.exe 兜底：Windows 自带，把 stdin 原样放进剪贴板。Terminal.Gui 的 Clipboard 在
+    /// 部分驱动 / 无交互会话下会返回 false 或直接抛异常，而用户要的只是"这段字能粘出去"。
+    /// </summary>
+    internal static bool TryCopyViaClipExe(string text)
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("clip.exe")
+            {
+                RedirectStandardInput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using var process = System.Diagnostics.Process.Start(psi);
+            if (process is null) return false;
+            process.StandardInput.Write(text);
+            process.StandardInput.Close();
+            return process.WaitForExit(3000) && process.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     /// <summary>一个按键想干的事。抽成枚举是为了能在自检里直接断言映射，不靠人手点。</summary>
     public enum UiCommand
@@ -605,6 +764,7 @@ public static class QueueTui
         Retry,
         Clear,
         Help,
+        CopyView,
         Quit
     }
 
@@ -635,8 +795,9 @@ public static class QueueTui
         if (key.Equals(Key.F8)) return UiCommand.CancelCurrent;
         if (key.Equals(Key.F9)) return UiCommand.CancelBatch;
         if (key.Equals(Key.F10)) return UiCommand.OutputPicker;
+        if (key.Equals(Key.F11)) return UiCommand.CopyView;
         if (key.Equals(Key.F12)) return UiCommand.Quit;
-        return UiCommand.None;   // F11 留给终端自己（全屏），不抢
+        return UiCommand.None;
     }
 
     /// <summary>字母回退（英文输入下可用；中文输入法会吞掉）。大小写都认，'C' 与 'c' 语义不同。</summary>
@@ -656,6 +817,19 @@ public static class QueueTui
     };
 
     /// <summary>F1–F12。输入行开着时只有功能键还要能被窗口接住（字母必须留给输入框）。</summary>
+    /// <summary>
+    /// Ctrl+Y = 复制当前视图。F11 在 Windows Terminal / 部分 conhost 配置里会被终端的"全屏"抢走，
+    /// 所以再给一个终端不常用的组合键；Ctrl 组合也不受中文输入法影响。
+    /// 只看 KeyCode：TG 2.6 里带 Ctrl 的 Key，`AsRune` 一律是 0（控制字符不映射成 rune），
+    /// 早期版本按 rune 判 'y' 永远不成立，键等于没绑。控制字符形态 0x19 也认。
+    /// </summary>
+    internal static bool IsCopyShortcut(Key key)
+    {
+        if (!key.IsCtrl) return false;
+        var code = key.KeyCode & ~(KeyCode.CtrlMask | KeyCode.ShiftMask | KeyCode.AltMask);
+        return code == KeyCode.Y || (int)code == 0x19;
+    }
+
     private static bool IsFunctionKey(Key key) =>
         key.Equals(Key.F1) || key.Equals(Key.F2) || key.Equals(Key.F3) || key.Equals(Key.F4)
         || key.Equals(Key.F5) || key.Equals(Key.F6) || key.Equals(Key.F7) || key.Equals(Key.F8)

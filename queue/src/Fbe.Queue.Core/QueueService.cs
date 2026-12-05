@@ -135,8 +135,13 @@ public sealed class QueueService : IDisposable
             {
                 var settings = batch.Settings;
                 settings.ChunkSize = _snapshot.Defaults.ChunkSize;
-                settings.OutputMode = _snapshot.Defaults.OutputMode;
-                settings.OutputRoot = _snapshot.Defaults.OutputRoot;
+                // 输出方式为空 = 刚换过模式、还没重新选（V3.25.16）。此时绝不能用空值覆盖已建批次的
+                // 输出根——那会把"换模式"变成"正在排队的批次输出位置丢了"。
+                if (!OutputSettings.IsUnset(_snapshot.Defaults))
+                {
+                    settings.OutputMode = _snapshot.Defaults.OutputMode;
+                    settings.OutputRoot = _snapshot.Defaults.OutputRoot;
+                }
                 settings.VideoProfile = _snapshot.Defaults.VideoProfile;
                 settings.VideoMinGainPercent = _snapshot.Defaults.VideoMinGainPercent;
                 settings.ImageProfile = _snapshot.Defaults.ImageProfile;
@@ -203,6 +208,19 @@ public sealed class QueueService : IDisposable
     public AddOutcome Add(IEnumerable<string> inputs, BatchSettings? settings = null, bool forceUnstable = false)
     {
         var inputList = inputs.Where(i => !string.IsNullOrWhiteSpace(i)).ToList();
+
+        // 换模式后输出方式会被清成"未选"（V3.25.16）。"未选"不是"默认 external"：
+        // 没有位置就不入队，免得加进去、按 F5 才发现整批派不出去。
+        // （external 已选但根为空的旧路径保持原样：仍然入队并在结果里提示，见下面。）
+        var targetSettings = CurrentBatch?.Settings ?? settings ?? _snapshot.Defaults;
+        if (OutputSettings.IsUnset(targetSettings))
+        {
+            return new AddOutcome
+            {
+                Message = "还没选输出方式：先定「源文件旁」或「指定目录」（TUI 按 F10；命令行用 --out <目录> 或 --here），再添加文件。"
+            };
+        }
+
         var known = KnownPaths();
         var outputRoot = CurrentBatch?.Settings.OutputRoot ?? Defaults.OutputRoot;
 
@@ -582,6 +600,11 @@ public sealed class QueueService : IDisposable
         lock (_gate)
         {
             var batch = _snapshot.CurrentBatch;
+            if (batch is not null && OutputSettings.IsUnset(batch.Settings))
+            {
+                Raise("还没选输出方式：先定「源文件旁」或「指定目录」（TUI 按 F10；命令行 --out <目录> 或 --here），再按开始。");
+                return;
+            }
             if (batch is not null)
             {
                 unwritable = UnwritableTargetDirsLocked(batch).ToArray();

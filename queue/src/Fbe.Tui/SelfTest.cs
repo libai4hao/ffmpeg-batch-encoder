@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using Fbe.Queue.Core;
+using Terminal.Gui.Drivers;
 using Terminal.Gui.Input;
 
 namespace Fbe.Tui;
@@ -147,10 +148,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 72;
+    public const int CoreCheckCount = 80;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 92;
+    public const int EngineCheckCount = 100;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -298,6 +299,51 @@ public static class SelfTest
             modeAdd.AcceptedCount == 1 && modeService.CurrentBatch?.MediaKind == MediaKind.Video && modeRejects == 2,
             $"接受 {modeAdd.AcceptedCount}，模式拒绝 {modeRejects}，批次={modeService.CurrentBatch?.MediaKind}");
 
+        // ---- 换模式 = 换了一类产物：输出方式必须重新选（V3.25.16） ----
+        var switched = new BatchSettings();
+        Modes.Find("video")!.Apply(switched);
+        OutputSettings.UseExternal(switched, Path.Combine(state, "video-out"));
+        Modes.Find("image")!.ApplyForModeSwitch(switched);
+        Add("模式", "换模式把输出方式清成「未选」（指定目录的根一起清）",
+            OutputSettings.IsUnset(switched) && switched.OutputRoot.Length == 0
+            && OutputSettings.NeedsDecision(switched)
+            && switched.Mode == "image" && switched.ImageProfile == "photo",
+            $"mode={switched.Mode} output='{switched.OutputMode}' root='{switched.OutputRoot}' " +
+            $"needs={OutputSettings.NeedsDecision(switched)}");
+
+        var sourceSwitched = new BatchSettings();
+        OutputSettings.UseSource(sourceSwitched);
+        Modes.Find("audio")!.ApplyForModeSwitch(sourceSwitched);
+        Add("模式", "换模式同样清掉「源文件旁」（不留上一类的选择）",
+            OutputSettings.IsUnset(sourceSwitched) && !OutputSettings.IsSource(sourceSwitched)
+            && Program.OutputModeText(sourceSwitched).Contains("未选择", StringComparison.Ordinal),
+            $"output='{sourceSwitched.OutputMode}' 文案={Program.OutputModeText(sourceSwitched)}");
+
+        // 已入队的批次设置是锁定的：切模式只改"下一批"，不能把在排队的文件挪走
+        var stateSwitch = Path.Combine(state, "switch");
+        using var switchService = new QueueService(new QueueStore(stateSwitch), repoRoot, logs);
+        var keepOut = Path.Combine(state, "switch-keep");
+        switchService.UpdateDefaults(d => OutputSettings.UseExternal(d, keepOut));
+        switchService.Add(new[] { videoDir });
+        var rootBeforeSwitch = switchService.CurrentBatch?.Settings.OutputRoot;
+        switchService.UpdateDefaults(d => Modes.Find("image")!.ApplyForModeSwitch(d));
+        var rootAfterSwitch = switchService.CurrentBatch?.Settings.OutputRoot;
+        Add("模式", "换模式不影响已入队批次的输出根（只影响下一批）",
+            rootBeforeSwitch == keepOut && rootAfterSwitch == keepOut
+            && OutputSettings.IsUnset(switchService.Defaults)
+            && switchService.CurrentBatch?.Settings.OutputMode == "external",
+            $"批次根 {rootBeforeSwitch} → {rootAfterSwitch} / 默认 output='{switchService.Defaults.OutputMode}'");
+
+        // 未选输出方式时不该悄悄入队：以前是加进去，按 F5 才派发失败
+        var stateUnset = Path.Combine(state, "unset");
+        using var unsetService = new QueueService(new QueueStore(stateUnset), repoRoot, logs);
+        unsetService.UpdateDefaults(d => OutputSettings.Clear(d));
+        var refused = unsetService.Add(new[] { videoDir });
+        Add("入队", "输出方式未选时拒绝入队并说明怎么设",
+            refused.AcceptedCount == 0 && unsetService.CurrentBatch is null
+            && refused.Message.Contains("还没选输出方式", StringComparison.Ordinal),
+            refused.Message.Replace("\n", " | "));
+
         var stateRoot = Path.Combine(state, "root");
         var storeRoot = new QueueStore(stateRoot);
         using var rootService = new QueueService(storeRoot, repoRoot, logs);
@@ -349,6 +395,20 @@ public static class SelfTest
             && Program.OutputModeText(outService.Defaults).StartsWith("指定目录", StringComparison.Ordinal),
             $"先 source={asSource} → 再 {outService.Defaults.OutputMode}/{outService.Defaults.OutputRoot} " +
             $"mode={outService.Defaults.Mode}");
+
+        // 命令行单独换模式 = TUI 的 F6：输出方式必须重新确认（V3.25.16）
+        var stateCliSwitch = Path.Combine(state, "cli-switch");
+        using var cliSwitch = new QueueService(new QueueStore(stateCliSwitch), repoRoot, logs);
+        Program.ApplyOverrides(cliSwitch, "video", null, null, "source");
+        Program.ApplyOverrides(cliSwitch, "image", null, null, null);
+        var clearedByMode = OutputSettings.IsUnset(cliSwitch.Defaults) && cliSwitch.Defaults.Mode == "image";
+        Program.ApplyOverrides(cliSwitch, "audio", Path.Combine(state, "cli-switch-out"), null, null);
+        Add("输出方式", "命令行单独换模式也清空输出；同一条命令带 --out 时按给的落",
+            clearedByMode
+            && OutputSettings.IsExternal(cliSwitch.Defaults)
+            && cliSwitch.Defaults.OutputRoot.EndsWith("cli-switch-out", StringComparison.OrdinalIgnoreCase)
+            && cliSwitch.Defaults.Mode == "audio",
+            $"换模式后 cleared={clearedByMode} → 带 --out 后 {cliSwitch.Defaults.OutputMode}/{cliSwitch.Defaults.OutputRoot}");
     }
 
     private static void CoreReconcileChecks(string state, string repoRoot, string logs, string videoDir)
@@ -421,9 +481,9 @@ public static class SelfTest
             && QueueTui.MapFunctionKey(Key.F8) == QueueTui.UiCommand.CancelCurrent
             && QueueTui.MapFunctionKey(Key.F9) == QueueTui.UiCommand.CancelBatch
             && QueueTui.MapFunctionKey(Key.F10) == QueueTui.UiCommand.OutputPicker
-            && QueueTui.MapFunctionKey(Key.F11) == QueueTui.UiCommand.None
+            && QueueTui.MapFunctionKey(Key.F11) == QueueTui.UiCommand.CopyView
             && QueueTui.MapFunctionKey(Key.F12) == QueueTui.UiCommand.Quit,
-            "Enter/F2→添加 F1→帮助 F3→重试 F4→清理 F5→开始 F6→模式 F7→暂停 F8→取消当前 F9→取消整批 F10→输出 F11→留给终端 F12→退出");
+            "Enter/F2→添加 F1→帮助 F3→重试 F4→清理 F5→开始 F6→模式 F7→暂停 F8→取消当前 F9→取消整批 F10→输出 F11→复制视图 F12→退出");
 
         Add("按键", "字母回退映射（c 与 C 不同义，未绑定键不动作）",
             QueueTui.MapLetter('a') == QueueTui.UiCommand.AddInput
@@ -439,6 +499,40 @@ public static class SelfTest
             && QueueTui.MapLetter('z') == QueueTui.UiCommand.None
             && QueueTui.MapLetter('1') == QueueTui.UiCommand.None,
             "a/m/o/s/p/c/C/r/x/q 全部命中；z 与数字不触发任何动作");
+
+        // F11 复制：文本要能直接粘进聊天窗口，且必须带上用户想抄的那几行
+        var snapshot = QueueTui.BuildSnapshotText(
+            new DateTime(2026, 12, 5, 23, 59, 0),
+            "状态：视频批次 运行中    锁：视频    模式 视频 · 电影    输出 源文件旁",
+            "当前：a.mp4  编码  42.0%  1.6x",
+            "批次：视频 / movie / 输出 D:\\Encoded\\Movie / 已追加 1\n耗时 1m02s    成功 1 · 跳过 0 · 失败 1 · 取消 0 · 待处理 0 / 共 2    总节省 12.0 MB",
+            new[] { "[✓] a.mp4  比率 62% 1m02s", "[✗] b.mp4  失败：目标被占用" },
+            new[] { "[23:59:00] 开始派发：2 个待处理段。" });
+        Add("复制", "F11 快照含状态/批次/队列/消息且是纯文本",
+            snapshot.Contains("视图快照", StringComparison.Ordinal)
+            && snapshot.Contains("状态：视频批次 运行中", StringComparison.Ordinal)
+            && snapshot.Contains("批次：视频 / movie", StringComparison.Ordinal)
+            && snapshot.Contains("1. [✓] a.mp4", StringComparison.Ordinal)
+            && snapshot.Contains("2. [✗] b.mp4", StringComparison.Ordinal)
+            && snapshot.Contains("开始派发：2 个待处理段", StringComparison.Ordinal)
+            && !snapshot.Contains('\u001b') && !snapshot.Contains('\r'),
+            $"{snapshot.Split('\n').Length} 行 / {snapshot.Length} 字符");
+
+        Add("复制", "F1 帮助里写明 F11 与鼠标拖选（键位契约）",
+            QueueTui.KeyHelpText.Contains("F11", StringComparison.Ordinal)
+            && QueueTui.KeyHelpText.Contains("复制", StringComparison.Ordinal)
+            && QueueTui.KeyHelpText.Contains("鼠标", StringComparison.Ordinal),
+            "帮助含 F11/复制/鼠标三条");
+
+        // Windows Terminal 把 F11 当全屏，复制不能只挂在 F11 上。注意 TG 2.6 里 Ctrl 组合的
+        // AsRune 恒为 0，判据必须落在 KeyCode 上——这条断言就是防它退回按 rune 判的旧实现。
+        Add("复制", "Ctrl+Y 按 KeyCode 命中（含 Shift 形态与 0x19），裸 y / Ctrl+Z 不算",
+            QueueTui.IsCopyShortcut(new Key(KeyCode.Y | KeyCode.CtrlMask))
+            && QueueTui.IsCopyShortcut(new Key(KeyCode.Y | KeyCode.CtrlMask | KeyCode.ShiftMask))
+            && QueueTui.IsCopyShortcut(new Key((KeyCode)'\u0019' | KeyCode.CtrlMask))
+            && !QueueTui.IsCopyShortcut(new Key(KeyCode.Y))
+            && !QueueTui.IsCopyShortcut(new Key(KeyCode.Z | KeyCode.CtrlMask)),
+            "Ctrl+Y / Ctrl+Shift+Y / 0x19 命中，裸 y 与 Ctrl+Z 不命中");
 
         // F8 两档语义：第一次是"文件边界停"，3 秒内再按才是强杀。边界写错就会把普通取消变成强杀。
         var now = new DateTime(2026, 12, 5, 12, 0, 0, DateTimeKind.Utc);

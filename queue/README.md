@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.25.15（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.25.16（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -25,8 +25,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe                                         # 启动 TUI
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 72 项
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 92 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 80 项
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 100 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -48,6 +48,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 所以真的有个叫 `video` 的目录时照旧当路径。`--out` 与 `--here` 互斥，同时给会被拒。
 
 `--mode` / `--out` / `--here` / `--chunk-size` 都写进**默认设置**，只对之后新建的批次生效；已入队的批次设置在建批时冻结。
+`--mode` 单独给出（同一条命令里没带 `--out` / `--here`）时会把输出方式清成"未选"，要求重新确认落点（V3.25.16，和 TUI 的 F6 同一口径）；`fbe-queue add` 沿用上次设置则不受影响。
 TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值交给持有队列的实例写入，仍然是单写入者。
 
 默认目录（V3.25.6）：`%LOCALAPPDATA%\FFmpegBatchEncoder\…` 建不出来时，依次退到 `%APPDATA%`、用户目录、`%TEMP%`，
@@ -75,25 +76,30 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 |---|---|---|
 | `Enter` / `F2` | `a` | 添加文件/文件夹（入队） |
 | `F6` | `m` | 选模式（列表：实拍 / 电影 / MMD / 图片 / 音频；↑↓ + Enter，数字键直选，Esc 取消） |
-| `F10` | `o` | 选输出方式（源文件旁 / 指定目录…；选目录后进入路径输入行，输错 Esc 取消） |
+| `F10` | `o` | 选输出方式（源文件旁 / 指定目录…；选目录后进入路径输入行，输错 Esc 取消）。**换模式后会被清空，必须重选一次**；选完直接回到添加状态 |
 | `F5` | `s` | 开始派发本批（输入行开着也有效：先提交框里的路径再开始；空队列/已跑完会给提示；目标目录不可写会拒绝并给出改法） |
 | `F7` | `p` | 暂停 / 继续（只停止派发下一段，当前 FFmpeg 不受影响） |
 | `F8` | `c` | 取消当前段：按一次=文件边界停（写取消文件，引擎做完当前文件退出 90）；3 秒内再按=立即强杀（当前文件不完成，见下方「三种取消」） |
 | `F9` | `C` | 取消整批（当前段取消 + 其余 Pending 标记取消，批次结束释放类型锁）；要按两次，3 秒内有效 |
 | `F3` | `r` | 重试失败/中断/取消的段（新 attempt，不复用旧 partial） |
 | `F4` | `x` | 清理完成项（只影响队列展示，不删媒体、sidecar 或报告） |
+| `F11` / `Ctrl+Y` | — | 复制当前视图（状态、批次、队列、最近消息）到系统剪贴板 |
 | `F1` | — | 按键帮助（键位表 + 当前状态下的注意事项） |
 | `F12` | `q` | 退出 |
 
 路径输入行里同样建议切到英文输入，或直接拖入/粘贴路径（粘贴不受输入法影响）。输入行开着时功能键仍生效（`F5` 先提交框里的路径再开始）；选择面板开着时字母键不穿透，避免误触 `c`（取消当前）或 `q`（退出）。
 
+**复制（V3.25.16）**：TUI 启动时不再开启鼠标捕获，Windows Terminal / conhost 里可以直接拖选、`Ctrl+C` 或右键复制；整套界面（含失败原因）也可以按 `Ctrl+Y`（或 `F11`）一次性进剪贴板，文本无 ANSI、无框线。以前开着鼠标捕获，拖选会被当成界面事件，"选中→复制"永远不生效。写剪贴板先走 Windows 自带的 `clip.exe`，Terminal.Gui 的接口只作兜底——它在部分驱动下会返回成功却没真写。注意 Windows Terminal 把 `F11` 当全屏，那里请用 `Ctrl+Y` 或直接拖选。
+
 ## 4. 核心规则（与推荐方案一致）
 
-- **R0 模式与输出方式**（V3.25.5 / V3.25.7）：模式只决定引擎与 profile/门槛（`BatchSettings.Mode` + 对应字段），
+- **R0 模式与输出方式**（V3.25.5 / V3.25.7 / V3.25.16）：模式只决定引擎与 profile/门槛（`BatchSettings.Mode` + 对应字段），
   输出方式单独定（`OutputMode=external` + `OutputRoot`，或 `OutputMode=source` 写源文件旁）。选了模式后，
   其它类型的输入按项拒绝（`RejectReason.ModeMismatch`）并提示切模式，不会触发 R3 的「整批打回」——
-  用户拖一个混合目录进来时，该进队列的照进。没定输出方式就入队时，`Add` 的返回消息带明确提示；
-  TUI 在 F5 与首次启动时都会把焦点落到输出方式选择（external 且无输出根时才算"没定"）。
+  用户拖一个混合目录进来时，该进队列的照进。**换模式会把输出方式清成"未选"并立刻要求重选一次**
+  （视频根里塞图片、图片根里塞音频，事后是看不出来的）；清空只作用于"下一批"，已入队批次的输出根不动。
+  输出方式"未选"时 `Add` 直接拒绝并说明怎么设（TUI 按 `F10`，命令行 `--out` / `--here`），不再"加进去了却派发不出来"。
+  选完输出方式后直接回到添加状态，不用再按一次 `Enter`。
 - **R1 单类型锁**：首次成功添加决定类型并加锁；锁未释放前其它类型在入口直接拒绝，不入队、不建批次。
 - **R2 同类型追加**：追加为批次尾部的新 Pending Segment；当前 Segment 的 FFmpeg 不重启、不注入。
 - **R3 混合输入**：队列为空时混合类型整次拒绝并列出各类数量；已锁定时只接受同类型。
@@ -199,11 +205,11 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=72 engines=92 -->
+<!-- queue-selftest: core=80 engines=100 -->
 
-`fbe-queue selftest`（72 项核心）与 `fbe-queue selftest --engines`（共 92 项）覆盖：
+`fbe-queue selftest`（80 项核心）与 `fbe-queue selftest --engines`（共 100 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
-崩溃对账、路径解析、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未设输出根时入队提示、模式随默认设置持久化）、
+崩溃对账、路径解析、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、
 分块派发（默认 `ChunkSize=1`、单文件分组仍走 `-InputPath`、多文件分组改用
 `-InputListPath` 且列表落在 jobs 目录/无 BOM）、音频/视频/图片真实引擎端到端、运行中追加、

@@ -387,10 +387,16 @@ public static class Program
         string? outputMode = null)
     {
         if (mode is null && output is null && chunkSize is null && string.IsNullOrWhiteSpace(outputMode)) return;
+        var modeChangesTarget = mode is not null && Modes.Find(mode) is not null
+                                && string.IsNullOrWhiteSpace(output)
+                                && !string.Equals(outputMode, "source", StringComparison.OrdinalIgnoreCase);
         service.UpdateDefaults(d =>
         {
             if (chunkSize is > 0) d.ChunkSize = chunkSize.Value;
-            if (mode is not null && Modes.Find(mode) is { } preset) preset.Apply(d);
+            // 命令行换模式与 TUI 的 F6 同一口径（V3.25.16）：模式换了就得重新说清产物放哪，
+            // 不能沿用上一类的输出根。同一条命令里带了 --out / --here 就按给的来。
+            if (modeChangesTarget) Modes.Find(mode!)!.ApplyForModeSwitch(d);
+            else if (mode is not null && Modes.Find(mode) is { } preset) preset.Apply(d);
             if (!string.IsNullOrWhiteSpace(output))
             {
                 d.OutputRoot = Path.GetFullPath(output);
@@ -406,7 +412,8 @@ public static class Program
     /// <summary>输出方式的一句话（TUI 状态栏、CLI 回显、status 共用）。</summary>
     public static string OutputModeText(BatchSettings settings)
     {
-        if (string.Equals(settings.OutputMode, "source", StringComparison.OrdinalIgnoreCase)) return "源文件旁";
+        if (OutputSettings.IsUnset(settings)) return "未选择（F10，或 --out <目录> / --here）";
+        if (OutputSettings.IsSource(settings)) return "源文件旁";
         return string.IsNullOrWhiteSpace(settings.OutputRoot) ? "指定目录（未设置）" : $"指定目录 {settings.OutputRoot}";
     }
 
@@ -460,6 +467,12 @@ public static class Program
             var store = new QueueStore(stateDir);
             using var service = new QueueService(store, repoRoot, logDir);
             ApplyOverrides(service, mode, output, chunkSize, outputMode);
+            // 换过模式（或从没设过）时输出方式是"未选"：命令行也要一次说清楚，别等派发才报错。
+            if (OutputSettings.NeedsDecision(service.Defaults))
+            {
+                Console.Error.WriteLine("还没选输出方式：加 --out <目录>（镜像到指定目录）或 --here（写在源文件旁）后重试。");
+                return 2;
+            }
             var outcome = service.Add(inputs, forceUnstable: forceUnstable);
             Console.WriteLine(outcome.Message);
             Console.WriteLine($"模式：{Modes.Describe(service.Defaults.Mode)}");
