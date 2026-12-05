@@ -67,6 +67,7 @@
 - `Test-Queue-Machine-Interface.ps1`：三引擎队列机器接口回归——视频/图片/音频各自传 `-QueueJobId` + `-QueueProgressPath` + `-QueueResultPath` + `-CancelFilePath`：progress JSONL 字段齐全且 percent 单调不减、result JSON `completed`/`exitCode=0`/`jobId` 一致；`QueueJobId` 为空时即使传了路径 + 预置取消文件也不写 progress/result、退出码与 CLI 完全一致；音频编码中途落 cancel 文件 → `exit=90` + `status=cancelled` + 0 个 `.partial.` + 源文件 SHA-256 不变；progress 目录不存在 → 退出码不受影响 + 事件流记 `queue-progress-write-failed`；result 目录不存在 → 真实退出码与产物不受影响。
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `docs/USAGE.md`：**使用文档**——只讲怎么用（场景选型、干跑、按内容选档、结果查看、续跑、排错速查、验收清单），参数全表与设计取舍仍在本 README
+- `docs/CLI-AND-TUI-USAGE.md`：**CLI 与 TUI 使用文档**——按任务给命令、退出码约定、队列机器接口；并明确当前仓库没有 TUI、自建前端的接法
 - `CHANGELOG.md`：版本变更记录
 - `docs/REVIEW-HISTORY.md`：审查记录合并版——V3.8 到 V3.11.0 的每轮发现、处理与仍然开放的已知限制；§8 是图片方案复核
 

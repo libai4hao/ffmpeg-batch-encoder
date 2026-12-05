@@ -1,0 +1,258 @@
+# CLI 与 TUI 使用文档
+
+适用版本：V3.24.0（2026-12-05）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
+
+## 0. 先说结论：没有 TUI
+
+仓库里**没有 TUI**，也没有交互式菜单（全部脚本都没有 `Read-Host`）。终端入口只有 CLI：
+
+| 入口 | 形态 | 说明 |
+|---|---|---|
+| `Compress-Video.ps1` 等十余个引擎/工具脚本 | CLI | 传参数跑完退出，适合手动、脚本、计划任务 |
+| 控制台进度 | 交互输出 | 彩色进度条 + `◆` 关键行，仅此而已，不接受键盘指令 |
+| 队列机器接口 | JSONL/JSON 文件 | 给桌面端/第三方 UI 的契约（`-QueueJobId` 等四个参数），当前没有自带前端 |
+
+所以"TUI 使用文档"这一节只能写**现状 + 可用的机器接口 + 自建 TUI 的接法**（见 §4）。想要开箱即用的图形界面，目前只有 PRD 里的 WPF 桌面队列计划，尚未实现。
+
+---
+
+## 1. 运行前提
+
+- **必须是 PowerShell 7**（`pwsh.exe`）：所有脚本都带 `#Requires -Version 7.0`，5.1 会在重定向 stderr 时把 FFmpeg 警告变成终止异常。
+- 视频：`ffmpeg.exe` / `ffprobe.exe` 在 PATH（脚本不接路径参数，除基准脚本外）。
+- 图片：libvips 8.18.8，`vips.exe` 与 `vipsheader.exe` 同目录；不在 PATH 时每条命令都要带 `-VipsPath`。
+- 脚本无安装步骤，进目录直接跑；输出根会被自动创建。
+
+```powershell
+pwsh -NoProfile -File .\Test-Environment.ps1
+pwsh -NoProfile -File .\Test-Image-Environment.ps1
+```
+
+## 2. CLI 通用约定
+
+| 约定 | 说明 |
+|---|---|
+| 参数风格 | PowerShell 原生：`-InputPath`、`-Profile movie`、`-Recursive` |
+| 干跑 | 视频 `-Plan`，图片/音频 `-WhatIf`：只判定、不编码、不写产物 |
+| 退出码 | `0` 正常；`1` 有 FAILED 或需处理产物；`2` 没找到输入；`90` 队列取消（仅队列模式） |
+| 取退出码 | 默认只写 `$global:FFmpegBatchExitCode` / `$global:ImageBatchExitCode`；跨进程要加 `-ExitWithCode` |
+| 关进度条 | 计划任务、重定向日志时加 `-NoProgress`（结构化日志仍每 30 秒记一次） |
+| 中断 | Ctrl+C 会把当前文件记 `ABORTED`、清 `.partial`，重跑走 `SKIPPED_EXISTS` |
+| 覆盖 | `-Overwrite` 无条件重压；改 profile/质量/格式会自动判 stale |
+
+## 3. 按任务用 CLI
+
+### 3.1 视频：一个目录
+
+```powershell
+# 先干跑，确认扫描到的文件与路由决策
+.\Compress-Video.ps1 -InputPath "D:\Videos\2026" -OutputPath "D:\Encoded\2026" -Profile live -Recursive -Plan
+
+# 正式跑：默认 auto（8bit SDR 走 AMF，10bit 走 x265），编码前给 ETA
+.\Compress-Video.ps1 -InputPath "D:\Videos\2026" -OutputPath "D:\Encoded\2026" -Profile live -Recursive
+```
+
+- profile：`live` 实拍/录屏、`movie` 电影、`mmd` 动画；临时覆盖用 `-CRF` / `-Preset`。
+- 分辨率默认保留源尺寸；要统一 1080p 用 `-MaxHeight 1080`（只缩不放），手机竖拍混排用 `-MaxShortEdge 1080`。
+- 收益门槛默认 5%：产物不变小就不发布，源保留；要允许变大用 `-MinGainPercent 0`。
+
+### 3.2 视频：输出到源文件旁
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos\Movies" -OutputMode source -Profile movie -Recursive
+```
+
+`film.mp4` → `film.hevc.mp4`，源文件不动；清单 `.ffmpeg-batch.json` 与 `_logs` 跟着源目录走。不要再传 `-OutputPath`。
+
+### 3.3 夜间顺序批次
+
+```powershell
+Copy-Item .\night-batch.example.json .\night-batch.json
+notepad .\night-batch.json
+.\Run-NightBatch.ps1
+```
+
+```json
+{
+  "outputRoot": "D:\\Encoded",
+  "jobs": [
+    { "name": "Live",   "input": "D:\\Videos\\Live",   "profile": "live" },
+    { "name": "Movies", "input": "D:\\Videos\\Movies", "profile": "movie" },
+    { "name": "MMD",    "input": "D:\\Videos\\MMD",    "profile": "mmd" }
+  ]
+}
+```
+
+优先级：显式参数（`-LiveInput` / `-MovieInput` / `-MmdInput`）> `night-batch.json`。跑批会申请防休眠，结束/中断自动释放。
+
+### 3.4 图片
+
+```powershell
+# 实拍照片
+.\Compress-Image.ps1 -InputPath "D:\Photos\2026-11" -OutputPath "D:\Archive\2026-11" -Profile photo
+
+# 截图/UI/线稿（PNG 无损优先）
+.\Compress-Image.ps1 -InputPath "D:\Shots" -OutputPath "D:\Archive\Shots" -Profile graphics -Recursive
+
+# 只看计划
+.\Compress-Image.ps1 -InputPath "D:\Photos" -OutputPath "D:\Out" -WhatIf
+
+# 并发（独立 pwsh worker，实际并发受 CPU/内存/张数三层限制）
+.\Compress-Image.ps1 -InputPath "D:\Photos" -OutputPath "D:\Out" -MaxWorkers 4
+```
+
+透明图转 JPEG 必须给 `-AlphaBackground "255 255 255"`，否则启动即报错。
+
+### 3.5 音频
+
+```powershell
+# 无损源 → FLAC 归档；有损源直接 SKIPPED_ALREADY_LOSSY（绝不做有损→有损）
+.\Compress-Audio.ps1 -InputPath "D:\Audio" -OutputPath "D:\AudioArchive" -Preset archive
+
+# 兼容优先 AAC-LC/M4A；体积优先 Opus
+.\Compress-Audio.ps1 -InputPath "D:\Audio" -OutputPath "D:\AudioPortable" -Preset portable-aac
+.\Compress-Audio.ps1 -InputPath "D:\Audio" -OutputPath "D:\AudioCompact" -Preset compact-opus
+
+# 输出到源文件旁；只看计划
+.\Compress-Audio.ps1 -InputPath "D:\Audio" -OutputMode source -Preset archive
+.\Compress-Audio.ps1 -InputPath "D:\Audio" -OutputPath "D:\AudioArchive" -Preset archive -WhatIf
+```
+
+### 3.6 音频压到上传上限
+
+```powershell
+.\Compress-AudioForUpload.ps1 -InputPath "D:\Audio\Recordings" -MaxSizeMB 250 -WhatIf
+.\Compress-AudioForUpload.ps1 -InputPath "D:\Audio\Recordings" -MaxSizeMB 250 -ExitWithCode
+```
+
+按解码时长反推码率，塞不下才切片；产物落在源目录的 `压缩` 子目录。
+
+### 3.7 给已有产物补封面
+
+```powershell
+.\Add-VideoThumbnail.ps1 -Path "D:\Encoded\Movies" -Recurse -WhatIf
+.\Add-VideoThumbnail.ps1 -Path "D:\Encoded\Movies" -Recurse -ReportPath ".\thumb-backfill.csv"
+```
+
+`-c copy` 重封装，不解码视频；清单会同步 `outputBytes`，否则下次续跑会判 stale 重压。
+
+### 3.8 修清单
+
+```powershell
+.\Repair-ResumeManifest.ps1 -Path "D:\Encoded" -WhatIf
+.\Repair-ResumeManifest.ps1 -Path "D:\Encoded" -ReportPath ".\manifest-repair.csv"
+```
+
+### 3.9 查日志
+
+```powershell
+.\Search-Logs.ps1 -Root "D:\Encoded" -FailuresOnly -RecordType Report
+.\Search-Logs.ps1 -Root "D:\Encoded" -Status SUCCESS -Profile movie -Last 50
+.\Search-Logs.ps1 -Root "D:\Encoded" -MediaType image -Status SKIPPED_NOT_SMALLER
+.\Search-Logs.ps1 -Root "D:\Encoded" -Keyword "moov atom" -IncludeFFmpegLogs
+.\Search-Logs.ps1 -Root "D:\Encoded" -Since (Get-Date).AddDays(-1) -Last 0
+```
+
+`-Last 0` = 不截断；`-ExportCsv` 导出结果；`MediaType` 按文件名里的 `-image-` 标记区分两条流水线。
+
+### 3.10 基准
+
+```powershell
+# 视频：单样片跑三档 profile
+.\Benchmark-Profile.ps1 -InputFile "D:\Videos\sample.mp4" -Profile all
+
+# 视频：线程/池矩阵
+.\Invoke-Benchmark-Sweep.ps1 -InputFile D:\Videos\sample.mp4 -Pools 8,10,12 -FrameThreads 2
+
+# 图片：一次一个输入根；JPEG 目标必须给底色
+.\Benchmark-Image-Profile.ps1 -InputPath "D:\Photos\samples" -Profile photo -TargetFormat JPEG,WebP -Quality 80,85,90 -AlphaBackground "255 255 255"
+```
+
+### 3.11 GPU / 温度采样
+
+```powershell
+.\Measure-Gpu-Counters.ps1 -DurationSeconds 30 -ProcessName ffmpeg
+```
+
+只读 PDH 计数器，不参与编码；没有传感器时温度列留空而不是写 0。
+
+## 4. TUI：现状与自建接法
+
+### 4.1 现状
+
+- 没有 TUI、没有菜单、没有键盘交互；`grep Read-Host` 为空。
+- 控制台只有"进度条 + 关键行"：以 `◆` 开头的行是本批任务、编码策略、每文件结果、批次净值；`-NoColor` 或重定向时是纯文本。
+- 想要图形化，官方路线是 `docs/PRD-V3.23.0-MEDIA-QUEUE.md` 里的 WPF 桌面队列（未实现）；它消费的就是下面的机器接口。
+
+### 4.2 队列机器接口（三个引擎共用）
+
+给 `Compress-Video.ps1` / `Compress-Image.ps1` / `Compress-Audio.ps1` 同时传四个参数即进入队列模式：
+
+| 参数 | 作用 |
+|---|---|
+| `-QueueJobId <id>` | 非空才启用队列模式；为空时行为与普通 CLI 完全一致 |
+| `-QueueProgressPath <file>` | 追加写 JSONL，每行一个进度快照，`percent` 单调不减 |
+| `-QueueResultPath <file>` | 结束时原子写一个 JSON（先写 `.tmp` 再改名） |
+| `-CancelFilePath <file>` | 前端创建这个文件 = 请求取消；引擎在阶段边界检查 |
+
+最小调用：
+
+```powershell
+$job = [guid]::NewGuid().ToString('N')
+.\Compress-Video.ps1 -InputPath "D:\Videos\In" -OutputPath "D:\Encoded\Out" -ExitWithCode `
+  -QueueJobId $job `
+  -QueueProgressPath "D:\Queue\$job.progress.jsonl" `
+  -QueueResultPath   "D:\Queue\$job.result.json" `
+  -CancelFilePath    "D:\Queue\$job.cancel"
+```
+
+progress 字段：`stage`、`percent`、`fps`、`speed`、`etaSeconds`、`encoder`、`sourceBytes`、`outputBytes`、`timestampUtc`（部分阶段字段为空）。
+result 字段：`exitCode`、`status`（`completed` / `failed` / `cancelled`）、`output`、`skipReason`、`manifestPath`、`validationLevel`、`jobId`、`runId`。
+
+行为约定（`Test-Queue-Machine-Interface.ps1` 27 项锁死）：
+
+- 取消：引擎在 probe/编码/校验/发布阶段边界检查取消文件，退出码 **90**、`status=cancelled`，不留半成品，源文件 SHA-256 不变。
+- progress 写失败（目录不存在等）：记 `queue-progress-write-failed`，**降级继续编码**，不影响结果。
+- result 写失败：记 `queue-result-write-failed`，真实退出码不受影响。
+- 不传 `QueueJobId`：不写 progress/result，也不看取消文件。
+
+### 4.3 自建 TUI 的最小做法
+
+1. 选任务类型和参数（profile、输入/输出、是否递归），拼成 CLI 参数；
+2. 生成 jobId，起子进程 `pwsh -NoProfile -File <脚本> ... -QueueJobId ...`；
+3. 轮询 progress JSONL（按行增量读，取最后一行渲染百分比/速度/ETA）；
+4. 用户按取消 → 创建 cancel 文件；
+5. 子进程退出后读 result JSON，按 `status`/`exitCode` 显示结果；
+6. 多任务就串行排队——三个引擎内部都按单实例设计，不要并发跑同一输出根。
+
+这套流程不依赖任何私有接口，跨平台终端库（如 Terminal.Gui、Textual 调 pwsh）都能接。
+
+## 5. 交付前自检
+
+```powershell
+.\Test-Regression.ps1
+.\Test-Media-Contract.ps1
+.\Test-Queue-Machine-Interface.ps1
+.\Test-Docs-Consistency.ps1
+```
+
+图片侧再加 `.\Test-Image-Regression.ps1`；挂起/超时四项需要 dotnet SDK，只有运行时会自动跳过。
+
+## 6. 主要参数速查
+
+| 脚本 | 关键参数 |
+|---|---|
+| `Compress-Video.ps1` | `-InputPath -OutputPath -OutputMode -Profile -Encoder -CRF -Preset -Recursive -Plan -MaxHeight -MaxShortEdge -MinGainPercent -Thumbnail -InterlacePolicy -StallTimeoutSeconds -VerifyTimeoutSeconds -ProbeTimeoutSeconds -NoProgress -ExitWithCode` |
+| `Run-NightBatch.ps1` | `-ConfigPath -LiveInput -MovieInput -MmdInput -OutputRoot -Recursive -NoProgress -ExitWithCode`（其余透传） |
+| `Compress-Image.ps1` | `-InputPath -OutputPath -OutputMode -Profile -TargetFormat -Quality -MaxLongEdge -AlphaBackground -MaxWorkers -WhatIf -RequireCompleteFile -VipsPath -ExitWithCode` |
+| `Compress-Audio.ps1` | `-InputPath -OutputPath -OutputMode -Preset -AudioMinGainPercent -WhatIf -ExitWithCode` |
+| `Compress-AudioForUpload.ps1` | `-InputPath -MaxSizeMB -BitrateKbps -MinBitrateKbps -SplitMode -WhatIf -ExitWithCode` |
+| `Search-Logs.ps1` | `-Root -Keyword -Status -Profile -MediaType -RecordType -FailuresOnly -Since -Last -ExportCsv` |
+| `Add-VideoThumbnail.ps1` | `-Path -Recurse -Include -Percent -MaxEdge -Quality -Overwrite -DecodeVerify -SidecarDirectory -ReportPath` |
+| `Repair-ResumeManifest.ps1` | `-Path -Kind -NoBackup -ReportPath` |
+| `Benchmark-Profile.ps1` | `-InputFile -Profile -Encoder -Preset -SampleSeconds -Start -OutputDirectory` |
+| `Invoke-Benchmark-Sweep.ps1` | `-InputFile -Profile -Pools -FrameThreads -SampleSeconds -Repeat -Vmaf` |
+| `Benchmark-Image-Profile.ps1` | `-InputPath -Profile -TargetFormat -Quality -MaxLongEdge -AlphaBackground -SampleLimit` |
+| `Measure-Gpu-Counters.ps1` | `-DurationSeconds -IntervalSeconds -ProcessName -ThermalProbeCommand -NoThermal` |
+
+完整参数、默认值与行为边界见 `README.md` 的参数表；状态含义与排错见 `docs/USAGE.md`。
