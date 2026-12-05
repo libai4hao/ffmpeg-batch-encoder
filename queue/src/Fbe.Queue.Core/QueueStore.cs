@@ -17,7 +17,15 @@ public sealed class QueueStore
     public string SnapshotPath => Path.Combine(StateDir, "queue-v1.json");
     public string BackupPath => SnapshotPath + ".bak";
     public string EventsPath => Path.Combine(StateDir, "queue-events.jsonl");
+    /// <summary>轮转出来的上一份事件日志（最多保留这一份，见 <see cref="EventsRotateBytes"/>）。</summary>
+    public string RotatedEventsPath => Path.Combine(StateDir, "queue-events.1.jsonl");
     public string JobsDir => Path.Combine(StateDir, "jobs");
+
+    /// <summary>
+    /// 事件日志单个文件的上限（V3.25.2）。超过就把当前文件改名成 queue-events.1.jsonl（覆盖旧的），
+    /// 于是磁盘上最多两个文件、总量有界；批次历史的清理由 Retention 负责，这里是事件流那头。
+    /// </summary>
+    public const long EventsRotateBytes = 8L * 1024 * 1024;
 
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -87,10 +95,26 @@ public sealed class QueueStore
 
     public void AppendEvent(string type, object payload) => AppendEventLocked(type, payload);
 
+    /// <summary>超过上限就把当前事件日志轮转成 .1（覆盖上一份），保证事件流不会无限长大。</summary>
+    private void RotateEventsIfNeededLocked()
+    {
+        try
+        {
+            var info = new FileInfo(EventsPath);
+            if (!info.Exists || info.Length < EventsRotateBytes) return;
+            File.Move(EventsPath, RotatedEventsPath, overwrite: true);
+        }
+        catch
+        {
+            // 轮转失败不影响主流程：继续往原文件追加（下次再试）
+        }
+    }
+
     private void AppendEventLocked(string type, object payload)
     {
         lock (_gate)
         {
+            RotateEventsIfNeededLocked();
             var line = JsonSerializer.Serialize(new
             {
                 timestampUtc = DateTime.UtcNow.ToString("O"),

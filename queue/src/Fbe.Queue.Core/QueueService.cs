@@ -31,6 +31,42 @@ public sealed class QueueService : IDisposable
         _snapshot = store.Load();
         Reconcile();
         MigrateMirrorRoot();
+        lock (_gate) ApplyRetentionLocked();
+    }
+
+    /// <summary>
+    /// 保留策略（V3.25.2）：历史批次只留最近 <see cref="Retention.HistoryLimit"/> 个，
+    /// 被淘汰批次与崩溃孤儿在 jobs 目录里留下的文件一并删除——只删队列自己生成的那几种后缀，
+    /// 不碰媒体、sidecar、报告，也不碰源目录。
+    /// </summary>
+    private void ApplyRetentionLocked()
+    {
+        var dropped = Retention.Trim(_snapshot);
+
+        var deleted = 0;
+        try
+        {
+            if (Directory.Exists(_store.JobsDir))
+            {
+                var files = Directory.GetFiles(_store.JobsDir);
+                foreach (var path in Retention.PlanJobFileDeletions(_snapshot, files))
+                {
+                    try { File.Delete(path); deleted++; } catch { /* 占用中（如正在跑的另一实例）就留到下次 */ }
+                }
+            }
+        }
+        catch { /* 目录枚举失败不影响保留批次本身 */ }
+
+        if (dropped.Count > 0 || deleted > 0)
+        {
+            try { _store.Save(_snapshot); } catch { /* 下一次写入会带上 */ }
+            _store.AppendEvent("history-pruned", new
+            {
+                limit = Retention.HistoryLimit,
+                droppedBatches = dropped.Count,
+                deletedJobFiles = deleted
+            });
+        }
     }
 
     /// <summary>
@@ -612,8 +648,9 @@ public sealed class QueueService : IDisposable
             if (batch.Segments.Count == 0)
             {
                 _snapshot.History.Insert(0, batch);
-                while (_snapshot.History.Count > 20) _snapshot.History.RemoveAt(_snapshot.History.Count - 1);
+                // 先摘掉 CurrentBatch 再收敛：否则这批的 jobs 文件仍算"被引用"，要等下次启动才删得掉
                 _snapshot.CurrentBatch = null;
+                ApplyRetentionLocked();
             }
 
             RecomputeLocked();
@@ -632,8 +669,9 @@ public sealed class QueueService : IDisposable
         if (batch.HasActiveSegments()) return;
 
         _snapshot.History.Insert(0, batch);
-        while (_snapshot.History.Count > 20) _snapshot.History.RemoveAt(_snapshot.History.Count - 1);
+        // 同上：先摘掉 CurrentBatch，再按"保留 30 个"收敛 jobs 文件
         _snapshot.CurrentBatch = null;
+        ApplyRetentionLocked();
     }
 
     // ---------------- 调度 ----------------

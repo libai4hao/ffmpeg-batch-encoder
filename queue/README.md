@@ -23,8 +23,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe            # 启动 TUI
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 29 项
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 47 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 33 项
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 51 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -107,9 +107,17 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 追加文件时**只增不减**地扩展（批次已开始也接受：已完成项产物位置不变，未开始的段按新根落盘）。
 于是同一个文件不论被分到哪个 chunk，产物路径都与单文件跑一次完全相同。
 
+保留策略（V3.25.2）：**历史批次只留最近 30 个**（`Retention.HistoryLimit`），被淘汰批次与崩溃孤儿在
+`jobs/` 里留下的文件一并删除——只删队列自己写的四种后缀（`.inputlist.txt` / `.progress.jsonl` /
+`.result.json` / `.cancel`），媒体、sidecar、报告和任何未知文件名都不碰。收敛时机是启动时一次 +
+每次批次归档；有动作就写一条 `history-pruned` 事件（`limit` / `droppedBatches` / `deletedJobFiles`）。
+`queue-events.jsonl` 超过 8 MiB 轮转成 `queue-events.1.jsonl`（只留一份旧档），事件流同样有界。
+删不掉的（被占用）跳过，下次再试。
+
 已知限制：
 
 - `ChunkSize` 在入队时随批次设置锁定，只对之后新建的批次生效；已入队的批次不会因为改了默认值而变化。
+- 保留数量写死 30（`Retention.HistoryLimit`），暂不提供 `--history N` 之类的配置项。
 - 取消是协作式的：引擎在阶段边界检查取消文件；超时后前端终止进程树，此时引擎来不及清理的
   `*.partial.*` 不会被前端删除（partial 不带 jobId，前端不做猜测性删除），只记日志。
 - 图片转 JPEG 时前端自动传 `-AlphaBackground "255 255 255"`（引擎要求，否则启动即报错）。
@@ -119,10 +127,10 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 
 ## 7. 自检覆盖
 
-`fbe-queue selftest`（29 项核心）与 `fbe-queue selftest --engines`（共 47 项）覆盖：
+`fbe-queue selftest`（33 项核心）与 `fbe-queue selftest --engines`（共 51 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、分块派发（默认 `ChunkSize=1`、单文件分组仍走 `-InputPath`、多文件分组改用
 `-InputListPath` 且列表落在 jobs 目录/无 BOM）、音频/视频/图片真实引擎端到端、运行中追加、
 运行中拒绝其它类型、取消当前段（exit 90 / Cancelled）、取消后无 partial 残留、
-`ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定整批只等一次、全程源文件 SHA-256 不变、
+`ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定整批只等一次、保留策略（裁到 30 个批次 / 只删已知后缀的陈旧 jobs 文件 / 启动收敛 / `history-pruned` 留痕）、全程源文件 SHA-256 不变、
 队列快照不写入源目录。

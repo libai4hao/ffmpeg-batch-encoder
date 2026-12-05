@@ -420,6 +420,89 @@ public static class SelfTest
         sw.Stop();
         Add("稳定判定", "一次 Add 只等一轮稳定窗口（3 个新文件 ≈ 2 秒，不是 6 秒）",
             sw.Elapsed < TimeSpan.FromSeconds(4.5), $"{sw.Elapsed.TotalSeconds:0.0}s");
+
+        CoreRetentionChecks(state, repoRoot, logs);
+    }
+
+    /// <summary>
+    /// 保留策略（V3.25.2）：历史批次只留最近 30 个，被淘汰批次与崩溃孤儿的 jobs 文件一并删掉。
+    /// </summary>
+    private static void CoreRetentionChecks(string state, string repoRoot, string logs)
+    {
+        var now = DateTime.UtcNow;
+
+        // 1) Trim 只留下最近 30 个，且顺序仍是新到旧
+        var snapshot = new QueueSnapshot();
+        for (var i = 0; i < 35; i++)
+        {
+            snapshot.History.Add(HistoryBatch($"hist{i}", now.AddMinutes(-i)));
+        }
+        var dropped = Retention.Trim(snapshot);
+        var keptIds = snapshot.History.Select(b => b.Segments[0].JobId).ToList();
+        var droppedIds = dropped.Select(b => b.Segments[0].JobId).ToList();
+        var trimOk = snapshot.History.Count == Retention.HistoryLimit
+                     && droppedIds.Count == 5
+                     && keptIds.First() == "hist0" && keptIds.Last() == "hist29"
+                     && droppedIds.All(id => !keptIds.Contains(id));
+        Add("保留策略", $"历史批次只留最近 {Retention.HistoryLimit} 个（新的在前）", trimOk,
+            $"留 {snapshot.History.Count} / 淘汰 {dropped.Count}（{string.Join(",", droppedIds)}）");
+
+        // 2) jobs 文件：只删"已不被任何保留批次引用 + 已知后缀"，未知文件名一律保留
+        var jobFiles = new[]
+        {
+            @"C:\state\jobs\hist0.progress.jsonl",
+            @"C:\state\jobs\hist7.result.json",
+            @"C:\state\jobs\hist30.progress.jsonl",
+            @"C:\state\jobs\orphan123.inputlist.txt",
+            @"C:\state\jobs\hist1.cancel",
+            @"C:\state\jobs\notes.txt"
+        };
+        var doomed = Retention.PlanJobFileDeletions(snapshot, jobFiles)
+            .Select(f => Path.GetFileName(f)).OrderBy(n => n, StringComparer.Ordinal).ToList();
+        var expectedDoomed = new[] { "hist30.progress.jsonl", "orphan123.inputlist.txt" };
+        Add("保留策略", "只删淘汰批次与孤儿的已知后缀文件（保留中的批次、未知文件不碰）",
+            doomed.SequenceEqual(expectedDoomed), $"待删：{string.Join(",", doomed)}");
+
+        // 3) 集成：旧快照 32 个批次 + 32 份 jobs 文件 + 1 个孤儿，启动后自动收敛
+        var retStore = new QueueStore(Path.Combine(state, "retention"));
+        var old = new QueueSnapshot();
+        for (var i = 0; i < 32; i++) old.History.Add(HistoryBatch($"old{i}", now.AddMinutes(-i)));
+        retStore.Save(old);
+        for (var i = 0; i < 32; i++)
+        {
+            File.WriteAllText(Path.Combine(retStore.JobsDir, $"old{i}.progress.jsonl"), "{}");
+        }
+        File.WriteAllText(Path.Combine(retStore.JobsDir, "ghost.result.json"), "{}");
+        File.WriteAllText(Path.Combine(retStore.JobsDir, "keep-me.txt"), "用户文件");
+
+        using (var retService = new QueueService(retStore, repoRoot, logs))
+        {
+            var remaining = Directory.GetFiles(retStore.JobsDir)
+                .Select(f => Path.GetFileName(f)).OrderBy(n => n, StringComparer.Ordinal).ToList();
+            var trimmedOk = retService.History.Count == Retention.HistoryLimit;
+            var deletedOk = !remaining.Contains("old30.progress.jsonl")
+                            && !remaining.Contains("old31.progress.jsonl")
+                            && !remaining.Contains("ghost.result.json");
+            var keptOk = remaining.Contains("old0.progress.jsonl") && remaining.Contains("keep-me.txt");
+            Add("保留策略", "启动时收敛旧快照：批次裁到 30 个，淘汰批次的 jobs 文件删除", trimmedOk && deletedOk && keptOk,
+                $"历史={retService.History.Count} / 剩余文件={remaining.Count}（{string.Join(",", remaining)}）");
+        }
+
+        var eventsText = File.Exists(retStore.EventsPath) ? File.ReadAllText(retStore.EventsPath) : "";
+        Add("保留策略", "清理动作留事件 history-pruned（可审计）",
+            eventsText.Contains("history-pruned"), eventsText.Contains("history-pruned") ? "已记录" : "未记录");
+    }
+
+    private static Batch HistoryBatch(string jobId, DateTime createdUtc)
+    {
+        var batch = new Batch { MediaKind = MediaKind.Video, State = BatchState.Completed, CreatedUtc = createdUtc };
+        batch.Segments.Add(new Segment
+        {
+            Inputs = { $@"D:\in\{jobId}.mp4" },
+            State = SegmentState.Completed,
+            JobId = jobId
+        });
+        return batch;
     }
 
     // ---------------- 真实引擎端到端 ----------------

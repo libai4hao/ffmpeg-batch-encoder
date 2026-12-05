@@ -1,5 +1,16 @@
 ﻿# Changelog
 
+## V3.25.2 — 队列保留策略：只留最近 30 个批次（2026-12-05）
+
+补齐 V3.25.0 复核剩下的最后一条 P2-6（jobs / 事件 / 快照没有清理策略）。取舍按用户决定：**保留最近 30 个批次**。
+
+- **历史批次上限 20 → 30，且只在一处定义**：新 `Retention.Trim()` 按 `CreatedUtc` 从新到旧裁到 `Retention.HistoryLimit = 30`，返回被淘汰的批次；原来 `ClearFinished` 与 `ArchiveIfFinishedLocked` 各自硬编码的 `> 20` 循环都删掉。
+- **jobs 目录跟着批次一起收**：`Retention.PlanJobFileDeletions()` 删掉"已不被当前批次或任何一个保留批次引用"的 jobs 文件，且**只认队列自己写的四种后缀**（`.inputlist.txt` / `.progress.jsonl` / `.result.json` / `.cancel`）——媒体、sidecar、报告、以及任何未知文件名一律不碰。孤儿文件（崩溃留下的、快照里已无引用）同样回收。
+- **什么时候收敛**：`QueueService.ApplyRetentionLocked()` 在启动时跑一次（旧快照首次启动就收敛），以及每次批次归档时再跑；有淘汰或删除时写一条 `history-pruned` 事件（`limit` / `droppedBatches` / `deletedJobFiles`）并保存快照。删除失败（文件被占用）只跳过，下次再试，不影响主流程。
+- **事件日志也有界**：`queue-events.jsonl` 超过 8 MiB 就轮转成 `queue-events.1.jsonl`（只保留一份旧档，下次覆盖），不再无限增长。
+- **测试**：`fbe-queue selftest` 核心 29 → **33**（新增保留策略 4 项：裁剪保留最新的 30 个且顺序新到旧、删除计划只碰淘汰批次与孤儿的已知后缀、旧快照 32 批次 + 32 个 jobs 文件 + 1 孤儿 + 1 个用户文件启动后收敛、`history-pruned` 事件留痕），`--engines` 47 → **51** 项全绿。
+- **未做**：保留数量暂不可配（写死 30），后续要按前端需要再加 `--history N`。
+
 ## V3.25.1 — V3.25.0 复核修复：输出布局与分组无关（2026-12-05）
 
 V3.25.0 的四个 P1 都指向同一个根子：**同一个源文件，跟着不同的"同行者"走，会落到不同的产物路径**。本版把这条路钉死，并顺手关掉复核里能直接验证的 P2。
