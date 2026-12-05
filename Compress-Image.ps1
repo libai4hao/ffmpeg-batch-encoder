@@ -639,7 +639,25 @@ function Write-QueueProgress([string]$Stage, [double]$Percent, [hashtable]$Extra
     }
 }
 
-function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = "", [string]$ManifestPath = "", [string]$ValidationLevel = "") {
+function Get-QueueFileResults {
+    # 逐文件结果（V3.26.2）：队列把一个批量段合并成一次 -InputListPath 调用时，批次级
+    # status 说不清每张图的结局。字段与 CSV 报表同源（$script:Rows），不另立口径；
+    # 状态必须用 Status 而不是 Reason——"跳过"与"失败"只差在这里（与视频/音频同一契约）。
+    return @($script:Rows | ForEach-Object {
+        # 只有"本次确实发布了"或"复用已有产物"才有可打开的产物路径；
+        # SKIPPED_NOT_SMALLER 等行里的 Dest 只是计划落点，文件并不存在，不能当产物报给队列。
+        $hasOutput = $_.Status -in @("SUCCESS", "SKIPPED_EXISTS")
+        [ordered]@{
+            path            = [string]$_.Source
+            status          = [string]$_.Status
+            output          = if ($hasOutput) { [string]$_.Dest } else { "" }
+            skipReason      = [string]$_.Reason
+            validationLevel = [string]$_.ValidationLevel
+        }
+    })
+}
+
+function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = "", [string]$ManifestPath = "", [string]$ValidationLevel = "", [object[]]$Files = $null) {
     if (-not ($script:QueueActive -and -not [string]::IsNullOrWhiteSpace($QueueResultPath))) { return }
     $record = [ordered]@{
         exitCode        = $ExitCode
@@ -651,9 +669,11 @@ function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [st
         jobId           = $QueueJobId
         runId           = $script:RunId
     }
+    # 可选字段：V3.26.1 及更早的读取方忽略 files；单文件运行也会带（长度 1）。
+    if ($null -ne $Files) { $record["files"] = @($Files) }
     try {
         $tmp = $QueueResultPath + ".tmp"
-        [IO.File]::WriteAllText($tmp, ($record | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText($tmp, ($record | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
         Move-Item -LiteralPath $tmp -Destination $QueueResultPath -Force
     } catch {
         Write-Log "队列结果写入失败：$($_.Exception.Message)" "WARN" "queue-result-write-failed" @{ path = $QueueResultPath }
@@ -1840,7 +1860,7 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
         if ($script:QueueActive) {
             $fileBase = (($Index - 1) / [math]::Max(1, $Total)) * 100.0
             $fileSpan = 100.0 / [math]::Max(1, $Total)
-            Write-QueueProgress "encode" ($fileBase + $fileSpan * 0.05) @{ encoder = "libvips"; sourceBytes = [long]$sourceLengthBefore }
+            Write-QueueProgress "encode" ($fileBase + $fileSpan * 0.05) @{ encoder = "libvips"; source = [string]$item.File.FullName; index = [int]$Index; total = [int]$Total; sourceBytes = [long]$sourceLengthBefore }
         }
         $saveResult = Invoke-VipsNative $saveArguments $fileLog $FileTimeoutSeconds
         if ($saveResult.TimedOut) { throw "保存超时（$FileTimeoutSeconds 秒），已终止进程" }
@@ -1942,7 +1962,7 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             }
             $fileBase = (($Index - 1) / [math]::Max(1, $Total)) * 100.0
             $fileSpan = 100.0 / [math]::Max(1, $Total)
-            Write-QueueProgress "verify" ($fileBase + $fileSpan * 0.5) @{ encoder = "libvips"; sourceBytes = [long]$sourceLengthBefore; outputBytes = [long]$outputLength }
+            Write-QueueProgress "verify" ($fileBase + $fileSpan * 0.5) @{ encoder = "libvips"; source = [string]$item.File.FullName; index = [int]$Index; total = [int]$Total; sourceBytes = [long]$sourceLengthBefore; outputBytes = [long]$outputLength }
         }
         if ($NoDecodeVerify) {
             $row.ValidationLevel = "STRUCTURE_ONLY"
@@ -1963,7 +1983,7 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
         }
         $fileBase = (($Index - 1) / [math]::Max(1, $Total)) * 100.0
         $fileSpan = 100.0 / [math]::Max(1, $Total)
-        if ($script:QueueActive) { Write-QueueProgress "publish" ($fileBase + $fileSpan * 0.75) @{ encoder = "libvips"; sourceBytes = [long]$sourceLengthBefore; outputBytes = [long]$outputLength } }
+        if ($script:QueueActive) { Write-QueueProgress "publish" ($fileBase + $fileSpan * 0.75) @{ encoder = "libvips"; source = [string]$item.File.FullName; index = [int]$Index; total = [int]$Total; sourceBytes = [long]$sourceLengthBefore; outputBytes = [long]$outputLength } }
         Move-Item -LiteralPath $target.Partial -Destination $dest -Force
         foreach ($stage in $stages) {
             if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }
@@ -2017,7 +2037,7 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
         $row.Status = "SUCCESS"
         $row.OutputBytes = $outputLength
         $script:QueueLastDest = $dest
-        if ($script:QueueActive) { Write-QueueProgress "completed" ((($Index) / [math]::Max(1, $Total)) * 100.0) @{ encoder = "libvips"; sourceBytes = [long]$sourceLengthBefore; outputBytes = [long]$outputLength } }
+        if ($script:QueueActive) { Write-QueueProgress "completed" ((($Index) / [math]::Max(1, $Total)) * 100.0) @{ encoder = "libvips"; source = [string]$item.File.FullName; index = [int]$Index; total = [int]$Total; sourceBytes = [long]$sourceLengthBefore; outputBytes = [long]$outputLength } }
         $row.ReductionPercent = if ($sourceLengthBefore -gt 0) { [math]::Round((1 - ($outputLength / $sourceLengthBefore)) * 100, 2) } else { 0 }
         $row.Reason = if ($row.LargerThanSource) { "显式格式转换：产物比源大（已如实记录）" } else { "" }
         $ratio = if ($sourceLengthBefore -gt 0) { [math]::Round((1 - ($outputLength / $sourceLengthBefore)) * 100, 1) } else { 0 }
@@ -2510,7 +2530,7 @@ if ($script:QueueActive) {
         # 取消必须以 90 退出，不走 -ExitWithCode 闸门（队列靠退出码识别取消，而不是靠是否传了开关）。
         Write-Log "批次按队列请求取消" "WARN" "batch-cancelled" @{ processed = $script:Rows.Count; candidates = $work.Count }
         Write-QueueProgress "cancelled" 100
-        Write-QueueResult 90 "cancelled" $script:QueueLastDest "队列请求取消" $script:SummaryFile
+        Write-QueueResult 90 "cancelled" $script:QueueLastDest "队列请求取消" $script:SummaryFile "" -Files (Get-QueueFileResults)
         $global:ImageBatchExitCode = 90
         exit 90
     }
@@ -2518,9 +2538,9 @@ if ($script:QueueActive) {
     $script:QueueValidationLevel = if (@($script:Rows | Where-Object { $_.Status -eq "SUCCESS" -and $_.ValidationLevel -eq "FULL_DECODE" }).Count -gt 0) { "FULL_DECODE" } else { "" }
     Write-QueueProgress "completed" 100
     if ($global:ImageBatchExitCode -eq 0) {
-        Write-QueueResult 0 "completed" $script:QueueLastDest "" $script:SummaryFile $script:QueueValidationLevel
+        Write-QueueResult 0 "completed" $script:QueueLastDest "" $script:SummaryFile $script:QueueValidationLevel -Files (Get-QueueFileResults)
     } else {
-        Write-QueueResult 1 "failed" $script:QueueLastDest "" $script:SummaryFile
+        Write-QueueResult 1 "failed" $script:QueueLastDest "" $script:SummaryFile "" -Files (Get-QueueFileResults)
     }
 }
 

@@ -1,5 +1,22 @@
 # Changelog
 
+## V3.26.2 — 图片逐文件结果、一图一段（2026-12-06）
+
+第七批：把图片从"整批一个状态"改成逐文件可见，并修掉由此暴露的图片进度字节串段。
+
+- **图片 `files[]`**：`Compress-Image.ps1` 的 `Write-QueueResult` 增加 `-Files`，逐文件写
+  `path/status/output/skipReason/validationLevel`，与 CSV 同源。`SKIPPED_NOT_SMALLER` 不再显示成完成；
+  `output` 只在真正发布（`SUCCESS`）或复用已有产物（`SKIPPED_EXISTS`）时给出，跳过行不再报一个不存在的计划路径。
+- **一图一段**：图片入队从"一次添加合成一段"改为一图一段；`PickGroup` 仍把同卷图片段合并成一次
+  `-InputListPath` 调用，批量启动开销不变，但每张图各有状态/产物/失败原因，坏图只失败自己，
+  `RetryFailed` 也只重跑那一张。
+- **进度归属**：图片逐文件进度补 `source/index/total`。此前组内最后一张图的 `sourceBytes/outputBytes`
+  会广播给所有图片段，实际省 11 KB 的批次可能报成 -660 KB；现在字节数与百分比都只落对应段。
+- **状态口径**：`SKIPPED_LOCKED`（输出根被另一实例占用）归入失败/需处理，不再算完成。
+- **回归**：`selftest` 106/106（+3：图片同卷/跨卷分组 1、状态映射 1、进度归属 1）、
+  `selftest --engines` 127/127、`Test-Docs-Consistency` 27/27。
+- **已知限制**：同一次引擎调用发生进程级崩溃时，该组图片仍会一起失败；分块组内的段在整组结束前保持 `Running`。
+
 ## V3.26.1 — 盘根/UNC 公共祖先、跨卷分块、编码中取消（2026-12-06）
 
 第六批：复核外部 Code Review 的 P0/P1/P2。三条硬问题都在这版收口，另外补了图片跨卷分段与一批可观测性修复。

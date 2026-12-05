@@ -774,7 +774,7 @@ public sealed class EngineRunner
         }
     }
 
-    private static void ApplyProgressLine(string line, RunGroup group)
+    internal static void ApplyProgressLine(string line, RunGroup group)
     {
         if (line.Length == 0 || line[0] != '{') return;
         try

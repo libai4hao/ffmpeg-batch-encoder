@@ -20,7 +20,7 @@ flowchart TD
     H -- 多种 --> J{模式是 mixed?}
     J -- 否 --> J1[整次拒绝 MixedKinds<br/>提示改为 --mode mixed]
     J -- 是 --> K[建混合批次<br/>MediaKind = Mixed]
-    I --> L[AddSegmentsLocked<br/>图片: 一次添加合成一段<br/>视频/音频: 每文件一段<br/>每段写 Kind]
+    I --> L[AddSegmentsLocked<br/>视频/图片/音频: 每文件一段<br/>每段写 Kind]
     K --> L
     F --> L
     G --> L
@@ -43,7 +43,7 @@ flowchart TD
     A -- 是 --> B[取 Pending 段列表]
     B --> C[PickGroup: 队首段类型 = K<br/>只取 K 类型的段]
     C --> D{K 是图片?}
-    D -- 是 --> D1[只取队首一段<br/>图片段自带多文件]
+    D -- 是 --> D1[同卷图片段全部取出<br/>一次 -InputListPath 调用]
     D -- 否 --> D2[同类型段取前 ChunkSize 个]
     D1 --> E[生成本组 jobId / progress / result / cancel]
     D2 --> E
@@ -58,7 +58,7 @@ flowchart TD
 要点：
 
 - `-ChunkSize` 只在**同类型内部**合并（R8）。混合批次里把图片和视频合成一次 `-InputListPath` 是错的：一次调用只对应一个引擎脚本。
-- 图片组永远是一段，因为图片引擎的 `-InputPath` 本来就是数组，一次添加的多张图已经合成一段。
+- 图片一图一段，但派发时同卷图片段全部合并成一次调用（不受 `-ChunkSize` 限制）：批量启动开销不变，每张图的 result 仍能映射回自己的段。
 
 ## 3. 段状态机
 

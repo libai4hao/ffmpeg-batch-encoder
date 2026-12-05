@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 
 namespace Fbe.Queue.Core;
 
@@ -552,18 +552,10 @@ public sealed class QueueService : IDisposable
 
         foreach (var bucket in buckets)
         {
-            if (bucket.Kind == MediaKind.Image)
-            {
-                // 图片引擎 -InputPath 是 string[]：同一卷内本次添加的全部图片放进一个段
-                batch.Segments.Add(new Segment
-                {
-                    Kind = MediaKind.Image,
-                    Inputs = bucket.Items.Select(c => c.Path).ToList()
-                });
-                continue;
-            }
-
-            // 视频/音频：每文件一个 Segment（引擎只接受单文件或单目录，避免重复扫描）
+            // 视频/音频/图片统一一文件一段（V3.26.2）：图片以前"一个段带本次全部图片"，
+            // 一次调用里某张失败/跳过只能记在整段上，前端就无法说清是哪张。现在一图一段、
+            // 调度时再把同卷的图片段合成一次 -InputListPath 调用（PickGroup），既保住批量
+            // 启动开销，又让每个文件的结果、重试和状态各自独立。
             foreach (var candidate in bucket.Items)
             {
                 batch.Segments.Add(new Segment
@@ -975,21 +967,23 @@ public sealed class QueueService : IDisposable
     // ---------------- 调度 ----------------
 
     /// <summary>
-    /// 本次派发要合成一组的段（V3.26.1）。混合批次里不同类型的段绝不能塞进同一个引擎调用：
+    /// 本次派发要合成一组的段（V3.26.2）。混合批次里不同类型的段绝不能塞进同一个引擎调用：
     /// 一次 -InputListPath 只对应一个引擎脚本；跨卷（盘/UNC 共享）的段也不能合并，
-    /// 否则引擎推导不出公共镜像根，整组启动即失败。所以只取"与队首同类型、同卷"的段；
-    /// 图片本来就"一个段带多个文件"，永远单独一组。
+    /// 否则引擎推导不出公共镜像根，整组启动即失败。所以只取"与队首同类型、同卷"的段。
+    /// 图片段虽然一图一段，仍按同卷合并成一次调用：一次启动处理整批图片的批量语义不变，
+    /// 但每张图各有自己的段，结果、失败与重试不再连坐（不受 -ChunkSize 影响——图片本来
+    /// 就没有"每个文件起一个进程"的历史包袱，改成 ChunkSize=1 会让几百张图起几百个进程）。
     /// </summary>
     internal static List<Segment> PickGroup(Batch batch, IReadOnlyList<Segment> pending, int chunkSize)
     {
         var first = pending[0];
         var kind = batch.KindOf(first);
-        if (kind == MediaKind.Image) return new List<Segment> { first };
-
         var volume = SegmentVolume(first);
         var same = pending
             .Where(s => batch.KindOf(s) == kind && string.Equals(SegmentVolume(s), volume, StringComparison.OrdinalIgnoreCase))
             .ToList();
+        if (kind == MediaKind.Image) return same;
+
         var take = chunkSize > 1 ? Math.Min(chunkSize, same.Count) : 1;
         return same.Take(take).ToList();
     }
@@ -1205,13 +1199,13 @@ public sealed class QueueService : IDisposable
     }
 
     /// <summary>把引擎的逐文件状态映射成段状态。口径与引擎自己的统计一致：
-    /// SUCCESS/COMPLETED/PLANNED 与普通 SKIPPED_* 视为完成；FAILED 与三种"需人工处理"的
-    /// SKIPPED_*（INVALID/STALE/UNTRACKED_EXISTING）视为失败。</summary>
-    private static SegmentState ClassifyFileStatus(string status)
+    /// SUCCESS/COMPLETED/PLANNED 与普通 SKIPPED_* 视为完成；FAILED 与四种"需人工处理"的
+    /// SKIPPED_*（INVALID/STALE/UNTRACKED_EXISTING、LOCKED）视为失败。</summary>
+    internal static SegmentState ClassifyFileStatus(string status)
     {
         var s = (status ?? "").Trim().ToUpperInvariant();
         if (s is "SUCCESS" or "COMPLETED" or "PLANNED") return SegmentState.Completed;
-        if (s is "SKIPPED_INVALID_EXISTING" or "SKIPPED_STALE_EXISTING" or "SKIPPED_UNTRACKED_EXISTING") return SegmentState.Failed;
+        if (s is "SKIPPED_INVALID_EXISTING" or "SKIPPED_STALE_EXISTING" or "SKIPPED_UNTRACKED_EXISTING" or "SKIPPED_LOCKED") return SegmentState.Failed;
         if (s.StartsWith("SKIPPED")) return SegmentState.Completed;
         return SegmentState.Failed;
     }

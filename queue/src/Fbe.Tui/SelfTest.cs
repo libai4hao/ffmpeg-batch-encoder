@@ -151,10 +151,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 103;
+    public const int CoreCheckCount = 106;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 124;
+    public const int EngineCheckCount = 127;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -475,7 +475,7 @@ public static class SelfTest
 
         var imageSegment = mixedBatch.Segments.First(s => mixedBatch.KindOf(s) == MediaKind.Image);
         var imageGroup = QueueService.PickGroup(mixedBatch, new[] { imageSegment }, 4);
-        Add("混合模式", "图片段永远单独成组（本来就是一个段带多个文件）",
+        Add("混合模式", "图片段单张成组，同卷多张在派发时合并（跨类型不合并）",
             imageGroup.Count == 1 && ReferenceEquals(imageGroup[0], imageSegment),
             $"{imageGroup.Count} 段");
 
@@ -1233,8 +1233,8 @@ public static class SelfTest
             var imgArgs = imgRunner.BuildArguments(imgBatch,
                 new RunGroup { Segments = imgBatch.Segments.ToArray() }, "mirror-img", "p.json", "r.json", "c.flag");
             var imgInputs = imgBatch.Segments.Sum(s => s.Inputs.Count);
-            Add("图片批", "两个同名图合成一个 -InputListPath（不再每图一个输入根）",
-                imgBatch.Segments.Count == 1 && imgInputs == 2
+            Add("图片批", "一图一段，但派发仍合成一个 -InputListPath（不再每图一个输入根）",
+                imgBatch.Segments.Count == 2 && imgBatch.Segments.All(s => s.Inputs.Count == 1) && imgInputs == 2
                 && imgArgs.Contains("-InputListPath") && !imgArgs.Contains("-InputPath"),
                 $"段数={imgBatch.Segments.Count} / 文件={imgInputs} / 列表={imgArgs.Contains("-InputListPath")}");
             var imgRoot = MediaKinds.CommonAncestor(new[] { Path.Combine(dirA, "IMG_0001.jpg"), Path.Combine(dirB, "IMG_0001.jpg") });
@@ -1290,10 +1290,15 @@ public static class SelfTest
 
         var imageBatch = new Batch { MediaKind = MediaKind.Image, Settings = new BatchSettings { ChunkSize = 4 } };
         var i1 = new Segment { Kind = MediaKind.Image, Inputs = { @"D:\p\a.jpg" } };
+        var i1b = new Segment { Kind = MediaKind.Image, Inputs = { @"D:\p\b.jpg" } };
         var i2 = new Segment { Kind = MediaKind.Image, Inputs = { @"E:\q\b.jpg" } };
-        var imageGroup = QueueService.PickGroup(imageBatch, new[] { i1, i2 }, 4);
-        Add("跨卷分块", "图片段永远单独成组（跨卷也不合并）",
-            imageGroup.Count == 1 && imageGroup[0] == i1, $"图片组 {imageGroup.Count} 段");
+        var imageGroup = QueueService.PickGroup(imageBatch, new[] { i1, i2, i1b }, 4);
+        Add("跨卷分块", "图片同卷段合并成一次调用（不含 E 盘）",
+            imageGroup.Count == 2 && imageGroup.Contains(i1) && imageGroup.Contains(i1b),
+            $"图片组 {imageGroup.Count} 段：{string.Join(",", imageGroup.Select(s => s.Inputs[0]))}");
+        var imageOther = QueueService.PickGroup(imageBatch, new[] { i2, i1b }, 4);
+        Add("跨卷分块", "队首换到另一卷后图片也不跨盘合并（E 单独成组）",
+            imageOther.Count == 1 && imageOther[0] == i2, $"图片组 {imageOther.Count} 段：{imageOther[0].Inputs[0]}");
 
         Add("卷根", "D: 与 E: 是不同卷根（分块不会跨盘合并）",
             !string.Equals(MediaKinds.VolumeKey(@"D:\a\x.mp4"), MediaKinds.VolumeKey(@"E:\c\z.mp4"), StringComparison.OrdinalIgnoreCase),
@@ -1309,6 +1314,28 @@ public static class SelfTest
         var skipOk = skipCases.All(c => c.Segment.IsSkipped == c.Expected);
         Add("跳过口径", "IsSkipped 以逐文件 status 为准，旧快照才退回 reason",
             skipOk, string.Join(" / ", skipCases.Select(c => $"{c.Name}={c.Segment.IsSkipped}")));
+
+        var statusCases = new[]
+        {
+            (Status: "SUCCESS", Expected: SegmentState.Completed),
+            (Status: "SKIPPED_NOT_SMALLER", Expected: SegmentState.Completed),
+            (Status: "SKIPPED_LOCKED", Expected: SegmentState.Failed),
+            (Status: "FAILED", Expected: SegmentState.Failed)
+        };
+        Add("状态映射", "SKIPPED_LOCKED 算失败，普通跳过算完成（图片/视频同一口径）",
+            statusCases.All(c => QueueService.ClassifyFileStatus(c.Status) == c.Expected),
+            string.Join(" / ", statusCases.Select(c => $"{c.Status}={QueueService.ClassifyFileStatus(c.Status)}")));
+
+        var progressA = new Segment { Kind = MediaKind.Image, Inputs = { @"D:\p\a.jpg" } };
+        var progressB = new Segment { Kind = MediaKind.Image, Inputs = { @"D:\p\b.jpg" } };
+        var attributionGroup = new RunGroup { Segments = new[] { progressA, progressB } };
+        EngineRunner.ApplyProgressLine(
+            "{\"stage\":\"encode\",\"percent\":75,\"source\":\"D:\\\\p\\\\b.jpg\",\"index\":2,\"total\":2}",
+            attributionGroup);
+        Add("进度归属", "带 source 的进度只写命中段，并把整批百分比换算回本文件（75%→50%）",
+            string.IsNullOrEmpty(progressA.Stage) && progressA.Percent == 0
+            && progressB.Stage == "encode" && Math.Abs(progressB.Percent - 50) < 0.01,
+            $"A={progressA.Stage}/{progressA.Percent} B={progressB.Stage}/{progressB.Percent}");
 
         var retryStore = new QueueStore(Path.Combine(state, "vol-retry"));
         using var retryService = new QueueService(retryStore, repoRoot, logs);

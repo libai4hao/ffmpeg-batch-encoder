@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.26.1（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.26.2（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -25,8 +25,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe                                         # 启动 TUI
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 103 项
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 124 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 106 项
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 127 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -54,8 +54,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 派发时按段的类型各走各的引擎（`-ChunkSize` 只在同类型内合并）。规则、数据模型与已知限制见
 `docs/PRD-V3.26.0-MIXED-BATCH.md`，流程图见 `docs/MIXED-BATCH-FLOW.md`。
 **跨卷分块（V3.26.1）**：分块按「类型 + 卷根」分组，`D:` 与 `E:`、`\\nas\share1` 与 `\\nas\share2` 不会合进同一组；
-跨卷批次没有公共镜像根，外部输出模式下每段各自 `-InputPath`。图片同一卷内仍是一个段，跨卷会拆成多段。
-视频/音频的逐文件进度按 `source` 只更新对应段；编码中收到取消会立即杀掉 ffmpeg 进程树并丢弃未发布临时文件。
+跨卷批次没有公共镜像根，外部输出模式下每段各自 `-InputPath`。图片一图一段：同卷图片在派发时仍合并成一次调用，跨卷不会合并；逐文件状态、产物与失败原因各自独立（V3.26.2）。
+三个引擎的逐文件进度都按 `source` 只更新对应段；编码中收到取消会立即杀掉 ffmpeg 进程树并丢弃未发布临时文件。
 `-ChunkSize > 1` 只建议用于大量小文件，电影/动漫保持 1（省下的是每文件一次 pwsh 启动与估时探针）。
 TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值交给持有队列的实例写入，仍然是单写入者。
 
@@ -181,10 +181,10 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 未做（后续）：真 OLE 拖放（需 WPF）、跨类型排队（按决策直接拒绝）、多 Worker 并发、
 报告 Review Bundle、精确 ETA。
 
-分块派发（V3.25.0）：`--chunk-size N`（或 `BatchSettings.ChunkSize`）>1 时，视频/音频/图片把连续的 Pending 段
+分块派发（V3.25.0，V3.26.2 调整图片）：`--chunk-size N`（或 `BatchSettings.ChunkSize`）>1 时，视频/音频把连续的 Pending 段
 合成一次引擎调用——列表写到队列自己的 `jobs/<jobId>.inputlist.txt`（UTF-8 无 BOM，不写源目录）并传
 `-InputListPath`，同时把建批时固定下来的批次根作为 `-MirrorRoot`，引擎 result 的 `files[]` 再按路径映射回
-每个 Segment。默认 1，即每文件一个进程，与 V3.24 行为一致；图片自 V3.25.1 起不再忽略此设置。
+每个 Segment。默认 1，即每文件一个进程，与 V3.24 行为一致。图片一图一段，同卷图片在派发时全部合并成一次调用，不受此设置影响。
 
 批次镜像根（V3.25.1）：`BatchSettings.MirrorRoot` 在建批时算成整批输入的公共父目录并随快照持久化，
 追加文件时**只增不减**地扩展（批次已开始也接受：已完成项产物位置不变，未开始的段按新根落盘）。
@@ -213,9 +213,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=103 engines=124 -->
+<!-- queue-selftest: core=106 engines=127 -->
 
-`fbe-queue selftest`（103 项核心）与 `fbe-queue selftest --engines`（共 124 项）覆盖：
+`fbe-queue selftest`（106 项核心）与 `fbe-queue selftest --engines`（共 127 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、
