@@ -75,27 +75,36 @@ $script:ListMode = $hasInputList
 $script:ListCandidates = $null
 
 function Get-CommonAncestorDir([string[]]$Paths) {
-    # 列表模式的镜像根：所有条目目录部分的公共前缀；跨盘（无公共根）返回 $null。
-    if ($Paths.Count -eq 0) { return $null }
-    $common = @((Split-Path -Parent $Paths[0]) -split '[\\/]' | Where-Object { $_ -ne "" })
-    if ($common.Count -eq 0) { return $null }
-    foreach ($path in $Paths) {
-        $dir = Split-Path -Parent $path
-        if ([string]::IsNullOrWhiteSpace($dir)) { return $null }
-        $parts = @($dir -split '[\\/]' | Where-Object { $_ -ne "" })
-        if ($parts.Count -eq 0) { return $null }
-        if ($parts[0] -ne $common[0]) { return $null }
+    # 列表模式的镜像根：所有条目目录部分的公共前缀；跨卷或不同 UNC 共享（无公共根）返回 $null。
+    # 用 [IO.Path] 取卷根再比相对段：手工按分隔符切字符串会丢掉 UNC 前导 \\，
+    # 也会把 "D:\a.mkv","D:\b.mkv" 拼成 "D:\D:"；这里让 GetPathRoot 决定什么是"根"。
+    if ($null -eq $Paths -or $Paths.Count -eq 0) { return $null }
+    $dirs = @(foreach ($path in $Paths) {
+        $full = [IO.Path]::GetFullPath($path)
+        $dir = [IO.Path]::GetDirectoryName($full)
+        if ([string]::IsNullOrEmpty($dir)) { return $null }
+        $dir
+    })
+    if ($dirs.Count -eq 0) { return $null }
+    $root = [IO.Path]::GetPathRoot($dirs[0])
+    if ([string]::IsNullOrEmpty($root)) { return $null }
+    # UNC 的卷根必须是 \\server\share；不同共享的 GetPathRoot 各自成根，这里统一判为跨根。
+    if ($root.StartsWith('\\') -and @($root.TrimEnd('\','/') -split '[\\/]' | Where-Object { $_ -ne '' }).Count -lt 2) { return $null }
+    foreach ($dir in $dirs) {
+        if (-not [string]::Equals([IO.Path]::GetPathRoot($dir), $root, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    }
+    $seps = [char[]]@('\','/')
+    $common = @($dirs[0].Substring($root.Length).Split($seps, [StringSplitOptions]::RemoveEmptyEntries))
+    foreach ($dir in $dirs) {
+        $parts = @($dir.Substring($root.Length).Split($seps, [StringSplitOptions]::RemoveEmptyEntries))
         $limit = [math]::Min($common.Count, $parts.Count)
         $keep = 0
         while ($keep -lt $limit -and $common[$keep].Equals($parts[$keep], [StringComparison]::OrdinalIgnoreCase)) { $keep++ }
-        # $keep -eq 0：$common[0..-1] 取的是首尾两个元素而不是空，必须在这里收口。
-        if ($keep -eq 0) { return $null }
+        if ($keep -eq 0) { $common = @(); break }
         $common = @($common[0..($keep - 1)])
     }
-    if ($common.Count -eq 0) { return $null }
-    # 只有盘符一个组件时（文件都在盘根），$common[1..0] 会拼出 "D:\D:"，单独返回盘根。
-    if ($common.Count -eq 1) { return ($common[0] + [IO.Path]::DirectorySeparatorChar) }
-    return ($common[0] + [IO.Path]::DirectorySeparatorChar + ($common[1..($common.Count - 1)] -join [IO.Path]::DirectorySeparatorChar)).TrimEnd('\','/')
+    if ($common.Count -eq 0) { return $root.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar }
+    return [IO.Path]::Combine($root, ($common -join [IO.Path]::DirectorySeparatorChar))
 }
 
 # 候选扩展名（技术方案 §5.2）
@@ -755,7 +764,7 @@ foreach ($file in $candidates) {
     $extra = @{
         OutputBytes = ''; GainPercent = ''; LargerThanSource = 'False'; ValidationLevel = ''; OutputPath = ''
     }
-    Write-QueueProgress -Stage 'probe' -Percent (($idx - 0.9) / $total * 100) -Extra @{ sourceBytes = $file.Length }
+    Write-QueueProgress -Stage 'probe' -Percent (($idx - 0.9) / $total * 100) -Extra @{ sourceBytes = $file.Length; source = $file.FullName; index = $idx; total = $total }
     $probe = Get-AudioProbe -Path $file.FullName
     if (-not $probe.Ok) {
         $plan = @{ Status = 'SKIPPED_UNSUPPORTED'; Plan = ''; Reason = [string]$probe.Reason }
@@ -793,7 +802,7 @@ foreach ($file in $candidates) {
                 # ffmpeg 不会自建输出目录：镜像子目录必须先建好再编码
                 New-Item -ItemType Directory -Path $target.DestDir -Force | Out-Null
                 $srcStamp = Get-Item -LiteralPath $file.FullName -Force   # 发布前复核源未变的基准（PRD §5.4 #7）
-                Write-QueueProgress -Stage 'encode' -Percent (($idx - 0.75) / $total * 100) -Extra @{ sourceBytes = $file.Length }
+                Write-QueueProgress -Stage 'encode' -Percent (($idx - 0.75) / $total * 100) -Extra @{ sourceBytes = $file.Length; source = $file.FullName; index = $idx; total = $total }
                 $enc = Invoke-AudioEncode -File $file -Target $target -Probe $probe -PlanName $plan.Plan
                 if ($enc.Cancelled) {
                     # 编码中被取消（执行器轮询到取消文件后已强杀 ffmpeg）：丢弃本 RunId 的 partial
@@ -812,7 +821,7 @@ foreach ($file in $candidates) {
                     break
                 }
                 else {
-                    Write-QueueProgress -Stage 'verify' -Percent (($idx - 0.5) / $total * 100) -Extra @{ sourceBytes = $file.Length; outputBytes = $enc.Bytes }
+                    Write-QueueProgress -Stage 'verify' -Percent (($idx - 0.5) / $total * 100) -Extra @{ sourceBytes = $file.Length; outputBytes = $enc.Bytes; source = $file.FullName; index = $idx; total = $total }
                     $verify = Test-AudioVerified -File $file -Target $target -PlanName $plan.Plan -DurationSeconds ([double]$probe.DurationSeconds)
                     if (-not $verify.Ok) {
                         Remove-Item -LiteralPath $target.Partial -Force
@@ -841,7 +850,7 @@ foreach ($file in $candidates) {
                             $failed++
                         }
                         else {
-                            Write-QueueProgress -Stage 'publish' -Percent (($idx - 0.25) / $total * 100) -Extra @{ sourceBytes = $file.Length; outputBytes = $enc.Bytes }
+                            Write-QueueProgress -Stage 'publish' -Percent (($idx - 0.25) / $total * 100) -Extra @{ sourceBytes = $file.Length; outputBytes = $enc.Bytes; source = $file.FullName; index = $idx; total = $total }
                             Publish-AudioFile -Partial $target.Partial -Dest $target.Dest
                             $destBytes = (Get-Item -LiteralPath $target.Dest).Length
                             Write-AudioSidecar -SidecarPath $target.Sidecar -File $file -Dest $target.Dest -DestBytes $destBytes -Probe $probe -ValidationLevel 'FULL_DECODE'
@@ -859,7 +868,7 @@ foreach ($file in $candidates) {
     elseif ($plan.Status -eq 'COMPLETED') { Write-Event -Event 'file-completed' -File $file.Name -Extra @{ output = $extra.OutputPath; bytes = $extra.OutputBytes } }
     else { Write-Event -Event 'file-skipped' -File $file.Name -Extra @{ status = $plan.Status; reason = [string]$plan.Reason } }
     Write-Host ("{0} → {1}{2}" -f $file.Name, $plan.Status, $(if ($plan.Plan) { "（$($plan.Plan)）" } else { '' }))
-    Write-QueueProgress -Stage 'completed' -Percent $pct -Extra @{ sourceBytes = $file.Length; outputBytes = $extra.OutputBytes }
+    Write-QueueProgress -Stage 'completed' -Percent $pct -Extra @{ sourceBytes = $file.Length; outputBytes = $extra.OutputBytes; source = $file.FullName; index = $idx; total = $total }
     $rows.Add([pscustomobject]@{
         File = $file.Name
         FullPath = $file.FullName

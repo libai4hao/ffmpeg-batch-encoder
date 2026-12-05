@@ -91,43 +91,70 @@ public static class MediaKinds
     }
 
     /// <summary>
-    /// 一批文件的公共父目录（镜像根）。跨盘返回空串。
+    /// 路径所在的卷根（比较用）：`D:\`、`\\server\share\`。统一成反斜杠、去尾分隔符、大小写不敏感。
+    /// 分块派发只在同一卷内合并（V3.26.1）：跨卷的一组在外部输出模式下没有可用的镜像根。
+    /// </summary>
+    public static string VolumeKey(string path)
+    {
+        var full = Path.GetFullPath(path);
+        var root = Path.GetPathRoot(full) ?? "";
+        return root.Replace('/', '\\').TrimEnd('\\');
+    }
+
+    /// <summary>
+    /// 一批文件的公共父目录（镜像根）。跨盘/跨 UNC 共享返回空串。
     /// 与引擎的 Get-CommonAncestorDir 同一口径：只有盘符一个组件时返回 D:\，
-    /// 绝不能返回 "D:\D:" 这种拼接产物（PowerShell 的 1..0 切片会取到首尾两个元素）。
+    /// 绝不能返回 "D:\D:" 这种拼接产物（PowerShell 的 1..0 切片会取到首尾两个元素）；
+    /// UNC 必须保留 "\\server\share" 两段，且不同共享不算有公共根（V3.26.1）。
     /// </summary>
     public static string CommonAncestor(IEnumerable<string> paths)
     {
+        string? volume = null;
         List<string>? common = null;
-        var unc = false;
         foreach (var path in paths)
         {
             var parent = Path.GetDirectoryName(Normalize(path));
             if (string.IsNullOrWhiteSpace(parent)) return "";
-            if (parent.StartsWith(@"\\", StringComparison.Ordinal)) unc = true;
-            var parts = parent.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
-                StringSplitOptions.RemoveEmptyEntries).ToList();
-            if (parts.Count == 0) return "";
+            var root = (Path.GetPathRoot(parent) ?? "").Replace('/', '\\');
+            if (root.Length == 0) return "";
+            if (volume is null) volume = root;
+            else if (!string.Equals(volume, root, StringComparison.OrdinalIgnoreCase)) return "";
+
+            var relative = parent.Length > root.Length ? parent[root.Length..] : "";
+            var parts = relative
+                .Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries)
+                .ToList();
             if (common is null)
             {
                 common = parts;
                 continue;
             }
-            if (!string.Equals(common[0], parts[0], StringComparison.OrdinalIgnoreCase)) return "";
             var keep = 0;
             while (keep < Math.Min(common.Count, parts.Count)
                    && string.Equals(common[keep], parts[keep], StringComparison.OrdinalIgnoreCase))
             {
                 keep++;
             }
-            if (keep == 0) return "";
+            // 相对段没有交集不等于跨卷：D:\Movies 与 D:\Anime 的公共根是卷根 D:\，
+            // 这里清空 common 后走"返回 volume"的分支；跨卷已在上面按 root 判掉了。
+            if (keep == 0)
+            {
+                common = new List<string>();
+                break;
+            }
             common = common.Take(keep).ToList();
         }
 
-        if (common is null || common.Count == 0) return "";
-        // UNC（\\server\share）不能丢掉前导双反斜杠，否则拼出来的根并不是一个可访问路径。
-        var prefix = unc ? @"\\" : "";
-        if (common.Count == 1) return prefix + common[0] + Path.DirectorySeparatorChar;
-        return prefix + string.Join(Path.DirectorySeparatorChar, common);
+        if (volume is null) return "";
+        // UNC 的根是 \\server\share 两段；GetPathRoot 在只有 \\server 时也算根，交给引擎会拼出不可访问路径。
+        if (volume.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            var rootParts = volume.TrimStart('\\').TrimEnd('\\')
+                .Split('\\', StringSplitOptions.RemoveEmptyEntries);
+            if (rootParts.Length < 2) return "";
+        }
+        if (common is null || common.Count == 0) return volume;
+        return Path.Combine(volume, string.Join(Path.DirectorySeparatorChar, common));
     }
 
     /// <summary>把终端拖放/粘贴进来的一行拆成路径列表（支持带引号的多路径）。</summary>

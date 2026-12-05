@@ -440,7 +440,7 @@ public sealed class EngineRunner
         var errTask = DrainAsync(process.StandardError, logPath);
 
         long progressOffset = 0;
-        var remainder = new StringBuilder();
+        var remainder = new List<byte>();
         int exitCode;
         ResultDto? result;
 
@@ -733,8 +733,13 @@ public sealed class EngineRunner
         return null;
     }
 
-    /// <summary>增量读取 progress JSONL，只取最后一行渲染；percent 由引擎保证单调不减。分组内各段共享同一进度。</summary>
-    private static long ReadProgress(string path, long offset, StringBuilder remainder, RunGroup group, Action<Segment> onProgress)
+    /// <summary>
+    /// 增量读取 progress JSONL，只取最后一行渲染；percent 由引擎保证单调不减。
+    /// 分组内各段默认共享进度；带 <c>source</c> 的行只落到对应文件那一段（V3.26.1）。
+    /// 读取按字节缓冲、按换行切行后再解码：一次读到的块可能正好切断多字节字符，
+    /// 先解码再切行会把那一行解坏并静默丢弃。
+    /// </summary>
+    private static long ReadProgress(string path, long offset, List<byte> remainder, RunGroup group, Action<Segment> onProgress)
     {
         if (!File.Exists(path)) return offset;
 
@@ -748,19 +753,12 @@ public sealed class EngineRunner
             var read = stream.Read(buffer, 0, buffer.Length);
             if (read <= 0) return offset;
 
-            var text = Encoding.UTF8.GetString(buffer, 0, read);
-            var combined = remainder + text;
-            remainder.Clear();
+            for (var i = 0; i < read; i++) remainder.Add(buffer[i]);
+            var lastNewline = remainder.LastIndexOf((byte)'\n');
+            if (lastNewline < 0) return offset + read;
 
-            var lastNewline = combined.LastIndexOf('\n');
-            if (lastNewline < 0)
-            {
-                remainder.Append(combined);
-                return offset + read;
-            }
-
-            var complete = combined[..lastNewline];
-            remainder.Append(combined[(lastNewline + 1)..]);
+            var complete = Encoding.UTF8.GetString(remainder.GetRange(0, lastNewline).ToArray());
+            remainder.RemoveRange(0, lastNewline + 1);
 
             foreach (var line in complete.Split('\n', StringSplitOptions.RemoveEmptyEntries))
             {
@@ -785,14 +783,22 @@ public sealed class EngineRunner
             var root = doc.RootElement;
 
             string? stage = null;
+            string? source = null;
             double? percent = null, fps = null, speed = null, eta = null;
+            int? index = null, total = null;
             string? encoder = null;
             long? sourceBytes = null, outputBytes = null;
 
             if (root.TryGetProperty("stage", out var stageEl) && stageEl.ValueKind == JsonValueKind.String)
                 stage = stageEl.GetString();
+            if (root.TryGetProperty("source", out var sourceEl) && sourceEl.ValueKind == JsonValueKind.String)
+                source = sourceEl.GetString();
             if (root.TryGetProperty("percent", out var percentEl) && percentEl.ValueKind == JsonValueKind.Number)
                 percent = percentEl.GetDouble();
+            if (root.TryGetProperty("index", out var indexEl) && indexEl.ValueKind == JsonValueKind.Number)
+                index = indexEl.GetInt32();
+            if (root.TryGetProperty("total", out var totalEl) && totalEl.ValueKind == JsonValueKind.Number)
+                total = totalEl.GetInt32();
             if (root.TryGetProperty("fps", out var fpsEl) && fpsEl.ValueKind == JsonValueKind.Number)
                 fps = fpsEl.GetDouble();
             if (root.TryGetProperty("speed", out var speedEl) && speedEl.ValueKind == JsonValueKind.Number)
@@ -806,7 +812,22 @@ public sealed class EngineRunner
             if (root.TryGetProperty("outputBytes", out var ob) && ob.ValueKind == JsonValueKind.Number)
                 outputBytes = ob.GetInt64();
 
-            foreach (var segment in group.Segments)
+            // 引擎的 percent 是整批口径 ((index-1)+p)/total；归到单段时换算回本文件的百分比。
+            // 行里带 source 时只写给那一段，避免"组里每个段都显示同一个百分比"。
+            var targets = group.Segments;
+            if (!string.IsNullOrWhiteSpace(source))
+            {
+                var matched = group.Segments
+                    .Where(s => s.Inputs.Any(i => string.Equals(NormalizeForCompare(i), NormalizeForCompare(source), StringComparison.OrdinalIgnoreCase)))
+                    .ToList();
+                if (matched.Count > 0) targets = matched;
+            }
+            if (targets.Count < group.Segments.Count && percent.HasValue && index.HasValue && total is > 0)
+            {
+                percent = Math.Clamp(percent.Value * total.Value - (index.Value - 1) * 100.0, 0.0, 100.0);
+            }
+
+            foreach (var segment in targets)
             {
                 if (stage is not null) segment.Stage = stage;
                 if (percent.HasValue) segment.Percent = percent.Value;
@@ -821,6 +842,23 @@ public sealed class EngineRunner
         catch
         {
             // 进度行损坏只影响显示，不影响任务
+        }
+    }
+
+    /// <summary>路径比较用：完整路径、去尾分隔符、统一反斜杠。</summary>
+    private static string NormalizeForCompare(string path)
+    {
+        try
+        {
+            var full = Path.GetFullPath(path);
+            var root = Path.GetPathRoot(full);
+            if (full.Length > (root?.Length ?? 0))
+                full = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return full;
+        }
+        catch
+        {
+            return path;
         }
     }
 }

@@ -1,5 +1,30 @@
 # Changelog
 
+## V3.26.1 — 盘根/UNC 公共祖先、跨卷分块、编码中取消（2026-12-06）
+
+第六批：复核外部 Code Review 的 P0/P1/P2。三条硬问题都在这版收口，另外补了图片跨卷分段与一批可观测性修复。
+
+- **P0 公共祖先**：三个引擎的 `Get-CommonAncestorDir` 与 C# `MediaKinds.CommonAncestor` 统一改成
+  `[IO.Path]::GetPathRoot` + 相对段比较。`D:\Movies + D:\Anime` 返回 `D:\`（不再拼出 `D:\D:`），
+  UNC 保留 `\\server\share`（不再退化成 `nas\share`），不同共享/跨盘返回 `$null`/空串。
+  新自检还抓出第一版 C# 重写的第二个 bug：同卷但相对段无交集时被误判为跨卷，返回空串。
+- **P0 队列跨卷**：`AddSegmentsLocked` 按（类型, 卷根）分桶并保持首次出现顺序，`PickGroup` 只在同卷内合并；
+  跨卷批次没有镜像根，外部模式下每段各自 `-InputPath`，不会再出现整组因 `result.json` 缺失而失败、
+  重试分组不变而永久失败。图片跨卷也会拆成多段，不再"一张失败整段失败"。
+- **P1-1 编码中取消**：`Compress-Video.ps1` 的 `Invoke-FfmpegWithProgress` 在 1 秒等待切片与每行进度后
+  检查取消文件，命中即杀 ffmpeg 进程树；调用方随后删掉未发布的临时文件。两小时的电影按 F8 不再编完才停。
+- **P1-2 进度归属**：`ReadProgress` 改为按字节缓冲、按换行切行后再解码，跨读截断的多字节字符不再毁掉整行；
+  三个引擎的逐文件进度行补上 `source/index/total`，队列按 `source` 只更新对应段，并把整批百分比换算回本文件百分比。
+- **P2/可观测性**：worker 的快照保存改走 `SaveSnapshotSafe`（IO 占用重试 4 次后记事件并提示），
+  结果回填异常时把仍在 Running 的段标 `Interrupted`，不再让 worker 静默死亡；
+  `IsSkipped` 以 `result.json` 的逐文件 `status` 为准（旧快照才退回 reason 前缀）；
+  `RetryFailed` 清掉上一轮的验证级别/清单/RunId/FPS/速度/ETA/编码器/字节数。
+- **文档契约**：`Test-Docs-Consistency` 新增一项，比对 `MediaKinds.VideoExtensions` 与
+  `Compress-Video.ps1` 的 `$script:VideoExtensions`，两份 25 个扩展名必须一致。
+- **回归**：`selftest` 101/101（+13 项：公共根 6、卷根 2、跨卷分组 3、跳过口径 1、重试清理 1）、
+  `selftest --engines` 122/122、`Test-Docs-Consistency` 27/27。
+- **口径**：`-ChunkSize > 1` 只建议用于大量小文件；电影/动漫保持 1。图片段仍是"一段多图 + 批次级状态"，
+  分块组内的段在整组结束前保持 Running——两条作为已知限制保留。
 ## V3.26.0 — 一个批次同时装视频、图片、音频（2026-12-06）
 
 第五批：混合模式。以前"第一次添加决定整批类型"，一个混合文件夹得拆三批、切三次模式、选三次输出位置。

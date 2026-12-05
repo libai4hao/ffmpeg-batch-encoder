@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.26.0（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.26.1（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -25,8 +25,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe                                         # 启动 TUI
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 88 项
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 109 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 101 项
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 122 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -53,6 +53,10 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 没选它时，空队列拖进混合目录仍按 R3 整次拒绝。选它之后追加任意类型都收，状态行显示「混合（视频 2 / 图片 5 / 音频 1）」，
 派发时按段的类型各走各的引擎（`-ChunkSize` 只在同类型内合并）。规则、数据模型与已知限制见
 `docs/PRD-V3.26.0-MIXED-BATCH.md`，流程图见 `docs/MIXED-BATCH-FLOW.md`。
+**跨卷分块（V3.26.1）**：分块按「类型 + 卷根」分组，`D:` 与 `E:`、`\\nas\share1` 与 `\\nas\share2` 不会合进同一组；
+跨卷批次没有公共镜像根，外部输出模式下每段各自 `-InputPath`。图片同一卷内仍是一个段，跨卷会拆成多段。
+视频/音频的逐文件进度按 `source` 只更新对应段；编码中收到取消会立即杀掉 ffmpeg 进程树并丢弃未发布临时文件。
+`-ChunkSize > 1` 只建议用于大量小文件，电影/动漫保持 1（省下的是每文件一次 pwsh 启动与估时探针）。
 TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值交给持有队列的实例写入，仍然是单写入者。
 
 默认目录（V3.25.6）：`%LOCALAPPDATA%\FFmpegBatchEncoder\…` 建不出来时，依次退到 `%APPDATA%`、用户目录、`%TEMP%`，
@@ -209,9 +213,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=88 engines=109 -->
+<!-- queue-selftest: core=101 engines=122 -->
 
-`fbe-queue selftest`（88 项核心）与 `fbe-queue selftest --engines`（共 109 项）覆盖：
+`fbe-queue selftest`（101 项核心）与 `fbe-queue selftest --engines`（共 122 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

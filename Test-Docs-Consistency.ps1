@@ -275,6 +275,33 @@ if (-not $queueFilesPresent) {
         ("README 基线=$(if ($baselineMatch.Success) { $baselineMatch.Groups[1].Value } else { '未声明' }) VERSION=$vVersion")
 }
 
+# ----------------------------------------------
+# 10. 视频扩展名：队列白名单 ↔ 引擎白名单（V3.26.1）
+# ----------------------------------------------
+$mediaKindsPath = Join-Path $repo "queue\src\Fbe.Queue.Core\MediaKinds.cs"
+if (Test-Path -LiteralPath $mediaKindsPath -PathType Leaf) {
+    $mediaKindsText = Get-Content -LiteralPath $mediaKindsPath -Raw
+    $csBlock = [regex]::Match($mediaKindsText, '(?s)VideoExtensions\s*=\s*\{(.*?)\};')
+    $psBlock = [regex]::Match($videoText, '(?s)\$script:VideoExtensions\s*=\s*@\((.*?)\)')
+    $csExt = @()
+    $psExt = @()
+    if ($csBlock.Success) {
+        $csExt = @([regex]::Matches($csBlock.Groups[1].Value, '"([^"]+)"') |
+            ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Sort-Object -Unique)
+    }
+    if ($psBlock.Success) {
+        $psExt = @([regex]::Matches($psBlock.Groups[1].Value, '"([^"]+)"') |
+            ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Sort-Object -Unique)
+    }
+    $onlyCs = @($csExt | Where-Object { $psExt -notcontains $_ })
+    $onlyPs = @($psExt | Where-Object { $csExt -notcontains $_ })
+    Assert-That ($csExt.Count -gt 10 -and $psExt.Count -gt 10 -and $onlyCs.Count -eq 0 -and $onlyPs.Count -eq 0)
+        "视频扩展名 / MediaKinds 与 Compress-Video 两份清单一致"
+        ("C#=$($csExt.Count) 个，PS=$($psExt.Count) 个；仅 C#：" + ($onlyCs -join ",") + "；仅 PS：" + ($onlyPs -join ","))
+} else {
+    Assert-That $false "视频扩展名 / MediaKinds 存在" "缺 queue/src/Fbe.Queue.Core/MediaKinds.cs"
+}
+
 $total = $passed + $failures.Count
 if ($failures.Count -gt 0) {
     Write-Host ""

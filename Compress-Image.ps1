@@ -205,27 +205,36 @@ function Normalize-FullPath([string]$Path) {
 }
 
 function Get-CommonAncestorDir([string[]]$Paths) {
-    # 列表模式的镜像根：所有条目目录部分的公共前缀；跨盘（无公共根）返回 $null。
-    # 与视频/音频引擎同一实现：$keep = 0 与"只剩盘符"两个边界必须显式收口，
-    # 否则 PowerShell 的 0..-1 / 1..0 切片会拼出 "D:\D:" 这种非法根。
-    if ($Paths.Count -eq 0) { return $null }
-    $common = @((Split-Path -Parent $Paths[0]) -split '[\\/]' | Where-Object { $_ -ne "" })
-    if ($common.Count -eq 0) { return $null }
-    foreach ($path in $Paths) {
-        $dir = Split-Path -Parent $path
-        if ([string]::IsNullOrWhiteSpace($dir)) { return $null }
-        $parts = @($dir -split '[\\/]' | Where-Object { $_ -ne "" })
-        if ($parts.Count -eq 0) { return $null }
-        if ($parts[0] -ne $common[0]) { return $null }
+    # 列表模式的镜像根：所有条目目录部分的公共前缀；跨卷或不同 UNC 共享（无公共根）返回 $null。
+    # 用 [IO.Path] 取卷根再比相对段：手工按分隔符切字符串会丢掉 UNC 前导 \\，
+    # 也会把 "D:\a.mkv","D:\b.mkv" 拼成 "D:\D:"；这里让 GetPathRoot 决定什么是"根"。
+    if ($null -eq $Paths -or $Paths.Count -eq 0) { return $null }
+    $dirs = @(foreach ($path in $Paths) {
+        $full = [IO.Path]::GetFullPath($path)
+        $dir = [IO.Path]::GetDirectoryName($full)
+        if ([string]::IsNullOrEmpty($dir)) { return $null }
+        $dir
+    })
+    if ($dirs.Count -eq 0) { return $null }
+    $root = [IO.Path]::GetPathRoot($dirs[0])
+    if ([string]::IsNullOrEmpty($root)) { return $null }
+    # UNC 的卷根必须是 \\server\share；不同共享的 GetPathRoot 各自成根，这里统一判为跨根。
+    if ($root.StartsWith('\\') -and @($root.TrimEnd('\','/') -split '[\\/]' | Where-Object { $_ -ne '' }).Count -lt 2) { return $null }
+    foreach ($dir in $dirs) {
+        if (-not [string]::Equals([IO.Path]::GetPathRoot($dir), $root, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    }
+    $seps = [char[]]@('\','/')
+    $common = @($dirs[0].Substring($root.Length).Split($seps, [StringSplitOptions]::RemoveEmptyEntries))
+    foreach ($dir in $dirs) {
+        $parts = @($dir.Substring($root.Length).Split($seps, [StringSplitOptions]::RemoveEmptyEntries))
         $limit = [math]::Min($common.Count, $parts.Count)
         $keep = 0
         while ($keep -lt $limit -and $common[$keep].Equals($parts[$keep], [StringComparison]::OrdinalIgnoreCase)) { $keep++ }
-        if ($keep -eq 0) { return $null }
+        if ($keep -eq 0) { $common = @(); break }
         $common = @($common[0..($keep - 1)])
     }
-    if ($common.Count -eq 0) { return $null }
-    if ($common.Count -eq 1) { return ($common[0] + [IO.Path]::DirectorySeparatorChar) }
-    return ($common[0] + [IO.Path]::DirectorySeparatorChar + ($common[1..($common.Count - 1)] -join [IO.Path]::DirectorySeparatorChar)).TrimEnd('\','/')
+    if ($common.Count -eq 0) { return $root.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar }
+    return [IO.Path]::Combine($root, ($common -join [IO.Path]::DirectorySeparatorChar))
 }
 
 function Format-Clock([double]$Seconds) {

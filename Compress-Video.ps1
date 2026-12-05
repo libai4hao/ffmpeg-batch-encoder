@@ -292,31 +292,36 @@ $script:ListMode = $hasInputList
 $script:ListFiles = $null
 
 function Get-CommonAncestorDir([string[]]$Paths) {
-    # 列表模式的镜像根：所有条目目录部分的公共前缀。跨盘（没有公共根）返回 $null，
-    # 由调用方决定是拒绝还是要求 -OutputMode source。
-    if ($Paths.Count -eq 0) { return $null }
-    $common = @(Split-Path -Parent $Paths[0] -ErrorAction SilentlyContinue)
-    if ($null -eq $common -or $common.Count -eq 0) { return $null }
-    $common = @($common[0] -split '[\\/]' | Where-Object { $_ -ne "" })
-    foreach ($path in $Paths) {
-        $dir = Split-Path -Parent $path
-        if ([string]::IsNullOrWhiteSpace($dir)) { return $null }
-        $parts = @($dir -split '[\\/]' | Where-Object { $_ -ne "" })
-        if ($parts.Count -eq 0) { return $null }
-        if ($parts[0] -ne $common[0]) { return $null }   # 不同盘符/UNC 根
+    # 列表模式的镜像根：所有条目目录部分的公共前缀；跨卷或不同 UNC 共享（无公共根）返回 $null。
+    # 用 [IO.Path] 取卷根再比相对段：手工按分隔符切字符串会丢掉 UNC 前导 \\，
+    # 也会把 "D:\a.mkv","D:\b.mkv" 拼成 "D:\D:"；这里让 GetPathRoot 决定什么是"根"。
+    if ($null -eq $Paths -or $Paths.Count -eq 0) { return $null }
+    $dirs = @(foreach ($path in $Paths) {
+        $full = [IO.Path]::GetFullPath($path)
+        $dir = [IO.Path]::GetDirectoryName($full)
+        if ([string]::IsNullOrEmpty($dir)) { return $null }
+        $dir
+    })
+    if ($dirs.Count -eq 0) { return $null }
+    $root = [IO.Path]::GetPathRoot($dirs[0])
+    if ([string]::IsNullOrEmpty($root)) { return $null }
+    # UNC 的卷根必须是 \\server\share；不同共享的 GetPathRoot 各自成根，这里统一判为跨根。
+    if ($root.StartsWith('\\') -and @($root.TrimEnd('\','/') -split '[\\/]' | Where-Object { $_ -ne '' }).Count -lt 2) { return $null }
+    foreach ($dir in $dirs) {
+        if (-not [string]::Equals([IO.Path]::GetPathRoot($dir), $root, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    }
+    $seps = [char[]]@('\','/')
+    $common = @($dirs[0].Substring($root.Length).Split($seps, [StringSplitOptions]::RemoveEmptyEntries))
+    foreach ($dir in $dirs) {
+        $parts = @($dir.Substring($root.Length).Split($seps, [StringSplitOptions]::RemoveEmptyEntries))
         $limit = [math]::Min($common.Count, $parts.Count)
         $keep = 0
         while ($keep -lt $limit -and $common[$keep].Equals($parts[$keep], [StringComparison]::OrdinalIgnoreCase)) { $keep++ }
-        # $keep -eq 0 表示连盘符都不再相同；$common[0..-1] 在 PowerShell 里是"取首尾两个元素"，
-        # 不是空数组，直接切片会把状态改坏，必须在这里收口。
-        if ($keep -eq 0) { return $null }
+        if ($keep -eq 0) { $common = @(); break }
         $common = @($common[0..($keep - 1)])
     }
-    if ($common.Count -eq 0) { return $null }
-    # 只有盘符一个组件（文件都在盘根）时，$common[1..0] 会取到 $null 与盘符本身，
-    # 拼出 "D:\D:" 这种非法根；这里单独返回带分隔符的盘根。
-    if ($common.Count -eq 1) { return ($common[0] + [IO.Path]::DirectorySeparatorChar) }
-    return ($common[0] + [IO.Path]::DirectorySeparatorChar + ($common[1..($common.Count - 1)] -join [IO.Path]::DirectorySeparatorChar)).TrimEnd('\','/')
+    if ($common.Count -eq 0) { return $root.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar }
+    return [IO.Path]::Combine($root, ($common -join [IO.Path]::DirectorySeparatorChar))
 }
 
 if ($script:ListMode) {
@@ -857,6 +862,7 @@ function Invoke-FfmpegWithProgress {
         [int]$Index,
         [int]$Total,
         [string]$DisplayName,
+        [string]$SourcePath = '',
         [string]$StderrLog,
         [switch]$Quiet
     )
@@ -904,6 +910,20 @@ function Invoke-FfmpegWithProgress {
                     } catch { Write-SwallowedException "write-stalled-stderr" $_.Exception.Message }
                     throw "FFmpeg 超过 $StallTimeoutSeconds 秒没有任何进度输出（疑似挂起），已终止进程。stderr 日志：$StderrLog。可用 -StallTimeoutSeconds 调整阈值（0=关闭）；+faststart 重写大文件期间同样没有进度输出，阈值需覆盖该阶段。"
                 }
+                # 取消检查放进编码循环：只在文件边界查会让 2 小时的电影收尾后才停，
+                # 前端宽限 30 秒一到就强杀整棵进程树，留下 .partial 和无 result.json。
+                if (-not $Quiet -and (Test-QueueCancelled)) {
+                    Write-Log "队列请求取消，终止正在编码的 ffmpeg：$DisplayName" "WARN" "queue-cancelled-encode" @{ source=$SourcePath; index=$Index; total=$Total } -Key -Tone warn
+                    try { $process.Kill($true); [void]$process.WaitForExit(10000) } catch { try { $process.Kill() } catch { Write-SwallowedException "kill-cancelled-ffmpeg" $_.Exception.Message } }
+                    break
+                }
+            }
+            if (-not $Quiet -and (Test-QueueCancelled)) {
+                if (-not $process.HasExited) {
+                    Write-Log "队列请求取消，终止正在编码的 ffmpeg：$DisplayName" "WARN" "queue-cancelled-encode" @{ source=$SourcePath; index=$Index; total=$Total } -Key -Tone warn
+                    try { $process.Kill($true); [void]$process.WaitForExit(10000) } catch { try { $process.Kill() } catch { Write-SwallowedException "kill-cancelled-ffmpeg" $_.Exception.Message } }
+                }
+                break
             }
             $line = $readTask.GetAwaiter().GetResult()
             if ($null -eq $line) { break }
@@ -953,7 +973,7 @@ function Invoke-FfmpegWithProgress {
                         Write-Progress -Id 2 -ParentId 1 -Activity "当前文件" -Status ("frame={0} | elapsed={1}" -f $frame,(Format-Clock $clock.Elapsed.TotalSeconds)) -PercentComplete $percent
                     } else { $overall = (($Index - 1) + ($percent / 100.0)) / [math]::Max(1,$Total) * 100.0 }
                     if ($script:QueueActive -and -not $Quiet) {
-                        Write-QueueProgress -Stage "encode" -Percent $overall -Extra @{ fps=$fpsText; speed=$speed; etaSeconds=$remaining; encoder=$script:QueueEncoder; sourceBytes=$script:QueueSourceBytes }
+                        Write-QueueProgress -Stage "encode" -Percent $overall -Extra @{ fps=$fpsText; speed=$speed; etaSeconds=$remaining; encoder=$script:QueueEncoder; sourceBytes=$script:QueueSourceBytes; source=$SourcePath; index=$Index; total=$Total }
                     }
                     if ($lastLog.Elapsed.TotalSeconds -ge 30) {
                         Write-Log "编码进度：$status" "DEBUG" "progress" @{ source=$DisplayName; index=$Index; total=$Total; percent=[math]::Round($percent,1); outTimeSeconds=[math]::Round($outSeconds,2); speed=$speed; fps=$fpsText; frame=$frame; bitrate=$bitrate; etaSeconds=[math]::Round($remaining,1); batchEtaSeconds=[math]::Round($batchEta,1); remainingFiles=$remainingFiles }
@@ -3472,7 +3492,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         if (Test-QueueCancelled) { $script:QueueCancelRequested = $true; Write-Log "队列请求取消，本文件不开始编码：$($File.Name)" "WARN" "queue-cancelled" @{ source=$File.FullName; index=$Index; total=$Total } -Key -Tone warn; return }
         $script:QueueEncoder = $actualEncoder
         $script:QueueSourceBytes = [long]$sourceBytes
-        $encodeResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -Index $Index -Total $Total -DisplayName $File.Name -StderrLog $fileLogPath
+        $encodeResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -Index $Index -Total $Total -DisplayName $File.Name -SourcePath $File.FullName -StderrLog $fileLogPath
         $encodeSeconds = [math]::Round($encodeResult.ElapsedSeconds, 2)
         if (Test-QueueCancelled) {
             # Cancelled mid-encode: the temp is complete but unpublished, so dropping it leaves no
@@ -3517,7 +3537,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                     Write-Log ("回退 x265 后重新预估：{0} | 实时倍速 {1:N2}x | 本文件总耗时 {2} | 预计输出 {3:N2} MB | 预计缩减 {4:N2}% | 本批次预计剩余 {5} | 预计完成 {6}" -f $File.Name,$estimateRealtimeFactor,(Format-Clock $estimatedEncodeSeconds),($estimatedOutputBytes/1MB),$estimatedReductionPercent,(Format-Clock $estimatedBatchRemainingSeconds),$estimatedBatchFinishAt) "INFO" "encode-time-estimate" @{ source=$File.FullName; encoder=$actualEncoder; estimateRealtimeFactor=$estimateRealtimeFactor; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimatedOutputBytes=[long]$estimatedOutputBytes; estimatedReductionPercent=$estimatedReductionPercent; estimatedBatchRemainingSeconds=$estimatedBatchRemainingSeconds; estimatedBatchFinishAt=$estimatedBatchFinishAt; fallback=$true } -Key -Tone warn
                 }
             }
-            $encodeResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -Index $Index -Total $Total -DisplayName ($File.Name + " [x265 fallback]") -StderrLog $fileLogPath
+            $encodeResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -Index $Index -Total $Total -DisplayName ($File.Name + " [x265 fallback]") -SourcePath $File.FullName -StderrLog $fileLogPath
             $encodeSeconds = [math]::Round($encodeResult.ElapsedSeconds, 2)
         }
         if ($encodeResult.ExitCode -ne 0) {
@@ -3566,11 +3586,11 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         }
         # publish and completed share the file-boundary percentage: the reader's last encode tick is
         # already (Index-1)+99.9%, so any value below Index would make the queue's progress bar go backwards.
-        if ($script:QueueActive) { Write-QueueProgress -Stage "publish" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes } }
+        if ($script:QueueActive) { Write-QueueProgress -Stage "publish" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes; source=$File.FullName; index=$Index; total=$Total } }
         $published = Publish-Output -File $File -Temp $temp -Dest $dest -ManifestPath $manifestPath -Overwrite ([bool]$Overwrite) -SourceBytes ([long]$sourceBytes) -SourceLastWriteUtcTicks ([long]$sourceLastWriteUtcTicks) -SourceSha256 $sourceSha256
         $outBytes = $published.OutputBytes
         $outMB = $published.OutputMB
-        if ($script:QueueActive) { Write-QueueProgress -Stage "completed" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes; outputBytes=[long]$outBytes; thumbnail=$(if ($thumbStatus -eq "created") { @{ source=[string]$thumbSource; width=[int]$thumbWidth; height=[int]$thumbHeight; bytes=[long]$thumbBytes } } else { $null }) } }
+        if ($script:QueueActive) { Write-QueueProgress -Stage "completed" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes; outputBytes=[long]$outBytes; source=$File.FullName; index=$Index; total=$Total; thumbnail=$(if ($thumbStatus -eq "created") { @{ source=[string]$thumbSource; width=[int]$thumbWidth; height=[int]$thumbHeight; bytes=[long]$thumbBytes } } else { $null }) } }
         if ($outBytes -gt 0 -and $sourceBytes -gt 0) {
             $ratio = [math]::Round($sourceBytes / $outBytes, 3)
             $reduction = [math]::Round((1 - ($outBytes / $sourceBytes)) * 100, 2)

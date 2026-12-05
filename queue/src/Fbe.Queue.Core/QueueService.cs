@@ -343,7 +343,9 @@ public sealed class QueueService : IDisposable
             // 混合模式（V3.26.0）：显式选了 mixed 才允许一次装多类。
             // 没选模式却混着拖进来时仍按 R3 整次拒绝——那是"用户没想清楚"，不是"用户要混合"。
             var mixedRequested = mode?.Kind == MediaKind.Mixed;
-            var batchKind = kinds.Count > 1 ? MediaKind.Mixed : kinds[0];
+            // 选了混合模式就建混合批次，哪怕这次只拖进来一类（V3.26.1）：
+            // 先加视频、后加图片是最常见的用法，按"首次输入有几类"决定批次类型会让第二次添加被锁拒绝。
+            var batchKind = mixedRequested ? MediaKind.Mixed : kinds[0];
 
             if (kinds.Count > 1 && !mixedRequested)
             {
@@ -528,26 +530,45 @@ public sealed class QueueService : IDisposable
 
     private void AddSegmentsLocked(Batch batch, List<ImportCandidate> candidates)
     {
-        // 按类型分组建段（V3.26.0）：混合批次里一次添加可能同时有视频、图片、音频。
-        // 图片：引擎 -InputPath 是 string[]，本次添加的全部图片放进一个 Segment；
-        // 视频/音频：每文件一个 Segment（引擎只接受单文件或单目录，避免重复扫描）。
-        foreach (var group in candidates.GroupBy(c => c.Kind))
+        // 按类型 + 卷根分组建段（V3.26.1）：混合批次里一次添加可能同时有视频、图片、音频；
+        // 跨盘/跨共享的图片绝不能塞进同一个段——图片引擎在 -InputListPath 下要推导一个镜像根，
+        // 跨卷时推导不出来，整段失败（V3.26.0 的典型症状：外部输出 + 不同目录的图片一起压）。
+        // 类型与卷的首次出现顺序保持用户拖入顺序，不再把所有图片挪到视频之后。
+        var buckets = new List<(MediaKind Kind, string Volume, List<ImportCandidate> Items)>();
+        foreach (var candidate in candidates)
         {
-            if (group.Key == MediaKind.Image)
+            var volume = MediaKinds.VolumeKey(candidate.Path);
+            var index = buckets.FindIndex(b => b.Kind == candidate.Kind
+                                               && string.Equals(b.Volume, volume, StringComparison.OrdinalIgnoreCase));
+            if (index < 0)
             {
+                buckets.Add((candidate.Kind, volume, new List<ImportCandidate> { candidate }));
+            }
+            else
+            {
+                buckets[index].Items.Add(candidate);
+            }
+        }
+
+        foreach (var bucket in buckets)
+        {
+            if (bucket.Kind == MediaKind.Image)
+            {
+                // 图片引擎 -InputPath 是 string[]：同一卷内本次添加的全部图片放进一个段
                 batch.Segments.Add(new Segment
                 {
                     Kind = MediaKind.Image,
-                    Inputs = group.Select(c => c.Path).ToList()
+                    Inputs = bucket.Items.Select(c => c.Path).ToList()
                 });
                 continue;
             }
 
-            foreach (var candidate in group)
+            // 视频/音频：每文件一个 Segment（引擎只接受单文件或单目录，避免重复扫描）
+            foreach (var candidate in bucket.Items)
             {
                 batch.Segments.Add(new Segment
                 {
-                    Kind = group.Key,
+                    Kind = bucket.Kind,
                     Inputs = new List<string> { candidate.Path }
                 });
             }
@@ -874,10 +895,22 @@ public sealed class QueueService : IDisposable
                 segment.FinishedUtc = null;
                 segment.ExitCode = null;
                 segment.EngineStatus = null;
+                segment.FileStatus = null;
                 segment.SkipReason = null;
                 segment.Message = null;
                 segment.OutputPath = null;
+                segment.ManifestPath = null;
+                segment.ValidationLevel = null;
+                segment.RunId = null;
+                segment.FailureReason = null;
+                // 进度/指标（V3.26.1）：不清会在重试排队期间显示上一次的比率、FPS 与字节数。
                 segment.Percent = 0;
+                segment.Fps = null;
+                segment.Speed = null;
+                segment.EtaSeconds = null;
+                segment.Encoder = null;
+                segment.SourceBytes = null;
+                segment.OutputBytes = null;
                 segment.Stage = "";
                 count++;
             }
@@ -942,8 +975,9 @@ public sealed class QueueService : IDisposable
     // ---------------- 调度 ----------------
 
     /// <summary>
-    /// 本次派发要合成一组的段（V3.26.0）。混合批次里不同类型的段绝不能塞进同一个引擎调用：
-    /// 一次 -InputListPath 只对应一个引擎脚本。所以只取与队首同类型的段；
+    /// 本次派发要合成一组的段（V3.26.1）。混合批次里不同类型的段绝不能塞进同一个引擎调用：
+    /// 一次 -InputListPath 只对应一个引擎脚本；跨卷（盘/UNC 共享）的段也不能合并，
+    /// 否则引擎推导不出公共镜像根，整组启动即失败。所以只取"与队首同类型、同卷"的段；
     /// 图片本来就"一个段带多个文件"，永远单独一组。
     /// </summary>
     internal static List<Segment> PickGroup(Batch batch, IReadOnlyList<Segment> pending, int chunkSize)
@@ -952,9 +986,23 @@ public sealed class QueueService : IDisposable
         var kind = batch.KindOf(first);
         if (kind == MediaKind.Image) return new List<Segment> { first };
 
-        var same = pending.Where(s => batch.KindOf(s) == kind).ToList();
+        var volume = SegmentVolume(first);
+        var same = pending
+            .Where(s => batch.KindOf(s) == kind && string.Equals(SegmentVolume(s), volume, StringComparison.OrdinalIgnoreCase))
+            .ToList();
         var take = chunkSize > 1 ? Math.Min(chunkSize, same.Count) : 1;
         return same.Take(take).ToList();
+    }
+
+    /// <summary>段所在的卷根（D:\ / \\server\share）；没有输入时为空串，只与同为空串的段合并。</summary>
+    internal static string SegmentVolume(Segment segment)
+    {
+        foreach (var input in segment.Inputs)
+        {
+            if (string.IsNullOrWhiteSpace(input)) continue;
+            try { return MediaKinds.VolumeKey(input); } catch { return ""; }
+        }
+        return "";
     }
 
     private async Task WorkerLoopAsync()
@@ -1003,7 +1051,7 @@ public sealed class QueueService : IDisposable
                         _runningGroup = group;
                         batch = current;
                         RecomputeLocked();
-                        _store.Save(_snapshot);
+                        SaveSnapshotSafe("worker-start");
                     }
                 }
             }
@@ -1035,17 +1083,31 @@ public sealed class QueueService : IDisposable
 
             lock (_gate)
             {
-                ApplyGroupOutcomeLocked(group, outcome);
-                // 失败原因与字节指标是"给人看"的两件事，统一在结果落定后补一次：
-                // 引擎的 result.json 只给状态和路径，真正的原因在引擎日志尾部，产物大小得问文件系统。
-                if (group.Segments.Any(s => s.State == SegmentState.Failed))
+                try
                 {
-                    FillFailureReasonsLocked(group, outcome.ErrorTail ?? EngineRunner.ReadErrorTail(outcome.LogPath));
+                    ApplyGroupOutcomeLocked(group, outcome);
+                    // 失败原因与字节指标是"给人看"的两件事，统一在结果落定后补一次：
+                    // 引擎的 result.json 只给状态和路径，真正的原因在引擎日志尾部，产物大小得问文件系统。
+                    if (group.Segments.Any(s => s.State == SegmentState.Failed))
+                    {
+                        FillFailureReasonsLocked(group, outcome.ErrorTail ?? EngineRunner.ReadErrorTail(outcome.LogPath));
+                    }
+                    HydrateMetricsLocked(group);
                 }
-                HydrateMetricsLocked(group);
+                catch (Exception ex)
+                {
+                    // 回填异常不能让段永远停在 Running：标成中断并留下原因，批次的锁随活动段重算。
+                    foreach (var segment in group.Segments.Where(s => s.State == SegmentState.Running))
+                    {
+                        segment.State = SegmentState.Interrupted;
+                        segment.FinishedUtc = DateTime.UtcNow;
+                        segment.Message = ("回填引擎结果时异常：" + ex.Message + "；").TrimEnd('；');
+                    }
+                    Raise($"回填结果异常：{DescribeGroup(group)} — {ex.Message}");
+                }
                 if (ReferenceEquals(_runningGroup, group)) _runningGroup = null;
                 RecomputeLocked();
-                _store.Save(_snapshot);
+                SaveSnapshotSafe("worker-finish");
             }
 
             _store.AppendEvent("segment-finish", new
@@ -1113,6 +1175,8 @@ public sealed class QueueService : IDisposable
             {
                 segment.OutputPath = file.Output;
                 segment.SkipReason = file.SkipReason;
+                // 逐文件 status 才是"跳过/完成"的机器口径（V3.26.1）；reason 只做展示。
+                segment.FileStatus = file.Status;
                 segment.ValidationLevel = file.ValidationLevel;
                 var detail = new StringBuilder();
                 if (!string.IsNullOrWhiteSpace(file.Status)) detail.Append($"引擎状态={file.Status}；");
@@ -1208,6 +1272,8 @@ public sealed class QueueService : IDisposable
         segment.FinishedUtc = DateTime.UtcNow;
         segment.ExitCode = outcome.ExitCode;
         segment.EngineStatus = outcome.Status;
+        // 单段组退回批次级判定：批次 status 就是这一段的 status（图片引擎没有 files[]）。
+        segment.FileStatus = outcome.Status;
         segment.OutputPath = outcome.Output;
         segment.SkipReason = outcome.SkipReason;
         segment.ManifestPath = outcome.ManifestPath;
@@ -1232,6 +1298,33 @@ public sealed class QueueService : IDisposable
                     : outcome.ExitCode == 0
                         ? SegmentState.Completed
                         : SegmentState.Failed;
+    }
+
+    /// <summary>
+    /// 保存快照但不让异常拖死工作线程（V3.26.1）：杀软/索引服务占着 queue-v1.json 时，
+    /// File.Replace 会抛 IOException；worker 任务没有观察者，异常会静默死掉、界面还在但什么都不跑。
+    /// </summary>
+    private void SaveSnapshotSafe(string context)
+    {
+        for (var attempt = 1; attempt <= 4; attempt++)
+        {
+            try
+            {
+                _store.Save(_snapshot);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt < 4)
+                {
+                    Thread.Sleep(50 * attempt);
+                    continue;
+                }
+                try { _store.AppendEvent("snapshot-save-failed", new { context, error = ex.Message }); } catch { /* 事件写失败不影响主流程 */ }
+                Raise($"队列状态保存失败（{context}）：{ex.Message}；将继续尝试，下次状态变化时重试。");
+                return;
+            }
+        }
     }
 
     private void RecomputeLocked()

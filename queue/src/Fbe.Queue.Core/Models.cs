@@ -116,13 +116,21 @@ public sealed class Segment
         StartedUtc is { } started ? (FinishedUtc ?? nowUtc) - started : null;
 
     /// <summary>
-    /// 完成但被跳过（引擎给了 <c>SKIPPED_*</c> 原因）：不和真正压成的文件混在一起计数。
-    /// 只认 SKIPPED 前缀（V3.26.0）：引擎的 reason 字段也拿来放说明性文字——音频成功后写的是"已发布"，
-    /// 以前整批成功的音频在汇总里全显示成"跳过"，用户以为一个文件都没处理。
+    /// 本段对应的逐文件引擎状态（V3.26.1）：视频/音频的 <c>SKIPPED_*</c> 在这里，<c>SkipReason</c> 只是给人看的说明。
+    /// 老快照没有这个字段（null），IsSkipped 会退回按 reason 前缀判断。
+    /// </summary>
+    public string? FileStatus { get; set; }
+
+    /// <summary>
+    /// 完成但被跳过：机器口径看逐文件 status（<c>SKIPPED_*</c>），不能看 reason——
+    /// 引擎的 reason 是自由文本：视频写 <c>GAIN_BELOW_THRESHOLD…</c>、<c>HDR_OR_DOLBY_VISION…</c>，
+    /// 音频成功写"已发布"、跳过写"有损源…不做归档转码"。两种口径混用会同时误报两类（V3.26.0 的教训）。
     /// </summary>
     public bool IsSkipped => State == SegmentState.Completed
-                             && SkipReason is { Length: > 0 } reason
-                             && reason.StartsWith("SKIPPED", StringComparison.OrdinalIgnoreCase);
+                             && (FileStatus is { Length: > 0 } status
+                                 ? status.StartsWith("SKIPPED", StringComparison.OrdinalIgnoreCase)
+                                 : SkipReason is { Length: > 0 } reason
+                                   && reason.StartsWith("SKIPPED", StringComparison.OrdinalIgnoreCase));
 }
 
 /// <summary>入队时锁定的设置快照；全局默认变更只影响之后新建的批次。</summary>

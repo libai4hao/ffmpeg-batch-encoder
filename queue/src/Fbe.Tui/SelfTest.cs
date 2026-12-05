@@ -73,6 +73,7 @@ public static class SelfTest
             CoreCancelFallbackChecks(state, repoRoot, logs, work, videoDir);
             CoreChunkChecks(state, repoRoot, logs, work, videoDir);
             CoreMirrorRootChecks(state, repoRoot, logs, work);
+            CoreVolumeAndSkipChecks(state, repoRoot, logs, work);
             CoreModeChecks(state, repoRoot, logs, videoDir, mixedDir);
             CoreMixedBatchChecks(state, repoRoot, logs, videoDir, mixedDir);
 
@@ -150,10 +151,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 88;
+    public const int CoreCheckCount = 101;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 109;
+    public const int EngineCheckCount = 122;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -549,6 +550,30 @@ public static class SelfTest
         Add("输入解析", "终端拖放粘贴的多路径可解析",
             parsed.Count == 3 && parsed[0] == "D:\\a b\\1.mp4",
             string.Join(" | ", parsed));
+
+        // V3.26.1：公共祖先的四个边界。盘根不能拼出 D:\D:，UNC 不能丢 \\，不同共享/不同盘必须判为跨根。
+        var deep = MediaKinds.CommonAncestor(new[] { @"D:\Media\A\x.mkv", @"D:\Media\B\y.mkv" });
+        Add("公共根", "同卷深层兄弟目录取最近公共父目录", string.Equals(deep, @"D:\Media", StringComparison.OrdinalIgnoreCase), deep);
+
+        var driveRoot = MediaKinds.CommonAncestor(new[] { @"D:\Movies\x.mkv", @"D:\Anime\y.mkv" });
+        Add("公共根", "盘根兄弟目录返回卷根，不拼成 D:\\D:", string.Equals(driveRoot.TrimEnd('\\'), @"D:", StringComparison.OrdinalIgnoreCase), driveRoot);
+
+        var oneAtRoot = MediaKinds.CommonAncestor(new[] { @"D:\a.mkv", @"D:\Anime\b.mkv" });
+        Add("公共根", "一个文件在盘根时返回卷根", string.Equals(oneAtRoot.TrimEnd('\\'), @"D:", StringComparison.OrdinalIgnoreCase), oneAtRoot);
+
+        var unc = MediaKinds.CommonAncestor(new[] { @"\\nas\share\a\x.mkv", @"\\nas\share\b\y.mkv" });
+        Add("公共根", "UNC 同共享保留 \\\\server\\share 前缀", string.Equals(unc.TrimEnd('\\'), @"\\nas\share", StringComparison.OrdinalIgnoreCase), unc);
+
+        var uncSplit = MediaKinds.CommonAncestor(new[] { @"\\nas\share1\a\x.mkv", @"\\nas\share2\b\y.mkv" });
+        Add("公共根", "UNC 不同共享判为跨卷（返回空）", uncSplit.Length == 0, $"返回「{uncSplit}」");
+
+        var crossDrive = MediaKinds.CommonAncestor(new[] { @"D:\a.mkv", @"E:\b.mkv" });
+        Add("公共根", "跨盘返回空", crossDrive.Length == 0, $"返回「{crossDrive}」");
+
+        Add("卷根", "VolumeKey 归一化盘符与 UNC（去尾分隔符、统一反斜杠）",
+            MediaKinds.VolumeKey(@"D:\a\b.mkv") == "D:"
+            && MediaKinds.VolumeKey(@"\\nas\share\a\x.mkv").Equals(@"\\nas\share", StringComparison.OrdinalIgnoreCase),
+            $"{MediaKinds.VolumeKey(@"D:\a\b.mkv")} / {MediaKinds.VolumeKey(@"\\nas\share\a\x.mkv")}");
     }
 
     // ---------------- 分块派发（V3.25.0：-InputListPath） ----------------
@@ -1213,6 +1238,82 @@ public static class SelfTest
             sw.Elapsed < TimeSpan.FromSeconds(4.5), $"{sw.Elapsed.TotalSeconds:0.0}s");
 
         CoreRetentionChecks(state, repoRoot, logs);
+    }
+
+    /// <summary>
+    /// V3.26.1：跨卷分块、跳过口径与重试清理。外部清单里"跨盘文件同组整组失败"与
+    /// "SKIPPED_* 显示成完成"两条的回归。
+    /// </summary>
+    private static void CoreVolumeAndSkipChecks(string state, string repoRoot, string logs, string work)
+    {
+        var dDir = Path.Combine(work, "vol-d");
+        var outDir = Path.Combine(work, "vol-out");
+        Directory.CreateDirectory(dDir);
+        Directory.CreateDirectory(outDir);
+        WriteDummy(dDir, "same.jpg");
+        var dImg = Path.Combine(dDir, "same.jpg");
+
+        // V3.26.1：PickGroup 只合并同卷段。路径不需要真实存在——分组只看卷根，
+        // 这样跨盘用例不依赖本机能不能在第二个盘上建目录。
+        var videoBatch = new Batch { MediaKind = MediaKind.Video, Settings = new BatchSettings { ChunkSize = 4 } };
+        var d1 = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\a\x.mp4" } };
+        var d2 = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\b\y.mp4" } };
+        var e1 = new Segment { Kind = MediaKind.Video, Inputs = { @"E:\c\z.mp4" } };
+        var firstGroup = QueueService.PickGroup(videoBatch, new[] { d1, e1, d2 }, 4);
+        var secondGroup = QueueService.PickGroup(videoBatch, new[] { e1, d2 }, 4);
+        Add("跨卷分块", "ChunkSize=4 只合并同卷段（D+D，不含 E）",
+            firstGroup.Count == 2 && firstGroup.All(s => s.Inputs.All(i => MediaKinds.VolumeKey(i) == MediaKinds.VolumeKey(@"D:\a\x.mp4"))),
+            $"首组 {firstGroup.Count} 段：{string.Join(",", firstGroup.Select(s => s.Inputs[0]))}");
+        Add("跨卷分块", "队首换到另一卷后只取该卷段（E 单独成组）",
+            secondGroup.Count == 1 && secondGroup[0] == e1, $"次组 {secondGroup.Count} 段：{secondGroup[0].Inputs[0]}");
+
+        var imageBatch = new Batch { MediaKind = MediaKind.Image, Settings = new BatchSettings { ChunkSize = 4 } };
+        var i1 = new Segment { Kind = MediaKind.Image, Inputs = { @"D:\p\a.jpg" } };
+        var i2 = new Segment { Kind = MediaKind.Image, Inputs = { @"E:\q\b.jpg" } };
+        var imageGroup = QueueService.PickGroup(imageBatch, new[] { i1, i2 }, 4);
+        Add("跨卷分块", "图片段永远单独成组（跨卷也不合并）",
+            imageGroup.Count == 1 && imageGroup[0] == i1, $"图片组 {imageGroup.Count} 段");
+
+        Add("卷根", "D: 与 E: 是不同卷根（分块不会跨盘合并）",
+            !string.Equals(MediaKinds.VolumeKey(@"D:\a\x.mp4"), MediaKinds.VolumeKey(@"E:\c\z.mp4"), StringComparison.OrdinalIgnoreCase),
+            $"{MediaKinds.VolumeKey(@"D:\a\x.mp4")} / {MediaKinds.VolumeKey(@"E:\c\z.mp4")}");
+
+        var skipCases = new[]
+        {
+            (Segment: new Segment { State = SegmentState.Completed, FileStatus = "SKIPPED_NOT_SMALLER" }, Expected: true, Name: "逐文件 status=SKIPPED_*"),
+            (Segment: new Segment { State = SegmentState.Completed, SkipReason = "GAIN_BELOW_THRESHOLD: source=1 output=2" }, Expected: false, Name: "视频收益不足的 reason 不是 SKIPPED 前缀"),
+            (Segment: new Segment { State = SegmentState.Completed, FileStatus = "COMPLETED", SkipReason = "GAIN_BELOW_THRESHOLD" }, Expected: false, Name: "有 status 时不被旧 reason 带偏"),
+            (Segment: new Segment { State = SegmentState.Completed, SkipReason = "SKIPPED_LOCKED" }, Expected: true, Name: "旧快照无 status 时退回 reason 前缀")
+        };
+        var skipOk = skipCases.All(c => c.Segment.IsSkipped == c.Expected);
+        Add("跳过口径", "IsSkipped 以逐文件 status 为准，旧快照才退回 reason",
+            skipOk, string.Join(" / ", skipCases.Select(c => $"{c.Name}={c.Segment.IsSkipped}")));
+
+        var retryStore = new QueueStore(Path.Combine(state, "vol-retry"));
+        using var retryService = new QueueService(retryStore, repoRoot, logs);
+        retryService.Add(new[] { dImg }, new BatchSettings { OutputMode = "external", OutputRoot = outDir, ImageProfile = "photo" });
+        var retrySegment = retryService.CurrentBatch?.Segments.FirstOrDefault();
+        if (retrySegment is not null)
+        {
+            retrySegment.State = SegmentState.Failed;
+            retrySegment.ValidationLevel = "FULL_DECODE";
+            retrySegment.ManifestPath = "m.json";
+            retrySegment.RunId = "run-1";
+            retrySegment.Fps = 29.97;
+            retrySegment.Speed = 1.5;
+            retrySegment.EtaSeconds = 12;
+            retrySegment.Encoder = "x265";
+            retrySegment.SourceBytes = 100;
+            retrySegment.OutputBytes = 50;
+            retryService.RetryFailed();
+            var cleared = retrySegment.State == SegmentState.Pending
+                          && retrySegment.ValidationLevel is null && retrySegment.ManifestPath is null
+                          && retrySegment.RunId is null && retrySegment.Fps is null && retrySegment.Speed is null
+                          && retrySegment.EtaSeconds is null && retrySegment.Encoder is null
+                          && retrySegment.SourceBytes is null && retrySegment.OutputBytes is null;
+            Add("重试清理", "RetryFailed 清掉上一轮的验证/清单/指标字段", cleared,
+                $"state={retrySegment.State} validation={retrySegment.ValidationLevel ?? "(null)"} sourceBytes={retrySegment.SourceBytes?.ToString() ?? "(null)"}");
+        }
     }
 
     /// <summary>
