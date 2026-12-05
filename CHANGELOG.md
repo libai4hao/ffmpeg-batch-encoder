@@ -1,5 +1,15 @@
 ﻿# Changelog
 
+## V3.25.4 — 预检不再越过已关闭的收益门槛（2026-12-05）
+
+修 `[WARN] 预估压缩收益低于门槛（预计 -36.08% / 门槛 5%）；实际输出仍会经过完整收益校验。` 这条预检的逻辑漏洞。
+
+- **漏洞**：预检拿"预计缩减%"跟 `-MinGainPercent` 比，却没先问门槛开没开。`-MinGainPercent 0` 的语义是"关闭门槛，变大也发布"，但预计 -36% 依然 `< 0`，于是照样告警；再配上 `-SkipIfEstimatedGainBelowThreshold`，就会在预检阶段直接 `SKIPPED_ESTIMATED_LOW_GAIN`——把"变大也发布"变成"变大就跳过"，且 `threshold=0` 的跳过理由自相矛盾。
+- **文案**：旧文案在两条分支上都不成立——真要跳过时不会有"完整收益校验"，门槛关闭时真实闸门也从不参与判定。
+- **现在**：比较先判 `-MinGainPercent -gt 0`；门槛关闭且预计变大时只发提示事件 `preflight-larger-output-estimate`（"预计输出比源大 N%，仍会编码并按实际结果发布"），不发 `preflight-low-gain-risk`、不跳过。门槛开启时文案分两种：会跳过的说"不产出任何文件"，只提示的说"仍会完整编码，按真实体积再判一次，并注明采样体积误差实测 0.8–1.25 倍"。
+- **负值不再冒充缩减**：预检与 `encode-time-estimate` 行都改成"预计增大 N%"而不是"预计缩减 -N%"。
+- **测试**：`Test-Video-MinGain.ps1` 20 → 26 项断言，新增"门槛关闭 + 预计变大 → 照常发布、无 `preflight-low-gain-risk`、恰一条 `preflight-larger-output-estimate`"与"门槛开启 + 显式跳过 → `SKIPPED_ESTIMATED_LOW_GAIN` 且零产物"两组。
+
 ## V3.25.3 — 一致性契约扩到队列（2026-12-05）
 
 `Test-Docs-Consistency.ps1` 过去只看 PowerShell 那一半：`queue/`（约 2600 行 C# 加自己的 README）怎么漂都不报警，自检项数也只能靠人工核对。这一版把队列纳入契约，代码行为与引擎行为都没改。

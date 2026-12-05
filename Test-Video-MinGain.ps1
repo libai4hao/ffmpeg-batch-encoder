@@ -95,8 +95,27 @@ try {
     Assert-That ($case3.Row.Status -eq "SUCCESS") "明显变小时照常发布（状态 $($case3.Row.Status)）"
     Assert-That ([double]$case3.Row.ReductionPercent -ge 3) "收益达到门槛（$($case3.Row.ReductionPercent)%）"
 
+    # ---- 4. 预检看到"预计变大"，但门槛已关闭：只提示，不拦、不跳过 ----
+    # 这里是 V3.25.4 修的逻辑漏洞：旧代码拿"预计 -36% < 门槛 0"当低收益，文案还说
+    # "仍会经过完整收益校验"，而门槛 0 时真实闸门根本不会生效；配上
+    # -SkipIfEstimatedGainBelowThreshold 更会把"变大也发布"变成"变大就跳过"。
+    $outDir4 = Join-Path $WorkDirectory "out-preflight-off"
+    $case4 = Invoke-Batch $narrow $outDir4 @{ CRF = 16; MinGainPercent = 0; EstimateSampleSeconds = 2 }
+    Assert-That ($case4.Row.Status -eq "SUCCESS") "门槛关闭 + 预计变大：照常编码发布（状态 $($case4.Row.Status)）"
+    $case4Outputs = @(Get-ChildItem -LiteralPath $outDir4 -Filter "*.hevc.mp4" -Recurse -File)
+    Assert-That ($case4Outputs.Count -eq 1) "门槛关闭 + 预计变大：产物已落盘"
+    $case4Events = @(Get-ChildItem -LiteralPath (Join-Path $outDir4 "_logs") -Filter "events-*.jsonl" | ForEach-Object { Get-Content -LiteralPath $_.FullName })
+    Assert-That (@($case4Events | Where-Object { $_ -match '"event":"preflight-low-gain-risk"' }).Count -eq 0) "门槛关闭时不发 preflight-low-gain-risk（不再说成低于门槛）"
+    Assert-That (@($case4Events | Where-Object { $_ -match '"event":"preflight-larger-output-estimate"' }).Count -eq 1) "门槛关闭时改发 preflight-larger-output-estimate 提示"
+
+    # ---- 5. 门槛开着 + -SkipIfEstimatedGainBelowThreshold：预检直接跳过，不产出 ----
+    $outDir5 = Join-Path $WorkDirectory "out-preflight-skip"
+    $case5 = Invoke-Batch $narrow $outDir5 @{ CRF = 16; MinGainPercent = 3; EstimateSampleSeconds = 2; SkipIfEstimatedGainBelowThreshold = $true }
+    Assert-That ($case5.Row.Status -eq "SKIPPED_ESTIMATED_LOW_GAIN") "门槛开启 + 显式要求：预检跳过（状态 $($case5.Row.Status)）"
+    Assert-That (@(Get-ChildItem -LiteralPath $outDir5 -Filter "*.hevc.mp4" -Recurse -File).Count -eq 0) "预检跳过时没有产出"
+
     $testSucceeded = $true
-    Write-Host "视频侧最小收益门槛回归通过：$assertions 项断言（关闭时发布并告警 / 开启时跳过且不发布不写清单 / 事件与 summary 计数一致 / 真变小仍发布）。"
+    Write-Host "视频侧最小收益门槛回归通过：$assertions 项断言（关闭时发布并告警 / 开启时跳过且不发布不写清单 / 事件与 summary 计数一致 / 真变小仍发布 / 预检不越过关闭的门槛）。"
 }
 finally {
     if ($testSucceeded -and -not $KeepWorkDirectory) {
