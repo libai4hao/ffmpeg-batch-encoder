@@ -1,5 +1,20 @@
-﻿# Changelog
+# Changelog
 
+## V3.25.10 — 队列从来没有派发线程（2026-12-05）
+
+报的是「已开始任务，查看进度」，查下去发现根本没开始。
+
+- **现象**：`status` 一直是 `批次 Idle / 完成 0 · 等待 8 · 运行 0`，`jobs/` 下没有 `.progress.jsonl`，
+  也没有 ffmpeg 进程；`F5` 的消息（`开始派发队列。`）倒是正常打出来了。
+- **根因**：`QueueService.Start()` 只做三件事——清 `_paused`、存快照、`_signal.Release()`。
+  真正在 `_signal.Wait` 上等信号、然后挑段派发的是 `StartWorker()` 起的线程，而 `StartWorker()`
+  全仓只有 `SelfTest.cs` 的两处调用，TUI 侧一处都没有。于是信号放出去了，没人接。
+- **为什么自检一直是绿的**：自检自己在断言派发前调了 `StartWorker()`，把接线漏洞绕过去了。
+- **修法**：TUI 改用 `QueueTui.CreateService(store, repoRoot, logDir)`，里面建完服务立刻
+  `StartWorker()`；新增 `QueueService.IsWorkerRunning` 让「有没有人在驱动队列」变成可观测状态；
+  新增核心自检并排构造裸服务与 TUI 服务，断言 `worker=False` / `worker=True`，以后再漏掉就红。
+
+---
 ## V3.25.9 — 逐个按键复核（2026-12-05）
 
 修完 F5 之后把其余键位整体过了一遍，不是只看被报的那个。
@@ -750,6 +765,7 @@ V3.22.0 的读取器是按公开文档里的教科书布局写的，真机一接
 ## V2.0
 
 - 增加基准测试、源媒体保护性检测、压缩率统计和相对目录保留。
+
 
 
 

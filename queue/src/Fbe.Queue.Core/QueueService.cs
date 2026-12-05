@@ -130,6 +130,12 @@ public sealed class QueueService : IDisposable
         _worker ??= Task.Run(WorkerLoopAsync);
     }
 
+    /// <summary>
+    /// 派发线程是否已经起来。前端（TUI）必须在建好服务后调 StartWorker，
+    /// 否则 Start() 只是放行一次信号，没有任何线程在等它——队列永远停在 Idle（V3.25.10 前的真实现象）。
+    /// </summary>
+    public bool IsWorkerRunning => _worker is not null;
+
     // ---------------- 启动对账 ----------------
 
     private void Reconcile()

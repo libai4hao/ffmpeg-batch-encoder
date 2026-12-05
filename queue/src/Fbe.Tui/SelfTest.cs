@@ -64,6 +64,7 @@ public static class SelfTest
             CoreReconcileChecks(state, repoRoot, logs, videoDir);
             CorePathParsingChecks();
             CoreKeyChecks();
+            CoreDispatchWiringCheck(state, repoRoot, logs);
             CoreChunkChecks(state, repoRoot, logs, work, videoDir);
             CoreMirrorRootChecks(state, repoRoot, logs, work);
             CoreModeChecks(state, repoRoot, logs, videoDir, mixedDir);
@@ -141,10 +142,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 43;
+    public const int CoreCheckCount = 44;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 61;
+    public const int EngineCheckCount = 64;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -433,6 +434,24 @@ public static class SelfTest
             && QueueTui.MapLetter('z') == QueueTui.UiCommand.None
             && QueueTui.MapLetter('1') == QueueTui.UiCommand.None,
             "a/m/o/s/p/c/C/r/x/q 全部命中；z 与数字不触发任何动作");
+    }
+
+    /// <summary>
+    /// 派发线程接线：TUI 必须用 QueueTui.CreateService（自带 StartWorker）。
+    /// V3.25.10 之前的 TUI 漏了这一步，F5 有提示但队列永远 Idle；自检因为手动调 StartWorker 没抓到。
+    /// </summary>
+    private static void CoreDispatchWiringCheck(string state, string repoRoot, string logs)
+    {
+        var plainStore = new QueueStore(Path.Combine(state, "wiring-plain"));
+        using var plain = new QueueService(plainStore, repoRoot, logs);
+        var plainHasWorker = plain.IsWorkerRunning;
+
+        var tuiStore = new QueueStore(Path.Combine(state, "wiring-tui"));
+        using var tui = QueueTui.CreateService(tuiStore, repoRoot, logs);
+
+        Add("队列", "TUI 建的服务自带派发线程（漏掉就是永远 Idle）",
+            !plainHasWorker && tui.IsWorkerRunning,
+            $"裸服务 worker={plainHasWorker}，TUI 服务 worker={tui.IsWorkerRunning}");
     }
 
     private static void CoreChunkChecks(string state, string repoRoot, string logs, string work, string videoDir)
@@ -961,6 +980,37 @@ public static class SelfTest
             ? Directory.GetFiles(inputs, "queue-v1.json", SearchOption.AllDirectories).Length
             : 0;
         Add("源文件保护", "队列快照不写入源目录", stateFilesInInputs == 0, $"{stateFilesInInputs} 个快照");
+
+        // E8 TUI 接线端到端：只经 QueueTui.CreateService + Start()，不手动 StartWorker。
+        // 这一段是 V3.25.10 那个「按 F5 有提示但队列永远 Idle」的回归护栏。
+        var tuiVideoDir = Path.Combine(work, "in-tui-video");
+        Directory.CreateDirectory(tuiVideoDir);
+        RunFfmpeg($"-y -hide_banner -loglevel error -f lavfi -i testsrc=duration=2:size=160x120:rate=10 -f lavfi -i sine=frequency=660:duration=2 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest \"{Path.Combine(tuiVideoDir, "w1.mp4")}\"");
+        var tuiOut = Path.Combine(work, "out-tui");
+        Directory.CreateDirectory(tuiOut);
+        var tuiStore = new QueueStore(Path.Combine(state, "tui"));
+        using (var tuiService = QueueTui.CreateService(tuiStore, repoRoot, logs))
+        {
+            tuiService.Add(new[] { tuiVideoDir }, new BatchSettings
+            {
+                OutputMode = "external",
+                OutputRoot = tuiOut,
+                VideoProfile = "live",
+                VideoMinGainPercent = 0
+            });
+            tuiService.Start();     // 等价于按下 F5：只有 CreateService 起的线程在等这个信号
+            WaitForIdle(tuiService, TimeSpan.FromMinutes(3));
+            var seg = tuiService.CurrentBatch?.Segments.FirstOrDefault();
+            Add("引擎 E8", "TUI 服务按 Start 就真的派发（不需要手动 StartWorker）",
+                seg is not null && seg.State == SegmentState.Completed,
+                $"段状态 {seg?.State} / exit={seg?.ExitCode} / worker={tuiService.IsWorkerRunning}");
+            var tuiOutputs = Directory.Exists(tuiOut)
+                ? Directory.GetFiles(tuiOut, "*", SearchOption.AllDirectories)
+                    .Where(f => new FileInfo(f).Length > 0).ToArray()
+                : Array.Empty<string>();
+            Add("引擎 E8", "TUI 服务产出文件落地", tuiOutputs.Length >= 1,
+                tuiOutputs.Length == 0 ? "输出目录为空" : string.Join(", ", tuiOutputs.Select(Path.GetFileName)));
+        }
     }
 
     private static void WaitForIdle(QueueService service, TimeSpan timeout)

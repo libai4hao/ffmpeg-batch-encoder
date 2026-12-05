@@ -122,8 +122,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 
 ```powershell
 .\Test-Docs-Consistency.ps1                                    # 25 项：文档/代码/版本/计数一致性
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest           # 43 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines # 61 项，含三引擎真实端到端
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest           # 44 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines # 64 项，含三引擎真实端到端
 ```
 
 队列自检要写临时目录：`%TEMP%` 不可写时会自动退到程序目录旁的 `.fbe-queue\`（并打印一行提示），所以不用先手动改 `$env:TEMP`。

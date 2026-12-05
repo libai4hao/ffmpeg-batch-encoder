@@ -38,7 +38,7 @@ public static class QueueTui
         }
 
         var store = new QueueStore(stateDir);
-        using var service = new QueueService(store, repoRoot, logDir);
+        using var service = CreateService(store, repoRoot, logDir);
         // 模式/输出根/分块大小只影响之后新建的批次（设置在入队时锁定），改默认值不会动正在跑的批次。
         Program.ApplyOverrides(service, mode, output, chunkSize, outputMode);
 
@@ -557,6 +557,18 @@ public static class QueueTui
         }
 
         return 0;
+    }
+
+    /// <summary>
+    /// TUI 用的队列服务：建好后立刻起派发线程。
+    /// 这一步曾经漏掉——Start() 只释放一次信号量，没有线程在等它，于是队列永远 Idle、
+    /// 按 F5 有提示却什么都不跑（自检因为自己调了 StartWorker，反而一直是绿的）。
+    /// </summary>
+    public static QueueService CreateService(QueueStore store, string repoRoot, string logDir)
+    {
+        var service = new QueueService(store, repoRoot, logDir);
+        service.StartWorker();
+        return service;
     }
 
     /// <summary>F1 帮助面板里的按键表（也是这份 TUI 的按键契约，改键要一起改这里和文档）。</summary>

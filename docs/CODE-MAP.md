@@ -456,11 +456,11 @@ Phase 2 追加的续跑与记账项：
 它是**前端**，只通过三个引擎的队列参数（`-QueueJobId` / `-QueueProgressPath` / `-QueueResultPath` /
 `-CancelFilePath`，V3.25.0 起加 `-InputListPath` / `-MirrorRoot`）驱动引擎，不改引擎的编码行为。
 
-<!-- queue-selftest: core=43 engines=61 -->
+<!-- queue-selftest: core=44 engines=64 -->
 
 | 文件 | 职责 | 改动时的连带面 |
 |---|---|---|
-| `Fbe.Queue.Core/QueueService.cs` | 单类型锁、单 Worker 调度、追加/取消/重试/清理、崩溃对账、保留策略入口 `ApplyRetentionLocked`、模式筛选与未设输出方式的入队提示 | 任何状态机改动都要跑 `fbe-queue selftest`（核心 43 项） |
+| `Fbe.Queue.Core/QueueService.cs` | 单类型锁、单 Worker 调度（`StartWorker()` 起线程、`IsWorkerRunning` 可查；`Start()` 只放信号，前端必须起线程）、追加/取消/重试/清理、崩溃对账、保留策略入口 `ApplyRetentionLocked`、模式筛选与未设输出方式的入队提示 | 任何状态机改动都要跑 `fbe-queue selftest`（核心 44 项） |
 | `Fbe.Queue.Core/Modes.cs` | 模式（预设）：`video` / `video-movie` / `video-mmd` / `image` / `audio` → 引擎 + profile + 收益门槛；`Apply` 只写自己那类字段；`Aliases` 供命令行短名（movie / 电影 / photo / archive），`MenuLine` 供 TUI 选择列表 | 增删模式要同步 `Program.Usage` 的模式表、`queue/README.md` 与 `docs/QUICKSTART.md`；profile 取值必须仍在引擎 `ValidateSet` 里 |
 | `Fbe.Queue.Core/QueueStore.cs` | `queue-v1.json` 原子快照（Replace + `.bak`）、`queue-events.jsonl` 追加与 8 MiB 轮转、`jobs/` 目录 | 改快照结构要兼容旧文件；改后缀要同步 `Retention.JobFileSuffixes` |
 | `Fbe.Queue.Core/Retention.cs` | 保留策略纯函数：`HistoryLimit = 30` 裁剪、jobs 文件删除计划 | 只认四种队列后缀，别扩成"删目录里的东西" |
@@ -470,7 +470,7 @@ Phase 2 追加的续跑与记账项：
 | `Fbe.Queue.Core/Models.cs` | 快照模型（`QueueSnapshot` / `Batch` / `Segment` / `BatchSettings`）、拒绝原因枚举 | 加字段走 `DefaultIgnoreCondition`，旧快照缺字段要有缺省 |
 | `Fbe.Queue.Core/JobObject.cs` | 进程 Job Object 绑定，父进程消失时带走子进程树 | 改这里会影响"取消后无残留"的断言 |
 | `Fbe.Tui/Program.cs` | 命令行入口（`tui` / `add` / `status` / `selftest` / `help`，第一个位置参数是模式时等价 `add`）、`Parse` 解析（`--mode` / `--out` / `--here`）、`ApplyOverrides` 写默认设置、`OutputModeText` 统一文案、单实例 Mutex + 命名管道 | `add` 的"抢不到实例就退出 2"是单写入者约定，别绕过；新增选项要同步 `Program.Usage` 与 `queue/README.md` 选项表 |
-| `Fbe.Tui/QueueTui.cs` | Terminal.Gui 界面、功能键（键位表 `MapFunctionKey` / `MapLetter` 驱动，F1 帮助、F6 模式面板、F10 输出方式面板；输入行开着时功能键仍生效，面板开着时字母不穿透）、首次启动「模式 → 输出方式」两问向导、定时刷新（从 `SegmentsSnapshot()` 取数） | 不要在定时器里直接枚举 `CurrentBatch.Segments`；开始派发前必须过 `NeedsOutputRoot()` 守卫 |
+| `Fbe.Tui/QueueTui.cs` | Terminal.Gui 界面、功能键（键位表 `MapFunctionKey` / `MapLetter` 驱动，F1 帮助、F6 模式面板、F10 输出方式面板；输入行开着时功能键仍生效，面板开着时字母不穿透）、首次启动「模式 → 输出方式」两问向导、定时刷新（从 `SegmentsSnapshot()` 取数） | 服务一律经 `QueueTui.CreateService` 创建（内部 `StartWorker()`，漏了队列就永远 Idle）；不要在定时器里直接枚举 `CurrentBatch.Segments`；开始派发前必须过 `NeedsOutputRoot()` 守卫 |
 | `Fbe.Tui/SelfTest.cs` | 核心 + 真实引擎自检；项数的单一事实源 `CoreCheckCount` / `EngineCheckCount` | 加断言必须同步这两个常量、`queue/README.md` 与本文的 `queue-selftest` 标记 |
 
 不变量（改动前先读）：单写入者（TUI 持 Mutex，`add` 只通过管道投递）；快照原子替换，绝不写源目录；
