@@ -25,8 +25,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe                                         # 启动 TUI
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 48 项
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 68 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 49 项
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 69 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -105,6 +105,12 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
   段保持 Pending，并把不可写路径与改法打出来（换 `--out <可写目录>`）。
   引擎没写 `result.json` 时，段的说明带引擎自己喊的最后一句（去 ANSI、跳过 `[queue]` 行、截 300 字）。
 
+- **R7 装在哪**（V3.25.12）：把构建产物装到**仓库外**（本机用 `D:\Tools\fbe\`，旁边放 `fbe-repo.txt`
+  写仓库绝对路径，`ResolveRepoRoot` 会读；`--repo` 仍然优先）。原因：这台机器上，跑在仓库目录里的 exe
+  只能写仓库内，媒体目录一律 `UnauthorizedAccessException`；同一份 exe 放到仓库外就正常。
+  拿不准就先跑 `fbe-queue probe <目录...>`——它和门禁用的是同一套探针，会逐个目录告诉你可写/不可写和系统原文。
+  改了输出方式之后，**还没开跑**的批次会跟着改（`UpdateDefaults` 同步到全 Pending 的当前批次）；已经跑过的批次不动。
+
 ## 5. 实现要点
 
 - **快照原子写**：`queue-v1.json.tmp` → `File.Replace`（旧文件留成 `.bak`）；坏快照改名留证后回退 `.bak`。
@@ -159,9 +165,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=48 engines=68 -->
+<!-- queue-selftest: core=49 engines=69 -->
 
-`fbe-queue selftest`（48 项核心）与 `fbe-queue selftest --engines`（共 68 项）覆盖：
+`fbe-queue selftest`（49 项核心）与 `fbe-queue selftest --engines`（共 69 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未设输出根时入队提示、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

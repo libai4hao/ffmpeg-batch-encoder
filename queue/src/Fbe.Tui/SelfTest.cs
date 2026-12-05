@@ -143,10 +143,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 48;
+    public const int CoreCheckCount = 49;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 68;
+    public const int EngineCheckCount = 69;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -507,6 +507,31 @@ public static class SelfTest
         Add("门禁", "输出目录不可写时 Start 拒绝派发并给出改法",
             stillPending && gateSaid,
             $"段数={gateService.CurrentBatch?.Segments.Count ?? -1} 状态={string.Join(",", gateService.CurrentBatch?.Segments.Select(s => s.State) ?? Array.Empty<SegmentState>())} 批次={gateService.CurrentBatch?.State} / 提示含改法={gateSaid}");
+
+        // 加了文件再换输出方式：批次必须跟着改，否则 F5 永远按入队时的旧设置派发，
+        // 用户看到的就是"每种输出方式都不可写"。
+        var propIn = Path.Combine(state, "prop-in");
+        Directory.CreateDirectory(propIn);
+        var propFile = Path.Combine(propIn, "p.mp4");
+        File.WriteAllBytes(propFile, Encoding.UTF8.GetBytes("fbe-selftest prop"));
+        var propStore = new QueueStore(Path.Combine(state, "prop"));
+        using var propService = QueueTui.CreateService(propStore, repoRoot, logs);
+        propService.Add(new[] { propFile }, new BatchSettings
+        {
+            OutputMode = "source",
+            VideoProfile = "live",
+            VideoMinGainPercent = 0
+        });
+        var propOut = Path.Combine(state, "prop-out");
+        Directory.CreateDirectory(propOut);
+        Program.ApplyOverrides(propService, null, propOut, null, null);
+        var propBatch = propService.CurrentBatch;
+        var propOk = propBatch is not null
+                     && string.Equals(propBatch.Settings.OutputMode, "external", StringComparison.OrdinalIgnoreCase)
+                     && string.Equals(propBatch.Settings.OutputRoot, Path.GetFullPath(propOut), StringComparison.OrdinalIgnoreCase);
+        Add("门禁", "加了文件再改输出方式，未开跑的批次跟着改",
+            propOk,
+            $"批次 OutputMode={propBatch?.Settings.OutputMode} / root={propBatch?.Settings.OutputRoot}");
     }
 
     private static void CoreChunkChecks(string state, string repoRoot, string logs, string work, string videoDir)

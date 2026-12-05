@@ -67,6 +67,9 @@ public static class Program
                 case "status":
                     return StatusCommand(stateDir);
 
+                case "probe":
+                    return ProbeCommand(parsed.Paths);
+
                 case "selftest":
                     return SelfTest.Run(stateDir, repoRoot, logDir, parsed.Flags.Contains("--engines"),
                         parsed.Flags.Contains("--keep"), parsed.WorkDir);
@@ -307,6 +310,7 @@ public static class Program
               fbe-queue <模式> <路径...>          等价于 add，并把模式一起定下（见下）
               fbe-queue add <路径...>             入队，沿用上次的模式与输出方式
               fbe-queue status                    队列摘要（含模式与输出方式）
+              fbe-queue probe <目录...>           只测这些目录能不能写（门禁用的同一套探针）
               fbe-queue selftest [--engines]      验收自检（--engines 用真实引擎跑端到端）
 
             模式（Id 与短名都能敲；TUI 里 F6 是列表选择，不再是盲循环）：
@@ -348,6 +352,16 @@ public static class Program
         {
             if (File.Exists(Path.Combine(dir.FullName, "Compress-Video.ps1"))) return dir.FullName;
             dir = dir.Parent;
+        }
+
+        // 装到仓库外时（把构建产物拷到 D:\Tools\fbe 之类），旁边放一个 fbe-repo.txt 指回仓库就行。
+        // 为什么要支持这种装法：有些执行环境会给"跑在仓库目录里的程序"套写入限制，
+        // 只有仓库内可写、媒体目录全被拒——同一份 exe 挪到仓库外就正常（V3.25.12）。
+        var pointer = Path.Combine(AppContext.BaseDirectory, "fbe-repo.txt");
+        if (File.Exists(pointer))
+        {
+            var target = File.ReadAllLines(pointer).Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0);
+            if (!string.IsNullOrWhiteSpace(target) && File.Exists(Path.Combine(target, "Compress-Video.ps1"))) return target;
         }
 
         var cwd = Directory.GetCurrentDirectory();
@@ -493,6 +507,38 @@ public static class Program
             // "没有可用的运行实例"处理：调用方会去抢实例锁，不会造成双写入者。
             return false;
         }
+    }
+
+    /// <summary>
+    /// 只跑门禁用的那套探针：在当前进程里试建一个子目录再删掉。
+    /// 为什么要有这个：同一个路径，从 A 进程能写、从 B 进程被拒是常有的事
+    /// （安全软件的应用控制、按进程树下发的限制），所以"能不能写"必须由跑队列的那个进程自己回答。
+    /// </summary>
+    private static int ProbeCommand(List<string> dirs)
+    {
+        if (dirs.Count == 0)
+        {
+            Console.Error.WriteLine("用法：fbe-queue probe <目录...>");
+            return 2;
+        }
+
+        var bad = 0;
+        foreach (var raw in dirs)
+        {
+            var dir = Path.GetFullPath(raw);
+            if (QueueService.TryProbeDirectory(dir, out var error))
+            {
+                Console.WriteLine($"[可写] {dir}");
+            }
+            else
+            {
+                bad++;
+                Console.WriteLine($"[不可写] {dir}  — {error}");
+            }
+        }
+
+        Console.WriteLine(bad == 0 ? "全部可写。" : $"{bad} 个目录不可写。");
+        return bad == 0 ? 0 : 1;
     }
 
     private static int StatusCommand(string stateDir)

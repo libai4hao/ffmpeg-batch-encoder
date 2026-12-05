@@ -39,6 +39,10 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 （源文件旁就是源目录）能不能建子目录——不能就不派发，直接把路径和改法打出来（换 `--out <可写目录>`）；
 这样不会出现"8 个段各失败一次、界面上只写 result.json 缺失"的情况。
 
+装在哪也有讲究：把 `fbe-queue.exe` 放在**仓库外**（本机是 `D:\Tools\fbe\`，靠旁边的 `fbe-repo.txt` 指回仓库）。
+放在仓库目录里运行时，本机会拦掉对媒体目录的写入，`F5` 会直接报"输出目录不可写"。
+想先确认某个目录到底能不能写，跑 `fbe-queue probe "<目录>"` 就行。
+
 `--state-dir` / `--log-dir` 默认在 `%LOCALAPPDATA%\FFmpegBatchEncoder\` 下。若该位置不可写（受管环境常见），程序会自动依次退到 `%APPDATA%`、用户目录、`%TEMP%`，最后退到**程序目录旁的 `.fbe-queue\`**，并把实际使用的路径打在启动信息里；也可以用 `--state-dir` / `--log-dir` 自己指定。注意状态目录决定「看到的是哪个队列」，换目录等于换一个队列。
 
 | 功能键            | 字母        | 作用                                       |
@@ -126,8 +130,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 
 ```powershell
 .\Test-Docs-Consistency.ps1                                    # 25 项：文档/代码/版本/计数一致性
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest           # 48 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines # 68 项，含三引擎真实端到端
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest           # 49 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines # 69 项，含三引擎真实端到端
 ```
 
 队列自检要写临时目录：`%TEMP%` 不可写时会自动退到程序目录旁的 `.fbe-queue\`（并打印一行提示），所以不用先手动改 `$env:TEMP`。

@@ -126,6 +126,32 @@ public sealed class QueueService : IDisposable
         lock (_gate)
         {
             mutate(_snapshot.Defaults);
+
+            // 还没开跑的批次跟着走。批次设置是入队那一刻克隆的，如果只改 Defaults，
+            // 用户先加文件、再用 F10 换输出方式，换的是"下次"，F5 仍然按旧设置派发——
+            // 于是每个输出方式都"不可写"（V3.25.12）。
+            var batch = _snapshot.CurrentBatch;
+            if (batch is not null && batch.Segments.All(s => s.State == SegmentState.Pending))
+            {
+                var settings = batch.Settings;
+                settings.ChunkSize = _snapshot.Defaults.ChunkSize;
+                settings.OutputMode = _snapshot.Defaults.OutputMode;
+                settings.OutputRoot = _snapshot.Defaults.OutputRoot;
+                settings.VideoProfile = _snapshot.Defaults.VideoProfile;
+                settings.VideoMinGainPercent = _snapshot.Defaults.VideoMinGainPercent;
+                settings.ImageProfile = _snapshot.Defaults.ImageProfile;
+                settings.ImageTargetFormat = _snapshot.Defaults.ImageTargetFormat;
+                settings.ImageQuality = _snapshot.Defaults.ImageQuality;
+                settings.VipsPath = _snapshot.Defaults.VipsPath;
+                settings.AudioPreset = _snapshot.Defaults.AudioPreset;
+                settings.AudioMinGainPercent = _snapshot.Defaults.AudioMinGainPercent;
+                settings.Mode = _snapshot.Defaults.Mode;
+                if (string.Equals(settings.OutputMode, "external", StringComparison.OrdinalIgnoreCase))
+                {
+                    var inputs = batch.Segments.SelectMany(s => s.Inputs).ToList();
+                    settings.MirrorRoot = inputs.Count > 0 ? MediaKinds.CommonAncestor(inputs) : "";
+                }
+            }
             _store.Save(_snapshot);
         }
         Changed?.Invoke();
@@ -540,7 +566,7 @@ public sealed class QueueService : IDisposable
 
     public void Start()
     {
-        var unwritable = Array.Empty<string>();
+        var unwritable = Array.Empty<(string Dir, string Error)>();
         lock (_gate)
         {
             var batch = _snapshot.CurrentBatch;
@@ -549,13 +575,24 @@ public sealed class QueueService : IDisposable
                 unwritable = UnwritableTargetDirsLocked(batch).ToArray();
                 if (unwritable.Length > 0)
                 {
-                    // 门禁：源目录不可写时，别把整批丢给引擎。
+                    // 门禁：目标目录不可写时，别把整批丢给引擎。
                     // 以前是 8 个段各起一个 pwsh、各报一次 Access denied，全都埋在 queue-*.log 里，
-                    // 界面上只剩一句"result.json 缺失"（V3.25.11）。
+                    // 界面上只剩一句"result.json 缺失"（V3.25.11 / V3.25.12）。
                     var hint = string.Equals(batch.Settings.OutputMode, "external", StringComparison.OrdinalIgnoreCase)
-                        ? "换一个可写目录（--out <目录>）再试。"
-                        : $"源文件旁模式要求源目录可写；改选输出到可写目录（--out <目录>）再试。";
-                    Raise($"输出目录不可写，未开始：{string.Join("；", unwritable)}。{hint}");
+                        ? "换一个可写目录（F10 或 --out <目录>）再试。"
+                        : "源文件旁模式要求源目录可写；F10 改选指定目录（--out <目录>）再试。";
+                    var lines = unwritable.Select(u => u.Error.Length > 0 ? $"{u.Dir}（{u.Error}）" : u.Dir);
+                    var processBlocked = unwritable.Any(u => u.Error.Contains("UnauthorizedAccessException", StringComparison.Ordinal));
+                    Raise($"输出目录不可写，未开始：{string.Join("；", lines)}。{hint}"
+                          + (processBlocked
+                              ? "\n提示：如果同一个目录换个程序（资源管理器、PowerShell）就能建目录，说明是本机按进程拦截写入，不是文件权限；把程序换到别的目录运行，或把它加进安全软件的信任列表再试。"
+                              : ""));
+                    _store.AppendEvent("preflight-failed", new
+                    {
+                        outputMode = batch.Settings.OutputMode,
+                        outputRoot = batch.Settings.OutputRoot,
+                        targets = unwritable.Select(u => new { dir = u.Dir, error = u.Error }).ToArray()
+                    });
                     Changed?.Invoke();
                 }
             }
@@ -576,8 +613,9 @@ public sealed class QueueService : IDisposable
 
     /// <summary>
     /// 派发前要落地的目录：外部输出为输出根；源文件旁为每个待处理段的源目录。
+    /// 返回不可写的那些，附上系统给的原因（别只留一句"不可写"）。
     /// </summary>
-    private List<string> UnwritableTargetDirsLocked(Batch batch)
+    private List<(string Dir, string Error)> UnwritableTargetDirsLocked(Batch batch)
     {
         var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (string.Equals(batch.Settings.OutputMode, "external", StringComparison.OrdinalIgnoreCase))
@@ -596,15 +634,24 @@ public sealed class QueueService : IDisposable
                 }
             }
         }
-        return dirs.Where(d => !CanWriteDirectory(d)).ToList();
+
+        var bad = new List<(string, string)>();
+        foreach (var dir in dirs)
+        {
+            if (!TryProbeDirectory(dir, out var error)) bad.Add((dir, error));
+        }
+        return bad;
     }
+
+    public static bool CanWriteDirectory(string dir) => TryProbeDirectory(dir, out _);
 
     /// <summary>
     /// 在目录里建一个探针子目录再删掉——和引擎的 `_logs` 是同一类操作，
     /// 比"写个文件"更接近真实失败点；也顺手覆盖了同名文件被占用的情形。
     /// </summary>
-    public static bool CanWriteDirectory(string dir)
+    public static bool TryProbeDirectory(string dir, out string error)
     {
+        error = "";
         var probe = Path.Combine(dir, ".fbe-write-probe-" + Guid.NewGuid().ToString("N").Substring(0, 8));
         try
         {
@@ -612,8 +659,9 @@ public sealed class QueueService : IDisposable
             Directory.CreateDirectory(probe);
             return true;
         }
-        catch
+        catch (Exception ex)
         {
+            error = ex.GetType().Name + ": " + ex.Message;
             return false;
         }
         finally
