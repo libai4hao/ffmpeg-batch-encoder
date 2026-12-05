@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.24.0（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.25.13（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -25,8 +25,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe                                         # 启动 TUI
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 49 项
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 69 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 58 项
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 78 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -77,7 +77,7 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 | `F10` | `o` | 选输出方式（源文件旁 / 指定目录…；选目录后进入路径输入行，输错 Esc 取消） |
 | `F5` | `s` | 开始派发本批（输入行开着也有效：先提交框里的路径再开始；空队列/已跑完会给提示；目标目录不可写会拒绝并给出改法） |
 | `F7` | `p` | 暂停 / 继续（只停止派发下一段，当前 FFmpeg 不受影响） |
-| `F8` | `c` | 取消当前段（写取消文件；引擎在阶段边界退出 90，超时 30s 终止进程树） |
+| `F8` | `c` | 取消当前段：按一次=文件边界停（写取消文件，引擎做完当前文件退出 90）；3 秒内再按=立即强杀（当前文件不完成，见下方「三种取消」） |
 | `F9` | `C` | 取消整批（当前段取消 + 其余 Pending 标记取消，批次结束释放类型锁）；要按两次，3 秒内有效 |
 | `F3` | `r` | 重试失败/中断/取消的段（新 attempt，不复用旧 partial） |
 | `F4` | `x` | 清理完成项（只影响队列展示，不删媒体、sidecar 或报告） |
@@ -122,8 +122,24 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 - **引擎调用**：`pwsh -NoProfile -NonInteractive -File <引擎> … -ExitWithCode -QueueJobId … -QueueProgressPath …
   -QueueResultPath … -CancelFilePath …`；参数用 `ArgumentList` 传递，不拼 shell。
 - **进程树**：Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），取消超时或应用退出不留孤儿 ffmpeg。
+  绑定失败（嵌套作业、受限环境）会记一条降级警告，并把 `JobAssigned=false` 留在 `RunningJob` 上——
+  取消回退靠这个状态选路，不靠 `TerminateJobObject` 的返回值（作业为空时它同样返回 TRUE）。
 - **进度**：增量 tail progress JSONL，只更新内存，不每次重写快照。
 - **崩溃对账**：启动时 `Running` 段一律标 `Interrupted`（绝不静默标 Completed），`Pending` 保留。
+
+### 三种取消，边界要分清
+
+| 动作 | 入口 | 当前文件 | 临时产物 | 用户可见结果 |
+|---|---|---|---|---|
+| 取消当前文件 | `F8` 按一次 | 做完才停（引擎在文件边界检查取消文件，exit 90） | 引擎自己清理 | 段 `Cancelled`，产物正常落地 |
+| 立即终止 | `F8` 3 秒内再按一次 | 立刻中断，**不会完成** | 队列按引擎登记清单删 `*.partial*` | 段 `Cancelled`，日志记 `kill=job/tree` |
+| 取消超时强杀 | 自动（宽限 30s） | 引擎不配合时强杀 | 同上 | 段 `Cancelled`；杀不掉则 `Interrupted` |
+
+强杀后还有 **15 秒收敛窗口**（`KillSettleSeconds`）：进程仍不退出就放弃等待，标 `Interrupted` 并把原因写进段消息。
+没有这条上限时，不可终止状态会让派发循环永远空转，`finally` 里的兜底永远执行不到。
+
+强杀清理只删**引擎登记过的路径**（`jobs/<jobId>.temps.txt`，一行一个），并且再校验文件名含 `.partial`。
+不按 `*.partial.*` 通配扫描——`xxx.partial.mp4` 在本引擎里是合法源文件，通配会误删用户文件。
 
 ## 6. MVP 范围与已知限制
 
@@ -165,14 +181,16 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=49 engines=69 -->
+<!-- queue-selftest: core=58 engines=78 -->
 
-`fbe-queue selftest`（49 项核心）与 `fbe-queue selftest --engines`（共 69 项）覆盖：
+`fbe-queue selftest`（58 项核心）与 `fbe-queue selftest --engines`（共 78 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未设输出根时入队提示、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、
 分块派发（默认 `ChunkSize=1`、单文件分组仍走 `-InputPath`、多文件分组改用
 `-InputListPath` 且列表落在 jobs 目录/无 BOM）、音频/视频/图片真实引擎端到端、运行中追加、
 运行中拒绝其它类型、取消当前段（exit 90 / Cancelled）、取消后无 partial 残留、
+取消回退（作业对象绑定失败仍能强杀、绑定成功但 Terminate 失败时回退进程树、强杀只执行一次、未注册组不谎报成功、
+强杀清理只删登记的 `*.partial*` 而不碰真实产物与未登记文件）、
 `ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定整批只等一次、保留策略（裁到 30 个批次 / 只删已知后缀的陈旧 jobs 文件 / 启动收敛 / `history-pruned` 留痕）、全程源文件 SHA-256 不变、
 队列快照不写入源目录。

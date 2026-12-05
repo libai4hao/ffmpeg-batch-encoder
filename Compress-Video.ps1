@@ -134,7 +134,8 @@ param(
     [switch]$VerifyExistingDecode,
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1,
     [ValidateRange(0,86400)][int]$StallTimeoutSeconds = 600,
-    [ValidateRange(0,86400)][int]$VerifyTimeoutSeconds = 0,
+    # -1 = 自动（按时长推导，见 Resolve-StageTimeout）；0 = 不限时；>0 = 固定秒数。
+    [ValidateRange(-1,86400)][int]$VerifyTimeoutSeconds = -1,
     [ValidateRange(0,86400)][int]$ProbeTimeoutSeconds = 120,
     # Console emphasis only: key decisions (encoder routing, estimate, gain gate, skips, totals) are
     # marked with ◆ and colored on an interactive terminal. Redirected output and -NoColor always get
@@ -1346,6 +1347,40 @@ function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$L
 }
 
 
+function Register-QueueTemp {
+    # 登记本次运行创建的临时产物（队列强杀后只删这里登记过的路径）。
+    # 不按 *.partial.* 通配清理：xxx.partial.mp4 在本引擎里是合法源文件，通配会误删用户文件。
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    if (-not ($script:QueueActive -and $QueueResultPath -and $QueueJobId)) { return }
+    try {
+        $dir = Split-Path -Parent $QueueResultPath
+        if ([string]::IsNullOrWhiteSpace($dir)) { return }
+        $registry = Join-Path $dir ("{0}.temps.txt" -f $QueueJobId)
+        [IO.File]::AppendAllText($registry, $Path + "`n", [Text.UTF8Encoding]::new($false))
+    } catch {
+        # 登记失败只影响"强杀后能不能清理"，不能影响编码本身
+    }
+}
+
+
+function Resolve-StageTimeout {
+    # 把"配置值"翻译成"本次实际用的秒数"。
+    #   -1 = 自动：按媒体时长推导（长视频给长上限，短视频给最小兜底），0 = 明确不限时，>0 = 固定值。
+    # 固定短超时会误杀长视频的全解码验证，固定长超时又让短视频卡死后白等——所以默认走自动。
+    param(
+        [int]$Configured,
+        [double]$DurationSeconds,
+        [double]$Factor = 1.5,
+        [int]$Minimum = 120
+    )
+    if ($Configured -gt 0) { return $Configured }
+    if ($Configured -eq 0) { return 0 }
+    if ($DurationSeconds -le 0) { return $Minimum }
+    return [int][math]::Ceiling([math]::Max($Minimum, $DurationSeconds * $Factor))
+}
+
+
 function Get-Probe([string]$Path) {
     # The timeout is what keeps a stuck source (bad disk, sleeping USB drive, dropped network
     # share) from hanging the whole batch during the very first step of the pipeline. On timeout
@@ -2479,12 +2514,15 @@ function Test-OutputMatchesPlan {
 
 
         if (-not $NoDecodeVerify) {
-            Write-Log "执行完整视频/音频解码回归检查：$base" "INFO" "decode-verify-start" @{ source=$File.FullName; temp=$temp; verifyTimeoutSeconds=$VerifyTimeoutSeconds }
+            # 全解码验证的合理上限随媒体时长走：1.5 倍实时足够宽松（解码通常快于实时），
+            # 但坏盘/断开的网络共享不会因为"视频很长"就该等一小时。
+            $verifyLimit = Resolve-StageTimeout -Configured $VerifyTimeoutSeconds -DurationSeconds ([double]$Duration) -Factor 1.5 -Minimum 120
+            Write-Log "执行完整视频/音频解码回归检查：$base" "INFO" "decode-verify-start" @{ source=$File.FullName; temp=$temp; verifyTimeoutSeconds=$verifyLimit; configured=$VerifyTimeoutSeconds }
             if (-not $NoProgress) { Write-Progress -Id 2 -ParentId 1 -Activity "完整解码验证" -Status "正在完整读取视频和音频流；大文件可能需要较长时间" -PercentComplete 0 }
-            $decodeCheck = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$temp,"-map","0:v:0","-map","0:a?","-f","null","NUL") $script:LogFile -TimeoutSeconds $VerifyTimeoutSeconds
+            $decodeCheck = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$temp,"-map","0:v:0","-map","0:a?","-f","null","NUL") $script:LogFile -TimeoutSeconds $verifyLimit
             if ($decodeCheck.TimedOut) {
-                Write-Log "完整解码检查超时（$VerifyTimeoutSeconds 秒），输出未提交：$($File.FullName)" "ERROR" "decode-verify-timeout" @{ source=$File.FullName; temp=$temp; verifyTimeoutSeconds=$VerifyTimeoutSeconds }
-                throw "完整解码检查超时（-VerifyTimeoutSeconds $VerifyTimeoutSeconds 秒）：疑似坏盘、网盘断连或解码器卡死，输出未提交"
+                Write-Log "完整解码检查超时（$verifyLimit 秒），输出未提交：$($File.FullName)" "ERROR" "decode-verify-timeout" @{ source=$File.FullName; temp=$temp; verifyTimeoutSeconds=$verifyLimit; configured=$VerifyTimeoutSeconds }
+                throw "完整解码检查超时（$verifyLimit 秒）：疑似坏盘、网盘断连或解码器卡死，输出未提交；-VerifyTimeoutSeconds 0 可关闭、-1 为按时长自动"
             }
             if ($decodeCheck.ExitCode -ne 0) { throw "完整解码检查失败，退出码：$($decodeCheck.ExitCode)" }
             Write-Log "完整视频/音频解码回归检查通过：$base" "INFO" "decode-verify-success" @{ source=$File.FullName }
@@ -2662,12 +2700,13 @@ function Test-ExistingOutput {
                     $existingDecodePassed = $true
                     $existingDecodeTimeout = $false
                     if ($VerifyExistingDecode) {
-                        Write-Log "对已存在的匹配输出执行完整解码验证：$dest" "INFO" "existing-decode-verify-start" @{ source=$File.FullName; output=$dest; verifyTimeoutSeconds=$VerifyTimeoutSeconds }
-                        $existingDecode = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$dest,"-map","0:v:0","-map","0:a?","-f","null","NUL") $script:LogFile -TimeoutSeconds $VerifyTimeoutSeconds
+                        $existingVerifyLimit = Resolve-StageTimeout -Configured $VerifyTimeoutSeconds -DurationSeconds ([double]$duration) -Factor 1.5 -Minimum 120
+                        Write-Log "对已存在的匹配输出执行完整解码验证：$dest" "INFO" "existing-decode-verify-start" @{ source=$File.FullName; output=$dest; verifyTimeoutSeconds=$existingVerifyLimit; configured=$VerifyTimeoutSeconds }
+                        $existingDecode = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$dest,"-map","0:v:0","-map","0:a?","-f","null","NUL") $script:LogFile -TimeoutSeconds $existingVerifyLimit
                         if ($existingDecode.TimedOut) {
                             $existingDecodePassed = $false
                             $existingDecodeTimeout = $true
-                            Write-Log "已有输出的完整解码验证超时（$VerifyTimeoutSeconds 秒），疑似坏盘/网盘断连：$dest" "ERROR" "existing-decode-verify-timeout" @{ source=$File.FullName; output=$dest; verifyTimeoutSeconds=$VerifyTimeoutSeconds }
+                            Write-Log "已有输出的完整解码验证超时（$existingVerifyLimit 秒），疑似坏盘/网盘断连：$dest" "ERROR" "existing-decode-verify-timeout" @{ source=$File.FullName; output=$dest; verifyTimeoutSeconds=$existingVerifyLimit; configured=$VerifyTimeoutSeconds }
                         } elseif ($existingDecode.ExitCode -ne 0) {
                             $existingDecodePassed = $false
                         }
@@ -2848,6 +2887,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         if (-not $Plan) { [void][IO.Directory]::CreateDirectory($destDir) }
         $dest = $target.Dest
         $temp = $target.Temp
+        # 登记临时产物：被队列强杀时本脚本的 finally 不会执行，只有登记过的路径能被队列安全清掉。
+        # 只登记 *.partial* 命名的路径，队列侧还会再校验一次文件名，绝不按通配扫描删文件。
+        Register-QueueTemp -Path $temp
         $fileLogName = ("{0:D5}_{1}.ffmpeg.log" -f $Index, ($base -replace '[^\w\.-]','_'))
         $fileLogPath = Join-Path $script:FfmpegLogDir $fileLogName
         $manifestPath = $target.Manifest
@@ -3566,6 +3608,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             decodeVerifySkipped = [bool]$NoDecodeVerify
         }
         $manifestTemp = $manifestPath + ".partial"
+        Register-QueueTemp -Path $manifestTemp
         $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestTemp -Encoding UTF8
         Move-Item -LiteralPath $manifestTemp -Destination $manifestPath -Force
         $outputVideoBitrate = Convert-ToInvariantDouble (Get-ObjectField $outVideo[0] "bit_rate")
@@ -3723,7 +3766,7 @@ Write-Log "保护策略：$guardText" "INFO" "batch-start-guard" @{ minGainPerce
 if ($Plan -and $script:SourceOutputMode) {
     Write-Log "计划模式不写入源目录：计划报表与日志位于 $logDir" "INFO" "plan-log-location" @{ logDir=$logDir; inputRoot=$script:InputRoot } -Key -Tone note
 }
-Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | OutputMode=$OutputMode | Profile=$Profile | Encoder=$Encoder | 速率控制=$(if ($Encoder -eq "auto") { "AUTO(8-bit SDR AMF / 10-bit x265)" } elseif ($Encoder -eq "amf-hevc") { "AMF $AmfRateControl" } else { "x265 CRF" }) | AMF速率控制=$(if ($Encoder -ne "x265") { "$AmfRateControl quality=$AmfQuality qp=$AmfQpI/$AmfQpP vbaq=$([int][bool]$AmfVbaq) pa=$([int][bool]$AmfPreAnalysis)" } else { "不适用" }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { [string]$DecoderThreads } else { "默认(全部核)" }) 滤镜线程=$(if ($FilterThreads -gt 0) { [string]$FilterThreads } else { "默认(全部核)" }) | 隔行=$InterlacePolicy | 预估采样=${EstimateSampleSeconds}s | 温控=$(if ($ThermalMaxC -gt 0) { "阈值 $ThermalMaxC℃ / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃（$(if ($ThermalRequireSensor) { "无传感器即停" } else { "无传感器则仅告警" })）" } else { "关闭" }) | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 收益门槛=$(if ($MinGainPercent -gt 0) { "$MinGainPercent%" } else { "关闭" }) | 预估收益不足时跳过=$([bool]$SkipIfEstimatedGainBelowThreshold) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "DEBUG" "batch-start-params" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; resumeFingerprint=$ResumeFingerprint; interlaceProbeSeconds=$InterlaceProbeSeconds; hardwareDecode=$HardwareDecode; hardwareScale=[bool]$HardwareScale }
+Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | OutputMode=$OutputMode | Profile=$Profile | Encoder=$Encoder | 速率控制=$(if ($Encoder -eq "auto") { "AUTO(8-bit SDR AMF / 10-bit x265)" } elseif ($Encoder -eq "amf-hevc") { "AMF $AmfRateControl" } else { "x265 CRF" }) | AMF速率控制=$(if ($Encoder -ne "x265") { "$AmfRateControl quality=$AmfQuality qp=$AmfQpI/$AmfQpP vbaq=$([int][bool]$AmfVbaq) pa=$([int][bool]$AmfPreAnalysis)" } else { "不适用" }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { [string]$DecoderThreads } else { "默认(全部核)" }) 滤镜线程=$(if ($FilterThreads -gt 0) { [string]$FilterThreads } else { "默认(全部核)" }) | 隔行=$InterlacePolicy | 预估采样=${EstimateSampleSeconds}s | 温控=$(if ($ThermalMaxC -gt 0) { "阈值 $ThermalMaxC℃ / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃（$(if ($ThermalRequireSensor) { "无传感器即停" } else { "无传感器则仅告警" })）" } else { "关闭" }) | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 收益门槛=$(if ($MinGainPercent -gt 0) { "$MinGainPercent%" } else { "关闭" }) | 预估收益不足时跳过=$([bool]$SkipIfEstimatedGainBelowThreshold) | 解码验证超时=$(if ($VerifyTimeoutSeconds -eq -1) { "自动(按时长)" } elseif ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "DEBUG" "batch-start-params" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; resumeFingerprint=$ResumeFingerprint; interlaceProbeSeconds=$InterlaceProbeSeconds; hardwareDecode=$HardwareDecode; hardwareScale=[bool]$HardwareScale }
 $scanTimer = [Diagnostics.Stopwatch]::StartNew()
 if ($script:ListMode) {
     $files = @($script:ListFiles | ForEach-Object { $_ })

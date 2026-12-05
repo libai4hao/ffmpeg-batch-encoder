@@ -36,7 +36,13 @@ param(
     [string]$QueueJobId = "",
     [string]$QueueProgressPath = "",   # JSONL 只追加：stage/percent/fps/speed/etaSeconds/encoder/sourceBytes/outputBytes/timestampUtc
     [string]$QueueResultPath = "",    # 任务结束原子写一个 JSON
-    [string]$CancelFilePath = ""      # 文件存在 = 协作取消（退出码 90）
+    [string]$CancelFilePath = "",      # 文件存在 = 协作取消（退出码 90）
+    # ---- 外部进程超时（V3.25.13）----
+    # 以前探测、编码、framemd5、全解码四处都是裸 WaitForExit()：坏盘或断开的网络共享能让整批永久停住。
+    # -1 = 自动（按媒体时长推导，见 Resolve-StageTimeout），0 = 不限时，>0 = 固定秒数。
+    [ValidateRange(-1,86400)][int]$VerifyTimeoutSeconds = -1,
+    [ValidateRange(-1,86400)][int]$EncodeTimeoutSeconds = -1,
+    [ValidateRange(0,86400)][int]$ProbeTimeoutSeconds = 120
 )
 
 Set-StrictMode -Version Latest
@@ -164,18 +170,16 @@ function Get-AudioCandidates {
 # ---- 探测（技术方案 §5.1：attached_pic 不计为视频流）----
 function Get-AudioProbe {
     param([string]$Path)
-    $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $script:FFprobe
-    foreach ($a in @('-v','error','-print_format','json','-show_streams','-show_format',$Path)) { $psi.ArgumentList.Add($a) }
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.UseShellExecute = $false
-    $p = [System.Diagnostics.Process]::Start($psi)
-    $json = $p.StandardOutput.ReadToEnd()
-    $err = $p.StandardError.ReadToEnd()
-    $p.WaitForExit()
-    if ($p.ExitCode -ne 0 -or -not $json.Trim()) {
-        return @{ Ok = $false; Reason = "无法探测（ffprobe 退出码 $($p.ExitCode)）$(if ($err) { '：' + ($err -split "`n")[0] } else { '' })" }
+    $probeLimit = $ProbeTimeoutSeconds
+    $result = Invoke-AudioNative -FilePath $script:FFprobe -TimeoutSeconds $probeLimit -Stage 'probe' -Arguments @(
+        '-v','error','-print_format','json','-show_streams','-show_format',$Path)
+    if ($result.TimedOut) {
+        return @{ Ok = $false; Reason = "ffprobe 探测超时（$probeLimit 秒）：源文件或所在磁盘/网络共享无响应，本文件未处理" }
+    }
+    $json = $result.Output
+    $err = $result.Error
+    if ($result.ExitCode -ne 0 -or -not $json.Trim()) {
+        return @{ Ok = $false; Reason = "无法探测（ffprobe 退出码 $($result.ExitCode)）$(if ($err) { '：' + ($err -split "`n")[0] } else { '' })" }
     }
     $doc = $json | ConvertFrom-Json
     $streams = @($doc.streams)
@@ -358,67 +362,75 @@ function Invoke-AudioEncode {
         }
     }
     $encArgs.Add($Target.Partial)
-    $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $script:FFmpeg
-    foreach ($a in $encArgs) { $psi.ArgumentList.Add($a) }
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.UseShellExecute = $false
-    $p = [System.Diagnostics.Process]::Start($psi)
-    $err = $p.StandardError.ReadToEnd()
-    $p.WaitForExit()
-    if ($p.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $Target.Partial)) {
+
+    # 编码前先登记临时产物：被强杀时引擎的 finally 不会执行，只有登记过的路径能被队列安全清掉。
+    Register-QueueTemp -Path $Target.Partial
+
+    # 6 倍实时对音频编码非常宽松（flac/opus/aac 通常远快于实时），但能兜住卡死的进程。
+    $encLimit = Resolve-StageTimeout -Configured $EncodeTimeoutSeconds -DurationSeconds ([double]$Probe.DurationSeconds) -Factor 6 -Minimum 600
+    # -PollCancel：编码期间就响应取消文件。以前只在 ffmpeg 返回后检查，卡死时按取消完全没用。
+    $result = Invoke-AudioNative -FilePath $script:FFmpeg -Arguments $encArgs -TimeoutSeconds $encLimit -Stage 'encode' -PollCancel
+
+    if ($result.Cancelled) {
+        if (Test-Path -LiteralPath $Target.Partial) { Remove-Item -LiteralPath $Target.Partial -Force -ErrorAction SilentlyContinue }
+        return @{ Ok = $false; Cancelled = $true; Reason = '编码期间收到取消' }
+    }
+    if ($result.TimedOut) {
+        if (Test-Path -LiteralPath $Target.Partial) { Remove-Item -LiteralPath $Target.Partial -Force -ErrorAction SilentlyContinue }
+        return @{ Ok = $false; Cancelled = $false; Reason = "编码超时（$encLimit 秒）：疑似坏盘、网盘断连或编码器卡死；-EncodeTimeoutSeconds 0 可关闭、-1 为按时长自动" }
+    }
+
+    $err = $result.Error
+    if ($result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $Target.Partial)) {
         if (Test-Path -LiteralPath $Target.Partial) { Remove-Item -LiteralPath $Target.Partial -Force }
         $first = @($err -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
-        return @{ Ok = $false; Reason = "ffmpeg 退出码 $($p.ExitCode)$(if ($first) { '：' + $first } else { '' })" }
+        return @{ Ok = $false; Cancelled = $false; Reason = "ffmpeg 退出码 $($result.ExitCode)$(if ($first) { '：' + $first } else { '' })" }
     }
-    return @{ Ok = $true; Bytes = (Get-Item -LiteralPath $Target.Partial).Length }
+    return @{ Ok = $true; Cancelled = $false; Bytes = (Get-Item -LiteralPath $Target.Partial).Length }
 }
 
 # ---- 验证（技术方案 §9.3：无损 framemd5 逐流比对，有损全解码无错）----
 function Get-AudioStreamMd5 {
-    param([string]$Path)
-    $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $script:FFmpeg
-    foreach ($a in @('-v', 'error', '-i', $Path, '-map', '0:a', '-f', 'framemd5', '-')) { $psi.ArgumentList.Add($a) }
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.UseShellExecute = $false
-    $p = [System.Diagnostics.Process]::Start($psi)
-    $out = $p.StandardOutput.ReadToEnd()
-    $p.WaitForExit()
-    if ($p.ExitCode -ne 0) { return $null }
+    param([string]$Path, [double]$DurationSeconds = 0)
+    $limit = Resolve-StageTimeout -Configured $VerifyTimeoutSeconds -DurationSeconds $DurationSeconds -Factor 3 -Minimum 180
+    $result = Invoke-AudioNative -FilePath $script:FFmpeg -TimeoutSeconds $limit -Stage 'verify-md5' -Arguments @(
+        '-v', 'error', '-i', $Path, '-map', '0:a', '-f', 'framemd5', '-')
+    if ($result.TimedOut) {
+        Write-Event -Event 'audio-verify-md5-timeout' -File $Path -Extra @{ level = 'error'; timeoutSeconds = $limit }
+        return $null
+    }
+    if ($result.ExitCode -ne 0) { return $null }
+    $out = $result.Output
     return ([regex]::Matches($out, '[0-9a-f]{32}') | ForEach-Object { $_.Value }) -join ','
 }
 
 function Test-AudioDecodable {
-    param([string]$Path)
-    $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $script:FFmpeg
-    foreach ($a in @('-v', 'error', '-i', $Path, '-map', '0:a', '-f', 'null', '-')) { $psi.ArgumentList.Add($a) }
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.UseShellExecute = $false
-    $p = [System.Diagnostics.Process]::Start($psi)
-    $err = $p.StandardError.ReadToEnd()
-    $p.WaitForExit()
-    if ($p.ExitCode -ne 0 -or $err.Trim()) {
+    param([string]$Path, [double]$DurationSeconds = 0)
+    $limit = Resolve-StageTimeout -Configured $VerifyTimeoutSeconds -DurationSeconds $DurationSeconds -Factor 3 -Minimum 180
+    $result = Invoke-AudioNative -FilePath $script:FFmpeg -TimeoutSeconds $limit -Stage 'verify-decode' -Arguments @(
+        '-v', 'error', '-i', $Path, '-map', '0:a', '-f', 'null', '-')
+    if ($result.TimedOut) {
+        Write-Event -Event 'audio-verify-decode-timeout' -File $Path -Extra @{ level = 'error'; timeoutSeconds = $limit }
+        return @{ Ok = $false; Reason = "解码验证超时（$limit 秒）：疑似坏盘、网盘断连或解码器卡死" }
+    }
+    $err = $result.Error
+    if ($result.ExitCode -ne 0 -or $err.Trim()) {
         return @{ Ok = $false; Reason = "解码验证失败$(if ($err.Trim()) { '：' + ($err -split "`n")[0] } else { '' })" }
     }
     return @{ Ok = $true; Reason = '' }
 }
 
 function Test-AudioVerified {
-    param([System.IO.FileInfo]$File, [hashtable]$Target, [string]$PlanName)
+    param([System.IO.FileInfo]$File, [hashtable]$Target, [string]$PlanName, [double]$DurationSeconds = 0)
     if ($PlanName -eq 'flac') {
-        $srcMd5 = Get-AudioStreamMd5 -Path $File.FullName
-        $outMd5 = Get-AudioStreamMd5 -Path $Target.Partial
+        $srcMd5 = Get-AudioStreamMd5 -Path $File.FullName -DurationSeconds $DurationSeconds
+        $outMd5 = Get-AudioStreamMd5 -Path $Target.Partial -DurationSeconds $DurationSeconds
         if ($null -eq $srcMd5 -or -not $srcMd5 -or $srcMd5 -ne $outMd5) {
-            return @{ Ok = $false; Reason = 'framemd5 逐流比对不一致（输出非无损）' }
+            return @{ Ok = $false; Reason = 'framemd5 逐流比对不一致或校验超时（输出非无损）' }
         }
         return @{ Ok = $true; Reason = '' }
     }
-    return Test-AudioDecodable -Path $Target.Partial
+    return Test-AudioDecodable -Path $Target.Partial -DurationSeconds $DurationSeconds
 }
 
 # ---- 事件（SPEC §4.2：JSONL，id kebab-case）----
@@ -456,6 +468,108 @@ function Write-QueueProgress {
 
 function Test-QueueCancelled {
     return ($script:QueueActive -and $CancelFilePath -and (Test-Path -LiteralPath $CancelFilePath))
+}
+
+# ---- 外部进程执行器（V3.25.13）----
+# 与 Compress-Video.ps1 的 Invoke-LoggedNative 同构，多了两个音频特有的点：
+#   1) 等待期间轮询取消文件——以前只在 ffmpeg 返回之后才看一眼取消，进程卡死时按取消完全无效；
+#   2) 超时/取消都强杀进程树，并在杀不掉时抛错，而不是继续去读 ExitCode。
+function Resolve-StageTimeout {
+    param([int]$Configured, [double]$DurationSeconds, [double]$Factor = 1.5, [int]$Minimum = 120)
+    if ($Configured -gt 0) { return $Configured }
+    if ($Configured -eq 0) { return 0 }
+    if ($DurationSeconds -le 0) { return $Minimum }
+    return [int][math]::Ceiling([math]::Max($Minimum, $DurationSeconds * $Factor))
+}
+
+function Register-QueueTemp {
+    # 登记本次运行创建的临时产物。队列在强杀之后只删这里登记过的路径——
+    # 不按 *.partial.* 通配扫描（用户自己的 xxx.partial.flac 是合法源文件，通配会误删）。
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    if (-not ($script:QueueActive -and $QueueResultPath -and $QueueJobId)) { return }
+    try {
+        $dir = Split-Path -Parent $QueueResultPath
+        if ([string]::IsNullOrWhiteSpace($dir)) { return }
+        $registry = Join-Path $dir ("{0}.temps.txt" -f $QueueJobId)
+        [IO.File]::AppendAllText($registry, $Path + "`n", [Text.UTF8Encoding]::new($false))
+    } catch {
+        # 登记失败只影响"强杀后能不能清理"，不能影响编码本身
+    }
+}
+
+function Wait-AudioProcessExit {
+    # 返回 exited / timeout / cancelled。$PollMilliseconds 决定响应速度，也决定空闲 CPU。
+    param([Diagnostics.Process]$Process, [int]$TimeoutSeconds, [bool]$PollCancel, [int]$PollMilliseconds = 250)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $Process.HasExited) {
+        if ($PollCancel -and (Test-QueueCancelled)) { return 'cancelled' }
+        if ($TimeoutSeconds -gt 0 -and $sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) { return 'timeout' }
+        Start-Sleep -Milliseconds $PollMilliseconds
+    }
+    return 'exited'
+}
+
+function Stop-AudioProcessTree {
+    # 强杀之后必须有收敛窗口：进程处于不可中断状态时，裸 WaitForExit() 会把调用方一起挂死。
+    param([Diagnostics.Process]$Process, [string]$Context)
+    try { $Process.Kill($true) } catch { }   # 已退出时抛异常，忽略
+    if (-not $Process.WaitForExit(10000)) {
+        throw "进程在强制终止后 10 秒仍未退出（$Context），疑似驱动/内核态阻塞"
+    }
+}
+
+function Invoke-AudioNative {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments,
+        [int]$TimeoutSeconds = 0,
+        [string]$Stage = 'native',
+        [switch]$PollCancel
+    )
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $FilePath
+    foreach ($a in $Arguments) { $psi.ArgumentList.Add([string]$a) }
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch { }
+    try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch { }
+
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $psi
+    $timedOut = $false
+    $cancelled = $false
+    try {
+        if (-not $process.Start()) { throw "无法启动进程：$FilePath" }
+        try { $process.PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch { }
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+
+        $how = Wait-AudioProcessExit -Process $process -TimeoutSeconds $TimeoutSeconds -PollCancel ([bool]$PollCancel)
+        if ($how -eq 'timeout') {
+            $timedOut = $true
+            Stop-AudioProcessTree -Process $process -Context "$Stage-timeout"
+        } elseif ($how -eq 'cancelled') {
+            $cancelled = $true
+            Stop-AudioProcessTree -Process $process -Context "$Stage-cancel"
+        }
+
+        if (-not $process.HasExited) { throw "进程在强制终止后仍未退出：$FilePath（$Stage）" }
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        return [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            Output = $stdout
+            Error = $stderr
+            TimedOut = $timedOut
+            Cancelled = $cancelled
+            TimeoutSeconds = $TimeoutSeconds
+        }
+    } finally {
+        $process.Dispose()
+    }
 }
 
 function Get-QueueFileResults {
@@ -512,6 +626,10 @@ Write-Event -Event 'batch-start' -File '' -Extra @{
     outputMode = $OutputMode
     output = $(if ($OutputMode -eq 'external') { $OutputPath } else { '' })
     whatIf = [bool]$WhatIf
+    # -1 是"按时长自动"，不是"关闭"：把配置值原样记下来，排障时能区分三种语义
+    probeTimeoutSeconds = $ProbeTimeoutSeconds
+    encodeTimeoutSeconds = $EncodeTimeoutSeconds
+    verifyTimeoutSeconds = $VerifyTimeoutSeconds
 }
 
 $candidates = @(Get-AudioCandidates)   # 单文件输入时函数只返回一个 FileInfo，没有 Count；包成数组才能在 strict mode 下取长度
@@ -570,6 +688,12 @@ foreach ($file in $candidates) {
                 $srcStamp = Get-Item -LiteralPath $file.FullName -Force   # 发布前复核源未变的基准（PRD §5.4 #7）
                 Write-QueueProgress -Stage 'encode' -Percent (($idx - 0.75) / $total * 100) -Extra @{ sourceBytes = $file.Length }
                 $enc = Invoke-AudioEncode -File $file -Target $target -Probe $probe -PlanName $plan.Plan
+                if ($enc.Cancelled) {
+                    # 编码中被取消（执行器轮询到取消文件后已强杀 ffmpeg）：丢弃本 RunId 的 partial
+                    Remove-Item -LiteralPath $target.Partial -Force -ErrorAction SilentlyContinue
+                    $script:QueueCancelRequested = $true
+                    break
+                }
                 if (-not $enc.Ok) {
                     $plan = @{ Status = 'FAILED'; Plan = ''; Reason = [string]$enc.Reason }
                     $failed++
@@ -582,7 +706,7 @@ foreach ($file in $candidates) {
                 }
                 else {
                     Write-QueueProgress -Stage 'verify' -Percent (($idx - 0.5) / $total * 100) -Extra @{ sourceBytes = $file.Length; outputBytes = $enc.Bytes }
-                    $verify = Test-AudioVerified -File $file -Target $target -PlanName $plan.Plan
+                    $verify = Test-AudioVerified -File $file -Target $target -PlanName $plan.Plan -DurationSeconds ([double]$probe.DurationSeconds)
                     if (-not $verify.Ok) {
                         Remove-Item -LiteralPath $target.Partial -Force
                         $plan = @{ Status = 'FAILED'; Plan = ''; Reason = [string]$verify.Reason }

@@ -39,6 +39,13 @@ public sealed class EngineOutcome
     public string? RunId { get; init; }
     public bool ResultMissing { get; init; }
     public bool Killed { get; init; }
+
+    /// <summary>强杀走的是哪条路：job（作业对象）/ tree（进程树）/ none（都失败）。未强杀时为 null。</summary>
+    public string? KillPath { get; init; }
+
+    /// <summary>强杀后进程仍未退出，队列放弃等待。此时判 INTERRUPTED，由用户决定重试。</summary>
+    public bool Abandoned { get; init; }
+
     public string? LogPath { get; init; }
 
     /// <summary>result.json 缺失时引擎自己喊的最后一句（从队列日志尾部提取），用来代替"result.json 缺失"这种空话。</summary>
@@ -59,19 +66,39 @@ public sealed class EngineRunner
     private readonly string _repoRoot;
     private readonly string _logDir;
     private readonly string _pwsh;
+    private readonly Func<IJobObject> _jobFactory;
 
     private readonly ConcurrentDictionary<string, RunningJob> _running = new();
 
     /// <summary>写取消文件后等待引擎在阶段边界退出的宽限秒数，超时则终止进程树。</summary>
     public int CancelGraceSeconds { get; set; } = 30;
 
+    /// <summary>
+    /// 强杀之后等进程真正退出的秒数。超过仍不退出就放弃等待（判 INTERRUPTED），
+    /// 而不是让 while 循环永远空转——不可终止状态下 HasExited 可能永远为 false。
+    /// </summary>
+    public int KillSettleSeconds { get; set; } = 15;
+
+    /// <summary>
+    /// 测试接缝：替换引擎脚本路径。自检用假引擎（只 sleep）验证取消与强杀路径，
+    /// 不依赖真实媒体文件，也不受本机 ffmpeg 状态影响。生产路径不会设置它。
+    /// </summary>
+    internal Func<MediaKind, string>? ScriptResolver { get; set; }
+
     public EngineRunner(QueueStore store, string repoRoot, string logDir, string? pwshPath = null)
+        : this(store, repoRoot, logDir, pwshPath, null)
+    {
+    }
+
+    /// <summary>自检专用：注入作业对象工厂，用来复现"Assign 失败"的分支。</summary>
+    internal EngineRunner(QueueStore store, string repoRoot, string logDir, string? pwshPath, Func<IJobObject>? jobFactory)
     {
         _store = store;
         _repoRoot = Path.GetFullPath(repoRoot);
         _logDir = Path.GetFullPath(logDir);
         Directory.CreateDirectory(_logDir);
         _pwsh = ResolvePwsh(pwshPath);
+        _jobFactory = jobFactory ?? (() => new JobObject());
     }
 
     public string PwshPath => _pwsh;
@@ -92,7 +119,7 @@ public sealed class EngineRunner
         throw new InvalidOperationException("找不到 pwsh（PowerShell 7）。引擎脚本要求 PowerShell 7。");
     }
 
-    public string ScriptFor(MediaKind kind) => kind switch
+    public string ScriptFor(MediaKind kind) => ScriptResolver?.Invoke(kind) ?? kind switch
     {
         MediaKind.Video => Path.Combine(_repoRoot, "Compress-Video.ps1"),
         MediaKind.Image => Path.Combine(_repoRoot, "Compress-Image.ps1"),
@@ -166,6 +193,14 @@ public sealed class EngineRunner
                 args.Add("-MinGainPercent");
                 args.Add(settings.VideoMinGainPercent.ToString());
                 args.Add("-NoProgress");
+                // 超时必须显式传：引擎默认 -VerifyTimeoutSeconds=0（不限时），队列不传就等于把
+                // "验证阶段无期限等待"这条缺陷留在生产路径上。-1 让引擎按媒体时长推导上限。
+                args.Add("-VerifyTimeoutSeconds");
+                args.Add(settings.VerifyTimeoutSeconds.ToString());
+                args.Add("-ProbeTimeoutSeconds");
+                args.Add(settings.ProbeTimeoutSeconds.ToString());
+                args.Add("-StallTimeoutSeconds");
+                args.Add(settings.StallTimeoutSeconds.ToString());
                 break;
 
             case MediaKind.Image:
@@ -198,6 +233,12 @@ public sealed class EngineRunner
                 args.Add(settings.AudioPreset);
                 args.Add("-AudioMinGainPercent");
                 args.Add(settings.AudioMinGainPercent.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                args.Add("-VerifyTimeoutSeconds");
+                args.Add(settings.VerifyTimeoutSeconds.ToString());
+                args.Add("-ProbeTimeoutSeconds");
+                args.Add(settings.ProbeTimeoutSeconds.ToString());
+                args.Add("-EncodeTimeoutSeconds");
+                args.Add(settings.EncodeTimeoutSeconds.ToString());
                 break;
         }
 
@@ -217,11 +258,27 @@ public sealed class EngineRunner
     private sealed class RunningJob
     {
         public required Process Process { get; init; }
-        public required JobObject Job { get; init; }
+        public required IJobObject Job { get; init; }
         public required string CancelPath { get; init; }
+        public required string LogPath { get; init; }
+
+        /// <summary>AssignProcessToJobObject 是否成功。取消回退必须靠它选路，不能靠 Terminate 的返回值。</summary>
+        public bool JobAssigned { get; set; }
+
         public DateTime? CancelRequestedUtc { get; set; }
-        public bool Killed { get; set; }
+
+        /// <summary>强杀只做一次。以前超时分支每 200ms 重进，日志和 API 调用都会无限重复。</summary>
+        public bool KillAttempted { get; set; }
+
+        /// <summary>强杀走通的路（job / tree / job+tree / none）。</summary>
+        public string? KillPath { get; set; }
+
+        /// <summary>强杀后仍然收不回来，队列已放弃等待。</summary>
+        public bool Abandoned { get; set; }
     }
+
+    /// <summary>该组是否已注册到调度器（自检与 UI 用来区分"还没起来"和"已经在跑"）。</summary>
+    public bool HasRunning(string groupId) => !string.IsNullOrWhiteSpace(groupId) && _running.ContainsKey(groupId);
 
     public bool RequestCancel(RunGroup group)
     {
@@ -239,18 +296,61 @@ public sealed class EngineRunner
         }
     }
 
+    /// <summary>
+    /// 立即终止当前任务（用户显式要求，不等文件边界）。
+    /// 返回 true 只代表"终止动作至少有一条路走通了"，进程是否真的退出以 outcome.Killed/Abandoned 为准。
+    /// </summary>
     public bool KillTree(RunGroup group)
     {
         if (!_running.TryGetValue(group.Id, out var job)) return false;
-        job.Killed = true;
+        ForceKill(job, "manual");
+        return job.KillPath is not null and not "none";
+    }
+
+    /// <summary>
+    /// 一次性强制终止。作业已绑定时优先 TerminateJobObject；未绑定或 API 失败时回退进程树强杀。
+    ///
+    /// 这里不用 TerminateJobObject 的返回值当判据：作业里一个进程都没有时它同样返回 TRUE，
+    /// 绑定失败又去叫它，只会得到一句"成功"却什么都没杀。绑定状态才是唯一可靠的依据。
+    /// </summary>
+    private static void ForceKill(RunningJob job, string reason)
+    {
+        if (job.KillAttempted) return;
+        job.KillAttempted = true;
+
+        var killedByJob = false;
+        if (job.JobAssigned)
+        {
+            var ok = job.Job.Terminate(1);
+            killedByJob = ok;
+            LogLine(job.LogPath, ok
+                ? $"[queue] 终止作业对象（{reason}）"
+                : $"[queue] 警告：TerminateJobObject 失败（{reason}），回退进程树强杀。");
+        }
+        else
+        {
+            LogLine(job.LogPath, $"[queue] 作业对象未绑定（{reason}），直接进程树强杀。");
+        }
+
+        if (killedByJob)
+        {
+            job.KillPath = "job";
+            return;
+        }
+
         try
         {
-            job.Job.Terminate(1);
-            return true;
+            job.Process.Kill(entireProcessTree: true);
+            job.KillPath = job.JobAssigned ? "job+tree" : "tree";
         }
-        catch
+        catch (Exception ex)
         {
-            return false;
+            // 进程已经退出时会抛，这不算失败
+            job.KillPath = job.Process.HasExited ? "job" : "none";
+            if (job.KillPath == "none")
+            {
+                LogLine(job.LogPath, $"[queue] 强杀失败（{reason}）：{ex.GetType().Name}: {ex.Message}");
+            }
         }
     }
 
@@ -284,7 +384,7 @@ public sealed class EngineRunner
         foreach (var arg in args) psi.ArgumentList.Add(arg);
 
         var process = new Process { StartInfo = psi };
-        var jobObject = new JobObject();
+        var jobObject = _jobFactory();
 
         if (!process.Start())
         {
@@ -292,17 +392,19 @@ public sealed class EngineRunner
             return new EngineOutcome { ExitCode = -1, Status = "failed", ResultMissing = true, LogPath = logPath };
         }
 
-        var job = new RunningJob { Process = process, Job = jobObject, CancelPath = cancelPath };
+        var job = new RunningJob { Process = process, Job = jobObject, CancelPath = cancelPath, LogPath = logPath };
         _running[group.Id] = job;
 
         // 取消可能在进程启动前就已写入取消文件（QueueService 直接写文件）：
         // 这里补记取消时间，宽限超时后仍能终止进程树。
         if (File.Exists(cancelPath)) job.CancelRequestedUtc = DateTime.UtcNow;
 
-        if (!jobObject.Assign(process.Handle))
+        // 绑定结果要留下来：取消回退靠它选路。之前只写一行警告，等于把事实丢了。
+        job.JobAssigned = jobObject.Assign(process.Handle);
+        if (!job.JobAssigned)
         {
             // 嵌套作业不可用时降级：仍可取消，但强杀只能杀直接子进程
-            LogLine(logPath, "[queue] 警告：AssignProcessToJobObject 失败，进程树保护降级。");
+            LogLine(logPath, "[queue] 警告：AssignProcessToJobObject 失败，进程树保护降级（取消回退将用 process.Kill）。");
         }
 
         LogLine(logPath, $"[queue] 启动 {batch.MediaKind} job={jobId}");
@@ -328,12 +430,25 @@ public sealed class EngineRunner
 
                 progressOffset = ReadProgress(progressPath, progressOffset, remainder, group, onProgress);
 
-                if (job.CancelRequestedUtc is not null &&
-                    DateTime.UtcNow - job.CancelRequestedUtc.Value > TimeSpan.FromSeconds(CancelGraceSeconds))
+                if (job.CancelRequestedUtc is not null)
                 {
-                    LogLine(logPath, $"[queue] 取消宽限 {CancelGraceSeconds}s 超时，终止进程树。");
-                    job.Killed = true;
-                    jobObject.Terminate(1);
+                    var cancelledFor = DateTime.UtcNow - job.CancelRequestedUtc.Value;
+                    if (!job.KillAttempted && cancelledFor > TimeSpan.FromSeconds(CancelGraceSeconds))
+                    {
+                        LogLine(logPath, $"[queue] 取消宽限 {CancelGraceSeconds}s 超时，终止进程树。");
+                        ForceKill(job, "grace-timeout");
+                    }
+
+                    // 强杀之后还没有退出：给一个收敛窗口，再收不回来就放弃等待。
+                    // 没有这条上限时，进程处于不可终止状态会让 while 永远空转，finally 永不执行，
+                    // 也就永远走不到 process.Kill / Dispose 那两道兜底。
+                    if (job.KillAttempted && cancelledFor > TimeSpan.FromSeconds(CancelGraceSeconds + KillSettleSeconds))
+                    {
+                        job.Abandoned = true;
+                        LogLine(logPath,
+                            $"[queue] 强杀后 {KillSettleSeconds}s 进程仍未退出（pid={SafePid(process)}），放弃等待并交给 finally 兜底。");
+                        break;
+                    }
                 }
 
                 if (process.HasExited) break;
@@ -347,7 +462,12 @@ public sealed class EngineRunner
                 catch (OperationCanceledException) { /* 下一轮写取消文件 */ }
             }
 
-            await Task.WhenAll(outTask, errTask).ConfigureAwait(false);
+            if (!job.Abandoned)
+            {
+                // 放弃等待时不能等这两条：管道还开着，ReadLineAsync 不会返回，等于把死等挪到收尾。
+                await Task.WhenAll(outTask, errTask).ConfigureAwait(false);
+            }
+
             // 收尾再读一次进度，拿到最终 publish 阶段
             ReadProgress(progressPath, progressOffset, remainder, group, onProgress);
 
@@ -359,11 +479,26 @@ public sealed class EngineRunner
         {
             _running.TryRemove(group.Id, out _);
             try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { /* 忽略 */ }
+            // 强杀是异步生效的：给一小段收敛时间再判定"收不回来"，否则刚 Kill 完就查 HasExited
+            // 会把"马上就退出了"误报成残留进程。
+            var exitedBeforeDispose = SafeWaitForExit(process, 5000);
+            if (!exitedBeforeDispose)
+            {
+                // 进程连进程树强杀都不认，Dispose 也救不回来。这条必须留痕，否则"文件一直没结束"查不到原因。
+                LogLine(logPath, $"[queue] 严重：进程在 finally 中仍未退出（pid={SafePid(process)}），可能有残留子进程。");
+                job.Abandoned = true;
+            }
             jobObject.Dispose();   // KILL_ON_JOB_CLOSE：残留 ffmpeg 一并终止
+
+            // 引擎被强杀时它的 finally 不会执行，.partial 会留在磁盘上。
+            // 只删引擎登记过的路径（<jobId>.temps.txt），不按 *.partial.* 通配扫描：
+            // 用户自己的 xxx.partial.mp4 是合法源文件，通配清理会误删。
+            if (job.KillAttempted) CleanupRegisteredTemps(jobId, resultPath, logPath);
+
             process.Dispose();
         }
 
-        LogLine(logPath, $"[queue] 结束 exit={exitCode} status={result?.Status ?? "(无 result)"} files={result?.Files.Count ?? 0}");
+        LogLine(logPath, $"[queue] 结束 exit={exitCode} status={result?.Status ?? "(无 result)"} files={result?.Files.Count ?? 0} kill={job.KillPath ?? "-"} abandoned={(job.Abandoned ? "yes" : "no")}");
 
         return new EngineOutcome
         {
@@ -375,7 +510,9 @@ public sealed class EngineRunner
             ValidationLevel = result?.ValidationLevel,
             RunId = result?.RunId,
             ResultMissing = result is null,
-            Killed = job.Killed,
+            Killed = job.KillAttempted,
+            KillPath = job.KillPath,
+            Abandoned = job.Abandoned,
             LogPath = logPath,
             ErrorTail = result is null ? ReadErrorTail(logPath) : null,
             Files = result is null ? Array.Empty<EngineFileResult>() : result.Files
@@ -417,6 +554,62 @@ public sealed class EngineRunner
     {
         try { return process.ExitCode; }
         catch { return -1; }
+    }
+
+    /// <summary>
+    /// 强杀之后清理引擎登记过的临时产物。清单由引擎自己写在 result.json 同目录的 &lt;jobId&gt;.temps.txt，
+    /// 一行一个绝对路径。只删文件名里带 ".partial" 的路径——清单万一被写坏也不会波及真实产物。
+    /// </summary>
+    internal static void CleanupRegisteredTemps(string jobId, string resultPath, string logPath)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(resultPath));
+            if (string.IsNullOrWhiteSpace(dir)) return;
+            var registry = Path.Combine(dir, jobId + ".temps.txt");
+            if (!File.Exists(registry)) return;
+
+            var deleted = 0;
+            var skipped = 0;
+            foreach (var raw in File.ReadAllLines(registry))
+            {
+                var path = raw.Trim();
+                if (path.Length == 0) continue;
+                if (Path.GetFileName(path).IndexOf(".partial", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    skipped++;
+                    continue;
+                }
+                try
+                {
+                    if (!File.Exists(path)) continue;
+                    File.Delete(path);
+                    deleted++;
+                }
+                catch (Exception ex)
+                {
+                    LogLine(logPath, $"[queue] 临时产物清理失败：{path} — {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+
+            LogLine(logPath, $"[queue] 强杀后清理登记临时产物：删除 {deleted} 个，跳过 {skipped} 个非 partial 路径。");
+        }
+        catch (Exception ex)
+        {
+            LogLine(logPath, $"[queue] 读取临时产物清单失败：{ex.Message}");
+        }
+    }
+
+    private static bool SafeWaitForExit(Process process, int milliseconds)
+    {
+        try { return process.WaitForExit(milliseconds); }
+        catch { return true; }   // 句柄已经没了：当作已退出，别把它当成残留
+    }
+
+    private static string SafePid(Process process)
+    {
+        try { return process.Id.ToString(); }
+        catch { return "?"; }
     }
 
     private static string Quote(string arg) => arg.Contains(' ') ? "\"" + arg + "\"" : arg;

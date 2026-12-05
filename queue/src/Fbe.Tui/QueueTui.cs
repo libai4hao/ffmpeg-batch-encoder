@@ -213,6 +213,8 @@ public static class QueueTui
             var pickerPurpose = "";
             // 取消整批的二次确认窗口：第一次按只发提示，3 秒内再按才真的取消
             var cancelBatchArmedUntil = DateTime.MinValue;
+            // 取消当前 → 立即终止的升级窗口：第一次按是"文件边界停"，3 秒内再按才是强杀
+            var killCurrentArmedUntil = DateTime.MinValue;
 
             void ClosePicker()
             {
@@ -492,7 +494,19 @@ public static class QueueTui
                         if (service.IsPaused) service.Start(); else service.Pause();
                         break;
                     case UiCommand.CancelCurrent:
-                        service.CancelCurrent();
+                        // 三档行为必须分清：单按 = 当前文件做完就停；3 秒内再按 = 立即强杀（当前文件不完成）
+                        if (QueueTui.ResolveCancelCurrent(DateTime.UtcNow, killCurrentArmedUntil) == QueueTui.CancelCurrentAction.Kill)
+                        {
+                            killCurrentArmedUntil = DateTime.MinValue;
+                            service.KillCurrent();
+                        }
+                        else
+                        {
+                            service.CancelCurrent();
+                            killCurrentArmedUntil = DateTime.UtcNow.AddSeconds(3);
+                            PushMessage("再按一次 F8 立即强制终止（3 秒内有效，当前文件不会完成）。");
+                            Refresh();
+                        }
                         break;
                     case UiCommand.CancelBatch:
                         // 取消整批会把所有 Pending 标成取消，要求 3 秒内再按一次
@@ -577,7 +591,7 @@ public static class QueueTui
         "Enter / F2      添加文件或文件夹（可一次多行；把文件拖进窗口等于粘贴路径）",
         "F5              开始派发（输入行开着时：先提交框里的路径再开始）",
         "F7              暂停 / 继续派发（正在编码的那个任务不会被打断）",
-        "F8              取消当前段",
+        "F8              取消当前段（按一次=文件边界停，3 秒内再按=立即强杀）",
         "F9              取消整批（要按两次，3 秒内有效）",
         "F3              重试失败 / 中断 / 取消的段（不复用旧 partial）",
         "F4              清理已完成项（只影响队列展示，不删媒体）",
@@ -606,6 +620,20 @@ public static class QueueTui
         Help,
         Quit
     }
+
+    /// <summary>F8 两次按键的两档语义：文件边界停 vs 立即强杀。</summary>
+    public enum CancelCurrentAction
+    {
+        Cancel,
+        Kill
+    }
+
+    /// <summary>
+    /// F8 的升级判定。抽成纯函数是为了能在自检里断言"第一次=取消、3 秒内再按=强杀"，
+    /// 而不是靠人手点两遍验证——这条边界正是 P1-02 里"三种取消语义不清"的落点。
+    /// </summary>
+    public static CancelCurrentAction ResolveCancelCurrent(DateTime utcNow, DateTime killArmedUntil)
+        => utcNow < killArmedUntil ? CancelCurrentAction.Kill : CancelCurrentAction.Cancel;
 
     /// <summary>功能键/回车的映射。功能键不吃输入法，是日常主路径。</summary>
     public static UiCommand MapFunctionKey(Key key)

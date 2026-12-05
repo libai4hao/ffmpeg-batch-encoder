@@ -10,4 +10,9 @@
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
   </PropertyGroup>
 
+  <ItemGroup>
+    <!-- 自检要注入"作业对象绑定失败"的假实现，并替换引擎脚本跑假引擎；这些接缝不值得做成公开 API。 -->
+    <InternalsVisibleTo Include="fbe-queue" />
+  </ItemGroup>
+
 </Project>

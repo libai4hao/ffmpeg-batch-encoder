@@ -1,4 +1,4 @@
-﻿using System.Security.Cryptography;
+using System.Security.Cryptography;
 using System.Text;
 using Fbe.Queue.Core;
 using Terminal.Gui.Input;
@@ -66,6 +66,7 @@ public static class SelfTest
             CoreKeyChecks();
             CoreDispatchWiringCheck(state, repoRoot, logs);
             CoreGateChecks(state, repoRoot, logs);
+            CoreCancelFallbackChecks(state, repoRoot, logs, work, videoDir);
             CoreChunkChecks(state, repoRoot, logs, work, videoDir);
             CoreMirrorRootChecks(state, repoRoot, logs, work);
             CoreModeChecks(state, repoRoot, logs, videoDir, mixedDir);
@@ -143,10 +144,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 49;
+    public const int CoreCheckCount = 58;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 69;
+    public const int EngineCheckCount = 78;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -435,6 +436,14 @@ public static class SelfTest
             && QueueTui.MapLetter('z') == QueueTui.UiCommand.None
             && QueueTui.MapLetter('1') == QueueTui.UiCommand.None,
             "a/m/o/s/p/c/C/r/x/q 全部命中；z 与数字不触发任何动作");
+
+        // F8 两档语义：第一次是"文件边界停"，3 秒内再按才是强杀。边界写错就会把普通取消变成强杀。
+        var now = new DateTime(2026, 12, 5, 12, 0, 0, DateTimeKind.Utc);
+        Add("按键", "F8 第一次=取消当前、3 秒内再按=立即强杀、过期后回到取消",
+            QueueTui.ResolveCancelCurrent(now, DateTime.MinValue) == QueueTui.CancelCurrentAction.Cancel
+            && QueueTui.ResolveCancelCurrent(now, now.AddSeconds(3)) == QueueTui.CancelCurrentAction.Kill
+            && QueueTui.ResolveCancelCurrent(now.AddSeconds(3), now.AddSeconds(3)) == QueueTui.CancelCurrentAction.Cancel,
+            "未武装→取消；武装中→强杀；窗口过期→取消");
     }
 
     /// <summary>
@@ -577,6 +586,134 @@ public static class SelfTest
         Add("分块派发", "多文件分组改用 -InputListPath（列表落在队列 jobs 目录、UTF-8 无 BOM）",
             listIdx >= 0 && lines.Length == 2 && noBom && inJobsDir && !groupArgs.Contains("-InputPath"),
             $"列表 {lines.Length} 行 / BOM={!noBom} / 在 jobs 目录={inJobsDir}");
+    }
+
+    // ---------------- 取消回退（P1-02） ----------------
+
+    /// <summary>假作业对象：把"绑定成功/终止成功"变成可注入的布尔值。</summary>
+    private sealed class FakeJobObject : IJobObject
+    {
+        private readonly bool _assignSucceeds;
+        private readonly bool _terminateSucceeds;
+
+        public FakeJobObject(bool assignSucceeds, bool terminateSucceeds)
+        {
+            _assignSucceeds = assignSucceeds;
+            _terminateSucceeds = terminateSucceeds;
+        }
+
+        public int AssignCalls { get; private set; }
+        public int TerminateCalls { get; private set; }
+
+        public bool Available => true;
+
+        public bool Assign(IntPtr processHandle)
+        {
+            AssignCalls++;
+            return _assignSucceeds;
+        }
+
+        public bool Terminate(uint exitCode)
+        {
+            TerminateCalls++;
+            return _terminateSucceeds;
+        }
+
+        public void Dispose() { }
+    }
+
+    /// <summary>
+    /// P1-02 的回归：作业对象绑不上时，取消超时必须真的把进程收走，而且只杀一次、只记一条。
+    /// 用假引擎（只 sleep、不读取消文件）复现"引擎不配合"的场景——真引擎收到取消文件会在文件边界退出，
+    /// 那样永远走不到强杀分支。
+    /// </summary>
+    private static void CoreCancelFallbackChecks(string state, string repoRoot, string logs, string work, string videoDir)
+    {
+        var fakeEngine = Path.Combine(work, "fake-engine.ps1");
+        // 不带 param 块：必须容忍 EngineRunner 传的一长串命名参数（-Profile / -QueueJobId …）
+        File.WriteAllText(fakeEngine,
+            "# 假引擎：只睡，不读取消文件，用来验证队列的强杀回退" + Environment.NewLine +
+            "Start-Sleep -Seconds 600" + Environment.NewLine +
+            "exit 0" + Environment.NewLine);
+
+        var cases = new[]
+        {
+            new { Name = "绑定失败→进程树强杀", Assign = false, Terminate = true, ExpectPath = "tree" },
+            new { Name = "绑定成功但 Terminate 失败→回退进程树", Assign = true, Terminate = false, ExpectPath = "job+tree" }
+        };
+
+        foreach (var item in cases)
+        {
+            var caseState = Path.Combine(state, "cancel-" + (item.Assign ? "assign-ok" : "assign-fail"));
+            var caseLogs = Path.Combine(logs, "cancel-" + (item.Assign ? "assign-ok" : "assign-fail"));
+            var store = new QueueStore(caseState);
+            var fake = new FakeJobObject(item.Assign, item.Terminate);
+            var runner = new EngineRunner(store, repoRoot, caseLogs, null, () => fake)
+            {
+                ScriptResolver = _ => fakeEngine,
+                CancelGraceSeconds = 2,
+                KillSettleSeconds = 5
+            };
+
+            var batch = new Batch
+            {
+                MediaKind = MediaKind.Video,
+                Settings = new BatchSettings { OutputMode = "source", VideoMinGainPercent = 0 }
+            };
+            var segment = new Segment { Inputs = { Path.Combine(videoDir, "v1.mp4") } };
+            batch.Segments.Add(segment);
+            var group = new RunGroup { Segments = new[] { segment } };
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var task = runner.RunAsync(batch, group, _ => { }, CancellationToken.None);
+            var registered = SpinWait.SpinUntil(() => runner.HasRunning(group.Id), TimeSpan.FromSeconds(10));
+            runner.RequestCancel(group);
+            var finished = task.Wait(TimeSpan.FromSeconds(30));
+            sw.Stop();
+
+            EngineOutcome outcome = finished ? task.Result : new EngineOutcome();
+            var logPath = Path.Combine(Path.GetFullPath(caseLogs), $"queue-{group.JobId}.log");
+            var killLines = File.Exists(logPath)
+                ? File.ReadAllLines(logPath).Count(l => l.Contains("取消宽限", StringComparison.Ordinal))
+                : 0;
+
+            Add("取消回退", $"{item.Name}：进程确实退出", registered && finished && !outcome.Abandoned,
+                $"注册={registered} 完成={finished} 耗时={sw.Elapsed.TotalSeconds:0.0}s 放弃={outcome.Abandoned}");
+            Add("取消回退", $"{item.Name}：走了预期路径", outcome.KillPath == item.ExpectPath,
+                $"killPath={outcome.KillPath ?? "(null)"}（期望 {item.ExpectPath}）");
+            Add("取消回退", $"{item.Name}：强杀只做一次（日志只有一条）", killLines == 1, $"{killLines} 条取消宽限日志");
+        }
+
+        // 未注册的组不能假装杀成功
+        var strayRunner = new EngineRunner(new QueueStore(Path.Combine(state, "cancel-stray")), repoRoot,
+            Path.Combine(logs, "cancel-stray"));
+        Add("取消回退", "未注册的组调用 KillTree 返回 false",
+            !strayRunner.KillTree(new RunGroup { Segments = Array.Empty<Segment>() }), "返回 true 说明入口会谎报成功");
+
+        // 强杀后的临时产物清理：只删登记过的且文件名含 .partial 的路径，用户自己的同名风格文件不能被误删
+        var cleanDir = Path.Combine(work, "cancel-temps");
+        Directory.CreateDirectory(cleanDir);
+        var ownedPartial = Path.Combine(cleanDir, "film.partial.mp4");
+        var userPartial = Path.Combine(cleanDir, "user.partial.mp4");
+        var realOutput = Path.Combine(cleanDir, "film.hevc.mp4");
+        var missingPartial = Path.Combine(cleanDir, "gone.partial.mp4");
+        File.WriteAllText(ownedPartial, "x");
+        File.WriteAllText(userPartial, "x");
+        File.WriteAllText(realOutput, "x");
+
+        var registryRoot = Path.Combine(state, "cancel-temps");
+        Directory.CreateDirectory(registryRoot);
+        var resultPath = Path.Combine(registryRoot, "job-temps.result.json");
+        // 清单里故意混进一个真实产物：即使登记了，文件名不带 .partial 也不能删。
+        // 用户自己的 user.partial.mp4 不在清单里，靠"只删登记过的"这一条天然保住。
+        File.WriteAllLines(Path.Combine(registryRoot, "job-temps.temps.txt"),
+            new[] { ownedPartial, realOutput, missingPartial });
+        var tempLog = Path.Combine(logs, "cancel-temps.log");
+        EngineRunner.CleanupRegisteredTemps("job-temps", resultPath, tempLog);
+
+        Add("取消回退", "强杀清理只删登记的 partial（真实产物与未登记的用户 partial 都保留）",
+            !File.Exists(ownedPartial) && File.Exists(realOutput) && File.Exists(userPartial),
+            $"登记 partial 已删={!File.Exists(ownedPartial)} 产物保留={File.Exists(realOutput)} 用户 partial 保留={File.Exists(userPartial)}");
     }
 
     // ---------------- 镜像根与图片批（V3.25.1） ----------------

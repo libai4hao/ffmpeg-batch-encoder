@@ -55,7 +55,8 @@ param(
     [switch]$ThermalRequireSensor,
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1,
     [ValidateRange(0,86400)][int]$StallTimeoutSeconds = 600,
-    [ValidateRange(0,86400)][int]$VerifyTimeoutSeconds = 0,
+    # -1 = 自动（引擎按媒体时长推导）；0 = 不限时
+    [ValidateRange(-1,86400)][int]$VerifyTimeoutSeconds = -1,
     [ValidateRange(0,86400)][int]$ProbeTimeoutSeconds = 120
 )
 $ErrorActionPreference = "Continue"

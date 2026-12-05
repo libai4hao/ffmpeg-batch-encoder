@@ -682,6 +682,29 @@ public sealed class QueueService : IDisposable
         Changed?.Invoke();
     }
 
+    /// <summary>
+    /// 立即终止（用户显式要求）：不写取消文件等文件边界，直接终止进程树。
+    /// 与 <see cref="CancelCurrent"/> 的区别是"当前这个文件不会完成"，会留下未发布的临时产物。
+    /// </summary>
+    public bool KillCurrent()
+    {
+        RunGroup? group;
+        lock (_gate) group = _runningGroup;
+        if (group is null || group.Segments.Count == 0)
+        {
+            Raise("当前没有运行中的任务。");
+            return false;
+        }
+
+        var killed = _runner.KillTree(group);
+        _store.AppendEvent("kill-current", new { groupId = group.Id, jobId = group.JobId, killed });
+        Raise(killed
+            ? $"已强制终止：{DescribeGroup(group)}（进程树，当前文件不会完成）。"
+            : "强制终止未生效：该任务可能尚未注册到调度器，请用 F8 取消当前再重试。");
+        Changed?.Invoke();
+        return killed;
+    }
+
     public void CancelCurrent()
     {
         RunGroup? group;
@@ -969,9 +992,10 @@ public sealed class QueueService : IDisposable
             byPath[key] = file;
         }
 
-        var cancelled = outcome.Killed ||
-                        outcome.ExitCode == 90 ||
-                        string.Equals(outcome.Status, "cancelled", StringComparison.OrdinalIgnoreCase);
+        var cancelled = !outcome.Abandoned &&
+                        (outcome.Killed ||
+                         outcome.ExitCode == 90 ||
+                         string.Equals(outcome.Status, "cancelled", StringComparison.OrdinalIgnoreCase));
 
         foreach (var segment in group.Segments)
         {
@@ -989,7 +1013,8 @@ public sealed class QueueService : IDisposable
             }
 
             var note = new StringBuilder();
-            if (outcome.Killed) note.Append("取消超时，进程树已终止；");
+            if (outcome.Abandoned) note.Append("强杀后进程仍未退出，已放弃等待（可能有残留进程与临时文件）；");
+            else if (outcome.Killed) note.Append("取消超时，进程树已终止；");
             if (outcome.ResultMissing)
             {
                 note.Append("result.json 缺失；");
@@ -1008,6 +1033,12 @@ public sealed class QueueService : IDisposable
                 if (!string.IsNullOrWhiteSpace(file.ValidationLevel)) detail.Append($"验证={file.ValidationLevel}；");
                 segment.Message = (detail.ToString() + note).TrimEnd('；');
                 segment.State = ClassifyFileStatus(file.Status);
+            }
+            else if (outcome.Abandoned)
+            {
+                // 强杀没生效：不能记 Cancelled（会让人以为"已按要求停掉"），也不能记 Failed（引擎没说失败）。
+                segment.Message = ("取消后进程未能终止，状态未确认；" + note).TrimEnd('；');
+                segment.State = SegmentState.Interrupted;
             }
             else if (cancelled)
             {
@@ -1053,20 +1084,23 @@ public sealed class QueueService : IDisposable
         segment.RunId = outcome.RunId;
 
         var note = new StringBuilder();
-        if (outcome.Killed) note.Append("取消超时，进程树已终止；");
+        if (outcome.Abandoned) note.Append("强杀后进程仍未退出，已放弃等待（可能有残留进程与临时文件）；");
+        else if (outcome.Killed) note.Append("取消超时，进程树已终止；");
         if (outcome.ResultMissing) note.Append("result.json 缺失；");
         if (!string.IsNullOrWhiteSpace(outcome.SkipReason)) note.Append($"skipReason={outcome.SkipReason}；");
         if (!string.IsNullOrWhiteSpace(outcome.ValidationLevel)) note.Append($"验证={outcome.ValidationLevel}；");
         if (outcome.LogPath is not null) note.Append($"日志 {outcome.LogPath}");
         segment.Message = note.ToString().TrimEnd('；');
 
-        segment.State = outcome.Killed
-            ? SegmentState.Cancelled
-            : outcome.ExitCode == 90 || string.Equals(outcome.Status, "cancelled", StringComparison.OrdinalIgnoreCase)
+        segment.State = outcome.Abandoned
+            ? SegmentState.Interrupted
+            : outcome.Killed
                 ? SegmentState.Cancelled
-                : outcome.ExitCode == 0
-                    ? SegmentState.Completed
-                    : SegmentState.Failed;
+                : outcome.ExitCode == 90 || string.Equals(outcome.Status, "cancelled", StringComparison.OrdinalIgnoreCase)
+                    ? SegmentState.Cancelled
+                    : outcome.ExitCode == 0
+                        ? SegmentState.Completed
+                        : SegmentState.Failed;
     }
 
     private void RecomputeLocked()

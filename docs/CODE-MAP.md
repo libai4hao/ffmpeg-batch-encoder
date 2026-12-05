@@ -175,6 +175,9 @@ V3.20.0 现状：默认仍是 AMF 硬件编码 + CPU 解码/`scale`/`bwdif`；`-
 - 输出碰撞不是某个文件的状态，而是**整批不进循环**：`Assert-NoOutputCollision` 抛异常后，每个冲突源文件各写一条 `output-path-collision`，报告与汇总都不产生，退出码非 0。
 
 音频引擎（`Compress-Audio.ps1`，V3.23.0）使用独立状态枚举，不与上表混用：`PLANNED`（`-WhatIf` 计划模式，只出计划行不出产物）、`COMPLETED`（编码→验证→门槛→原子发布→sidecar 完成）、`SKIPPED_ALREADY_OPTIMAL`（archive 遇裸 `.flac`，或 preserve 预设——只探测不产出）、`SKIPPED_ALREADY_LOSSY`（有损源，绝无有损→有损）、`SKIPPED_UNSUPPORTED`（DSD 或 ffprobe 读不了，Reason 列带原因）、`SKIPPED_LOW_GAIN`（仅 archive：收益低于 `-AudioMinGainPercent` 或输出变大 `LargerThanSource=True`，不发布）、`SKIPPED_EXISTS`（sidecar 匹配复用）、`SKIPPED_UNTRACKED_EXISTING`（有产物无 sidecar，不覆盖，需 `-Overwrite`）、`SKIPPED_STALE_EXISTING`（sidecar 不匹配，需 `-Overwrite`）、`FAILED`（探测异常或编码失败，如多音频轨无法归档 FLAC 单轨容器）。编码参数：FLAC `-compression_level 8`、AAC `-b:a 192k`、Opus `-b:a 96k`；无损验证 framemd5 逐流比对，有损验证解码无错（`validationLevel=FULL_DECODE`）。
+外部进程一律走 `Invoke-AudioNative`（V3.25.13）：探测、编码、framemd5、全解码四处都有超时，
+配置为 `-ProbeTimeoutSeconds`（默认 120）/`-EncodeTimeoutSeconds`（默认 -1=时长×6）/`-VerifyTimeoutSeconds`（默认 -1=时长×3），
+超时与取消都强杀进程树，卡死不再等于整批停住。
 
 ## 6. 参数落点
 
@@ -207,7 +210,7 @@ V3.20.0 现状：默认仍是 AMF 硬件编码 + CPU 解码/`scale`/`bwdif`；`-
 | `-ProgressRefreshSeconds` | `ValidateRange(1,60)` | 进度刷新；同时决定看门狗下限 | 否 | 否 |
 | `-StallTimeoutSeconds` | `ValidateRange(0,86400)`，须为 0 或 ≥3×`ProgressRefreshSeconds` | `Invoke-FfmpegWithProgress` 内的看门狗判定 | 否 | summary + `batch-start` |
 | `-ProbeTimeoutSeconds` | `ValidateRange(0,86400)`，默认 120 | `Get-Probe` → `Invoke-LoggedNative -TimeoutSeconds` | 否 | summary + `batch-start` + `probe-timeout` 事件 |
-| `-VerifyTimeoutSeconds` | `ValidateRange(0,86400)`，默认 0=关闭 | 既有复核、新输出全解码 | 否 | summary + 事件 |
+| `-VerifyTimeoutSeconds` | `ValidateRange(-1,86400)`，默认 -1=按时长自动（`max(120, 时长×1.5)`），0=关闭，>0=固定 | 既有复核、新输出全解码 | 否 | summary + 事件 |
 | `-VerifyExistingDecode` | switch | 既有输出复核段 | 否 | summary 字段 `verifyExistingDecode` |
 | `-Overwrite` / `-KeepFailedTemp` | switch | 四态判定 / 失败清理；**不绕过输出碰撞预检** | 否 | 否 |
 | `-MinGainPercent` | `ValidateRange(0,100)`，默认 5；显式 0 关闭（**与图片侧默认 3 不同**） | 成品解码校验之后、发布之前：实际收益低于门槛（含变大）→ `SKIPPED_NOT_SMALLER`，不发布临时输出 | 否 | 是（CSV、summary、batch-start、`file-skipped-low-gain`） |
@@ -456,7 +459,7 @@ Phase 2 追加的续跑与记账项：
 它是**前端**，只通过三个引擎的队列参数（`-QueueJobId` / `-QueueProgressPath` / `-QueueResultPath` /
 `-CancelFilePath`，V3.25.0 起加 `-InputListPath` / `-MirrorRoot`）驱动引擎，不改引擎的编码行为。
 
-<!-- queue-selftest: core=49 engines=69 -->
+<!-- queue-selftest: core=58 engines=78 -->
 
 | 文件 | 职责 | 改动时的连带面 |
 |---|---|---|

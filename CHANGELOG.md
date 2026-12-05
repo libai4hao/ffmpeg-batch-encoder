@@ -1,5 +1,34 @@
 # Changelog
 
+## V3.25.13 — 取消停下来得及、超时兜得住（2026-12-05）
+
+三处都在"停"这条路上：取消停不住、超时不存在、强杀后留垃圾。
+
+- **队列取消回退**（P1-02）：`AssignProcessToJobObject` 失败以前只写一行警告，绑定结果没人记；
+  宽限到点后去叫 `TerminateJobObject`，而**空作业也返回 TRUE**，于是"终止成功"却什么都没杀。
+  更糟的是超时分支每 200ms 重进：日志按 5 行/秒无限膨胀，`while` 又没有出口，
+  `finally` 里的 `process.Kill` 与 `Dispose`（`KILL_ON_JOB_CLOSE`）这两道兜底永远走不到。
+  现在 `RunningJob` 记 `JobAssigned` / `KillAttempted`，宽限分支只执行一次；未绑定直接进程树强杀，
+  `TerminateJobObject` 返回失败也回退强杀；强杀后再给 15 秒收敛窗口（`KillSettleSeconds`），
+  仍不退出就放弃等待、标 `Interrupted` 并把原因写进段消息。`KillTree` 不再无条件返回 true。
+- **超时参数**（P1-03 视频侧）：队列从来没给引擎传过超时，`-VerifyTimeoutSeconds` 默认 0 = 不限时，
+  所以队列派发的视频任务在解码验证阶段一直是"永久等"。现在 `-1` 表示按媒体时长推导
+  （`max(120, 时长×1.5)`），0 = 关闭，>0 = 固定；`BatchSettings` 的
+  `VerifyTimeoutSeconds` / `ProbeTimeoutSeconds` / `StallTimeoutSeconds` 逐项透传。
+- **音频进程执行器**（P1-03 音频侧）：探测、编码、framemd5、全解码四处裸 `WaitForExit()` 全部换成
+  `Invoke-AudioNative`——异步读双流（顺手修掉 stdout/stderr 顺序读的死锁风险）、超时强杀进程树、
+  杀不掉就抛错。新增 `-ProbeTimeoutSeconds 120` / `-EncodeTimeoutSeconds`（-1 = 时长×6）/
+  `-VerifyTimeoutSeconds`（-1 = 时长×3）。编码期间**每 250ms 轮询取消文件**：
+  以前取消检查在 `Invoke-AudioEncode` 返回之后，ffmpeg 卡死时按取消完全无效。
+- **强杀后的临时产物**：引擎被 `TerminateProcess` 杀掉时它的 `finally` 不会执行，`.partial` 会留在磁盘上。
+  引擎现在把创建的临时路径登记到 `jobs/<jobId>.temps.txt`，队列只在强杀后删这些登记路径，
+  并再校验文件名含 `.partial`——不按 `*.partial.*` 通配，因为 `xxx.partial.mp4` 在本引擎里是合法源文件。
+- **三种取消语义**：`F8` 一次 = 文件边界停（引擎做完当前文件退出 90）；3 秒内再按 = 立即强杀
+  （当前文件不完成）；宽限 30 秒到点 = 自动强杀。`queue/README.md` 补了对照表，`F8` 的升级判定抽成
+  `QueueTui.ResolveCancelCurrent` 纯函数，自检直接断言两档边界。
+- **测试**：`fbe-queue selftest` 核心 49 → **58**（新增取消回退 7 项 + 强杀清理 1 项 + F8 两档 1 项），
+  `--engines` 69 → **78**；`Test-Audio-Encode` 17/17、`Test-Audio-Routing` 15/15、
+  `Test-Verify-Timeout` 与 `Test-Probe-Timeout` 全绿。`queue/README.md` 的"适用基线"从 V3.24.0 更到 V3.25.13。
 ## V3.25.12 — 每种输出方式都报不可写（2026-12-05）
 
 两件事叠在一起，一个是我们自己的 bug，一个是本机对进程的写入拦截。

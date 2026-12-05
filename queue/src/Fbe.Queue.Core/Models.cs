@@ -111,6 +111,22 @@ public sealed class BatchSettings
     public string VideoProfile { get; set; } = "live";
     public int VideoMinGainPercent { get; set; } = 5;
 
+    /// <summary>
+    /// 全解码验证超时秒数。-1 = 自动（引擎按媒体时长推导），0 = 不限时，>0 = 固定值。
+    /// 以前队列不传这个参数，引擎默认 0，等于队列派发的任务在验证阶段永远不限时：
+    /// 坏盘、断开的网络共享、卡死的解码器能把整批挂在那里。
+    /// </summary>
+    public int VerifyTimeoutSeconds { get; set; } = -1;
+
+    /// <summary>探测超时秒数（ffprobe）。与时长无关，固定值即可；0 = 不限时。</summary>
+    public int ProbeTimeoutSeconds { get; set; } = 120;
+
+    /// <summary>编码挂起看门狗秒数（视频）。0 = 关闭。</summary>
+    public int StallTimeoutSeconds { get; set; } = 600;
+
+    /// <summary>音频编码超时秒数。-1 = 自动（引擎按时长推导），0 = 不限时。</summary>
+    public int EncodeTimeoutSeconds { get; set; } = -1;
+
     public string ImageProfile { get; set; } = "photo";
     public string ImageTargetFormat { get; set; } = "Source";
     public int ImageQuality { get; set; }
