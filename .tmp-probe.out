@@ -1,7 +1,0 @@
-注意：默认位置（%LOCALAPPDATA%\FFmpegBatchEncoder）不可写，已改用：
-  状态目录：D:\Project\my\vibe-work\ffmpeg-batch-encoder\.tmp-fix\.fbe-queue\queue
-  日志目录：D:\Project\my\vibe-work\ffmpeg-batch-encoder\.tmp-fix\.fbe-queue\logs
-想换位置请用 --state-dir / --log-dir。
-[不可写] C:\Users\li\Documents  — UnauthorizedAccessException: Access to the path 'C:\Users\li\Documents\.fbe-write-probe-3c6b53fb' is denied.
-[不可写] E:\" D:\back D:\Project\my\vibe-work\ffmpeg-batch-encoder  — IOException: 文件名、目录名或卷标语法不正确。 : 'E:\" D:\back D:\Project\my\vibe-work\ffmpeg-batch-encoder'.
-2 个目录不可写。
