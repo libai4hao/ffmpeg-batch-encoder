@@ -15,15 +15,20 @@ HEVC 依旧不能解码的机器也能出缩略图，因为外壳取的是封面
 
   1. ffprobe 探测。没有视频流 -> SKIPPED_NOT_VIDEO；已有 attached_pic 且没给
      -Overwrite -> SKIPPED_HAS_COVER（不会静默替换你自己的封面）。
-  2. 取帧：默认在总时长的 10% 处取 1 帧，宽度不超过 -MaxWidth，JPEG 质量
-     -Quality。10% 而不是第 0 帧，是因为首帧常是黑场、台标或版权页。
+  2. 取帧：默认在总时长的 10% 处取 1 帧，长边不超过 -MaxEdge（别名 -MaxWidth），
+     JPEG 质量 -Quality。10% 而不是第 0 帧，是因为首帧常是黑场、台标或版权页。
      HDR（PQ / HLG）源走 zscale+tonemap，否则封面会发灰。
   3. 封装：源流全部原样 copy，追加封面作为最后一条视频流并标 attached_pic，
      +faststart，保留 chapters 与容器级元数据。
   4. 校验：临时文件先探测（封面存在、主视频编码/分辨率/时长/音轨/字幕数与源
      一致），通过后才原子替换；-DecodeVerify 再加一次全解码。
-  5. 替换：同一目录内 File.Replace，成功后删除备份，并恢复原来的创建/修改
-     时间，避免时间线被改写。
+  5. 替换：同一目录内 File.Replace，原文件进备份；时间戳恢复、可选全解码、清单
+     更新全部成功后，才删备份。任一步失败都把备份换回原处。
+
+并发与事务：每个目标先取引擎同款互斥（Global\FFmpegBatch_<sha256(产物)>，
+无权限时退 Local\），拿不到判 SKIPPED_LOCKED；临时文件与备份名都带本次运行的
+唯一后缀，两次运行/上次崩溃残留不会互相覆盖。旧版固定名 .thumb.tmp.bak 如果还
+在，只改名让位（.bak-<时间戳>），不会删。
 
 风险边界（务必先读）：
 
@@ -51,8 +56,8 @@ HEVC 依旧不能解码的机器也能出缩略图，因为外壳取的是封面
 .PARAMETER Percent
 取帧位置，占总时长的百分比，默认 10。
 
-.PARAMETER MaxWidth
-封面长边上限（像素），默认 640。竖屏源按高度限制，不会把竖屏拉成横屏。
+.PARAMETER MaxEdge
+封面长边上限（像素），默认 640。竖屏源按高度限制，不会把竖屏拉成横屏。旧名 -MaxWidth 仍可用（别名）。
 
 .PARAMETER Quality
 JPEG 质量 2-31，越小越好，默认 4（640 宽真实画面约 35~45 KB）。
@@ -68,7 +73,7 @@ JPEG 质量 2-31，越小越好，默认 4（640 宽真实画面约 35~45 KB）�
 失败或校验不通过时保留临时文件与封面图，便于排查。
 
 .PARAMETER KeepBackup
-替换前的原文件改名为 <base>.thumb.tmp.bak 留在原地，确认无误后自己删。产物是唯一副本时建议加。
+替换前的原文件改名为 <base>.thumb.tmp.<本次运行后缀>.bak 留在原地，确认无误后自己删。产物是唯一副本时建议加。
 
 .PARAMETER ReportPath
 逐条结果另存 CSV（UTF-8 带 BOM，Excel 直接打开）。
@@ -95,7 +100,7 @@ pwsh -NoProfile -File .\Add-VideoThumbnail.ps1 -Path "D:\Encoded\Movies" -Recurs
 
 .EXAMPLE
 # 想换成 25% 处、480 宽、更小的封面
-pwsh -NoProfile -File .\Add-VideoThumbnail.ps1 -Path "D:\Encoded\Movies" -Percent 25 -MaxWidth 480
+pwsh -NoProfile -File .\Add-VideoThumbnail.ps1 -Path "D:\Encoded\Movies" -Percent 25 -MaxEdge 480
 #>
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = "Medium")]
 param(
@@ -110,7 +115,8 @@ param(
     [int]$Percent = 10,
 
     [ValidateRange(160, 1920)]
-    [int]$MaxWidth = 640,
+    [Alias("MaxWidth")]
+    [int]$MaxEdge = 640,
 
     [ValidateRange(2, 31)]
     [int]$Quality = 4,
@@ -121,7 +127,7 @@ param(
 
     [switch]$KeepTemp,
 
-    # 保留替换前的原文件（<base>.thumb.tmp.bak）。产物是唯一副本时用：脚本校验通过才替换，
+    # 保留替换前的原文件（<base>.thumb.tmp.<本次运行后缀>.bak）。产物是唯一副本时用：脚本校验通过才替换，
     # 但校验通过不等于你想立刻失去原件。
     [switch]$KeepBackup,
 
@@ -320,7 +326,7 @@ function New-CoverImage {
         $VideoStream
     )
     $geometry = Get-DisplayGeometry $VideoStream
-    $target = Get-TargetSize $geometry $MaxWidth
+    $target = Get-TargetSize $geometry $MaxEdge
     $seek = 0.0
     if ($Duration -gt 0) { $seek = $Duration * ($Percent / 100.0) }
     $seekText = $seek.ToString("0.###", [Globalization.CultureInfo]::InvariantCulture)
@@ -426,8 +432,43 @@ function Test-FullDecode([string]$File) {
     if ($run.ExitCode -ne 0) { throw ("全解码校验失败（exit={0}）：{1}" -f $run.ExitCode, (Get-TailLine $run.StdErr)) }
 }
 
+function Get-StringSha256([string]$Text) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)))).Replace("-", "") }
+    finally { $sha.Dispose() }
+}
+
+function Get-TargetMutex([string]$Target) {
+    # 必须与 Compress-Video.ps1 用同一个名字：两个进程同时改同一个产物时，靠它互斥而不是
+    # 靠"希望不会撞上"。Global\ 跨会话；无权限（非管理员且无 SeCreateGlobalPrivilege）时退 Local\。
+    $hash = Get-StringSha256 $Target.ToLowerInvariant()
+    try { return [System.Threading.Mutex]::new($false, ("Global\FFmpegBatch_" + $hash)) }
+    catch { return [System.Threading.Mutex]::new($false, ("Local\FFmpegBatch_" + $hash)) }
+}
+
+function Get-ThumbnailParamSignatureLocal([string]$Mode, [int]$Percent, [int]$MaxEdge, [int]$Quality) {
+    # 与 Compress-Video.ps1 的 Get-ThumbnailParamSignature 逐字一致（含顺序）。两处一旦漂移，
+    # 回填后的清单会被引擎判成"封面参数变了"；Test-Thumbnail 的 AST 用例会比对这两个串。
+    if ($Mode -eq "none") { return "none" }
+    $parts = @($Mode)
+    if ($Mode -in @("auto", "frame")) { $parts += "percent=$Percent" }
+    $parts += "maxEdge=$MaxEdge"
+    $parts += "q=$Quality"
+    return ($parts -join "|")
+}
+
+function Restore-FromBackup([string]$Target, [string]$Backup) {
+    # 发布后失败（清单没写成、时间戳没恢复）的唯一善后方式：把原件换回来。换不回来时保留备份
+    # 并在结果里说明，绝不能悄悄删掉它——那是用户唯一的一份。
+    if (-not (Test-Path -LiteralPath $Backup -PathType Leaf)) { return $false }
+    try { [IO.File]::Replace($Backup, $Target, [NullString]::Value); return $true }
+    catch {
+        try { [IO.File]::Copy($Backup, $Target, $true); return $true } catch { return $false }
+    }
+}
+
 function Update-SidecarOutputBytes {
-    param([System.IO.FileInfo]$File, [long]$PreviousBytes, [long]$NewBytes, $CoverInfo)
+    param([System.IO.FileInfo]$File, [long]$PreviousBytes, [long]$NewBytes, $CoverInfo, [int]$OutputVideoStreamCount = 0, [string]$ThumbnailParamHash = "")
     # 续跑判定把 outputBytes 当复用键（Compress-Video.ps1 Test-ExistingOutput），回填后产物
     # 大了 30~50 KB；不改清单，下次续跑会判 stale 把整批重压一遍——那等于这次白干。
     $sidecarPath = $File.FullName + ".ffmpeg-batch.json"
@@ -448,9 +489,20 @@ function Update-SidecarOutputBytes {
     Copy-Item -LiteralPath $sidecarPath -Destination $backup -Force
     $manifest | Add-Member -NotePropertyName outputBytes -NotePropertyValue $NewBytes -Force
     $manifest | Add-Member -NotePropertyName thumbnailBackfilledUtc -NotePropertyValue ((Get-Date).ToUniversalTime().ToString("o")) -Force
+    # V3.24.0 契约字段：不写这几个键，引擎会把产物当成"旧清单 / 无封面"，续跑时要么 WARN、
+    # 要么（若 outputBytes 对不上）判 SKIPPED_INVALID_EXISTING 并整批重压。
+    $manifest | Add-Member -NotePropertyName thumbnailMode -NotePropertyValue "frame" -Force
+    $manifest | Add-Member -NotePropertyName thumbnailSource -NotePropertyValue "frame" -Force
+    $manifest | Add-Member -NotePropertyName thumbnailStatus -NotePropertyValue "created" -Force
     $manifest | Add-Member -NotePropertyName thumbnailWidth -NotePropertyValue $CoverInfo.Width -Force
     $manifest | Add-Member -NotePropertyName thumbnailHeight -NotePropertyValue $CoverInfo.Height -Force
     $manifest | Add-Member -NotePropertyName thumbnailBytes -NotePropertyValue $CoverInfo.Bytes -Force
+    if (-not [string]::IsNullOrWhiteSpace($ThumbnailParamHash)) {
+        $manifest | Add-Member -NotePropertyName thumbnailParamHash -NotePropertyValue $ThumbnailParamHash -Force
+    }
+    if ($OutputVideoStreamCount -gt 0) {
+        $manifest | Add-Member -NotePropertyName outputVideoStreamCount -NotePropertyValue $OutputVideoStreamCount -Force
+    }
     $temp = $sidecarPath + ".tmp"
     $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $temp -Encoding UTF8
     # [NullString]::Value 才是真 null：PowerShell 会把裸 $null 传给 string 参数变成空串，
@@ -466,15 +518,25 @@ function Invoke-BackfillOne([System.IO.FileInfo]$File) {
         SeekSeconds = 0.0; ElapsedMs = 0; Sidecar = ""; BackupPath = ""; Message = ""
     }
     $stopwatch = [Diagnostics.Stopwatch]::StartNew()
-    $tempMp4 = Join-Path $File.DirectoryName ($File.BaseName + ".thumb.tmp.mp4")
-    $tempJpg = Join-Path $File.DirectoryName ($File.BaseName + ".thumb.tmp.jpg")
-    $backup = Join-Path $File.DirectoryName ($File.BaseName + ".thumb.tmp.bak")
+    # 唯一后缀：同一目录并发跑两次、或上次崩溃留下同名临时文件时，不会互相覆盖/误删。
+    $runTag = [guid]::NewGuid().ToString("N").Substring(0, 8)
+    $tempMp4 = Join-Path $File.DirectoryName ("{0}.thumb.tmp.{1}.mp4" -f $File.BaseName, $runTag)
+    $tempJpg = Join-Path $File.DirectoryName ("{0}.thumb.tmp.{1}.jpg" -f $File.BaseName, $runTag)
+    $backup = Join-Path $File.DirectoryName ("{0}.thumb.tmp.{1}.bak" -f $File.BaseName, $runTag)
     $originalCreated = $File.CreationTimeUtc
     $originalWrite = $File.LastWriteTimeUtc
     $originalBytes = $File.Length
     $published = $false
+    $outputMutex = $null; $ownsOutputMutex = $false
 
     try {
+        # 与引擎同一把锁：批处理正在写这个目标时直接 SKIPPED_LOCKED，不排队、不碰文件。
+        $outputMutex = Get-TargetMutex $File.FullName
+        try { $ownsOutputMutex = $outputMutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $ownsOutputMutex = $true }
+        if (-not $ownsOutputMutex) {
+            $result.Status = "SKIPPED_LOCKED"; $result.Reason = "OUTPUT_IS_BEING_PROCESSED_BY_ANOTHER_INSTANCE"
+            return $result
+        }
         $probe = Get-Probe $File.FullName
         $streams = @(Get-Field $probe "streams" @())
         $videoStreams = @($streams | Where-Object { [string](Get-Field $_ "codec_type" "") -eq "video" })
@@ -525,34 +587,56 @@ function Invoke-BackfillOne([System.IO.FileInfo]$File) {
 
         if ($DecodeVerify) { Test-FullDecode $tempMp4 }
 
-        if (Test-Path -LiteralPath $backup -PathType Leaf) { Remove-Item -LiteralPath $backup -Force }
-        [IO.File]::Replace($tempMp4, $File.FullName, $backup)
-        if ($KeepBackup) {
-            # 唯一副本的归档：替换前的原文件留在原地，确认无误后自己删。
-            $result.BackupPath = $backup
-        } else {
-            Remove-Item -LiteralPath $backup -Force
+        # 旧版脚本用固定名 .thumb.tmp.bak：残留文件不静默删除，改名让位并记录。
+        $legacyBackup = Join-Path $File.DirectoryName ($File.BaseName + ".thumb.tmp.bak")
+        if (Test-Path -LiteralPath $legacyBackup -PathType Leaf) {
+            $parked = "{0}-{1}" -f $legacyBackup, (Get-Date -Format "yyyyMMdd-HHmmss")
+            Move-Item -LiteralPath $legacyBackup -Destination $parked -Force
+            $result.Message = "旧备份已改名为 " + (Split-Path -Leaf $parked)
         }
+        if (Test-Path -LiteralPath $backup -PathType Leaf) { throw "临时备份已存在，拒绝覆盖：$backup" }
+        $thumbnailParamHash = Get-StringSha256 (Get-ThumbnailParamSignatureLocal "frame" $Percent $MaxEdge $Quality)
+        [IO.File]::Replace($tempMp4, $File.FullName, $backup)
+        # published 紧跟 Replace：从这里开始任何失败都意味着"文件已经是新的"，终态必须区分，
+        # 否则下次续跑会把一个半成品当成"没动过"。
+        $published = $true
         [IO.File]::SetCreationTimeUtc($File.FullName, $originalCreated)
         [IO.File]::SetLastWriteTimeUtc($File.FullName, $originalWrite)
-        $published = $true
         if ($DecodeVerify) { Test-FullDecode $File.FullName }
 
         $result.CoverSource = "frame"
         $result.OutputBytes = (Get-Item -LiteralPath $File.FullName).Length
-        try {
-            $result.Sidecar = Update-SidecarOutputBytes -File $File -PreviousBytes $originalBytes -NewBytes $result.OutputBytes -CoverInfo $cover
-        } catch {
-            # 清单没写成不影响产物本身：文件已经有封面了，只是下次续跑可能把这条判 stale。
-            $result.Sidecar = "UPDATE_FAILED"
-            $result.Message = $_.Exception.Message
+        # 清单成功之前不能删备份：它是回滚的唯一依据。
+        $result.Sidecar = Update-SidecarOutputBytes -File $File -PreviousBytes $originalBytes -NewBytes $result.OutputBytes -CoverInfo $cover -OutputVideoStreamCount ($primaryStreams.Count + 1) -ThumbnailParamHash $thumbnailParamHash
+        if ($result.Sidecar -in @("NO_SIDECAR", "SIDECAR_SIZE_MISMATCH")) {
+            # 没有可信清单可改：产物已带封面，但保留备份并报告修复态，不替一个过期清单背书。
+            $result.BackupPath = $backup
+            Write-Warning ("{0}：清单状态 {1}，已保留备份 {2}" -f $File.Name, $result.Sidecar, $backup)
+        } elseif ($KeepBackup) {
+            # 唯一副本的归档：替换前的原文件留在原地，确认无误后自己删。
+            $result.BackupPath = $backup
+        } else {
+            Remove-Item -LiteralPath $backup -Force
         }
         $result.Status = "COVER_ADDED"; $result.Reason = "OK"
         if ($coverOrdinals.Count -gt 0) { $result.Reason = "REPLACED_EXISTING_COVER" }
         return $result
     } catch {
         if ($published) {
-            $result.Status = "FAILED_AFTER_PUBLISH"; $result.Reason = "POST_PUBLISH_CHECK"
+            # 发布后失败：先尝试把原件换回来。换回来就是一次干净的失败；换不回来才落
+            # FAILED_AFTER_PUBLISH 并保留备份，让用户看得见"文件现在是新的、但没验完"。
+            $restored = Restore-FromBackup -Target $File.FullName -Backup $backup
+            if ($restored) {
+                $result.Status = "FAILED"
+                $result.Reason = if ($_.Exception.Message -like "SIDECAR*") { "SIDECAR_UPDATE_FAILED_ROLLED_BACK" } else { "POST_PUBLISH_CHECK_ROLLED_BACK" }
+                try {
+                    [IO.File]::SetCreationTimeUtc($File.FullName, $originalCreated)
+                    [IO.File]::SetLastWriteTimeUtc($File.FullName, $originalWrite)
+                } catch {}
+            } else {
+                $result.Status = "FAILED_AFTER_PUBLISH"; $result.Reason = "POST_PUBLISH_CHECK"
+                $result.BackupPath = $backup
+            }
         } else {
             $result.Status = "FAILED"; $result.Reason = "REPACK_FAILED"
         }
@@ -563,11 +647,14 @@ function Invoke-BackfillOne([System.IO.FileInfo]$File) {
         $result.ElapsedMs = [int]$stopwatch.ElapsedMilliseconds
         if (-not $KeepTemp) {
             $temps = @($tempMp4, $tempJpg)
-            if (-not ($KeepBackup -and $published)) { $temps += $backup }
+            # 备份只在"已成功且不需要保留"时清；FAILED_AFTER_PUBLISH / NO_SIDECAR 时它是唯一退路。
+            if (-not $KeepBackup -and $result.BackupPath -eq "" -and $result.Status -eq "COVER_ADDED") { $temps += $backup }
             foreach ($temp in $temps) {
                 if (Test-Path -LiteralPath $temp -PathType Leaf) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
             }
         }
+        if ($ownsOutputMutex -and $null -ne $outputMutex) { try { $outputMutex.ReleaseMutex() } catch {} }
+        if ($null -ne $outputMutex) { $outputMutex.Dispose() }
     }
 }
 
@@ -598,7 +685,7 @@ if ($files.Count -eq 0) {
 
 # ---------- 逐条处理 ----------
 $rows = New-Object System.Collections.Generic.List[object]
-$counts = @{ COVER_ADDED = 0; SKIPPED_HAS_COVER = 0; SKIPPED_NOT_VIDEO = 0; SKIPPED_DECLINED = 0; WOULD_ADD = 0; FAILED = 0; FAILED_AFTER_PUBLISH = 0 }
+$counts = @{ COVER_ADDED = 0; SKIPPED_HAS_COVER = 0; SKIPPED_NOT_VIDEO = 0; SKIPPED_DECLINED = 0; SKIPPED_LOCKED = 0; WOULD_ADD = 0; FAILED = 0; FAILED_AFTER_PUBLISH = 0 }
 $index = 0
 
 foreach ($file in $files) {
@@ -628,6 +715,7 @@ foreach ($file in $files) {
         "WOULD_ADD" { Write-Host ("{0} {1}  {2}  (干跑，未落盘)" -f $tag, $row.Status, $file.Name) -ForegroundColor Cyan }
         "SKIPPED_HAS_COVER" { Write-Host ("{0} {1}  {2}  (已有封面，-Overwrite 可替换)" -f $tag, $row.Status, $file.Name) -ForegroundColor DarkGray }
         "SKIPPED_NOT_VIDEO" { Write-Host ("{0} {1}  {2}" -f $tag, $row.Status, $file.Name) -ForegroundColor DarkGray }
+        "SKIPPED_LOCKED" { Write-Host ("{0} {1}  {2}  (另一个实例正在处理同一产物)" -f $tag, $row.Status, $file.Name) -ForegroundColor DarkYellow }
         default { Write-Host ("{0} {1}  {2}`n      {3}" -f $tag, $row.Status, $file.Name, $row.Message) -ForegroundColor Red }
     }
 }
