@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 27
 <#
 .SYNOPSIS
     Test-Queue-Machine-Interface.ps1 — V3.23.0 三引擎机器接口测试（Task 5）。

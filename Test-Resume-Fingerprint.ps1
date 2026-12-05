@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 16
 # 续跑源指纹回归：验证"同大小、同 mtime、内容不同"的源不会被复用。
 # 视频侧 3.14.0 之前只比 size+mtime，会把它误判成 SKIPPED_EXISTS；本测试先在真机上把这条路径
 # 钉死，再验证 -ResumeFingerprint metadata 是显式选择的弱口径（复用），以及旧清单（没有

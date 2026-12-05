@@ -1,4 +1,5 @@
 ﻿#Requires -Version 5.1
+# TEST-COUNT: 57
 
 <#
 .SYNOPSIS
@@ -563,6 +564,14 @@ foreach ($row in $script:Results) {
     }
     Write-Host ("[{0}] {1} / {2}" -f $row.Verdict, $row.Area, $row.Check) -ForegroundColor $color
     if ($row.Verdict -ne "PASS") { Write-Host ("       期望：{0}`n       实测：{1}" -f $row.Expected, $row.Actual) -ForegroundColor $color }
+}
+
+# 计数自校验：本文件的断言写在 if/else 与 foreach 里，静态行数不等于运行条数，
+# 所以运行完拿 TEST-COUNT 对一次实际条数；不相等说明文档里的"N 项"已经过期。
+$declaredCount = [int][regex]::Match((Get-Content -LiteralPath $PSCommandPath -Raw), '(?m)^#\s*TEST-COUNT:\s*(\d+)\s*$').Groups[1].Value
+if ($script:Results.Count -ne $declaredCount) {
+    $fail++
+    Write-Host ("[FAIL] 计数 / TEST-COUNT {0} ≠ 实际 {1} 项" -f $declaredCount, $script:Results.Count) -ForegroundColor Red
 }
 
 Write-Host ""

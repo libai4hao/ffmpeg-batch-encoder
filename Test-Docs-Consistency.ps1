@@ -147,6 +147,57 @@ foreach ($m in [regex]::Matches($videoText, '"(?:INFO|WARN|ERROR|DEBUG)"\s+"([^"
 $badEvents = @($eventTokens | Where-Object { $_ -cnotmatch '^[a-z][a-z0-9-]*$' } | Sort-Object -Unique)
 Assert-That ($badEvents.Count -eq 0) "事件 / 事件标识为 kebab-case" ("不规范：" + ($badEvents -join ", "))
 
+# ----------------------------------------------
+# 7. 测试计数：脚本里的 TEST-COUNT ↔ README / CODE-MAP 的"N 项"
+# ----------------------------------------------
+# 只对"断言数与文档数字"负责，不重跑测试。数字的唯一出处是各测试脚本顶部的
+# `# TEST-COUNT: N`；静态行数只在"一条断言一行、无分支"时才等于运行数，
+# Test-Media-Contract 的断言写在 if/else 与 foreach 里（静态 65 行 → 运行 57 项），
+# 所以对它的静态计数只报告、不判等。
+$countedTests = @(
+    @{ Name = "Test-Thumbnail.ps1"; StaticReliable = $true },
+    @{ Name = "Test-Manifest-Migration.ps1"; StaticReliable = $true },
+    @{ Name = "Test-Resume-Fingerprint.ps1"; StaticReliable = $true },
+    @{ Name = "Test-Media-Contract.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Queue-Machine-Interface.ps1"; StaticReliable = $true }
+)
+foreach ($spec in $countedTests) {
+    $name = $spec["Name"]
+    $path = Join-Path $repo $name
+    $text = Get-Content -LiteralPath $path -Raw
+    $issues = @()
+
+    $markers = @([regex]::Matches($text, '(?m)^#\s*TEST-COUNT:\s*(\d+)\s*$') | ForEach-Object { [int]$_.Groups[1].Value })
+    if ($markers.Count -ne 1) {
+        $issues += "TEST-COUNT 标记 $($markers.Count) 个（应为 1）"
+    }
+
+    $declared = if ($markers.Count -eq 1) { $markers[0] } else { -1 }
+
+    # 静态行数：Assert-That / Add-Result 的调用行（排除函数定义）。
+    $staticCount = [regex]::Matches($text, '(?m)^\s*(?:Assert-That|Add-Result)\s+').Count
+    if ($spec["StaticReliable"] -and $declared -ge 0 -and $staticCount -ne $declared) {
+        $issues += "静态断言 $staticCount 行 ≠ TEST-COUNT $declared"
+    }
+
+    # 文档计数：同一行内、脚本名之后第一次出现的"N 项"。
+    $docFound = @()
+    foreach ($docPair in @(@{ Label = "README"; Body = $readme }, @{ Label = "CODE-MAP"; Body = $map })) {
+        $pattern = [regex]::Escape($name) + '[^\r\n]{0,900}?(\d+)\s*项'
+        # 某份文档没写数字不算错（README 的部分条目只描述覆盖面），但只要写了就必须对。
+        $hits = @([regex]::Matches($docPair["Body"], $pattern) | ForEach-Object { [int]$_.Groups[1].Value })
+        foreach ($h in $hits) {
+            $docFound += $h
+            if ($declared -ge 0 -and $h -ne $declared) {
+                $issues += "$($docPair["Label"]) 写 $h 项，脚本标记 $declared"
+            }
+        }
+    }
+    if ($docFound.Count -eq 0) { $issues += "README / CODE-MAP 都没写 '$name' 的项数" }
+
+    Assert-That ($issues.Count -eq 0) ("计数 / {0}" -f $name) ("TEST-COUNT=$declared 静态=$staticCount 文档=" + (($docFound | Sort-Object -Unique) -join "/") + "；" + ($issues -join "；"))
+}
+
 $total = $passed + $failures.Count
 if ($failures.Count -gt 0) {
     Write-Host ""

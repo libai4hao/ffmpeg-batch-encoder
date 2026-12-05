@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 28
 # 旧清单指纹补写回归（V3.15.1）：Repair-ResumeManifest.ps1 的两条底线必须成立——
 #   1) 只补"大小 + 修改时间 + 产物大小都对得上"的条目，任一条不符就不许改清单；
 #   2) 补完之后 hash 续跑必须真的复用（SKIPPED_EXISTS、产物不被重写），而不是再重压一遍。

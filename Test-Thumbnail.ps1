@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 53
 # Compress-Video.ps1 的 V3.24.0 封面回归：本文件先覆盖函数级用例（Commit 1 口径）。
 # 端到端用例（真的编码一条带封面流的产物）在 Commit 2 接入后追加，理由见
 # docs/V3.24.0-THUMBNAIL-COVER-PLAN.md §8。
