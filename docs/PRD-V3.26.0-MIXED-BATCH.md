@@ -125,8 +125,8 @@ Batch.KindOf(segment) / Batch.KindsUsed() / Batch.KindSummary()
 
 ## 10. 验收
 
-- `fbe-queue selftest`：101/101（新增 8 项：混合预设、混合建批、类型汇总文案、混合追加、分组不跨类型、图片单独成组、按段选引擎、快照往返）。
-- `fbe-queue selftest --engines`：122/122（新增 E2：真起三个引擎跑完混合批次）。
+- `fbe-queue selftest`：103/103（新增 8 项：混合预设、混合建批、类型汇总文案、混合追加、分组不跨类型、图片单独成组、按段选引擎、快照往返）。
+- `fbe-queue selftest --engines`：124/124（新增 E2：真起三个引擎跑完混合批次）。
 - `Test-Docs-Consistency`：27/27。
 - 实机 CLI：`mixed <目录> --out <输出根>` → 建混合批次 3 段，`status` 显示 `类型锁：混合`、`当前批次：混合（视频 1 / 图片 1 / 音频 1）`。
 

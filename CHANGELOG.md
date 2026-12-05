@@ -21,8 +21,8 @@
   `RetryFailed` 清掉上一轮的验证级别/清单/RunId/FPS/速度/ETA/编码器/字节数。
 - **文档契约**：`Test-Docs-Consistency` 新增一项，比对 `MediaKinds.VideoExtensions` 与
   `Compress-Video.ps1` 的 `$script:VideoExtensions`，两份 25 个扩展名必须一致。
-- **回归**：`selftest` 101/101（+13 项：公共根 6、卷根 2、跨卷分组 3、跳过口径 1、重试清理 1）、
-  `selftest --engines` 122/122、`Test-Docs-Consistency` 27/27。
+- **回归**：`selftest` 103/103（+15 项：公共根 6、卷根 2、跨卷分组 3、混合单类首建 1、进度解码 1、跳过口径 1、重试清理 1）、
+  `selftest --engines` 124/124、`Test-Docs-Consistency` 27/27。
 - **口径**：`-ChunkSize > 1` 只建议用于大量小文件；电影/动漫保持 1。图片段仍是"一段多图 + 批次级状态"，
   分块组内的段在整组结束前保持 Running——两条作为已知限制保留。
 ## V3.26.0 — 一个批次同时装视频、图片、音频（2026-12-06）

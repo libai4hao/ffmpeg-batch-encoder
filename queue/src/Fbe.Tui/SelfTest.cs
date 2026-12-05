@@ -151,10 +151,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 101;
+    public const int CoreCheckCount = 103;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 122;
+    public const int EngineCheckCount = 124;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -500,6 +500,25 @@ public static class SelfTest
             && reloaded.LockedMediaKind == MediaKind.Mixed
             && reloaded.CurrentBatch.KindsUsed().Count == 3,
             $"锁={reloaded.LockedMediaKind} 类型数={reloaded.CurrentBatch?.KindsUsed().Count}");
+
+        // 回归（V3.26.0 P1）：选了混合模式、但第一次只拖一类时，批次仍须是「混合」。
+        // 以前按"首次输入有几类"判，单类会退化成视频批，第二次加图片就被单类型锁拒绝。
+        var firstState = Path.Combine(state, "mixed-first-one-kind");
+        using var firstService = new QueueService(new QueueStore(firstState), repoRoot, logs);
+        firstService.UpdateDefaults(d =>
+        {
+            preset.Apply(d);
+            OutputSettings.UseExternal(d, Path.Combine(state, "mixed-first-out"));
+        });
+        var firstAdd = firstService.Add(new[] { Path.Combine(videoDir, "v1.mp4") });
+        var firstBatch = firstService.CurrentBatch;
+        var secondAdd = firstService.Add(new[] { Path.Combine(mixedDir, "m2.jpg") });
+        Add("混合模式", "混合预设下首次只加一类仍建 Mixed 批次（第二次加图片不被锁拒）",
+            firstAdd.BatchCreated && firstBatch is not null
+            && firstBatch.MediaKind == MediaKind.Mixed
+            && firstService.LockedMediaKind == MediaKind.Mixed
+            && secondAdd.AcceptedCount == 1,
+            $"首批类型={firstBatch?.MediaKind} 锁={firstService.LockedMediaKind} 二次接受={secondAdd.AcceptedCount}");
     }
 
     private static void CoreReconcileChecks(string state, string repoRoot, string logs, string videoDir)
@@ -678,7 +697,9 @@ public static class SelfTest
         {
             State = SegmentState.Completed,
             Inputs = { @"D:\in\b.mp4" },
-            SkipReason = "SKIPPED_ALREADY_HEVC",
+            // 机器口径看逐文件 status；reason 是自由文本，故意写成非 SKIPPED 前缀，证明不再按 reason 误判。
+            FileStatus = "SKIPPED_ALREADY_HEVC",
+            SkipReason = "GAIN_BELOW_THRESHOLD: source=100 output=120",
             StartedUtc = now.AddSeconds(-8),
             FinishedUtc = now.AddSeconds(-7)
         };
@@ -1314,6 +1335,25 @@ public static class SelfTest
             Add("重试清理", "RetryFailed 清掉上一轮的验证/清单/指标字段", cleared,
                 $"state={retrySegment.State} validation={retrySegment.ValidationLevel ?? "(null)"} sourceBytes={retrySegment.SourceBytes?.ToString() ?? "(null)"}");
         }
+
+        // 进度解码（V3.26.1）：多字节字符被读边界切断时，不能把整行解坏后静默丢掉。
+        // 先只写半个"编"字，读一次；再补全整行，用上次 offset 继续读，最终必须解出完整 JSON 行。
+        var progressPath = Path.Combine(work, "progress-utf8.jsonl");
+        var line = "{\"stage\":\"编码\",\"percent\":42,\"source\":\"D:\\\\a\\\\x.mp4\",\"index\":1,\"total\":2}";
+        var lineBytes = Encoding.UTF8.GetBytes(line + "\n");
+        var cut = Encoding.UTF8.GetBytes("{\"stage\":\"").Length + 1;
+        File.WriteAllBytes(progressPath, lineBytes[..cut]);
+        var progressSegment = new Segment { Inputs = { @"D:\a\x.mp4" } };
+        var progressGroup = new RunGroup { Segments = new[] { progressSegment } };
+        var remainder = new List<byte>();
+        var progressOffset = EngineRunner.ReadProgress(progressPath, 0, remainder, progressGroup, _ => { });
+        var stageAfterPartial = progressSegment.Stage;
+        File.WriteAllBytes(progressPath, lineBytes);
+        progressOffset = EngineRunner.ReadProgress(progressPath, progressOffset, remainder, progressGroup, _ => { });
+        Add("进度解码", "UTF-8 多字节字符跨读截断后仍能解出整行",
+            stageAfterPartial.Length == 0 && progressSegment.Stage == "编码"
+            && Math.Abs(progressSegment.Percent - 42) < 0.001,
+            $"截断时 stage=「{stageAfterPartial}」→ 补全后 stage=「{progressSegment.Stage}」 percent={progressSegment.Percent}");
     }
 
     /// <summary>

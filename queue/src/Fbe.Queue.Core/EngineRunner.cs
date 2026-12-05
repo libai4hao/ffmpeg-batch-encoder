@@ -739,7 +739,7 @@ public sealed class EngineRunner
     /// 读取按字节缓冲、按换行切行后再解码：一次读到的块可能正好切断多字节字符，
     /// 先解码再切行会把那一行解坏并静默丢弃。
     /// </summary>
-    private static long ReadProgress(string path, long offset, List<byte> remainder, RunGroup group, Action<Segment> onProgress)
+    internal static long ReadProgress(string path, long offset, List<byte> remainder, RunGroup group, Action<Segment> onProgress)
     {
         if (!File.Exists(path)) return offset;
 
