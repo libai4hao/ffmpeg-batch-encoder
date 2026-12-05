@@ -208,6 +208,44 @@ try {
     Invoke-Ffmpeg @('-hide_banner','-nostdin','-y','-v','error','-f','lavfi','-i','color=c=yellow:s=400x400','-frames:v','1',$square)
     Assert-That ((Test-ThumbnailImage $square 640 "" (16.0 / 9.0) $false).Ok) '校验 / 方图不比对画幅' 'source 模式被画幅检查误杀'
     Assert-That (-not (Test-ThumbnailImage $square 640 "" (16.0 / 9.0) $true).Ok) '校验 / frame 模式仍比对画幅' 'frame 模式放过了明显不同的宽高比'
+
+    # ---------------------------------------------------------------- 9. 双流端到端
+    # 前面都是函数级断言：argv 拼错了、-map 顺序错了、-c:v 没限域，它们照样全绿。
+    # 这里真的跑一次引擎，用 ffprobe 数流：封面必须是"第二条 video 流 + attached_pic=mjpeg"，
+    # 主视频仍是唯一的非封面流；-Thumbnail none 必须回到单流。
+    $engine = Join-Path $repo 'Compress-Video.ps1'
+    $pwshExe = (Get-Process -Id $PID).Path
+    $e2eIn = Join-Path $work 'e2e-in'
+    New-Item -ItemType Directory -Path $e2eIn | Out-Null
+    Copy-Item -LiteralPath $landscape -Destination (Join-Path $e2eIn 'clip.mp4')
+    $e2eOut = Join-Path $work 'e2e-out'
+    & $pwshExe -NoProfile -File $engine -InputPath $e2eIn -OutputPath $e2eOut -Encoder x265 -Preset ultrafast -CRF 34 -MinGainPercent 0 -EstimateSampleSeconds 0 -Thumbnail frame -NoProgress 2>&1 | Out-Null
+    $engineExit = $LASTEXITCODE
+    $e2eFile = Join-Path $e2eOut 'clip.hevc.mp4'
+    Assert-That ($engineExit -eq 0 -and (Test-Path -LiteralPath $e2eFile)) '端到端 / 带封面编码成功' "exit=$engineExit"
+    if (Test-Path -LiteralPath $e2eFile) {
+        $e2eStreams = @(Get-ObjectField (Get-Probe $e2eFile) 'streams' @())
+        $e2eVideos = @($e2eStreams | Where-Object { [string](Get-ObjectField $_ 'codec_type' '') -eq 'video' })
+        $e2eCovers = @($e2eVideos | Where-Object { [int](Get-ObjectField (Get-ObjectField $_ 'disposition') 'attached_pic' 0) -eq 1 })
+        $e2ePrimary = @($e2eVideos | Where-Object { [int](Get-ObjectField (Get-ObjectField $_ 'disposition') 'attached_pic' 0) -ne 1 })
+        Assert-That ($e2eVideos.Count -eq 2 -and $e2ePrimary.Count -eq 1) '端到端 / 恰两条视频流（1 主 + 1 封面）' "video=$($e2eVideos.Count) primary=$($e2ePrimary.Count)"
+        Assert-That ($e2eCovers.Count -eq 1 -and [string](Get-ObjectField $e2eCovers[0] 'codec_name' '') -eq 'mjpeg') '端到端 / 封面是 mjpeg attached_pic' "covers=$($e2eCovers.Count) codec=$([string](Get-ObjectField $e2eCovers[0] 'codec_name' ''))"
+        if ($e2eCovers.Count -eq 1) {
+            $coverLong = [math]::Max([int](Get-ObjectField $e2eCovers[0] 'width' 0), [int](Get-ObjectField $e2eCovers[0] 'height' 0))
+            Assert-That ($coverLong -ge 160 -and $coverLong -le 642) '端到端 / 封面长边受控' "long=$coverLong"
+        }
+        Assert-That ([string](Get-ObjectField $e2ePrimary[0] 'codec_name' '') -eq 'hevc') '端到端 / 主视频没被封面顶掉' "primary=$([string](Get-ObjectField $e2ePrimary[0] 'codec_name' ''))"
+    }
+
+    $noneOut = Join-Path $work 'e2e-none'
+    & $pwshExe -NoProfile -File $engine -InputPath $e2eIn -OutputPath $noneOut -Encoder x265 -Preset ultrafast -CRF 34 -MinGainPercent 0 -EstimateSampleSeconds 0 -Thumbnail none -NoProgress 2>&1 | Out-Null
+    $noneFile = Join-Path $noneOut 'clip.hevc.mp4'
+    Assert-That ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $noneFile)) '端到端 / none 模式编码成功' "exit=$LASTEXITCODE"
+    if (Test-Path -LiteralPath $noneFile) {
+        $noneStreams = @(Get-ObjectField (Get-Probe $noneFile) 'streams' @())
+        $noneCovers = @($noneStreams | Where-Object { [string](Get-ObjectField $_ 'codec_type' '') -eq 'video' -and [int](Get-ObjectField (Get-ObjectField $_ 'disposition') 'attached_pic' 0) -eq 1 })
+        Assert-That ($noneCovers.Count -eq 0) '端到端 / none 不写封面流' "covers=$($noneCovers.Count)"
+    }
 }
 finally {
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }

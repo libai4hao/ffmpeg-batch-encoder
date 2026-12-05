@@ -68,8 +68,10 @@ param(
     # attached_pic stream so Explorer can draw a thumbnail for HEVC without the system decoder. none
     # keeps the V3.23 behaviour; frame always takes a frame; source only uses the source's own cover
     # and produces nothing when there is none; auto prefers a usable source cover and falls back to a
-    # frame. Default stays none until commit 4 switches it, so this commit changes no output.
-    [ValidateSet("none","auto","frame","source")][string]$Thumbnail = "none",
+    # frame. auto is the default from V3.24.0: an archive without a cover is indistinguishable from
+    # "the file is broken" in Explorer. Existing outputs are never re-encoded for this (see the
+    # output-without-thumbnail WARN); -Thumbnail none opts out, also for privacy.
+    [ValidateSet("none","auto","frame","source")][string]$Thumbnail = "auto",
     # Seek position as a percentage of duration. 10% skips the black frame / logo / title card that
     # the first frame usually is, without landing in the middle of the content.
     [ValidateRange(0,95)][int]$ThumbnailPercent = 10,
@@ -3699,7 +3701,6 @@ try {
     }
     $summary | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:SummaryFile -Encoding UTF8
     $script:SummaryWritten = $true
-    "SRC={0} OUT={1} DIFF={2} T1={3} T2={4} T3={5}" -f $verifiedSourceBytes,$verifiedOutputBytes,($verifiedSourceBytes - $verifiedOutputBytes),$verifiedSourceBytes.GetType().FullName,$verifiedOutputBytes.GetType().FullName,($verifiedSourceBytes - $verifiedOutputBytes).GetType().FullName | Add-Content -LiteralPath (Join-Path $env:TEMP "dbg3118.txt")
     $verifiedSavingsBytes = Get-VerifiedSavings -SourceBytes $verifiedSourceBytes -OutputBytes $verifiedOutputBytes
     Write-Log ("本批净值：源 {0} → 已验证产物 {1}，减少 {2}（{3:N2}%）| 耗时 {4} | 平均 {5:N2} 倍速" -f (Format-ByteSize $verifiedSourceBytes),(Format-ByteSize $verifiedOutputBytes),(Format-ByteSize $verifiedSavingsBytes),$verifiedReductionPercent,(Format-Clock $batchElapsed.TotalSeconds),$(if ($batchElapsed.TotalSeconds -gt 0) { [double](Get-SafeSum -Items $verifiedRows -Property "DurationSeconds") / $batchElapsed.TotalSeconds } else { 0 })) "INFO" "batch-net" @{ verifiedSourceBytes=$verifiedSourceBytes; verifiedOutputBytes=$verifiedOutputBytes; savedBytes=$verifiedSavingsBytes; verifiedReductionPercent=$verifiedReductionPercent; elapsedSeconds=[math]::Round($batchElapsed.TotalSeconds,1) } -Key -Tone ok
     Write-Log "批次结束 | 发现=$($files.Count) 成功=$success 失败=$failed 跳过=$skipped | 新编码输出=$(Format-ByteSize $outputBytesAll) | 已验证输出=$(Format-ByteSize $verifiedOutputBytes) | 已验证压缩率=$verifiedReductionPercent% | 完整解码验证=$($fullDecodeVerifiedRows.Count)/$($verifiedRows.Count)（仅结构 $($structureOnlyRows.Count)，等级未知 $($unknownValidationRows.Count)） | 报告=$script:CsvFile" "INFO" "batch-finish" @{ filesFound=$files.Count; success=$success; failed=$failed; skipped=$skipped; encodedOutputBytes=$outputBytesAll; verifiedOutputBytes=$verifiedOutputBytes; verifiedSourceBytes=$verifiedSourceBytes; verifiedFileCount=$verifiedRows.Count; fullDecodeVerifiedFileCount=$fullDecodeVerifiedRows.Count; structureOnlyFileCount=$structureOnlyRows.Count; unknownValidationFileCount=$unknownValidationRows.Count; summary=$script:SummaryFile; report=$script:CsvFile } -Key -Tone batch
