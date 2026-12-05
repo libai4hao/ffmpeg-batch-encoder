@@ -18,7 +18,7 @@ public sealed class QueueService : IDisposable
 
     private Task? _worker;
     private bool _paused;
-    private Segment? _runningSegment;
+    private RunGroup? _runningGroup;
     private bool _disposed;
 
     public event Action<string>? Message;
@@ -40,7 +40,9 @@ public sealed class QueueService : IDisposable
     public bool IsPaused { get { lock (_gate) return _paused; } }
     public Batch? CurrentBatch { get { lock (_gate) return _snapshot.CurrentBatch; } }
     public IReadOnlyList<Batch> History { get { lock (_gate) return _snapshot.History.ToList(); } }
-    public Segment? RunningSegment { get { lock (_gate) return _runningSegment; } }
+    public Segment? RunningSegment { get { lock (_gate) return _runningGroup?.Segments.FirstOrDefault(); } }
+    /// <summary>当前分组大小（分块派发时 &gt;1），界面用来提示"这一趟有多个文件"。</summary>
+    public int RunningGroupSize { get { lock (_gate) return _runningGroup?.Segments.Count ?? 0; } }
     public BatchSettings Defaults { get { lock (_gate) return _snapshot.Defaults; } }
 
     public void UpdateDefaults(Action<BatchSettings> mutate)
@@ -377,23 +379,28 @@ public sealed class QueueService : IDisposable
 
     public void CancelCurrent()
     {
-        Segment? running;
-        lock (_gate) running = _runningSegment;
-        if (running is null)
+        RunGroup? group;
+        lock (_gate) group = _runningGroup;
+        if (group is null || group.Segments.Count == 0)
         {
             Raise("当前没有运行中的任务。");
             return;
         }
 
         // 直接写取消文件：即使引擎进程尚未注册到 runner 也不会丢（避免启动竞态）
-        var ok = WriteCancelFile(running);
-        _runner.RequestCancel(running);   // 已注册时顺便启动宽限计时
-        _store.AppendEvent("cancel-current", new { segmentId = running.Id, requested = ok });
+        var ok = WriteCancelFile(group.Segments[0]);
+        _runner.RequestCancel(group);   // 已注册时顺便启动宽限计时
+        _store.AppendEvent("cancel-current", new { groupId = group.Id, jobId = group.JobId, requested = ok });
         Raise(ok
-            ? $"已请求取消：{running.DisplayName}（引擎在阶段边界退出，超时 {_runner.CancelGraceSeconds}s 则终止进程树）。"
+            ? $"已请求取消：{DescribeGroup(group)}（引擎在文件边界退出，超时 {_runner.CancelGraceSeconds}s 则终止进程树）。"
             : "取消请求写入失败。");
         Changed?.Invoke();
     }
+
+    private static string DescribeGroup(RunGroup group) =>
+        group.Segments.Count <= 1
+            ? group.Segments[0].DisplayName
+            : $"{group.Segments[0].DisplayName} 等 {group.Segments.Count} 个文件（本组）";
 
     private static bool WriteCancelFile(Segment segment)
     {
@@ -431,10 +438,10 @@ public sealed class QueueService : IDisposable
             _store.Save(_snapshot);
         }
 
-        var running = _runningSegment;
-        if (running is not null)
+        var running = _runningGroup;
+        if (running is not null && running.Segments.Count > 0)
         {
-            WriteCancelFile(running);
+            WriteCancelFile(running.Segments[0]);
             _runner.RequestCancel(running);
         }
         _store.AppendEvent("cancel-batch", new { });
@@ -461,6 +468,7 @@ public sealed class QueueService : IDisposable
                 segment.State = SegmentState.Pending;
                 segment.Attempt++;
                 segment.JobId = null;
+                segment.RunGroupId = null;
                 segment.ProgressPath = null;
                 segment.ResultPath = null;
                 segment.CancelPath = null;
@@ -537,7 +545,7 @@ public sealed class QueueService : IDisposable
     {
         while (!_cts.IsCancellationRequested)
         {
-            Segment? next = null;
+            RunGroup? group = null;
             Batch? batch = null;
 
             lock (_gate)
@@ -545,63 +553,181 @@ public sealed class QueueService : IDisposable
                 var current = _snapshot.CurrentBatch;
                 if (!_paused && current is not null && current.HasActiveSegments())
                 {
-                    next = current.Segments.FirstOrDefault(s => s.State == SegmentState.Pending);
-                    if (next is not null)
+                    var pending = current.Segments.Where(s => s.State == SegmentState.Pending).ToList();
+                    if (pending.Count > 0)
                     {
+                        // R5：一次一个分组。ChunkSize=1 时就是 V3.24 的"每文件一个进程"；
+                        // >1 时把连续的 Pending 段合成一次 -InputListPath 调用，省掉每文件的 pwsh+ffmpeg 启动开销。
+                        var take = 1;
+                        if (current.MediaKind != MediaKind.Image && current.Settings.ChunkSize > 1)
+                        {
+                            take = Math.Min(current.Settings.ChunkSize, pending.Count);
+                        }
+
+                        var picked = pending.Take(take).ToList();
+                        var jobId = Guid.NewGuid().ToString("N");
+                        var progressPath = Path.Combine(_store.JobsDir, jobId + ".progress.jsonl");
+                        var resultPath = Path.Combine(_store.JobsDir, jobId + ".result.json");
+                        var cancelPath = Path.Combine(_store.JobsDir, jobId + ".cancel");
+
+                        group = new RunGroup
+                        {
+                            Segments = picked,
+                            JobId = jobId,
+                            ProgressPath = progressPath,
+                            ResultPath = resultPath,
+                            CancelPath = cancelPath
+                        };
+
+                        foreach (var segment in picked)
+                        {
+                            segment.State = SegmentState.Running;
+                            segment.StartedUtc = DateTime.UtcNow;
+                            segment.JobId = jobId;
+                            segment.RunGroupId = picked.Count > 1 ? group.Id : null;
+                            segment.ProgressPath = progressPath;
+                            segment.ResultPath = resultPath;
+                            segment.CancelPath = cancelPath;
+                        }
+
+                        _runningGroup = group;
                         batch = current;
-                        next.State = SegmentState.Running;
-                        next.StartedUtc = DateTime.UtcNow;
-                        next.JobId = Guid.NewGuid().ToString("N");
-                        next.ProgressPath = Path.Combine(_store.JobsDir, next.JobId + ".progress.jsonl");
-                        next.ResultPath = Path.Combine(_store.JobsDir, next.JobId + ".result.json");
-                        next.CancelPath = Path.Combine(_store.JobsDir, next.JobId + ".cancel");
-                        _runningSegment = next;
                         RecomputeLocked();
                         _store.Save(_snapshot);
                     }
                 }
             }
 
-            if (next is null || batch is null)
+            if (group is null || batch is null)
             {
                 try { await _signal.WaitAsync(TimeSpan.FromMilliseconds(500), _cts.Token).ConfigureAwait(false); }
                 catch (OperationCanceledException) { break; }
                 continue;
             }
 
-            _store.AppendEvent("segment-start", new { segmentId = next.Id, jobId = next.JobId, inputs = next.Inputs });
+            _store.AppendEvent("segment-start", new
+            {
+                groupId = group.Id,
+                jobId = group.JobId,
+                inputs = group.Segments.SelectMany(s => s.Inputs).ToList()
+            });
 
             EngineOutcome outcome;
             try
             {
-                outcome = await _runner.RunAsync(batch, next, _ => { }, _cts.Token).ConfigureAwait(false);
+                outcome = await _runner.RunAsync(batch, group, _ => { }, _cts.Token).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 outcome = new EngineOutcome { ExitCode = -1, Status = "failed", ResultMissing = true };
-                Raise($"任务异常：{next.DisplayName} — {ex.Message}");
+                Raise($"任务异常：{DescribeGroup(group)} — {ex.Message}");
             }
 
             lock (_gate)
             {
-                ApplyOutcomeLocked(next, outcome);
-                if (ReferenceEquals(_runningSegment, next)) _runningSegment = null;
+                ApplyGroupOutcomeLocked(group, outcome);
+                if (ReferenceEquals(_runningGroup, group)) _runningGroup = null;
                 RecomputeLocked();
                 _store.Save(_snapshot);
             }
 
             _store.AppendEvent("segment-finish", new
             {
-                segmentId = next.Id,
-                jobId = next.JobId,
+                groupId = group.Id,
+                jobId = group.JobId,
                 exitCode = outcome.ExitCode,
                 status = outcome.Status,
-                state = next.State.ToString()
+                states = group.Segments.Select(s => s.State.ToString()).ToList()
             });
 
-            Raise($"{next.DisplayName} → {next.State}（exit={outcome.ExitCode}）。");
+            Raise($"{DescribeGroup(group)} → {string.Join("/", group.Segments.Select(s => s.State.ToString()).Distinct())}（exit={outcome.ExitCode}）。");
             Changed?.Invoke();
         }
+    }
+
+    private static void ApplyGroupOutcomeLocked(RunGroup group, EngineOutcome outcome)
+    {
+        // 引擎没给逐文件结果（V3.24 之前的引擎）且只有一个段：退回批次级判定，行为与旧版一致。
+        if (outcome.Files.Count == 0 && group.Segments.Count == 1)
+        {
+            ApplyOutcomeLocked(group.Segments[0], outcome);
+            return;
+        }
+
+        var byPath = new Dictionary<string, EngineFileResult>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in outcome.Files)
+        {
+            var key = SafeFullPath(file.Path);
+            if (key is null) continue;
+            byPath[key] = file;
+        }
+
+        var cancelled = outcome.Killed ||
+                        outcome.ExitCode == 90 ||
+                        string.Equals(outcome.Status, "cancelled", StringComparison.OrdinalIgnoreCase);
+
+        foreach (var segment in group.Segments)
+        {
+            segment.FinishedUtc = DateTime.UtcNow;
+            segment.ExitCode = outcome.ExitCode;
+            segment.EngineStatus = outcome.Status;
+            segment.RunId = outcome.RunId;
+            segment.ManifestPath = outcome.ManifestPath;
+
+            EngineFileResult? file = null;
+            foreach (var input in segment.Inputs)
+            {
+                var key = SafeFullPath(input);
+                if (key is not null && byPath.TryGetValue(key, out var hit)) { file = hit; break; }
+            }
+
+            var note = new StringBuilder();
+            if (outcome.Killed) note.Append("取消超时，进程树已终止；");
+            if (outcome.ResultMissing) note.Append("result.json 缺失；");
+            if (outcome.LogPath is not null) note.Append($"日志 {outcome.LogPath}");
+
+            if (file is not null)
+            {
+                segment.OutputPath = file.Output;
+                segment.SkipReason = file.SkipReason;
+                segment.ValidationLevel = file.ValidationLevel;
+                var detail = new StringBuilder();
+                if (!string.IsNullOrWhiteSpace(file.Status)) detail.Append($"引擎状态={file.Status}；");
+                if (!string.IsNullOrWhiteSpace(file.SkipReason)) detail.Append($"原因={file.SkipReason}；");
+                if (!string.IsNullOrWhiteSpace(file.ValidationLevel)) detail.Append($"验证={file.ValidationLevel}；");
+                segment.Message = (detail.ToString() + note).TrimEnd('；');
+                segment.State = ClassifyFileStatus(file.Status);
+            }
+            else if (cancelled)
+            {
+                segment.Message = ("分组在处理到该文件之前被取消；" + note).TrimEnd('；');
+                segment.State = SegmentState.Cancelled;
+            }
+            else
+            {
+                segment.Message = ("引擎结果里没有该文件的记录；" + note).TrimEnd('；');
+                segment.State = SegmentState.Failed;
+            }
+        }
+    }
+
+    /// <summary>把引擎的逐文件状态映射成段状态。口径与引擎自己的统计一致：
+    /// SUCCESS/COMPLETED/PLANNED 与普通 SKIPPED_* 视为完成；FAILED 与三种"需人工处理"的
+    /// SKIPPED_*（INVALID/STALE/UNTRACKED_EXISTING）视为失败。</summary>
+    private static SegmentState ClassifyFileStatus(string status)
+    {
+        var s = (status ?? "").Trim().ToUpperInvariant();
+        if (s is "SUCCESS" or "COMPLETED" or "PLANNED") return SegmentState.Completed;
+        if (s is "SKIPPED_INVALID_EXISTING" or "SKIPPED_STALE_EXISTING" or "SKIPPED_UNTRACKED_EXISTING") return SegmentState.Failed;
+        if (s.StartsWith("SKIPPED")) return SegmentState.Completed;
+        return SegmentState.Failed;
+    }
+
+    private static string? SafeFullPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        try { return Path.GetFullPath(path); }
+        catch { return null; }
     }
 
     private static void ApplyOutcomeLocked(Segment segment, EngineOutcome outcome)
@@ -670,11 +796,11 @@ public sealed class QueueService : IDisposable
         _cts.Cancel();
         try { _worker?.Wait(TimeSpan.FromSeconds(5)); } catch { /* 忽略 */ }
 
-        var running = _runningSegment;
-        if (running is not null)
+        var running = _runningGroup;
+        if (running is not null && running.Segments.Count > 0)
         {
             // 退出前请求协作取消，避免留下半成品
-            WriteCancelFile(running);
+            WriteCancelFile(running.Segments[0]);
             _runner.RequestCancel(running);
         }
 

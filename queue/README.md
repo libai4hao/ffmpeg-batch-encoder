@@ -22,8 +22,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe            # 启动 TUI
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 20 项
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 核心逻辑 23 项
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 41 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -34,6 +34,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--state-dir` | 队列状态目录（`queue-v1.json`、`queue-events.jsonl`、`jobs/`） | `%LOCALAPPDATA%\FFmpegBatchEncoder\queue` |
 | `--log-dir` | 队列日志目录（每任务 `queue-<jobId>.log`） | `%LOCALAPPDATA%\FFmpegBatchEncoder\logs` |
 | `--repo` | 引擎脚本所在仓库根目录 | 自动查找 |
+| `--chunk-size` | 视频/音频一次派发最多合并 N 个文件（1~500） | 1（每文件一个进程） |
 
 ## 2. 入队方式（拖动 = 粘贴路径）
 
@@ -94,10 +95,16 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 原子快照、事件日志、崩溃恢复、源文件只读。
 
 未做（后续）：真 OLE 拖放（需 WPF）、跨类型排队（按决策直接拒绝）、多 Worker 并发、
-报告 Review Bundle、精确 ETA、视频/音频 `-InputListPath`（当前视频/音频每文件一个 Segment）。
+报告 Review Bundle、精确 ETA。
+
+分块派发（V3.25.0）：`--chunk-size N`（或 `BatchSettings.ChunkSize`）>1 时，视频/音频把连续的 Pending 段
+合成一次引擎调用——列表写到队列自己的 `jobs/<jobId>.inputlist.txt`（UTF-8 无 BOM，不写源目录）并传
+`-InputListPath`，引擎 result 的 `files[]` 再按路径映射回每个 Segment。默认 1，即每文件一个进程，
+与 V3.24 行为一致；图片忽略此项。
 
 已知限制：
 
+- `ChunkSize` 在入队时随批次设置锁定，只对之后新建的批次生效；已入队的批次不会因为改了默认值而变化。
 - 取消是协作式的：引擎在阶段边界检查取消文件；超时后前端终止进程树，此时引擎来不及清理的
   `*.partial.*` 不会被前端删除（partial 不带 jobId，前端不做猜测性删除），只记日志。
 - 图片转 JPEG 时前端自动传 `-AlphaBackground "255 255 255"`（引擎要求，否则启动即报错）。
@@ -107,8 +114,10 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 
 ## 7. 自检覆盖
 
-`fbe-queue selftest`（20 项核心）与 `fbe-queue selftest --engines`（共 34 项）覆盖：
+`fbe-queue selftest`（23 项核心）与 `fbe-queue selftest --engines`（共 41 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
-崩溃对账、路径解析、音频/视频/图片真实引擎端到端、运行中追加、运行中拒绝其它类型、
-取消当前段（exit 90 / Cancelled）、取消后无 partial 残留、全程源文件 SHA-256 不变、
+崩溃对账、路径解析、分块派发（默认 `ChunkSize=1`、单文件分组仍走 `-InputPath`、多文件分组改用
+`-InputListPath` 且列表落在 jobs 目录/无 BOM）、音频/视频/图片真实引擎端到端、运行中追加、
+运行中拒绝其它类型、取消当前段（exit 90 / Cancelled）、取消后无 partial 残留、
+`ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、全程源文件 SHA-256 不变、
 队列快照不写入源目录。

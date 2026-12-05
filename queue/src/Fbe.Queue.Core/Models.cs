@@ -56,6 +56,8 @@ public sealed class Segment
     public int Attempt { get; set; } = 1;
 
     public string? JobId { get; set; }
+    /// <summary>同一次引擎进程调用（分块派发）里的所有 Segment 共享一个 RunGroupId；单文件派发时为空。</summary>
+    public string? RunGroupId { get; set; }
     public string? ProgressPath { get; set; }
     public string? ResultPath { get; set; }
     public string? CancelPath { get; set; }
@@ -109,6 +111,14 @@ public sealed class BatchSettings
 
     public string AudioPreset { get; set; } = "archive";
     public double AudioMinGainPercent { get; set; } = 2;
+
+    /// <summary>
+    /// 视频/音频一次派发最多合并多少个文件（V3.25.0 的 -InputListPath）。
+    /// 1 = 每文件一个引擎进程（V3.24 行为，进程启动开销最大但取消/重试粒度最细）。
+    /// >1 = 连续 Pending 段合成一次调用，引擎在文件边界检查取消；逐文件结果由 result.files 映射回各段。
+    /// 图片忽略此项（引擎本来就收 string[]）。
+    /// </summary>
+    public int ChunkSize { get; set; } = 1;
 
     public BatchSettings Clone() => (BatchSettings)MemberwiseClone();
 }

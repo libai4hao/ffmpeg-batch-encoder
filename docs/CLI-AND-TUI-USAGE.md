@@ -211,14 +211,34 @@ $job = [guid]::NewGuid().ToString('N')
 ```
 
 progress 字段：`stage`、`percent`、`fps`、`speed`、`etaSeconds`、`encoder`、`sourceBytes`、`outputBytes`、`timestampUtc`（部分阶段字段为空）。
-result 字段：`exitCode`、`status`（`completed` / `failed` / `cancelled`）、`output`、`skipReason`、`manifestPath`、`validationLevel`、`jobId`、`runId`。
+result 字段：`exitCode`、`status`（`completed` / `failed` / `cancelled`）、`output`、`skipReason`、`manifestPath`、`validationLevel`、`jobId`、`runId`，
+以及 V3.25.0 起的 `files[]`（`path` / `status` / `output` / `skipReason` / `validationLevel`，每个输入文件一条）。
 
-行为约定（`Test-Queue-Machine-Interface.ps1` 27 项锁死）：
+行为约定（`Test-Queue-Machine-Interface.ps1` 33 项锁死）：
 
 - 取消：引擎在 probe/编码/校验/发布阶段边界检查取消文件，退出码 **90**、`status=cancelled`，不留半成品，源文件 SHA-256 不变。
 - progress 写失败（目录不存在等）：记 `queue-progress-write-failed`，**降级继续编码**，不影响结果。
 - result 写失败：记 `queue-result-write-failed`，真实退出码不受影响。
 - 不传 `QueueJobId`：不写 progress/result，也不看取消文件。
+
+### 4.2.1 列表输入 `-InputListPath`（V3.25.0，视频/音频）
+
+一次运行处理多个散落文件（目录扫描做不到的场景，例如前端把用户逐个挑出来的文件合成一批）：
+
+```powershell
+# 列表：UTF-8 文本，一行一个文件路径；空行与 # 开头行忽略，条目去重
+@("D:\Videos\a.mp4", "D:\Videos\sub\b.mkv") | Set-Content -Encoding utf8 "D:\Queue\job.inputlist.txt"
+.\Compress-Video.ps1 -InputListPath "D:\Queue\job.inputlist.txt" -OutputPath "D:\Encoded\Out" -ExitWithCode `
+  -QueueJobId $job -QueueProgressPath "D:\Queue\$job.progress.jsonl" `
+  -QueueResultPath "D:\Queue\$job.result.json" -CancelFilePath "D:\Queue\$job.cancel"
+```
+
+- 与 `-InputPath` **互斥**：两者必须且只能给一个（同时给或都不给都在启动即报错退出）。
+- 列表模式不扫描目录：`-Recursive` / `-ExcludeAmbiguousExtensions` 对条目无效；缺失或扩展名不符的条目跳过，并记一条 WARN `input-list-entries-skipped`。
+- 输出镜像根取所有条目的公共父目录；条目跨盘时只能用 `-OutputMode source`。
+- 逐文件结果在 result 的 `files[]` 里——批次级 `exitCode`/`status` 只说明这一趟跑得怎么样，前端要按 `files[].path` 映射回每个文件。
+
+`fbe-queue` 的 `--chunk-size N`（默认 1）就是靠它把连续多个 Pending 段合成一次调用；N=1 时行为与 V3.24 完全一致。
 
 ### 4.3 自建 TUI 的最小做法
 
@@ -246,10 +266,10 @@ result 字段：`exitCode`、`status`（`completed` / `failed` / `cancelled`）�
 
 | 脚本 | 关键参数 |
 |---|---|
-| `Compress-Video.ps1` | `-InputPath -OutputPath -OutputMode -Profile -Encoder -CRF -Preset -Recursive -Plan -MaxHeight -MaxShortEdge -MinGainPercent -Thumbnail -InterlacePolicy -StallTimeoutSeconds -VerifyTimeoutSeconds -ProbeTimeoutSeconds -NoProgress -ExitWithCode` |
+| `Compress-Video.ps1` | `-InputPath -InputListPath -OutputPath -OutputMode -Profile -Encoder -CRF -Preset -Recursive -Plan -MaxHeight -MaxShortEdge -MinGainPercent -Thumbnail -InterlacePolicy -StallTimeoutSeconds -VerifyTimeoutSeconds -ProbeTimeoutSeconds -NoProgress -ExitWithCode` |
 | `Run-NightBatch.ps1` | `-ConfigPath -LiveInput -MovieInput -MmdInput -OutputRoot -Recursive -NoProgress -ExitWithCode`（其余透传） |
 | `Compress-Image.ps1` | `-InputPath -OutputPath -OutputMode -Profile -TargetFormat -Quality -MaxLongEdge -AlphaBackground -MaxWorkers -WhatIf -RequireCompleteFile -VipsPath -ExitWithCode` |
-| `Compress-Audio.ps1` | `-InputPath -OutputPath -OutputMode -Preset -AudioMinGainPercent -WhatIf -ExitWithCode` |
+| `Compress-Audio.ps1` | `-InputPath -InputListPath -OutputPath -OutputMode -Preset -AudioMinGainPercent -WhatIf -ExitWithCode` |
 | `Compress-AudioForUpload.ps1` | `-InputPath -MaxSizeMB -BitrateKbps -MinBitrateKbps -SplitMode -WhatIf -ExitWithCode` |
 | `Search-Logs.ps1` | `-Root -Keyword -Status -Profile -MediaType -RecordType -FailuresOnly -Since -Last -ExportCsv` |
 | `Add-VideoThumbnail.ps1` | `-Path -Recurse -Include -Percent -MaxEdge -Quality -Overwrite -DecodeVerify -SidecarDirectory -ReportPath` |

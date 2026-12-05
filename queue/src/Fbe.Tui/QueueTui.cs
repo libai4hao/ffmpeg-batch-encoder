@@ -15,7 +15,7 @@ namespace Fbe.Tui;
 /// </summary>
 public static class QueueTui
 {
-    public static int Run(string stateDir, string repoRoot, string logDir)
+    public static int Run(string stateDir, string repoRoot, string logDir, int? chunkSize = null)
     {
         var instanceKey = Program.PipeNameFor(stateDir);
         Mutex mutex;
@@ -38,6 +38,8 @@ public static class QueueTui
 
         var store = new QueueStore(stateDir);
         using var service = new QueueService(store, repoRoot, logDir);
+        // 分块大小只影响之后新建的批次（设置在入队时锁定），改默认值不会动正在跑的批次。
+        if (chunkSize is > 0) service.UpdateDefaults(d => d.ChunkSize = chunkSize.Value);
 
         var messages = new List<string>();
         void PushMessage(string m)

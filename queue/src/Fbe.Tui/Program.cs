@@ -17,6 +17,7 @@ public static class Program
         string? stateDir = null;
         string? repoRoot = null;
         string? logDir = null;
+        int? chunkSize = null;
         var rest = new List<string>();
 
         for (var i = 0; i < args.Length; i++)
@@ -34,6 +35,14 @@ public static class Program
                 case "--log-dir":
                     if (i + 1 >= args.Length) return Usage("--log-dir 需要目录参数");
                     logDir = args[++i];
+                    break;
+                case "--chunk-size":
+                    if (i + 1 >= args.Length) return Usage("--chunk-size 需要整数参数");
+                    if (!int.TryParse(args[++i], out var parsedChunk) || parsedChunk < 1 || parsedChunk > 500)
+                    {
+                        return Usage("--chunk-size 必须是 1~500 的整数");
+                    }
+                    chunkSize = parsedChunk;
                     break;
                 default:
                     rest.Add(args[i]);
@@ -63,7 +72,7 @@ public static class Program
                 return Usage();
 
             case "add":
-                return AddCommand(stateDir, repoRoot, logDir, rest.Skip(1).ToList());
+                return AddCommand(stateDir, repoRoot, logDir, rest.Skip(1).ToList(), chunkSize);
 
             case "status":
                 return StatusCommand(stateDir);
@@ -77,7 +86,7 @@ public static class Program
             }
 
             case "tui":
-                return QueueTui.Run(stateDir, repoRoot, logDir);
+                return QueueTui.Run(stateDir, repoRoot, logDir, chunkSize);
 
             default:
                 return Usage($"未知命令：{command}");
@@ -100,9 +109,12 @@ public static class Program
               --state-dir <目录>   队列状态目录（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\queue）
               --log-dir <目录>     队列日志目录（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\logs）
               --repo <目录>        引擎脚本所在仓库根目录（默认自动向上查找）
+              --chunk-size <N>     视频/音频一次派发最多合并 N 个文件（默认 1 = 每文件一个进程）；
+                                   只对之后新建的批次生效，已入队的批次设置已锁定
 
-            TUI 按键：
-              a 添加  s 开始  p 暂停/继续  c 取消当前  C 取消整批  r 重试失败  x 清理完成  q 退出
+            TUI 按键（功能键为主，中文输入法会吞掉单字母）：
+              Enter/F2 添加  F5 开始  F7 暂停/继续  F8 取消当前  F9 取消整批  F3 重试  F4 清理  F12 退出
+              （英文输入下 a s p c C r x q 同样可用）
             """);
         return error is null ? 0 : 1;
     }
@@ -132,7 +144,7 @@ public static class Program
         return "FbeQueue-" + hash;
     }
 
-    private static int AddCommand(string stateDir, string repoRoot, string logDir, List<string> paths)
+    private static int AddCommand(string stateDir, string repoRoot, string logDir, List<string> paths, int? chunkSize)
     {
         var inputs = new List<string>();
         foreach (var p in paths) inputs.AddRange(MediaKinds.SplitInputLine(p));
@@ -151,6 +163,7 @@ public static class Program
 
         var store = new QueueStore(stateDir);
         using var service = new QueueService(store, repoRoot, logDir);
+        if (chunkSize is > 0) service.UpdateDefaults(d => d.ChunkSize = chunkSize.Value);
         var outcome = service.Add(inputs);
         Console.WriteLine(outcome.Message);
         Console.WriteLine($"队列状态目录：{store.StateDir}");

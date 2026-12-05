@@ -1,5 +1,18 @@
 # Changelog
 
+## V3.25.0 — 队列前端与引擎列表输入（2026-12-05）
+
+给三个引擎配了一个常驻队列前端 `fbe-queue`（.NET 10 + Terminal.Gui 2.6，源码在 `queue/`），并为它补上"一次进程处理多个散落文件"的能力：视频/音频引擎新增 `-InputListPath`，队列按 `ChunkSize` 把连续的 Pending 段合成一次调用。默认 `ChunkSize=1`，即每文件一个进程，V3.24 的行为完全不变。
+
+- **队列前端 MVP**（`queue/`，`fbe-queue.exe`）：把文件/文件夹拖进终端窗口即粘贴路径入队；子命令 `tui`（默认）/ `add` / `status` / `selftest` / `help`，选项 `--state-dir` / `--log-dir` / `--repo` / `--chunk-size`。队列规则：R1 单类型锁、R2 同类型追加为新 Pending 段、R3 混合输入（空队列整次拒绝、有锁只接受同类型）、R4 不移动源文件、R5 单活动批次单 Worker。**按键以功能键为主**（Enter/F2 添加、F5 开始、F7 暂停/继续、F8 取消当前、F9 取消整批、F3 重试、F4 清理、F12 退出）：实测中文输入法会吞掉单字母热键，字母键只在英文输入下可用。
+- **引擎 `-InputListPath`（视频/音频）**：与 `-InputPath` 互斥，两者必须且只能给一个（同时给或都不给都在启动即抛错）。列表为 UTF-8 文本、一行一个路径，空行与 `#` 开头行忽略、条目去重，缺失或扩展名不符的条目跳过并记一条 WARN `input-list-entries-skipped`；镜像根取所有条目的公共父目录（`Get-CommonAncestorDir`），跨盘且非 `-OutputMode source` 时抛错。列表模式不扫描目录，所以"输出目录不能位于输入目录之内"的检查在列表模式下跳过。视频侧扩展名集合只定义一次（`$script:VideoExtensions` + `Test-VideoFileName`），`Get-VideoNameInfo` 复用同一份，避免两处漂移。
+- **逐文件结果 `files[]`**：队列把多个文件合成一次运行时，批次级 `exitCode`/`status` 只能说明"这一趟跑得怎么样"，每个文件成功/跳过/失败必须单独给，否则前端无法映射回每个 Segment。`Write-QueueResult` 新增 `-Files`（`Get-QueueFileResults`，与 CSV 报表同源，字段 `path/status/output/skipReason/validationLevel`），取消与正常结束两条路径都写。
+- **队列按 chunk 分组派发**：`BatchSettings.ChunkSize`（默认 1；>1 时视频/音频把连续 Pending 段合成一次调用，图片忽略）、`Segment.RunGroupId`；`EngineRunner` 新增 `RunGroup` / `EngineFileResult` / `EngineOutcome.Files`，`BuildArguments` 在非图片且输入 >1 时把列表写到队列自己的 `jobs/<jobId>.inputlist.txt`（UTF-8 无 BOM，**不写源目录**）并传 `-InputListPath`；`QueueService` 用 `_runningGroup` 取代 `_runningSegment`，组内共享 jobId 与三个队列文件路径，`ApplyGroupOutcomeLocked` 按 `files[]` 的路径映射回各段（无 `files[]` 且单段时退回旧的批次级判定）。
+- **测试**：`fbe-queue selftest` 核心 23 项（新增分块派发 3 项：默认 `ChunkSize=1`、单文件分组仍走 `-InputPath`、多文件分组改用 `-InputListPath` 且列表落在 jobs 目录/无 BOM）、`--engines` 真实引擎端到端 41 项（新增 E7：`ChunkSize=2` 合成一次调用、共享 jobId、逐文件结果映射回各段、两个文件各自产出）；`Test-Queue-Machine-Interface.ps1` 27 → 33 项（新增 Run 8 列表模式 + `files[]`、Run 9 互斥校验）；`Test-Docs-Consistency.ps1` 22 项全绿（`CODE-MAP` §6 已收录 `-InputListPath`）。
+- **踩坑**：视频引擎里 `$files = if ($script:ListMode) { @($script:ListFiles) } else { @(Get-VideoFiles … | Sort-Object FullName) }` 会抛 `Argument types do not match`（if 表达式赋值与管道展开的组合），改成显式 `if/else` 两段赋值后通过。
+
+**已知限制**：`ChunkSize` 只对之后新建的批次生效（设置在入队时锁定）；列表模式不做目录扫描，因此 `-Recursive` / `-ExcludeAmbiguousExtensions` 对列表条目无效；WPF 真拖放前端仍是方案阶段，未实现（评估与推荐见仓库外的评审文档）。
+
 ## V3.24.0 — 内嵌封面默认开启（2026-12-05）
 
 没装 HEVC 视频扩展的 Windows 上，本工具压出来的 `.hevc.mp4` 在资源管理器里是"空白图标"，和坏文件长得一样：外壳要解一帧才知道画什么，而它解不了 HEVC。V3.24.0 让每条产物自带一张 `attached_pic` 静帧，外壳直接取封面，不解码视频。

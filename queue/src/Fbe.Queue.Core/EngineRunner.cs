@@ -5,6 +5,29 @@ using System.Text.Json;
 
 namespace Fbe.Queue.Core;
 
+public sealed class EngineFileResult
+{
+    public string Path { get; init; } = "";
+    public string Status { get; init; } = "";
+    public string? Output { get; init; }
+    public string? SkipReason { get; init; }
+    public string? ValidationLevel { get; init; }
+}
+
+/// <summary>
+/// 一次引擎进程调用。V3.24 之前恒为 1 个 Segment；V3.25.0 起视频/音频可按 BatchSettings.ChunkSize
+/// 把多个连续 Pending 段合成一次调用（引擎 -InputListPath），所有段共享 jobId 与三个队列文件路径。
+/// </summary>
+public sealed class RunGroup
+{
+    public string Id { get; init; } = Guid.NewGuid().ToString("N");
+    public required IReadOnlyList<Segment> Segments { get; init; }
+    public string JobId { get; set; } = "";
+    public string ProgressPath { get; set; } = "";
+    public string ResultPath { get; set; } = "";
+    public string CancelPath { get; set; } = "";
+}
+
 public sealed class EngineOutcome
 {
     public int ExitCode { get; init; }
@@ -17,6 +40,9 @@ public sealed class EngineOutcome
     public bool ResultMissing { get; init; }
     public bool Killed { get; init; }
     public string? LogPath { get; init; }
+
+    /// <summary>引擎 result.json 的 files[]（V3.25.0）：每个输入文件一行结果。单文件运行也可能带。</summary>
+    public IReadOnlyList<EngineFileResult> Files { get; init; } = Array.Empty<EngineFileResult>();
 }
 
 /// <summary>
@@ -71,7 +97,7 @@ public sealed class EngineRunner
         _ => throw new InvalidOperationException("未知的媒体类型")
     };
 
-    public List<string> BuildArguments(Batch batch, Segment segment, string jobId, string progressPath, string resultPath, string cancelPath)
+    public List<string> BuildArguments(Batch batch, RunGroup group, string jobId, string progressPath, string resultPath, string cancelPath)
     {
         var settings = batch.Settings;
         var args = new List<string>
@@ -79,20 +105,31 @@ public sealed class EngineRunner
             "-NoProfile", "-NonInteractive", "-File", ScriptFor(batch.MediaKind)
         };
 
+        var inputs = group.Segments.SelectMany(s => s.Inputs).ToList();
+
         if (batch.MediaKind == MediaKind.Image)
         {
             // 图片引擎 -InputPath 是 string[]：一个 Segment 带多个路径
             args.Add("-InputPath");
-            args.AddRange(segment.Inputs);
+            args.AddRange(inputs);
+        }
+        else if (inputs.Count > 1)
+        {
+            // V3.25.0：视频/音频一次跑多个散落文件。列表文件放在队列自己的 jobs 目录，
+            // 不写源目录（源目录只读是硬规则）；引擎按行读取，绝对路径一行一个。
+            var listPath = Path.Combine(_store.JobsDir, jobId + ".inputlist.txt");
+            File.WriteAllText(listPath, string.Join(Environment.NewLine, inputs) + Environment.NewLine, new UTF8Encoding(false));
+            args.Add("-InputListPath");
+            args.Add(listPath);
         }
         else
         {
-            if (segment.Inputs.Count != 1)
+            if (inputs.Count != 1)
             {
-                throw new InvalidOperationException($"{MediaKinds.KindLabel(batch.MediaKind)} Segment 只能带一个输入文件。");
+                throw new InvalidOperationException($"{MediaKinds.KindLabel(batch.MediaKind)} 分组里没有输入文件。");
             }
             args.Add("-InputPath");
-            args.Add(segment.Inputs[0]);
+            args.Add(inputs[0]);
         }
 
         if (string.Equals(settings.OutputMode, "source", StringComparison.OrdinalIgnoreCase))
@@ -175,13 +212,13 @@ public sealed class EngineRunner
         public bool Killed { get; set; }
     }
 
-    public bool RequestCancel(Segment segment)
+    public bool RequestCancel(RunGroup group)
     {
-        if (!_running.TryGetValue(segment.Id, out var job)) return false;
+        if (!_running.TryGetValue(group.Id, out var job)) return false;
         job.CancelRequestedUtc ??= DateTime.UtcNow;
         try
         {
-            // 引擎在阶段边界检查取消文件，退出码 90
+            // 引擎在文件边界检查取消文件，退出码 90
             File.WriteAllText(job.CancelPath, "cancel");
             return true;
         }
@@ -191,9 +228,9 @@ public sealed class EngineRunner
         }
     }
 
-    public bool KillTree(Segment segment)
+    public bool KillTree(RunGroup group)
     {
-        if (!_running.TryGetValue(segment.Id, out var job)) return false;
+        if (!_running.TryGetValue(group.Id, out var job)) return false;
         job.Killed = true;
         try
         {
@@ -206,16 +243,21 @@ public sealed class EngineRunner
         }
     }
 
-    public async Task<EngineOutcome> RunAsync(Batch batch, Segment segment, Action<Segment> onProgress, CancellationToken ct)
+    public async Task<EngineOutcome> RunAsync(Batch batch, RunGroup group, Action<Segment> onProgress, CancellationToken ct)
     {
-        var jobId = segment.JobId ?? Guid.NewGuid().ToString("N");
+        var jobId = string.IsNullOrWhiteSpace(group.JobId) ? Guid.NewGuid().ToString("N") : group.JobId;
         var jobsDir = _store.JobsDir;
-        var progressPath = Path.Combine(jobsDir, jobId + ".progress.jsonl");
-        var resultPath = Path.Combine(jobsDir, jobId + ".result.json");
-        var cancelPath = Path.Combine(jobsDir, jobId + ".cancel");
+        var progressPath = string.IsNullOrWhiteSpace(group.ProgressPath) ? Path.Combine(jobsDir, jobId + ".progress.jsonl") : group.ProgressPath;
+        var resultPath = string.IsNullOrWhiteSpace(group.ResultPath) ? Path.Combine(jobsDir, jobId + ".result.json") : group.ResultPath;
+        var cancelPath = string.IsNullOrWhiteSpace(group.CancelPath) ? Path.Combine(jobsDir, jobId + ".cancel") : group.CancelPath;
         var logPath = Path.Combine(_logDir, $"queue-{jobId}.log");
 
-        var args = BuildArguments(batch, segment, jobId, progressPath, resultPath, cancelPath);
+        group.JobId = jobId;
+        group.ProgressPath = progressPath;
+        group.ResultPath = resultPath;
+        group.CancelPath = cancelPath;
+
+        var args = BuildArguments(batch, group, jobId, progressPath, resultPath, cancelPath);
 
         var psi = new ProcessStartInfo
         {
@@ -240,7 +282,7 @@ public sealed class EngineRunner
         }
 
         var job = new RunningJob { Process = process, Job = jobObject, CancelPath = cancelPath };
-        _running[segment.Id] = job;
+        _running[group.Id] = job;
 
         // 取消可能在进程启动前就已写入取消文件（QueueService 直接写文件）：
         // 这里补记取消时间，宽限超时后仍能终止进程树。
@@ -273,7 +315,7 @@ public sealed class EngineRunner
                     try { File.WriteAllText(cancelPath, "cancel"); } catch { /* 忽略 */ }
                 }
 
-                progressOffset = ReadProgress(progressPath, progressOffset, remainder, segment, onProgress);
+                progressOffset = ReadProgress(progressPath, progressOffset, remainder, group, onProgress);
 
                 if (job.CancelRequestedUtc is not null &&
                     DateTime.UtcNow - job.CancelRequestedUtc.Value > TimeSpan.FromSeconds(CancelGraceSeconds))
@@ -290,7 +332,7 @@ public sealed class EngineRunner
 
             await Task.WhenAll(outTask, errTask).ConfigureAwait(false);
             // 收尾再读一次进度，拿到最终 publish 阶段
-            ReadProgress(progressPath, progressOffset, remainder, segment, onProgress);
+            ReadProgress(progressPath, progressOffset, remainder, group, onProgress);
 
             // 必须在 Dispose 之前取：Dispose 之后 ExitCode 读不到
             exitCode = SafeExitCode(process);
@@ -298,13 +340,13 @@ public sealed class EngineRunner
         }
         finally
         {
-            _running.TryRemove(segment.Id, out _);
+            _running.TryRemove(group.Id, out _);
             try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { /* 忽略 */ }
             jobObject.Dispose();   // KILL_ON_JOB_CLOSE：残留 ffmpeg 一并终止
             process.Dispose();
         }
 
-        LogLine(logPath, $"[queue] 结束 exit={exitCode} status={result?.Status ?? "(无 result)"}");
+        LogLine(logPath, $"[queue] 结束 exit={exitCode} status={result?.Status ?? "(无 result)"} files={result?.Files.Count ?? 0}");
 
         return new EngineOutcome
         {
@@ -317,7 +359,8 @@ public sealed class EngineRunner
             RunId = result?.RunId,
             ResultMissing = result is null,
             Killed = job.Killed,
-            LogPath = logPath
+            LogPath = logPath,
+            Files = result is null ? Array.Empty<EngineFileResult>() : result.Files
         };
     }
 
@@ -365,6 +408,7 @@ public sealed class EngineRunner
         public string? ManifestPath { get; init; }
         public string? ValidationLevel { get; init; }
         public string? RunId { get; init; }
+        public List<EngineFileResult> Files { get; init; } = new();
     }
 
     private static ResultDto? ReadResult(string path)
@@ -381,6 +425,27 @@ public sealed class EngineRunner
                 string? Get(string name) => root.TryGetProperty(name, out var v) && v.ValueKind != JsonValueKind.Null
                     ? v.GetString()
                     : null;
+
+                var files = new List<EngineFileResult>();
+                if (root.TryGetProperty("files", out var filesElement) && filesElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in filesElement.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
+                        string? Item(string name) => item.TryGetProperty(name, out var v) && v.ValueKind != JsonValueKind.Null
+                            ? v.GetString()
+                            : null;
+                        files.Add(new EngineFileResult
+                        {
+                            Path = Item("path") ?? "",
+                            Status = Item("status") ?? "",
+                            Output = Item("output"),
+                            SkipReason = Item("skipReason"),
+                            ValidationLevel = Item("validationLevel")
+                        });
+                    }
+                }
+
                 return new ResultDto
                 {
                     Status = Get("status"),
@@ -388,7 +453,8 @@ public sealed class EngineRunner
                     SkipReason = Get("skipReason"),
                     ManifestPath = Get("manifestPath"),
                     ValidationLevel = Get("validationLevel"),
-                    RunId = Get("runId")
+                    RunId = Get("runId"),
+                    Files = files
                 };
             }
             catch
@@ -399,8 +465,8 @@ public sealed class EngineRunner
         return null;
     }
 
-    /// <summary>增量读取 progress JSONL，只取最后一行渲染；percent 由引擎保证单调不减。</summary>
-    private static long ReadProgress(string path, long offset, StringBuilder remainder, Segment segment, Action<Segment> onProgress)
+    /// <summary>增量读取 progress JSONL，只取最后一行渲染；percent 由引擎保证单调不减。分组内各段共享同一进度。</summary>
+    private static long ReadProgress(string path, long offset, StringBuilder remainder, RunGroup group, Action<Segment> onProgress)
     {
         if (!File.Exists(path)) return offset;
 
@@ -430,10 +496,10 @@ public sealed class EngineRunner
 
             foreach (var line in complete.Split('\n', StringSplitOptions.RemoveEmptyEntries))
             {
-                ApplyProgressLine(line.Trim(), segment);
+                ApplyProgressLine(line.Trim(), group);
             }
 
-            onProgress(segment);
+            foreach (var segment in group.Segments) onProgress(segment);
             return offset + read;
         }
         catch
@@ -442,7 +508,7 @@ public sealed class EngineRunner
         }
     }
 
-    private static void ApplyProgressLine(string line, Segment segment)
+    private static void ApplyProgressLine(string line, RunGroup group)
     {
         if (line.Length == 0 || line[0] != '{') return;
         try
@@ -450,22 +516,39 @@ public sealed class EngineRunner
             using var doc = JsonDocument.Parse(line);
             var root = doc.RootElement;
 
-            if (root.TryGetProperty("stage", out var stage) && stage.ValueKind == JsonValueKind.String)
-                segment.Stage = stage.GetString() ?? "";
-            if (root.TryGetProperty("percent", out var percent) && percent.ValueKind == JsonValueKind.Number)
-                segment.Percent = percent.GetDouble();
-            if (root.TryGetProperty("fps", out var fps) && fps.ValueKind == JsonValueKind.Number)
-                segment.Fps = fps.GetDouble();
-            if (root.TryGetProperty("speed", out var speed) && speed.ValueKind == JsonValueKind.Number)
-                segment.Speed = speed.GetDouble();
-            if (root.TryGetProperty("etaSeconds", out var eta) && eta.ValueKind == JsonValueKind.Number)
-                segment.EtaSeconds = eta.GetDouble();
-            if (root.TryGetProperty("encoder", out var encoder) && encoder.ValueKind == JsonValueKind.String)
-                segment.Encoder = encoder.GetString();
+            string? stage = null;
+            double? percent = null, fps = null, speed = null, eta = null;
+            string? encoder = null;
+            long? sourceBytes = null, outputBytes = null;
+
+            if (root.TryGetProperty("stage", out var stageEl) && stageEl.ValueKind == JsonValueKind.String)
+                stage = stageEl.GetString();
+            if (root.TryGetProperty("percent", out var percentEl) && percentEl.ValueKind == JsonValueKind.Number)
+                percent = percentEl.GetDouble();
+            if (root.TryGetProperty("fps", out var fpsEl) && fpsEl.ValueKind == JsonValueKind.Number)
+                fps = fpsEl.GetDouble();
+            if (root.TryGetProperty("speed", out var speedEl) && speedEl.ValueKind == JsonValueKind.Number)
+                speed = speedEl.GetDouble();
+            if (root.TryGetProperty("etaSeconds", out var etaEl) && etaEl.ValueKind == JsonValueKind.Number)
+                eta = etaEl.GetDouble();
+            if (root.TryGetProperty("encoder", out var encoderEl) && encoderEl.ValueKind == JsonValueKind.String)
+                encoder = encoderEl.GetString();
             if (root.TryGetProperty("sourceBytes", out var sb) && sb.ValueKind == JsonValueKind.Number)
-                segment.SourceBytes = sb.GetInt64();
+                sourceBytes = sb.GetInt64();
             if (root.TryGetProperty("outputBytes", out var ob) && ob.ValueKind == JsonValueKind.Number)
-                segment.OutputBytes = ob.GetInt64();
+                outputBytes = ob.GetInt64();
+
+            foreach (var segment in group.Segments)
+            {
+                if (stage is not null) segment.Stage = stage;
+                if (percent.HasValue) segment.Percent = percent.Value;
+                if (fps.HasValue) segment.Fps = fps.Value;
+                if (speed.HasValue) segment.Speed = speed.Value;
+                if (eta.HasValue) segment.EtaSeconds = eta.Value;
+                if (encoder is not null) segment.Encoder = encoder;
+                if (sourceBytes.HasValue) segment.SourceBytes = sourceBytes.Value;
+                if (outputBytes.HasValue) segment.OutputBytes = outputBytes.Value;
+            }
         }
         catch
         {

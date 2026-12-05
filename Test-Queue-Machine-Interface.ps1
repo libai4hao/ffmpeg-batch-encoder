@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 27
+# TEST-COUNT: 33
 <#
 .SYNOPSIS
     Test-Queue-Machine-Interface.ps1 — V3.23.0 三引擎机器接口测试（Task 5）。
@@ -9,6 +9,8 @@
     progress JSONL 只追加且 percent 单调不减、字段齐全；
     result JSON 原子写、status/exitCode 一致；取消退出码 90 + status=cancelled + 无半正式文件；
     progress 写失败降级继续编码；result 写失败不影响真实退出码。
+    V3.25.0 起追加：-InputListPath 列表模式（注释/空行/重复条目忽略）与 result.files[] 逐文件结果，
+    以及 -InputPath / -InputListPath 的互斥校验（同时给或都不给都必须报错退出）。
 .EXAMPLE
     .\Test-Queue-Machine-Interface.ps1 -VipsPath "C:\vips\bin"
 #>
@@ -423,6 +425,51 @@ try {
         $evFiles = @(Get-ChildItem -LiteralPath (Join-Path $outDir "_logs") -Filter "events-*.jsonl" -ErrorAction SilentlyContinue)
         $evText = if ($evFiles.Count -gt 0) { [IO.File]::ReadAllText($evFiles[0].FullName) } else { "" }
         Add-Result "Run 7" "result 写失败事件留痕" "含 queue-result-write-failed" $(if ($evText -match "queue-result-write-failed") { "已记录" } else { "未记录（事件文件 $($evFiles.Count) 个）" }) $(if ($evText -match "queue-result-write-failed") { "PASS" } else { "FAIL" })
+    }
+
+    # ------------------------------------------------------------------ Run 8
+    Test-Case "Run 8：音频引擎 -InputListPath（V3.25.0 列表模式 + result files[]）" {
+        $job = [guid]::NewGuid().ToString("N")
+        $outDir = Join-Path $work "out-audio-8"
+        $prog = Join-Path $work "a8-progress.jsonl"
+        $res = Join-Path $work "a8-result.json"
+        $cancel = Join-Path $work "a8-cancel.flag"
+        $list = Join-Path $work "a8-inputlist.txt"
+        $first = Join-Path $inAudio "a1.wav"
+        $second = Join-Path $inAudio "a2.wav"
+        # 注释行、空行与重复条目都必须被忽略：最终仍然只处理 2 个文件。
+        [IO.File]::WriteAllText($list, ("# 注释行`n" + $first + "`n`n" + $second + "`n" + $first + "`n"), [Text.UTF8Encoding]::new($false))
+        $run = Invoke-Engine $script:AudioScript @(
+            "-InputListPath", $list, "-OutputPath", $outDir, "-ExitWithCode",
+            "-QueueJobId", $job, "-QueueProgressPath", $prog, "-QueueResultPath", $res, "-CancelFilePath", $cancel)
+        Add-Result "Run 8" "退出码" "exit=0" "exit=$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
+
+        $r = Get-ResultJson -Path $res
+        $ok = $null -ne $r -and "$($r.status)" -eq "completed" -and [int]$r.exitCode -eq 0 -and "$($r.jobId)" -eq $job
+        Add-Result "Run 8" "result JSON" "status=completed exitCode=0 jobId 一致" $(if ($r) { "status=$($r.status) exitCode=$($r.exitCode)" } else { "(不存在)" }) $(if ($ok) { "PASS" } else { "FAIL" })
+
+        $files = if ($null -ne $r -and $r.PSObject.Properties.Name -contains "files") { @($r.files) } else { @() }
+        $badFiles = @($files | Where-Object { "$($_.status)" -notin @("COMPLETED", "SUCCESS", "PLANNED") })
+        $filesOk = $files.Count -eq 2 -and $badFiles.Count -eq 0
+        Add-Result "Run 8" "result files[] 逐文件结果" "2 条且均为完成类状态" "$($files.Count) 条：$((@($files) | ForEach-Object { $_.status }) -join ',')" $(if ($filesOk) { "PASS" } else { "FAIL" })
+
+        $outputs = @(Get-ChildItem -LiteralPath $outDir -Recurse -Filter "*.flac" -ErrorAction SilentlyContinue)
+        Add-Result "Run 8" "列表模式产物" "2 个输出" "$($outputs.Count) 个输出" $(if ($outputs.Count -eq 2) { "PASS" } else { "FAIL" })
+    }
+
+    # ------------------------------------------------------------------ Run 9
+    Test-Case "Run 9：-InputPath 与 -InputListPath 互斥（V3.25.0）" {
+        $list = Join-Path $work "a9-inputlist.txt"
+        [IO.File]::WriteAllText($list, ((Join-Path $inAudio "a1.wav") + "`n"), [Text.UTF8Encoding]::new($false))
+
+        $both = Invoke-Engine $script:AudioScript @(
+            "-InputPath", $inAudio, "-InputListPath", $list, "-OutputPath", (Join-Path $work "out-audio-9"), "-ExitWithCode")
+        $bothOk = $both.ExitCode -ne 0 -and $both.Output -match "必须且只能"
+        Add-Result "Run 9" "两个参数同时给" "非 0 退出 + 报『必须且只能』" "exit=$($both.ExitCode)" $(if ($bothOk) { "PASS" } else { "FAIL" })
+
+        $none = Invoke-Engine $script:AudioScript @("-OutputPath", (Join-Path $work "out-audio-9b"), "-ExitWithCode")
+        $noneOk = $none.ExitCode -ne 0 -and $none.Output -match "必须且只能"
+        Add-Result "Run 9" "两个参数都不给" "非 0 退出 + 报『必须且只能』" "exit=$($none.ExitCode)" $(if ($noneOk) { "PASS" } else { "FAIL" })
     }
 }
 finally {

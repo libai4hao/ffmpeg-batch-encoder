@@ -7,7 +7,12 @@
 
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory=$true)][string]$InputPath,
+    [Parameter(Mandatory=$false)][string]$InputPath = "",
+    # V3.25.0：一次运行处理多个散落文件。UTF-8 文本，一行一个文件路径（绝对或相对当前目录），
+    # 空行与 # 开头的行忽略。与 -InputPath 互斥：两者必须且只能给一个。列表里的文件不扫描目录、
+    # 不受 -Recursive / -ExcludeAmbiguousExtensions 影响，但输出镜像、碰撞预检、取消与续跑语义
+    # 与目录模式完全一致（镜像根取所有条目的公共父目录；跨盘时只能配 -OutputMode source）。
+    [string]$InputListPath = "",
     [string]$OutputPath = "",
     [ValidateSet("live","movie","mmd")][string]$Profile = "live",
     [ValidateSet("auto","x265","amf-hevc")][string]$Encoder = "auto",
@@ -229,14 +234,92 @@ function Normalize-FullPath([string]$Path) {
 }
 
 
-if (-not (Test-Path -LiteralPath $InputPath)) { throw "输入路径不存在：$InputPath" }
-$resolvedInput = (Resolve-Path -LiteralPath $InputPath).Path
-if (Test-Path -LiteralPath $resolvedInput -PathType Container) {
-    $script:InputRoot = Normalize-FullPath $resolvedInput
-    $inputIsDirectory = $true
-} else {
-    $script:InputRoot = Normalize-FullPath (Split-Path -Parent $resolvedInput)
+$script:VideoExtensions = @(".m2ts",".m2t",".mts",".mpegts",".webm",".mp4",".mkv",".mov",".avi",".wmv",".m4v",".ts",".flv",".mpg",".mpeg",".mpe",".m1v",".m2v",".3gp",".3g2",".vob",".ogv",".mxf",".asf",".f4v")
+
+function Test-VideoFileName([string]$Name) {
+    # 与 Get-VideoNameInfo 同一套识别规则（含中文全角分隔符），但只需要"是不是视频"，
+    # 供 -InputListPath 在函数定义之前就能过滤列表条目。扩展名集合只在这里定义一次，
+    # Get-VideoNameInfo 也读它，避免两处漂移。
+    foreach ($ext in $script:VideoExtensions) {
+        if ($Name.EndsWith($ext, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    foreach ($ext in $script:VideoExtensions) {
+        $token = $ext.Substring(1)
+        if (-not $Name.EndsWith($token, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $prefix = $Name.Substring(0, $Name.Length - $token.Length)
+        if ($prefix.Length -lt 2) { continue }
+        if ([char]::IsLetterOrDigit($prefix[$prefix.Length - 1])) { continue }
+        return $true
+    }
+    return $false
+}
+
+$hasInputPath = -not [string]::IsNullOrWhiteSpace($InputPath)
+$hasInputList = -not [string]::IsNullOrWhiteSpace($InputListPath)
+if ($hasInputPath -eq $hasInputList) { throw "必须且只能指定 -InputPath 或 -InputListPath 之一。" }
+$script:ListMode = $hasInputList
+$script:ListFiles = $null
+
+function Get-CommonAncestorDir([string[]]$Paths) {
+    # 列表模式的镜像根：所有条目目录部分的公共前缀。跨盘（没有公共根）返回 $null，
+    # 由调用方决定是拒绝还是要求 -OutputMode source。
+    if ($Paths.Count -eq 0) { return $null }
+    $common = @(Split-Path -Parent $Paths[0] -ErrorAction SilentlyContinue)
+    if ($null -eq $common -or $common.Count -eq 0) { return $null }
+    $common = @($common[0] -split '[\\/]' | Where-Object { $_ -ne "" })
+    foreach ($path in $Paths) {
+        $dir = Split-Path -Parent $path
+        if ([string]::IsNullOrWhiteSpace($dir)) { return $null }
+        $parts = @($dir -split '[\\/]' | Where-Object { $_ -ne "" })
+        if ($parts.Count -eq 0) { return $null }
+        if ($parts[0] -ne $common[0]) { return $null }   # 不同盘符/UNC 根
+        $limit = [math]::Min($common.Count, $parts.Count)
+        $keep = 0
+        while ($keep -lt $limit -and $common[$keep].Equals($parts[$keep], [StringComparison]::OrdinalIgnoreCase)) { $keep++ }
+        $common = @($common[0..($keep - 1)])
+    }
+    if ($common.Count -eq 0) { return $null }
+    return ($common[0] + [IO.Path]::DirectorySeparatorChar + ($common[1..($common.Count - 1)] -join [IO.Path]::DirectorySeparatorChar)).TrimEnd('\','/')
+}
+
+if ($script:ListMode) {
+    if (-not (Test-Path -LiteralPath $InputListPath -PathType Leaf)) { throw "输入列表文件不存在：$InputListPath" }
+    $listSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $listItems = New-Object System.Collections.Generic.List[object]
+    $listSkipped = New-Object System.Collections.Generic.List[string]
+    foreach ($line in @(Get-Content -LiteralPath $InputListPath -Encoding UTF8)) {
+        $entry = ([string]$line).Trim().Trim('"')
+        if ($entry.Length -eq 0 -or $entry.StartsWith('#')) { continue }
+        if (-not (Test-Path -LiteralPath $entry -PathType Leaf)) { $listSkipped.Add("$entry（不存在）"); continue }
+        $full = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $entry).Path)
+        if (-not $listSeen.Add($full)) { continue }
+        if (-not (Test-VideoFileName ([IO.Path]::GetFileName($full)))) { $listSkipped.Add("$full（非视频扩展名）"); continue }
+        $listItems.Add((Get-Item -LiteralPath $full))
+    }
+    if ($listItems.Count -eq 0) { throw "输入列表里没有可处理的视频文件：$InputListPath" }
+    $script:ListFiles = $listItems
+    # 日志文件此时还没建好，被跳过的条目先存着，等 Write-Log 可用后统一记一条 WARN。
+    $script:ListSkipped = @($listSkipped)
+    $commonRoot = Get-CommonAncestorDir ([string[]]@($listItems | ForEach-Object { $_.FullName }))
+    if ($null -eq $commonRoot) {
+        if ($OutputMode -ne "source") {
+            throw "列表中的文件跨多个磁盘根目录，无法推导镜像输出根；请改用 -OutputMode source 或分批传入。"
+        }
+        $commonRoot = Split-Path -Parent $listItems[0].FullName
+    }
+    $script:InputRoot = Normalize-FullPath $commonRoot
     $inputIsDirectory = $false
+    $resolvedInput = (Resolve-Path -LiteralPath $InputListPath).Path
+} else {
+    if (-not (Test-Path -LiteralPath $InputPath)) { throw "输入路径不存在：$InputPath" }
+    $resolvedInput = (Resolve-Path -LiteralPath $InputPath).Path
+    if (Test-Path -LiteralPath $resolvedInput -PathType Container) {
+        $script:InputRoot = Normalize-FullPath $resolvedInput
+        $inputIsDirectory = $true
+    } else {
+        $script:InputRoot = Normalize-FullPath (Split-Path -Parent $resolvedInput)
+        $inputIsDirectory = $false
+    }
 }
 $script:SourceOutputMode = ($OutputMode -eq "source")
 if ($script:SourceOutputMode) {
@@ -265,8 +348,9 @@ if (-not $script:SourceOutputMode) {
         throw "输出目录不能是输入目录的父目录，否则可能混淆输入与输出文件：$script:OutputRoot"
     }
     # External output roots must remain outside the scanned source tree. Source mode is an explicit
-    # exception and uses manifest/partial-file filters in Get-VideoFiles.
-    if ($inputIsDirectory -and $outputPrefix.StartsWith($inputPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    # exception and uses manifest/partial-file filters in Get-VideoFiles. List mode never scans, so
+    # an output root inside the (derived) input root cannot be re-encoded by this run.
+    if ($inputIsDirectory -and -not $script:ListMode -and $outputPrefix.StartsWith($inputPrefix, [StringComparison]::OrdinalIgnoreCase)) {
         throw "输出目录不能位于输入目录之内；若确实需要同目录输出，请使用 -OutputMode source。"
     }
 }
@@ -286,6 +370,9 @@ $script:CsvFile = Join-Path $logDir "report-$runId.csv"
 $script:SummaryFile = Join-Path $logDir "summary-$runId.json"
 $script:FfmpegLogDir = Join-Path $logDir "ffmpeg-$runId"
 [void][IO.Directory]::CreateDirectory($script:FfmpegLogDir)
+if ($script:ListMode -and $script:ListSkipped -and $script:ListSkipped.Count -gt 0) {
+    Write-Log "输入列表中有 $($script:ListSkipped.Count) 条被跳过（不存在或不是视频扩展名）：$((@($script:ListSkipped | Select-Object -First 5)) -join '；')$(if ($script:ListSkipped.Count -gt 5) { ' …' } else { '' })" "WARN" "input-list-entries-skipped" @{ count=$script:ListSkipped.Count; sample=(@($script:ListSkipped | Select-Object -First 5)) -join '；' }
+}
 $script:Rows = New-Object System.Collections.Generic.List[object]
 $script:SavedRowCount = 0
 $script:CompletedFileElapsedSeconds = 0.0
@@ -409,7 +496,22 @@ function Write-QueueProgress([string]$Stage, [double]$Percent, [hashtable]$Extra
     }
 }
 
-function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = "", [string]$ManifestPath = "", [string]$ValidationLevel = "", [hashtable]$Thumbnail = $null) {
+function Get-QueueFileResults {
+    # 逐文件结果（V3.25.0）。队列把多个文件合成一次运行（-InputListPath）时，批次级 exitCode /
+    # status 只能说明"这一趟跑得怎么样"，每个文件到底成功、跳过还是失败必须单独给，否则前端
+    # 无法把结果映射回每个 Segment。字段与 CSV 报表同源（$script:Rows），不另立口径。
+    return @($script:Rows | ForEach-Object {
+        [ordered]@{
+            path = [string]$_.Source
+            status = [string]$_.Status
+            output = [string]$_.Output
+            skipReason = [string]$_.SkipReason
+            validationLevel = [string]$_.ValidationLevel
+        }
+    })
+}
+
+function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = "", [string]$ManifestPath = "", [string]$ValidationLevel = "", [hashtable]$Thumbnail = $null, [object[]]$Files = $null) {
     if (-not ($script:QueueActive -and -not [string]::IsNullOrEmpty($QueueResultPath))) { return }
     try {
         $record = [ordered]@{
@@ -424,6 +526,8 @@ function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [st
         }
         # 可选字段：V3.24.0 之前的队列结果没有 thumbnail，读取方必须按缺省处理。
         if ($null -ne $Thumbnail) { $record["thumbnail"] = $Thumbnail }
+        # 可选字段：V3.25.0 之前的读取方忽略 files；单文件运行也会带（长度 1）。
+        if ($null -ne $Files) { $record["files"] = @($Files) }
         $tmp = $QueueResultPath + ".tmp"
         [IO.File]::WriteAllText($tmp, ($record | ConvertTo-Json -Compress), ([System.Text.UTF8Encoding]::new($false)))
         Move-Item -LiteralPath $tmp -Destination $QueueResultPath -Force
@@ -1767,7 +1871,7 @@ function Get-VideoNameInfo([string]$Name) {
     # ASCII punctuation before mp4, all of which leave FileInfo.Extension empty even though
     # the file is a normal MP4. Recognise the same video suffixes when they follow any
     # non-alphanumeric separator, and strip that separator from the output base.
-    $extensions = @(".m2ts",".m2t",".mts",".mpegts",".webm",".mp4",".mkv",".mov",".avi",".wmv",".m4v",".ts",".flv",".mpg",".mpeg",".mpe",".m1v",".m2v",".3gp",".3g2",".vob",".ogv",".mxf",".asf",".f4v")
+    $extensions = $script:VideoExtensions
     foreach ($ext in $extensions) {
         if ($Name.EndsWith($ext, [StringComparison]::OrdinalIgnoreCase)) {
             return [pscustomobject]@{
@@ -3578,7 +3682,11 @@ if ($Plan -and $script:SourceOutputMode) {
 }
 Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | OutputMode=$OutputMode | Profile=$Profile | Encoder=$Encoder | 速率控制=$(if ($Encoder -eq "auto") { "AUTO(8-bit SDR AMF / 10-bit x265)" } elseif ($Encoder -eq "amf-hevc") { "AMF $AmfRateControl" } else { "x265 CRF" }) | AMF速率控制=$(if ($Encoder -ne "x265") { "$AmfRateControl quality=$AmfQuality qp=$AmfQpI/$AmfQpP vbaq=$([int][bool]$AmfVbaq) pa=$([int][bool]$AmfPreAnalysis)" } else { "不适用" }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { [string]$DecoderThreads } else { "默认(全部核)" }) 滤镜线程=$(if ($FilterThreads -gt 0) { [string]$FilterThreads } else { "默认(全部核)" }) | 隔行=$InterlacePolicy | 预估采样=${EstimateSampleSeconds}s | 温控=$(if ($ThermalMaxC -gt 0) { "阈值 $ThermalMaxC℃ / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃（$(if ($ThermalRequireSensor) { "无传感器即停" } else { "无传感器则仅告警" })）" } else { "关闭" }) | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 收益门槛=$(if ($MinGainPercent -gt 0) { "$MinGainPercent%" } else { "关闭" }) | 预估收益不足时跳过=$([bool]$SkipIfEstimatedGainBelowThreshold) | 解码验证超时=$(if ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "DEBUG" "batch-start-params" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; resumeFingerprint=$ResumeFingerprint; interlaceProbeSeconds=$InterlaceProbeSeconds; hardwareDecode=$HardwareDecode; hardwareScale=[bool]$HardwareScale }
 $scanTimer = [Diagnostics.Stopwatch]::StartNew()
-$files = @(Get-VideoFiles -Path $resolvedInput -Recurse ([bool]$Recursive) -IsDirectory $inputIsDirectory | Sort-Object FullName)
+if ($script:ListMode) {
+    $files = @($script:ListFiles | ForEach-Object { $_ })
+} else {
+    $files = @(Get-VideoFiles -Path $resolvedInput -Recurse ([bool]$Recursive) -IsDirectory $inputIsDirectory | Sort-Object FullName)
+}
 $scanTimer.Stop()
 if ($files.Count -eq 0) {
     Write-Log "没有找到支持的视频文件。" "WARN" "batch-empty" @{ input=$resolvedInput }
@@ -3802,7 +3910,7 @@ if ($script:QueueCancelRequested) {
     # whole, so the next run simply continues from the next file. Exit 90 tells the queue that.
     Write-Log "批次按队列请求取消 | 已写入 $($script:Rows.Count) 行 | 汇总=$script:SummaryFile" "WARN" "batch-cancelled" @{ rowsWritten=$script:Rows.Count; summary=$script:SummaryFile } -Key -Tone warn
     if ($script:QueueActive) { Write-QueueProgress -Stage "cancelled" -Percent 100 }
-    Write-QueueResult -ExitCode 90 -Status "cancelled" -Output $script:OutputRoot -ManifestPath $script:CsvFile
+    Write-QueueResult -ExitCode 90 -Status "cancelled" -Output $script:OutputRoot -ManifestPath $script:CsvFile -Files (Get-QueueFileResults)
     $global:FFmpegBatchExitCode = 90
     exit 90
 }
@@ -3817,7 +3925,7 @@ if ($script:QueueActive) {
     $script:QueueValidationLevel = if (@($script:Rows | Where-Object { $_.Status -eq "SUCCESS" -and $_.ValidationLevel -eq "FULL_DECODE" }).Count -gt 0) { "FULL_DECODE" } else { "" }
     Write-QueueProgress -Stage "completed" -Percent 100
     $queueStatus = if ($global:FFmpegBatchExitCode -eq 0) { "completed" } else { "failed" }
-    Write-QueueResult -ExitCode $global:FFmpegBatchExitCode -Status $queueStatus -Output $script:OutputRoot -ManifestPath $script:CsvFile -ValidationLevel $script:QueueValidationLevel -Thumbnail @{ created=$thumbnailCreatedRows.Count; reused=$thumbnailReusedRows.Count; failed=$thumbnailFailed }
+    Write-QueueResult -ExitCode $global:FFmpegBatchExitCode -Status $queueStatus -Output $script:OutputRoot -ManifestPath $script:CsvFile -ValidationLevel $script:QueueValidationLevel -Thumbnail @{ created=$thumbnailCreatedRows.Count; reused=$thumbnailReusedRows.Count; failed=$thumbnailFailed } -Files (Get-QueueFileResults)
 }
 if ($ExitWithCode) { exit $global:FFmpegBatchExitCode }
 # The caller (Run-NightBatch, a future status UI) gets the numbers as data instead of reaching into

@@ -17,7 +17,10 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$InputPath,          # 单文件或目录
+    [Parameter(Mandatory=$false)][string]$InputPath = "",          # 单文件或目录
+    # V3.25.0：一次运行处理多个散落文件。UTF-8 文本，一行一个文件路径，空行与 # 开头行忽略。
+    # 与 -InputPath 互斥（必须且只能给一个）。列表不扫描目录，镜像根取所有条目的公共父目录。
+    [string]$InputListPath = "",
     [string]$OutputPath = "",                           # external 模式必填
     [ValidateSet("external","source")][string]$OutputMode = "external",
     [ValidateSet("archive","preserve","portable-aac","compact-opus")][string]$Preset = "archive",
@@ -52,9 +55,32 @@ $script:QueueCancelRequested = $false
 $script:FFprobe = (Get-Command ffprobe -ErrorAction Stop).Source
 $script:FFmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 
-# ---- 输入解析 ----
-$InputPath = (Resolve-Path -LiteralPath $InputPath).Path
-$script:InputRoot = if (Test-Path -LiteralPath $InputPath -PathType Container) { $InputPath } else { Split-Path -Parent $InputPath }
+# ---- 输入解析（互斥校验在此；列表装载放在 Test-AudioCandidate 定义之后）----
+$hasInputPath = -not [string]::IsNullOrWhiteSpace($InputPath)
+$hasInputList = -not [string]::IsNullOrWhiteSpace($InputListPath)
+if ($hasInputPath -eq $hasInputList) { throw "必须且只能指定 -InputPath 或 -InputListPath 之一。" }
+$script:ListMode = $hasInputList
+$script:ListCandidates = $null
+
+function Get-CommonAncestorDir([string[]]$Paths) {
+    # 列表模式的镜像根：所有条目目录部分的公共前缀；跨盘（无公共根）返回 $null。
+    if ($Paths.Count -eq 0) { return $null }
+    $common = @((Split-Path -Parent $Paths[0]) -split '[\\/]' | Where-Object { $_ -ne "" })
+    if ($common.Count -eq 0) { return $null }
+    foreach ($path in $Paths) {
+        $dir = Split-Path -Parent $path
+        if ([string]::IsNullOrWhiteSpace($dir)) { return $null }
+        $parts = @($dir -split '[\\/]' | Where-Object { $_ -ne "" })
+        if ($parts.Count -eq 0) { return $null }
+        if ($parts[0] -ne $common[0]) { return $null }
+        $limit = [math]::Min($common.Count, $parts.Count)
+        $keep = 0
+        while ($keep -lt $limit -and $common[$keep].Equals($parts[$keep], [StringComparison]::OrdinalIgnoreCase)) { $keep++ }
+        $common = @($common[0..($keep - 1)])
+    }
+    if ($common.Count -eq 0) { return $null }
+    return ($common[0] + [IO.Path]::DirectorySeparatorChar + ($common[1..($common.Count - 1)] -join [IO.Path]::DirectorySeparatorChar)).TrimEnd('\','/')
+}
 
 # 候选扩展名（技术方案 §5.2）
 $script:AudioExtensions = @('.mp3','.m4a','.aac','.flac','.wav','.wave','.aiff','.aif',
@@ -70,7 +96,39 @@ function Test-AudioCandidate {
     return ($script:AudioExtensions -contains $File.Extension.ToLowerInvariant())
 }
 
+if ($script:ListMode) {
+    if (-not (Test-Path -LiteralPath $InputListPath -PathType Leaf)) { throw "输入列表文件不存在：$InputListPath" }
+    $listSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $listItems = [System.Collections.Generic.List[object]]::new()
+    $listSkipped = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in @(Get-Content -LiteralPath $InputListPath -Encoding UTF8)) {
+        $entry = ([string]$line).Trim().Trim('"')
+        if ($entry.Length -eq 0 -or $entry.StartsWith('#')) { continue }
+        if (-not (Test-Path -LiteralPath $entry -PathType Leaf)) { $listSkipped.Add("$entry（不存在）"); continue }
+        $full = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $entry).Path)
+        if (-not $listSeen.Add($full)) { continue }
+        $item = Get-Item -LiteralPath $full
+        # 列表条目按目录扫描同一口径过滤（本工具产物、partial、_logs 都不进候选）
+        if (-not (Test-AudioCandidate $item)) { $listSkipped.Add("$full（非候选音频或本工具产物）"); continue }
+        $listItems.Add($item)
+    }
+    if ($listItems.Count -eq 0) { throw "输入列表里没有可处理的音频文件：$InputListPath" }
+    $script:ListCandidates = $listItems
+    $script:ListSkipped = @($listSkipped)
+    $commonRoot = Get-CommonAncestorDir ([string[]]@($listItems | ForEach-Object { $_.FullName }))
+    if ($null -eq $commonRoot) {
+        if ($OutputMode -ne 'source') { throw "列表中的文件跨多个磁盘根目录，无法推导镜像输出根；请改用 -OutputMode source 或分批传入。" }
+        $commonRoot = Split-Path -Parent $listItems[0].FullName
+    }
+    $script:InputRoot = $commonRoot
+    $InputPath = (Resolve-Path -LiteralPath $InputListPath).Path
+} else {
+    $InputPath = (Resolve-Path -LiteralPath $InputPath).Path
+    $script:InputRoot = if (Test-Path -LiteralPath $InputPath -PathType Container) { $InputPath } else { Split-Path -Parent $InputPath }
+}
+
 function Get-AudioCandidates {
+    if ($script:ListMode) { return @($script:ListCandidates) }
     if (Test-Path -LiteralPath $InputPath -PathType Container) {
         return @(Get-ChildItem -LiteralPath $InputPath -Recurse -File | Where-Object { Test-AudioCandidate $_ })
     }
@@ -379,13 +437,27 @@ function Test-QueueCancelled {
     return ($script:QueueActive -and $CancelFilePath -and (Test-Path -LiteralPath $CancelFilePath))
 }
 
+function Get-QueueFileResults {
+    # 逐文件结果（V3.25.0）：队列把多个文件合成一次运行时，批次级 status 说不清每个文件的结局。
+    return @($rows | ForEach-Object {
+        [ordered]@{
+            path = [string]$_.FullPath
+            status = [string]$_.Status
+            output = [string]$_.OutputPath
+            skipReason = [string]$_.Reason
+            validationLevel = [string]$_.ValidationLevel
+        }
+    })
+}
+
 function Write-QueueResult {
-    param([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = '', [string]$ManifestPath = '', [string]$ValidationLevel = '')
+    param([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = '', [string]$ManifestPath = '', [string]$ValidationLevel = '', [object[]]$Files = $null)
     if (-not ($script:QueueActive -and $QueueResultPath)) { return }
     $o = [ordered]@{
         exitCode = $ExitCode; status = $Status; output = $Output; skipReason = $SkipReason
         manifestPath = $ManifestPath; validationLevel = $ValidationLevel; jobId = $QueueJobId; runId = $script:RunId
     }
+    if ($null -ne $Files) { $o['files'] = @($Files) }
     try {
         $tmp = $QueueResultPath + '.tmp'
         [IO.File]::WriteAllText($tmp, ($o | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
@@ -408,6 +480,10 @@ $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')
 $script:EventsPath = Join-Path $LogDir ("events-audio-{0}.jsonl" -f $stamp)
 $reportPath = Join-Path $LogDir ("report-audio-{0}.csv" -f $stamp)
 $summaryPath = Join-Path $LogDir ("summary-audio-{0}.json" -f $stamp)
+
+if ($script:ListMode -and $script:ListSkipped -and $script:ListSkipped.Count -gt 0) {
+    Write-Event -Event 'input-list-entries-skipped' -File '' -Extra @{ level = 'warn'; count = $script:ListSkipped.Count; sample = (@($script:ListSkipped | Select-Object -First 5)) -join '；' }
+}
 
 Write-Event -Event 'batch-start' -File '' -Extra @{
     input = $InputPath
@@ -594,17 +670,17 @@ foreach ($kv in $byStatus.GetEnumerator() | Sort-Object Name) {
 if ($script:QueueCancelRequested) {
     Write-Host "队列取消：已停止，未发布的 partial 已清理"
     Write-QueueProgress -Stage 'cancelled' -Percent (($idx - 1) / $total * 100)
-    Write-QueueResult -ExitCode 90 -Status 'cancelled' -Output $script:LastOutputPath
+    Write-QueueResult -ExitCode 90 -Status 'cancelled' -Output $script:LastOutputPath -Files (Get-QueueFileResults)
     exit 90
 }
 if ($failed -gt 0 -or $needsAttention -gt 0) {
-    Write-QueueResult -ExitCode 1 -Status 'failed' -Output $script:LastOutputPath
+    Write-QueueResult -ExitCode 1 -Status 'failed' -Output $script:LastOutputPath -Files (Get-QueueFileResults)
     if ($ExitWithCode) { exit 1 }
 }
 else {
     # 批次级验证等级：有一行 COMPLETED 且 FULL_DECODE 才算；全跳过时为空
     $script:QueueValidationLevel = if (@($rows | Where-Object { $_.Status -eq 'COMPLETED' -and $_.ValidationLevel -eq 'FULL_DECODE' }).Count -gt 0) { 'FULL_DECODE' } else { '' }
     Write-QueueProgress -Stage 'completed' -Percent 100
-    Write-QueueResult -ExitCode 0 -Status 'completed' -Output $script:LastOutputPath -ManifestPath $reportPath -ValidationLevel $script:QueueValidationLevel
+    Write-QueueResult -ExitCode 0 -Status 'completed' -Output $script:LastOutputPath -ManifestPath $reportPath -ValidationLevel $script:QueueValidationLevel -Files (Get-QueueFileResults)
 }
 exit 0

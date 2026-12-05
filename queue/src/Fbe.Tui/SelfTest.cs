@@ -63,6 +63,7 @@ public static class SelfTest
             CoreTypeLockChecks(state, repoRoot, logs, videoDir, imageDir, audioDir, mixedDir);
             CoreReconcileChecks(state, repoRoot, logs, videoDir);
             CorePathParsingChecks();
+            CoreChunkChecks(state, repoRoot, logs, work, videoDir);
 
             if (withEngines)
             {
@@ -255,6 +256,53 @@ public static class SelfTest
             string.Join(" | ", parsed));
     }
 
+    // ---------------- 分块派发（V3.25.0：-InputListPath） ----------------
+
+    private static void CoreChunkChecks(string state, string repoRoot, string logs, string work, string videoDir)
+    {
+        Add("分块派发", "默认 ChunkSize = 1（保持每文件一个进程）",
+            new BatchSettings().ChunkSize == 1, $"ChunkSize={new BatchSettings().ChunkSize}");
+
+        var store = new QueueStore(Path.Combine(state, "chunk"));
+        var runner = new EngineRunner(store, repoRoot, logs);
+        var outRoot = Path.Combine(work, "out-chunk-core");
+        Directory.CreateDirectory(outRoot);
+
+        var batch = new Batch
+        {
+            MediaKind = MediaKind.Video,
+            Settings = new BatchSettings
+            {
+                OutputMode = "external",
+                OutputRoot = outRoot,
+                VideoProfile = "live",
+                VideoMinGainPercent = 0
+            }
+        };
+        var s1 = new Segment { Inputs = { Path.Combine(videoDir, "v1.mp4") } };
+        var s2 = new Segment { Inputs = { Path.Combine(videoDir, "v2.mkv") } };
+        batch.Segments.Add(s1);
+        batch.Segments.Add(s2);
+
+        var singleArgs = runner.BuildArguments(batch, new RunGroup { Segments = new[] { s1 } },
+            "job-single", "p.json", "r.json", "c.flag");
+        Add("分块派发", "单文件分组仍走 -InputPath（不产生列表文件）",
+            singleArgs.Contains("-InputPath") && !singleArgs.Contains("-InputListPath"),
+            string.Join(" ", singleArgs.Take(8)) + " …");
+
+        var groupArgs = runner.BuildArguments(batch, new RunGroup { Segments = new[] { s1, s2 } },
+            "job-chunk", "p.json", "r.json", "c.flag");
+        var listIdx = groupArgs.IndexOf("-InputListPath");
+        var listPath = listIdx >= 0 && listIdx + 1 < groupArgs.Count ? groupArgs[listIdx + 1] : "";
+        var lines = listIdx >= 0 && File.Exists(listPath) ? File.ReadAllLines(listPath) : Array.Empty<string>();
+        var bytes = listIdx >= 0 && File.Exists(listPath) ? File.ReadAllBytes(listPath) : Array.Empty<byte>();
+        var noBom = bytes.Length < 3 || !(bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF);
+        var inJobsDir = listPath.StartsWith(Path.GetFullPath(store.JobsDir), StringComparison.OrdinalIgnoreCase);
+        Add("分块派发", "多文件分组改用 -InputListPath（列表落在队列 jobs 目录、UTF-8 无 BOM）",
+            listIdx >= 0 && lines.Length == 2 && noBom && inJobsDir && !groupArgs.Contains("-InputPath"),
+            $"列表 {lines.Length} 行 / BOM={!noBom} / 在 jobs 目录={inJobsDir}");
+    }
+
     // ---------------- 真实引擎端到端 ----------------
 
     private static void EngineChecks(string state, string repoRoot, string logs, string work, string inputs,
@@ -428,6 +476,57 @@ public static class SelfTest
         var imageChanged = imageBefore.Keys.Where(k => imageAfter.GetValueOrDefault(k) != imageBefore[k]).ToList();
         Add("源文件保护", "图片压缩前后源 SHA-256 不变", imageChanged.Count == 0,
             imageChanged.Count == 0 ? $"{imageBefore.Count} 个文件一致" : string.Join(", ", imageChanged));
+
+        // E7 分块派发（V3.25.0）：ChunkSize=2 → 两个文件合成一次引擎调用，逐文件结果映射回各段
+        var chunkState = Path.Combine(state, "d");
+        var chunkStore = new QueueStore(chunkState);
+        using var chunkService = new QueueService(chunkStore, repoRoot, logs);
+
+        var chunkDir = Path.Combine(work, "in-chunk");
+        Directory.CreateDirectory(chunkDir);
+        for (var i = 1; i <= 2; i++)
+        {
+            RunFfmpeg($"-y -hide_banner -loglevel error -f lavfi -i sine=frequency={500 + i * 40}:duration=3:sample_rate=44100 \"{Path.Combine(chunkDir, $"k{i}.wav")}\"");
+        }
+        var chunkOut = Path.Combine(work, "out-chunk");
+        Directory.CreateDirectory(chunkOut);
+        var chunkBefore = SnapshotHashes(chunkDir);
+
+        var chunkSettings = new BatchSettings
+        {
+            OutputMode = "external",
+            OutputRoot = chunkOut,
+            AudioPreset = "archive",
+            ChunkSize = 2
+        };
+        var chunkAdd = chunkService.Add(new[] { chunkDir }, chunkSettings);
+        chunkService.StartWorker();
+        chunkService.Start();
+        WaitForIdle(chunkService, TimeSpan.FromMinutes(4));
+
+        var chunkBatch = chunkService.CurrentBatch;
+        var jobIds = chunkBatch?.Segments.Select(s => s.JobId).Distinct().ToList() ?? new List<string>();
+        var listFiles = Directory.Exists(chunkStore.JobsDir)
+            ? Directory.GetFiles(chunkStore.JobsDir, "*.inputlist.txt")
+            : Array.Empty<string>();
+        var listLines = listFiles.Length == 1 ? File.ReadAllLines(listFiles[0]).Length : 0;
+
+        Add("引擎 E7", "ChunkSize=2 合成一次调用（共享 jobId + 一个列表文件）",
+            chunkAdd.AcceptedCount == 2 && jobIds.Count == 1 && listFiles.Length == 1 && listLines == 2,
+            $"jobId={jobIds.Count} 个 / 列表文件 {listFiles.Length} 个 / {listLines} 行");
+        Add("引擎 E7", "逐文件结果映射回各段（全部 Completed）",
+            chunkBatch is not null && chunkBatch.Segments.Count == 2
+            && chunkBatch.Segments.All(s => s.State == SegmentState.Completed),
+            $"状态：{string.Join(",", chunkBatch?.Segments.Select(s => $"{s.State}/exit={s.ExitCode}") ?? Array.Empty<string>())}");
+        var chunkOutputs = Directory.Exists(chunkOut)
+            ? Directory.GetFiles(chunkOut, "*.flac", SearchOption.AllDirectories).Length
+            : 0;
+        Add("引擎 E7", "两个文件各自产出 .flac", chunkOutputs == 2, $"{chunkOutputs} 个 .flac");
+
+        var chunkAfter = SnapshotHashes(chunkDir);
+        var chunkChanged = chunkBefore.Keys.Where(k => chunkAfter.GetValueOrDefault(k) != chunkBefore[k]).ToList();
+        Add("源文件保护", "分块派发前后源 SHA-256 不变", chunkChanged.Count == 0,
+            chunkChanged.Count == 0 ? $"{chunkBefore.Count} 个文件一致" : string.Join(", ", chunkChanged));
 
         // 队列状态不写进源目录
         var stateFilesInInputs = Directory.Exists(inputs)
