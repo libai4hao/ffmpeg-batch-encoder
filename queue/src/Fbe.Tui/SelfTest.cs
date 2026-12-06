@@ -73,6 +73,7 @@ public static class SelfTest
             CoreGateChecks(state, repoRoot, logs);
             CoreCancelFallbackChecks(state, repoRoot, logs, work, videoDir);
             CoreProgressPersistChecks(state, repoRoot, logs, work, videoDir);
+            CoreWorkerResilienceChecks(state, repoRoot, logs, work, videoDir);
             CoreChunkChecks(state, repoRoot, logs, work, videoDir);
             CoreMirrorRootChecks(state, repoRoot, logs, work);
             CoreVolumeAndSkipChecks(state, repoRoot, logs, work);
@@ -155,10 +156,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 135;
+    public const int CoreCheckCount = 139;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 157;
+    public const int EngineCheckCount = 161;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1364,6 +1365,87 @@ public static class SelfTest
                 defaults.ProgressSaveThrottleSeconds == 10,
                 $"实际={defaults.ProgressSaveThrottleSeconds}");
         }
+    }
+
+    // ---------------- 派发线程与管道收尾（V3.29.7） ----------------
+
+    private static void CoreWorkerResilienceChecks(string state, string repoRoot, string logs, string work, string videoDir)
+    {
+        // 假引擎只挂 2 秒：既足够让段进入 Running，又不会让 runner 的停滞看门狗
+        // （默认 600 秒没有进度就判停滞）把整轮自检拖成十分钟。
+        var fakeEngine = Path.Combine(work, "fake-engine-hang.ps1");
+        File.WriteAllText(fakeEngine,
+            "# 假引擎：什么都不写，只是挂着，让段停在 Running" + Environment.NewLine +
+            "Start-Sleep -Seconds 2" + Environment.NewLine +
+            "exit 0" + Environment.NewLine);
+
+        // 1) 派发线程抛异常后：线程继续活着，运行中的段不能永远停在 Running。
+        var faultStore = new QueueStore(Path.Combine(state, "worker-fault"));
+        using (var service = QueueTui.CreateService(faultStore, repoRoot, logs))
+        {
+            service.Runner.ScriptResolver = _ => fakeEngine;
+            service.Add(new[] { Path.Combine(videoDir, "v1.mp4") }, new BatchSettings
+            {
+                OutputMode = "source",
+                VideoProfile = "live",
+                VideoMinGainPercent = 0
+            });
+            service.Start();
+
+            var running = WaitUntil(() => service.RunningSegment is not null, TimeSpan.FromSeconds(15));
+            var messageCount = 0;
+            service.Message += _ => messageCount++;
+            service.HandleWorkerLoopFault(new InvalidOperationException("自检注入：派发线程炸了"));
+            var afterFault = service.SegmentsSnapshot().FirstOrDefault()?.State;
+
+            Add("派发线程", "注入异常后运行中的段被标为中断（不会永远停在 Running）",
+                running && afterFault == SegmentState.Interrupted,
+                $"先进入运行中={running}；异常后状态={afterFault?.ToString() ?? "(无)"}");
+
+            Add("派发线程", "注入异常后线程仍可继续派发（IsWorkerRunning 为真，且有对外提示）",
+                service.IsWorkerRunning && messageCount > 0,
+                $"IsWorkerRunning={service.IsWorkerRunning} 提示条数={messageCount}");
+
+            // 不调 KillCurrent：收尾已经把运行组摘掉了（这正是"界面不再显示运行中"的效果），
+            // 假引擎 2 秒后自己退出，等它落地即可。
+            WaitForIdle(service, TimeSpan.FromSeconds(30));
+        }
+
+        // 2) 事件处理器是前端代码：它抛异常时，入队这次调用本身不能失败。
+        var throwStore = new QueueStore(Path.Combine(state, "changed-throw"));
+        using (var service = QueueTui.CreateService(throwStore, repoRoot, logs))
+        {
+            service.Changed += () => throw new InvalidOperationException("自检注入：UI 处理器炸了");
+            AddOutcome? outcome = null;
+            var leaked = false;
+            try
+            {
+                outcome = service.Add(new[] { Path.Combine(videoDir, "v1.mp4") }, new BatchSettings
+                {
+                    OutputMode = "source",
+                    VideoProfile = "live",
+                    VideoMinGainPercent = 0
+                });
+            }
+            catch { leaked = true; }
+
+            Add("派发线程", "Changed 处理器抛异常不会让入队失败",
+                !leaked && outcome?.AcceptedCount == 1,
+                $"外泄={leaked} 接受={outcome?.AcceptedCount.ToString() ?? "(null)"}");
+        }
+
+        // 3) 进程退出后的管道排空必须有上限：永不完成的管道要按超时返回，不能让收尾一起挂住。
+        var never = new TaskCompletionSource<bool>();
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var drainedNever = EngineRunner.DrainWithinAsync(new[] { never.Task }, TimeSpan.FromMilliseconds(80))
+            .GetAwaiter().GetResult();
+        stopwatch.Stop();
+        var drainedDone = EngineRunner.DrainWithinAsync(new[] { Task.CompletedTask }, TimeSpan.FromSeconds(5))
+            .GetAwaiter().GetResult();
+
+        Add("管道收尾", "排空等待有上限：未完成的管道按超时返回，已完成的立即返回",
+            !drainedNever && drainedDone && stopwatch.Elapsed < TimeSpan.FromSeconds(5),
+            $"未完成→{drainedNever}（{stopwatch.ElapsedMilliseconds}ms）已完成→{drainedDone}");
     }
 
     /// <summary>读快照里第一个段的状态文本；快照不存在、还在写或没有当前批次时返回 null。</summary>

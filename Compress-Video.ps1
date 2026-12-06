@@ -1454,12 +1454,15 @@ function Format-ApproxTimestamp([double]$Seconds) {
 
 function Resolve-DecodeDefect([string]$OutputPath, [string]$SourcePath, [int]$TimeoutSeconds) {
     # 全解码失败时的归因（P-001 第 1、3 条）。判定顺序刻意先分"哪条流"，再分"源还是产物"：
-    # 1) 产物视频流单独严格解码 → 失败就是 video；
+    # 1) 产物视频流单独严格解码 → 失败就是 video；再用源的视频流确认是源还是产物
+    #    （视频虽经重编码，源本身解不开时坏帧仍会被带进来；音频分支一直这么判，视频以前一律算产物的问题）；
     # 2) 产物音频流单独严格解码 → 通过说明不是音频（unknown）；
     # 3) 源音频同样严格解码 → 失败记 source（源里的坏包被 copy 搬进来了），否则记 output。
     $video = Test-StrictDecode -Path $OutputPath -StreamSelector "0:v:0" -TimeoutSeconds $TimeoutSeconds
     if (-not $video.Ok) {
-        return [pscustomobject]@{ Kind = "video"; Defect = "output"; Detail = $video; Source = $null }
+        $sourceVideo = Test-StrictDecode -Path $SourcePath -StreamSelector "0:v:0" -TimeoutSeconds $TimeoutSeconds
+        $defect = if (-not $sourceVideo.Ok) { "source" } else { "output" }
+        return [pscustomobject]@{ Kind = "video"; Defect = $defect; Detail = $video; Source = $sourceVideo }
     }
     $audio = Test-StrictDecode -Path $OutputPath -StreamSelector "0:a?" -TimeoutSeconds $TimeoutSeconds
     if ($audio.Ok) {
@@ -1572,10 +1575,15 @@ function Get-HdrSideData([string]$Path) {
 }
 
 
+# 0 = 还没试过，1 = 可用，-1 = 编译失败（失败必须记住：否则每个文件、每次 Get-FileSha256 都会
+# 重跑一遍 Add-Type，在"编译器被策略禁掉"的机器上等于每个文件多花一次全量编译的时间）。
+$script:HashProviderState = 0
+
 function Initialize-HashProvider {
     # 源哈希必须在后台线程上跑（编码前开始、与 ffmpeg 重叠），而 PowerShell 的脚本块不能在没有
     # runspace 的线程池线程上执行，所以哈希实现放在这里编译一次，同步与异步共用同一份代码。
-    if ("FbeNative.Hash" -as [type]) { return $true }
+    if ($script:HashProviderState -ne 0) { return ($script:HashProviderState -gt 0) }
+    if ("FbeNative.Hash" -as [type]) { $script:HashProviderState = 1; return $true }
     try {
         Add-Type -TypeDefinition @'
 using System;
@@ -1604,9 +1612,11 @@ namespace FbeNative {
     }
 }
 '@
+        $script:HashProviderState = 1
         return $true
     } catch {
         Write-SwallowedException "hash-provider" $_.Exception.Message
+        $script:HashProviderState = -1
         return $false
     }
 }
@@ -1637,9 +1647,30 @@ function Get-FileSha256([string]$Path) {
 
 function Start-SourceHashAsync([string]$Path) {
     # 返回 $null 表示后台哈希不可用，调用方在 join 处退回同步计算，语义不变。
+    # 续跑判定已经为这份源算过指纹时直接复用：同一份源再全量读一遍纯属浪费，4 GB 要数秒、
+    # 机械盘上的大归档要几分钟，而编码已经等着发布（V3.29.7 前这里会重复哈希）。
+    $cached = Get-CachedSourceFingerprint $Path
+    if ($null -ne $cached) { return [Threading.Tasks.Task]::FromResult($cached) }
     if (-not (Initialize-HashProvider)) { return $null }
     try { return [FbeNative.Hash]::Sha256FileAsync($Path) }
     catch { Write-SwallowedException "start-source-hash" $_.Exception.Message; return $null }
+}
+
+function Get-SourceFingerprintKey([IO.FileInfo]$File) {
+    # 缓存键 = 路径 + 大小 + 修改时间：源被改写时键就变了，不会拿旧哈希冒充新内容。
+    $File.Refresh()
+    return ("{0}|{1}|{2}" -f $File.FullName, $File.Length, $File.LastWriteTimeUtc.Ticks)
+}
+
+function Get-CachedSourceFingerprint([string]$Path) {
+    # 只读缓存、不算：调用方要的是"已经算过的值"，没算过返回 $null 由它自己决定怎么算。
+    try {
+        $file = [IO.FileInfo]::new($Path)
+        if (-not $file.Exists) { return $null }
+        $key = Get-SourceFingerprintKey $file
+        if ($script:SourceFingerprintCache.ContainsKey($key)) { return $script:SourceFingerprintCache[$key] }
+    } catch { Write-SwallowedException "source-fingerprint-cache-lookup" $_.Exception.Message }
+    return $null
 }
 
 
@@ -1654,8 +1685,7 @@ function Get-SourceFingerprint([IO.FileInfo]$File) {
     # One hash per (file, size, ticks) per run: the resume check and the pre-publish re-check both
     # ask for the same answer, and a 4 GB source must not be read twice. Keying on size + ticks
     # means a file modified underneath us is re-hashed instead of serving a stale value.
-    $File.Refresh()
-    $key = "{0}|{1}|{2}" -f $File.FullName, $File.Length, $File.LastWriteTimeUtc.Ticks
+    $key = Get-SourceFingerprintKey $File
     if ($script:SourceFingerprintCache.ContainsKey($key)) { return $script:SourceFingerprintCache[$key] }
     $hash = Get-FileSha256 $File.FullName
     $script:SourceFingerprintCache[$key] = $hash
@@ -2476,8 +2506,13 @@ function Publish-Output {
             throw "源文件在压制期间发生变化，拒绝发布可能不一致的输出：$($File.FullName)"
         }
         if (-not [string]::IsNullOrEmpty($SourceSha256)) {
-            # Size and mtime survive a rewrite; only the content hash proves the bytes we encoded are
-            # still the bytes on disk. Read fresh instead of using the run cache.
+            # Size and mtime survive a rewrite; only a content hash catches a same-size rewrite.
+            # Read fresh instead of using the run cache: the cached value was produced by the
+            # background hash started just before ffmpeg (V3.29.5), so it describes the bytes read
+            # at that moment - seconds before the encode on an SSD, up to minutes on a spinning
+            # archive disk. This fresh read is what narrows the window down to the publish itself;
+            # it does not prove "these are the bytes that were encoded", only "the source has not
+            # changed since the background read until now".
             if ((Get-FileSha256 $File.FullName) -ne $SourceSha256) {
                 throw "源文件在压制期间内容发生变化（大小与修改时间未变），拒绝发布可能不一致的输出：$($File.FullName)"
             }
@@ -2681,13 +2716,18 @@ function Test-OutputMatchesPlan {
                 $script:DecodeDefect = $defect.Defect
                 $detailText = if ($defect.Detail.FirstError) { $defect.Detail.FirstError } else { "无 stderr 文本" }
                 # 注意：hashtable 字面量里不能写 if 语句（PS 会当成命令名找），先算好再塞进去。
-                $sourceAudioOk = if ($defect.Source) { $defect.Source.Ok } else { $null }
+                # 归因到哪条流，就只填那条流的"源也可解码"字段：视频坏帧时把结果塞进
+                # sourceAudioDecodable 会让读事件的人以为音频出了问题。
+                $sourceStreamOk = if ($defect.Source) { $defect.Source.Ok } else { $null }
+                $sourceAudioOk = if ($defect.Kind -eq "audio") { $sourceStreamOk } else { $null }
+                $sourceVideoOk = if ($defect.Kind -eq "video") { $sourceStreamOk } else { $null }
                 Write-Log ("完整解码检查失败：{0}{1}（{2} 行报错；defect={3}）| 首条：{4} | {5}" -f $what, $at, $defect.Detail.ErrorLines, $defect.Defect, $detailText, $File.FullName) `
                     "ERROR" "decode-verify-failed" @{
                         source = $File.FullName; temp = $temp; stream = $defect.Kind; defect = $defect.Defect
                         approximateSeconds = $defect.Detail.Seconds; errorLines = $defect.Detail.ErrorLines
                         firstError = $detailText; exitCode = $decodeCheck.ExitCode
                         sourceAudioDecodable = $sourceAudioOk
+                        sourceVideoDecodable = $sourceVideoOk
                     }
 
                 if ($defect.Kind -eq "audio" -and $AudioFallback -eq "reencode") {

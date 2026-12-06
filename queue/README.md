@@ -1,6 +1,6 @@
-# fbe-queue：媒体队列 TUI 前端（MVP）
+﻿# fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.6（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.7（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -26,15 +26,15 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 135 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 157 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 139 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 161 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
 引擎仓库根目录自动向上查找，也可用 `--repo <目录>` 指定；两种方式都要求该目录同时存在 `Compress-Video.ps1` 与 `lib\Fbe.Common.ps1`（三个引擎启动时点源公共库），只有引擎脚本的目录会被直接拒绝。
 
 **发布（不是开发）用根目录的 `Publish-Queue.ps1`**：`.\Publish-Queue.ps1 -Destination <安装目录>`（升级已有安装时加 `-Force`）。
-它跑文档契约、`dotnet publish`、组装 `modes.json` / `fbe-queue.cmd` / `publish-info.txt`、用发布出来的 exe 跑一遍 `selftest`（135 项），最后写 `fbe-repo.txt` 指回仓库；装到仓库外是推荐装法（仓库内运行可能被写入策略拦掉媒体目录）。`-SelfContained` 打自带运行时，`-Zip` 另出压缩包（不含本机指针）。
+它跑文档契约、`dotnet publish`、组装 `modes.json` / `fbe-queue.cmd` / `publish-info.txt`、用发布出来的 exe 跑一遍 `selftest`（项数读 `SelfTest.CoreCheckCount`），装好后再对目标目录那份跑一次自检，最后写 `fbe-repo.txt` 指回仓库；装到仓库外是推荐装法（仓库内运行可能被写入策略拦掉媒体目录）。`-SelfContained` 打自带运行时，`-Zip` 另出压缩包（不含本机指针）。
 
 | 选项 | 含义 | 默认 |
 |---|---|---|
@@ -271,9 +271,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=135 engines=157 -->
+<!-- queue-selftest: core=139 engines=161 -->
 
-`fbe-queue selftest`（135 项核心）与 `fbe-queue selftest --engines`（共 157 项）覆盖：
+`fbe-queue selftest`（139 项核心）与 `fbe-queue selftest --engines`（共 161 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

@@ -383,6 +383,26 @@ if (Test-Path -LiteralPath $mediaKindsPath -PathType Leaf) {
     Assert-That $false "视频扩展名 / MediaKinds 存在" "缺 queue/src/Fbe.Queue.Core/MediaKinds.cs"
 }
 
+# 9.6 发布门禁：Publish-Queue 的自检项数必须来自 SelfTest，不许在脚本里写死。
+# 写死的那一刻起，加一条断言就会让门禁假失败——而"消除这类不一致"正是 v3.29.6 的目的。
+$publishText = if (Test-Path -LiteralPath $publishPath -PathType Leaf) { Get-Content -LiteralPath $publishPath -Raw } else { "" }
+$hardcodedPass = @([regex]::Matches($publishText, 'PASS\s+(\d+)\s*/\s*FAIL') | ForEach-Object { $_.Groups[1].Value })
+$publishProblems = @()
+if ($publishText -notmatch 'CoreCheckCount') { $publishProblems += "Publish-Queue.ps1 没有引用 SelfTest.CoreCheckCount" }
+if ($hardcodedPass.Count -gt 0) { $publishProblems += "Publish-Queue.ps1 仍写死 PASS " + ($hardcodedPass -join "/") + " / FAIL" }
+Assert-That ($publishProblems.Count -eq 0) "发布 / Publish-Queue 的自检项数来自 SelfTest" ($publishProblems -join "；")
+
+# 9.7 CODE-MAP 的"文档一致性 N 项断言"也要等于 README：9.3 只对齐了 README 与 QUICKSTART，
+# CODE-MAP 因此带着 27 项（实际 32）跑过好几个版本，没人发现。
+$mapDocCount = [regex]::Match($map, 'Test-Docs-Consistency\.ps1[^\r\n]*?(\d+)\s*项断言')
+$mapCountProblems = @()
+if (-not $mapDocCount.Success) {
+    $mapCountProblems += "CODE-MAP 没写 Test-Docs-Consistency 的项数"
+} elseif ($readmeDocCount.Success -and [int]$mapDocCount.Groups[1].Value -ne [int]$readmeDocCount.Groups[1].Value) {
+    $mapCountProblems += "CODE-MAP=$($mapDocCount.Groups[1].Value)，README=$($readmeDocCount.Groups[1].Value)"
+}
+Assert-That ($mapCountProblems.Count -eq 0) "契约自计数 / CODE-MAP 的项数与 README 一致" ($mapCountProblems -join "；")
+
 # 9.5 自计数：README 写的"N 项断言"必须等于本脚本实际断言数（含这一条自己）。
 # 没有它，9.1-9.4 只保证"几处互相一致"，而它们可以一起落后于实际断言数。
 $declaredTotal = if ($readmeDocCount.Success) { [int]$readmeDocCount.Groups[1].Value } else { -1 }

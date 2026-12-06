@@ -88,6 +88,13 @@ public sealed class EngineRunner
     public int KillSettleSeconds { get; set; } = 15;
 
     /// <summary>
+    /// 进程退出后等两条输出管道读到末尾的秒数。超时就放弃等待并终止作业对象：
+    /// pwsh 已退出、但它拉起的 ffmpeg 还握着继承来的句柄时，ReadLineAsync 不会返回，
+    /// 无限等下去会把收尾一起挂住，而取消循环此时已经退出（V3.29.7 前）。
+    /// </summary>
+    public int PipeDrainSeconds { get; set; } = 5;
+
+    /// <summary>
     /// 测试接缝：替换引擎脚本路径。自检用假引擎（只 sleep）验证取消与强杀路径，
     /// 不依赖真实媒体文件，也不受本机 ffmpeg 状态影响。生产路径不会设置它。
     /// </summary>
@@ -419,6 +426,44 @@ public sealed class EngineRunner
         }
     }
 
+    /// <summary>
+    /// 管道排空超时后的收尾：只终止作业对象，让仍握着管道的残留子进程一起结束。
+    /// 刻意不设置 <see cref="RunningJob.KillAttempted"/>：作业可能已经成功写出 result.json，
+    /// 记成"已强杀"会被上层当作取消，把一个成功的文件算成 cancelled。
+    /// </summary>
+    private static void TerminateJobOnly(RunningJob job, string reason)
+    {
+        if (job.JobAssigned)
+        {
+            var ok = job.Job.Terminate(1);
+            LogLine(job.LogPath, ok
+                ? $"[queue] 终止作业对象（{reason}）：残留子进程仍在持有输出管道。"
+                : $"[queue] 警告：TerminateJobObject 失败（{reason}），残留子进程留给作业对象关闭时清理。");
+            return;
+        }
+        try { job.Process.Kill(entireProcessTree: true); }
+        catch { /* 进程已退出，子进程只能等作业对象关闭 */ }
+        LogLine(job.LogPath, $"[queue] 作业对象未绑定（{reason}），残留子进程可能继续占用管道。");
+    }
+
+    /// <summary>
+    /// 有上限地等一组排空任务。返回 false 表示超时（管道仍被别的进程持有），由调用方决定怎么收尾。
+    /// 抽成 internal static 便于自检用一个永不完成的任务验证上限，而不必真去占管道。
+    /// </summary>
+    internal static async Task<bool> DrainWithinAsync(IEnumerable<Task> drains, TimeSpan limit)
+    {
+        var all = Task.WhenAll(drains);
+        var finished = await Task.WhenAny(all, Task.Delay(limit)).ConfigureAwait(false);
+        if (!ReferenceEquals(finished, all))
+        {
+            // 超时后不会再有人 await 它：把异常观察掉，避免"未观察的任务异常"。
+            _ = all.ContinueWith(t => { _ = t.Exception; }, TaskScheduler.Default);
+            return false;
+        }
+        await all.ConfigureAwait(false);
+        return true;
+    }
+
     public async Task<EngineOutcome> RunAsync(Batch batch, RunGroup group, Action<Segment> onProgress, CancellationToken ct)
     {
         var jobId = string.IsNullOrWhiteSpace(group.JobId) ? Guid.NewGuid().ToString("N") : group.JobId;
@@ -451,9 +496,32 @@ public sealed class EngineRunner
         var process = new Process { StartInfo = psi };
         var jobObject = _jobFactory();
 
-        if (!process.Start())
+        bool started;
+        try
+        {
+            started = process.Start();
+        }
+        catch (Exception ex)
+        {
+            // Start() 抛异常（pwsh 被删/路径不可执行/句柄不足）时，作业对象与 Process 都还没人管：
+            // 只处理"返回 false"会把这两份句柄漏在这里（V3.29.7 前）。
+            jobObject.Dispose();
+            process.Dispose();
+            LogLine(logPath, $"[queue] 无法启动引擎进程：{ex.GetType().Name}: {ex.Message}");
+            return new EngineOutcome
+            {
+                ExitCode = -1,
+                Status = "failed",
+                ResultMissing = true,
+                LogPath = logPath,
+                ErrorTail = $"无法启动引擎进程：{ex.Message}"
+            };
+        }
+
+        if (!started)
         {
             jobObject.Dispose();
+            process.Dispose();
             return new EngineOutcome { ExitCode = -1, Status = "failed", ResultMissing = true, LogPath = logPath };
         }
 
@@ -530,7 +598,17 @@ public sealed class EngineRunner
             if (!job.Abandoned)
             {
                 // 放弃等待时不能等这两条：管道还开着，ReadLineAsync 不会返回，等于把死等挪到收尾。
-                await Task.WhenAll(outTask, errTask).ConfigureAwait(false);
+                // 也不能无限等：pwsh 退出而 ffmpeg 仍持有句柄时，这里会一直等到 ffmpeg 结束（V3.29.7 前）。
+                var drained = await DrainWithinAsync(new Task[] { outTask, errTask },
+                    TimeSpan.FromSeconds(PipeDrainSeconds)).ConfigureAwait(false);
+                if (!drained)
+                {
+                    LogLine(logPath,
+                        $"[queue] 进程已退出，但输出管道 {PipeDrainSeconds}s 内未读到末尾（子进程仍持有句柄），放弃等待并终止作业对象。");
+                    try { _store.AppendEvent("pipe-drain-abandoned", new { jobId, seconds = PipeDrainSeconds }); }
+                    catch { /* 事件写失败不影响收尾 */ }
+                    TerminateJobOnly(job, "pipe-drain-timeout");
+                }
             }
 
             // 收尾再读一次进度，拿到最终 publish 阶段

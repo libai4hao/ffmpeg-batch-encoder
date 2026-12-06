@@ -1,4 +1,4 @@
-# 代码地图 — ffmpeg-batch-encoder
+﻿# 代码地图 — ffmpeg-batch-encoder
 
 行号基准：**V3.17.0（2026-12-04 GPU/ETA/源目录输出改造）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
@@ -18,7 +18,7 @@ Invoke-Benchmark-Sweep.ps1 基准矩阵：pools × frame-threads（× AMF 档位
 Search-Logs.ps1           日志查询：读 JSONL 事件与 CSV，按状态/事件名/文件过滤
 Repair-ResumeManifest.ps1 旧清单补写：给 V3.14 及更早清单补 sourceSha256 / lastWriteUtcTicks（支持 -WhatIf，改写前留备份）
 Add-VideoThumbnail.ps1    存量补封面（V3.23.1，V3.24.0 事务化）：-c copy 重封装现有 MP4，追加 attached_pic 封面流（默认 640 长边 / 10% 取帧），目标互斥 + 唯一临时名 + 发布后失败回滚，回写 sidecar 的封面契约字段以免续跑判 stale（支持 -WhatIf / -Overwrite）
-Publish-Queue.ps1         队列前端发布（V3.29.6）：文档契约当门禁 → dotnet publish 到 .tmp-publish\ → 组装 exe/依赖/modes.json/fbe-queue.cmd/publish-info.txt → 用发布产物跑 selftest（必须 135/135）→ 拷到 -Destination 并写 fbe-repo.txt；-SelfContained / -Zip / -SkipTests / -Force
+Publish-Queue.ps1         队列前端发布（V3.29.6）：文档契约当门禁 → dotnet publish 到 .tmp-publish\ → 组装 exe/依赖/modes.json/fbe-queue.cmd/publish-info.txt → 用发布产物跑 selftest（PASS 必须等于 SelfTest.CoreCheckCount、FAIL 0）→ 逐文件 File.Move 装到 -Destination，装好后再跑一次 selftest 并写 fbe-repo.txt；-SelfContained / -Zip / -SkipTests / -Force
 profiles.json             参数参考（CRF/AQ/psy 的说明性副本，运行时以脚本内 $script:Profiles 为准；与两处脚本定义的一致性由 Test-Profile-Consistency.ps1 检查）
 Test-*.ps1                视频/图片/契约/稳定性/清单迁移等集成与回归测试，见 §7 与 §10.5
 docs/                     方案、代码地图与审查记录（PROJECT-PLAN / CODE-MAP / REVIEW-HISTORY / PRD-* / DESIGN-UX / GUIDED-FLOW / MIXED-BATCH-FLOW）
@@ -255,7 +255,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `Test-Encoder-Fallback.ps1`（V3.17.1） | `Get-EncoderFallbackVerdict` 七类 stderr 的 Allowed/Class、IO 与 amf 特征同时出现时以 IO 为准、22 项断言、不调 FFmpeg | 改 AMF 回退条件 |
 | `Test-Estimate-Sampling.ps1`（V3.18.0 / V3.20.0） | `Get-MedianValue`（奇数/偶数/空/含 0 与负数/单点异常）、`Get-EstimateSampleOffsets`（1/2/3/4/5 点的百分比与偏移、窗口不越界、15% 媒体预算与可调收紧、退化输入）与 `Test-EstimateSampleCostBudget`（快编码器短片收手、长片继续、慢编码器采满、速度未知不阻塞）、42 项断言、不调 FFmpeg | 改采样点位置、媒体预算、启动开销校正或成本闸门 |
 | `Test-Engine-PathLogic.ps1`（V3.27.0） | 公共路径逻辑与装载契约：逐引擎用 AST 验"顶层把 `lib\Fbe.Common.ps1` 赋给变量并点源、且早于任何顶层公共函数调用"（解析赋值与点源语句本身，不靠文本匹配），再验三个引擎解析到同一份实现，最后对该实现跑 8 个用例（同目录/兄弟/卷根/跨卷/同与不同 UNC/单文件/大小写），不执行引擎主体，共 12 项（3+1+8） | 改公共祖先、UNC 归一、点源接入或新增引擎时 |
-| `Test-Docs-Consistency.ps1`（V3.18.2） | 文档与代码一致性契约：BOM 覆盖、§6 参数表双向、§5 状态表双向、测试清单三处对齐、版本号三处一致、事件名 kebab-case、测试脚本 `# TEST-COUNT` 与 README/CODE-MAP 的"N 项"一致（Test-Media-Contract 因断言在分支/循环里，只比文档与标记、不比静态行数），并校验 queue/ 的自检项数标记、源码清单与适用基线，27 项断言、不调 FFmpeg/libvips | 加参数、加状态、加测试、改版本号、改 Write-Log 事件名或改断言行数之后 |
+| `Test-Docs-Consistency.ps1`（V3.18.2） | 文档与代码一致性契约：BOM 覆盖、§6 参数表双向、§5 状态表双向、测试清单三处对齐、版本号三处一致、事件名 kebab-case、测试脚本 `# TEST-COUNT` 与 README/CODE-MAP 的"N 项"一致（Test-Media-Contract 因断言在分支/循环里，只比文档与标记、不比静态行数），校验 queue/ 的自检项数标记、源码清单与适用基线，并把 QUICKSTART 的计数、Publish-Queue 的自检项数来源（必须读 `SelfTest.CoreCheckCount`，不许写死）、CODE-MAP 自身的项数都钉在单一事实源上，34 项断言、不调 FFmpeg/libvips | 加参数、加状态、加测试、改版本号、改 Write-Log 事件名或改断言行数之后 |
 | `Test-Video-MinGain.ps1`（V3.16.1） | 视频侧收益门槛：关闭时变大仍发布并写 `output-larger-than-source`；门槛 3 时 `SKIPPED_NOT_SMALLER`、0 产物、0 清单、临时文件已清、`file-skipped-low-gain` 带 `gainPercent`/`minGainPercent`、summary `lowGainSkipCount=1`、退出码 0；真省 82% 的源照常发布；门槛关闭（`-MinGainPercent 0`）时预检不越权——只发 `preflight-larger-output-estimate`，不发 `preflight-low-gain-risk`、不因 `-SkipIfEstimatedGainBelowThreshold` 跳过。26 项断言，用真 FFmpeg，不建桩 | 改门槛判定或发布顺序 |
 | `Test-Video-Qp-Grace.ps1`（V3.28.0） | QP 迁移宽限：旧默认 24/26 的产物在 `-Profile movie -AmfQpI 22 -AmfQpP 24` 下复用（`SKIPPED_EXISTS`、mtime 不变、`existing-qp-migration-grace` 恰好 1 条）；改成 30/32 仍 `SKIPPED_STALE_EXISTING` + `SOURCE_OR_ENCODING_SETTINGS_CHANGED`；auto 回退 x265 时自报 SKIP（QP 不进 x265 指纹） | 改 `Test-ExistingOutput` 的参数指纹/宽限判定 |
 | `Test-Thermal-Guard.ps1`（V3.16.2） | 取值规则单测（AST 抽取 `Get-HottestTemperatureField`：两路取最热、只点名一路、字符串数字、缺字段、读 0、空列表）＋真实批次端到端（探针先 95 ℃ 后 45 ℃ → `thermal-pause`/`thermal-resume`、两文件完成、退出码 0；探针不可读 + `-ThermalRequireSensor` → 停机、零行、退出码 1）。17 项断言 | 改 `Get-ThermalReading` / `Wait-ThermalHeadroom` |
@@ -474,11 +474,11 @@ Phase 2 追加的续跑与记账项：
 它是**前端**，只通过三个引擎的队列参数（`-QueueJobId` / `-QueueProgressPath` / `-QueueResultPath` /
 `-CancelFilePath`，V3.25.0 起加 `-InputListPath` / `-MirrorRoot`）驱动引擎，不改引擎的编码行为。
 
-<!-- queue-selftest: core=135 engines=157 -->
+<!-- queue-selftest: core=139 engines=161 -->
 
 | 文件 | 职责 | 改动时的连带面 |
 |---|---|---|
-| `Fbe.Queue.Core/QueueService.cs` | 入队判定（单类型锁 / 混合锁定，V3.26.0）、单 Worker 调度（`StartWorker()` 起线程、`IsWorkerRunning` 可查；`Start()` 放行 + 派发前验目标目录可写 `CanWriteDirectory`，前端必须起线程）、追加/取消/重试/清理、崩溃对账、保留策略入口 `ApplyRetentionLocked`、模式筛选、换模式清空输出方式、未选输出方式时拒绝入队；`OrderPending` 按 `OrderPolicy` 决定队首（video-first / as-added）、`PickGroup` 只取队首同类型同卷的段（图片一图一段、派发时同卷合并）、`DescribeAcceptedKinds` 生成接受提示 | 任何状态机改动都要跑 `fbe-queue selftest`（核心 135 项） |
+| `Fbe.Queue.Core/QueueService.cs` | 入队判定（单类型锁 / 混合锁定，V3.26.0）、单 Worker 调度（`StartWorker()` 起线程、`IsWorkerRunning` 可查；`Start()` 放行 + 派发前验目标目录可写 `CanWriteDirectory`，前端必须起线程）、追加/取消/重试/清理、崩溃对账、保留策略入口 `ApplyRetentionLocked`、模式筛选、换模式清空输出方式、未选输出方式时拒绝入队；`OrderPending` 按 `OrderPolicy` 决定队首（video-first / as-added）、`PickGroup` 只取队首同类型同卷的段（图片一图一段、派发时同卷合并）、`DescribeAcceptedKinds` 生成接受提示 | 任何状态机改动都要跑 `fbe-queue selftest`（核心 139 项） |
 | `Fbe.Queue.Core/Modes.cs` | 模式（预设）：`video` / `video-movie` / `video-mmd` / `image` / `audio` / `mixed` → 引擎 + profile + 收益门槛 + 编码器策略 + AMF QP（V3.28.0 起从 `queue/modes.json` 读，`Modes.BuiltIn` 是同一份默认值的兜底）；`Apply` 只写自己那类字段（视频那几项走 `ApplyVideo`，混合模式复用同一段）；`SourceLabel` / `LoadError` 报告数据文件来源与拒收原因；`Aliases` 供命令行短名（movie / 电影 / photo / archive），`MenuLine` 供 TUI 选择列表 | 增删模式优先改 `queue/modes.json`，并同步 `Modes.BuiltIn`、`Program.Usage` 的模式表、`queue/README.md` 与 `docs/QUICKSTART.md`；`encoder` 只接受 auto / x265；profile 取值必须仍在引擎 `ValidateSet` 里 |
 | `Fbe.Queue.Core/QueueStore.cs` | `queue-v1.json` 原子快照（Replace + `.bak`）、`queue-events.jsonl` 追加与 8 MiB 轮转、`jobs/` 目录 | 改快照结构要兼容旧文件；改后缀要同步 `Retention.JobFileSuffixes` |
 | `Fbe.Queue.Core/Retention.cs` | 保留策略纯函数：`HistoryLimit = 30` 裁剪、jobs 文件删除计划 | 只认四种队列后缀，别扩成"删目录里的东西" |

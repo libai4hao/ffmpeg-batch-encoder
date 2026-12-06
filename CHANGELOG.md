@@ -1,5 +1,43 @@
 # Changelog
 
+## V3.29.7 — 派发线程容错 / 管道收尾上限 / 发布门禁不再写死项数（2026-12-06）
+
+本次是 V3.29.6 静态审计的落地版：两条高/中优先级缺陷、六条低优先级加固，以及三处"代码与说明各说各话"。编码参数、输出结构、清单字段都没变，已压好的产物不需要重压。
+
+**P1：派发线程抛异常后不再整条队列停摆。**
+
+- `WorkerLoopAsync` 每轮包 `try/catch`：异常记 `worker-loop-error` 事件、退避 2 秒后继续，而不是让任务结束、线程消失——线程一消失，`Start()` 放行的信号没人接，分段永远停在 Running，界面上只看到"运行中"。
+- 新增 `HandleWorkerLoopFault`：把仍挂在 Running 的段标成 Interrupted 并写原因，重算批次状态、立即落盘，同时给出对外提示。以前这类异常只会以"未观察的任务异常"消失。
+- `IsWorkerRunning` 改为看任务是否真的还在跑（`IsCompleted`），`StartWorker` 允许在线程退出后重新拉起；以前 `_worker ??=` 让字段一直非空，界面无法察觉线程已死。
+- `Changed` 事件统一走 `NotifyChanged`，与 `Raise` 一样吞掉 UI 异常：事件处理器是前端代码，它抛异常不该让入队、派发、保存一起失败。
+
+**P2：进程退出后的管道排空有上限。**
+
+- `EngineRunner` 的 `await Task.WhenAll(outTask, errTask)` 改为 `DrainWithinAsync`，默认 5 秒（`PipeDrainSeconds`）。pwsh 已退出、但它拉起的 ffmpeg 还握着继承来的句柄时，`ReadLineAsync` 不会返回；无限等下去会把收尾一起挂住，而取消循环此时已经退出，没有任何逻辑能救回来。
+- 超时后记 `pipe-drain-abandoned` 事件并**只**终止作业对象。刻意不设 `KillAttempted`：作业可能已经写出 `result.json`，记成"已强杀"会被上层当成取消，把成功的文件算成 cancelled。
+- `process.Start()` 抛异常时释放作业对象与 `Process`。以前只处理"返回 false"，启动失败会漏两份句柄。
+
+**逐文件落盘：保存失败不再推进"已落盘"计数。**
+
+- `OnGroupProgress` 以前先写 `_progressTerminalSeen` 再保存，保存失败后除非下一次状态变更或线程结束，这批已完成文件不会再重试落盘；现在只有 `TrySaveSnapshot` 真返回 true 才推进计数与节流窗口。
+
+**脚本侧加固（P3）。**
+
+- `Initialize-HashProvider` 缓存失败状态（`$script:HashProviderState`）：`Add-Type` 被禁的机器上不再每个文件重编一次。
+- `Start-SourceHashAsync` 先查 `Get-SourceFingerprint` 的缓存（路径+大小+修改时间），续跑判定已经算过的源不再全量哈希一遍。
+- `Resolve-DecodeDefect` 视频解码失败时也校验源视频流，`defect=source|output` 与音频分支口径一致；事件里新增 `sourceVideoDecodable`，`sourceAudioDecodable` 只在音频分支填。
+- `Publish-Output` 的注释改写为实际语义：V3.29.5 起第一次哈希与 ffmpeg 并发，`sourceSha256` 描述的是"哈希读源那一刻"的字节（SSD 数秒、机械盘数分钟），发布前的复核只把窗口收窄到发布为止。
+- `Publish-Queue.ps1`：核心自检项数改为从 `SelfTest.CoreCheckCount` 读，不再写死（写死后下一条断言就会让门禁假失败）；安装改为"逐个文件拷到 `<目标>.fbe-new` 再 `File.Move` 覆盖"，正在运行的 exe 会给出明确报错而不是半截安装；装好后对目标目录那份再跑一次 selftest（临时目录能跑不等于装好能跑）；"临时目录里会写 `fbe-repo.txt`"的注释与代码对齐。
+
+**文档：VERSION.txt 瘦身、CODE-MAP 计数归位。**
+
+- `VERSION.txt` 从 27 段完整发布说明（55 KB，V3.29.3/3.29.4 与 V3.28.0/3.28.1 各重复一段）收缩到版本信息 + 本版一句话；完整历史只在 `CHANGELOG.md`。
+- `CODE-MAP` 里 `Test-Docs-Consistency` 的项数还停在 27（实际 32），本次归位，并新增两条契约：发布脚本的自检项数必须来自 `SelfTest`（不许写死）、`CODE-MAP` 的项数也要与 README 一致。
+
+**没做（有意留到下一批）：** 三个引擎的 `ReadToEndAsync` 仍把 stderr 全量缓存在内存里直到进程退出。统一到 `lib\Fbe.Common.ps1` 的带超时运行器要同时改三处调用方对 `Error` 文本的依赖（错误归因、AMF 回退分类、图片失败原因都要那段文本），属于接口契约改动，不适合混在这次的容错补丁里。
+
+自检 139 核心 / 161 含引擎，文档一致性 34/34，队列机器接口 38/38。
+
 ## V3.29.6 — 自检 TEMP 回退 / 快速使用文档归位 / 队列前端发布流程（2026-12-06）
 
 本次是"代码↔文档一致性检验"的修复版：一处自检硬崩、四处文档漂移，外加把手工发布步骤固化成脚本。编码行为不变。

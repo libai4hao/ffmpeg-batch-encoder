@@ -10,8 +10,8 @@
       2. 跑 Test-Docs-Consistency.ps1（默认，-SkipTests 可跳过）；
       3. dotnet publish 到仓库内的临时目录 .tmp-publish/；
       4. 组装发布目录：exe + 依赖 + modes.json + fbe-queue.cmd + publish-info.txt；
-      5. 用发布出来的 exe 跑一遍核心自检（135 项），确认这份产物真的能跑；
-      6. 拷到 -Destination，并写 fbe-repo.txt 指回引擎仓库（-Zip 时另出一个压缩包）。
+      5. 用发布出来的 exe 跑一遍核心自检，项数从 SelfTest.CoreCheckCount 读（不写死），确认这份产物真的能跑；
+      6. 拷到 -Destination，再对装好的那份跑一次自检，并写 fbe-repo.txt 指回引擎仓库（-Zip 时另出一个压缩包）。
 
     为什么不直接把 exe 拷进仓库：引擎脚本同目录时自动找到仓库根，但有些执行环境会给
     "跑在仓库目录里的程序"套写入限制，媒体目录全被拒；装到仓库外 + fbe-repo.txt 是文档
@@ -85,6 +85,28 @@ $versionText = Get-Content -LiteralPath (Join-Path $repo 'VERSION.txt') -Raw
 $versionMatch = [regex]::Match($versionText, '(?m)^Package version:\s*([0-9]+\.[0-9]+\.[0-9]+)')
 if (-not $versionMatch.Success) { throw 'VERSION.txt 里找不到 Package version' }
 $version = $versionMatch.Groups[1].Value
+
+# 自检项数的唯一出处是 SelfTest.cs：写死一个数字后，下一条断言就会让发布门禁假失败
+# （v3.29.6 的目的正是消除这类不一致）。
+$selfTestSource = Get-Content -LiteralPath (Join-Path $repo 'queue\src\Fbe.Tui\SelfTest.cs') -Raw
+$coreCountMatch = [regex]::Match($selfTestSource, 'public\s+const\s+int\s+CoreCheckCount\s*=\s*(\d+)')
+if (-not $coreCountMatch.Success) { throw '在 queue\src\Fbe.Tui\SelfTest.cs 里找不到 CoreCheckCount' }
+$coreCheckCount = [int]$coreCountMatch.Groups[1].Value
+
+function Assert-SelfTestLog {
+    # 只认退出码不够：门禁要的是"PASS 等于声明的项数、FAIL 0"，
+    # 而项数来自 SelfTest.cs，不来自这份脚本里的字面量。
+    param([object[]]$Log, [int]$ExitCode, [string]$What)
+    $text = (($Log | ForEach-Object { [string]$_ }) -join "`n")
+    $summary = [regex]::Match($text, 'PASS\s+(\d+)\s*/\s*FAIL\s+(\d+)')
+    if (-not $summary.Success) { throw "$What：自检输出里没有 PASS/FAIL 汇总（exit $ExitCode）" }
+    $pass = [int]$summary.Groups[1].Value
+    $fail = [int]$summary.Groups[2].Value
+    Write-Host ("    PASS {0} / FAIL {1}" -f $pass, $fail)
+    if ($ExitCode -ne 0 -or $fail -ne 0 -or $pass -ne $coreCheckCount) {
+        throw ("$What：PASS {0} / FAIL {1}（exit {2}），而 SelfTest.CoreCheckCount 声明 {3} 项" -f $pass, $fail, $ExitCode, $coreCheckCount)
+    }
+}
 
 $dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
 if (-not $dotnet) { throw '找不到 dotnet，需要 .NET SDK 10' }
@@ -178,21 +200,20 @@ $info = @(
 ) -join "`n"
 Set-Content -LiteralPath (Join-Path $staging 'publish-info.txt') -Value $info -Encoding utf8NoBOM
 
-# 冒烟自检用 --repo 显式指回仓库；fbe-repo.txt 只在最终安装目录里写一份，
-# 这样 -Zip 出来的压缩包里不会带上本机路径（换机器用 FBE_REPO / --repo）。
+# 冒烟自检用 --repo 显式指回仓库；fbe-repo.txt 只在最终安装目录里写，临时目录里没有这份指针，
+# 所以 -Zip 出来的压缩包不会带上本机路径（换机器用 FBE_REPO / --repo）。
 
 # ----------------------------------------------
 # 6. 冒烟自检（跑的是将要发布的那份 exe）
 # ----------------------------------------------
 if (-not $SkipTests) {
-    Write-Step '冒烟自检：发布产物 selftest（核心 135 项）'
+    Write-Step "冒烟自检：发布产物 selftest（核心 $coreCheckCount 项）"
     $stagingExe = Join-Path $staging $exeName
     $log = & $stagingExe selftest --repo $repo 2>&1
     $exit = $LASTEXITCODE
     $tail = @($log | Select-Object -Last 4)
     $tail | ForEach-Object { Write-Host "    $_" }
-    if ($exit -ne 0) { throw "发布产物自检失败（exit $exit）" }
-    if (-not ($log -match 'PASS 135 / FAIL 0')) { throw '发布产物自检没有报出 PASS 135 / FAIL 0' }
+    Assert-SelfTestLog -Log $log -ExitCode $exit -What '发布产物自检失败'
 } else {
     Write-Warning '已跳过冒烟自检（-SkipTests）'
 }
@@ -211,9 +232,36 @@ if ($Zip) {
 # 8. 落地
 # ----------------------------------------------
 Write-Step "安装到 $Destination"
-Copy-Item -Path (Join-Path $staging '*') -Destination $Destination -Recurse -Force
-# 指针按最终安装目录重写一次（临时目录里那份只是为了冒烟自检）
+# 逐文件"先拷到 <目标>.fbe-new，再 File.Move 覆盖"：直接 Copy-Item -Force 覆盖一个正在运行的
+# exe 会写到一半失败，留下新旧混合的安装；这样每个文件要么是旧的完整版本，要么是新的完整版本。
+foreach ($file in @(Get-ChildItem -LiteralPath $staging -Recurse -File -Force)) {
+    $relative = $file.FullName.Substring($staging.Length + 1)
+    $target = Join-Path $Destination $relative
+    $targetDir = Split-Path -Parent $target
+    if (-not (Test-Path -LiteralPath $targetDir)) { New-Item -ItemType Directory -Path $targetDir -Force | Out-Null }
+    $incoming = "$target.fbe-new"
+    Copy-Item -LiteralPath $file.FullName -Destination $incoming -Force
+    try {
+        [System.IO.File]::Move($incoming, $target, $true)
+    } catch {
+        Remove-Item -LiteralPath $incoming -Force -ErrorAction SilentlyContinue
+        throw ("安装失败：{0}（{1}）。如果 fbe-queue 正在运行，先关掉它再发布。" -f $relative, $_.Exception.Message)
+    }
+}
+# 指针按最终安装目录写一次（冒烟自检用的是 --repo，不依赖这份文件）
 Set-Content -LiteralPath (Join-Path $Destination 'fbe-repo.txt') -Value $repo -Encoding utf8NoBOM
+
+# 装好的那份要自己跑得起来：临时目录能跑不等于目标目录能跑（权限、杀软、被旧进程占用都会不一样）。
+if (-not $SkipTests) {
+    Write-Step '安装后自检：目标目录里的那份 selftest'
+    $installedExe = Join-Path $Destination $exeName
+    $installedLog = & $installedExe selftest 2>&1
+    $installedExit = $LASTEXITCODE
+    @($installedLog | Select-Object -Last 4) | ForEach-Object { Write-Host "    $_" }
+    Assert-SelfTestLog -Log $installedLog -ExitCode $installedExit -What '安装后自检失败'
+} else {
+    Write-Warning '已跳过安装后自检（-SkipTests）'
+}
 
 Remove-Item -LiteralPath $staging -Recurse -Force
 

@@ -23,6 +23,7 @@
 | Phase 0（引擎实测） | 图片子系统开工前的 libvips 能力验证 | 28 项契约实测：2 条原有断言需改写，新发现 APNG 静默丢帧、HEIC 不可写、线程并发无收益 | 新增 `Test-Image-Environment.ps1` + `docs/IMAGE-FORMAT-POLICY.md`，见 §8.5 |
 | Phase 1（实现自查） | `Compress-Image.ps1` 首轮实机跑批 | 3 个自引入缺陷（位深/容器格式混判、局部变量覆盖参数、门禁顺序）；批次汇总"源"口径易误读 | 提交前修复，见 §8.6 |
 | V3.27.0 | 方案层复核（内部，静态审阅） | 模式仍是硬编码、编码器与 AMF QP 未下发、AMF 默认在 10-bit 上有陷阱、派发顺序与文档漂移 | 模式数据化与 QP 下发在 V3.28.0 落地；完整记录见 `docs/2026-12-06-v3.27.0-review.md` |
+| V3.29.7 | 外部静态审计（v3.29.6）+ 本机编译/运行复核 | P1 派发线程可能静默死亡、P2 管道排空无上限、发布门禁写死项数等 13 条成立；stderr 全量缓存留待下一批 | 12 项已修（4 项新增自检断言、2 条新增门禁契约），`VERSION.txt` 瘦身，见文末 §V3.29.7 |
 
 ## 2. 仍开放的问题（截至 V3.22.1）
 
@@ -774,3 +775,40 @@ Phase 2 实机矩阵（12 个场景）见 `docs/CODE-MAP.md` §10.7；契约测�
 
 
 
+
+## V3.29.7 复核（外部静态审计 v3.29.6 的落地）
+
+**来源**：外部只读审计报告（审计侧没有 pwsh 与 dotnet，只静态读代码；本机复核补上了编译与运行）。
+**范围**：V3.29.2～V3.29.6 新增内容（`lib\Fbe.Common.ps1`、后台哈希、stderr 流式、QueueStore、工作进程与终止逻辑、`Publish-Queue.ps1`、严格解码、`Invoke-AudioNative`）；4300 行的视频流水线未重读。
+
+### 一、逐条核对结果
+
+| 报告条目 | 复核结论 | 处理 |
+|---|---|---|
+| P1 派发线程异常后停止调度、无追踪日志（`QueueService.cs` 1079/1200/1435/195） | 成立。`WorkerLoopAsync` 无外层 try/catch，`Changed?.Invoke()` 无防护，`TrySaveWithRetry` 只重试 IO/未授权，`_worker ??=` 从不复位，`IsWorkerRunning` 只看非空 | 已修代码：每轮 try/catch + `worker-loop-error` 事件 + 2s 退避；`HandleWorkerLoopFault` 把 Running 标 Interrupted 并落盘；`Changed` 统一走 `NotifyChanged`；`IsWorkerRunning` 看 `IsCompleted`，`StartWorker` 可重启 |
+| P2 进程退出后 `await Task.WhenAll(outTask, errTask)` 无上限（`EngineRunner.cs` 533） | 成立。pwsh 退出、ffmpeg 仍握着继承句柄时永不返回，取消循环已退出 | 已修代码：`DrainWithinAsync`（`PipeDrainSeconds`=5）+ `TerminateJobOnly`；不置 `KillAttempted`，避免成功文件被记成 cancelled |
+| `Publish-Queue.ps1` 写死 135（13/188/195 行）与 `SelfTest.CoreCheckCount` 双源 | 成立（行号一致） | 已修代码：项数从 `SelfTest.cs` 正则读取，冒烟与安装后自检都按该值判 `PASS/FAIL`；新增文档契约 9.6 防回退 |
+| 哈希只去掉两处全量读中的一处，`Publish-Output` 仍全读，窗口语义没写清 | 成立 | 已改注释（`Publish-Output`）＋ README 续跑指纹段落写明"哈希读源那一刻的字节"这一取舍 |
+| 三个引擎 `ReadToEndAsync` 仍全量缓存 stderr；建议在 `Fbe.Common` 统一带超时运行器 | 成立（音频/视频/图片各有自己的等待与强杀辅助） | **未做，留在下一批**：统一运行器要改三处调用方对 `Error` 文本的依赖（AMF 回退分类、错误归因、图片失败原因），属接口契约改动 |
+| `VERSION.txt` 55 KB、两段重复（V3.29.3/3.29.4、V3.28.0/3.28.1） | 成立：27 行长段，重复段逐字确认；`CHANGELOG.md` 无重复且历史完整 | 已改文档：`VERSION.txt` 收缩为版本信息 + 本版一句；历史只留 `CHANGELOG.md` |
+| P3 `Initialize-HashProvider` 失败后每次都重跑 `Add-Type` | 成立 | 已修：`$script:HashProviderState` 缓存失败 |
+| P3 续跑指纹已算过、后台又哈希一次（2888 行） | 成立 | 已修：`Start-SourceHashAsync` 先查 `SourceFingerprintCache`（路径+大小+ticks） |
+| P3 进度保存失败后 `_progressTerminalSeen` 已前移、不再重试（1461） | 成立 | 已修：`TrySaveSnapshot` 返回 bool，只有真落盘才推进计数与节流窗口 |
+| P3 `process.Start()` 抛异常时作业对象/进程泄漏（454） | 成立 | 已修：try/catch 释放两者，并把原因写进 `ErrorTail` |
+| P3 安装用 `Copy-Item -Force` 覆盖运行中的程序、装完不自检 | 成立 | 已修：逐文件 `<目标>.fbe-new` + `File.Move` 覆盖，占用时明确报错；装好后对目标目录再跑一次 selftest |
+| P3 `Publish-Queue` 注释称预发布目录会写 `fbe-repo.txt`，代码没写 | 成立 | 已改注释与代码一致（临时目录不写指针，`-Zip` 因此不带本机路径） |
+| P3 `Resolve-DecodeDefect` 视频失败一律判产物，音频分支才校验源 | 成立 | 已修：视频失败时也解源视频流；事件新增 `sourceVideoDecodable`，`sourceAudioDecodable` 只在音频分支填 |
+| 审计自查的四项"没问题"（`QueueStore.Save` 顺序、隔离加载与 .bak 回退、取消中断语义、无锁终态变更、`_progressTerminalSeen` 无竞态） | 复核同意 | 未动 |
+
+### 二、验证
+
+- `dotnet build` Release：0 警告 0 错误。
+- `fbe-queue selftest`：139/139（新增 4 项：异常后段标中断、线程仍可继续、`Changed` 处理器异常不外泄、管道排空有上限）。
+- `fbe-queue selftest --engines`：161/161。
+- `Test-Docs-Consistency.ps1`：34/34（新增 9.6 发布脚本项数来源、9.7 CODE-MAP 项数对齐）。
+- `Test-Engine-PathLogic.ps1` 12/12、`Test-Source-Hash-Background.ps1` 通过、`Test-Resume-Fingerprint.ps1` 全部通过。
+
+### 三、备注
+
+- 审计报告里的行号与 v3.29.6 逐条对得上，没有"行号漂移导致误判"的情况。
+- `CODE-MAP` 里 `Test-Docs-Consistency` 的项数长期停在 27（实际 32）而无人发现，因为旧契约只对齐 README 与 QUICKSTART；这一条是本次新增 9.7 的直接原因。
