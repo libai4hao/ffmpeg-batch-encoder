@@ -1,0 +1,32 @@
+name: pipeline
+
+# 只在 push 到 main 与手动触发时跑。测试依赖本机 vips / ffmpeg / dotnet SDK 10，
+# 所以用自托管 Windows runner；自托管机器不接 pull_request（fork 的 PR 等于在你的机器上执行外部代码）。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pipeline:
+    runs-on: [self-hosted, windows]
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 运行本地流水线（构建 + 自检 + 文档契约 + 全量测试，不发布）
+        shell: pwsh
+        run: pwsh -NoProfile -NonInteractive -File .\Invoke-Pipeline.ps1 -SkipPublish -LogRoot "$env:GITHUB_WORKSPACE\.pipeline-logs"
+
+      - name: 上传日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipeline-logs
+          path: .pipeline-logs
+          if-no-files-found: warn

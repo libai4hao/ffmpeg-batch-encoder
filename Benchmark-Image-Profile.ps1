@@ -344,12 +344,14 @@ if ($samples.Count -eq 0) {
 $matrix = New-Object System.Collections.Generic.List[object]
 foreach ($profileName in $profileList) {
     foreach ($format in $formatList) {
-        foreach ($quality in $qualityList) {
+        # 循环变量不能叫 $quality：PowerShell 变量名大小写不敏感，会直接覆盖上面 [object[]]$Quality 参数，
+        # 而带类型约束的变量赋值会把 int 包成单元素 object[]，CSV/JSON 的 Quality 列就导出成 "System.Object[]"。
+        foreach ($qualityValue in $qualityList) {
             foreach ($longEdge in $longEdgeList) {
                 $matrix.Add([pscustomobject]@{
                     Profile     = $profileName
                     TargetFormat = $format
-                    Quality     = $quality
+                    Quality     = $qualityValue
                     MaxLongEdge = $longEdge
                 })
             }
@@ -380,6 +382,10 @@ foreach ($cell in $matrix) {
     if ($cell.MaxLongEdge -gt 0) { $arguments += @("-MaxLongEdge", [string]$cell.MaxLongEdge) }
     if ($Recursive) { $arguments += "-Recursive" }
     if (-not [string]::IsNullOrWhiteSpace($AlphaBackground)) { $arguments += @("-AlphaBackground", $AlphaBackground) }
+    # V3.25.15 起 Compress-Image.ps1 的日志/CSV/summary 默认落用户级日志根，不再写 <输出根>\_logs。
+    # 基准要按格读回流水线自己的 CSV（Get-ReportRows），所以必须把 -LogDirectory 显式钉在本格工作目录里：
+    # 否则每格读不到报表（Files=0、字节与压缩率全 0、PSNR 空），还会往用户真实日志根里堆一堆 run-* 目录。
+    $arguments += @("-LogDirectory", (Join-Path $outDir "_logs"))
     $arguments += "-ExitWithCode"
 
     Write-Host ("[{0}/{1}] {2}" -f $index, $matrix.Count, $cellName) -ForegroundColor Cyan -NoNewline

@@ -103,6 +103,9 @@ function Invoke-Target {
 
 try {
     $src = Join-Path $srcDir '测试录音.mp3'
+    # V3.25.15 起 Compress-AudioForUpload.ps1 的报表默认落 %LOCALAPPDATA%\FFmpegBatchEncoder\logs\upload，
+    # 不再写 <输出根>\_logs。这里每次运行都显式给 -LogDir：4.6 要在 <切片输出>\_logs 里找报表，
+    # 顺便让整个测试不再往用户真实日志根里写文件。
     # 90 秒 320k 立体声源：体积 3.6MB，正好用来验证"高于上限才处理"
     $genArgs = @('-hide_banner', '-nostdin', '-y', '-v', 'error', '-f', 'lavfi',
         '-i', 'sine=frequency=440:duration=90', '-c:a', 'libmp3lame', '-b:a', '320k', '-ac', '2', $src)
@@ -111,19 +114,19 @@ try {
 
     # 4.1 已是小文件：不产出
     $outSmall = Join-Path $work '小上限'
-    $run = Invoke-Target @('-InputPath', $src, '-OutputPath', $outSmall, '-MaxSizeMB', '250', '-ExitWithCode')
+    $run = Invoke-Target @('-InputPath', $src, '-OutputPath', $outSmall, '-MaxSizeMB', '250', '-LogDir', (Join-Path $outSmall '_logs'), '-ExitWithCode')
     Assert-That ($run.ExitCode -eq 0 -and $run.Output -match 'SKIPPED_WITHIN_LIMIT') '端到端 / 未超上限不产出' ("exit=$($run.ExitCode)")
     Assert-That (@(Get-ChildItem -LiteralPath $outSmall -Filter '*.mp3' -File -ErrorAction SilentlyContinue).Count -eq 0) '端到端 / 未超上限零产物' '产生了不该有的产物'
 
     # 4.2 计划模式：零产物
     $outPlan = Join-Path $work '计划'
-    $run = Invoke-Target @('-InputPath', $src, '-OutputPath', $outPlan, '-MaxSizeMB', '0.3', '-WhatIf')
+    $run = Invoke-Target @('-InputPath', $src, '-OutputPath', $outPlan, '-MaxSizeMB', '0.3', '-LogDir', (Join-Path $outPlan '_logs'), '-WhatIf')
     Assert-That ($run.Output -match 'PLANNED' -and $run.ExitCode -eq 0) '端到端 / -WhatIf 只规划' ("exit=$($run.ExitCode)")
     Assert-That (@(Get-ChildItem -LiteralPath $outPlan -Filter '*.mp3' -File -ErrorAction SilentlyContinue).Count -eq 0) '端到端 / -WhatIf 零产物' '计划模式写了产物'
 
     # 4.3 切片：90 秒 / 0.3MB 上限，32k 下限下约 360KB，必须切两片以上
     $outSplit = Join-Path $work '切片'
-    $run = Invoke-Target @('-InputPath', $src, '-OutputPath', $outSplit, '-MaxSizeMB', '0.3', '-ExitWithCode')
+    $run = Invoke-Target @('-InputPath', $src, '-OutputPath', $outSplit, '-MaxSizeMB', '0.3', '-LogDir', (Join-Path $outSplit '_logs'), '-ExitWithCode')
     Assert-That ($run.ExitCode -eq 0 -and $run.Output -match 'COMPLETED') '端到端 / 超限时切片成功' ("exit=$($run.ExitCode)")
     $parts = @(Get-ChildItem -LiteralPath $outSplit -Filter '*.mp3' -File | Sort-Object Name)
     Assert-That ($parts.Count -ge 2) '端到端 / 超限时切片' "片数 $($parts.Count)"
@@ -138,15 +141,15 @@ try {
     Assert-That ([math]::Abs($sumSeconds - 90) -le 2) '端到端 / 各片时长累加≈90s' ("累加 $([math]::Round($sumSeconds, 2))s")
 
     # 4.4 幂等：重跑不重编码
-    $run = Invoke-Target @('-InputPath', $src, '-OutputPath', $outSplit, '-MaxSizeMB', '0.3', '-ExitWithCode')
+    $run = Invoke-Target @('-InputPath', $src, '-OutputPath', $outSplit, '-MaxSizeMB', '0.3', '-LogDir', (Join-Path $outSplit '_logs'), '-ExitWithCode')
     Assert-That ($run.Output -match 'SKIPPED_EXISTS' -and $run.Output -notmatch 'COMPLETED') '端到端 / 重跑判 SKIPPED_EXISTS' '重跑又编了一遍'
 
     # 4.5 产物不被当成输入（递归扫描目录、默认输出到 <输入根>\压缩）
     $outNested = Join-Path $srcDir '压缩'
-    $run = Invoke-Target @('-InputPath', $srcDir, '-MaxSizeMB', '0.3', '-ExitWithCode')
+    $run = Invoke-Target @('-InputPath', $srcDir, '-MaxSizeMB', '0.3', '-LogDir', (Join-Path $outNested '_logs'), '-ExitWithCode')
     $nestedParts = @(Get-ChildItem -LiteralPath $outNested -Filter '*.mp3' -File -ErrorAction SilentlyContinue)
     Assert-That ($nestedParts.Count -ge 2) '端到端 / 默认落 <输入根>\压缩' "产物 $($nestedParts.Count) 个"
-    $second = Invoke-Target @('-InputPath', $srcDir, '-MaxSizeMB', '0.3', '-ExitWithCode')
+    $second = Invoke-Target @('-InputPath', $srcDir, '-MaxSizeMB', '0.3', '-LogDir', (Join-Path $outNested '_logs'), '-ExitWithCode')
     Assert-That ($second.Output -notmatch 'COMPLETED') '端到端 / 产物目录不进候选' '第二次运行又编了产物'
 
     # 4.6 报表

@@ -36,3 +36,6 @@ out-probe/
 # 临时构建输出（标准 bin 被占用时的旁路构建）
 .tmp-build/
 .tmp-*
+
+# 一键流水线在仓库内的日志落点（CI 把 -LogRoot 指到工作区，便于上传 artifact）
+.pipeline-logs/

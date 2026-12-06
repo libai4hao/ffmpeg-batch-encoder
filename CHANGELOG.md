@@ -1,5 +1,24 @@
 # Changelog
 
+## V3.29.10 — 两个既有失败测试的根因修复 + 一键流水线（2026-12-07）
+
+编码参数、输出结构、清单字段、退出码都没动，已压好的产物不需要重压。这一版只做两件事：把全量回归里长期红着的两个脚本修绿，并给"改完到发布"加一条固定入口。
+
+**两个既有失败的根因都是"报表落点"在 V3.25.15 变过，而读报表的一方没跟着改。**
+
+- `Benchmark-Image-Profile.ps1` 逐格读回流水线 CSV 的 `Get-ReportRows` 还在读 `<输出根>\_logs\report-image-*.csv`，而 `Compress-Image.ps1` 自 V3.25.15 起把日志/CSV/summary 默认落到用户级日志根（`-LogDirectory` 可指定）。基准又没往下传 `-LogDirectory`，于是每格读到 0 行：`Files=0`、字节与压缩率全 0、PSNR 空，`QualityStatus` 还停在初始的 `OK`。`Test-Image-Benchmark.ps1` 的"压缩率与字节数自洽 / 每格文件数 / FFmpeg 画质有值"三条断言就是这么红的。现在基准把 `-LogDirectory` 显式钉在本格的 `<out>\_logs`：既读得到报表，也不再往用户真实日志根里堆 `run-*` 目录。
+- `Test-Upload-Fit.ps1` 的 4.6 断言在 `<切片输出>\_logs` 找 `upload-*.csv`，而 `Compress-AudioForUpload.ps1` 的报表默认落 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\upload`，测试又没传 `-LogDir`。测试侧补上每次运行的 `-LogDir`（都指到各自输出目录下的 `_logs`），断言口径与脚本对齐，顺带让整个测试不再往用户真实日志根写文件。
+- 排查时顺带发现并修掉一处报告缺陷：基准 CSV/JSON 的 `Quality` 列导出成 `System.Object[]`。原因是矩阵循环变量 `$quality` 与 `[object[]]$Quality` 参数同名（PowerShell 变量名大小写不敏感），带类型约束的赋值把 int 包成了单元素 `object[]`；循环变量改名后列值回到 70 / 90。
+
+**一键流水线：`Invoke-Pipeline.ps1` + `.github/workflows/pipeline.yml`。**
+
+- 本地一条命令跑完 环境 → 构建 → 队列自检 → 文档契约 → 全量测试 → 打包发布；`-Stages` / `-SkipTests` / `-SkipPublish` / `-TestFilter` / `-KeepGoing` / `-LogRoot` 可裁剪与改落点。
+- 自检项数仍然只从 `SelfTest.cs` 读（`CoreCheckCount` / `EngineCheckCount`），不写死数字；测试阶段每个脚本独立子进程 + 超时，判定看 `[PASS]` / `[FAIL]` 与异常痕迹、不看退出码（`Test-Thermal-Guard.ps1` 断言全绿也返回 64）。
+- CI 只做 checkout + 调本脚本（`-SkipPublish`）并上传日志，不复制任何判定逻辑，避免本地与线上两套口径漂移。runner 用自托管 Windows（测试依赖 vips / ffmpeg / .NET SDK 10），触发只接 `push` 到 `main` 与 `workflow_dispatch`，不接 `pull_request`。
+- `.gitignore` 加 `.pipeline-logs/`（CI 把 `-LogRoot` 指到工作区以便上传 artifact）。
+
+自检 154 核心 / 176 含引擎，文档一致性 34/34，全量 47 个 `Test-*.ps1` 全绿（此前 45 通过 / 2 失败）。
+
 ## V3.29.9 — v3.29.6 审计收口：界面只读快照与退出生命周期（2026-12-07）
 
 承接 V3.29.7 / V3.29.8：把外部静态审计 v3.29.6 剩下的七项一次落地。编码参数、输出结构、清单字段、退出码都没动，已压好的产物不需要重压。

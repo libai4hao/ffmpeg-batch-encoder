@@ -25,6 +25,7 @@
 | V3.27.0 | 方案层复核（内部，静态审阅） | 模式仍是硬编码、编码器与 AMF QP 未下发、AMF 默认在 10-bit 上有陷阱、派发顺序与文档漂移 | 模式数据化与 QP 下发在 V3.28.0 落地；完整记录见 `docs/2026-12-06-v3.27.0-review.md` |
 | V3.29.7 | 外部静态审计（v3.29.6）+ 本机编译/运行复核 | P1 派发线程可能静默死亡、P2 管道排空无上限、发布门禁写死项数等 13 条成立；stderr 全量缓存留待下一批 | 12 项已修（4 项新增自检断言、2 条新增门禁契约），`VERSION.txt` 瘦身，见文末 §V3.29.7 |
 | V3.29.9 | 同一份审计（v3.29.6）剩余七项 + 本机编译/运行复核 | 界面直读内部可变对象、预检写回不在锁内、关闭时先放锁后等 worker、导入扫描不可取消等 | 七项全部落地（`ViewSnapshot` 只读入口 + 有界关闭序列），新增 7 项自检断言，见文末 §V3.29.9 |
+| V3.29.10 | 本机全量回归（47 个 `Test-*.ps1`）暴露的两个既有失败 | 图片基准与上传回归都在读 V3.25.15 之前的报表落点；基准 CSV/JSON 的 `Quality` 列导出成 `System.Object[]` | 两处落点对齐 + 循环变量改名；新增 `Invoke-Pipeline.ps1` 与 GitHub Actions 工作流，见文末 §V3.29.10 |
 
 ## 2. 仍开放的问题（截至 V3.22.1）
 
@@ -862,3 +863,32 @@ Phase 2 实机矩阵（12 个场景）见 `docs/CODE-MAP.md` §10.7；契约测�
 - **60 秒是上限不是期望**：正常关闭在毫秒级收敛；只有引擎不配合（不读取消文件）才会走到 30 秒宽限 + 15 秒强杀。超时后保留锁直接退出，句柄与引擎进程树由 OS / JobObject 回收。
 - **锁的两条自检是成对的**：未收敛时另一线程抢锁必须失败、收敛后必须抢得到——只测一边的话，"永远不放锁"和"永远放锁"都会绿。
 - **两处 BOM 回归**：`Compress-Video.ps1` 与 `QueueService.cs` 被编辑工具抹掉 UTF-8 BOM，已补回；文档契约的 BOM 覆盖项会红，以后用编辑工具改这两类文件要复查首字节。
+
+## V3.29.10 复核（两个既有失败测试的根因 + 一键流水线）
+
+**来源**：V3.29.9 发布后的全量回归（47 个 `Test-*.ps1`，45 通过 / 2 失败）；两个失败在基线提交 `1312374`（V3.29.8）上逐条复现，判定为既有问题、与 V3.29.9 的改动无关。
+**范围**：`Benchmark-Image-Profile.ps1`、`Test-Upload-Fit.ps1`；新增 `Invoke-Pipeline.ps1`、`.github/workflows/pipeline.yml`、`.gitignore` 一行。队列 C# 与三个引擎的行为未变。
+
+### 一、逐条处理
+
+| 条目 | 结论 | 处理 |
+|---|---|---|
+| `Test-Image-Benchmark.ps1` 11/14：压缩率与字节数自洽、每格文件数、FFmpeg 画质有值三条红 | 根因不在断言：基准的 `Get-ReportRows` 读 `<输出根>\_logs\report-image-*.csv`，而 `Compress-Image.ps1` 自 V3.25.15（`05db1a7`）起把报表默认写到用户级日志根，基准又没传 `-LogDirectory` → 每格 0 行，`Files=0`、字节与压缩率全 0、PSNR 空，`QualityStatus` 停在初始 `OK` | 基准逐格显式传 `-LogDirectory <out>\_logs`：读得到报表，也不再往用户真实日志根堆 `run-*` |
+| `Test-Upload-Fit.ps1` 29/30：端到端 / 写出 CSV 报表 | 同样是落点：脚本自 V3.25.15 起报表默认落 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\upload`，测试（V3.23.2 写的）还在 `<切片输出>\_logs` 找 `upload-*.csv` 且没传 `-LogDir` | 测试侧每次运行显式传 `-LogDir`（各自输出目录下的 `_logs`），断言口径与脚本对齐，测试也不再写用户真实日志根 |
+| 基准 CSV/JSON 的 `Quality` 列是 `System.Object[]` | 矩阵循环变量 `$quality` 与 `[object[]]$Quality` 参数同名（PowerShell 变量名大小写不敏感），带类型约束的赋值把 int 包成单元素 `object[]`；`[string]` 转换与插值仍是 70/90，所以流水线参数没受影响、只有报告列坏了 | 循环变量改名 `$qualityValue` |
+| "改完到发布"没有固定入口 | 手工步骤散落（构建 / 自检 / 文档契约 / 全量测试 / 发布），CI 也没有 | 新增 `Invoke-Pipeline.ps1`（六阶段、可裁剪、fail-fast）；`.github/workflows/pipeline.yml` 只调它 |
+
+### 二、验证
+
+- `Test-Image-Benchmark.ps1`：14/14（修前 11/14）。
+- `Test-Upload-Fit.ps1`：31/31（修前 29/30）。
+- 全量 47 个 `Test-*.ps1`：47 通过 / 0 失败（修前 45 / 2）。
+- `Test-Docs-Consistency.ps1`：34/34。
+- 队列自检未变：154 核心 / 176 含引擎（`SelfTest.cs` 未动）。
+
+### 三、取舍与已知边界
+
+- **改的是消费方，不是生产方**：两处都是"读报表的一方没跟上 V3.25.15 的落点变更"，所以没动 `Compress-Image.ps1` / `Compress-AudioForUpload.ps1` 的默认落点——那是显式决策，改回去等于让用户日志根重新被输出目录污染。
+- **基准把日志钉在本格工作目录**：`-LogDirectory` 指向 `<out>\_logs` 后，日志随 `run-*` 一起被基准清理，不会残留；代价是基准跑的时候看不到用户日志根里的历史，而基准本来也不需要。
+- **流水线的测试阶段不看退出码**：与全量回归同一口径。代价是"脚本静默不输出"会被判 `EMPTY` 失败，而不是被退出码放过。
+- **CI 用自托管 runner 且不接 `pull_request`**：测试依赖本机 vips / ffmpeg / .NET SDK 10，托管 runner 装依赖成本高；而在自托管机器上跑 fork 的 PR 等于执行外部代码，所以只接 `push` 到 `main` 与手动触发。

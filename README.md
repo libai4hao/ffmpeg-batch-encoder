@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.9
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.10
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -236,6 +236,29 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 ```
 
 测试会检查 720p/1080p 原尺寸保留、1440p/4K 限高缩放、1440×1080 SAR 规范化、full-range yuvj420p、SDR Main10、BT.2020 SDR/未知 transfer 处理、HDR PQ 保护性跳过、被跳过文件仍有 ResolutionClass、CSV UTF-8 BOM、新清单的 encoderParamHash/audioPolicyVersion、完整解码、第二次运行清单匹配，以及“FFmpeg 版本变化 + 输入目录移动”后仍识别 8 个已验证输出。`Test-Audio-Subtitles-Rotation.ps1` 另外覆盖 AAC/AC3 直拷、FLAC→ALAC、float PCM→AAC（立体声约 192k、单声道约 128k）、SRT→mov_text、旋转 90° 输出 240×320。`Test-Filename-Punctuation.ps1` 覆盖 `。mp4`/`．mp4`/中文标点 + 正常 `.mp4`、空格直接接 `mp4`、MTS/MPEG/3GP 扩展名、带 `[ ]` 的输入/输出/嵌套目录，以及 `-Overwrite` 二次发布，共 11 个文件。`Test-Benchmark-Profile.ps1` 覆盖旋转 90° 后限高到 1080p 的输出尺寸、短样片自动回退起点及按剩余时长截取、FFmpeg 实际帧数/FPS 报告、4:2:2 输入拒绝。V3.8.7 已在 RX 6650 XT 主机上把这四个集成测试和 AMF 主脚本/基准实跑全部执行通过；测试仍只代表当前 Windows/FFmpeg/驱动组合，换驱动或换 FFmpeg 构建后建议重跑。
+
+### 一键流水线（`Invoke-Pipeline.ps1`，V3.29.10）
+
+"改完代码"到"能发布"之间原来散着好几条命令（构建、跑自检、跑文档契约、跑 47 个测试、最后发布），漏一步就是"看起来没问题"。现在固定成一个入口，CI 也只调它：
+
+```powershell
+cd ffmpeg-batch-encoder
+.\Invoke-Pipeline.ps1                      # 环境 → 构建 → 自检 → 文档契约 → 全量测试 → 发布到仓库同级 fbe-queue-dist\
+.\Invoke-Pipeline.ps1 -SkipPublish         # CI 形状：不在 runner 上装东西、不出压缩包
+.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 176 项校验
+.\Invoke-Pipeline.ps1 -TestFilter 'Test-Image-*.ps1' -SkipPublish   # 只跑图片侧测试
+```
+
+六个阶段（`-Stages` 可裁剪，默认全跑，顺序固定）：
+
+1. **Environment**：pwsh 7 / .NET SDK 10 / git 缺一个就直接失败；ffmpeg、ffprobe、vips 只警告（缺了只有相关测试会红，测试脚本自己会探测安装路径）。
+2. **Build**：`dotnet build` 队列工程（Release）。
+3. **SelfTest**：源码态跑 `fbe-queue selftest`，`PASS` 必须等于 `SelfTest.cs` 里声明的 `CoreCheckCount`（`-WithEngines` 时等于 `EngineCheckCount`），数字不写死。
+4. **Docs**：`Test-Docs-Consistency.ps1`，红了就停。
+5. **Tests**：逐个跑 `Test-*.ps1`，每个都是独立 pwsh 子进程 + 1200 秒超时（`-TestTimeoutSeconds`），日志与 `summary.tsv` 落在 `-LogRoot`（默认 `%TEMP%\fbe-pipeline-<时间戳>`）。判定看输出里的 `[PASS]` / `[FAIL]` 与异常痕迹，**不看退出码**——多数测试脚本不调 `exit`，退出码是内部最后一次原生调用的（`Test-Thermal-Guard.ps1` 断言全绿也返回 64）。
+6. **Publish**：`Publish-Queue.ps1`（文档契约 → publish → 冒烟自检 → 安装 → 安装后自检），固定带 `-Force`：流水线要能重复跑，而它的 `-Force` 只替换同名文件、不动安装目录里不认识的文件（例如 `.fbe-queue` 状态目录）。
+
+默认 fail-fast（第一个失败阶段就停、退出码非 0），`-KeepGoing` 跑完所有阶段再汇总。CI 侧是 `.github/workflows/pipeline.yml`：push 到 `main` 与手动触发时，在**自托管 Windows runner** 上跑 `Invoke-Pipeline.ps1 -SkipPublish` 并上传日志。不用 GitHub 托管 runner 是因为测试依赖本机 vips / ffmpeg / .NET SDK 10；自托管机器也只接 `push` 与 `workflow_dispatch`，不接 `pull_request`（fork 的 PR 等于在你的机器上执行外部代码）。
 
 ### 构建与发布队列前端（`Publish-Queue.ps1`，V3.29.6）
 
