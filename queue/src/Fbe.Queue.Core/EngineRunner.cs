@@ -12,6 +12,14 @@ public sealed class EngineFileResult
     public string? Output { get; init; }
     public string? SkipReason { get; init; }
     public string? ValidationLevel { get; init; }
+
+    // V3.28.1 起 Compress-Video.ps1 -Plan 会带这五项，预检据此汇总"GPU 几个 / CPU 几个 / 多久"，
+    // 不必再为每个文件单独 ffprobe。普通编码的 files[] 没有它们，保持 null。
+    public string? PlannedEncoder { get; init; }
+    public long? SourceBytes { get; init; }
+    public double? DurationSeconds { get; init; }
+    public string? PixelFormat { get; init; }
+    public string? ResolutionClass { get; init; }
 }
 
 /// <summary>
@@ -119,6 +127,7 @@ public sealed class EngineRunner
         throw new InvalidOperationException("找不到 pwsh（PowerShell 7）。引擎脚本要求 PowerShell 7。");
     }
 
+    /// <summary>解析后的 pwsh 路径。预检要直接起一次 -Plan，必须与派发用同一个解释器。</summary>
     public string ScriptFor(MediaKind kind) => ScriptResolver?.Invoke(kind) ?? kind switch
     {
         MediaKind.Video => Path.Combine(_repoRoot, "Compress-Video.ps1"),
@@ -684,7 +693,7 @@ public sealed class EngineRunner
         }
     }
 
-    private sealed class ResultDto
+    internal sealed class ResultDto
     {
         public string? Status { get; init; }
         public string? Output { get; init; }
@@ -695,7 +704,7 @@ public sealed class EngineRunner
         public List<EngineFileResult> Files { get; init; } = new();
     }
 
-    private static ResultDto? ReadResult(string path)
+    internal static ResultDto? ReadResult(string path)
     {
         for (var attempt = 0; attempt < 5; attempt++)
         {
@@ -719,13 +728,24 @@ public sealed class EngineRunner
                         string? Item(string name) => item.TryGetProperty(name, out var v) && v.ValueKind != JsonValueKind.Null
                             ? v.GetString()
                             : null;
+                        long? ItemLong(string name) => item.TryGetProperty(name, out var v)
+                                                       && v.ValueKind == JsonValueKind.Number
+                                                       && v.TryGetInt64(out var n) ? n : null;
+                        double? ItemDouble(string name) => item.TryGetProperty(name, out var v)
+                                                           && v.ValueKind == JsonValueKind.Number
+                                                           && v.TryGetDouble(out var d) ? d : null;
                         files.Add(new EngineFileResult
                         {
                             Path = Item("path") ?? "",
                             Status = Item("status") ?? "",
                             Output = Item("output"),
                             SkipReason = Item("skipReason"),
-                            ValidationLevel = Item("validationLevel")
+                            ValidationLevel = Item("validationLevel"),
+                            PlannedEncoder = Item("plannedEncoder"),
+                            SourceBytes = ItemLong("sourceBytes"),
+                            DurationSeconds = ItemDouble("durationSeconds"),
+                            PixelFormat = Item("pixelFormat"),
+                            ResolutionClass = Item("resolutionClass")
                         });
                     }
                 }

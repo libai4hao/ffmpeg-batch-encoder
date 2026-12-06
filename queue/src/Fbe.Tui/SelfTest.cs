@@ -76,6 +76,7 @@ public static class SelfTest
             CoreVolumeAndSkipChecks(state, repoRoot, logs, work);
             CoreModeChecks(state, repoRoot, logs, videoDir, mixedDir);
             CoreMixedBatchChecks(state, repoRoot, logs, videoDir, mixedDir);
+            CorePreflightChecks(state, repoRoot, logs, videoDir);
 
             if (withEngines)
             {
@@ -151,10 +152,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 110;
+    public const int CoreCheckCount = 113;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 131;
+    public const int EngineCheckCount = 134;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -276,11 +277,12 @@ public static class SelfTest
             $"video={videoSettings.Mode}/{videoSettings.VideoProfile}/{videoSettings.VideoMinGainPercent}% " +
             $"image={imageSettings.Mode}/{imageSettings.ImageProfile}/{imageSettings.ImageTargetFormat}");
 
-        Add("模式", "循环顺序与大小写容错（video → image → audio → mixed（回绕））",
-            Modes.Next(null).Id == "video" && Modes.Next("video-mmd").Id == "image"
+        Add("模式", "循环顺序与大小写容错（video → … → anime → image → audio → mixed（回绕））",
+            Modes.Next(null).Id == "video" && Modes.Next("video-mmd").Id == "video-anime"
+            && Modes.Next("video-anime").Id == "image"
             && Modes.Next("image").Id == "audio" && Modes.Next("audio").Id == "mixed"
             && Modes.Next("mixed").Id == "video" && Modes.Find("VIDEO-MOVIE")?.VideoProfile == "movie",
-            $"{Modes.Next(null).Id} → {Modes.Next("video-mmd").Id} → {Modes.Next("image").Id} → {Modes.Next("audio").Id} → {Modes.Next("mixed").Id}（回绕）");
+            $"{Modes.Next(null).Id} → {Modes.Next("video-mmd").Id} → {Modes.Next("video-anime").Id} → {Modes.Next("image").Id} → {Modes.Next("audio").Id} → {Modes.Next("mixed").Id}（回绕）");
 
         Add("模式", "短名/别名解析（movie、电影、photo、archive）",
             Modes.Find("movie")?.Id == "video-movie" && Modes.Find("电影")?.Id == "video-movie"
@@ -1612,6 +1614,41 @@ public static class SelfTest
             JobId = jobId
         });
         return batch;
+    }
+
+    // ---------------- 预检（V3.29.0 FR-1） ----------------
+
+    private static void CorePreflightChecks(string state, string repoRoot, string logs, string videoDir)
+    {
+        // 汇总口径：GPU / CPU / 跳过 三桶互斥，估时按倍速与分辨率档位折算。
+        var report = new PreflightReport();
+        report.Files.Add(new PreflightFile { Path = "a.mp4", Kind = MediaKind.Video, Status = "PLANNED", SkipReason = "ENCODE_AS_IS", PlannedEncoder = "amf-hevc", DurationSeconds = 100, ResolutionClass = "FHD_1080P_CLASS" });
+        report.Files.Add(new PreflightFile { Path = "b.mp4", Kind = MediaKind.Video, Status = "PLANNED", PlannedEncoder = "x265", DurationSeconds = 100, ResolutionClass = "FHD_1080P_CLASS" });
+        report.Files.Add(new PreflightFile { Path = "c.mp4", Kind = MediaKind.Video, Status = "SKIPPED_HDR_TO_SDR_UNSUPPORTED" });
+        report.Files.Add(new PreflightFile { Path = "d.jpg", Kind = MediaKind.Image, Status = "NOT_PREFLIGHTED" });
+        report.Recount();
+        var expected = 100 / 3.0 + 100 / 0.5;
+        Add("预检", "分流计数与估时口径（GPU/CPU/跳过 互斥，图片不计编码器）",
+            report.GpuCount == 1 && report.CpuCount == 1 && report.SkipCount == 1
+            && report.UnknownEncoderCount == 0 && Math.Abs(report.EstimatedSeconds - expected) < 1.0,
+            $"gpu={report.GpuCount} cpu={report.CpuCount} skip={report.SkipCount} 未知={report.UnknownEncoderCount} 估时={report.EstimatedSeconds:0.0}s（应 {expected:0.0}s）");
+
+        // 动漫数据：先沿用 movie 一档，并明确标 temporary，界面/预检才能说"临时值"。
+        var anime = Modes.Find("动漫");
+        Add("预检", "动漫模式存在、沿用 movie 的 QP 22/24 且标为临时",
+            anime is not null && anime.Id == "video-anime" && anime.VideoProfile == "movie"
+            && anime.AmfQpI == 22 && anime.AmfQpP == 24 && anime.Temporary,
+            anime is null ? "没找到" : $"{anime.Id} profile={anime.VideoProfile} QP={anime.AmfQpI}/{anime.AmfQpP} temporary={anime.Temporary}");
+
+        // 输出方式未设置 → 预检直接给阻塞，且不去起引擎（早退路径，不该有进程）。
+        var store = new QueueStore(Path.Combine(state, "preflight"));
+        var service = new PreflightService(store, repoRoot, logs);
+        var settings = new BatchSettings();
+        OutputSettings.Clear(settings);
+        var blocked = service.Run(new[] { videoDir }, new PreflightOptions { Settings = settings });
+        Add("预检", "输出方式未设置时给出阻塞而不起引擎",
+            !blocked.Ok && blocked.Blocking.Any(b => b.Contains("输出方式")) && blocked.Files.Count == 0,
+            $"阻塞={blocked.Blocking.Count} 结论={blocked.Files.Count} 首条={(blocked.Blocking.FirstOrDefault() ?? "无")}");
     }
 
     // ---------------- 真实引擎端到端 ----------------

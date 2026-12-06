@@ -48,7 +48,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | 功能键            | 字母        | 作用                                       |
 | -------------- | --------- | ---------------------------------------- |
 | `Enter` / `F2` | `a`       | 添加文件 / 文件夹（也可把文件拖进终端窗口，等于粘贴路径）           |
-| `F6`           | `m`       | 选模式（列表：实拍 / 电影 / MMD / 图片 / 音频 / 混合，数字键可直选）   |
+| `F6`           | `m`       | 选模式（列表：实拍 / 电影 / 动漫 / MMD / 图片 / 音频 / 混合，数字键可直选）   |
 | `F10`          | `o`       | 选输出方式（源文件旁 / 指定目录…）                      |
 | `F5`           | `s`       | 开始派发本批（路径输入行开着也能按；空队列会提示先加文件；目标目录不可写会直接拒绝并提示改法） |
 | `F7`           | `p`       | 暂停 / 继续（只停派发下一段，当前 FFmpeg 不受影响）          |
@@ -69,6 +69,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `video`       | `live` / `实拍`         | `Compress-Video.ps1` | `-Profile live`，收益门槛 5%，AMF QP 24/26    |
 | `video-movie` | `movie` / `电影`        | 同上                   | `-Profile movie`，收益门槛 5%，AMF QP 22/24   |
 | `video-mmd`   | `mmd`                 | 同上                   | `-Profile mmd`，收益门槛 5%，AMF QP 24/26     |
+| `video-anime` | `anime` / `动漫`        | 同上                   | **临时**：沿用 `-Profile movie`、AMF QP 22/24，样片扫描后改 |
 | `image`       | `photo` / `照片`        | `Compress-Image.ps1` | `-Profile photo -TargetFormat Source` |
 | `audio`       | `archive` / `音频`      | `Compress-Audio.ps1` | `-Preset archive`，收益门槛 2%             |
 | `mixed`       | `mix` / `混合`          | 三类各走各的               | 视频 `live` / 图片 `photo` / 音频 `archive` |

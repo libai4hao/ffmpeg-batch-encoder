@@ -1,5 +1,31 @@
 ﻿# Changelog
 
+## V3.28.2 — 预检落地（`PreflightService` + `fbe preflight`）、动漫模式数据上线（2026-12-06）
+
+第十一批：V3.29.0 引导式流程的第一刀。开跑前先回答"能不能跑 / 分流几个 / 要多久"，
+并把动漫作为数据层先上线。
+
+- **`PreflightService`**：扫描 → 校验输出方式与输出根可写（由跑队列的这个进程亲自试建，跨进程能写不算数）→
+  按卷对视频跑一次引擎 `-Plan`。命令行不是手抄的，直接调 `EngineRunner.BuildArguments`（与真正派发同一条），
+  所以"预检说能跑、派发跑不动"这类偏差在构造上就不存在。
+- **`fbe preflight [模式] <路径...> --out <目录> [--json]`**：退出码 `0` 可跑 / `1` 有阻塞 / `2` 用法错；
+  `--json` 给机读报告（计数、逐文件 `plannedEncoder/sourceBytes/durationSeconds/pixelFormat/resolutionClass`、警告、阻塞）。
+  实测 `E:\番剧\青春猪头少年不会梦到兔女郎学姐`（10 个视频、2.57 GB）：3 秒出结论，GPU 10 · CPU 0 · 跳过 0。
+- **汇总口径**：GPU / CPU / 跳过三桶互斥（`SKIPPED_*` 不进编码器统计），图片与音频只报数量并标「未预检」——
+  这两类引擎的 `-WhatIf` 是 `Write-Host` 文本，没有机读结果，预检不替它们编数字（PRD D6）。
+  估时按 AMF 3.0x / x265 0.5x 与分辨率档位折算，`estimateBasis` 必须一起显示；**产物体积不预估**。
+- **"未收"与"警告"分开**：动漫目录里十几个 `.torrent`/`.url` 会把真正该看的提醒挤出屏幕，现在未收项只报数量与前三个，
+  明细进 `--json`；「参数是临时的」这类提醒排在最前。
+- **动漫模式（数据层）**：`queue/modes.json` 与 `Modes.BuiltIn` 增加 `video-anime`（别名 `anime` / `动漫`），
+  暂时沿用 `movie` 的 profile 与 AMF QP 22/24，并带 `temporary: true`，预检报告与后续界面据此标注"临时参数"。
+  样片扫描定稿后只改 `modes.json` 与 `Compress-Video.ps1` 的 `Profiles` 两处。
+- **引擎读取侧**：`EngineFileResult` 增加 `plannedEncoder/sourceBytes/durationSeconds/pixelFormat/resolutionClass`，
+  由 `-Plan` 的 `files[]` 读入；普通编码的 `files[]` 没有这些键，保持 `null`。
+- **回归**：`selftest` 113/113、`selftest --engines` 134/134、`Test-Docs-Consistency` 27/27、
+  `Test-Queue-Machine-Interface` 38/38。新增三项核心断言：分流计数与估时口径、动漫模式存在且标临时、
+  未选输出方式时给阻塞且不起引擎（模式循环顺序断言随之更新为 7 个模式）。
+- **仍未做**：TUI 预检卡（命令行先通）、冲突策略、顺序策略、F10 设置页——这些留给 V3.29.0。
+
 ## V3.28.1 — 引导式流程设计定稿、引擎预检字段（2026-12-06）
 
 第十批：把 V3.29.0「引导式流程」的设计从评审包落进仓库并定稿，同时先补齐预检要读的引擎字段。

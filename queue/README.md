@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.28.1（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.28.2（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -25,8 +25,9 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe                                         # 启动 TUI
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 110 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 131 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 113 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 134 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -37,7 +38,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--state-dir` | 队列状态目录（`queue-v1.json`、`queue-events.jsonl`、`jobs/`） | `%LOCALAPPDATA%\FFmpegBatchEncoder\queue` |
 | `--log-dir` | 队列日志目录（每任务 `queue-<jobId>.log`） | `%LOCALAPPDATA%\FFmpegBatchEncoder\logs` |
 | `--repo` | 引擎脚本所在仓库根目录 | 自动查找 |
-| `--mode` | 模式预设：`video` / `video-movie` / `video-mmd` / `image` / `audio` / `mixed`，也认 `movie` / `mmd` / `photo` / `archive` / `mix` / `混合` 等短名 | 未设置（沿用字段默认） |
+| `--mode` | 模式预设：`video` / `video-movie` / `video-anime` / `video-mmd` / `image` / `audio` / `mixed`，也认 `movie` / `电影` / `anime` / `动漫` / `mmd` / `photo` / `archive` / `mix` / `混合` 等短名 | 未设置（沿用字段默认） |
+| `--json` | 只对 `preflight` 生效：输出机读报告（计数、逐文件字段、警告、阻塞） | 关 |
 | `--out` / `--output` | 输出根目录（external：产物 = 输出根 + 源相对路径） | 空 |
 | `--here` / `--same-dir` | 输出方式改 `source`：产物写在源文件旁（同目录、换文件名，不覆盖源），不需要输出根 | external |
 | `--chunk-size` | 视频/音频一次派发最多合并 N 个文件（1~500） | 1（每文件一个进程） |
@@ -70,6 +72,18 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 一次计划跑完就能算出「GPU 几个 / CPU 几个 / 跳过几个」和估时，不用再逐文件 ffprobe。
 `-Plan` 与 `-QueueResultPath`、`-QueueJobId` 可同用（V3.28.1 实测）；不加 `-Plan` 时输出与 V3.28.0 逐字一致。
 图片与音频引擎的 `-WhatIf` 仍是 `Write-Host` 文本、没有机器可读结果，预检只覆盖视频。
+
+**预检（V3.28.2）**：`fbe-queue preflight [模式] <路径...> --out <目录> [--json]` 在开跑前给结论——
+扫描、校验输出方式与输出根可写、按卷对视频跑一次引擎 `-Plan`（命令行走 `EngineRunner.BuildArguments`，
+与真正派发同一条），汇总「GPU 几个 / CPU 几个 / 跳过几个 / 源大小 / 预计耗时」。
+退出码 `0` 可跑、`1` 有阻塞（未选输出方式、输出根不可写、没有可处理文件、`-Plan` 失败）、`2` 用法错。
+只覆盖视频：图片与音频引擎的 `-WhatIf` 是 `Write-Host` 文本、没有机读结果，报告里只给数量并标「未预检」。
+估时是经验倍速（AMF 3.0x / x265 0.5x，按分辨率档位折算），`estimateBasis` 一起显示，别当 benchmark；
+产物体积不预估——没有码率模型就不该编一个数。注意 `-Plan` 的 `skipReason` 在计划态是动作标签
+（`ENCODE_AS_IS` / `ENCODE_WITH_SCALE`），只有 `SKIPPED_*` 才算"会被跳过"。
+
+**动漫先上线、参数是临时的（V3.28.2）**：`video-anime`（别名 `anime` / `动漫`）现在就用 `movie` 的 profile 与 AMF QP 22/24，
+`temporary: true` 让预检与界面标注"临时参数"。样片扫描定稿后改 `modes.json` 与 `Compress-Video.ps1` 的 `Profiles` 两处即可。
 
 **QP 迁移只对新批次生效（V3.28.0）**：QP 进参数指纹，换默认值本来会把存量电影产物从 `SKIPPED_EXISTS`
 打成 `SKIPPED_STALE_EXISTING` 并整库重压。`Compress-Video.ps1` 另算一份「按旧默认 24/26」的签名，
@@ -233,9 +247,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=110 engines=131 -->
+<!-- queue-selftest: core=113 engines=134 -->
 
-`fbe-queue selftest`（110 项核心）与 `fbe-queue selftest --engines`（共 131 项）覆盖：
+`fbe-queue selftest`（113 项核心）与 `fbe-queue selftest --engines`（共 134 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

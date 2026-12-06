@@ -70,6 +70,10 @@ public static class Program
                 case "probe":
                     return ProbeCommand(parsed.Paths);
 
+                case "preflight":
+                    return PreflightCommand(stateDir, repoRoot, logDir, parsed.Paths, parsed.Mode,
+                        parsed.Output, parsed.OutputMode, parsed.Flags.Contains("--json"));
+
                 case "selftest":
                     return SelfTest.Run(stateDir, repoRoot, logDir, parsed.Flags.Contains("--engines"),
                         parsed.Flags.Contains("--keep"), parsed.WorkDir);
@@ -293,6 +297,189 @@ public static class Program
         }
     }
 
+    /// <summary>
+    /// 预检（V3.29.0 FR-1）：先给"能不能跑、要跑多久、有几个会被跳过"，再决定要不要开跑。
+    /// 退出码：0 可以跑 / 1 有阻塞 / 2 用法错。--json 给机读，TUI 与脚本读同一份。
+    /// </summary>
+    private static int PreflightCommand(string stateDir, string repoRoot, string logDir, List<string> paths,
+        string? mode, string? output, string? outputMode, bool json)
+    {
+        var inputs = new List<string>();
+        foreach (var p in paths) inputs.AddRange(MediaKinds.SplitInputLine(p));
+
+        // "preflight movie <路径>"：第一个位置参数是模式名时当风格用（和 add 的写法一致）。
+        var styleId = mode;
+        if (styleId is null && inputs.Count > 1 && Modes.Find(inputs[0]) is { } preset
+            && !File.Exists(inputs[0]) && !Directory.Exists(inputs[0]))
+        {
+            styleId = preset.Id;
+            inputs.RemoveAt(0);
+        }
+
+        if (inputs.Count == 0)
+        {
+            Console.Error.WriteLine("用法：fbe-queue preflight [模式] <路径...> [--out <目录> | --here] [--json]");
+            Console.Error.WriteLine($"可用模式：{Modes.Ids}");
+            return 2;
+        }
+
+        var store = new QueueStore(stateDir);
+        var settings = store.Load().Defaults.Clone();
+        if (styleId is not null)
+        {
+            if (Modes.Find(styleId) is not { } chosen)
+            {
+                Console.Error.WriteLine($"未知模式：{styleId}；可选 {Modes.Ids}");
+                return 2;
+            }
+            chosen.Apply(settings);
+            styleId = chosen.Id;
+        }
+
+        if (outputMode == "source") OutputSettings.UseSource(settings);
+        else if (output is not null) OutputSettings.UseExternal(settings, output);
+
+        var service = new PreflightService(store, repoRoot, logDir);
+        var report = service.Run(inputs, new PreflightOptions
+        {
+            Settings = settings,
+            StyleId = styleId ?? settings.Mode,
+            Recursive = settings.Recursive
+        });
+
+        if (json) WritePreflightJson(settings, report);
+        else WritePreflightText(settings, report);
+
+        return report.Ok ? 0 : 1;
+    }
+
+    private static void WritePreflightText(BatchSettings settings, PreflightReport report)
+    {
+        Console.WriteLine($"预检 · {Modes.Describe(report.StyleId)}");
+        Console.WriteLine($"  输出  {OutputModeText(settings)}");
+
+        var counts = new List<string>();
+        if (report.VideoCount > 0) counts.Add($"{report.VideoCount} 个视频");
+        if (report.ImageCount > 0) counts.Add($"{report.ImageCount} 个图片（未预检）");
+        if (report.AudioCount > 0) counts.Add($"{report.AudioCount} 个音频（未预检）");
+        Console.WriteLine($"  文件  {(counts.Count == 0 ? "0 个可处理文件" : string.Join(" / ", counts))}");
+
+        if (report.VideoCount > 0)
+        {
+            Console.WriteLine($"  编码  GPU(AMF) {report.GpuCount} · CPU(x265) {report.CpuCount} · 跳过 {report.SkipCount}"
+                              + (report.UnknownEncoderCount > 0 ? $" · 未知 {report.UnknownEncoderCount}" : ""));
+            Console.WriteLine($"  源大小 {FormatBytes(report.SourceBytes)}");
+            if (report.EstimatedSeconds > 0)
+            {
+                Console.WriteLine($"  预计耗时 约 {FormatDuration(report.EstimatedSeconds)}（{report.EstimateBasis}）");
+            }
+
+            var skips = report.Files
+                .Where(f => f.Kind == MediaKind.Video && f.PredictedSkip)
+                .GroupBy(f => f.SkipReason ?? f.Status)
+                .OrderByDescending(g => g.Count())
+                .ToList();
+            foreach (var skip in skips)
+            {
+                Console.WriteLine($"  跳过  {skip.Key} × {skip.Count()}");
+            }
+        }
+
+        if (report.Rejected.Count > 0)
+        {
+            Console.WriteLine($"  未收  {report.Rejected.Count} 个（{string.Join("、", report.Rejected.Take(3).Select(ShortName))}"
+                              + (report.Rejected.Count > 3 ? "…" : "") + "，明细见 --json）");
+        }
+
+        if (report.Warnings.Count > 0)
+        {
+            Console.WriteLine("  警告");
+            foreach (var warning in report.Warnings.Take(6)) Console.WriteLine($"    - {warning}");
+            if (report.Warnings.Count > 6) Console.WriteLine($"    … 另有 {report.Warnings.Count - 6} 条");
+        }
+
+        if (report.Blocking.Count > 0)
+        {
+            Console.WriteLine("  阻塞");
+            foreach (var blocking in report.Blocking) Console.WriteLine($"    ! {blocking}");
+            Console.WriteLine("结论：先处理上面几项再开跑。");
+            return;
+        }
+
+        Console.WriteLine("结论：可以开跑（TUI 里 Enter / F5）。");
+    }
+
+    private static void WritePreflightJson(BatchSettings settings, PreflightReport report)
+    {
+        var payload = new
+        {
+            ok = report.Ok,
+            style = report.StyleId,
+            outputMode = settings.OutputMode,
+            outputRoot = settings.OutputRoot,
+            counts = new
+            {
+                video = report.VideoCount,
+                image = report.ImageCount,
+                audio = report.AudioCount,
+                gpu = report.GpuCount,
+                cpu = report.CpuCount,
+                skipped = report.SkipCount,
+                unknownEncoder = report.UnknownEncoderCount
+            },
+            sourceBytes = report.SourceBytes,
+            estimatedSeconds = Math.Round(report.EstimatedSeconds, 1),
+            estimateBasis = report.EstimateBasis,
+            rejectedCount = report.Rejected.Count,
+            rejected = report.Rejected,
+            warnings = report.Warnings,
+            blocking = report.Blocking,
+            files = report.Files.Select(f => new
+            {
+                path = f.Path,
+                kind = f.Kind.ToString().ToLowerInvariant(),
+                status = f.Status,
+                skipReason = f.SkipReason,
+                plannedEncoder = f.PlannedEncoder,
+                sourceBytes = f.SourceBytes,
+                durationSeconds = f.DurationSeconds,
+                pixelFormat = f.PixelFormat,
+                resolutionClass = f.ResolutionClass
+            })
+        };
+
+        var options = new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
+        Console.WriteLine(JsonSerializer.Serialize(payload, options));
+    }
+
+    private static string ShortName(string path)
+    {
+        try { return Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)); }
+        catch { return path; }
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes <= 0) return "0 B";
+        string[] units = { "B", "KB", "MB", "GB", "TB" };
+        double value = bytes;
+        var unit = 0;
+        while (value >= 1024 && unit < units.Length - 1) { value /= 1024; unit++; }
+        return unit == 0 ? $"{bytes} B" : $"{value:0.##} {units[unit]}";
+    }
+
+    private static string FormatDuration(double seconds)
+    {
+        var span = TimeSpan.FromSeconds(Math.Max(0, seconds));
+        if (span.TotalHours >= 1) return $"{(int)span.TotalHours} 小时 {span.Minutes} 分";
+        if (span.TotalMinutes >= 1) return $"{(int)span.TotalMinutes} 分 {span.Seconds} 秒";
+        return $"{span.Seconds} 秒";
+    }
+
     private static int Usage(string? error = null)
     {
         if (error is not null) Console.Error.WriteLine(error);
@@ -310,15 +497,20 @@ public static class Program
               fbe-queue <模式> <路径...>          等价于 add，并把模式一起定下（见下）
               fbe-queue add <路径...>             入队，沿用上次的模式与输出方式
               fbe-queue status                    队列摘要（含模式与输出方式）
+              fbe-queue preflight [模式] <路径...> [--out <目录> | --here] [--json]
+                                                  预检：分流几个、跳过几个、源大小、预计耗时；
+                                                  退出码 0 可跑 / 1 有阻塞 / 2 用法错
               fbe-queue probe <目录...>           只测这些目录能不能写（门禁用的同一套探针）
               fbe-queue selftest [--engines]      验收自检（--engines 用真实引擎跑端到端）
 
             模式（Id 与短名都能敲；TUI 里 F6 是列表选择，不再是盲循环）：
               video        （live / 实拍）    视频 · 实拍，收益门槛 5%
-              video-movie  （movie / 电影）   视频 · 电影
+              video-movie  （movie / 电影）   视频 · 电影，AMF QP 22/24
+              video-anime  （anime / 动漫）   视频 · 动漫，参数临时（沿用 movie 的 profile 与 22/24）
               video-mmd    （mmd）            视频 · MMD
               image        （photo / 照片）   图片 · 照片，目标格式 Source
               audio        （archive / 音频） 音频 · 归档，收益门槛 2%
+              mixed        （mix / 混合）     一批可混装三类，各走各的引擎
 
             输出方式（二选一，默认沿用上次）：
               --out <目录>    指定输出根：产物 = 输出根 + 源相对路径（external）

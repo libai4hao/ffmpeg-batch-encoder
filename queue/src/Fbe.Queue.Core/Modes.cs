@@ -45,6 +45,12 @@ public sealed class ModePreset
     public int? AmfQpI { get; init; }
     public int? AmfQpP { get; init; }
 
+    /// <summary>
+    /// 参数尚未用样片定稿（V3.29.0 的动漫）：界面与预检要明说"临时值"，
+    /// 免得把沿用的 movie 一档当成已经调好的结论。
+    /// </summary>
+    public bool Temporary { get; init; }
+
     /// <summary>写进设置：模式名 + 该模式对应的引擎参数。不动 OutputMode / OutputRoot / ChunkSize。</summary>
     public void Apply(BatchSettings settings)
     {
@@ -100,14 +106,22 @@ public sealed class ModePreset
 
 
     /// <summary>状态栏/提示用的一句话（不带媒体类型前缀时也看得懂）。</summary>
-    public string Summary => Kind switch
+    public string Summary
     {
-        MediaKind.Video => $"视频 · {VideoProfile} · 收益门槛 {VideoMinGainPercent}%{EncoderQpText}",
-        MediaKind.Image => $"图片 · {ImageProfile}/{ImageTargetFormat}",
-        MediaKind.Audio => $"音频 · {AudioPreset} · 收益门槛 {AudioMinGainPercent}%",
-        MediaKind.Mixed => $"视频 {VideoProfile}{EncoderQpText} · 图片 {ImageProfile} · 音频 {AudioPreset}（一批可混装）",
-        _ => Label
-    };
+        get
+        {
+            var text = Kind switch
+            {
+                MediaKind.Video => $"视频 · {VideoProfile} · 收益门槛 {VideoMinGainPercent}%{EncoderQpText}",
+                MediaKind.Image => $"图片 · {ImageProfile}/{ImageTargetFormat}",
+                MediaKind.Audio => $"音频 · {AudioPreset} · 收益门槛 {AudioMinGainPercent}%",
+                MediaKind.Mixed => $"视频 {VideoProfile}{EncoderQpText} · 图片 {ImageProfile} · 音频 {AudioPreset}（一批可混装）",
+                _ => Label
+            };
+            // 临时参数必须长在用户看得见的那句话里，不能只躲在 JSON 里（V3.28.2 动漫）。
+            return Temporary ? text + " · 参数临时" : text;
+        }
+    }
 
     /// <summary>
     /// 编码器与 QP 的一小段后缀。auto 不写"auto"而是写"GPU 优先"，因为用户看到的是行为；
@@ -239,7 +253,8 @@ public static class Modes
                 AudioMinGainPercent = dto.AudioMinGainPercent,
                 Encoder = encoder,
                 AmfQpI = dto.AmfQpI,
-                AmfQpP = dto.AmfQpP
+                AmfQpP = dto.AmfQpP,
+                Temporary = dto.Temporary
             });
         }
         return result;
@@ -268,6 +283,15 @@ public static class Modes
             Id = "video-mmd", Label = "视频 · MMD", Kind = MediaKind.Video,
             Aliases = new[] { "mmd" },
             VideoProfile = "mmd", VideoMinGainPercent = 5, Encoder = "auto", AmfQpI = 24, AmfQpP = 26
+        },
+        new()
+        {
+            // 动漫（V3.29.0）：QP 与 x265 参数还没用样片扫描定稿，先沿用 movie 的 profile 与 22/24。
+            // Temporary 只为让界面/预检标注"临时值"，扫描定稿后改这里与 modes.json 两处即可。
+            Id = "video-anime", Label = "视频 · 动漫", Kind = MediaKind.Video,
+            Aliases = new[] { "anime", "动漫" },
+            VideoProfile = "movie", VideoMinGainPercent = 5, Encoder = "auto", AmfQpI = 22, AmfQpP = 24,
+            Temporary = true
         },
         new()
         {
@@ -346,5 +370,6 @@ public static class Modes
         [JsonPropertyName("imageTargetFormat")] public string? ImageTargetFormat { get; set; }
         [JsonPropertyName("audioPreset")] public string? AudioPreset { get; set; }
         [JsonPropertyName("audioMinGainPercent")] public double AudioMinGainPercent { get; set; }
+        [JsonPropertyName("temporary")] public bool Temporary { get; set; }
     }
 }

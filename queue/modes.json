@@ -4,7 +4,7 @@
     "模式数据（V3.28.0）：一个模式 = 接哪类媒体 + 用哪个 profile + 收益门槛 + 编码器策略。改这里即可调整模式，不必改代码。",
     "encoder 只写 auto 或 x265。不要写 amf-hevc：强制 AMF 会让 10-bit 源整片 SKIPPED_AMF_10BIT，而电影/动漫素材里 10-bit 很常见。",
     "amfQpI/amfQpP 只在 AMF 走 CQP 时生效；x265 用 profile 自带的 CRF（Compress-Video.ps1 的 Profiles）。留空表示不传，继承引擎默认 24/26。",
-    "电影 22/24 是已确认的取值，待 VMAF 扫描复核。动漫模式需要先用样片扫一轮 QP 与 x265 参数，参数定了再在这里加一行，不要先套 MMD 的数值。",
+    "电影 22/24 是已确认的取值，待 VMAF 扫描复核。动漫（video-anime）现在沿用 movie 的 profile 与 22/24，并标 temporary：参数由 Invoke-Benchmark-Sweep.ps1 + VMAF 扫描定稿后改这里与 Compress-Video.ps1 的 Profiles 两处。",
     "文件缺失或解析失败时回退到代码内置的同一份默认值（Modes.BuiltIn），不会因文件坏了启动失败。"
   ],
   "modes": [
@@ -40,6 +40,18 @@
       "videoMinGainPercent": 5,
       "amfQpI": 24,
       "amfQpP": 26
+    },
+    {
+      "id": "video-anime",
+      "label": "视频 · 动漫",
+      "kind": "video",
+      "aliases": ["anime", "动漫"],
+      "encoder": "auto",
+      "videoProfile": "movie",
+      "videoMinGainPercent": 5,
+      "amfQpI": 22,
+      "amfQpP": 24,
+      "temporary": true
     },
     {
       "id": "image",
