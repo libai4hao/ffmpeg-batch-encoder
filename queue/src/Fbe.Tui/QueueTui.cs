@@ -23,7 +23,7 @@ public static class QueueTui
 {
     public static int Run(string stateDir, string repoRoot, string logDir, int? chunkSize = null,
         string? mode = null, string? output = null, string? outputMode = null, bool overwrite = false, string? order = null,
-        IReadOnlyList<string>? initialPaths = null, bool yes = false)
+        IReadOnlyList<string>? initialPaths = null, bool yes = false, string? audioFallback = null)
     {
         var instanceKey = Program.PipeNameFor(stateDir);
         Mutex mutex;
@@ -47,7 +47,7 @@ public static class QueueTui
         var store = new QueueStore(stateDir);
         using var service = CreateService(store, repoRoot, logDir);
         // 模式/输出根/分块大小只影响之后新建的批次（设置在入队时锁定），改默认值不会动正在跑的批次。
-        Program.ApplyOverrides(service, mode, output, chunkSize, outputMode, overwrite, order);
+        Program.ApplyOverrides(service, mode, output, chunkSize, outputMode, overwrite, order, audioFallback);
 
         var messages = new List<string>();
         void PushMessage(string m)

@@ -194,6 +194,12 @@ public sealed class BatchSettings
     public int? VideoAmfQpP { get; set; }
 
     /// <summary>
+    /// P-001：全解码校验失败且归因是"复制音频流不可解"时的兜底。off（默认）保持历史行为；
+    /// reencode 会把音频重编码一次再校验，代价是音轨不再流复制。建批时冻结，改默认值不影响已入队批次。
+    /// </summary>
+    public string AudioFallback { get; set; } = "off";
+
+    /// <summary>
     /// 全解码验证超时秒数。-1 = 自动（引擎按媒体时长推导），0 = 不限时，>0 = 固定值。
     /// 以前队列不传这个参数，引擎默认 0，等于队列派发的任务在验证阶段永远不限时：
     /// 坏盘、断开的网络共享、卡死的解码器能把整批挂在那里。

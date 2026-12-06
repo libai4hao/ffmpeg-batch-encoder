@@ -1,5 +1,15 @@
 # Changelog
 
+## V3.29.2 — P-001 复制音频流归因与 -AudioFallback（2026-12-06）
+
+ISSUES P-001 关闭。**默认值选 off：不加参数时行为与以前逐字一致**（同样的 FAILED、同样的事件、同样的命令行）。
+
+- **归因**：全解码失败时先单独严格解码产物视频流，再单独解产物音频流；音频解不了再解一遍源音频——源也失败记 `decodeDefect=source`（坏包是被 `-c:a copy` 搬进来的），否则记 `output`。报错带首条 ffmpeg 文本与近似时间点（`-progress pipe:1` 取最后一次 `out_time_us`），例如"音频约 00:04 …（defect=source）"。
+- **`-AudioFallback off|reencode`**：reencode 时视频复制、音频重编码为 AAC 128k，重新严格解码两条流并重 probe，通过才发布；仍失败则删临时文件照旧判 FAILED。
+- **审计**：事件 `decode-verify-failed`（stream/defect/approximateSeconds/errorLines/firstError/sourceAudioDecodable）、`decode-audio-fallback-ok`；CSV 末尾追加 `DecodeDefect`、`AudioFallbackUsed` 两列，既有列序不变。
+- **端到端验证**（合成复现，不依赖缺失的 `D:\Media\Anime` 样本）：坏 400 字节 AAC 载荷、容器可封装、严格解码退出码 -1094995529；默认跑 FAILED 并给出 `defect=source`，加 `reencode` 后成功发布且产物音频严格解码通过。
+- 队列侧：`BatchSettings.AudioFallback`（建批冻结）、`--audio-fallback off|reencode`（off 时不传给引擎）。
+- 自检 128/128，含引擎 149/149；文档一致性 27/27；机读接口 38/38。
 ## V3.29.1 — 动漫参数扫描记录（2026-12-06）
 
 PRD §11 第 2 项 / FR-4 第二段：`video-anime` 继续沿用 movie 的 profile 与 QP，**代码不改**，只补证据与记录。

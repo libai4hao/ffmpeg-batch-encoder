@@ -153,10 +153,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 127;
+    public const int CoreCheckCount = 128;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 148;
+    public const int EngineCheckCount = 149;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1868,6 +1868,17 @@ public static class SelfTest
             !skipArgs.Contains("-Overwrite") && overwriteArgs.Contains("-Overwrite")
             && skipArgs.Contains("-Profile") && overwriteArgs.Contains("-Profile"),
             $"skip 含={skipArgs.Contains("-Overwrite")} overwrite 含={overwriteArgs.Contains("-Overwrite")}");
+
+        // P-001：-AudioFallback 默认 off 时命令行必须逐字不变（不传），只有显式 reencode 才出现。
+        batch.Settings.ConflictPolicy = "skip";
+        batch.Settings.AudioFallback = "off";
+        var fallbackOffArgs = string.Join(" ", runner.BuildArguments(batch, group, "job-af0", "p.jsonl", "r.json", "c.flag"));
+        batch.Settings.AudioFallback = "reencode";
+        var fallbackOnArgs = string.Join(" ", runner.BuildArguments(batch, group, "job-af1", "p.jsonl", "r.json", "c.flag"));
+        Add("音频兜底", "off 时命令行不出现 -AudioFallback，reencode 时出现在视频分支（P-001）",
+            !fallbackOffArgs.Contains("-AudioFallback")
+            && fallbackOnArgs.Contains("-AudioFallback reencode"),
+            $"off 含={fallbackOffArgs.Contains("-AudioFallback")} reencode 含={fallbackOnArgs.Contains("-AudioFallback reencode")}");
 
         // 顺序策略只决定"谁先当队首"，组内规则仍归 PickGroup。
         var mixed = new Batch { MediaKind = MediaKind.Mixed };

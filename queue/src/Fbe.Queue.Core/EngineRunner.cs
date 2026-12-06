@@ -215,6 +215,13 @@ public sealed class EngineRunner
                 args.Add(settings.VideoProfile);
                 args.Add("-MinGainPercent");
                 args.Add(settings.VideoMinGainPercent.ToString());
+                // P-001：只有明确要兜底时才传，默认 off 时命令行逐字不变（对照旧日志不会多一个参数）。
+                if (!string.IsNullOrWhiteSpace(settings.AudioFallback)
+                    && !string.Equals(settings.AudioFallback, "off", StringComparison.OrdinalIgnoreCase))
+                {
+                    args.Add("-AudioFallback");
+                    args.Add(settings.AudioFallback);
+                }
                 // V3.28.0：模式开始携带编码器与 AMF QP。auto 不传——引擎默认就是 auto，
                 // 传与不传等价，但"不传"能让 V3.27.0 之前的批次命令行逐字不变（对照日志时省事）。
                 if (!string.IsNullOrWhiteSpace(settings.VideoEncoder)

@@ -62,7 +62,8 @@ public static class Program
             {
                 case "add":
                     return AddCommand(stateDir, repoRoot, logDir, parsed.Paths, parsed.ChunkSize,
-                        parsed.Mode, parsed.Output, parsed.OutputMode, parsed.Flags.Contains("--overwrite"), parsed.Order);
+                        parsed.Mode, parsed.Output, parsed.OutputMode, parsed.Flags.Contains("--overwrite"), parsed.Order,
+                        forceUnstable: parsed.Flags.Contains("--force-unstable"), audioFallback: parsed.AudioFallback);
 
                 case "status":
                     return StatusCommand(stateDir);
@@ -93,7 +94,7 @@ public static class Program
                         return 0;
                     }
                     return QueueTui.Run(stateDir, repoRoot, logDir, parsed.ChunkSize, parsed.Mode, parsed.Output, parsed.OutputMode,
-                        parsed.Flags.Contains("--overwrite"), parsed.Order, parsed.InitialPaths, parsed.Yes);
+                        parsed.Flags.Contains("--overwrite"), parsed.Order, parsed.InitialPaths, parsed.Yes, parsed.AudioFallback);
                 }
 
                 default:
@@ -183,6 +184,18 @@ public static class Program
                     // 预检通过就直接开跑（有阻塞时仍然只弹卡，不绕过）。见 QueueTui 里的 autoYes。
                     parsed.Yes = true;
                     break;
+                case "--audio-fallback":
+                {
+                    // P-001：只有"复制音频流不可解"时才有意义；默认 off，命令行不写就和以前一样。
+                    if (i + 1 >= args.Length) return parsed.Fail("--audio-fallback 需要 off 或 reencode");
+                    var fallbackArg = args[++i].Trim().ToLowerInvariant();
+                    if (fallbackArg != "off" && fallbackArg != "reencode")
+                    {
+                        return parsed.Fail($"未知音频兜底取值：{fallbackArg}；可选 off / reencode");
+                    }
+                    parsed.AudioFallback = fallbackArg;
+                    break;
+                }
                 case "--order":
                 {
                     if (i + 1 >= args.Length) return parsed.Fail("--order 需要 video-first 或 as-added");
@@ -277,6 +290,8 @@ public static class Program
 
         /// <summary>-y / --yes：预检通过就自动开跑（FR-14）。有阻塞项时仍然只弹卡。</summary>
         public bool Yes { get; set; }
+        /// <summary>P-001：off（默认）/ reencode。只写默认设置，建批时冻结。</summary>
+        public string? AudioFallback { get; set; }
         public List<string> Positional { get; } = new();
         public List<string> Paths { get; } = new();
         public List<string> Flags { get; } = new();
@@ -630,15 +645,17 @@ public static class Program
     /// --out 与 --here 互斥（Parse 已拦），这里按"给了根就是 external、给了 source 就是源旁"落。
     /// </summary>
     public static void ApplyOverrides(QueueService service, string? mode, string? output, int? chunkSize,
-        string? outputMode = null, bool overwrite = false, string? order = null)
+        string? outputMode = null, bool overwrite = false, string? order = null, string? audioFallback = null)
     {
-        if (mode is null && output is null && chunkSize is null && string.IsNullOrWhiteSpace(outputMode) && !overwrite && order is null) return;
+        if (mode is null && output is null && chunkSize is null && string.IsNullOrWhiteSpace(outputMode) && !overwrite && order is null && string.IsNullOrWhiteSpace(audioFallback)) return;
         var modeChangesTarget = mode is not null && Modes.Find(mode) is not null
                                 && string.IsNullOrWhiteSpace(output)
                                 && !string.Equals(outputMode, "source", StringComparison.OrdinalIgnoreCase);
         service.UpdateDefaults(d =>
         {
             if (chunkSize is > 0) d.ChunkSize = chunkSize.Value;
+            // P-001：只写默认设置（建批时冻结），与 --overwrite / --order 同一口径。
+            if (!string.IsNullOrWhiteSpace(audioFallback)) d.AudioFallback = audioFallback.ToLowerInvariant();
             // --overwrite 只写"默认设置"，对已入队批次无效：冲突策略在建批时冻结，
             // 与模式/输出方式同一口径。
             if (overwrite) d.ConflictPolicy = "overwrite";
@@ -670,7 +687,8 @@ public static class Program
     }
 
     private static int AddCommand(string stateDir, string repoRoot, string logDir, List<string> paths,
-        int? chunkSize, string? mode, string? output, string? outputMode, bool overwrite, string? order, bool forceUnstable = false)
+        int? chunkSize, string? mode, string? output, string? outputMode, bool overwrite, string? order,
+        bool forceUnstable = false, string? audioFallback = null)
     {
         var inputs = new List<string>();
         foreach (var p in paths) inputs.AddRange(MediaKinds.SplitInputLine(p));
@@ -718,7 +736,7 @@ public static class Program
         {
             var store = new QueueStore(stateDir);
             using var service = new QueueService(store, repoRoot, logDir);
-            ApplyOverrides(service, mode, output, chunkSize, outputMode, overwrite, order);
+            ApplyOverrides(service, mode, output, chunkSize, outputMode, overwrite, order, audioFallback);
             // 换过模式（或从没设过）时输出方式是"未选"：命令行也要一次说清楚，别等派发才报错。
             if (OutputSettings.NeedsDecision(service.Defaults))
             {

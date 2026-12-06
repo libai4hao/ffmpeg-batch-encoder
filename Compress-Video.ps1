@@ -25,6 +25,10 @@ param(
     [ValidateSet("ultrafast","superfast","veryfast","faster","fast","medium","slow","slower","veryslow")][string]$Preset = "slow",
     [switch]$Recursive,
     [switch]$NoDecodeVerify,
+    # P-001：全解码校验失败、且归因判定为"复制进来的音频流不可解"时，是否重编码音频再校验一次。
+    # off（默认）= 不加这个参数时行为与以前完全一致（同样的 FAILED、同样的事件、同样的产物）；
+    # reencode = 宁可重编码音频也要发布，代价是音轨不再流复制（AAC 二次编码，有损）。
+    [ValidateSet("off","reencode")][string]$AudioFallback = "off",
     [switch]$Overwrite,
     [switch]$KeepFailedTemp,
     # Minimum measured size gain before publishing. 5% is the safe archive default: do not replace
@@ -456,6 +460,9 @@ if ($script:ListMode -and $script:ListSkipped -and $script:ListSkipped.Count -gt
     Write-Log "输入列表中有 $($script:ListSkipped.Count) 条被跳过（不存在或不是视频扩展名）：$((@($script:ListSkipped | Select-Object -First 5)) -join '；')$(if ($script:ListSkipped.Count -gt 5) { ' …' } else { '' })" "WARN" "input-list-entries-skipped" @{ count=$script:ListSkipped.Count; sample=(@($script:ListSkipped | Select-Object -First 5)) -join '；' }
 }
 $script:Rows = New-Object System.Collections.Generic.List[object]
+# P-001：本文件的解码归因（source|output|unknown，空=没有失败）。每处理一个文件都先清空，
+# 否则上一个文件的归因会带到下一个成功文件的行里。
+$script:DecodeDefect = ""
 $script:SavedRowCount = 0
 $script:CompletedFileElapsedSeconds = 0.0
 # Batch ETA is byte-throughput based: only files that really encoded contribute throughput,
@@ -1429,6 +1436,61 @@ function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$L
     } finally {
         $process.Dispose()
     }
+}
+
+
+function Test-StrictDecode([string]$Path, [string]$StreamSelector, [int]$TimeoutSeconds = 0) {
+    # 单条流的严格解码（P-001）。三条约束：
+    # - -xerror：第一个解码错误就结束，不必等整片解完；
+    # - -progress pipe:1：拿到"错到哪儿了"的时间点（ffmpeg 的 error 行里没有时间，只有进度行有）；
+    # - 只解指定的流：音频坏了不该让视频那一遍白跑，反之亦然。
+    $arguments = @(
+        "-nostdin","-v","error","-xerror","-i",$Path,
+        "-map",$StreamSelector,"-f","null","NUL",
+        "-nostats","-progress","pipe:1"
+    )
+    $result = Invoke-LoggedNative $script:FFmpeg $arguments $script:LogFile -TimeoutSeconds $TimeoutSeconds
+    $seconds = $null
+    foreach ($line in ([string]$result.Output -split "`n")) {
+        if ($line -match '^out_time_us=(\d+)\s*$') { $seconds = [double]$matches[1] / 1000000.0 }
+    }
+    $errors = @(([string]$result.Error -split "`n") | Where-Object { $_.Trim() -and $_ -notmatch '^Last message repeated' })
+    # hashtable 字面量里不能放 if 语句：先算好再塞进去（这个坑第一次就是在这里踩的）。
+    $firstError = if ($errors.Count -gt 0) { ([string]$errors[0]).Trim() } else { "" }
+    return [pscustomobject]@{
+        Ok = ($result.ExitCode -eq 0 -and -not $result.TimedOut)
+        TimedOut = [bool]$result.TimedOut
+        ExitCode = [int]$result.ExitCode
+        Seconds = $seconds
+        FirstError = $firstError
+        ErrorLines = $errors.Count
+    }
+}
+
+function Format-ApproxTimestamp([double]$Seconds) {
+    # "约 15:22" —— 审计要的是"错在哪儿"，秒级精度足够，不假装精确到帧。
+    $span = [TimeSpan]::FromSeconds([math]::Max(0, $Seconds))
+    # 注意：`return if (...)` 不是表达式，PS 会把 if 当命令名找（P-001 调试时踩过），必须拆开写。
+    if ($span.TotalHours -ge 1) { return $span.ToString('h\:mm\:ss') }
+    return $span.ToString('mm\:ss')
+}
+
+function Resolve-DecodeDefect([string]$OutputPath, [string]$SourcePath, [int]$TimeoutSeconds) {
+    # 全解码失败时的归因（P-001 第 1、3 条）。判定顺序刻意先分"哪条流"，再分"源还是产物"：
+    # 1) 产物视频流单独严格解码 → 失败就是 video；
+    # 2) 产物音频流单独严格解码 → 通过说明不是音频（unknown）；
+    # 3) 源音频同样严格解码 → 失败记 source（源里的坏包被 copy 搬进来了），否则记 output。
+    $video = Test-StrictDecode -Path $OutputPath -StreamSelector "0:v:0" -TimeoutSeconds $TimeoutSeconds
+    if (-not $video.Ok) {
+        return [pscustomobject]@{ Kind = "video"; Defect = "output"; Detail = $video; Source = $null }
+    }
+    $audio = Test-StrictDecode -Path $OutputPath -StreamSelector "0:a?" -TimeoutSeconds $TimeoutSeconds
+    if ($audio.Ok) {
+        return [pscustomobject]@{ Kind = "unknown"; Defect = "unknown"; Detail = $audio; Source = $null }
+    }
+    $sourceAudio = Test-StrictDecode -Path $SourcePath -StreamSelector "0:a?" -TimeoutSeconds $TimeoutSeconds
+    $defect = if (-not $sourceAudio.Ok) { "source" } else { "output" }
+    return [pscustomobject]@{ Kind = "audio"; Defect = $defect; Detail = $audio; Source = $sourceAudio }
 }
 
 
@@ -2628,7 +2690,59 @@ function Test-OutputMatchesPlan {
                 Write-Log "完整解码检查超时（$verifyLimit 秒），输出未提交：$($File.FullName)" "ERROR" "decode-verify-timeout" @{ source=$File.FullName; temp=$temp; verifyTimeoutSeconds=$verifyLimit; configured=$VerifyTimeoutSeconds }
                 throw "完整解码检查超时（$verifyLimit 秒）：疑似坏盘、网盘断连或解码器卡死，输出未提交；-VerifyTimeoutSeconds 0 可关闭、-1 为按时长自动"
             }
-            if ($decodeCheck.ExitCode -ne 0) { throw "完整解码检查失败，退出码：$($decodeCheck.ExitCode)" }
+            if ($decodeCheck.ExitCode -ne 0) {
+                # P-001：不再只报退出码。先归因（哪条流、源还是产物、错在约哪一刻），
+                # 再决定是直接失败还是按 -AudioFallback 重编码音频。
+                $defect = Resolve-DecodeDefect -OutputPath $temp -SourcePath $File.FullName -TimeoutSeconds $verifyLimit
+                $at = if ($null -ne $defect.Detail.Seconds) { "约 " + (Format-ApproxTimestamp $defect.Detail.Seconds) } else { "位置未知" }
+                $what = switch ($defect.Kind) { "audio" { "音频" } "video" { "视频" } default { "产物" } }
+                $script:DecodeDefect = $defect.Defect
+                $detailText = if ($defect.Detail.FirstError) { $defect.Detail.FirstError } else { "无 stderr 文本" }
+                # 注意：hashtable 字面量里不能写 if 语句（PS 会当成命令名找），先算好再塞进去。
+                $sourceAudioOk = if ($defect.Source) { $defect.Source.Ok } else { $null }
+                Write-Log ("完整解码检查失败：{0}{1}（{2} 行报错；defect={3}）| 首条：{4} | {5}" -f $what, $at, $defect.Detail.ErrorLines, $defect.Defect, $detailText, $File.FullName) `
+                    "ERROR" "decode-verify-failed" @{
+                        source = $File.FullName; temp = $temp; stream = $defect.Kind; defect = $defect.Defect
+                        approximateSeconds = $defect.Detail.Seconds; errorLines = $defect.Detail.ErrorLines
+                        firstError = $detailText; exitCode = $decodeCheck.ExitCode
+                        sourceAudioDecodable = $sourceAudioOk
+                    }
+
+                if ($defect.Kind -eq "audio" -and $AudioFallback -eq "reencode") {
+                    # 兜底：视频流复制、音频重编码一次。产物换掉后要重新 probe（音频编码变了），
+                    # 并把 validationLevel 标出来——报告里"验证通过"不能假装音频还是原样复制的。
+                    $fallbackPath = [IO.Path]::Combine([IO.Path]::GetDirectoryName($temp),
+                        [IO.Path]::GetFileNameWithoutExtension($temp) + ".audiofix" + [IO.Path]::GetExtension($temp))
+                    if (Test-Path -LiteralPath $fallbackPath) { Remove-Item -LiteralPath $fallbackPath -Force }
+                    $fixArgs = @("-nostdin","-v","error","-y","-i",$temp,"-map","0","-c","copy","-c:a","aac","-b:a","128k",$fallbackPath)
+                    $fix = Invoke-LoggedNative $script:FFmpeg $fixArgs $script:LogFile -TimeoutSeconds $verifyLimit
+                    $fixOk = $false
+                    if ($fix.ExitCode -eq 0 -and (Test-Path -LiteralPath $fallbackPath)) {
+                        $fixVideo = Test-StrictDecode -Path $fallbackPath -StreamSelector "0:v:0" -TimeoutSeconds $verifyLimit
+                        $fixAudio = Test-StrictDecode -Path $fallbackPath -StreamSelector "0:a?" -TimeoutSeconds $verifyLimit
+                        $fixOk = $fixVideo.Ok -and $fixAudio.Ok
+                        if (-not $fixOk) { $detailText = if ($fixAudio.FirstError) { $fixAudio.FirstError } else { $fixVideo.FirstError } }
+                    } else {
+                        $detailText = ([string]$fix.Error -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+                    }
+                    if ($fixOk) {
+                        Remove-Item -LiteralPath $temp -Force
+                        Move-Item -LiteralPath $fallbackPath -Destination $temp
+                        $outProbe = Get-Probe $temp
+                        $script:DecodeAudioFallbackUsed = $true
+                        $validationLevel = "FULL_DECODE_AUDIO_FALLBACK"
+                        Write-Log "音频兜底成功：音频已重编码（AAC 128k），产物通过严格解码 | $($File.FullName)" "WARN" "decode-audio-fallback-ok" @{
+                            source = $File.FullName; temp = $temp; defect = $defect.Defect; approximateSeconds = $defect.Detail.Seconds
+                        }
+                    } else {
+                        Remove-Item -LiteralPath $fallbackPath -Force -ErrorAction SilentlyContinue
+                        throw "完整解码检查失败：${what}${at} ${detailText}（音频兜底重编码后仍不可解，defect=$($defect.Defect)）"
+                    }
+                } else {
+                    $hint = if ($defect.Kind -eq "audio") { "；-AudioFallback reencode 可重编码音频后重试" } else { "" }
+                    throw "完整解码检查失败：${what}${at} ${detailText}（defect=$($defect.Defect)$hint）"
+                }
+            }
             Write-Log "完整视频/音频解码回归检查通过：$base" "INFO" "decode-verify-success" @{ source=$File.FullName }
         }
     return [pscustomobject]@{
@@ -3591,6 +3705,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         }
 
 
+        $script:DecodeDefect = ""
+        $script:DecodeAudioFallbackUsed = $false
         $verify = Test-OutputMatchesPlan -File $File -Temp $temp -OutputWidth $outputWidth -OutputHeight $outputHeight -OutputProfile $outputProfile -BitDepth $bitDepth -Encoder $actualEncoder -SourceColorRange $sourceColorRange -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -TransferTagDropped ([bool]$transferTagDropped) -Duration ([double]$duration) -Fps ([double]$fps) -AudioCount ([int]$audioCount) -SubtitleCount ([int]$subtitleCount) -ExpectThumbnail ([bool]($thumbStatus -eq "created")) -ThumbnailMaxEdge ([int]$ThumbnailMaxEdge) -ThumbnailRequireAspect ([bool]($thumbSource -eq "frame")) -ThumbnailSource ([string]$thumbSource) -NoDecodeVerify ([bool]$NoDecodeVerify) -VerifyTimeoutSeconds ([int]$VerifyTimeoutSeconds) -NoProgress ([bool]$NoProgress) -Index $Index -Total $Total -Base $base
         $outProbe = $verify.Probe
         $outVideo = $verify.Video
@@ -3852,6 +3968,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             ThumbnailMode = [string]$thumbMode
             ThumbnailSource = [string]$thumbSource
             ThumbnailBytes = if ($null -ne $thumbBytes) { [long]$thumbBytes } else { 0 }
+            # P-001 追加列（放末尾，既有列序不变）：解码故障归因 source|output|unknown，空=没有失败。
+            DecodeDefect = [string]$script:DecodeDefect
+            AudioFallbackUsed = [bool]$script:DecodeAudioFallbackUsed
         }
         $script:Rows.Add($row)
         # V3.27.0：逐文件结局事件。分块组里先完成的文件不必等整组结束；组中途崩溃时，
