@@ -151,6 +151,21 @@ public sealed class QueueService : IDisposable
                 settings.AudioPreset = _snapshot.Defaults.AudioPreset;
                 settings.AudioMinGainPercent = _snapshot.Defaults.AudioMinGainPercent;
                 settings.Mode = _snapshot.Defaults.Mode;
+                // V3.28.5：模式和它带下来的编码器/QP 必须一起走。只同步 Mode 会出现
+                // "批次说自己是实拍、却还带着电影那套 22/24"——命令行看上去完全正常，产物却是错的。
+                settings.VideoEncoder = _snapshot.Defaults.VideoEncoder;
+                settings.VideoAmfQpI = _snapshot.Defaults.VideoAmfQpI;
+                settings.VideoAmfQpP = _snapshot.Defaults.VideoAmfQpP;
+                // 同理：设置页改的冲突/顺序策略如果在未开跑的批次上不生效，用户会看到
+                // "改成覆盖了、F5 还是按跳过跑"，而界面上没有任何地方能看出这个差异。
+                settings.ConflictPolicy = _snapshot.Defaults.ConflictPolicy;
+                settings.OrderPolicy = _snapshot.Defaults.OrderPolicy;
+                settings.DecoderThreads = _snapshot.Defaults.DecoderThreads;
+                settings.FilterThreads = _snapshot.Defaults.FilterThreads;
+                settings.VerifyTimeoutSeconds = _snapshot.Defaults.VerifyTimeoutSeconds;
+                settings.ProbeTimeoutSeconds = _snapshot.Defaults.ProbeTimeoutSeconds;
+                settings.StallTimeoutSeconds = _snapshot.Defaults.StallTimeoutSeconds;
+                settings.EncodeTimeoutSeconds = _snapshot.Defaults.EncodeTimeoutSeconds;
                 if (string.Equals(settings.OutputMode, "external", StringComparison.OrdinalIgnoreCase))
                 {
                     var inputs = batch.Segments.SelectMany(s => s.Inputs).ToList();

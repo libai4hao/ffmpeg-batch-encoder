@@ -153,10 +153,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 116;
+    public const int CoreCheckCount = 118;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 137;
+    public const int EngineCheckCount = 139;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -245,6 +245,33 @@ public static class SelfTest
         Add("持久化", "快照可重载且保留批次",
             reloaded.CurrentBatch?.MediaKind == MediaKind.Video && reloaded.CurrentBatch.Segments.Count == 2,
             $"锁={reloaded.LockedMediaKind}，段数={reloaded.CurrentBatch?.Segments.Count}");
+
+        // V3.28.5：设置页改的是默认值，而批次建批时克隆了一份——未开跑的批次必须跟着走，
+        // 否则"改成覆盖"之后按 F5 仍然按跳过跑，界面上没任何地方能看出这个差异。
+        service.UpdateDefaults(d =>
+        {
+            d.ConflictPolicy = "overwrite";
+            d.OrderPolicy = "as-added";
+            d.VideoEncoder = "x265";
+            d.VideoAmfQpI = 22;
+            d.VideoAmfQpP = 24;
+            d.DecoderThreads = 4;
+        });
+        var live = service.CurrentBatch!.Settings;
+        Add("设置同步", "未开跑批次跟随默认值（冲突/顺序/编码器/QP/线程）",
+            live.ConflictPolicy == "overwrite" && live.OrderPolicy == "as-added"
+            && live.VideoEncoder == "x265" && live.VideoAmfQpI == 22 && live.VideoAmfQpP == 24
+            && live.DecoderThreads == 4,
+            $"conflict={live.ConflictPolicy} order={live.OrderPolicy} encoder={live.VideoEncoder} " +
+            $"qp={live.VideoAmfQpI}/{live.VideoAmfQpP} dec={live.DecoderThreads}");
+
+        // 已经产出结果的批次不许再被默认值改动：那些参数早就进了引擎命令行
+        service.CurrentBatch!.Segments[0].State = SegmentState.Completed;
+        service.UpdateDefaults(d => d.ConflictPolicy = "skip");
+        var frozen = service.CurrentBatch!.Settings.ConflictPolicy;
+        service.CurrentBatch!.Segments[0].State = SegmentState.Pending;
+        Add("设置同步", "已有完成段后默认值不再改批次（入队即锁定）",
+            frozen == "overwrite", $"conflict={frozen}（应为 overwrite）");
 
         // 单类型锁在批次全部终态后释放（用重试/取消路径验证状态机）
         service.CancelBatch();
@@ -617,10 +644,10 @@ public static class SelfTest
             && QueueTui.MapFunctionKey(Key.F7) == QueueTui.UiCommand.TogglePause
             && QueueTui.MapFunctionKey(Key.F8) == QueueTui.UiCommand.CancelCurrent
             && QueueTui.MapFunctionKey(Key.F9) == QueueTui.UiCommand.CancelBatch
-            && QueueTui.MapFunctionKey(Key.F10) == QueueTui.UiCommand.OutputPicker
+            && QueueTui.MapFunctionKey(Key.F10) == QueueTui.UiCommand.Settings
             && QueueTui.MapFunctionKey(Key.F11) == QueueTui.UiCommand.CopyView
             && QueueTui.MapFunctionKey(Key.F12) == QueueTui.UiCommand.Quit,
-            "Enter/F2→添加 F1→帮助 F3→重试 F4→清理 F5→开始 F6→模式 F7→暂停 F8→取消当前 F9→取消整批 F10→输出 F11→复制视图 F12→退出");
+            "Enter/F2→添加 F1→帮助 F3→重试 F4→清理 F5→开始 F6→模式 F7→暂停 F8→取消当前 F9→取消整批 F10→设置 F11→复制视图 F12→退出");
 
         Add("按键", "字母回退映射（c 与 C 不同义，未绑定键不动作）",
             QueueTui.MapLetter('a') == QueueTui.UiCommand.AddInput

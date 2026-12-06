@@ -92,7 +92,7 @@ public static class QueueTui
                 X = 1,
                 Y = Pos.AnchorEnd(1),
                 Width = Dim.Fill(1),
-                Text = "[Enter/F2] 添加  [F6] 模式  [F10] 输出方式  [F5] 开始  [F7] 暂停/继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [Ctrl+Y] 复制视图  [F12] 退出"
+                Text = "[Enter/F2] 添加  [F6] 模式  [F10] 设置  [F5] 开始  [F7] 暂停/继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [Ctrl+Y] 复制视图  [F12] 退出"
             };
 
             win.Add(status, current, bar, list, batchInfo, messageBox, inputLabel, input, pickerLabel, pickerList, hint);
@@ -164,7 +164,7 @@ public static class QueueTui
                         list.Source = new ListWrapper<string>(new System.Collections.ObjectModel.ObservableCollection<string>());
                     }
                     visibleLines = Array.Empty<string>();
-                    batchInfo.Text = "批次：无（Enter/F2 添加文件或文件夹；F6 换模式；F10 设输出目录；可把文件拖到本窗口粘贴路径）";
+                    batchInfo.Text = "批次：无（Enter/F2 添加文件或文件夹；F6 换模式；F10 设置页；可把文件拖到本窗口粘贴路径）";
                 }
 
                 string[] recent;
@@ -207,6 +207,8 @@ public static class QueueTui
 
             // ---------------- 选择面板（模式 / 输出方式 / 帮助） ----------------
             var pickerPurpose = "";
+            // 从预检卡按 O 进来的输出选择：选完不回添加状态，而是重跑预检、把新卡摆回来
+            var outputFromPreflight = false;
             // 取消整批的二次确认窗口：第一次按只发提示，3 秒内再按才真的取消
             var cancelBatchArmedUntil = DateTime.MinValue;
             // 取消当前 → 立即终止的升级窗口：第一次按是"文件边界停"，3 秒内再按才是强杀
@@ -230,6 +232,17 @@ public static class QueueTui
                     .Select(s => s.Id)
                     .OrderBy(id => id, StringComparer.Ordinal);
                 return batch.Id + "|" + string.Join(",", ids);
+            }
+
+            /// <summary>预检报告作废（改了输出或队列变了）：下次 F5 重跑，旧卡不能再被 Enter 用掉。</summary>
+            void InvalidatePreflight()
+            {
+                lock (preflightLock)
+                {
+                    preflightReport = null;
+                    preflightFor = "";
+                    preflightShown = false;
+                }
             }
 
             void ClosePicker()
@@ -271,6 +284,61 @@ public static class QueueTui
                 };
                 var selected = string.Equals(service.Defaults.OutputMode, "source", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
                 OpenPicker("output", "输出方式（产物放哪）：", items, selected);
+            }
+
+            // ---------------- 设置页（V3.28.5，F10） ----------------
+            // 只放"会被派发读到、又不能在中途改"的四类：输出位置、冲突策略、顺序策略、线程与超时。
+            // 值都落在 Defaults（之后新建的批次），未开跑的当前批次由 UpdateDefaults 一并同步。
+            static string ConflictText(string policy) =>
+                string.Equals(policy, "overwrite", StringComparison.OrdinalIgnoreCase)
+                    ? "覆盖已有产物（-Overwrite，失败有备份回滚）"
+                    : "跳过已有产物（默认，一个字节都不动）";
+
+            static string OrderText(string policy) =>
+                string.Equals(policy, "as-added", StringComparison.OrdinalIgnoreCase)
+                    ? "按添加顺序"
+                    : "视频优先（视频 → 音频 → 图片）";
+
+            static string ThreadText(int threads) => threads switch
+            {
+                < 0 => "自动（半个核，2..8）",
+                0 => "交给 ffmpeg（全部核）",
+                _ => $"固定 {threads}"
+            };
+
+            static string TimeoutText(int seconds) => seconds switch
+            {
+                < 0 => "自动（按时长推导）",
+                0 => "不限时",
+                _ => seconds >= 60 ? $"{seconds / 60} 分钟" : $"{seconds} 秒"
+            };
+
+            void OpenSettings()
+            {
+                var d = service.Defaults;
+                var batch = service.CurrentBatch;
+                var scope = batch is null
+                    ? "之后新建的批次"
+                    : batch.Segments.All(s => s.State == SegmentState.Pending)
+                        ? "当前批次 + 之后的批次"
+                        : "只影响之后的批次（当前批次已在跑或已有结果）";
+                var items = new[]
+                {
+                    $"1. 输出位置：{Program.OutputModeText(d)}",
+                    $"2. 冲突策略：{ConflictText(d.ConflictPolicy)}",
+                    $"3. 顺序策略：{OrderText(d.OrderPolicy)}",
+                    $"4. 分块大小：{d.ChunkSize}（1 = 每文件一个进程）",
+                    $"5. 解码线程：{ThreadText(d.DecoderThreads)}",
+                    $"6. 验证超时：{TimeoutText(d.VerifyTimeoutSeconds)}",
+                    "7. 关闭"
+                };
+                OpenPicker("settings", $"设置（{scope}）：", items, 0);
+            }
+
+            void ReopenSettings(string note)
+            {
+                PushMessage(note);
+                OpenSettings();
             }
 
             void ApplyPicker()
@@ -342,14 +410,154 @@ public static class QueueTui
                         return;
                     }
                     ClosePicker();
+                    outputFromPreflight = false;
                     PushMessage("输出方式仍未选：添加文件或按 F5 前会再问一次。");
+                    return;
+                }
+
+                if (purpose == "settings")
+                {
+                    switch (index)
+                    {
+                        case 0:
+                            ClosePicker();
+                            OpenOutputPicker();
+                            return;
+                        case 1:
+                            OpenPicker("set-conflict", "已有同名产物怎么办：", new[]
+                            {
+                                "1. 跳过（默认：复用已有产物，一个字节都不动）",
+                                "2. 覆盖（-Overwrite：重压，失败有备份回滚）"
+                            }, string.Equals(service.Defaults.ConflictPolicy, "overwrite", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
+                            return;
+                        case 2:
+                            OpenPicker("set-order", "先跑哪一类：", new[]
+                            {
+                                "1. 视频优先（视频 → 音频 → 图片）",
+                                "2. 按添加顺序"
+                            }, string.Equals(service.Defaults.OrderPolicy, "as-added", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
+                            return;
+                        case 3:
+                            OpenPicker("set-chunk", "一次派发最多合并几个文件：", new[]
+                            {
+                                "1. 1（每文件一个进程，取消/重试粒度最细）",
+                                "2. 2",
+                                "3. 4",
+                                "4. 8"
+                            }, 0);
+                            return;
+                        case 4:
+                            OpenPicker("set-threads", "解码线程：", new[]
+                            {
+                                "1. 自动（半个核，2..8）",
+                                "2. 交给 ffmpeg（全部核，满载更烫）",
+                                "3. 固定 4",
+                                "4. 固定 8"
+                            }, 0);
+                            return;
+                        case 5:
+                            OpenPicker("set-timeout", "全解码验证超时：", new[]
+                            {
+                                "1. 自动（按时长推导）",
+                                "2. 不限时",
+                                "3. 10 分钟",
+                                "4. 30 分钟"
+                            }, 0);
+                            return;
+                        default:
+                            ClosePicker();
+                            return;
+                    }
+                }
+
+                if (purpose == "set-conflict")
+                {
+                    if (index is 0 or 1)
+                    {
+                        var policy = index == 1 ? "overwrite" : "skip";
+                        service.UpdateDefaults(d => d.ConflictPolicy = policy);
+                        ReopenSettings($"冲突策略 → {ConflictText(policy)}");
+                        return;
+                    }
+                    ClosePicker();
+                    return;
+                }
+
+                if (purpose == "set-order")
+                {
+                    if (index is 0 or 1)
+                    {
+                        var policy = index == 1 ? "as-added" : "video-first";
+                        service.UpdateDefaults(d => d.OrderPolicy = policy);
+                        ReopenSettings($"顺序策略 → {OrderText(policy)}");
+                        return;
+                    }
+                    ClosePicker();
+                    return;
+                }
+
+                if (purpose == "set-chunk")
+                {
+                    var chunk = index switch { 0 => 1, 1 => 2, 2 => 4, 3 => 8, _ => 0 };
+                    if (chunk > 0)
+                    {
+                        service.UpdateDefaults(d => d.ChunkSize = chunk);
+                        ReopenSettings($"分块大小 → {chunk}");
+                        return;
+                    }
+                    ClosePicker();
+                    return;
+                }
+
+                if (purpose == "set-threads")
+                {
+                    var threads = index switch { 0 => -1, 1 => 0, 2 => 4, 3 => 8, _ => int.MinValue };
+                    if (threads != int.MinValue)
+                    {
+                        service.UpdateDefaults(d =>
+                        {
+                            d.DecoderThreads = threads;
+                            d.FilterThreads = threads;
+                        });
+                        ReopenSettings($"解码/滤镜线程 → {ThreadText(threads)}");
+                        return;
+                    }
+                    ClosePicker();
+                    return;
+                }
+
+                if (purpose == "set-timeout")
+                {
+                    var seconds = index switch { 0 => -1, 1 => 0, 2 => 600, 3 => 1800, _ => int.MinValue };
+                    if (seconds != int.MinValue)
+                    {
+                        service.UpdateDefaults(d => d.VerifyTimeoutSeconds = seconds);
+                        ReopenSettings($"验证超时 → {TimeoutText(seconds)}");
+                        return;
+                    }
+                    ClosePicker();
+                    return;
                 }
             }
 
             bool HandlePickerKey(Key key)
             {
                 if (!pickerList.Visible) return false;
-                if (key.Equals(Key.Esc)) { ClosePicker(); return true; }
+                // 预检卡上的 O：就地换输出位置（DESIGN-UX §4.2 "卡内 O 改输出"，不是功能键改含义）
+                if (pickerPurpose == "preflight" && (key.AsRune.Value is 'o' or 'O'))
+                {
+                    ClosePicker();
+                    PushMessage("改输出位置：选「源文件旁」或「指定目录」，选完自动重新预检。");
+                    outputFromPreflight = true;
+                    OpenOutputPicker();
+                    return true;
+                }
+                if (key.Equals(Key.Esc))
+                {
+                    if (pickerPurpose == "output") outputFromPreflight = false;
+                    ClosePicker();
+                    return true;
+                }
                 if (key.Equals(Key.Enter) || key.AsRune.Value is '\r' or '\n') { ApplyPicker(); return true; }
                 var digit = key.AsRune.Value;
                 // 预检卡是"读的东西"，不是选项表：数字键不该把它当成"第 N 项"确认掉
@@ -399,8 +607,8 @@ public static class QueueTui
 
                 lines.Add("");
                 lines.Add(report.Ok
-                    ? "Enter 开跑 · Esc 先改设置（改了设置重新按 F5 预检）"
-                    : "有阻塞项：Enter 不会开跑，先按 Esc 处理上面的问题");
+                    ? "Enter 开跑 · O 改输出 · Esc 返回（改了别的设置重新按 F5 预检）"
+                    : "有阻塞项：Enter 不会开跑，先按 Esc 处理；只是输出位置不对可以按 O 改");
                 return lines.ToArray();
             }
 
@@ -630,6 +838,18 @@ public static class QueueTui
             /// <summary>输出方式定下来之后的收尾：直接进入"添加"状态（不再让用户多按一次 Enter）。</summary>
             void FinishOutputSetup()
             {
+                // 卡内 O 的回路：输出变了，旧预检结论（含估时、可写性）就作废，重跑一遍再把卡摆回来。
+                if (outputFromPreflight)
+                {
+                    outputFromPreflight = false;
+                    InvalidatePreflight();
+                    if (service.CurrentBatch is { } batch && batch.CountOf(SegmentState.Pending) > 0)
+                    {
+                        BeginPreflight(batch);
+                        return;
+                    }
+                }
+
                 ShowInput("add");
                 if (pendingAddText.Length > 0)
                 {
@@ -733,6 +953,9 @@ public static class QueueTui
                         return;
                     }
                     var hadText = !string.IsNullOrWhiteSpace(input.Text?.ToString());
+                    // 从预检卡按 O 进来、却在填输出根时放弃了：这条回路就此作废，别让下一次
+                    // 正常选输出也被当成"卡内改输出"去重跑预检。
+                    if (inputPurpose == "output") outputFromPreflight = false;
                     HideInput();
                     if (hadText) PushMessage("已放弃输入行里未提交的内容。");
                 }
@@ -779,6 +1002,9 @@ public static class QueueTui
                         break;
                     case UiCommand.OutputPicker:
                         OpenOutputPicker();
+                        break;
+                    case UiCommand.Settings:
+                        OpenSettings();
                         break;
                     case UiCommand.Start:
                         StartIfReady();
@@ -898,7 +1124,7 @@ public static class QueueTui
         "F3              重试失败 / 中断 / 取消的段（不复用旧 partial）",
         "F4              清理已完成项（只影响队列展示，不删媒体）",
         "F6              选模式：实拍 / 电影 / MMD / 图片 / 音频",
-        "F10             选输出方式：源文件旁 / 指定目录…（换模式后必须重新选一次）",
+        "F10             设置页：输出位置 / 冲突策略 / 顺序策略 / 分块与线程超时（字母 o 仍直接开输出）",
         "Ctrl+Y          复制当前视图（状态、批次、队列、最近消息）到系统剪贴板",
         "F11             同上；Windows Terminal 里 F11 是全屏，会被终端抢走",
         "F1              本帮助",
@@ -978,6 +1204,7 @@ public static class QueueTui
         AddInput,
         ModePicker,
         OutputPicker,
+        Settings,
         Start,
         TogglePause,
         CancelCurrent,
@@ -1015,7 +1242,7 @@ public static class QueueTui
         if (key.Equals(Key.F7)) return UiCommand.TogglePause;
         if (key.Equals(Key.F8)) return UiCommand.CancelCurrent;
         if (key.Equals(Key.F9)) return UiCommand.CancelBatch;
-        if (key.Equals(Key.F10)) return UiCommand.OutputPicker;
+        if (key.Equals(Key.F10)) return UiCommand.Settings;
         if (key.Equals(Key.F11)) return UiCommand.CopyView;
         if (key.Equals(Key.F12)) return UiCommand.Quit;
         return UiCommand.None;

@@ -1,7 +1,7 @@
 # PRD · V3.28.0 引导式流程（预检 · 风格 · 编码透传 · 运行体验）
 
-- 状态：**已定稿（2026-12-06，PRD §11 六项与两项补充均已确认）**；实现进展——V3.28.2 交付预检核心与 `fbe preflight`，V3.28.3 交付冲突策略与顺序策略，V3.28.4 交付 TUI 预检卡（含段级 `PlannedEncoder`）；剩 F10 设置页等属 V3.29.0
-- 基线：V3.28.4 代码
+- 状态：**已定稿（2026-12-06，PRD §11 六项与两项补充均已确认）**；实现进展——V3.28.2 预检核心与 `fbe preflight`，V3.28.3 冲突/顺序策略，V3.28.4 TUI 预检卡（含段级 `PlannedEncoder`），V3.28.5 F10 设置页与卡内 `O`；其余引导式细节（输出根按类型记忆、混合根问一次、汇总页、`fbe <路径>`）属 V3.29.0
+- 基线：V3.28.5 代码
 - 影响范围：`queue/src/Fbe.Queue.Core`（模型、风格、预检、派发顺序、引擎适配）、`queue/src/Fbe.Tui`（界面、CLI、自检）；引擎脚本只增加**可选**机器接口字段与一个视频 profile
 - 关联文档：`docs/DESIGN-UX.md`（交互设计）、`docs/GUIDED-FLOW.md`（流程图）、`docs/PRD-V3.26.0-MIXED-BATCH.md`（混合批次，本 PRD 修订其 R3）、`docs/PRD-V3.23.0-MEDIA-QUEUE.md`（总 PRD）
 
