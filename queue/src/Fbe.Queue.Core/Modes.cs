@@ -94,14 +94,16 @@ public sealed class ModePreset
     }
 
     /// <summary>
-    /// 换模式专用（V3.25.16）：除了套预设，还把输出方式清回"未选"。
-    /// 理由：视频根里塞图片、图片根里塞音频，用户是看不出来的；换模式就该重新确认位置一次。
+    /// 换模式专用：套预设之后再决定输出位置（V3.28.6 修订 V3.25.16）。
+    /// 原来一律清空回"未选"，逼用户重选一次；现在先查该类型记过的位置，记过就直接沿用，
+    /// 只有首次使用、或混合输入各类型记的根不一致时才回到"未选"由界面问一次。
+    /// 防串根的本意保留：视频、图片、音频各记一份，换回视频不会拿到图片的根。
     /// 已经存在的批次不受影响——它的设置入队时已锁定，仍是自己的输出根。
     /// </summary>
     public void ApplyForModeSwitch(BatchSettings settings)
     {
         Apply(settings);
-        OutputSettings.Clear(settings);
+        OutputSettings.ApplyRemembered(settings);
     }
 
 

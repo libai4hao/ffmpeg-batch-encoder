@@ -155,6 +155,13 @@ public sealed class BatchSettings
     /// <summary>external = 镜像到 OutputRoot；source = 产物写在源文件旁（不同文件名）。</summary>
     public string OutputMode { get; set; } = "external";
     public string OutputRoot { get; set; } = "";
+
+    /// <summary>
+    /// 按类型记住的输出位置（V3.28.6，FR-12）：video / image / audio / mixed →
+    /// "source" 或 "external|&lt;根&gt;"。换类型时直接沿用该类型上次的选择，首次才问。
+    /// 取代 V3.25.16 的"换模式一律清空"——那条规则的本意是防串根，按类型各记一份同样做得到。
+    /// </summary>
+    public Dictionary<string, string> OutputRoots { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public bool Recursive { get; set; } = true;
 
     public string VideoProfile { get; set; } = "live";
@@ -242,7 +249,15 @@ public sealed class BatchSettings
     /// </summary>
     public string MirrorRoot { get; set; } = "";
 
-    public BatchSettings Clone() => (BatchSettings)MemberwiseClone();
+    public BatchSettings Clone()
+    {
+        var copy = (BatchSettings)MemberwiseClone();
+        // 字典是引用类型，浅拷贝会让批次和默认值共用一个记忆表：该批次一改，默认值跟着变
+        copy.OutputRoots = OutputRoots is null
+            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(OutputRoots, StringComparer.OrdinalIgnoreCase);
+        return copy;
+    }
 }
 
 /// <summary>
@@ -280,12 +295,99 @@ public static class OutputSettings
     {
         settings.OutputMode = "source";
         settings.OutputRoot = "";
+        Remember(settings);
     }
 
     public static void UseExternal(BatchSettings settings, string root)
     {
         settings.OutputMode = "external";
         settings.OutputRoot = root;
+        Remember(settings);
+    }
+
+    /// <summary>按类型记忆的键：video / image / audio / mixed；模式还没选时为空（不记忆也不回填）。</summary>
+    public static string KindKey(BatchSettings settings)
+    {
+        var preset = Modes.Find(settings.Mode);
+        if (preset is null) return "";
+        return preset.Kind switch
+        {
+            MediaKind.Video => "video",
+            MediaKind.Image => "image",
+            MediaKind.Audio => "audio",
+            MediaKind.Mixed => "mixed",
+            _ => ""
+        };
+    }
+
+    /// <summary>把当前选择记进该类型那一格（混合模式同时记 video/image/audio 三格：一批只有一个根）。</summary>
+    public static void Remember(BatchSettings settings)
+    {
+        var key = KindKey(settings);
+        if (key.Length == 0 || IsUnset(settings)) return;
+        if (settings.OutputRoots is null) settings.OutputRoots = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        var spec = IsSource(settings) ? "source" : "external|" + settings.OutputRoot;
+        settings.OutputRoots[key] = spec;
+        if (key == "mixed")
+        {
+            settings.OutputRoots["video"] = spec;
+            settings.OutputRoots["image"] = spec;
+            settings.OutputRoots["audio"] = spec;
+        }
+    }
+
+    /// <summary>
+    /// 换类型后回填该类型的记忆（V3.28.6）。没记过、或混合输入各类型记的根不一致时，
+    /// 回到"未选"让调用方问一次——不一致就替用户挑一个，正是 R3' 要避免的事。
+    /// </summary>
+    public static bool ApplyRemembered(BatchSettings settings)
+    {
+        var key = KindKey(settings);
+        if (key.Length == 0) { Clear(settings); return false; }
+        if (settings.OutputRoots is null) { Clear(settings); return false; }
+
+        if (key == "mixed")
+        {
+            var specs = new[] { "video", "image", "audio" }
+                .Select(k => settings.OutputRoots.TryGetValue(k, out var value) ? value : "")
+                .Where(value => !string.IsNullOrWhiteSpace(value))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            if (specs.Length == 1) return ApplySpec(settings, specs[0]);
+            Clear(settings);
+            return false;
+        }
+
+        if (settings.OutputRoots.TryGetValue(key, out var spec)) return ApplySpec(settings, spec);
+        // 没记过：必须回到"未选"让界面问一次。这里曾经写成 TryGetValue(...) && ApplySpec(...)，
+        // 短路后直接返回 false 却没清空——上一类的根就这么留在了新类型的设置里（自检当场逮到）。
+        Clear(settings);
+        return false;
+    }
+
+    private static bool ApplySpec(BatchSettings settings, string spec)
+    {
+        if (string.Equals(spec, "source", StringComparison.OrdinalIgnoreCase))
+        {
+            settings.OutputMode = "source";
+            settings.OutputRoot = "";
+            return true;
+        }
+        const string prefix = "external|";
+        if (spec is not null && spec.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            var root = spec.Substring(prefix.Length).Trim();
+            if (root.Length > 0)
+            {
+                settings.OutputMode = "external";
+                settings.OutputRoot = root;
+                return true;
+            }
+        }
+        settings.OutputMode = Unset;
+        settings.OutputRoot = "";
+        return false;
     }
 }
 

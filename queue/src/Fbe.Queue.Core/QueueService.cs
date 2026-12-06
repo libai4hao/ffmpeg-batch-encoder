@@ -142,6 +142,10 @@ public sealed class QueueService : IDisposable
                     settings.OutputMode = _snapshot.Defaults.OutputMode;
                     settings.OutputRoot = _snapshot.Defaults.OutputRoot;
                 }
+                // 按类型记忆也跟着走，否则批次快照里留着一份旧记忆，换类型回填时会把用户绕回去
+                settings.OutputRoots = _snapshot.Defaults.OutputRoots is null
+                    ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, string>(_snapshot.Defaults.OutputRoots, StringComparer.OrdinalIgnoreCase);
                 settings.VideoProfile = _snapshot.Defaults.VideoProfile;
                 settings.VideoMinGainPercent = _snapshot.Defaults.VideoMinGainPercent;
                 settings.ImageProfile = _snapshot.Defaults.ImageProfile;

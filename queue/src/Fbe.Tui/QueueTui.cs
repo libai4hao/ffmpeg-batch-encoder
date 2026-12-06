@@ -381,13 +381,21 @@ public static class QueueTui
                 {
                     if (index < 0 || index >= Modes.All.Count) { ClosePicker(); return; }
                     var preset = Modes.All[index];
-                    // 换模式 = 换了一类产物：输出方式回到"未选"，马上要求重新确认位置。
+                    // 换模式 = 换了一类产物。V3.28.6 起先查该类型记过的输出位置：
+                    // 记过就直接沿用（不再每次换模式都逼着选一遍），没记过才问。
                     // 已存在批次的设置入队时已锁定，不会被这一步改掉（UpdateDefaults 会跳过空输出方式）。
                     service.UpdateDefaults(d => preset.ApplyForModeSwitch(d));
-                    PushMessage($"模式 → {preset.Label}（{preset.Summary}）；输出方式已重置，请重新选一次" +
-                                (service.CurrentBatch is null ? "" : "（当前批次设置已锁定，只影响之后新建的批次）"));
                     pendingAddText = "";
                     ClosePicker();
+                    if (!NeedsOutputDecision())
+                    {
+                        PushMessage($"模式 → {preset.Label}（{preset.Summary}）；输出沿用 {Program.OutputModeText(service.Defaults)}" +
+                                    (service.CurrentBatch is null ? "" : "（当前批次设置已锁定，只影响之后新建的批次）"));
+                        FinishOutputSetup();
+                        return;
+                    }
+                    PushMessage($"模式 → {preset.Label}（{preset.Summary}）；这类还没定过输出位置，请选一次" +
+                                (service.CurrentBatch is null ? "" : "（当前批次设置已锁定，只影响之后新建的批次）"));
                     OpenOutputPicker();
                     return;
                 }

@@ -30,7 +30,7 @@
 | # | 问题 | 依据 |
 |---|---|---|
 | U1 | 必须先选模式、再选输出方式、才能加文件 | `QUICKSTART.md` §2；TUI 三步 F6 → F10 → 粘贴 |
-| U2 | 换模式会清空输出方式并强制重选，用打扰换安全 | `Modes.cs` `ApplyForModeSwitch`、V3.25.16 |
+| U2 | 换模式会清空输出方式并强制重选，用打扰换安全（**V3.28.6 已改为按类型记忆**） | `Modes.cs` `ApplyForModeSwitch`、V3.25.16 |
 | U3 | 开跑前没有任何"会发生什么"的信息，只检查输出目录可写 | `QUICKSTART.md` §2、F5 门禁 |
 | U4 | 模式在 GPU 路径上无效：CQP 只用 `AmfQpI/QpP`，实拍 / 电影 / MMD 的 8-bit 产物完全相同 | `Compress-Video.ps1` AMF 参数段；`profiles.json` 只含 x265 参数 |
 | U5 | 队列不传 `-Encoder`、`-AmfQpI`、`-AmfQpP`，模式无法携带编码器与 QP | `EngineRunner.BuildArguments` 视频分支 |

@@ -153,10 +153,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 118;
+    public const int CoreCheckCount = 120;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 139;
+    public const int EngineCheckCount = 141;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -338,7 +338,7 @@ public static class SelfTest
         Modes.Find("video")!.Apply(switched);
         OutputSettings.UseExternal(switched, Path.Combine(state, "video-out"));
         Modes.Find("image")!.ApplyForModeSwitch(switched);
-        Add("模式", "换模式把输出方式清成「未选」（指定目录的根一起清）",
+        Add("模式", "首次使用某类型时输出方式为「未选」（不沿用上一类的根）",
             OutputSettings.IsUnset(switched) && switched.OutputRoot.Length == 0
             && OutputSettings.NeedsDecision(switched)
             && switched.Mode == "image" && switched.ImageProfile == "photo",
@@ -348,10 +348,39 @@ public static class SelfTest
         var sourceSwitched = new BatchSettings();
         OutputSettings.UseSource(sourceSwitched);
         Modes.Find("audio")!.ApplyForModeSwitch(sourceSwitched);
-        Add("模式", "换模式同样清掉「源文件旁」（不留上一类的选择）",
+        Add("模式", "首次使用某类型时也不沿用「源文件旁」",
             OutputSettings.IsUnset(sourceSwitched) && !OutputSettings.IsSource(sourceSwitched)
             && Program.OutputModeText(sourceSwitched).Contains("未选择", StringComparison.Ordinal),
             $"output='{sourceSwitched.OutputMode}' 文案={Program.OutputModeText(sourceSwitched)}");
+
+        // ---- V3.28.6：输出位置按类型记忆（FR-12），混合各类型不一致时问一次 ----
+        var remembered = new BatchSettings();
+        Modes.Find("video")!.Apply(remembered);
+        OutputSettings.UseExternal(remembered, "V:\\video-out");
+        Modes.Find("image")!.ApplyForModeSwitch(remembered);
+        var imageAsked = OutputSettings.NeedsDecision(remembered);
+        OutputSettings.UseExternal(remembered, "V:\\image-out");
+        Modes.Find("video")!.ApplyForModeSwitch(remembered);
+        var backToVideo = remembered.OutputRoot;
+        Modes.Find("image")!.ApplyForModeSwitch(remembered);
+        var backToImage = remembered.OutputRoot;
+        Add("输出记忆", "视频/图片各记一份根：首次问、回到旧类型不问",
+            imageAsked && backToVideo == "V:\\video-out" && backToImage == "V:\\image-out",
+            $"图片首次需询问={imageAsked} 回到视频={backToVideo} 回到图片={backToImage}");
+
+        var mixedMemory = new BatchSettings();
+        Modes.Find("video")!.Apply(mixedMemory);
+        OutputSettings.UseExternal(mixedMemory, "V:\\video-out");
+        Modes.Find("image")!.ApplyForModeSwitch(mixedMemory);
+        OutputSettings.UseExternal(mixedMemory, "V:\\image-out");
+        Modes.Find("mixed")!.ApplyForModeSwitch(mixedMemory);
+        var mixedAsked = OutputSettings.NeedsDecision(mixedMemory);
+        OutputSettings.UseExternal(mixedMemory, "V:\\mixed-out");
+        Modes.Find("video")!.ApplyForModeSwitch(mixedMemory);
+        var afterMixed = mixedMemory.OutputRoot;
+        Add("输出记忆", "混合各类型根不一致时问一次；选完后三类共用一个根",
+            mixedAsked && afterMixed == "V:\\mixed-out",
+            $"混合需询问={mixedAsked} 之后回到视频={afterMixed}");
 
         // 已入队的批次设置是锁定的：切模式只改"下一批"，不能把在排队的文件挪走
         var stateSwitch = Path.Combine(state, "switch");
