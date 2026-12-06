@@ -27,6 +27,8 @@ encoded/
 
 # 本地临时自检/探针工作目录（selftest 的 TEMP 指向这里）
 .tmp-review/
+# 探针落点：selftest 把 TEMP 指到仓库内避免 %TEMP% 写不进（几十 MB 临时产物，不进仓库）
+out-probe/
 
 # 提交信息临时文件
 .commitmsg.tmp

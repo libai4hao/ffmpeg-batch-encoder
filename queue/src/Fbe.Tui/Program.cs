@@ -79,7 +79,22 @@ public static class Program
                         parsed.Flags.Contains("--keep"), parsed.WorkDir);
 
                 case "tui":
-                    return QueueTui.Run(stateDir, repoRoot, logDir, parsed.ChunkSize, parsed.Mode, parsed.Output, parsed.OutputMode, parsed.Flags.Contains("--overwrite"), parsed.Order);
+                {
+                    // `fbe-queue "D:\in"`（FR-11）：第一个词是路径 → 入队 + 弹预检卡，而不是"未知命令"。
+                    // 已经有实例在跑时交给它（单写入者约定），否则自己开 TUI 并把路径带进去。
+                    if (parsed.InitialPaths.Count > 0
+                        && TrySendToRunningInstance(stateDir, parsed.InitialPaths.ToList(), parsed.Mode, parsed.Output,
+                            parsed.OutputMode, parsed.Flags.Contains("--force-unstable"), out var queued))
+                    {
+                        Console.WriteLine(queued);
+                        Console.WriteLine(parsed.Yes
+                            ? "已有队列实例在运行：文件已交给它；-y 只在本次新开的 TUI 里自动确认预检。"
+                            : "已有队列实例在运行：文件已交给它（在那边的窗口里按 F5 开始）。");
+                        return 0;
+                    }
+                    return QueueTui.Run(stateDir, repoRoot, logDir, parsed.ChunkSize, parsed.Mode, parsed.Output, parsed.OutputMode,
+                        parsed.Flags.Contains("--overwrite"), parsed.Order, parsed.InitialPaths, parsed.Yes);
+                }
 
                 default:
                     return Usage($"未知命令：{command}");
@@ -163,6 +178,11 @@ public static class Program
                 case "--source":
                     parsed.OutputMode = "source";
                     break;
+                case "--yes":
+                case "-y":
+                    // 预检通过就直接开跑（有阻塞时仍然只弹卡，不绕过）。见 QueueTui 里的 autoYes。
+                    parsed.Yes = true;
+                    break;
                 case "--order":
                 {
                     if (i + 1 >= args.Length) return parsed.Fail("--order 需要 video-first 或 as-added");
@@ -210,7 +230,16 @@ public static class Program
         }
 
         var first = parsed.Positional[0];
-        if (Modes.Find(first) is { } preset && !File.Exists(first) && !Directory.Exists(first))
+        // 第一个词是"已经存在的文件/目录" → 路径优先（FR-11）：入队、弹预检卡，由 TUI 接手。
+        // 这一支以前会落到"未知命令"，用户拖进一个文件夹只能得到一句用法错误。
+        if (File.Exists(first) || Directory.Exists(first))
+        {
+            parsed.Command = "tui";
+            parsed.InitialPaths.AddRange(parsed.Positional);
+            return parsed;
+        }
+
+        if (Modes.Find(first) is { } preset)
         {
             // 压制视频 → 模式 → 输出方式：第一个词就是模式
             parsed.Mode ??= preset.Id;
@@ -242,6 +271,12 @@ public static class Program
         public string? Order { get; set; }
         public string? WorkDir { get; set; }
         public string Command { get; set; } = "tui";
+
+        /// <summary>`fbe-queue "D:\in"` 这种"第一个词就是路径"的写法：路径带进 TUI 直接入队（FR-11）。</summary>
+        public List<string> InitialPaths { get; } = new();
+
+        /// <summary>-y / --yes：预检通过就自动开跑（FR-14）。有阻塞项时仍然只弹卡。</summary>
+        public bool Yes { get; set; }
         public List<string> Positional { get; } = new();
         public List<string> Paths { get; } = new();
         public List<string> Flags { get; } = new();
@@ -504,6 +539,8 @@ public static class Program
               fbe-queue movie "D:\in" --out "D:\Encoded"    视频·电影，产物镜像到输出根
               fbe-queue video "D:\in" --here                视频·实拍，产物写在源文件旁（不覆盖）
               fbe-queue image "D:\pics" --out "D:\Out"      图片·照片
+              fbe-queue "D:\in"                             第一个词是路径也行：入队 → 预检卡 → Enter 开跑
+              fbe-queue "D:\in" -y                          同上，但预检无阻塞就直接开跑（有阻塞仍只弹卡）
               fbe-queue                                      启动 TUI：F6 选模式 → F10 选输出方式 → Enter 加文件
 
             命令：
@@ -541,6 +578,7 @@ public static class Program
               --chunk-size <N>     视频/音频一次派发最多合并 N 个文件（默认 1 = 每文件一个进程）；
                                    只对之后新建的批次生效，已入队的批次设置已锁定
               --force-unstable     稳定判定没过（仍在写入）的文件也收进队列；会在消息里单独点名
+              -y / --yes           预检无阻塞就直接开跑（有阻塞项时仍然只弹卡，不会绕过检查）
               以上覆盖项都只写"默认设置"，对已在跑的批次没有影响。
 
             TUI 按键（功能键为主，中文输入法会吞掉单字母）：
@@ -605,18 +643,20 @@ public static class Program
             // 与模式/输出方式同一口径。
             if (overwrite) d.ConflictPolicy = "overwrite";
             if (!string.IsNullOrWhiteSpace(order)) d.OrderPolicy = order;
-            // 命令行换模式与 TUI 的 F6 同一口径（V3.25.16）：模式换了就得重新说清产物放哪，
-            // 不能沿用上一类的输出根。同一条命令里带了 --out / --here 就按给的来。
+            // 命令行换模式与 TUI 的 F6 同一口径：走 ApplyForModeSwitch，也就是"套预设 + 回填该类型记过的输出位置"
+            // （V3.28.6 起同类型沿用记忆；没记过才回到未选）。以前这里的注释还写着"换模式一律清空输出根"，
+            // 那是 V3.25.16 的行为，早已不是现在的语义。
             if (modeChangesTarget) Modes.Find(mode!)!.ApplyForModeSwitch(d);
             else if (mode is not null && Modes.Find(mode) is { } preset) preset.Apply(d);
+            // --out / --here 必须走 UseExternal / UseSource：直接赋 OutputMode/OutputRoot 会绕开
+            // "按类型记忆"（V3.28.6），于是命令行定下的根在 TUI 里换个类型再换回来就丢了。
             if (!string.IsNullOrWhiteSpace(output))
             {
-                d.OutputRoot = Path.GetFullPath(output);
-                d.OutputMode = "external";
+                OutputSettings.UseExternal(d, Path.GetFullPath(output));
             }
             if (string.Equals(outputMode, "source", StringComparison.OrdinalIgnoreCase))
             {
-                d.OutputMode = "source";
+                OutputSettings.UseSource(d);
             }
         });
     }

@@ -10,6 +10,11 @@ using Terminal.Gui.Views;
 
 namespace Fbe.Tui;
 
+// Terminal.Gui 2.x 把静态 Application 标记为过时（推荐 IApplication 实例 API）。整套界面——
+// 初始化、窗口循环、500ms 定时器、剪贴板、Shutdown——都挂在静态 API 上，迁移是一次独立改造，
+// 不该混在引导式流程里做。这里显式记账：构建保持 0 警告，7 条同样的提示不会长期淹没真正的新警告。
+#pragma warning disable CS0618
+
 /// <summary>
 /// TUI 队列前端（Terminal.Gui）。顶部常显类型锁，避免"为什么加不进去"。
 /// 入队入口：按 a 输入/粘贴路径；把文件或文件夹拖到终端窗口，终端会粘贴路径，回车即入队。
@@ -17,7 +22,8 @@ namespace Fbe.Tui;
 public static class QueueTui
 {
     public static int Run(string stateDir, string repoRoot, string logDir, int? chunkSize = null,
-        string? mode = null, string? output = null, string? outputMode = null, bool overwrite = false, string? order = null)
+        string? mode = null, string? output = null, string? outputMode = null, bool overwrite = false, string? order = null,
+        IReadOnlyList<string>? initialPaths = null, bool yes = false)
     {
         var instanceKey = Program.PipeNameFor(stateDir);
         Mutex mutex;
@@ -98,6 +104,8 @@ public static class QueueTui
             win.Add(status, current, bar, list, batchInfo, messageBox, inputLabel, input, pickerLabel, pickerList, hint);
 
             var lastListSignature = "";
+            // -y / --yes（FR-14）：预检无阻塞就自动开跑，不再等人按一下 Enter。一次性：用掉就置 false。
+            var autoYes = yes;
             // 当前可见的段行（F11 复制用）：Refresh 时同步，保证"复制到的就是看到的"。
             string[] visibleLines = Array.Empty<string>();
 
@@ -207,8 +215,11 @@ public static class QueueTui
 
             // ---------------- 选择面板（模式 / 输出方式 / 帮助） ----------------
             var pickerPurpose = "";
-            // 从预检卡按 O 进来的输出选择：选完不回添加状态，而是重跑预检、把新卡摆回来
-            var outputFromPreflight = false;
+            // 输出选择是从哪儿进来的："" = 正常（字母 o / 启动引导），
+            // "preflight" = 预检卡按 O，"settings" = F10 设置页第一行。
+            // 后两种都要在选完之后作废旧预检——否则 F5 会因为"报告还有效"直接开跑，
+            // 而报告算的是旧输出根（新根不可写也拦不住）。设置页这一路以前恰恰漏了这次作废（V3.28.7）。
+            var outputContext = "";
             // 取消整批的二次确认窗口：第一次按只发提示，3 秒内再按才真的取消
             var cancelBatchArmedUntil = DateTime.MinValue;
             // 取消当前 → 立即终止的升级窗口：第一次按是"文件边界停"，3 秒内再按才是强杀
@@ -418,7 +429,7 @@ public static class QueueTui
                         return;
                     }
                     ClosePicker();
-                    outputFromPreflight = false;
+                    outputContext = "";
                     PushMessage("输出方式仍未选：添加文件或按 F5 前会再问一次。");
                     return;
                 }
@@ -429,6 +440,8 @@ public static class QueueTui
                     {
                         case 0:
                             ClosePicker();
+                            // 记下来源：选完之后要作废旧预检（P1-1），否则 F5 会拿旧输出根的报告直接开跑
+                            outputContext = "settings";
                             OpenOutputPicker();
                             return;
                         case 1:
@@ -556,13 +569,13 @@ public static class QueueTui
                 {
                     ClosePicker();
                     PushMessage("改输出位置：选「源文件旁」或「指定目录」，选完自动重新预检。");
-                    outputFromPreflight = true;
+                    outputContext = "preflight";
                     OpenOutputPicker();
                     return true;
                 }
                 if (key.Equals(Key.Esc))
                 {
-                    if (pickerPurpose == "output") outputFromPreflight = false;
+                    if (pickerPurpose == "output") outputContext = "";
                     ClosePicker();
                     return true;
                 }
@@ -749,6 +762,18 @@ public static class QueueTui
                 }
 
                 if (service.CurrentBatch is { } current) ApplyPlanToSegments(current, ready);
+
+                // -y：报告干净就直接开跑（等价于用户在卡上按了 Enter）。有阻塞时照样只弹卡——
+                // 自动确认不是"替用户跳过检查"，只省掉那一次按键。
+                if (autoYes && ready.Ok)
+                {
+                    autoYes = false;
+                    service.Start();
+                    PushMessage($"预检通过（{ready.Files.Count} 个文件结论，阻塞 0）：-y 已确认开跑。");
+                    Refresh();
+                    return;
+                }
+
                 PushMessage("预检完成：Enter 开跑，Esc 先改设置。");
                 OpenPreflightCard(ready, readySettings!);
             }
@@ -847,9 +872,9 @@ public static class QueueTui
             void FinishOutputSetup()
             {
                 // 卡内 O 的回路：输出变了，旧预检结论（含估时、可写性）就作废，重跑一遍再把卡摆回来。
-                if (outputFromPreflight)
+                if (outputContext == "preflight")
                 {
-                    outputFromPreflight = false;
+                    outputContext = "";
                     InvalidatePreflight();
                     if (service.CurrentBatch is { } batch && batch.CountOf(SegmentState.Pending) > 0)
                     {
@@ -858,12 +883,23 @@ public static class QueueTui
                     }
                 }
 
+                // 设置页改输出：同样要让旧报告失效，但不擅自重跑（F10 是来改设置的，不是来跑预检的）。
+                // 以前这里只处理了卡内 O，于是"设置页换了输出根 → F5"会拿着旧报告直接开跑（P1-1）。
+                if (outputContext == "settings")
+                {
+                    outputContext = "";
+                    InvalidatePreflight();
+                    PushMessage("输出位置已改：旧预检结论作废，按 F5 重新预检。");
+                }
+
                 ShowInput("add");
                 if (pendingAddText.Length > 0)
                 {
                     var text = pendingAddText;
                     pendingAddText = "";
                     SubmitText(text, "add");
+                    // -y 跟着这条"补交"路径一起走下去，否则"命令行给了路径 + 现场才选输出"会卡在队列里
+                    if (autoYes) StartIfReady();
                 }
             }
 
@@ -963,7 +999,7 @@ public static class QueueTui
                     var hadText = !string.IsNullOrWhiteSpace(input.Text?.ToString());
                     // 从预检卡按 O 进来、却在填输出根时放弃了：这条回路就此作废，别让下一次
                     // 正常选输出也被当成"卡内改输出"去重跑预检。
-                    if (inputPurpose == "output") outputFromPreflight = false;
+                    if (inputPurpose == "output") outputContext = "";
                     HideInput();
                     if (hadText) PushMessage("已放弃输入行里未提交的内容。");
                 }
@@ -1075,6 +1111,14 @@ public static class QueueTui
                 if (!startupPrompted)
                 {
                     startupPrompted = true;
+                    // FR-11：命令行已经把路径给了（`fbe-queue "D:\in"`）→ 直接入队，然后顺着
+                    // "输出方式 → 预检卡"这条既有链往下走。-y 再省掉卡上那一次 Enter。
+                    if (initialPaths is { Count: > 0 })
+                    {
+                        SubmitText(string.Join("\n", initialPaths), "add");
+                        if (autoYes) StartIfReady();
+                        return true;
+                    }
                     // 启动时按"模式 → 输出方式 → 添加"走完一条链；都齐了就直接站在添加状态，
                     // 打开窗口就能拖/粘路径（Esc 随时收起输入行）。
                     if (string.IsNullOrWhiteSpace(service.Defaults.Mode))

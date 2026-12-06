@@ -153,10 +153,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 120;
+    public const int CoreCheckCount = 122;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 141;
+    public const int EngineCheckCount = 143;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -444,6 +444,19 @@ public static class SelfTest
             $"movie→{cli.Mode}/{cli.Paths.Count} 路径 --here→{cliHere.OutputMode} " +
             $"冲突被拒={cliConflict.Error is not null} status={cliStatus.Command}");
 
+        // FR-11 / FR-14：第一个词是已存在的路径 → 进 TUI 并把路径带上（以前是"未知命令"）；
+        // -y 只是把"卡上那一次 Enter"省掉，解析层只记录意图，开跑判定仍在 TUI 里（有阻塞照样弹卡）。
+        var cliPath = Program.Parse(new[] { videoDir, "-y" });
+        var cliPathNoYes = Program.Parse(new[] { videoDir });
+        var cliPathPlusOut = Program.Parse(new[] { videoDir, "--out", cliOut });
+        Add("CLI", "第一个词是已存在路径即入队（FR-11），-y 记为自动确认（FR-14）",
+            cliPath.Command == "tui" && cliPath.InitialPaths.Count == 1
+            && string.Equals(cliPath.InitialPaths[0], videoDir, StringComparison.OrdinalIgnoreCase) && cliPath.Yes
+            && cliPathNoYes.Command == "tui" && cliPathNoYes.InitialPaths.Count == 1 && !cliPathNoYes.Yes
+            && cliPathPlusOut.InitialPaths.Count == 1 && cliPathPlusOut.Output is not null && !cliPathPlusOut.Yes,
+            $"带 -y → {cliPath.Command}/{cliPath.InitialPaths.Count} yes={cliPath.Yes}；" +
+            $"不带 → {cliPathNoYes.Command} yes={cliPathNoYes.Yes}；带 --out → {cliPathPlusOut.InitialPaths.Count} 路径");
+
         var stateOut = Path.Combine(state, "outmode");
         var storeOut = new QueueStore(stateOut);
         using var outService = new QueueService(storeOut, repoRoot, logs);
@@ -472,6 +485,23 @@ public static class SelfTest
             && cliSwitch.Defaults.OutputRoot.EndsWith("cli-switch-out", StringComparison.OrdinalIgnoreCase)
             && cliSwitch.Defaults.Mode == "audio",
             $"换模式后 cleared={clearedByMode} → 带 --out 后 {cliSwitch.Defaults.OutputMode}/{cliSwitch.Defaults.OutputRoot}");
+
+        // V3.28.7（P2-2）：--out / --here 必须走 UseExternal / UseSource，从而写进"按类型记忆"。
+        // 直接赋 OutputMode/OutputRoot 的话，命令行定下的根在 TUI 里换个类型再换回来就丢了——
+        // 下面的序列正是那次往返：命令行给视频根 → 切图片（未记过，应清空）→ 切回视频（应回填）。
+        var memoRoot = Path.Combine(state, "cli-memo-out");
+        Program.ApplyOverrides(cliSwitch, "video-mmd", memoRoot, null, null);
+        var memoWritten = cliSwitch.Defaults.OutputRoots is { } roots
+                          && roots.TryGetValue("video", out var memoSpec)
+                          && memoSpec.EndsWith("cli-memo-out", StringComparison.OrdinalIgnoreCase);
+        Program.ApplyOverrides(cliSwitch, "image", null, null, null);
+        var imageCleared = OutputSettings.IsUnset(cliSwitch.Defaults);
+        Program.ApplyOverrides(cliSwitch, "video", null, null, null);
+        Add("输出方式", "命令行 --out 写进按类型记忆（切走再切回仍在，P2-2）",
+            memoWritten && imageCleared
+            && OutputSettings.IsExternal(cliSwitch.Defaults)
+            && string.Equals(cliSwitch.Defaults.OutputRoot, Path.GetFullPath(memoRoot), StringComparison.OrdinalIgnoreCase),
+            $"记忆写入={memoWritten} 切图片后={imageCleared} 切回视频={cliSwitch.Defaults.OutputMode}/{cliSwitch.Defaults.OutputRoot}");
     }
 
     /// <summary>
@@ -1972,7 +2002,7 @@ public static class SelfTest
         WaitForIdle(chunkService, TimeSpan.FromMinutes(4));
 
         var chunkBatch = chunkService.CurrentBatch;
-        var jobIds = chunkBatch?.Segments.Select(s => s.JobId).Distinct().ToList() ?? new List<string>();
+        var jobIds = chunkBatch?.Segments.Select(s => s.JobId).Distinct().ToList() ?? new List<string?>();
         var listFiles = Directory.Exists(chunkStore.JobsDir)
             ? Directory.GetFiles(chunkStore.JobsDir, "*.inputlist.txt")
             : Array.Empty<string>();
