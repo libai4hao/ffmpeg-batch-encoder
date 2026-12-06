@@ -1,5 +1,29 @@
 # Changelog
 
+## V3.29.6 — 自检 TEMP 回退 / 快速使用文档归位 / 队列前端发布流程（2026-12-06）
+
+本次是"代码↔文档一致性检验"的修复版：一处自检硬崩、四处文档漂移，外加把手工发布步骤固化成脚本。编码行为不变。
+
+**自检：`%TEMP%` 不可写时不再中断。**
+
+- `SelfTest.cs` 的"进度截断"用例原先直接写 `Path.GetTempPath()`，绕开了 `CreateWorkDir` 已经准备好的回退目录。在 exe 被拒写 `%TEMP%` 的机器上（本机火绒 HIPS：同目录 pwsh 能写、`fbe-queue.exe` 不能），整轮自检在第 98 项抛 `UnauthorizedAccessException` 退出，文档承诺的"不用先改 `$env:TEMP`"在最需要它的地方恰好不成立。
+- 用例产物改放自检工作目录（`CreateWorkDir` 的落点：`%TEMP%` → 程序目录旁 `.fbe-queue\`）。实测：`%TEMP%` 被拒时 135/135，重定向到可写目录同样 135/135。
+
+**文档：`docs/QUICKSTART.md` 归位，并纳入契约。**
+
+- 计数从 `25 / 49 / 69` 改为实际的 `32 / 135 / 157`；`video-anime` 从"**临时**"改为"**已定稿（V3.29.4）**"，与 README、`queue/modes.json`、`--help` 一致。
+- 三入口那节改成用 `Publish-Queue.ps1` 发布后再运行，源码直跑保留为开发路径。
+- `Test-Docs-Consistency.ps1` 新增第 9 节：QUICKSTART 的自检项数必须等于 `CoreCheckCount` / `EngineCheckCount`、动漫行不得在 README 已定稿时仍写"临时"、QUICKSTART 的文档一致性项数必须等于 README 的数字、`Publish-Queue.ps1` 必须存在且被 README 收录；最后一条把 README 自己写的"N 项断言"与实际断言数对账，加断言忘了改文档就会红。`27 → 32` 项。
+- `queue/README.md` 的选项表有两个选项挤进同一行（`--audio-fallback` 与 `--force-unstable`），拆回两行；适用基线随版本更新为 V3.29.6。
+
+**发布：`Publish-Queue.ps1`（新）。**
+
+- 一条命令完成六步：校验仓库与 SDK → 跑文档契约（门禁）→ `dotnet publish` 到 `.tmp-publish\` → 组装 `fbe-queue.exe` / 依赖 / `modes.json` / `fbe-queue.cmd` / `publish-info.txt` → **用发布产物跑 `selftest`（必须 `PASS 135 / FAIL 0`）** → 安装到 `-Destination` 并写 `fbe-repo.txt`。
+- 参数：`-Destination`（默认仓库同级 `fbe-queue-dist\`）、`-SelfContained`、`-Zip`（压缩包不含本机路径指针）、`-SkipTests`（仅排错用）、`-Force`（覆盖已有安装：同名替换，不删除 `.fbe-queue\` 之类的状态目录）。
+- 为什么要有这一步：上一轮仓库已到 V3.29.5，`D:\Tools\fbe` 里还是 12-05 的构建（`1.0.0+5e4dca9`），手工拷贝没有任何环节会拦住"源码是新的、发布的是旧的"。冒烟自检跑在发布出来的 exe 上，这类漂移现在发布时就会失败。
+- 启动器保持纯 ASCII：`cmd` 的注释按控制台代码页解码，写中文在 GBK 控制台里会变乱码（旧启动器就是这样）。
+- 验收：`selftest` 135 核心 / 157 含引擎、`Test-Docs-Consistency` 32/32、`Test-Queue-Machine-Interface` 38/38。
+
 ## V3.29.5 — 抽公共库 / 落盘与可诊断性 / 编码前哈希后台化（2026-12-06）
 
 **批次 C：抽公共库。** 八个函数从三个引擎各自的副本收敛到 `lib\Fbe.Common.ps1` 一份，引擎启动时点源它。

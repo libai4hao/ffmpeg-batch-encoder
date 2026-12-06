@@ -1740,7 +1740,11 @@ public static class SelfTest
             summaryText.Replace("\n", " | "));
 
         // V3.27.0：progress 文件被截断/轮转后必须从头重读，不能卡在旧 offset 之后。
-        var truncPath = Path.Combine(Path.GetTempPath(), $"fbe-progress-{Guid.NewGuid():N}.jsonl");
+        // V3.29.6：写进自检工作目录，而不是再单独 Path.GetTempPath()。受管环境里 %TEMP% 对整个
+        // exe 不可写（本机火绒 HIPS 就是），工作目录已经由 CreateWorkDir 回退到程序目录旁的
+        // .fbe-queue，这里另开一个裸 %TEMP% 路径会让整轮自检在第 98 项抛异常退出，
+        // 文档承诺的"不用先改 $env:TEMP"也就落空了。
+        var truncPath = Path.Combine(work, $"fbe-progress-{Guid.NewGuid():N}.jsonl");
         var truncSegment = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\p\z.mp4" } };
         double truncPercent = -1;
         long truncEnd = -1;

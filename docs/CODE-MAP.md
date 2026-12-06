@@ -18,6 +18,7 @@ Invoke-Benchmark-Sweep.ps1 基准矩阵：pools × frame-threads（× AMF 档位
 Search-Logs.ps1           日志查询：读 JSONL 事件与 CSV，按状态/事件名/文件过滤
 Repair-ResumeManifest.ps1 旧清单补写：给 V3.14 及更早清单补 sourceSha256 / lastWriteUtcTicks（支持 -WhatIf，改写前留备份）
 Add-VideoThumbnail.ps1    存量补封面（V3.23.1，V3.24.0 事务化）：-c copy 重封装现有 MP4，追加 attached_pic 封面流（默认 640 长边 / 10% 取帧），目标互斥 + 唯一临时名 + 发布后失败回滚，回写 sidecar 的封面契约字段以免续跑判 stale（支持 -WhatIf / -Overwrite）
+Publish-Queue.ps1         队列前端发布（V3.29.6）：文档契约当门禁 → dotnet publish 到 .tmp-publish\ → 组装 exe/依赖/modes.json/fbe-queue.cmd/publish-info.txt → 用发布产物跑 selftest（必须 135/135）→ 拷到 -Destination 并写 fbe-repo.txt；-SelfContained / -Zip / -SkipTests / -Force
 profiles.json             参数参考（CRF/AQ/psy 的说明性副本，运行时以脚本内 $script:Profiles 为准；与两处脚本定义的一致性由 Test-Profile-Consistency.ps1 检查）
 Test-*.ps1                视频/图片/契约/稳定性/清单迁移等集成与回归测试，见 §7 与 §10.5
 docs/                     方案、代码地图与审查记录（PROJECT-PLAN / CODE-MAP / REVIEW-HISTORY / PRD-* / DESIGN-UX / GUIDED-FLOW / MIXED-BATCH-FLOW）

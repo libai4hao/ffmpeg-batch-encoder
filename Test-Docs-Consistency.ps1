@@ -288,8 +288,77 @@ if (-not $queueFilesPresent) {
 }
 
 # ----------------------------------------------
-# 10. 视频扩展名：队列白名单 ↔ 引擎白名单（V3.26.1）
+# 9. 三入口快速使用（QUICKSTART）与发布流程：文档 ↔ SelfTest / README / Publish-Queue
 # ----------------------------------------------
+# 这一页是最容易被抄错的地方：它不在任何契约里的时候，自检计数停在三轮之前、动漫定稿两个
+# 版本之后还写着"临时"，而所有静态检查照样全绿。三入口（脚本直调 / CLI / TUI）是用户唯一
+# 会照着敲的东西，所以把它的数字与措辞也钉在单一事实源上。
+$quickstartPath = Join-Path $repo "docs\QUICKSTART.md"
+$quickstart = if (Test-Path -LiteralPath $quickstartPath -PathType Leaf) { Get-Content -LiteralPath $quickstartPath -Raw } else { "" }
+$publishPath = Join-Path $repo "Publish-Queue.ps1"
+
+$selfTestSource = if (Test-Path -LiteralPath $selfTestPath -PathType Leaf) { Get-Content -LiteralPath $selfTestPath -Raw } else { "" }
+$coreSourceMatch = [regex]::Match($selfTestSource, 'public\s+const\s+int\s+CoreCheckCount\s*=\s*(\d+)')
+$engineSourceMatch = [regex]::Match($selfTestSource, 'public\s+const\s+int\s+EngineCheckCount\s*=\s*(\d+)')
+
+# 9.1 QUICKSTART 里的两个 selftest 计数必须等于代码声明（135 / 157 这种数字不再靠人记）。
+$quickCore = -1
+$quickEngine = -1
+$quickProblems = @()
+if (-not (Test-Path -LiteralPath $quickstartPath -PathType Leaf)) {
+    $quickProblems += "缺少 docs\QUICKSTART.md"
+} else {
+    foreach ($line in @($quickstart -split "`r?`n" | Where-Object { $_ -match 'selftest' })) {
+        $m = [regex]::Match($line, '(\d+)\s*项')
+        if (-not $m.Success) { continue }
+        $n = [int]$m.Groups[1].Value
+        if ($line -match '--engines') {
+            if ($quickEngine -ge 0) { $quickProblems += "selftest --engines 写了不止一个数字" } else { $quickEngine = $n }
+        } elseif ($quickCore -lt 0) {
+            $quickCore = $n
+        }
+    }
+    if ($quickCore -lt 0) { $quickProblems += "没找到核心自检的'N 项核心'" }
+    if ($quickEngine -lt 0) { $quickProblems += "没找到 --engines 的'N 项'" }
+    if ($coreSourceMatch.Success -and $quickCore -ge 0 -and $quickCore -ne [int]$coreSourceMatch.Groups[1].Value) {
+        $quickProblems += "核心写 $quickCore 项，SelfTest 声明 $($coreSourceMatch.Groups[1].Value)"
+    }
+    if ($engineSourceMatch.Success -and $quickEngine -ge 0 -and $quickEngine -ne [int]$engineSourceMatch.Groups[1].Value) {
+        $quickProblems += "--engines 写 $quickEngine 项，SelfTest 声明 $($engineSourceMatch.Groups[1].Value)"
+    }
+}
+Assert-That ($quickProblems.Count -eq 0) "快速使用 / 自检项数与 SelfTest 声明一致" (
+    "core=$quickCore engines=$quickEngine；" + ($quickProblems -join "；"))
+
+# 9.2 动漫预设定性：README 已定稿时，QUICKSTART 的模式表不许还写"临时"。
+$animeSettled = $readme -match '动漫参数已定稿'
+$animeRow = [regex]::Match($quickstart, '(?m)^\|\s*`video-anime`[^\r\n]*$')
+$animeProblems = @()
+if ($animeSettled -and $animeRow.Success -and $animeRow.Value -match '临时') {
+    $animeProblems += "README 写定稿，QUICKSTART 的模式表仍写'临时'"
+}
+if ($animeSettled -and -not $animeRow.Success) { $animeProblems += "QUICKSTART 模式表找不到 video-anime 行" }
+Assert-That ($animeProblems.Count -eq 0) "快速使用 / 动漫定性与 README 一致" ("已定稿=$animeSettled；" + ($animeProblems -join "；"))
+
+# 9.3 文档一致性自身的项数：README 与 QUICKSTART 两处必须同值（单一事实源在 9.5 对账）。
+$readmeDocCount = [regex]::Match($readme, 'Test-Docs-Consistency\.ps1[^\r\n]*?(\d+)\s*项断言')
+$quickDocCount = [regex]::Match($quickstart, 'Test-Docs-Consistency\.ps1[^\r\n]*?(\d+)\s*项')
+$countProblems = @()
+if (-not $readmeDocCount.Success) { $countProblems += "README 没写 Test-Docs-Consistency 的项数" }
+if (-not $quickDocCount.Success) { $countProblems += "QUICKSTART 没写 Test-Docs-Consistency 的项数" }
+if ($readmeDocCount.Success -and $quickDocCount.Success -and
+    [int]$readmeDocCount.Groups[1].Value -ne [int]$quickDocCount.Groups[1].Value) {
+    $countProblems += "README=$($readmeDocCount.Groups[1].Value)，QUICKSTART=$($quickDocCount.Groups[1].Value)"
+}
+Assert-That ($countProblems.Count -eq 0) "快速使用 / 文档一致性项数与 README 一致" ($countProblems -join "；")
+
+# 9.4 发布入口：脚本在磁盘上，且 README 有一句话指向它（否则用户只能照手工步骤抄）。
+$publishProblems = @()
+if (-not (Test-Path -LiteralPath $publishPath -PathType Leaf)) { $publishProblems += "缺 Publish-Queue.ps1" }
+if ($readme -notmatch [regex]::Escape('Publish-Queue.ps1')) { $publishProblems += "README 没提 Publish-Queue.ps1" }
+Assert-That ($publishProblems.Count -eq 0) "发布 / Publish-Queue.ps1 存在且被 README 收录" ($publishProblems -join "；")
+
+
 $mediaKindsPath = Join-Path $repo "queue\src\Fbe.Queue.Core\MediaKinds.cs"
 if (Test-Path -LiteralPath $mediaKindsPath -PathType Leaf) {
     $mediaKindsText = Get-Content -LiteralPath $mediaKindsPath -Raw
@@ -313,6 +382,13 @@ if (Test-Path -LiteralPath $mediaKindsPath -PathType Leaf) {
 } else {
     Assert-That $false "视频扩展名 / MediaKinds 存在" "缺 queue/src/Fbe.Queue.Core/MediaKinds.cs"
 }
+
+# 9.5 自计数：README 写的"N 项断言"必须等于本脚本实际断言数（含这一条自己）。
+# 没有它，9.1-9.4 只保证"几处互相一致"，而它们可以一起落后于实际断言数。
+$declaredTotal = if ($readmeDocCount.Success) { [int]$readmeDocCount.Groups[1].Value } else { -1 }
+$actualTotal = $passed + $failures.Count + 1
+Assert-That ($declaredTotal -eq $actualTotal) "契约自计数 / README 写的就是实际断言数" (
+    "README 写 $declaredTotal，实际 $actualTotal（加/删断言要同步改 README 与 QUICKSTART 的项数）")
 
 $total = $passed + $failures.Count
 if ($failures.Count -gt 0) {

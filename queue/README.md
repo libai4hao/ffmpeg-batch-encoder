@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.5（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.6（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -33,6 +33,9 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
 引擎仓库根目录自动向上查找，也可用 `--repo <目录>` 指定；两种方式都要求该目录同时存在 `Compress-Video.ps1` 与 `lib\Fbe.Common.ps1`（三个引擎启动时点源公共库），只有引擎脚本的目录会被直接拒绝。
 
+**发布（不是开发）用根目录的 `Publish-Queue.ps1`**：`.\Publish-Queue.ps1 -Destination <安装目录>`（升级已有安装时加 `-Force`）。
+它跑文档契约、`dotnet publish`、组装 `modes.json` / `fbe-queue.cmd` / `publish-info.txt`、用发布出来的 exe 跑一遍 `selftest`（135 项），最后写 `fbe-repo.txt` 指回仓库；装到仓库外是推荐装法（仓库内运行可能被写入策略拦掉媒体目录）。`-SelfContained` 打自带运行时，`-Zip` 另出压缩包（不含本机指针）。
+
 | 选项 | 含义 | 默认 |
 |---|---|---|
 | `--state-dir` | 队列状态目录（`queue-v1.json`、`queue-events.jsonl`、`jobs/`） | `%LOCALAPPDATA%\FFmpegBatchEncoder\queue` |
@@ -43,8 +46,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--out` / `--output` | 输出根目录（external：产物 = 输出根 + 源相对路径） | 空 |
 | `--here` / `--same-dir` | 输出方式改 `source`：产物写在源文件旁（同目录、换文件名，不覆盖源），不需要输出根 | external |
 | `--chunk-size` | 视频/音频一次派发最多合并 N 个文件（1~500） | 1（每文件一个进程） |
-| `--audio-fallback off|reencode   P-001：复制音频流不可解时是否重编码音频再发布（默认 off，行为与以前一致）
-              --force-unstable` | 稳定判定没过（仍在写入）的文件也收进队列，记进 `UnstableAccepted` 并单独提示 | 关 |
+| `--audio-fallback` | P-001：`off` / `reencode`，复制音频流不可解时是否重编码音频再发布（默认与以前一致） | `off` |
+| `--force-unstable` | 稳定判定没过（仍在写入）的文件也收进队列，记进 `UnstableAccepted` 并单独提示 | 关 |
 | `--overwrite` | 已有同名产物时带 `-Overwrite` 重压（引擎 ReplaceFile，失败有备份回滚）；不给则交给引擎三态保护 | 跳过 |
 | `--order` | 组间派发顺序：`video-first`（视频 → 音频 → 图片）或 `as-added` | `video-first` |
 

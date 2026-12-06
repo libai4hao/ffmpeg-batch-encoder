@@ -1,0 +1,229 @@
+﻿#Requires -Version 7.0
+<#
+.SYNOPSIS
+    打包并发布 fbe-queue 前端：文档契约 → dotnet publish → 组装安装目录 → 冒烟自检 → 可选 zip。
+
+.DESCRIPTION
+    这个脚本是队列前端唯一的"发布"入口，把散在文档里的手工步骤固定成一条命令：
+
+      1. 校验仓库（三个引擎 + 公共库 + csproj + VERSION.txt）；
+      2. 跑 Test-Docs-Consistency.ps1（默认，-SkipTests 可跳过）；
+      3. dotnet publish 到仓库内的临时目录 .tmp-publish/；
+      4. 组装发布目录：exe + 依赖 + modes.json + fbe-queue.cmd + publish-info.txt；
+      5. 用发布出来的 exe 跑一遍核心自检（135 项），确认这份产物真的能跑；
+      6. 拷到 -Destination，并写 fbe-repo.txt 指回引擎仓库（-Zip 时另出一个压缩包）。
+
+    为什么不直接把 exe 拷进仓库：引擎脚本同目录时自动找到仓库根，但有些执行环境会给
+    "跑在仓库目录里的程序"套写入限制，媒体目录全被拒；装到仓库外 + fbe-repo.txt 是文档
+    里的推荐装法，这个脚本默认就按那个形状产出。
+
+    fbe-repo.txt 是本机专属的指针，只在本地安装目录里生成，不进仓库也不进 zip：
+    压缩包给别人用时用 FBE_REPO 或 --repo 指回仓库。
+
+.PARAMETER Destination
+    安装目录。默认是仓库同级的 fbe-queue-dist/。已存在且非空时必须加 -Force。
+
+.PARAMETER Runtime
+    目标 RID，默认 win-x64。
+
+.PARAMETER SelfContained
+    把 .NET 运行时一起打进去（体积大、目标机不用装运行时）。默认框架依赖，需要 .NET 10 运行时。
+
+.PARAMETER SkipTests
+    跳过文档契约与核心自检。只建议在排错时用：发布产物没跑过自检，就不算验证过。
+
+.PARAMETER Zip
+    额外产出 <安装目录名>-<版本>-<RID>.zip（不含 fbe-repo.txt）。
+
+.PARAMETER Force
+    覆盖已有安装：同名文件替换，不删除不认识的文件（例如队列状态目录 .fbe-queue/）。
+
+.PARAMETER RepoRoot
+    引擎仓库根目录，写进 fbe-repo.txt 并传给冒烟自检。默认脚本所在目录。
+
+.EXAMPLE
+    .\Publish-Queue.ps1 -Destination 'D:\Tools\fbe'
+
+.EXAMPLE
+    .\Publish-Queue.ps1 -Destination 'D:\Tools\fbe' -Force -Zip
+#>
+[CmdletBinding()]
+param(
+    [string]$Destination,
+    [ValidateSet('win-x64', 'win-arm64')]
+    [string]$Runtime = 'win-x64',
+    [switch]$SelfContained,
+    [switch]$SkipTests,
+    [switch]$Zip,
+    [switch]$Force,
+    [string]$RepoRoot
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$repo = if ($RepoRoot) { [System.IO.Path]::GetFullPath($RepoRoot) } else { $PSScriptRoot }
+if (-not $Destination) { $Destination = Join-Path (Split-Path -Parent $repo) 'fbe-queue-dist' }
+$Destination = [System.IO.Path]::GetFullPath($Destination)
+
+function Write-Step([string]$Text) { Write-Host "==> $Text" -ForegroundColor Cyan }
+function Assert-Path([string]$Path, [string]$What) {
+    if (-not (Test-Path -LiteralPath $Path)) { throw "缺少 $What：$Path" }
+}
+
+# ----------------------------------------------
+# 1. 仓库与工具链
+# ----------------------------------------------
+Write-Step "校验仓库：$repo"
+Assert-Path (Join-Path $repo 'Compress-Video.ps1') '视频引擎'
+Assert-Path (Join-Path $repo 'lib\Fbe.Common.ps1') '公共库'
+Assert-Path (Join-Path $repo 'queue\src\Fbe.Tui\Fbe.Tui.csproj') '队列工程'
+Assert-Path (Join-Path $repo 'queue\modes.json') '模式数据'
+Assert-Path (Join-Path $repo 'VERSION.txt') 'VERSION.txt'
+
+$versionText = Get-Content -LiteralPath (Join-Path $repo 'VERSION.txt') -Raw
+$versionMatch = [regex]::Match($versionText, '(?m)^Package version:\s*([0-9]+\.[0-9]+\.[0-9]+)')
+if (-not $versionMatch.Success) { throw 'VERSION.txt 里找不到 Package version' }
+$version = $versionMatch.Groups[1].Value
+
+$dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
+if (-not $dotnet) { throw '找不到 dotnet，需要 .NET SDK 10' }
+$sdkVersion = (& dotnet --version).Trim()
+if (-not $sdkVersion.StartsWith('10.')) { throw "需要 .NET SDK 10，当前 $sdkVersion" }
+
+$commit = 'unknown'
+if (Test-Path -LiteralPath (Join-Path $repo '.git')) {
+    try { $commit = (& git -C $repo rev-parse --short HEAD 2>$null).Trim() } catch { $commit = 'unknown' }
+}
+
+Write-Host ("    VERSION {0} · 提交 {1} · SDK {2} · RID {3} · {4}" -f $version, $commit, $sdkVersion, $Runtime,
+    $(if ($SelfContained) { 'self-contained' } else { '框架依赖' }))
+
+# ----------------------------------------------
+# 2. 目标目录
+# ----------------------------------------------
+$destinationInsideRepo = $Destination.StartsWith($repo + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)
+if ($destinationInsideRepo) {
+    Write-Warning "安装目录在仓库内（$Destination）：bin/ 之外的构建产物可能被 git 看到，建议装到仓库外。"
+}
+if (Test-Path -LiteralPath $Destination) {
+    $existing = @(Get-ChildItem -LiteralPath $Destination -Force)
+    if ($existing.Count -gt 0 -and -not $Force) {
+        throw "目标目录非空：$Destination`n确认要覆盖就在同一条命令里加 -Force（同名文件替换，不删除不认识的文件，例如 .fbe-queue 状态目录）。"
+    }
+    if ($Force) {
+        Write-Step "覆盖已有安装：$Destination（同名项替换，其它文件保留）"
+    }
+} else {
+    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+}
+
+# ----------------------------------------------
+# 3. 文档契约（发布门禁）
+# ----------------------------------------------
+if (-not $SkipTests) {
+    Write-Step '文档契约：Test-Docs-Consistency.ps1'
+    & pwsh -NoProfile -File (Join-Path $repo 'Test-Docs-Consistency.ps1')
+    if ($LASTEXITCODE -ne 0) { throw "文档一致性检验未通过（exit $LASTEXITCODE），先修文档再发布" }
+} else {
+    Write-Warning '已跳过文档契约（-SkipTests）'
+}
+
+# ----------------------------------------------
+# 4. dotnet publish 到临时目录
+# ----------------------------------------------
+$staging = Join-Path $repo '.tmp-publish'
+if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+New-Item -ItemType Directory -Path $staging -Force | Out-Null
+
+Write-Step "dotnet publish → $staging"
+$publishArgs = @(
+    'publish', (Join-Path $repo 'queue\src\Fbe.Tui\Fbe.Tui.csproj'),
+    '-c', 'Release',
+    '-r', $Runtime,
+    '-o', $staging,
+    '--nologo'
+)
+if ($SelfContained) { $publishArgs += '--self-contained' } else { $publishArgs += '--no-self-contained' }
+& dotnet @publishArgs
+if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败（exit $LASTEXITCODE）" }
+
+$exeName = 'fbe-queue.exe'
+Assert-Path (Join-Path $staging $exeName) '发布出来的 fbe-queue.exe'
+if (-not (Test-Path -LiteralPath (Join-Path $staging 'modes.json'))) {
+    Copy-Item -LiteralPath (Join-Path $repo 'queue\modes.json') -Destination $staging
+}
+
+# ----------------------------------------------
+# 5. 组装：启动器 + 发布信息
+# ----------------------------------------------
+# 启动器保持纯 ASCII：cmd 的注释行按控制台代码页解码，写中文在 GBK 控制台里会变乱码。
+$launcher = @'
+@echo off
+rem fbe-queue launcher: runs the exe next to this file, passes all arguments, keeps the exit code.
+setlocal
+"%~dp0fbe-queue.exe" %*
+exit /b %ERRORLEVEL%
+'@
+Set-Content -LiteralPath (Join-Path $staging 'fbe-queue.cmd') -Value $launcher -Encoding ascii
+
+$info = @(
+    "package: fbe-queue"
+    "version: $version"
+    "runtime: $Runtime"
+    "self-contained: $($SelfContained.IsPresent.ToString().ToLowerInvariant())"
+    "built-utc: $([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))"
+    "engine-repo: $repo"
+    "git-commit: $commit"
+) -join "`n"
+Set-Content -LiteralPath (Join-Path $staging 'publish-info.txt') -Value $info -Encoding utf8NoBOM
+
+# 冒烟自检用 --repo 显式指回仓库；fbe-repo.txt 只在最终安装目录里写一份，
+# 这样 -Zip 出来的压缩包里不会带上本机路径（换机器用 FBE_REPO / --repo）。
+
+# ----------------------------------------------
+# 6. 冒烟自检（跑的是将要发布的那份 exe）
+# ----------------------------------------------
+if (-not $SkipTests) {
+    Write-Step '冒烟自检：发布产物 selftest（核心 135 项）'
+    $stagingExe = Join-Path $staging $exeName
+    $log = & $stagingExe selftest --repo $repo 2>&1
+    $exit = $LASTEXITCODE
+    $tail = @($log | Select-Object -Last 4)
+    $tail | ForEach-Object { Write-Host "    $_" }
+    if ($exit -ne 0) { throw "发布产物自检失败（exit $exit）" }
+    if (-not ($log -match 'PASS 135 / FAIL 0')) { throw '发布产物自检没有报出 PASS 135 / FAIL 0' }
+} else {
+    Write-Warning '已跳过冒烟自检（-SkipTests）'
+}
+
+# ----------------------------------------------
+# 7. 可选压缩包（不含本机指针）
+# ----------------------------------------------
+if ($Zip) {
+    $zipPath = Join-Path (Split-Path -Parent $Destination) ("fbe-queue-{0}-{1}.zip" -f $version, $Runtime)
+    if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+    Write-Step "压缩包 → $zipPath"
+    Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $zipPath -CompressionLevel Optimal
+}
+
+# ----------------------------------------------
+# 8. 落地
+# ----------------------------------------------
+Write-Step "安装到 $Destination"
+Copy-Item -Path (Join-Path $staging '*') -Destination $Destination -Recurse -Force
+# 指针按最终安装目录重写一次（临时目录里那份只是为了冒烟自检）
+Set-Content -LiteralPath (Join-Path $Destination 'fbe-repo.txt') -Value $repo -Encoding utf8NoBOM
+
+Remove-Item -LiteralPath $staging -Recurse -Force
+
+Write-Host ''
+Write-Host ("发布完成：fbe-queue {0}（{1}，{2}）" -f $version, $Runtime, $(if ($SelfContained) { 'self-contained' } else { '框架依赖' })) -ForegroundColor Green
+Write-Host ("  安装目录：{0}" -f $Destination)
+Write-Host ("  可执行：  {0}" -f (Join-Path $Destination $exeName))
+Write-Host ("  引擎仓库：{0}（写在 fbe-repo.txt）" -f $repo)
+Write-Host ''
+Write-Host '下一步：'
+Write-Host ("  1) 验证：& '{0}' selftest" -f (Join-Path $Destination $exeName))
+Write-Host ('  2) 想直接敲 fbe-queue：把安装目录加进 PATH（或用目录里的 fbe-queue.cmd）')
+Write-Host ('  3) 目标机没有 .NET 10 运行时：加 -SelfContained 重新打包')
