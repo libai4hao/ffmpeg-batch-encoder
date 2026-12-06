@@ -1572,14 +1572,55 @@ function Get-HdrSideData([string]$Path) {
 }
 
 
+function Initialize-HashProvider {
+    # 源哈希必须在后台线程上跑（编码前开始、与 ffmpeg 重叠），而 PowerShell 的脚本块不能在没有
+    # runspace 的线程池线程上执行，所以哈希实现放在这里编译一次，同步与异步共用同一份代码。
+    if ("FbeNative.Hash" -as [type]) { return $true }
+    try {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Security.Cryptography;
+using System.Threading.Tasks;
+
+namespace FbeNative {
+    public static class Hash {
+        // Streamed in 4 MB blocks: a multi-GB source must not be pulled into memory whole.
+        public static string Sha256File(string path) {
+            using (var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+            using (var stream = File.OpenRead(path)) {
+                var buffer = new byte[4 * 1024 * 1024];
+                int read;
+                while ((read = stream.Read(buffer, 0, buffer.Length)) > 0) {
+                    sha.AppendData(buffer, 0, read);
+                }
+                return BitConverter.ToString(sha.GetHashAndReset()).Replace("-", "");
+            }
+        }
+
+        public static Task<string> Sha256FileAsync(string path) {
+            return Task.Run(() => Sha256File(path));
+        }
+    }
+}
+'@
+        return $true
+    } catch {
+        Write-SwallowedException "hash-provider" $_.Exception.Message
+        return $false
+    }
+}
+
+
 function Get-FileSha256([string]$Path) {
-    # Streamed in 4 MB blocks: a multi-GB source must not be pulled into memory whole.
+    # 后台哈希不可用（Add-Type 被禁、没有编译器）时退回纯 PowerShell 实现：同步路径必须一直可用，
+    # 否则 Start-SourceHashAsync 返回 $null 之后，Complete-SourceHashAsync 的"退回同步"会把整个文件判失败。
+    if (Initialize-HashProvider) { return [FbeNative.Hash]::Sha256File($Path) }
     $sha = [Security.Cryptography.SHA256]::Create()
     $stream = $null
     try {
         $stream = [IO.File]::OpenRead($Path)
         $buffer = New-Object byte[] (4MB)
-        $read = 0
         while ($true) {
             $read = $stream.Read($buffer, 0, $buffer.Length)
             if ($read -le 0) { break }
@@ -1591,6 +1632,20 @@ function Get-FileSha256([string]$Path) {
         if ($stream) { $stream.Dispose() }
         $sha.Dispose()
     }
+}
+
+
+function Start-SourceHashAsync([string]$Path) {
+    # 返回 $null 表示后台哈希不可用，调用方在 join 处退回同步计算，语义不变。
+    if (-not (Initialize-HashProvider)) { return $null }
+    try { return [FbeNative.Hash]::Sha256FileAsync($Path) }
+    catch { Write-SwallowedException "start-source-hash" $_.Exception.Message; return $null }
+}
+
+
+function Complete-SourceHashAsync($Task, [string]$Path) {
+    if ($null -eq $Task) { return (Get-FileSha256 $Path) }
+    return $Task.GetAwaiter().GetResult()
 }
 
 $script:SourceFingerprintCache = @{}
@@ -3010,6 +3065,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
     $resolutionClass = ""; $outputResolutionClass = ""; $validationLevel = ""; $outputWidth = 0; $outputHeight = 0
     $probeTimedOut = $false
     $catchRan = $false
+    $sourceSha256 = ""
+    $sourceShaTask = $null
     $bitDepth = 0; $chromaSubsampling = ""; $outputPixelFormat = ""; $outputProfile = ""
     $transfer = ""; $primaries = ""; $colorSpace = ""; $codecTag = ""; $rawBits = 0
     $transferTagDropped = $false
@@ -3093,10 +3150,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $requestedRateControl = if ($Encoder -eq "auto") { "AUTO(per-file AMF/CRF)" } elseif ($Encoder -eq "amf-hevc") { if ($AmfRateControl -eq "qvbr") { "QVBR" } else { "CQP" } } else { "CRF" }
         Write-Log "开始：$($File.FullName) | Profile=$Profile | 请求编码器=$Encoder | 速率控制策略=$requestedRateControl | 文件 $Index/$Total" "INFO" "file-start" @{ source=$File.FullName; output=$dest; index=$Index; total=$Total; sourceBytes=$File.Length; requestedEncoder=$Encoder; requestedRateControl=$requestedRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis }
         # Bind the manifest to the bytes we are about to encode, not to whatever is on disk when the
-        # encode finishes. Hashing here (after the skip decisions, before ffmpeg) also gives
-        # Publish-Output a value to re-check, which is the only way to catch a same-size, same-mtime
-        # rewrite happening mid-encode.
-        $sourceSha256 = if (-not $Plan -and $ResumeFingerprint -eq "hash") { Get-FileSha256 $File.FullName } else { "" }
+        # encode finishes. The hash itself starts just before ffmpeg and is joined before publishing,
+        # so Publish-Output still gets a value to re-check (the only way to catch a same-size,
+        # same-mtime rewrite happening mid-encode).
         $probe = Get-Probe $File.FullName
         $probeStreams = @(Get-ObjectField $probe "streams" @())
         $v = Get-PrimaryVideoStream $probeStreams
@@ -3571,6 +3627,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         if (Test-QueueCancelled) { $script:QueueCancelRequested = $true; Write-Log "队列请求取消，本文件不开始编码：$($File.Name)" "WARN" "queue-cancelled" @{ source=$File.FullName; index=$Index; total=$Total } -Key -Tone warn; return }
         $script:QueueEncoder = $actualEncoder
         $script:QueueSourceBytes = [long]$sourceBytes
+        # 源哈希与编码重叠：全量 SHA-256 要把源整个读一遍（4 GB 约 3 秒，机械盘上的大归档要
+        # 几分钟），串行等它等于让 GPU 在这段时间里空转。任务在 ffmpeg 启动前开跑，发布前 join。
+        if (-not $Plan -and $ResumeFingerprint -eq "hash") { $sourceShaTask = Start-SourceHashAsync $File.FullName }
         $encodeResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -Index $Index -Total $Total -DisplayName $File.Name -SourcePath $File.FullName -StderrLog $fileLogPath
         $encodeSeconds = [math]::Round($encodeResult.ElapsedSeconds, 2)
         if (Test-QueueCancelled) {
@@ -3664,6 +3723,11 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             try { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } } catch { Write-SwallowedException "delete-cancelled-temp" $_.Exception.Message }
             Write-Log "队列请求取消，丢弃本文件已验证但未发布的编码产物：$($File.Name)" "WARN" "queue-cancelled" @{ source=$File.FullName; index=$Index; total=$Total; phase="pre-publish" } -Key -Tone warn
             return
+        }
+        if ($null -ne $sourceShaTask) {
+            # 编码前开始的后台哈希在这里收口：清单与发布前的复核都要这个值。
+            $sourceSha256 = Complete-SourceHashAsync $sourceShaTask $File.FullName
+            $sourceShaTask = $null
         }
         # publish and completed share the file-boundary percentage: the reader's last encode tick is
         # already (Index-1)+99.9%, so any value below Index would make the queue's progress bar go backwards.
@@ -3800,6 +3864,16 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         }
     }
     finally {
+        # 后台源哈希必须在所有退出路径上收口：提前 return（取消）或 throw 都会跳过发布前的 join，
+        # 任务还握着源文件的读句柄、异常也没人观察。等不到就记一条告警——硬等会把一次取消拖成几分钟。
+        if ($null -ne $sourceShaTask) {
+            try {
+                if (-not $sourceShaTask.Wait(5000)) {
+                    Write-Log "源哈希后台任务在本文件结束时仍未完成，已放弃等待：$($File.FullName)" "WARN" "source-hash-abandoned" @{ source=$File.FullName; index=$Index; total=$Total }
+                }
+            } catch { Write-SwallowedException "abandon-source-hash" $_.Exception.Message }
+            $sourceShaTask = $null
+        }
         $timer.Stop()
         $script:CompletedFileElapsedSeconds += $timer.Elapsed.TotalSeconds
         # Ctrl+C stops the pipeline: the catch body never runs, but this finally does. Only a status

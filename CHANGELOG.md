@@ -1,6 +1,6 @@
 # Changelog
 
-## V3.29.5 — 抽公共库 / 落盘与可诊断性（2026-12-06）
+## V3.29.5 — 抽公共库 / 落盘与可诊断性 / 编码前哈希后台化（2026-12-06）
 
 **批次 C：抽公共库。** 八个函数从三个引擎各自的副本收敛到 `lib\Fbe.Common.ps1` 一份，引擎启动时点源它。
 
@@ -18,6 +18,14 @@
 - ffmpeg stderr 流式落盘：`ReadToEndAsync` 把整份日志留在内存、进程退出才写，强杀（F8 连按两次）或掉电会扔掉正在编码那个文件唯一的诊断。改成 `BaseStream.CopyToAsync` 直接写文件（`bufferSize: 1` 关掉 FileStream 自己的缓冲，每一块都已经在 OS 文件里）。日志文件在 `$process.Start()` 之前开，开不起来（目录不可写、磁盘满）就降级丢进 `Stream.Null` 并记 `ffmpeg-stderr-log-unavailable`——stderr 必须有人读，管道写满会把 ffmpeg 卡死。finally 里先等任务再 dispose，顺序反了会把还在路上的那一段连同日志一起丢掉。新增 `Test-Stderr-Streaming.ps1`：桩 ffmpeg 写一行 stderr 标记后永久挂起，从外部强杀整个 pwsh 进程树，断言日志里已经有那行标记。
 - 自检：批次 A2 的 2 项（file-done 落盘、落盘的就是 file-done 的结局）加本批 4 项（落盘异常不外泄、`onFailure` 自己再抛也不外泄、默认节流 10 秒、节流窗口内只改内存不落盘），`CoreCheckCount` 129→135、`EngineCheckCount` 151→157——新增检查时容易只改 `CoreCheckCount`，`--engines` 那次就会红；`queue/README` 与 `docs/CODE-MAP` 的标记与正文数字同步，两处 `SpinWait.SpinUntil` 换成 50ms 轮询。
 - 文档契约：`Test-Docs-Consistency` 的正文数字从只查 `queue/README` 扩到 `CODE-MAP`（只认提到 selftest 的行，别的脚本的"共 N 项"不算；`\s` 改成 `[ \t]`，否则"核心"在行尾、数字在下一行会跨行误报）。
+
+**批次 B：编码前哈希后台化。** 源文件的全量 SHA-256 以前串行卡在 ffmpeg 启动之前（4 GB 约 3 秒，机械盘上的大归档要几分钟），这段时间 GPU 空转。
+
+- 调度：`Start-SourceHashAsync` 在 ffmpeg 启动前开跑，`Complete-SourceHashAsync` 在发布前 join，清单与 `Publish-Output` 的复核拿到的仍是同一个值。哈希实现编译成 `FbeNative.Hash`（`Add-Type`），因为 PowerShell 的脚本块不能在没有 runspace 的线程池线程上执行。
+- 兜底是真的兜底：`Initialize-HashProvider` 失败时 `Start-SourceHashAsync` 返回 `$null`，`Complete-SourceHashAsync` 退回同步计算；`Get-FileSha256` 保留纯 PowerShell 实现（`SHA256.Create()` + `TransformBlock`），否则 provider 初始化失败会让"退回同步"变成死路、把整个文件判失败。两条路径对同一份 5 MB 随机数据实测摘要一致。
+- 所有退出路径收口：`Invoke-One` 的 finally 对 `$sourceShaTask` 做 5 秒有界等待，等不到就记 `source-hash-abandoned`。提前 return（取消）或 throw 以前会跳过发布前的 join，任务握着源文件的读句柄、异常也没人观察；无界等待又会把一次取消拖成几分钟。
+- 已知权衡（写在代码注释里）：哈希现在与 ffmpeg 并发读源，源在编码期间被改写时 `sourceSha256` 描述的可能不是被编码的那份字节；`File.OpenRead` 不带 `FileShare.Delete`。
+- 测试：`Test-Source-Hash-Background.ps1` 的独占探测只认共享冲突（HResult 0x20），并在起引擎之前先确认源文件没人占用——否则"被占用"证明不了是引擎的哈希任务在读它。
 
 ## V3.29.4 — 动漫参数定稿（2026-12-06）
 

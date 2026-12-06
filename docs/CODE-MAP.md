@@ -238,6 +238,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `Test-Filename-Punctuation.ps1` | 中文、空格、`[]`、全角标点路径与输出结构（11 个文件） | 改路径处理 |
 | `Test-Stall-Watchdog.ps1` | 构建永久挂起的 ffmpeg 桩，验证阈值校验、约 3 秒杀进程、`FAILED`/事件、进程清理 | 改 `Invoke-FfmpegWithProgress` |
 | `Test-Stderr-Streaming.ps1` | 构建写完一行 stderr 就挂起的 ffmpeg 桩，从外部强杀整棵 pwsh 进程树后断言 ffmpeg 日志仍含那行 stderr | 改 `Invoke-FfmpegWithProgress` 的 stderr 落盘 |
+| `Test-Source-Hash-Background.ps1` | 样片稀疏扩展到 4 GB + 一启动就挂起的 ffmpeg 桩，断言 ffmpeg 启动后源文件仍被引擎占用（编码前哈希与编码并行） | 改编码前源哈希的调度 |
 | `Test-Verify-Timeout.ps1`（V3.9） | 构建"只把 `-f null` 挂起、其余转发真实 FFmpeg"的桩，验证约 5 秒超时、`FAILED`、`decode-verify-timeout`、输出未发布、无残留 | 改 `Invoke-LoggedNative` / 校验段 |
 | `Test-Benchmark-Profile.ps1` | 基准脚本的旋转/SAR 几何、限高、样片长度、帧数统计、4:2:2 安全拒绝 | 改 `Benchmark-Profile.ps1` |
 | `Test-Probe-Timeout.ps1`（V3.10） | 编译一个永不返回的 `ffprobe` 桩，验证 `-ProbeTimeoutSeconds 3` 时每文件 `FAILED` + `probe-timeout`、无输出、无残留进程 | 改 `Get-Probe` / `Invoke-LoggedNative` |
@@ -264,7 +265,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 
 | `Test-Log-Directory.ps1`（V3.25.15） | 日志落点：三个引擎不传参数时落 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\<video|image|audio>\<runId>`、输出目录不再有 `_logs`、显式 `-LogDirectory` 原样生效、日志目录建不出来时降级 `%TEMP%` 并给出提示，20 项断言 | 改日志落点、`-LogDirectory` 或降级分支 |
 | `Test-Fault-Injection.ps1`（V3.25.15） | 故障注入：输出目录 ACL 拒写（逐文件 FAILED、退出码 1、无产物无 partial、秒级返回）、UNC 断链（快速失败、报错带路径）、目标文件被独占锁定（旧文件 SHA-256 不变、无 `.fbe-bak-*`、无 `.partial`）；ENOSPC 与跨卷回滚全链路显式标注未覆盖，15 项判定 + 2 项 SKIP | 改发布事务、错误路径或日志降级 |
-五条测试自己会造 FFmpeg 桩（`Test-Stall-Watchdog`、`Test-Stderr-Streaming`、`Test-Verify-Timeout`、`Test-Probe-Timeout`、`Test-Benchmark-Stall`），需要 dotnet SDK；缺 SDK 时自动跳过并告警。
+六条测试自己会造 FFmpeg 桩（`Test-Stall-Watchdog`、`Test-Stderr-Streaming`、`Test-Source-Hash-Background`、`Test-Verify-Timeout`、`Test-Probe-Timeout`、`Test-Benchmark-Stall`），需要 dotnet SDK；缺 SDK 时自动跳过并告警。
 
 ## 8. 改代码的触点清单
 
