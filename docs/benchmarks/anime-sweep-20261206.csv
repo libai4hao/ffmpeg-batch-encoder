@@ -1,0 +1,4 @@
+﻿"Combo","Round","Profile","Encoder","RateControl","AmfVbaq","AmfPreAnalysis","X265Pools","X265FrameThreads","DecoderThreads","FilterThreads","EncodeFPS","RealTimeFactor","ProjectedMinutesPerSourceHour","OutputMB","OutputVideoBitrateMbps","CompressionRatio","VMAF","FFmpegLog"
+"pools=4/ft=2","1","live","x265","CRF","False","False","4","2","0","0","36.59","1.464","41","5.99","0.836","0.551","96.423297","<benchmark-output>"
+"pools=4/ft=2","1","movie","x265","CRF","False","False","4","2","0","0","35.21","1.408","42.6","6.5","0.907","0.508","96.676781","<benchmark-output>"
+"pools=4/ft=2","1","mmd","x265","CRF","False","False","4","2","0","0","36.81","1.473","40.7","7.27","1.014","0.455","96.89553","<benchmark-output>"

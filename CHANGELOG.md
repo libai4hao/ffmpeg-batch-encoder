@@ -1,5 +1,16 @@
 # Changelog
 
+## V3.29.1 — 动漫参数扫描记录（2026-12-06）
+
+PRD §11 第 2 项 / FR-4 第二段：`video-anime` 继续沿用 movie 的 profile 与 QP，**代码不改**，只补证据与记录。
+
+- 低负载档（x265 slow、`Pools 4` / `FrameThreads 2`）在 60 秒动漫样本上扫 live / movie / mmd 三档，带 VMAF：
+  live 5.99 MB · VMAF 96.42；movie 6.50 MB · 96.68；mmd 7.27 MB · 96.90。
+- 结论一：这类 0.46 Mbps 的 bilibili 源三档都"压不动"（产物比源大 81%–120%），拦住它的是 `-MinGainPercent`，不是参数。
+- 结论二：movie 是平衡档（比 live 多 9% 体积换 +0.26 VMAF；mmd 再多 12% 只换 +0.22），所以沿用 movie。
+- `temporary: true` 保留：一个样本不足以证明"最优"，摘标记前需在 `EP06`/`EP10` 高码率源上 `-Repeat 2` 复跑。
+- 记录：`docs/2026-12-06-anime-params.md`；原始数据 `docs/benchmarks/anime-sweep-20261206{,-profiles}.csv`（已去本机路径）。
+- 自检 127/127，含引擎 148/148；文档一致性 27/27；机读接口 38/38。
 ## V3.29.0 — 汇总页 · 等待可见 · 宽度降级（2026-12-06）
 
 引导式流程最后四件交互。**没有新增持久状态**：等待、取消中、汇总都是显示派生。
