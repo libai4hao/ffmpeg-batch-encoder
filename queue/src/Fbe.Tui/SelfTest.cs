@@ -153,10 +153,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 122;
+    public const int CoreCheckCount = 123;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 143;
+    public const int EngineCheckCount = 144;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -212,9 +212,28 @@ public static class SelfTest
         using var service = new QueueService(storeA, repoRoot, logs);
 
         var mixed = service.Add(new[] { mixedDir });
-        Add("类型锁 R3", "空队列混合输入整次拒绝",
-            mixed.WholeRejected && mixed.AcceptedCount == 0 && service.CurrentBatch is null,
-            $"拒绝 {mixed.Import.Rejected.Count} 个，批次：{(service.CurrentBatch is null ? "未创建" : "已创建")}");
+        Add("类型锁 R3", "空队列混合输入先要确认，确认前什么都不落盘（FR-13）",
+            mixed.NeedsMixedConfirmation && mixed.AcceptedCount == 0 && service.CurrentBatch is null
+            && service.LockedMediaKind == MediaKind.None && mixed.MixedSummary.Contains("视频", StringComparison.Ordinal),
+            $"待确认={mixed.NeedsMixedConfirmation} 批次={(service.CurrentBatch is null ? "未创建" : "已创建")} 摘要={mixed.MixedSummary}");
+
+        // FR-13 / R3'：用户确认后（allowMixedKinds）才建混合批次——不用先切 mixed 模式再重拖一遍。
+        // 这也钉住"确认前零副作用"：待确认的那次调用没有留下锁、批次或段。
+        var confirmState = Path.Combine(state, "a-confirm");
+        using var confirmService = new QueueService(new QueueStore(confirmState), repoRoot, logs);
+        confirmService.UpdateDefaults(d => OutputSettings.UseExternal(d, Path.Combine(state, "a-confirm-out")));
+        var awaiting = confirmService.Add(new[] { mixedDir });
+        var confirmed = confirmService.Add(new[] { mixedDir }, allowMixedKinds: true);
+        var confirmBatch = confirmService.CurrentBatch;
+        Add("类型锁 R3'", "确认后建成混合批次（视频/图片/音频各就各位）",
+            awaiting.NeedsMixedConfirmation && confirmBatch is not null
+            && confirmed.BatchCreated && confirmed.AcceptedCount == 3
+            && confirmBatch.MediaKind == MediaKind.Mixed
+            && confirmBatch.Segments.Count(s => s.Kind == MediaKind.Video) == 1
+            && confirmBatch.Segments.Count(s => s.Kind == MediaKind.Image) == 1
+            && confirmBatch.Segments.Count(s => s.Kind == MediaKind.Audio) == 1,
+            $"待确认={awaiting.NeedsMixedConfirmation} 建成={confirmed.BatchCreated} 接受={confirmed.AcceptedCount} " +
+            $"锁={confirmService.LockedMediaKind} 段数={confirmBatch?.Segments.Count}");
 
         var first = service.Add(new[] { videoDir });
         Add("类型锁 R1", "首次成功添加决定类型并加锁",

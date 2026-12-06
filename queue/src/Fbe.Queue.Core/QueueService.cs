@@ -224,7 +224,8 @@ public sealed class QueueService : IDisposable
 
     // ---------------- 入队（追加） ----------------
 
-    public AddOutcome Add(IEnumerable<string> inputs, BatchSettings? settings = null, bool forceUnstable = false)
+    public AddOutcome Add(IEnumerable<string> inputs, BatchSettings? settings = null, bool forceUnstable = false,
+        bool allowMixedKinds = false)
     {
         var inputList = inputs.Where(i => !string.IsNullOrWhiteSpace(i)).ToList();
 
@@ -257,7 +258,7 @@ public sealed class QueueService : IDisposable
         AddOutcome outcome;
         lock (_gate)
         {
-            outcome = ApplyAddLocked(scan, settings);
+            outcome = ApplyAddLocked(scan, settings, allowMixedKinds);
             RecomputeLocked();
             _store.Save(_snapshot);
         }
@@ -308,7 +309,7 @@ public sealed class QueueService : IDisposable
         return outcome;
     }
 
-    private AddOutcome ApplyAddLocked(ImportResult scan, BatchSettings? settings)
+    private AddOutcome ApplyAddLocked(ImportResult scan, BatchSettings? settings, bool allowMixedKinds = false)
     {
         // 扫描期间队列可能变化：再做一次去重
         var knownNow = KnownPathsLocked();
@@ -362,13 +363,19 @@ public sealed class QueueService : IDisposable
             // 混合模式（V3.26.0）：显式选了 mixed 才允许一次装多类。
             // 没选模式却混着拖进来时仍按 R3 整次拒绝——那是"用户没想清楚"，不是"用户要混合"。
             var mixedRequested = mode?.Kind == MediaKind.Mixed;
+            // FR-13 / R3'：用户确认过"就建成混合批次"（预检卡上按了 Enter），效果与选了混合模式一致。
+            // 注意只影响"队列为空时建批"这一支：已锁定的单类型批次仍然不接受别的类型。
+            if (allowMixedKinds && kinds.Count > 1) mixedRequested = true;
             // 选了混合模式就建混合批次，哪怕这次只拖进来一类（V3.26.1）：
             // 先加视频、后加图片是最常见的用法，按"首次输入有几类"决定批次类型会让第二次添加被锁拒绝。
             var batchKind = mixedRequested ? MediaKind.Mixed : kinds[0];
 
             if (kinds.Count > 1 && !mixedRequested)
             {
-                // R3：队列为空时混合输入整次拒绝，避免"悄悄只选一类"
+                // R3（V3.28.9 修订）：不再整次拒绝，而是把"要不要建成混合批次"交回给用户——
+                // 预检卡上 Enter 确认后调用方带 allowMixedKinds 再来一次，Esc 就什么都不建。
+                // 这一支不落任何状态：批次、锁、计数都不动，用户可以放心地拒绝。
+                var rejectedKinds = scan.DescribeKinds();
                 foreach (var candidate in scan.Candidates)
                 {
                     scan.Rejected.Add(new ImportReject
@@ -376,19 +383,19 @@ public sealed class QueueService : IDisposable
                         Path = candidate.Path,
                         Kind = candidate.Kind,
                         Reason = RejectReason.MixedKinds,
-                        Message = "混合类型输入整次拒绝"
+                        Message = "混合类型输入：等待确认是否建成混合批次"
                     });
                 }
-                var rejectedKinds = scan.DescribeKinds();
                 scan.Candidates.Clear();
                 scan.KindCounts.Clear();
                 return new AddOutcome
                 {
                     Import = scan,
                     WholeRejected = true,
-                    Message = "一次只能加入一类，请分别添加视频、图片或音频。\n" +
-                              "想把它们放进同一批：按 F6 选「混合 · 视频+图片+音频」模式（命令行 `--mode mixed`）再添加。\n" +
-                              $"本次已拒绝：{rejectedKinds}。"
+                    NeedsMixedConfirmation = true,
+                    MixedSummary = rejectedKinds,
+                    Message = $"这批混了 {rejectedKinds}：还没建成批次，等确认（Enter 建成混合批次 / Esc 不建）。\n" +
+                              "命令行请显式写 --mode mixed（或 `fbe-queue mixed <路径>`）。"
                 };
             }
 

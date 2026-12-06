@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.28.8（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.28.9（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -26,8 +26,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 122 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 143 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 123 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 144 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -54,7 +54,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 `--mode` / `--out` / `--here` / `--chunk-size` 都写进**默认设置**，只对之后新建的批次生效；已入队的批次设置在建批时冻结。
 `--mode` 单独给出（同一条命令里没带 `--out` / `--here`）时会把输出方式清成"未选"，要求重新确认落点（V3.25.16，和 TUI 的 F6 同一口径）；`fbe-queue add` 沿用上次设置则不受影响。
 **混合模式（V3.26.0）**：`--mode mixed`（别名 `mix` / `混合`）允许一个批次同时装视频、图片、音频；
-没选它时，空队列拖进混合目录仍按 R3 整次拒绝。选它之后追加任意类型都收，状态行显示「混合（视频 2 / 图片 5 / 音频 1）」，
+没选它时，空队列拖进混合目录不再整次拒绝：先弹一张确认卡（`Enter` 建成 / `Esc` 不建，V3.28.9 的 R3'），确认后建的仍是普通混合批次。选它之后追加任意类型都收，状态行显示「混合（视频 2 / 图片 5 / 音频 1）」，
 派发时按段的类型各走各的引擎（`-ChunkSize` 只在同类型内合并）。规则、数据模型与已知限制见
 `docs/PRD-V3.26.0-MIXED-BATCH.md`，流程图见 `docs/MIXED-BATCH-FLOW.md`。
 **跨卷分块（V3.26.1）**：分块按「类型 + 卷根」分组，`D:` 与 `E:`、`\\nas\share1` 与 `\\nas\share2` 不会合进同一组；
@@ -158,7 +158,7 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
   选完输出方式后直接回到添加状态，不用再按一次 `Enter`。
 - **R1 锁**（V3.26.0 起分两种）：单类型批次首次成功添加决定类型并加锁，锁未释放前其它类型在入口直接拒绝、不入队、不建批次；
 - **R2 同类型追加**：追加为批次尾部的新 Pending Segment；当前 Segment 的 FFmpeg 不重启、不注入。
-- **R3 混合输入**：队列为空且没选混合模式时，混合类型整次拒绝并列出各类数量，同时提示"按 F6 选「混合 …」/ `--mode mixed`"；
+- **R3 混合输入**（V3.28.9 起为 R3'）：队列为空且没选混合模式时，混合类型先返回"待确认"、什么都不落盘（不建批次、不上锁）；确认卡 `Enter` 才带 `allowMixedKinds` 重建，`Esc` 相当于没发生过。命令行没有确认卡，仍按老路提示 `--mode mixed`；
 - **R4 不移动源文件**：导入只读 `FileInfo` 元数据，不 Copy/Move/Rename/Delete，不建硬链接或符号链接；
   队列状态只写状态目录；引擎只读源文件。
 - **R5 一个活动批次**：单 Worker，一次一个 Segment；批次全部终态后释放类型锁，可切换类型。
@@ -261,9 +261,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=122 engines=143 -->
+<!-- queue-selftest: core=123 engines=144 -->
 
-`fbe-queue selftest`（122 项核心）与 `fbe-queue selftest --engines`（共 143 项）覆盖：
+`fbe-queue selftest`（123 项核心）与 `fbe-queue selftest --engines`（共 144 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

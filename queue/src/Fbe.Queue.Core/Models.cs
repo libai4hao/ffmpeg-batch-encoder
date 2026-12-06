@@ -577,5 +577,15 @@ public sealed class AddOutcome
     public bool Appended { get; init; }
     public bool WholeRejected { get; init; }
     public int AcceptedCount { get; init; }
+
+    /// <summary>
+    /// 混合类型输入、而当前模式不是「混合」：什么都没落盘，等用户确认要不要建成混合批次（FR-13 / R3'）。
+    /// 调用方确认后带 <c>allowMixedKinds: true</c> 再调一次 <see cref="QueueService.Add"/>。
+    /// 以前这种情况是整次拒绝，用户只能去 F6 换成混合模式、再把文件重拖一遍。
+    /// </summary>
+    public bool NeedsMixedConfirmation { get; init; }
+
+    /// <summary>待确认时的类型计数（"视频 2、图片 5、音频 1"），给确认卡用；其它情况为空。</summary>
+    public string MixedSummary { get; init; } = "";
     public string Message { get; init; } = "";
 }

@@ -187,6 +187,8 @@ public static class QueueTui
             var inputPurpose = "add";
             // 因为"还没选输出方式"被打回的路径：选完输出方式后自动接着入队，不用用户重敲一遍。
             var pendingAddText = "";
+            // 混合输入待确认（FR-13 / R3'）：卡上 Enter 才真的建批，Esc 就什么都不建。
+            var pendingMixedPaths = new List<string>();
 
             void ShowInput(string purpose)
             {
@@ -388,6 +390,25 @@ public static class QueueTui
                     return;
                 }
 
+                if (purpose == "mixed-confirm")
+                {
+                    var paths = pendingMixedPaths.ToList();
+                    pendingMixedPaths.Clear();
+                    ClosePicker();
+                    if (paths.Count == 0)
+                    {
+                        PushMessage("混合确认已失效：请重新添加。");
+                        Refresh();
+                        return;
+                    }
+                    // 确认之后重建一次（allowMixedKinds）：这次才真的建混合批次，然后照常进预检卡。
+                    var confirmed = service.Add(paths, allowMixedKinds: true);
+                    PushMessage(confirmed.Message);
+                    if (confirmed.AcceptedCount > 0) StartIfReady();
+                    else Refresh();
+                    return;
+                }
+
                 if (purpose == "mode")
                 {
                     if (index < 0 || index >= Modes.All.Count) { ClosePicker(); return; }
@@ -576,13 +597,19 @@ public static class QueueTui
                 if (key.Equals(Key.Esc))
                 {
                     if (pickerPurpose == "output") outputContext = "";
+                    // 混合确认卡按 Esc = 不建：什么都不落盘，文件留在原处
+                    if (pickerPurpose == "mixed-confirm")
+                    {
+                        pendingMixedPaths.Clear();
+                        PushMessage("没有建混合批次：这些文件没有入队。");
+                    }
                     ClosePicker();
                     return true;
                 }
                 if (key.Equals(Key.Enter) || key.AsRune.Value is '\r' or '\n') { ApplyPicker(); return true; }
                 var digit = key.AsRune.Value;
-                // 预检卡是"读的东西"，不是选项表：数字键不该把它当成"第 N 项"确认掉
-                if (pickerPurpose != "preflight" && digit is >= '1' and <= '9')
+                // 预检卡与混合确认卡都是"读的东西"，不是选项表：数字键不该把它当成"第 N 项"确认掉
+                if (pickerPurpose is not ("preflight" or "mixed-confirm") && digit is >= '1' and <= '9')
                 {
                     var index = digit - '1';
                     if (pickerList.Source is { } source && index < source.Count)
@@ -633,8 +660,23 @@ public static class QueueTui
                 return lines.ToArray();
             }
 
-            void OpenPreflightCard(PreflightReport report, BatchSettings settings)
+            /// <summary>混合确认卡（FR-13 / R3'）：先看清单，再决定建不建。这一支什么都没落盘。</summary>
+            void OpenMixedConfirmCard(AddOutcome outcome)
             {
+                var lines = new[]
+                {
+                    $"这批文件混了不止一类：{outcome.MixedSummary}",
+                    "建成一个混合批次：各走各的引擎，一批跑完；输出位置只有一个根。",
+                    "不建：文件不入队，什么都不会变（可以按类型分别添加）。",
+                    "",
+                    "Enter 建成混合批次 · Esc 不建",
+                    "以后想省这一步：F6 选「混合 · 视频+图片+音频」模式，或命令行 --mode mixed"
+                };
+                OpenPicker("mixed-confirm", "混合输入（Enter 建成 · Esc 不建）", lines, 0);
+                pickerLabel.Text = "混合输入   Enter 建成混合批次 · Esc 不建（文件不入队）";
+            }
+
+            void OpenPreflightCard(PreflightReport report, BatchSettings settings)            {
                 OpenPicker("preflight", "预检结果（Enter 开跑 · Esc 返回）", BuildPreflightLines(report, settings), 0);
                 pickerLabel.Text = $"预检结果   Enter {(report.Ok ? "开跑" : "不开跑（有阻塞）")} · Esc 返回";
             }
@@ -953,10 +995,18 @@ public static class QueueTui
                     OpenOutputPicker();
                     return;
                 }
-                service.Add(paths);
+                // FR-13 / R3'：混合输入不再整次拒绝，先问一句"要建成混合批次吗"。
+                // 确认前什么都不落盘，所以 Esc 相当于没发生过。
+                var outcome = service.Add(paths);
+                if (outcome.NeedsMixedConfirmation)
+                {
+                    pendingMixedPaths.Clear();
+                    pendingMixedPaths.AddRange(paths);
+                    OpenMixedConfirmCard(outcome);
+                    return;
+                }
                 Refresh();
             }
-
             input.KeyDown += (_, key) =>
             {
                 if (key.Equals(Key.Enter) || key.AsRune.Value is '\r' or '\n')
