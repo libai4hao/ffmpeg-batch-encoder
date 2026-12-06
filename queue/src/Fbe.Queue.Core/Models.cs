@@ -66,6 +66,12 @@ public sealed class Segment
     /// 单类型批次也一律填上——老快照没有这个字段，读回来是 None，用 <see cref="Batch.KindOf"/> 兜底。
     /// </summary>
     public MediaKind Kind { get; set; } = MediaKind.None;
+
+    /// <summary>
+    /// 预检给出的编码器结论（V3.28.4）：amf-hevc / x265；null = 没预检过或结论未知。
+    /// 只有它才能让"视频里 GPU 先于 CPU"成立——按扩展名或大小猜顺序等于编数据。
+    /// </summary>
+    public string? PlannedEncoder { get; set; }
     public SegmentState State { get; set; } = SegmentState.Pending;
     public int Attempt { get; set; } = 1;
 

@@ -642,6 +642,16 @@ public sealed class EngineRunner
                 {
                     if (!File.Exists(path)) continue;
                     File.Delete(path);
+                    // Windows 语义：还有别的句柄（刚被杀掉的 ffmpeg、杀软扫描、索引器）时，
+                    // Delete 会返回成功但文件进入"删除挂起"，要等最后一个句柄关闭才真消失。
+                    // 这里短暂等一下再判，删不掉就如实算"未删"，不把没做到的事记成做到。
+                    for (var i = 0; i < 100 && File.Exists(path); i++) System.Threading.Thread.Sleep(20);
+                    if (File.Exists(path))
+                    {
+                        skipped++;
+                        LogLine(logPath, $"[queue] 临时产物已请求删除但仍在（句柄未释放）：{path}");
+                        continue;
+                    }
                     deleted++;
                 }
                 catch (Exception ex)

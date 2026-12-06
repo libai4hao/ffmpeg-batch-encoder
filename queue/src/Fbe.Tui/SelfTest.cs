@@ -153,10 +153,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 115;
+    public const int CoreCheckCount = 116;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 136;
+    public const int EngineCheckCount = 137;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1139,9 +1139,17 @@ public static class SelfTest
         var tempLog = Path.Combine(logs, "cancel-temps.log");
         EngineRunner.CleanupRegisteredTemps("job-temps", resultPath, tempLog);
 
+        // 删掉的判定给一点宽限：Windows 上删除可能因外部句柄"挂起"，等一会儿才真消失
+        var partialGone = !File.Exists(ownedPartial);
+        for (var i = 0; i < 100 && !partialGone; i++)
+        {
+            System.Threading.Thread.Sleep(20);
+            partialGone = !File.Exists(ownedPartial);
+        }
+
         Add("取消回退", "强杀清理只删登记的 partial（真实产物与未登记的用户 partial 都保留）",
-            !File.Exists(ownedPartial) && File.Exists(realOutput) && File.Exists(userPartial),
-            $"登记 partial 已删={!File.Exists(ownedPartial)} 产物保留={File.Exists(realOutput)} 用户 partial 保留={File.Exists(userPartial)}");
+            partialGone && File.Exists(realOutput) && File.Exists(userPartial),
+            $"登记 partial 已删={partialGone} 产物保留={File.Exists(realOutput)} 用户 partial 保留={File.Exists(userPartial)}");
     }
 
     // ---------------- 镜像根与图片批（V3.25.1） ----------------
@@ -1691,6 +1699,17 @@ public static class SelfTest
             && asAdded[0].Kind == MediaKind.Image && asAdded[1].Kind == MediaKind.Video
             && pending[0].Kind == MediaKind.Image,
             $"video-first={string.Join(",", videoFirst.Select(s => s.Kind))} as-added={string.Join(",", asAdded.Select(s => s.Kind))}");
+
+        // V3.28.4：预检结论要能改队首——GPU 一段只跑一条，CPU 段跟它并行也不抢显存。
+        var cpuVideo = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\in\x265.mp4" }, PlannedEncoder = "x265" };
+        var gpuVideo = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\in\amf.mp4" }, PlannedEncoder = "amf-hevc" };
+        var unknownVideo = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\in\unk.mp4" } };
+        var ordered = QueueService.OrderPending(new Batch { MediaKind = MediaKind.Video },
+            new List<Segment> { cpuVideo, gpuVideo, unknownVideo });
+        Add("顺序策略", "同类内按预检结论把 AMF 提前，未知结论排在中间、CPU 收尾",
+            ordered[0].PlannedEncoder == "amf-hevc"
+            && ordered[1].PlannedEncoder is null && ordered[2].PlannedEncoder == "x265",
+            $"顺序={string.Join(",", ordered.Select(s => s.PlannedEncoder ?? "null"))}");
     }
 
     // ---------------- 真实引擎端到端 ----------------

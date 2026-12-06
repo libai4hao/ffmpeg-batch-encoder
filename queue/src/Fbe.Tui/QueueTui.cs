@@ -212,6 +212,26 @@ public static class QueueTui
             // 取消当前 → 立即终止的升级窗口：第一次按是"文件边界停"，3 秒内再按才是强杀
             var killCurrentArmedUntil = DateTime.MinValue;
 
+            // ---------------- 预检（V3.28.4） ----------------
+            // F5 不再"按了就跑"：先对当前待处理段跑一次引擎 -Plan，把结论摆到卡上，Enter 才是开跑。
+            // 三个字段都由后台线程写、UI 线程读，统一走 preflightLock。
+            // 卡片本身复用上面的选择面板（pickerPurpose = "preflight"），不另造一套焦点与键处理。
+            var preflightLock = new object();
+            PreflightReport? preflightReport = null;
+            var preflightFor = "";        // 报告对应的批次签名（批次 id + 待处理段 id 列表）
+            var preflightError = "";
+            var preflightRunning = false;
+            var preflightShown = false;
+
+            static string SegmentKey(Batch batch)
+            {
+                var ids = batch.Segments
+                    .Where(s => s.State is SegmentState.Pending)
+                    .Select(s => s.Id)
+                    .OrderBy(id => id, StringComparer.Ordinal);
+                return batch.Id + "|" + string.Join(",", ids);
+            }
+
             void ClosePicker()
             {
                 pickerPurpose = "";
@@ -264,6 +284,31 @@ public static class QueueTui
                     return;
                 }
 
+                if (purpose == "preflight")
+                {
+                    PreflightReport? report;
+                    lock (preflightLock) { report = preflightReport; }
+                    var batch = service.CurrentBatch;
+                    ClosePicker();
+                    if (batch is null || report is null)
+                    {
+                        PushMessage("预检结果已失效：按 F5 重新预检。");
+                        Refresh();
+                        return;
+                    }
+                    if (!report.Ok)
+                    {
+                        PushMessage($"预检有 {report.Blocking.Count} 项阻塞：先按 Esc 处理（上面的卡/消息行有原因），别开跑。");
+                        Refresh();
+                        return;
+                    }
+                    var pending = batch.CountOf(SegmentState.Pending);
+                    service.Start();
+                    PushMessage($"开始派发：{pending} 个待处理段（预检已确认）。");
+                    Refresh();
+                    return;
+                }
+
                 if (purpose == "mode")
                 {
                     if (index < 0 || index >= Modes.All.Count) { ClosePicker(); return; }
@@ -307,7 +352,8 @@ public static class QueueTui
                 if (key.Equals(Key.Esc)) { ClosePicker(); return true; }
                 if (key.Equals(Key.Enter) || key.AsRune.Value is '\r' or '\n') { ApplyPicker(); return true; }
                 var digit = key.AsRune.Value;
-                if (digit is >= '1' and <= '9')
+                // 预检卡是"读的东西"，不是选项表：数字键不该把它当成"第 N 项"确认掉
+                if (pickerPurpose != "preflight" && digit is >= '1' and <= '9')
                 {
                     var index = digit - '1';
                     if (pickerList.Source is { } source && index < source.Count)
@@ -325,6 +371,171 @@ public static class QueueTui
                 // 必须标 Handled：否则同一个 Enter 会继续冒泡到窗口，确认模式后顺手把路径输入行打开
                 if (HandlePickerKey(key)) key.Handled = true;
             };
+
+            /// <summary>卡片正文：先给结论，再给计数/估时，最后警告与阻塞。</summary>
+            string[] BuildPreflightLines(PreflightReport report, BatchSettings settings)
+            {
+                var preset = Modes.Find(settings.Mode);
+                var modeText = preset is null ? settings.Mode : $"{preset.Label}{(preset.Temporary ? "（参数临时）" : "")}";
+                var outputText = string.Equals(settings.OutputMode, "source", StringComparison.OrdinalIgnoreCase)
+                    ? "源文件旁"
+                    : (string.IsNullOrWhiteSpace(settings.OutputRoot) ? "(未设置输出根)" : settings.OutputRoot);
+
+                var lines = new List<string>
+                {
+                    $"模式 {modeText} · 输出 {outputText}",
+                    $"文件：视频 {report.VideoCount} · 图片 {report.ImageCount} · 音频 {report.AudioCount}" +
+                    $"（图片/音频只报数量，不预检）· 收下 {report.Files.Count} / 拒收 {report.Rejected.Count}",
+                    $"编码：GPU {report.GpuCount} · CPU {report.CpuCount} · 跳过 {report.SkipCount}" +
+                    (report.UnknownEncoderCount > 0 ? $" · 未知 {report.UnknownEncoderCount}" : ""),
+                    $"源体积 {FormatBytes(report.SourceBytes)} · 预计耗时 约 {FormatEta(report.EstimatedSeconds)}" +
+                    (string.IsNullOrWhiteSpace(report.EstimateBasis) ? "" : $"（{report.EstimateBasis}）")
+                };
+
+                foreach (var warning in report.Warnings.Take(3)) lines.Add($"警告 · {warning}");
+                if (report.Warnings.Count > 3) lines.Add($"警告 · 另有 {report.Warnings.Count - 3} 条，Esc 关闭后看消息行");
+                foreach (var block in report.Blocking.Take(3)) lines.Add($"阻塞 · {block}");
+                if (report.Blocking.Count > 3) lines.Add($"阻塞 · 另有 {report.Blocking.Count - 3} 条");
+
+                lines.Add("");
+                lines.Add(report.Ok
+                    ? "Enter 开跑 · Esc 先改设置（改了设置重新按 F5 预检）"
+                    : "有阻塞项：Enter 不会开跑，先按 Esc 处理上面的问题");
+                return lines.ToArray();
+            }
+
+            void OpenPreflightCard(PreflightReport report, BatchSettings settings)
+            {
+                OpenPicker("preflight", "预检结果（Enter 开跑 · Esc 返回）", BuildPreflightLines(report, settings), 0);
+                pickerLabel.Text = $"预检结果   Enter {(report.Ok ? "开跑" : "不开跑（有阻塞）")} · Esc 返回";
+            }
+
+            /// <summary>把预检结论写到段上：只有它才能让"视频里 GPU 先于 CPU"成立。</summary>
+            void ApplyPlanToSegments(Batch batch, PreflightReport report)
+            {
+                var map = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+                foreach (var file in report.Files) map[file.Path] = file.PlannedEncoder;
+
+                foreach (var segment in batch.Segments)
+                {
+                    if (segment.State is not SegmentState.Pending) continue;
+                    string? encoder = null;
+                    var consistent = segment.Inputs.Count > 0;
+                    foreach (var input in segment.Inputs)
+                    {
+                        if (!map.TryGetValue(input, out var planned) || string.IsNullOrWhiteSpace(planned))
+                        {
+                            consistent = false;
+                            break;
+                        }
+                        encoder ??= planned;
+                        if (!string.Equals(encoder, planned, StringComparison.OrdinalIgnoreCase)) consistent = false;
+                    }
+                    // 一组里编码器不一致（混合分辨率/位深）就不标：排序宁可不动，也不能把结论编大
+                    segment.PlannedEncoder = consistent ? encoder : null;
+                }
+            }
+
+            bool PreflightReady(Batch batch)
+            {
+                lock (preflightLock)
+                {
+                    return !preflightRunning && preflightReport is { Ok: true } && preflightFor == SegmentKey(batch);
+                }
+            }
+
+            void BeginPreflight(Batch batch)
+            {
+                lock (preflightLock)
+                {
+                    if (preflightRunning)
+                    {
+                        PushMessage("预检还在跑（引擎 -Plan 要读一遍时长/像素格式），稍等再按 F5。");
+                        return;
+                    }
+                    preflightRunning = true;
+                    preflightError = "";
+                    preflightReport = null;
+                    preflightFor = "";
+                }
+
+                var inputs = batch.Segments
+                    .Where(s => s.State is SegmentState.Pending)
+                    .SelectMany(s => s.Inputs)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+                var settings = batch.Settings;
+                var style = string.IsNullOrWhiteSpace(settings.Mode) ? "video" : settings.Mode;
+
+                PushMessage($"预检中：{inputs.Length} 个文件（跑一次引擎 -Plan，通常几秒）。");
+                Refresh();
+
+                Task.Run(() =>
+                {
+                    PreflightReport? report = null;
+                    var error = "";
+                    try
+                    {
+                        var preflight = new PreflightService(store, repoRoot, logDir);
+                        report = preflight.Run(inputs, new PreflightOptions
+                        {
+                            Settings = settings,
+                            StyleId = style,
+                            StableSeconds = 0
+                        });
+                    }
+                    catch (Exception ex) { error = ex.Message; }
+
+                    // 后台线程只写字段；开卡片、刷界面都在 UI 线程的定时器里做（PumpPreflight）
+                    lock (preflightLock)
+                    {
+                        preflightRunning = false;
+                        preflightError = error;
+                        preflightReport = report;
+                        preflightFor = report is null ? "" : SegmentKey(batch);
+                        preflightShown = false;
+                    }
+                });
+            }
+
+            /// <summary>UI 线程上的收口：预检跑完 → 写段 → 弹卡。每 500ms 被定时器叫一次。</summary>
+            void PumpPreflight()
+            {
+                PreflightReport? ready = null;
+                BatchSettings? readySettings = null;
+                var error = "";
+
+                lock (preflightLock)
+                {
+                    if (preflightRunning || preflightShown) return;
+                    if (preflightReport is null)
+                    {
+                        if (preflightError.Length == 0) return;
+                        error = preflightError;
+                        preflightError = "";
+                    }
+                    else
+                    {
+                        var batch = service.CurrentBatch;
+                        // 队列在这期间变了（又追加了文件）：结果作废，等下次 F5 重跑
+                        if (batch is null || preflightFor != SegmentKey(batch)) return;
+                        ready = preflightReport;
+                        readySettings = batch.Settings;
+                        preflightShown = true;
+                    }
+                }
+
+                if (ready is null)
+                {
+                    PushMessage($"预检没跑成：{error}");
+                    Refresh();
+                    return;
+                }
+
+                if (service.CurrentBatch is { } current) ApplyPlanToSegments(current, ready);
+                PushMessage("预检完成：Enter 开跑，Esc 先改设置。");
+                OpenPreflightCard(ready, readySettings!);
+            }
 
             /// <summary>开始前拦住"没输出根"：引擎会在派发那一刻抛错，那时用户只看到失败段。</summary>
             void StartIfReady()
@@ -349,6 +560,15 @@ public static class QueueTui
                 {
                     PushMessage("还没说产物放哪：先选「源文件旁」或「指定目录」，选完自动回到添加状态。");
                     OpenOutputPicker();
+                    return;
+                }
+
+                // V3.28.4：F5 = 先预检。没跑过、或队列变了，就先跑预检并把卡摆出来；
+                // 卡上 Enter 才是真的开跑（ApplyPicker 里）。预检有阻塞时 PreflightReady 永假，
+                // 所以不会出现"按两次 F5 绕过阻塞"。
+                if (!PreflightReady(batch))
+                {
+                    BeginPreflight(batch);
                     return;
                 }
 
@@ -617,6 +837,7 @@ public static class QueueTui
             Application.AddTimeout(TimeSpan.FromMilliseconds(500), () =>
             {
                 Refresh();
+                PumpPreflight();
                 if (!startupPrompted)
                 {
                     startupPrompted = true;

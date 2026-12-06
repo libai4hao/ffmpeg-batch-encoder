@@ -976,8 +976,21 @@ public sealed class QueueService : IDisposable
     {
         var policy = batch.Settings.OrderPolicy;
         if (!string.Equals(policy, "video-first", StringComparison.OrdinalIgnoreCase)) return pending;
-        return pending.OrderBy(s => KindRank(batch.KindOf(s))).ToList();
+        // 同类内再按预检结论排（V3.28.4）：GPU 一次只吃一条，CPU 能与它并行又不抢同一张卡，
+        // 所以先把 AMF 的段推上去，让 x265 的段在 GPU 跑的同时填进来。
+        // PlannedEncoder 为 null（没预检）时 EncoderRank 都给中间值，顺序与之前完全一致。
+        return pending
+            .OrderBy(s => KindRank(batch.KindOf(s)))
+            .ThenBy(s => EncoderRank(s.PlannedEncoder))
+            .ToList();
     }
+
+    private static int EncoderRank(string? encoder) => encoder switch
+    {
+        "amf-hevc" => 0,
+        "x265" => 2,
+        _ => 1
+    };
 
     private static int KindRank(MediaKind kind) => kind switch
     {

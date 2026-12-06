@@ -1,7 +1,7 @@
 # PRD · V3.28.0 引导式流程（预检 · 风格 · 编码透传 · 运行体验）
 
-- 状态：**已定稿（2026-12-06，PRD §11 六项与两项补充均已确认）**；实现已起步——V3.28.2 交付预检核心与 `fbe preflight`，其余（TUI 预检卡、冲突策略、顺序策略、F10 设置页）属 V3.29.0
-- 基线：V3.28.2 代码
+- 状态：**已定稿（2026-12-06，PRD §11 六项与两项补充均已确认）**；实现进展——V3.28.2 交付预检核心与 `fbe preflight`，V3.28.3 交付冲突策略与顺序策略，V3.28.4 交付 TUI 预检卡（含段级 `PlannedEncoder`）；剩 F10 设置页等属 V3.29.0
+- 基线：V3.28.4 代码
 - 影响范围：`queue/src/Fbe.Queue.Core`（模型、风格、预检、派发顺序、引擎适配）、`queue/src/Fbe.Tui`（界面、CLI、自检）；引擎脚本只增加**可选**机器接口字段与一个视频 profile
 - 关联文档：`docs/DESIGN-UX.md`（交互设计）、`docs/GUIDED-FLOW.md`（流程图）、`docs/PRD-V3.26.0-MIXED-BATCH.md`（混合批次，本 PRD 修订其 R3）、`docs/PRD-V3.23.0-MEDIA-QUEUE.md`（总 PRD）
 
@@ -171,7 +171,7 @@ PreflightReport（新增，不落快照）
 | R13 输出记忆 | 按类型各记一份输出根；混合批次沿用 R7（一批一个根）：各类型记忆的根一致则用，不一致则问一次 |
 | R14 阻断条件 | 输出未设置、输出不可写、没有任何可识别输入。阻断时 TUI 在卡内说明并停留；CLI（含 `-y`）退出码 2 |
 | R15 派生状态不落盘 | 降温等待、无进度、取消中只是显示层，不进快照 |
-| R16 派发顺序 | 组内规则沿用 R8（同类型同卷）。组间由 `OrderPolicy` 决定：`video-first`（**默认**）= **视频 → 音频 → 图片**；`as-added` = 按首次出现顺序。`light-first` 不实现（单 Worker 下多一套没人用的排序只会多一份测试面）。**V3.28.3 已实现类型层级**；"视频内 GPU 先于 CPU"要等段上带预检结果（`Segment.PlannedEncoder`，TUI 预检卡那一步写入） |
+| R16 派发顺序 | 组内规则沿用 R8（同类型同卷）。组间由 `OrderPolicy` 决定：`video-first`（**默认**）= **视频 → 音频 → 图片**；`as-added` = 按首次出现顺序。`light-first` 不实现（单 Worker 下多一套没人用的排序只会多一份测试面）。**V3.28.3 实现类型层级，V3.28.4 落段级**：预检卡把 `plannedEncoder` 写进 `Segment.PlannedEncoder`（一段的所有输入结论一致才写），同类内按 `amf-hevc → 未知 → x265` 排；没预检时各段同权，顺序与 V3.28.3 一致 |
 
 ## 9. 边界与已知限制
 
@@ -215,7 +215,7 @@ PreflightReport（新增，不落快照）
 
 ### 11.1 六项决定带来的设计增量（相对本 PRD 首版）
 
-- **D1** 顺序策略收成两个值 `video-first`/`as-added`，默认前者；`QueueService.OrderPending` 只改"谁先当队首"，`PickGroup` 的组内规则不动（V3.28.3 已落地类型层级）。视频组内按 `plannedEncoder` 排 GPU/CPU 需要段级预检结果，随 TUI 预检卡一起做。
+- **D1** 顺序策略收成两个值 `video-first`/`as-added`，默认前者；`QueueService.OrderPending` 只改"谁先当队首"，`PickGroup` 的组内规则不动（V3.28.3 已落地类型层级）。视频组内按 `plannedEncoder` 排 GPU/CPU 已在 V3.28.4 落地（`Segment.PlannedEncoder` + `OrderPending` 同类内排序）。
 - **D2** 动漫分两段上线（FR-4 已改）：第一段纯数据，第二段才是引擎新增 profile。
 - **D3** F10 接管设置页；输出方式改为卡内切换，功能键表按 `DESIGN-UX.md` 修订（F2 = 添加别名）。
 - **D4** `styles`/`modes` 兼容读取（§7.1），V3.28.0 刚发布的 `modes.json` 不改名。

@@ -109,7 +109,7 @@ flowchart TD
 
 说明：组内规则沿用 R8，`PickGroup` 的行为不变（同类型同卷、不要求连续）；`OrderPolicy` 只决定"队首是哪一段"。
 `light-first` 不实现：单 Worker 下它的唯一收益是"短任务先完成"，代价是多一套排序与测试面，用户已确认放弃。
-V3.28.3 已实现类型层级（`QueueService.OrderPending`）；"视频内 GPU 先于 CPU"要等段上带预检结果（`Segment.PlannedEncoder`），随 TUI 预检卡一起做。
+V3.28.3 实现类型层级（`QueueService.OrderPending`），V3.28.4 补上段级结论：预检卡把 `plannedEncoder` 写进 `Segment.PlannedEncoder`（一段内结论一致才写，否则留空），同类内按 `amf-hevc → 未知 → x265` 排——GPU 先跑，CPU 段随后填进来而不抢同一张卡；没预检时各段同权，顺序与 V3.28.3 完全一致。
 
 ## 5. 界面状态机（显示层）
 
