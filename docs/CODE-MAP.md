@@ -19,7 +19,7 @@ Repair-ResumeManifest.ps1 旧清单补写：给 V3.14 及更早清单补 sourceS
 Add-VideoThumbnail.ps1    存量补封面（V3.23.1，V3.24.0 事务化）：-c copy 重封装现有 MP4，追加 attached_pic 封面流（默认 640 长边 / 10% 取帧），目标互斥 + 唯一临时名 + 发布后失败回滚，回写 sidecar 的封面契约字段以免续跑判 stale（支持 -WhatIf / -Overwrite）
 profiles.json             参数参考（CRF/AQ/psy 的说明性副本，运行时以脚本内 $script:Profiles 为准；与两处脚本定义的一致性由 Test-Profile-Consistency.ps1 检查）
 Test-*.ps1                视频/图片/契约/稳定性/清单迁移等集成与回归测试，见 §7 与 §10.5
-docs/                     方案、代码地图与审查记录（PROJECT-PLAN / CODE-MAP / REVIEW-HISTORY）
+docs/                     方案、代码地图与审查记录（PROJECT-PLAN / CODE-MAP / REVIEW-HISTORY / PRD-* / DESIGN-UX / GUIDED-FLOW / MIXED-BATCH-FLOW）
 
 [图片流水线 —— 详细地图见 §10]
 Compress-Image.ps1            图片主脚本：单图 / 单目录 / 多目录（已交付）
@@ -188,7 +188,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | 参数 | 校验 | 生效点 | 进清单 | 进 CSV/summary |
 |---|---|---|---|---|
 | `-InputPath` / `-OutputPath` / `-OutputMode` | `OutputMode=external` 默认保持外部目录；`source` 输出到每个源文件同目录，且不允许同时指定 `-OutputPath` | 路径解析、`Get-OutputTarget`、碰撞预检 | 否 | summary、CSV、事件 |
-| `-InputListPath`（V3.25.0 视频/音频，V3.25.1 图片） | 与 `-InputPath` 互斥：两者必须且只能给一个（同时给或都不给都在启动即抛错）；UTF-8 文本、一行一个文件路径，空行与 `#` 开头行忽略、条目去重，缺失或扩展名不符的条目跳过并记一条 WARN `input-list-entries-skipped`；条目跨盘且非 `-OutputMode source` 时抛错 | 列表装载（视频在 `Test-VideoFileName` 定义之后、音频在 `Test-AudioCandidate` 定义之后、图片在 `Get-InputSpecs` 之前）、`Get-CommonAncestorDir` 求所有条目的公共父目录作镜像根；列表模式不扫描目录，故跳过「输出目录不能位于输入目录之内」检查；图片列表模式整批共用一个镜像根、`Label` 留空、按相对根路径落盘（`100\IMG_0001.jpg` → `out\100\IMG_0001.jpg`），并跳过 `.optimized.` 产物 | 否 | 队列 result JSON 的 `files[]`（`Get-QueueFileResults`：path/status/output/skipReason/validationLevel，与 CSV 报表同源） |
+| `-InputListPath`（V3.25.0 视频/音频，V3.25.1 图片） | 与 `-InputPath` 互斥：两者必须且只能给一个（同时给或都不给都在启动即抛错）；UTF-8 文本、一行一个文件路径，空行与 `#` 开头行忽略、条目去重，缺失或扩展名不符的条目跳过并记一条 WARN `input-list-entries-skipped`；条目跨盘且非 `-OutputMode source` 时抛错 | 列表装载（视频在 `Test-VideoFileName` 定义之后、音频在 `Test-AudioCandidate` 定义之后、图片在 `Get-InputSpecs` 之前）、`Get-CommonAncestorDir` 求所有条目的公共父目录作镜像根；列表模式不扫描目录，故跳过「输出目录不能位于输入目录之内」检查；图片列表模式整批共用一个镜像根、`Label` 留空、按相对根路径落盘（`100\IMG_0001.jpg` → `out\100\IMG_0001.jpg`），并跳过 `.optimized.` 产物 | 否 | 队列 result JSON 的 `files[]`（`Get-QueueFileResults`：path/status/output/skipReason/validationLevel，与 CSV 报表同源；V3.28.1 起 `-Plan` 模式再加 plannedEncoder/sourceBytes/durationSeconds/pixelFormat/resolutionClass，供队列预检直接汇总） |
 | `-MirrorRoot`（V3.25.1，视频/音频/图片） | 只在 `-InputListPath` 下有效（配合 `-InputPath` 或都不给列表都抛错，措辞「-MirrorRoot 只在 -InputListPath 下生效」）；必须是绝对路径，且必须是列表里每个条目的父目录或更上层，越界条目在启动时报错并列出前 3 个 | 取代 `Get-CommonAncestorDir` 的自动求根，作为整批的镜像根 → `Get-RelativeFilePath` → `Get-OutputTarget` / `Get-ImageOutputTarget`；同一个文件无论和谁分到一组，落到同一个产物路径（队列分块派发靠它保证布局稳定） | 否 | 不写入；产物路径体现在 CSV `Output`、summary、`files[].output` |
 | `-Encoder` | 默认 `auto`：支持的 SDR 8-bit 4:2:0 优先 AMF；其他已支持路径按能力回退 x265；显式 `x265`/`amf-hevc` 可固定 | 逐文件编码器路由与 AMF 初始化回退 | 是（编码参数签名） | CSV、summary、batch-start、事件 |
 | `-EstimateSampleSeconds` | 默认 8 秒；0 关闭编码前试样估时 | 正式编码前试编码，并在主编码进度中持续修正 ETA | 否 | CSV 估时字段、`encode-time-estimate` 事件 |
@@ -465,7 +465,7 @@ Phase 2 追加的续跑与记账项：
 ## 11. 队列前端（`queue/`，C#，V3.25.0 起）
 
 引擎之外的第二套代码：常驻队列（默认单类型，可选混合模式），源码在 `queue/`，使用说明见 `queue/README.md`。
-混合模式的需求边界见 `docs/PRD-V3.26.0-MIXED-BATCH.md`，流程图与关键代码位置表见 `docs/MIXED-BATCH-FLOW.md`。
+混合模式的需求边界见 `docs/PRD-V3.26.0-MIXED-BATCH.md`，流程图与关键代码位置表见 `docs/MIXED-BATCH-FLOW.md`。引导式流程（V3.29.0 目标）的需求、界面与流程图见 `docs/PRD-V3.28.0-GUIDED-FLOW.md`、`docs/DESIGN-UX.md`、`docs/GUIDED-FLOW.md`；其中 `PreflightService` / `fbe preflight` 尚未实现。
 它是**前端**，只通过三个引擎的队列参数（`-QueueJobId` / `-QueueProgressPath` / `-QueueResultPath` /
 `-CancelFilePath`，V3.25.0 起加 `-InputListPath` / `-MirrorRoot`）驱动引擎，不改引擎的编码行为。
 

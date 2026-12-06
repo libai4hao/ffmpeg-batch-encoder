@@ -158,6 +158,25 @@ function Get-ProgressLines {
     return $parsed
 }
 
+# V3.27.0 起 percent 是「单个文件内」的进度：file-start 让新文件从 0 开始，
+# 跨文件回退因此是契约的一部分，单调性只能在同一个 source 内部断言。
+function Test-PercentMonotonic {
+    param($Lines)
+    $prev = -1.0
+    $curKey = $null
+    foreach ($line in $Lines) {
+        $key = ''
+        if ($line.PSObject.Properties.Name -contains 'source' -and $line.source) { $key = "$($line.source)" }
+        elseif ($line.PSObject.Properties.Name -contains 'index') { $key = "index:$($line.index)" }
+        if ($key -ne $curKey) { $curKey = $key; $prev = -1.0 }
+        $p = 0.0
+        if ($line.PSObject.Properties.Name -contains 'percent') { $p = [double]$line.percent }
+        if ($p -lt $prev) { return @{ Ok = $false; At = $prev; File = $curKey } }
+        $prev = $p
+    }
+    return @{ Ok = $true; At = $prev; File = $curKey }
+}
+
 function Get-ResultJson {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
@@ -251,13 +270,8 @@ try {
             @($progressFields | Where-Object { -not ($line.PSObject.Properties.Name -contains $_) }).Count -gt 0 })
         Add-Result "Run 1" "progress 字段齐全" "全部含 $($progressFields.Count) 个字段" "$(@($missing).Count) 行缺字段" $(if (@($missing).Count -eq 0) { "PASS" } else { "FAIL" })
 
-        $monotonic = $true; $prev = -1.0
-        foreach ($line in $lines) {
-            $p = [double]$line.percent
-            if ($p -lt $prev) { $monotonic = $false; break }
-            $prev = $p
-        }
-        Add-Result "Run 1" "percent 单调不减" "单调" $(if ($monotonic) { "单调" } else { "在 $prev 处回退" }) $(if ($monotonic) { "PASS" } else { "FAIL" })
+        $mono = Test-PercentMonotonic -Lines $lines
+        Add-Result "Run 1" "percent 单文件内单调不减" "单调" $(if ($mono.Ok) { "单调（末值 $($mono.At)）" } else { "在 $($mono.At) 处回退（$($mono.File)）" }) $(if ($mono.Ok) { "PASS" } else { "FAIL" })
 
         $r = Get-ResultJson -Path $res
         $ok = $null -ne $r -and "$($r.status)" -eq "completed" -and [int]$r.exitCode -eq 0 -and "$($r.jobId)" -eq $job
@@ -285,13 +299,8 @@ try {
         $absent = @($needStages | Where-Object { $stages -notcontains $_ })
         Add-Result "Run 2" "stage 覆盖 encode/publish" "含 encode、publish" "stages=$($stages -join ',')" $(if (@($absent).Count -eq 0) { "PASS" } else { "FAIL" })
 
-        $monotonic = $true; $prev = -1.0
-        foreach ($line in $lines) {
-            $p = [double]$line.percent
-            if ($p -lt $prev) { $monotonic = $false; break }
-            $prev = $p
-        }
-        Add-Result "Run 2" "percent 单调不减" "单调" $(if ($monotonic) { "单调" } else { "回退" }) $(if ($monotonic) { "PASS" } else { "FAIL" })
+        $mono = Test-PercentMonotonic -Lines $lines
+        Add-Result "Run 2" "percent 单文件内单调不减" "单调" $(if ($mono.Ok) { "单调（末值 $($mono.At)）" } else { "在 $($mono.At) 处回退（$($mono.File)）" }) $(if ($mono.Ok) { "PASS" } else { "FAIL" })
 
         $r = Get-ResultJson -Path $res
         $ok = $null -ne $r -and "$($r.status)" -eq "completed" -and [int]$r.exitCode -eq 0 -and "$($r.jobId)" -eq $job

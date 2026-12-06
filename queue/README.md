@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.28.0（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.28.1（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -64,6 +64,12 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 `video-movie` 携带 AMF QP 22/24，实拍/MMD/混合仍是 24/26；x265 路径的质量仍由 profile 的 CRF 决定。
 队列只在模式声明非 `auto` 编码器时传 `-Encoder`、在 QP 成对时传 `-AmfQpI/-AmfQpP`，
 所以 V3.27.0 及更早批次的命令行逐字不变。
+
+**预检字段（V3.28.1）**：`Compress-Video.ps1 -Plan -QueueResultPath <路径>` 的 `files[]` 现在带
+`plannedEncoder` / `sourceBytes` / `durationSeconds` / `pixelFormat` / `resolutionClass`，
+一次计划跑完就能算出「GPU 几个 / CPU 几个 / 跳过几个」和估时，不用再逐文件 ffprobe。
+`-Plan` 与 `-QueueResultPath`、`-QueueJobId` 可同用（V3.28.1 实测）；不加 `-Plan` 时输出与 V3.28.0 逐字一致。
+图片与音频引擎的 `-WhatIf` 仍是 `Write-Host` 文本、没有机器可读结果，预检只覆盖视频。
 
 **QP 迁移只对新批次生效（V3.28.0）**：QP 进参数指纹，换默认值本来会把存量电影产物从 `SKIPPED_EXISTS`
 打成 `SKIPPED_STALE_EXISTING` 并整库重压。`Compress-Video.ps1` 另算一份「按旧默认 24/26」的签名，

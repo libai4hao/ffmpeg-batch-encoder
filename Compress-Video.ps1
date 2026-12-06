@@ -592,6 +592,13 @@ function Get-QueueFileResults {
             output = [string]$_.Output
             skipReason = [string]$_.SkipReason
             validationLevel = [string]$_.ValidationLevel
+            # V3.28.0 预检字段：队列要在开跑前回答"谁走 GPU、谁走 CPU、要多久、多大"。
+            # 全部来自同一行 CSV，不另立口径；旧读取方按未知键忽略即可。
+            plannedEncoder = [string]$_.Encoder
+            sourceBytes = [long]$_.SourceBytes
+            durationSeconds = [double]$_.DurationSeconds
+            pixelFormat = [string]$_.SourcePixelFormat
+            resolutionClass = [string]$_.ResolutionClass
         }
     })
 }

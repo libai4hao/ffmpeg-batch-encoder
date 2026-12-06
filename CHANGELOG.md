@@ -1,5 +1,28 @@
 ﻿# Changelog
 
+## V3.28.1 — 引导式流程设计定稿、引擎预检字段（2026-12-06）
+
+第十批：把 V3.29.0「引导式流程」的设计从评审包落进仓库并定稿，同时先补齐预检要读的引擎字段。
+这一步只有文档 + 可选字段，行为与 V3.28.0 一致。
+
+- **设计文档落地**：`docs/PRD-V3.28.0-GUIDED-FLOW.md`、`docs/DESIGN-UX.md`、`docs/GUIDED-FLOW.md`、
+  `docs/MIXED-BATCH-FLOW.md` 进入仓库；PRD §11 由"待确认"改为"已定稿"，写入 2026-12-06 确认的六项与两项补充，
+  并补 §11.1 的八条设计增量（D1–D8）。
+- **六项定稿**：顺序策略默认 `video-first`（视频 → 音频 → 图片，视频内 GPU 先于 CPU，`light-first` 不实现）；
+  动漫先沿用 `movie` 的 profile 与 QP 22/24 上线、扫描后再优化；冲突默认 `skip`；混合批次各类型记忆根不一致问一次；
+  设置页用 `F10`、`F2` 保持"添加"别名（**没有键的既有含义被改变**）；动漫参数用 `Invoke-Benchmark-Sweep.ps1` + VMAF 定稿。
+- **键位表校准**：`DESIGN-UX.md` 里 F2 设置改为 F10，`O` 改为卡内专用（不再有 F10 别名），失败详情展开改用选中行 `v`，
+  并删掉"F2 含义变化需在 CHANGELOG 说明"的告警——这个变化被取消了。
+- **引擎预检字段**：`Compress-Video.ps1` 的 `Get-QueueFileResults` 在 `-Plan` 模式下为 `files[]` 增加
+  `plannedEncoder` / `sourceBytes` / `durationSeconds` / `pixelFormat` / `resolutionClass`，
+  预检不必再为每个文件单独跑 ffprobe。增量字段，未加 `-Plan` 时输出不变。
+- **已验证**：`-Plan` 可与 `-QueueResultPath`、`-QueueJobId` 同用（实测 1080×606 AVC 8-bit 样片：
+  `plannedEncoder=amf-hevc`、`sourceBytes=153392305`、`durationSeconds=1504.16`、`pixelFormat=yuv420p`）。
+- **`Test-Queue-Machine-Interface` 从 36/38 修到 38/38**：自 V3.27.0 把 `percent` 改成「单文件内进度」后，
+  该测试仍要求跨文件全局单调，`file-start` 归零被当成回退；这两个用例从那时起就是红的，只是它不在发布清单里。
+  现在断言改为「同一个 `source` 内单调不减」，跨文件归零是契约的一部分。顺带说明：发布检查要把它加进去。
+- **本版不含**：`PreflightService`、`fbe preflight`、TUI 预检卡、冲突策略、顺序策略、F10 设置页——这些是 V3.29.0。
+
 ## V3.28.0 — 模式数据化、编码器与 AMF QP 随模式下发（2026-12-06）
 
 第九批：复核 V3.27.0 后，收口方案层两处"说了没落地"——模式从代码里的硬编码变成数据，
