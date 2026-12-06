@@ -24,6 +24,8 @@
 
 .PARAMETER Stages
     要跑的阶段，默认全部。执行顺序固定为 Environment → Build → SelfTest → Docs → Tests → Publish。
+    可以写成 `-Stages Docs,Publish`：pwsh -File 不会拆逗号（会把整串当成一个值），
+    所以脚本自己按逗号拆开再校验，交互式调用与 -File 调用都能用。
 
 .PARAMETER SkipTests
     跳过 Tests 阶段（等价于从 -Stages 里去掉 Tests）。
@@ -74,7 +76,6 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Environment', 'Build', 'SelfTest', 'Docs', 'Tests', 'Publish')]
     [string[]]$Stages = @('Environment', 'Build', 'SelfTest', 'Docs', 'Tests', 'Publish'),
     [switch]$SkipTests,
     [switch]$SkipPublish,
@@ -100,7 +101,18 @@ $LogRoot = [IO.Path]::GetFullPath($LogRoot)
 New-Item -ItemType Directory -Path $LogRoot -Force | Out-Null
 
 $order = @('Environment', 'Build', 'SelfTest', 'Docs', 'Tests', 'Publish')
-$selected = @($order | Where-Object { $Stages -contains $_ })
+# pwsh -File 不拆逗号：`-Stages Docs,Publish` 会整串当成一个值传进来（仓库里 Benchmark-Image-Profile.ps1 踩过同样的坑），
+# 所以这里自己按逗号拆开再校验，交互式调用与 -File 调用都能用。
+$stageNames = New-Object System.Collections.Generic.List[string]
+foreach ($item in $Stages) {
+    foreach ($name in ("$item" -split ',')) {
+        $trimmed = $name.Trim()
+        if (-not $trimmed) { continue }
+        if ($order -notcontains $trimmed) { throw "-Stages 只支持 $($order -join ' / ')（当前：$trimmed）" }
+        if (-not $stageNames.Contains($trimmed)) { $stageNames.Add($trimmed) }
+    }
+}
+$selected = @($order | Where-Object { $stageNames -contains $_ })
 if ($SkipTests) { $selected = @($selected | Where-Object { $_ -ne 'Tests' }) }
 if ($SkipPublish) { $selected = @($selected | Where-Object { $_ -ne 'Publish' }) }
 if ($selected.Count -eq 0) { throw '没有选中任何阶段：检查 -Stages / -SkipTests / -SkipPublish' }
