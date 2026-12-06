@@ -1,5 +1,39 @@
 # Changelog
 
+## V3.29.9 — v3.29.6 审计收口：界面只读快照与退出生命周期（2026-12-07）
+
+承接 V3.29.7 / V3.29.8：把外部静态审计 v3.29.6 剩下的七项一次落地。编码参数、输出结构、清单字段、退出码都没动，已压好的产物不需要重压。
+
+**界面不再直接读队列内部对象。**
+
+- `Models` 新增 `Segment.Clone` / `Batch.DeepClone` / `QueueViewSnapshot`；`QueueService.ViewSnapshot()` 在 `_gate` 内把当前批次、运行中的段、默认设置一次性深拷出来。
+- TUI 的定时刷新、汇总页、日志目录、模式 / 输出 / 设置面板，以及 CLI 的 `add` 都改读快照；`CurrentBatch` / `Defaults` / `RunningSegment` 保留给自检与内部流程，注释标明界面禁止使用。
+- 预检结论的写回从界面线程移到 `QueueService.ApplyPlan()`：界面只提交"路径 → 编码器"映射，写入在锁内做且只写 Pending 段（原来 UI 线程直接改段，而派发线程同时在读同一批对象）。
+- 已知残留边界：引擎进度由 `EngineRunner` 在锁外写到段上，快照可能取到"字段来自不同时刻"的组合，只影响显示、不抛异常；要彻底消除得让进度写也进锁，本版没做。
+
+**退出顺序改成"先收敛、再放锁"。**
+
+- `QueueService.Shutdown(timeout)`：请求取消 → 有界等 worker 收敛 → 返回是否收敛（幂等）；`Dispose()` 只是它的 60 秒版本（覆盖 30 秒取消宽限 + 15 秒强杀收敛）。
+- `QueueTui.ShutdownSequence`：停收管道 → 等在途请求 → 等 worker 收敛 → 收敛了才由持锁线程 `ReleaseMutex`；没收敛就保留锁直接退出（句柄由 OS 回收），避免第二个实例在 worker 还在写快照时启动。
+- 导入扫描可取消：`ImportService.Scan` / `ScanDirectory` 接受 `CancellationToken`，稳定采样从 `Thread.Sleep` 改成 `WaitOne`；`QueueService.Add` 透传，管道请求带上 token——否则界面关闭要白等一次完整的大目录扫描。
+
+**同一批里落地的其余审计项。**
+
+- 导入扫描读取 `Attributes` 失败只拒绝该 entry，不再终止整次扫描。
+- 预检 ETA 的分辨率档位改按引擎完整类名精确匹配（3.5 档此前是死代码，SD 被误命中 720p），估时在界面上标注为粗估。
+- 混合批次的输出记忆改为"视频 / 图片 / 音频三类都记过且完全一致"才自动回填，缺格不再静默沿用视频根；`docs/PRD-V3.28.0-GUIDED-FLOW.md` 的 R13 与 §11-4 措辞同步。
+- 进度协议里 `file-start` / `file-done` 带 source 却匹配不到任何段时整行丢弃并记 `progress-source-unmatched`，不再回退整组；`Compress-Video.ps1` 的 thermal-wait 改用 `sensorSource`。
+- 派发顺序注释更正：AMF 优先只是队首顺序，单 Worker 严格串行，不存在并行。
+- 温控读数接入 TUI 明确不做（本轮范围外）。
+
+**测试与文档同步。**
+
+- 自检新增"视图快照"3 项（写回只碰 Pending 段、快照与内部脱钩、管道追加与界面读取并发）与"退出生命周期"4 项（扫描可取消、入队可取消、未收敛保留锁、收敛后放锁）：核心 139 → 154、含引擎 161 → 176。
+- `queue/README.md`、`docs/CODE-MAP.md`、`docs/QUICKSTART.md` 的 `queue-selftest` 标记与正文数字同步；CODE-MAP 的 `QueueService` / `Models` / `ImportService` / `QueueTui` 四行补上新增入口与"界面禁止直接读内部对象"的连带面。
+- 补回 `Compress-Video.ps1` 与 `QueueService.cs` 被编辑工具抹掉的 UTF-8 BOM（文档契约的 BOM 覆盖项会红）。
+
+自检 154 核心 / 176 含引擎，文档一致性 34/34。
+
 ## V3.29.8 — 三个引擎共用一份原生进程运行器（2026-12-06）
 
 补齐 v3.29.6 审计的最后一条：三个引擎都在用 `ReadToEndAsync` 把全部标准错误缓存到进程退出，等待与强杀辅助各写一套。这次统一到公共库，编码参数、输出结构、清单字段、退出码都没动，已压好的产物不需要重压。
