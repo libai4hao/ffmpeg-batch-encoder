@@ -282,8 +282,9 @@ if (-not $queueFilesPresent) {
     # 适用基线这一行以前没有任何契约：queue/README 写 V3.24.0 而仓库已经 V3.25.13 时，
     # 25/25 照样全绿。基线是"这份文档按哪版引擎接口写的"唯一声明，必须跟着 VERSION.txt 走。
     $baselineMatch = [regex]::Match($queueReadme, '适用基线：仓库 V([0-9]+\.[0-9]+\.[0-9]+)')
-    Assert-That ($baselineMatch.Success -and $baselineMatch.Groups[1].Value -eq $vVersion)
-        "队列 / queue/README 的适用基线与 VERSION 一致"
+    # 续行必须显式：这条曾写成三行独立语句，label/detail 没绑进参数，失败时打印空标签。
+    Assert-That ($baselineMatch.Success -and $baselineMatch.Groups[1].Value -eq $vVersion) `
+        "队列 / queue/README 的适用基线与 VERSION 一致" `
         ("README 基线=$(if ($baselineMatch.Success) { $baselineMatch.Groups[1].Value } else { '未声明' }) VERSION=$vVersion")
 }
 
