@@ -17,7 +17,7 @@
 - CI 只做 checkout + 调本脚本（`-SkipPublish`）并上传日志，不复制任何判定逻辑，避免本地与线上两套口径漂移。runner 用自托管 Windows（测试依赖 vips / ffmpeg / .NET SDK 10），触发只接 `push` 到 `main` 与 `workflow_dispatch`，不接 `pull_request`。
 - `.gitignore` 加 `.pipeline-logs/`（CI 把 `-LogRoot` 指到工作区以便上传 artifact）。
 
-自检 154 核心 / 176 含引擎，文档一致性 34/34，全量 47 个 `Test-*.ps1` 全绿（此前 45 通过 / 2 失败）。
+自检 154 核心 / 176 含引擎，文档一致性 34/34，全量 48 个 `Test-*.ps1` 全绿（此前 46 通过 / 2 失败）。
 
 ## V3.29.9 — v3.29.6 审计收口：界面只读快照与退出生命周期（2026-12-07）
 

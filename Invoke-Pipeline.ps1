@@ -170,8 +170,8 @@ $stageBodies = @{
         $log = Join-Path $LogRoot 'build.log'
         $run = Invoke-Child 'dotnet' @('build', $queueProject, '-c', 'Release', '--nologo') $log
         if ($run.ExitCode -ne 0) { throw "构建失败（exit $($run.ExitCode)），日志 $log" }
-        $warn = [regex]::Match($run.Text, '(\d+)\s+Warning\(s\)')
-        $err = [regex]::Match($run.Text, '(\d+)\s+Error\(s\)')
+        $warn = [regex]::Match($run.Text, '(\d+)\s+(?:Warning\(s\)|个警告)')
+        $err = [regex]::Match($run.Text, '(\d+)\s+(?:Error\(s\)|个错误)')
         Write-Ok ("构建通过：警告 {0} / 错误 {1}" -f
             $(if ($warn.Success) { $warn.Groups[1].Value } else { '?' }),
             $(if ($err.Success) { $err.Groups[1].Value } else { '?' }))
@@ -256,8 +256,9 @@ $stageBodies = @{
             }
 
             $seconds = [math]::Round($watch.Elapsed.TotalSeconds, 1)
-            Add-Content -LiteralPath $summaryPath -Encoding UTF8 -Value
-                ("{0}`t{1}`t{2}`t{3}`t{4}`t{5}" -f $script.Name, $status, $seconds, $passCount, $failCount, $log)
+            # -Value 必须和值写在同一行：换行会被当成命令结束，下一行变成孤立表达式（报 "Missing an argument for parameter 'Value'"）。
+            $line = "{0}`t{1}`t{2}`t{3}`t{4}`t{5}" -f $script.Name, $status, $seconds, $passCount, $failCount, $log
+            Add-Content -LiteralPath $summaryPath -Value $line -Encoding UTF8
             if ($status -eq 'OK') {
                 Write-Host ("    {0,-42} {1,-8} {2,7}s pass={3}" -f $script.Name, $status, $seconds, $passCount)
             }
