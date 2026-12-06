@@ -572,7 +572,7 @@ public static class Program
             模式（Id 与短名都能敲；TUI 里 F6 是列表选择，不再是盲循环）：
               video        （live / 实拍）    视频 · 实拍，收益门槛 5%
               video-movie  （movie / 电影）   视频 · 电影，AMF QP 22/24
-              video-anime  （anime / 动漫）   视频 · 动漫，参数临时（沿用 movie 的 profile 与 22/24）
+              video-anime  （anime / 动漫）   视频 · 动漫，沿用 movie 的 profile 与 22/24（已由 VMAF 扫描定稿）
               video-mmd    （mmd）            视频 · MMD
               image        （photo / 照片）   图片 · 照片，目标格式 Source
               audio        （archive / 音频） 音频 · 归档，收益门槛 2%

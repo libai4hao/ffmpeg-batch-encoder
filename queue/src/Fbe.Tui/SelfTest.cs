@@ -156,7 +156,7 @@ public static class SelfTest
     public const int CoreCheckCount = 129;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 150;
+    public const int EngineCheckCount = 151;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1841,11 +1841,12 @@ public static class SelfTest
             && report.UnknownEncoderCount == 0 && Math.Abs(report.EstimatedSeconds - expected) < 1.0,
             $"gpu={report.GpuCount} cpu={report.CpuCount} skip={report.SkipCount} 未知={report.UnknownEncoderCount} 估时={report.EstimatedSeconds:0.0}s（应 {expected:0.0}s）");
 
-        // 动漫数据：先沿用 movie 一档，并明确标 temporary，界面/预检才能说"临时值"。
+        // 动漫数据（V3.29.4）：沿用 movie 一档，两档码率扫描已定稿，不再标 temporary——
+        // 界面与预检因此不再提示"参数临时"，用户看到的模式名就是最终结论。
         var anime = Modes.Find("动漫");
-        Add("预检", "动漫模式存在、沿用 movie 的 QP 22/24 且标为临时",
+        Add("预检", "动漫模式存在、沿用 movie 的 profile 与 QP 22/24，且参数已定稿（不再标临时）",
             anime is not null && anime.Id == "video-anime" && anime.VideoProfile == "movie"
-            && anime.AmfQpI == 22 && anime.AmfQpP == 24 && anime.Temporary,
+            && anime.AmfQpI == 22 && anime.AmfQpP == 24 && !anime.Temporary,
             anime is null ? "没找到" : $"{anime.Id} profile={anime.VideoProfile} QP={anime.AmfQpI}/{anime.AmfQpP} temporary={anime.Temporary}");
 
         // 输出方式未设置 → 预检直接给阻塞，且不去起引擎（早退路径，不该有进程）。
@@ -1966,6 +1967,23 @@ public static class SelfTest
         var audioBefore = SnapshotHashes(audioDir);
         var videoBefore = SnapshotHashes(videoDir);
         var imageBefore = SnapshotHashes(imageDir);
+
+        // E0 预检走的是引擎 -Plan：它比正式编码早得多，CSV 行里引用的 $script: 变量若只在
+        // "每个文件开始时"初始化，-Plan 路径就会在 StrictMode 下抛"变量未设置"，而这条路径
+        // 在 V3.29.2 之前没有任何端到端覆盖（V3.29.4 实跑动漫预检才发现）。
+        var pfStore = new QueueStore(Path.Combine(state, "preflight-plan"));
+        var pfService = new PreflightService(pfStore, repoRoot, logs);
+        var pfSettings = new BatchSettings
+        {
+            OutputMode = "external",
+            OutputRoot = outRoot,
+            VideoProfile = "live",
+            VideoMinGainPercent = 0
+        };
+        var pf = pfService.Run(new[] { videoDir }, new PreflightOptions { Settings = pfSettings });
+        Add("引擎 E0", "视频预检（引擎 -Plan）跑通并拿到 plannedEncoder",
+            pf.Ok && pf.Files.Count > 0 && !string.IsNullOrEmpty(pf.Files[0].PlannedEncoder),
+            $"ok={pf.Ok} 文件={pf.Files.Count} 编码器={(pf.Files.Count > 0 ? pf.Files[0].PlannedEncoder ?? "(空)" : "(无)")} 阻塞={string.Join(" | ", pf.Blocking)}");
 
         // E1 音频端到端 + 运行中追加 + 运行中拒绝其它类型
         var add = service.Add(new[] { audioDir }, settings);

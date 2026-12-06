@@ -1,5 +1,16 @@
 # Changelog
 
+## V3.29.4 — 动漫参数定稿（2026-12-06）
+
+FR-4 第二段收尾：`EP06` 高码率样本两轮扫描完成，结论与低码率样本一致——**沿用 movie 的 profile 与 QP 22/24，摘掉 `temporary`**。
+
+- 样本 `EP06.mp4`（1920×1080、3.469 Mbps、657 MB），120 秒、`-Repeat 2`、带 VMAF：live 20.26 MB / VMAF 95.392；movie 23.07 MB / 95.544；mmd 28.49 MB / 95.754（两轮产物与 VMAF 完全一致）。
+- 判读：movie 比 live 多 14% 体积换 +0.15 VMAF；mmd 再多 23% 体积只换 +0.21 VMAF，FPS 还从 15.3 掉到 12.8。与 0.46 Mbps 样本（+9% → +0.26、再 +12% → +0.22）同形，两个码率档都指向 movie 是平衡档。
+- `queue/modes.json` 去掉 `"temporary": true`，`Modes.BuiltIn` 同步；`Modes.Temporary` 字段保留（留给下一个还没量过的模式）。
+- 用户可见变化：预检卡与状态行不再提示"（参数临时）"，`fbe-queue --help` 的模式说明改成"已由 VMAF 扫描定稿"。
+- 记录：`docs/2026-12-06-anime-params.md` 增 EP06 一节与"定稿"结论；原始数据 `docs/benchmarks/anime-sweep-20261206-ep06.csv`（已去本机路径）。
+- **顺带修掉一个 V3.29.2 的回归**：视频预检（引擎 `-Plan`）会因 `$script:DecodeAudioFallbackUsed` 只在"每文件开始"初始化而在 `Set-StrictMode` 下抛"变量未设置"，整条预检以 exit=1 失败、预检卡只剩一条阻塞。变量移到批次初始化处，并新增引擎自检 E0（真起引擎跑 `-Plan`，断言 `ok` 且拿到 `plannedEncoder`）——这条路径此前没有端到端覆盖。
+- 自检 129/129，含引擎 151/151；文档一致性 27/27；机读接口 38/38。
 ## V3.29.3 — FR-7 颜色一重（2026-12-06）
 
 FR-7 的"图标 + 颜色 + 文字"三重编码补齐最后一重。**着色只是增强**：`NO_COLOR` 非空、或终端不吃 16 色时，图标与文字已经能说明状态。

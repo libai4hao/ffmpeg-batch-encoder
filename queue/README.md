@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.3（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.4（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -27,7 +27,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 129 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 150 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 151 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -97,8 +97,9 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 产物体积不预估——没有码率模型就不该编一个数。注意 `-Plan` 的 `skipReason` 在计划态是动作标签
 （`ENCODE_AS_IS` / `ENCODE_WITH_SCALE`），只有 `SKIPPED_*` 才算"会被跳过"。
 
-**动漫先上线、参数是临时的（V3.28.2）**：`video-anime`（别名 `anime` / `动漫`）现在就用 `movie` 的 profile 与 AMF QP 22/24，
-`temporary: true` 让预检与界面标注"临时参数"。样片扫描定稿后改 `modes.json` 与 `Compress-Video.ps1` 的 `Profiles` 两处即可。
+**动漫参数已定稿（V3.29.4，此前 V3.28.2–V3.29.3 标临时）**：`video-anime`（别名 `anime` / `动漫`）沿用 `movie` 的 profile 与 AMF QP 22/24。
+0.46 Mbps 与 3.47 Mbps 两档码率、各两轮带 VMAF 的扫描都指向 movie 是平衡档，所以 `temporary` 已摘，
+预检与界面不再提示"参数临时"；证据见 `docs/2026-12-06-anime-params.md`。
 
 **QP 迁移只对新批次生效（V3.28.0）**：QP 进参数指纹，换默认值本来会把存量电影产物从 `SKIPPED_EXISTS`
 打成 `SKIPPED_STALE_EXISTING` 并整库重压。`Compress-Video.ps1` 另算一份「按旧默认 24/26」的签名，
@@ -267,9 +268,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=129 engines=150 -->
+<!-- queue-selftest: core=129 engines=151 -->
 
-`fbe-queue selftest`（129 项核心）与 `fbe-queue selftest --engines`（共 150 项）覆盖：
+`fbe-queue selftest`（129 项核心）与 `fbe-queue selftest --engines`（共 151 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

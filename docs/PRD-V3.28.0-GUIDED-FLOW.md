@@ -1,7 +1,7 @@
 # PRD · V3.28.0 引导式流程（预检 · 风格 · 编码透传 · 运行体验）
 
-- 状态：**已定稿（2026-12-06，PRD §11 六项与两项补充均已确认）**；实现进展——V3.28.2 预检核心与 `fbe preflight`，V3.28.3 冲突/顺序策略，V3.28.4 TUI 预检卡（含段级 `PlannedEncoder`），V3.28.5 F10 设置页与卡内 `O`，V3.28.6 输出位置按类型记忆与混合根问一次（FR-12、R7 的输出根部分）；V3.28.8 修掉复核的四处偏差并交付 `fbe <路径>` 与 `-y`（FR-11、FR-14），V3.28.9 交付 FR-13 混合输入经确认建批；V3.29.0 交付汇总页（FR-8）、`thermal-wait` 可见化（FR-9）、按状态的提示行（FR-6）与宽度降级、颜色编码（FR-7）；V3.29.1 跑通动漫三档扫描并记录（结论：沿用 movie 参数，`temporary` 保留，见 `docs/2026-12-06-anime-params.md`）；V3.29.2 关闭 P-001（复制音频流归因与 `-AudioFallback`），V3.29.3 补齐 FR-7 的颜色一重
-- 基线：V3.29.3 代码
+- 状态：**已定稿（2026-12-06，PRD §11 六项与两项补充均已确认）**；实现进展——V3.28.2 预检核心与 `fbe preflight`，V3.28.3 冲突/顺序策略，V3.28.4 TUI 预检卡（含段级 `PlannedEncoder`），V3.28.5 F10 设置页与卡内 `O`，V3.28.6 输出位置按类型记忆与混合根问一次（FR-12、R7 的输出根部分）；V3.28.8 修掉复核的四处偏差并交付 `fbe <路径>` 与 `-y`（FR-11、FR-14），V3.28.9 交付 FR-13 混合输入经确认建批；V3.29.0 交付汇总页（FR-8）、`thermal-wait` 可见化（FR-9）、按状态的提示行（FR-6）与宽度降级、颜色编码（FR-7）；V3.29.1 跑通动漫三档扫描并记录（结论：沿用 movie 参数，`temporary` 保留，见 `docs/2026-12-06-anime-params.md`）；V3.29.2 关闭 P-001（复制音频流归因与 `-AudioFallback`），V3.29.3 补齐 FR-7 的颜色一重；V3.29.4 用 EP06 高码率样本两轮扫描给动漫参数定稿并摘掉 `temporary`（FR-4 第二段）
+- 基线：V3.29.4 代码
 - 影响范围：`queue/src/Fbe.Queue.Core`（模型、风格、预检、派发顺序、引擎适配）、`queue/src/Fbe.Tui`（界面、CLI、自检）；引擎脚本只增加**可选**机器接口字段与一个视频 profile
 - 关联文档：`docs/DESIGN-UX.md`（交互设计）、`docs/GUIDED-FLOW.md`（流程图）、`docs/PRD-V3.26.0-MIXED-BATCH.md`（混合批次，本 PRD 修订其 R3）、`docs/PRD-V3.23.0-MEDIA-QUEUE.md`（总 PRD）
 
@@ -60,7 +60,7 @@ V3.25.16 到 V3.27.0 三个版本把队列做得更稳（混合批次、逐文�
 | FR-1 | P0 | **预检**：粘贴 / 拖入 / CLI 给路径后先出预检卡，含类型计数、风格、编码分流、跳过原因、输出位置、冲突策略、耗时粗估、节省估算 | 给 12 视频 + 340 图 + 3 音频，卡中类型计数与扫描一致；分流计数 = GPU + CPU + 跳过 = 视频总数 |
 | FR-2 | P0 | **风格数据化**：`modes.json` 定义风格；内置默认编译在程序里，文件缺失或损坏时回退内置并提示一次 | 删除 / 写坏 `modes.json` 后启动成功，状态栏提示一次，风格列表为内置 |
 | FR-3 | P0 | **编码参数透传**：队列视频分支传 `-Encoder`、`-AmfQpI`、`-AmfQpP`（QP 为空则不传，由引擎默认） | `BuildArguments` 在电影风格下含 `-AmfQpI 22 -AmfQpP 24`；实拍风格下不含 `-AmfQp*` |
-| FR-4 | P0 | **动漫风格**：新增视频风格 `anime`。分两段上线——① 风格存在、解析到 `videoProfile=movie` 与 QP 22/24，预检卡标注"临时参数"；② 样片扫描定稿后，引擎 `-Profile anime` 进 `ValidateSet`、`Profiles` 加一行、`modes.json` 改一行 | ① `modes.json` 里 `anime.videoProfile=movie`，`BuildArguments` 对动漫风格含 `-AmfQpI 22 -AmfQpP 24`；② `-Profile anime` 被引擎接受且 `Test-Profile-Consistency` 通过 |
+| FR-4 | P0 | **动漫风格**：新增视频风格 `anime`。分两段上线——① 风格存在、解析到 `videoProfile=movie` 与 QP 22/24，预检卡标注"临时参数"；② 样片扫描定稿。**实际落地（V3.29.4）**：两档码率各两轮的 VMAF 扫描都指向"沿用 movie 是平衡档"，因此第二段不新增引擎 `-Profile anime`，只摘 `temporary` 并把结论写进记录 | ① `modes.json` 里 `anime.videoProfile=movie`，`BuildArguments` 对动漫风格含 `-AmfQpI 22 -AmfQpP 24`；② `temporary` 已摘、预检不再出现"参数临时"告警，证据见 `docs/2026-12-06-anime-params.md` |
 | FR-5 | P1 | **冲突策略**：`skip`（默认）/ `overwrite`（传引擎 `-Overwrite`）；批次创建时锁定 | `overwrite` 批次重跑同一文件重新产出；`skip` 批次得到 `SKIPPED_EXISTS` |
 | FR-6 | P1 | **待命页与运行页重排**：待命页含输入框与最近路径；运行页含双行进度（当前文件 + 总体）；底部提示行只列当前可用的键 | 各状态下底部提示集合与 `DESIGN-UX.md` §4.3 一致（自检按状态断言） |
 | FR-7 | P1 | **视觉规范**：状态图标 + 颜色 + 文字三重编码；宽度降级四档；无色终端用 ASCII 图标 | 宽度 100 / 80 / 60 / 50 的渲染快照分别含 / 不含对应列（`BuildSnapshotText` 纯函数断言）；`StateColorName` 六种状态各异且 `NO_COLOR` 置位时关闭着色 |
@@ -211,7 +211,7 @@ PreflightReport（新增，不落快照）
 | 5 | F2 由"添加"改为"设置" | **不接受**：设置页改用 **F10**，F2 恢复为纯"添加"别名；改输出方式不占功能键（卡内 `O` / `Tab`，以及 F10 设置页） |
 | 6 | 动漫风格的 QP 与 x265 参数 | **按推荐**：用 `Invoke-Benchmark-Sweep.ps1` 在两档代表性样片上扫描，VMAF 复核后定稿 |
 | 补充 a | 是否补 `light-first` | 不补 |
-| 补充 b | 动漫风格是否等扫描完成再上线 | 不等：照样上线，但只在显式选"动漫"时使用，预检卡标注"临时参数" |
+| 补充 b | 动漫风格是否等扫描完成再上线 | 不等：照样上线，但只在显式选"动漫"时使用，预检卡标注"临时参数"（V3.29.4 扫描定稿后该标注已撤） |
 
 ### 11.1 六项决定带来的设计增量（相对本 PRD 首版）
 

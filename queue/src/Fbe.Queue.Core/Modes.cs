@@ -46,8 +46,9 @@ public sealed class ModePreset
     public int? AmfQpP { get; init; }
 
     /// <summary>
-    /// 参数尚未用样片定稿（V3.29.0 的动漫）：界面与预检要明说"临时值"，
-    /// 免得把沿用的 movie 一档当成已经调好的结论。
+    /// 参数尚未用样片定稿（V3.29.0 的动漫曾用它让界面与预检明说"临时值"）。
+    /// V3.29.4 两档码率扫描定稿后已摘：留着这个字段，是为了下一个还没量过的模式能直接标出来，
+    /// 而不是先假装参数是结论。
     /// </summary>
     public bool Temporary { get; init; }
 
@@ -288,12 +289,11 @@ public static class Modes
         },
         new()
         {
-            // 动漫（V3.29.0）：QP 与 x265 参数还没用样片扫描定稿，先沿用 movie 的 profile 与 22/24。
-            // Temporary 只为让界面/预检标注"临时值"，扫描定稿后改这里与 modes.json 两处即可。
+            // 动漫（V3.29.4）：沿用 movie 的 profile 与 22/24，已由两档码率的 VMAF 扫描定稿，
+            // 不再标 Temporary（0.46 Mbps 样本见 docs/2026-12-06-anime-params.md，3.47 Mbps EP06 见同文 §EP06）。
             Id = "video-anime", Label = "视频 · 动漫", Kind = MediaKind.Video,
             Aliases = new[] { "anime", "动漫" },
-            VideoProfile = "movie", VideoMinGainPercent = 5, Encoder = "auto", AmfQpI = 22, AmfQpP = 24,
-            Temporary = true
+            VideoProfile = "movie", VideoMinGainPercent = 5, Encoder = "auto", AmfQpI = 22, AmfQpP = 24
         },
         new()
         {

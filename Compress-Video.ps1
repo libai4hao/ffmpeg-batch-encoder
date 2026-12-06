@@ -463,6 +463,9 @@ $script:Rows = New-Object System.Collections.Generic.List[object]
 # P-001：本文件的解码归因（source|output|unknown，空=没有失败）。每处理一个文件都先清空，
 # 否则上一个文件的归因会带到下一个成功文件的行里。
 $script:DecodeDefect = ""
+# 同上的另一列：兜底是否用过。CSV 行在 -Plan 路径下也会写到它，所以必须在这里先给默认值，
+# 否则 Set-StrictMode 会在预检时抛"变量未设置"（V3.29.4 预检实跑发现）。
+$script:DecodeAudioFallbackUsed = $false
 $script:SavedRowCount = 0
 $script:CompletedFileElapsedSeconds = 0.0
 # Batch ETA is byte-throughput based: only files that really encoded contribute throughput,

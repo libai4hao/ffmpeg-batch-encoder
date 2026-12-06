@@ -1,0 +1,7 @@
+"Combo","Round","Profile","Encoder","RateControl","AmfVbaq","AmfPreAnalysis","X265Pools","X265FrameThreads","DecoderThreads","FilterThreads","EncodeFPS","RealTimeFactor","ProjectedMinutesPerSourceHour","OutputMB","OutputVideoBitrateMbps","CompressionRatio","VMAF","FFmpegLog"
+"pools=4/ft=2","1","live","x265","CRF","False","False","4","2","0","0","15.27","0.637","94.2","20.26","1.414","2.453","95.391774","combo-01-pools-4-ft-2-r1\bench-live-x265-20261206-135058-665-867173ad.ffmpeg.log"
+"pools=4/ft=2","1","movie","x265","CRF","False","False","4","2","0","0","15.41","0.643","93.3","23.07","1.61","2.155","95.544345","combo-01-pools-4-ft-2-r1\bench-movie-x265-20261206-135058-665-867173ad.ffmpeg.log"
+"pools=4/ft=2","1","mmd","x265","CRF","False","False","4","2","0","0","12.82","0.535","112.1","28.49","1.989","1.744","95.753733","combo-01-pools-4-ft-2-r1\bench-mmd-x265-20261206-135058-665-867173ad.ffmpeg.log"
+"pools=4/ft=2","2","live","x265","CRF","False","False","4","2","0","0","16.66","0.695","86.3","20.26","1.414","2.453","95.391774","combo-01-pools-4-ft-2-r2\bench-live-x265-20261206-140846-749-3b0b7f40.ffmpeg.log"
+"pools=4/ft=2","2","movie","x265","CRF","False","False","4","2","0","0","15.19","0.633","94.8","23.07","1.61","2.155","95.544345","combo-01-pools-4-ft-2-r2\bench-movie-x265-20261206-140846-749-3b0b7f40.ffmpeg.log"
+"pools=4/ft=2","2","mmd","x265","CRF","False","False","4","2","0","0","12.99","0.542","110.7","28.49","1.989","1.744","95.753733","combo-01-pools-4-ft-2-r2\bench-mmd-x265-20261206-140846-749-3b0b7f40.ffmpeg.log"
