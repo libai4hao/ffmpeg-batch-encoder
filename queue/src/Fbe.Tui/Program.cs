@@ -753,15 +753,17 @@ public static class Program
             using var service = new QueueService(store, repoRoot, logDir);
             ApplyOverrides(service, mode, output, chunkSize, outputMode, overwrite, order, audioFallback);
             // 换过模式（或从没设过）时输出方式是"未选"：命令行也要一次说清楚，别等派发才报错。
-            if (OutputSettings.NeedsDecision(service.Defaults))
+            // CLI 也是"读队列的一方"：统一走 ViewSnapshot，不直接拿内部可变的 Defaults 引用。
+            var defaults = service.ViewSnapshot().Defaults;
+            if (OutputSettings.NeedsDecision(defaults))
             {
                 Console.Error.WriteLine("还没选输出方式：加 --out <目录>（镜像到指定目录）或 --here（写在源文件旁）后重试。");
                 return 2;
             }
             var outcome = service.Add(inputs, forceUnstable: forceUnstable);
             Console.WriteLine(outcome.Message);
-            Console.WriteLine($"模式：{Modes.Describe(service.Defaults.Mode)}");
-            Console.WriteLine($"输出方式：{OutputModeText(service.Defaults)}");
+            Console.WriteLine($"模式：{Modes.Describe(defaults.Mode)}");
+            Console.WriteLine($"输出方式：{OutputModeText(defaults)}");
             Console.WriteLine($"队列状态目录：{store.StateDir}");
             return outcome.AcceptedCount > 0 || outcome.Import.Rejected.Count == 0 ? 0 : 1;
         }

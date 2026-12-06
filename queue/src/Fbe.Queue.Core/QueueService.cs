@@ -106,17 +106,24 @@ public sealed class QueueService : IDisposable
     /// </summary>
     public int ProgressSaveThrottleSeconds { get; set; } = 10;
 
-    // ---------------- 只读视图（UI 读取；结构性变更都在锁内） ----------------
+    // ---------------- 只读视图（结构性变更都在锁内） ----------------
 
     public MediaKind LockedMediaKind { get { lock (_gate) return _snapshot.LockedMediaKind; } }
     public bool IsPaused { get { lock (_gate) return _paused; } }
+
+    /// <summary>
+    /// 当前批次的**可变引用**。界面禁止使用：<see cref="ViewSnapshot"/> 才是界面入口。
+    /// 保留它是因为自检与内部流程需要直接改段（例如把某段标成终态）。
+    /// </summary>
     public Batch? CurrentBatch { get { lock (_gate) return _snapshot.CurrentBatch; } }
     public IReadOnlyList<Batch> History { get { lock (_gate) return _snapshot.History.ToList(); } }
+
+    /// <summary>正在跑的段的**可变引用**。界面禁止使用，改走 <see cref="QueueViewSnapshot.Running"/>。</summary>
     public Segment? RunningSegment { get { lock (_gate) return _runningGroup?.Segments.FirstOrDefault(); } }
+
     /// <summary>
-    /// 当前批次的段快照（副本）。界面必须用它渲染：直接 foreach CurrentBatch.Segments 时，
-    /// 管道线程的 Add 可能在同一刻 list.Add，List&lt;T&gt; 的枚举器会抛"集合已修改"，
-    /// 在 Terminal.Gui 的定时器回调里就是一次崩溃。
+    /// 当前批次的段数组（浅拷贝：元素仍是内部的可变 Segment）。自检与内部流程用；
+    /// 界面一律走 <see cref="ViewSnapshot"/>，否则管道线程的 Add 会在枚举时抛"集合已修改"。
     /// </summary>
     public Segment[] SegmentsSnapshot()
     {
@@ -128,7 +135,66 @@ public sealed class QueueService : IDisposable
     }
     /// <summary>当前分组大小（分块派发时 &gt;1），界面用来提示"这一趟有多个文件"。</summary>
     public int RunningGroupSize { get { lock (_gate) return _runningGroup?.Segments.Count ?? 0; } }
+
+    /// <summary>默认设置的**可变引用**。界面禁止直接读，改走 <see cref="QueueViewSnapshot.Defaults"/>；写入只走 <see cref="UpdateDefaults"/>。</summary>
     public BatchSettings Defaults { get { lock (_gate) return _snapshot.Defaults; } }
+
+    /// <summary>
+    /// 界面读取队列的唯一入口：在 <c>_gate</c> 内把界面会读的东西一次性深拷出来。
+    /// 副本与内部对象完全脱钩——管道线程 Add、派发线程改段状态都回写不到已取走的快照，
+    /// 界面枚举 <c>CurrentBatch.Segments</c> 也不会和 Add 抢同一个 List&lt;T&gt;。
+    /// 残留边界：引擎进度由 <see cref="EngineRunner"/> 在锁外写到段上，快照可能取到"字段来自不同时刻"的组合
+    /// （只影响显示，不抛异常）；要彻底消除得让进度写也进锁，那是另一件事。
+    /// </summary>
+    public QueueViewSnapshot ViewSnapshot()
+    {
+        lock (_gate)
+        {
+            var batch = _snapshot.CurrentBatch;
+            return new QueueViewSnapshot
+            {
+                LockedMediaKind = _snapshot.LockedMediaKind,
+                IsPaused = _paused,
+                CurrentBatch = batch?.DeepClone(),
+                Running = _runningGroup?.Segments.FirstOrDefault()?.Clone(),
+                Defaults = _snapshot.Defaults.Clone()
+            };
+        }
+    }
+
+    /// <summary>
+    /// 把预检结论（路径 → 编码器）写回当前批次的 Pending 段。
+    /// 以前这段逻辑在界面线程上直接写 <c>segment.PlannedEncoder</c>，不在 <c>_gate</c> 内：
+    /// 派发线程同时在读同一批段，UI 的写入就成了跨线程写。UI 只提交映射，写入在这里加锁做。
+    /// 一组里编码器不一致（混合分辨率/位深）就不标：排序宁可不动，也不能把结论编大。
+    /// </summary>
+    public void ApplyPlan(IReadOnlyDictionary<string, string?> plan)
+    {
+        lock (_gate)
+        {
+            var batch = _snapshot.CurrentBatch;
+            if (batch is null) return;
+
+            foreach (var segment in batch.Segments)
+            {
+                if (segment.State is not SegmentState.Pending) continue;
+
+                string? encoder = null;
+                var consistent = segment.Inputs.Count > 0;
+                foreach (var input in segment.Inputs)
+                {
+                    if (!plan.TryGetValue(input, out var planned) || string.IsNullOrWhiteSpace(planned))
+                    {
+                        consistent = false;
+                        break;
+                    }
+                    encoder ??= planned;
+                    if (!string.Equals(encoder, planned, StringComparison.OrdinalIgnoreCase)) consistent = false;
+                }
+                segment.PlannedEncoder = consistent ? encoder : null;
+            }
+        }
+    }
 
     public void UpdateDefaults(Action<BatchSettings> mutate)
     {
@@ -234,8 +300,12 @@ public sealed class QueueService : IDisposable
 
     // ---------------- 入队（追加） ----------------
 
+    /// <summary>
+    /// 入队（追加）。扫描在锁外做，所以取消只会打断扫描、不会留下半截状态；
+    /// 取消时抛 <see cref="OperationCanceledException"/>，调用方（管道/界面）负责收尾。
+    /// </summary>
     public AddOutcome Add(IEnumerable<string> inputs, BatchSettings? settings = null, bool forceUnstable = false,
-        bool allowMixedKinds = false)
+        bool allowMixedKinds = false, CancellationToken cancellationToken = default)
     {
         var inputList = inputs.Where(i => !string.IsNullOrWhiteSpace(i)).ToList();
 
@@ -263,7 +333,7 @@ public sealed class QueueService : IDisposable
             ForceUnstable = forceUnstable,
             OutputRoot = string.IsNullOrWhiteSpace(outputRoot) ? null : outputRoot,
             KnownPaths = known
-        });
+        }, cancellationToken);
 
         AddOutcome outcome;
         lock (_gate)
@@ -1586,12 +1656,27 @@ public sealed class QueueService : IDisposable
         try { Changed?.Invoke(); } catch { /* UI 异常不影响队列 */ }
     }
 
-    public void Dispose()
+    /// <summary>
+    /// 关闭时等 worker 收敛的上限：覆盖引擎取消宽限（30s）+ 强杀收敛（15s）再加一点余量。
+    /// 超时不代表出错，只代表"引擎不配合"，调用方据此决定要不要放单实例锁。
+    /// </summary>
+    public static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(60);
+
+    private bool _shutdownDone;
+    private bool _converged;
+
+    /// <summary>
+    /// 请求取消并等 worker 收敛（有界等待）。返回 true = worker 已停，可以放锁、进程可以干净退出；
+    /// false = 超时仍未收敛，调用方应保留单实例锁直接退出（另一个实例此时启动会与仍在写快照的 worker 撞车）。
+    /// 幂等：重复调用返回第一次的结果，不会再等一轮。
+    /// </summary>
+    public bool Shutdown(TimeSpan timeout)
     {
-        if (_disposed) return;
+        if (_shutdownDone) return _converged;
+        _shutdownDone = true;
         _disposed = true;
 
-        // 先请求协作取消，再等 worker：反过来的话 worker 只会在 5 秒后再被要求取消。
+        // 先请求协作取消，再等 worker：反过来的话 worker 只会在超时之后才被要求取消。
         var running = _runningGroup;
         if (running is not null && running.Segments.Count > 0)
         {
@@ -1601,7 +1686,8 @@ public sealed class QueueService : IDisposable
 
         _cts.Cancel();
         var stopped = true;
-        try { stopped = _worker is null || _worker.Wait(TimeSpan.FromSeconds(5)); } catch { stopped = false; }
+        try { stopped = _worker is null || _worker.Wait(timeout); } catch { stopped = false; }
+        _converged = stopped;
 
         // worker 还没停下来就不释放 CTS / 信号量：RunAsync 里还会读 ct.IsCancellationRequested、
         // 还会 await _signal.WaitAsync，提前 Dispose 只会把"干净退出"换成未观察的 ObjectDisposedException。
@@ -1611,5 +1697,13 @@ public sealed class QueueService : IDisposable
             _cts.Dispose();
             _signal.Dispose();
         }
+
+        return stopped;
+    }
+
+    public void Dispose()
+    {
+        if (_shutdownDone) return;
+        Shutdown(ShutdownTimeout);
     }
 }

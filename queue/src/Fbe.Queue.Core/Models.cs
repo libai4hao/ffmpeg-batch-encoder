@@ -152,6 +152,49 @@ public sealed class Segment
                                      ? status.StartsWith("SKIPPED", StringComparison.OrdinalIgnoreCase)
                                      : SkipReason is { Length: > 0 } reason
                                        && reason.StartsWith("SKIPPED", StringComparison.OrdinalIgnoreCase)));
+
+    /// <summary>
+    /// 深拷贝一份段（<see cref="Inputs"/> 单独复制）。只给 <see cref="QueueViewSnapshot"/> 用：
+    /// 界面拿到的是与队列内部完全脱钩的副本，管道线程或派发线程再改内部对象也回写不到它。
+    /// 新增字段时必须在这里补上，否则界面会读到默认值——漏一个字段不会报错，只会显示错。
+    /// </summary>
+    public Segment Clone() => new()
+    {
+        Id = Id,
+        Inputs = new List<string>(Inputs),
+        Kind = Kind,
+        PlannedEncoder = PlannedEncoder,
+        State = State,
+        Attempt = Attempt,
+        JobId = JobId,
+        RunGroupId = RunGroupId,
+        ProgressPath = ProgressPath,
+        ResultPath = ResultPath,
+        CancelPath = CancelPath,
+        StartedUtc = StartedUtc,
+        FinishedUtc = FinishedUtc,
+        ExitCode = ExitCode,
+        EngineStatus = EngineStatus,
+        SkipReason = SkipReason,
+        Message = Message,
+        OutputPath = OutputPath,
+        ManifestPath = ManifestPath,
+        ValidationLevel = ValidationLevel,
+        RunId = RunId,
+        FailureReason = FailureReason,
+        Stage = Stage,
+        Percent = Percent,
+        Fps = Fps,
+        Speed = Speed,
+        EtaSeconds = EtaSeconds,
+        Encoder = Encoder,
+        WaitingFor = WaitingFor,
+        LastProgressUtc = LastProgressUtc,
+        CancelRequestedUtc = CancelRequestedUtc,
+        SourceBytes = SourceBytes,
+        OutputBytes = OutputBytes,
+        FileStatus = FileStatus
+    };
 }
 
 /// <summary>入队时锁定的设置快照；全局默认变更只影响之后新建的批次。</summary>
@@ -508,6 +551,43 @@ public sealed class Batch
         var elapsed = firstStart is null ? TimeSpan.Zero : (lastFinish ?? nowUtc) - firstStart.Value;
         return new BatchSummary(ok, skipped, failed, cancelled, interrupted, pending, saved, elapsed);
     }
+
+    /// <summary>
+    /// 深拷贝整批（设置走 <see cref="BatchSettings.Clone"/>，段逐个 <see cref="Segment.Clone"/>）。
+    /// 只给 <see cref="QueueViewSnapshot"/> 用：副本上的 <see cref="Segments"/> 是界面私有的，
+    /// 枚举它不会和管道线程的 Add 抢同一个 List&lt;T&gt;（那是"集合已修改"的来源）。
+    /// 副本仍然是可变类型——界面不写它，写入一律走 <see cref="QueueService.ApplyPlan"/> 这类加锁入口。
+    /// </summary>
+    public Batch DeepClone() => new()
+    {
+        Id = Id,
+        MediaKind = MediaKind,
+        State = State,
+        Settings = Settings.Clone(),
+        Segments = Segments.Select(s => s.Clone()).ToList(),
+        CreatedUtc = CreatedUtc,
+        AppendedCount = AppendedCount
+    };
+}
+
+/// <summary>
+/// 界面读取队列的只读入口：<see cref="QueueService.ViewSnapshot"/> 在 <c>_gate</c> 内一次性深拷出来。
+/// 以前界面直接拿 <c>CurrentBatch</c> / <c>Defaults</c> / <c>RunningSegment</c> 的可变引用去读，
+/// 管道线程一 Add 就是"集合已修改"、预检写回段又不在锁内；现在界面只碰这份副本。
+/// </summary>
+public sealed class QueueViewSnapshot
+{
+    public MediaKind LockedMediaKind { get; init; }
+    public bool IsPaused { get; init; }
+
+    /// <summary>当前批次的深拷贝（没有批次时为 null）。</summary>
+    public Batch? CurrentBatch { get; init; }
+
+    /// <summary>正在跑的段的深拷贝（没有运行中的段时为 null）。</summary>
+    public Segment? Running { get; init; }
+
+    /// <summary>默认设置的克隆。</summary>
+    public BatchSettings Defaults { get; init; } = new();
 }
 
 /// <summary>一次批次汇总的纯数据（见 <see cref="Batch.Summarize"/>）。</summary>

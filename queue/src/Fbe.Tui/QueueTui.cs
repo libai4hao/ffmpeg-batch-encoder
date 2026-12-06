@@ -124,22 +124,24 @@ public static class QueueTui
 
             void Refresh()
             {
-                var batch = service.CurrentBatch;
-                var segments = service.SegmentsSnapshot();
-                var locked = service.LockedMediaKind;
-                var paused = service.IsPaused;
+                // 界面只读这份深拷快照：管道线程 Add、派发线程改段都不会让它抛"集合已修改"。
+                var view = service.ViewSnapshot();
+                var batch = view.CurrentBatch;
+                var segments = batch is null ? Array.Empty<Segment>() : batch.Segments.ToArray();
+                var locked = view.LockedMediaKind;
+                var paused = view.IsPaused;
 
                 var lockText = locked == MediaKind.None ? "锁：无（Idle）" : $"锁：{MediaKinds.KindLabel(locked)}";
                 var stateText = batch is null
                     ? "队列为空"
                     : $"{batch.KindSummary()}批次 {StateLabel(batch.State, paused)}";
-                var defaults = service.Defaults;
+                var defaults = view.Defaults;
                 var modeLabel = Modes.Find(defaults.Mode)?.Label ?? "未设置";
                 var outputLabel = Program.OutputModeText(defaults);
                 status.Text = $"状态：{stateText}    {lockText}    模式 {modeLabel}    输出 {outputLabel}    " +
                               $"段数 {segments.Length}    已暂停：{(paused ? "是" : "否")}";
 
-                var running = service.RunningSegment;
+                var running = view.Running;
                 if (running is null)
                 {
                     current.Text = "当前：无运行任务";
@@ -227,7 +229,7 @@ public static class QueueTui
                 inputLabel.Visible = true;
                 input.Visible = true;
                 input.Text = purpose == "output"
-                    ? (string.IsNullOrWhiteSpace(service.Defaults.OutputRoot) ? "" : service.Defaults.OutputRoot)
+                    ? (string.IsNullOrWhiteSpace(service.ViewSnapshot().Defaults.OutputRoot) ? "" : service.ViewSnapshot().Defaults.OutputRoot)
                     : "";
                 input.SetFocus();
             }
@@ -241,7 +243,7 @@ public static class QueueTui
                 win.SetFocus();
             }
 
-            bool NeedsOutputDecision() => OutputSettings.NeedsDecision(service.Defaults);
+            bool NeedsOutputDecision() => OutputSettings.NeedsDecision(service.ViewSnapshot().Defaults);
 
             // ---------------- 选择面板（模式 / 输出方式 / 帮助） ----------------
             var pickerPurpose = "";
@@ -313,7 +315,7 @@ public static class QueueTui
             void OpenModePicker()
             {
                 var items = Modes.All.Select((m, i) => $"{i + 1}. {m.MenuLine}").ToArray();
-                var current = Modes.Find(service.Defaults.Mode) is { } preset ? Modes.All.ToList().IndexOf(preset) : -1;
+                var current = Modes.Find(service.ViewSnapshot().Defaults.Mode) is { } preset ? Modes.All.ToList().IndexOf(preset) : -1;
                 OpenPicker("mode", "模式（干什么）：", items, current < 0 ? 0 : current);
             }
 
@@ -325,7 +327,7 @@ public static class QueueTui
                     "2. 指定目录…（产物镜像到输出根）",
                     "3. 取消"
                 };
-                var selected = string.Equals(service.Defaults.OutputMode, "source", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+                var selected = string.Equals(service.ViewSnapshot().Defaults.OutputMode, "source", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
                 OpenPicker("output", "输出方式（产物放哪）：", items, selected);
             }
 
@@ -358,8 +360,9 @@ public static class QueueTui
 
             void OpenSettings()
             {
-                var d = service.Defaults;
-                var batch = service.CurrentBatch;
+                var view = service.ViewSnapshot();
+                var d = view.Defaults;
+                var batch = view.CurrentBatch;
                 var scope = batch is null
                     ? "之后新建的批次"
                     : batch.Segments.All(s => s.State == SegmentState.Pending)
@@ -399,7 +402,7 @@ public static class QueueTui
                 {
                     PreflightReport? report;
                     lock (preflightLock) { report = preflightReport; }
-                    var batch = service.CurrentBatch;
+                    var batch = service.ViewSnapshot().CurrentBatch;
                     ClosePicker();
                     if (batch is null || report is null)
                     {
@@ -459,13 +462,14 @@ public static class QueueTui
                     ClosePicker();
                     if (!NeedsOutputDecision())
                     {
-                        PushMessage($"模式 → {preset.Label}（{preset.Summary}）；输出沿用 {Program.OutputModeText(service.Defaults)}" +
-                                    (service.CurrentBatch is null ? "" : "（当前批次设置已锁定，只影响之后新建的批次）"));
+                        var view = service.ViewSnapshot();
+                        PushMessage($"模式 → {preset.Label}（{preset.Summary}）；输出沿用 {Program.OutputModeText(view.Defaults)}" +
+                                    (view.CurrentBatch is null ? "" : "（当前批次设置已锁定，只影响之后新建的批次）"));
                         FinishOutputSetup();
                         return;
                     }
                     PushMessage($"模式 → {preset.Label}（{preset.Summary}）；这类还没定过输出位置，请选一次" +
-                                (service.CurrentBatch is null ? "" : "（当前批次设置已锁定，只影响之后新建的批次）"));
+                                (service.ViewSnapshot().CurrentBatch is null ? "" : "（当前批次设置已锁定，只影响之后新建的批次）"));
                     OpenOutputPicker();
                     return;
                 }
@@ -508,14 +512,14 @@ public static class QueueTui
                             {
                                 "1. 跳过（默认：复用已有产物，一个字节都不动）",
                                 "2. 覆盖（-Overwrite：重压，失败有备份回滚）"
-                            }, string.Equals(service.Defaults.ConflictPolicy, "overwrite", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
+                            }, string.Equals(service.ViewSnapshot().Defaults.ConflictPolicy, "overwrite", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
                             return;
                         case 2:
                             OpenPicker("set-order", "先跑哪一类：", new[]
                             {
                                 "1. 视频优先（视频 → 音频 → 图片）",
                                 "2. 按添加顺序"
-                            }, string.Equals(service.Defaults.OrderPolicy, "as-added", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
+                            }, string.Equals(service.ViewSnapshot().Defaults.OrderPolicy, "as-added", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
                             return;
                         case 3:
                             OpenPicker("set-chunk", "一次派发最多合并几个文件：", new[]
@@ -730,7 +734,7 @@ public static class QueueTui
             void PumpSummary()
             {
                 if (pickerList.Visible || input.Visible) return;
-                var batch = service.CurrentBatch;
+                var batch = service.ViewSnapshot().CurrentBatch;
                 if (batch is null || batch.Segments.Count == 0) return;
                 if (batch.Segments.Any(s => s.State.IsActive())) return;
                 if (summaryShownFor == batch.Id) return;
@@ -743,7 +747,7 @@ public static class QueueTui
             {
                 try
                 {
-                    var jobId = service.CurrentBatch?.Segments.Select(s => s.JobId).FirstOrDefault(id => !string.IsNullOrWhiteSpace(id));
+                    var jobId = service.ViewSnapshot().CurrentBatch?.Segments.Select(s => s.JobId).FirstOrDefault(id => !string.IsNullOrWhiteSpace(id));
                     var dir = string.IsNullOrWhiteSpace(jobId)
                         ? Path.Combine(logDir, "jobs")
                         : Path.Combine(logDir, "jobs", jobId!);
@@ -767,30 +771,15 @@ public static class QueueTui
                 pickerLabel.Text = $"预检结果   Enter {(report.Ok ? "开跑" : "不开跑（有阻塞）")} · Esc 返回";
             }
 
-            /// <summary>把预检结论写到段上：只有它才能让"视频里 GPU 先于 CPU"成立。</summary>
-            void ApplyPlanToSegments(Batch batch, PreflightReport report)
+            /// <summary>
+            /// 把预检结论交给队列写回：UI 只提交 路径 → 编码器 的映射，
+            /// 真正的写入在 <see cref="QueueService.ApplyPlan"/> 的锁内做（以前是 UI 线程直接改段）。
+            /// </summary>
+            void ApplyPlanToSegments(PreflightReport report)
             {
                 var map = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
                 foreach (var file in report.Files) map[file.Path] = file.PlannedEncoder;
-
-                foreach (var segment in batch.Segments)
-                {
-                    if (segment.State is not SegmentState.Pending) continue;
-                    string? encoder = null;
-                    var consistent = segment.Inputs.Count > 0;
-                    foreach (var input in segment.Inputs)
-                    {
-                        if (!map.TryGetValue(input, out var planned) || string.IsNullOrWhiteSpace(planned))
-                        {
-                            consistent = false;
-                            break;
-                        }
-                        encoder ??= planned;
-                        if (!string.Equals(encoder, planned, StringComparison.OrdinalIgnoreCase)) consistent = false;
-                    }
-                    // 一组里编码器不一致（混合分辨率/位深）就不标：排序宁可不动，也不能把结论编大
-                    segment.PlannedEncoder = consistent ? encoder : null;
-                }
+                service.ApplyPlan(map);
             }
 
             bool PreflightReady(Batch batch)
@@ -873,7 +862,7 @@ public static class QueueTui
                     }
                     else
                     {
-                        var batch = service.CurrentBatch;
+                        var batch = service.ViewSnapshot().CurrentBatch;
                         // 队列在这期间变了（又追加了文件）：结果作废，等下次 F5 重跑
                         if (batch is null || preflightFor != SegmentKey(batch)) return;
                         ready = preflightReport;
@@ -889,7 +878,7 @@ public static class QueueTui
                     return;
                 }
 
-                if (service.CurrentBatch is { } current) ApplyPlanToSegments(current, ready);
+                ApplyPlanToSegments(ready);
 
                 // -y：报告干净就直接开跑（等价于用户在卡上按了 Enter）。有阻塞时照样只弹卡——
                 // 自动确认不是"替用户跳过检查"，只省掉那一次按键。
@@ -911,7 +900,7 @@ public static class QueueTui
             {
                 if (pickerList.Visible) return;   // 面板的键处理会再调进来，别重复弹
 
-                var batch = service.CurrentBatch;
+                var batch = service.ViewSnapshot().CurrentBatch;
                 var pending = batch?.CountOf(SegmentState.Pending) ?? 0;
                 var running = batch?.CountOf(SegmentState.Running) ?? 0;
 
@@ -1004,7 +993,7 @@ public static class QueueTui
                 {
                     outputContext = "";
                     InvalidatePreflight();
-                    if (service.CurrentBatch is { } batch && batch.CountOf(SegmentState.Pending) > 0)
+                    if (service.ViewSnapshot().CurrentBatch is { } batch && batch.CountOf(SegmentState.Pending) > 0)
                     {
                         BeginPreflight(batch);
                         return;
@@ -1267,7 +1256,7 @@ public static class QueueTui
                     }
                     // 启动时按"模式 → 输出方式 → 添加"走完一条链；都齐了就直接站在添加状态，
                     // 打开窗口就能拖/粘路径（Esc 随时收起输入行）。
-                    if (string.IsNullOrWhiteSpace(service.Defaults.Mode))
+                    if (string.IsNullOrWhiteSpace(service.ViewSnapshot().Defaults.Mode))
                     {
                         PushMessage("第一次用：先选模式（↑↓ + Enter，Esc 跳过）。");
                         OpenModePicker();
@@ -1291,9 +1280,14 @@ public static class QueueTui
         finally
         {
             Application.Shutdown();
-            pipeCts.Cancel();
-            try { pipeTask.Wait(TimeSpan.FromSeconds(2)); } catch { /* 忽略 */ }
-            mutex.Dispose();
+            // 顺序不能反：先让队列收敛（含引擎进程树），再决定放不放单实例锁。
+            // 以前是先 mutex.Dispose()，而 service 的 Dispose 靠 using 在方法退出才跑，
+            // 于是 worker 可能还在写快照、锁却已经没了——第二个实例能进来一起写。
+            var converged = ShutdownSequence(service, pipeCts, pipeTask, mutex, QueueService.ShutdownTimeout);
+            if (!converged)
+            {
+                Console.Error.WriteLine("队列没在 60 秒内收敛：保留单实例锁直接退出（引擎进程树随进程结束被带走）。");
+            }
         }
 
         return 0;
@@ -1309,6 +1303,31 @@ public static class QueueTui
         var service = new QueueService(store, repoRoot, logDir);
         service.StartWorker();
         return service;
+    }
+
+    /// <summary>
+    /// 关闭序列（抽出来是为了自检能直接调用）：
+    /// 停收管道 → 等在途管道请求 → 等 worker 收敛（有界）→ 收敛了才由持锁线程放锁。
+    /// 返回 worker 是否收敛；未收敛时**保留**单实例锁（不 Release、不 Dispose），
+    /// 让进程退出时由 OS 回收句柄——否则另一个实例会在 worker 还在写快照时启动，两个写入者互相覆盖。
+    /// 必须在创建 mutex 的那个线程上调用：Mutex 的 Release 是线程亲和的。
+    /// </summary>
+    internal static bool ShutdownSequence(QueueService service, CancellationTokenSource? pipeCts, Task? pipeTask,
+        Mutex? mutex, TimeSpan workerTimeout)
+    {
+        try { pipeCts?.Cancel(); } catch { /* 忽略 */ }
+        if (pipeTask is not null)
+        {
+            try { pipeTask.Wait(TimeSpan.FromSeconds(5)); } catch { /* 忽略 */ }
+        }
+
+        var converged = service.Shutdown(workerTimeout);
+        if (converged && mutex is not null)
+        {
+            try { mutex.ReleaseMutex(); } catch { /* 忽略 */ }
+            mutex.Dispose();
+        }
+        return converged;
     }
 
     /// <summary>F1 帮助面板里的按键表（也是这份 TUI 的按键契约，改键要一起改这里和文档）。</summary>
@@ -1820,7 +1839,8 @@ public static class QueueTui
                         }
                     }
 
-                    var outcome = service.Add(paths, forceUnstable: forceUnstable);
+                    // 传 ct：界面关闭时这次扫描必须能被取消，否则关闭序列要白等一次完整的大目录扫描。
+                    var outcome = service.Add(paths, forceUnstable: forceUnstable, cancellationToken: ct);
                     await writer.WriteLineAsync(outcome.Message.Replace("\n", " | ")).ConfigureAwait(false);
                 }
 

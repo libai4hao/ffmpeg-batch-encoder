@@ -43,7 +43,11 @@ public sealed class ImportService
     /// </summary>
     internal Func<FileSystemInfo, FileAttributes> AttributeReader { get; set; } = info => info.Attributes;
 
-    public ImportResult Scan(IEnumerable<string> inputs, ImportOptions options)
+    /// <summary>
+    /// 扫描并分类。取消时抛 <see cref="OperationCanceledException"/>：
+    /// 管道请求可能在扫大目录，界面关闭时必须能打断，不能让关闭序列等一次完整扫描。
+    /// </summary>
+    public ImportResult Scan(IEnumerable<string> inputs, ImportOptions options, CancellationToken cancellationToken = default)
     {
         var result = new ImportResult();
         var seenInThisScan = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -51,6 +55,7 @@ public sealed class ImportService
 
         foreach (var raw in inputs)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(raw)) continue;
 
             string full;
@@ -71,7 +76,7 @@ public sealed class ImportService
 
             if (Directory.Exists(full))
             {
-                ScanDirectory(full, options, result, seenInThisScan, recent);
+                ScanDirectory(full, options, result, seenInThisScan, recent, cancellationToken);
                 continue;
             }
 
@@ -103,7 +108,10 @@ public sealed class ImportService
 
             for (var round = 1; round < rounds && recent.Count > 0; round++)
             {
-                Thread.Sleep(intervalMs);
+                cancellationToken.ThrowIfCancellationRequested();
+                // 用 WaitOne 而不是 Thread.Sleep：取消能在采样间隔里立刻打断，
+                // 否则关闭队列要白等满一个稳定窗口。
+                if (cancellationToken.WaitHandle.WaitOne(intervalMs)) cancellationToken.ThrowIfCancellationRequested();
                 for (var i = recent.Count - 1; i >= 0; i--)
                 {
                     var candidate = recent[i];
@@ -158,13 +166,14 @@ public sealed class ImportService
     }
 
     private void ScanDirectory(string root, ImportOptions options, ImportResult result, HashSet<string> seen,
-        List<ImportCandidate> recent)
+        List<ImportCandidate> recent, CancellationToken cancellationToken)
     {
         var stack = new Stack<string>();
         stack.Push(root);
 
         while (stack.Count > 0)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var dir = stack.Pop();
 
             string[] entries;
@@ -187,6 +196,7 @@ public sealed class ImportService
 
             foreach (var entry in entries)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 FileSystemInfo info;
                 try
                 {

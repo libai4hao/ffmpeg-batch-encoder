@@ -68,12 +68,14 @@ public static class SelfTest
             CoreKeyChecks();
             CoreMetricsChecks();
             CoreThreadChecks(state, repoRoot, logs, work);
+            CoreViewSnapshotChecks(state, repoRoot, logs, work);
             CoreStableChecks(work);
             CoreDispatchWiringCheck(state, repoRoot, logs);
             CoreGateChecks(state, repoRoot, logs);
             CoreCancelFallbackChecks(state, repoRoot, logs, work, videoDir);
             CoreProgressPersistChecks(state, repoRoot, logs, work, videoDir);
             CoreWorkerResilienceChecks(state, repoRoot, logs, work, videoDir);
+            CoreShutdownLifecycleChecks(state, repoRoot, logs, work, videoDir);
             CoreChunkChecks(state, repoRoot, logs, work, videoDir);
             CoreMirrorRootChecks(state, repoRoot, logs, work);
             CoreVolumeAndSkipChecks(state, repoRoot, logs, work);
@@ -156,10 +158,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 147;
+    public const int CoreCheckCount = 154;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 169;
+    public const int EngineCheckCount = 176;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -924,6 +926,106 @@ public static class SelfTest
     }
 
     /// <summary>
+    /// 界面只读快照：界面必须经 <see cref="QueueService.ViewSnapshot"/> 拿深拷副本，
+    /// 不能再直接读 CurrentBatch / Defaults / RunningSegment 的可变引用；
+    /// 预检结论的写回也必须走加锁的 <see cref="QueueService.ApplyPlan"/>，不能在界面线程上改段。
+    /// </summary>
+    private static void CoreViewSnapshotChecks(string state, string repoRoot, string logs, string work)
+    {
+        var srcDir = Path.Combine(work, "view-src");
+        Directory.CreateDirectory(srcDir);
+        var paths = new List<string>();
+        for (var i = 0; i < 12; i++)
+        {
+            WriteDummy(srcDir, $"s{i}.mp4");
+            var path = Path.Combine(srcDir, $"s{i}.mp4");
+            // 稳定判定只看最近 120 秒内改过的文件；把时间戳压老，Add 就不必为每个文件睡 2 秒。
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-30));
+            paths.Add(path);
+        }
+
+        var store = new QueueStore(Path.Combine(state, "view"));
+        using var service = QueueTui.CreateService(store, repoRoot, logs);
+        service.UpdateDefaults(d => OutputSettings.UseSource(d));
+
+        service.Add(new[] { paths[0] });
+        service.Add(new[] { paths[1] });
+
+        service.ApplyPlan(new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+        {
+            [paths[0]] = "amf-hevc",
+            [paths[1]] = "x265"
+        });
+        var segs = service.CurrentBatch!.Segments;
+        var plannedOk = segs[0].PlannedEncoder == "amf-hevc" && segs[1].PlannedEncoder == "x265";
+
+        // 快照取走之后，队列内部再变（改段状态、再写一次结论）都不能回写进快照。
+        var view = service.ViewSnapshot();
+        segs[0].State = SegmentState.Completed;
+        service.ApplyPlan(new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+        {
+            [paths[0]] = "x265",
+            [paths[1]] = "x265"
+        });
+        var frozenOk = segs[0].PlannedEncoder == "amf-hevc";
+
+        Add("视图快照", "预检结论经加锁入口只写 Pending 段",
+            plannedOk && frozenOk,
+            $"写回={plannedOk} 终态段未被改写={frozenOk}（段0={segs[0].PlannedEncoder ?? "(null)"} 段1={segs[1].PlannedEncoder ?? "(null)"}）");
+
+        var detached = view.CurrentBatch is { } snapshot
+                       && snapshot.Segments.Count == 2
+                       && snapshot.Segments.All(s => s.State == SegmentState.Pending)
+                       && snapshot.Segments[0].PlannedEncoder == "amf-hevc"
+                       && !ReferenceEquals(snapshot, service.CurrentBatch)
+                       && !ReferenceEquals(snapshot.Segments[0], service.CurrentBatch!.Segments[0])
+                       && !ReferenceEquals(view.Defaults, service.Defaults);
+        Add("视图快照", "快照与队列内部对象脱钩（改状态/再写结论不回写已取快照）",
+            detached,
+            $"快照段数={view.CurrentBatch?.Segments.Count} 快照状态={view.CurrentBatch?.Segments[0].State} 快照结论={view.CurrentBatch?.Segments[0].PlannedEncoder ?? "(null)"}");
+
+        // 管道线程追加 + 界面线程读快照并发：以前界面直接枚举 CurrentBatch.Segments，
+        // 管道一 Add 就是"集合已修改"，在 Terminal.Gui 的定时器回调里就是一次崩溃。
+        Exception? concurrent = null;
+        var done = false;
+        var adder = Task.Run(() =>
+        {
+            try
+            {
+                for (var i = 2; i < paths.Count; i++) service.Add(new[] { paths[i] });
+            }
+            catch (Exception ex) { concurrent = ex; }
+            finally { done = true; }
+        });
+
+        var reads = 0;
+        var maxSegments = 0;
+        while (!done && concurrent is null)
+        {
+            try
+            {
+                var snap = service.ViewSnapshot();
+                if (snap.CurrentBatch is { } b)
+                {
+                    foreach (var segment in b.Segments)
+                    {
+                        QueueTui.BuildSegmentLine(segment, DateTime.UtcNow, b.Settings.StallTimeoutSeconds, 120);
+                    }
+                    maxSegments = Math.Max(maxSegments, b.Segments.Count);
+                }
+                reads++;
+            }
+            catch (Exception ex) { concurrent = ex; }
+            Thread.Yield();
+        }
+        adder.Wait(TimeSpan.FromSeconds(60));
+
+        Add("视图快照", "管道追加与界面读取并发不抛异常",
+            concurrent is null && reads > 0 && maxSegments > 2,
+            $"读取 {reads} 次 快照最大段数={maxSegments} 异常={concurrent?.GetType().Name ?? "(无)"}");
+    }
+
+    /// <summary>
     /// 线程预算（V3.25.14）：引擎 -1=自动半核、0=交给 ffmpeg 默认、&gt;0=固定；队列必须原样透传。
     /// 以前两处默认都是"全部核"、队列还不传，解码 + 滤镜 + 硬件编码同时满载会把长批次推过高温保护。
     /// </summary>
@@ -1425,6 +1527,144 @@ public static class SelfTest
                 defaults.ProgressSaveThrottleSeconds == 10,
                 $"实际={defaults.ProgressSaveThrottleSeconds}");
         }
+    }
+
+    // ---------------- 退出生命周期（P1） ----------------
+
+    /// <summary>
+    /// 关闭序列的三条底线：
+    /// 1) 导入扫描能被取消——否则界面关闭要白等一次完整的大目录扫描（稳定窗口 2 秒）；
+    /// 2) worker 没收敛时不能放单实例锁——另一个实例会在 worker 还在写快照时启动，两个写入者互相覆盖；
+    /// 3) worker 收敛后必须放锁——否则第二次启动会被自己留下的锁拦住。
+    /// 抢锁一律在另一个线程上做：Mutex 对同一线程是可重入的，同线程 WaitOne(0) 永远成功，测不出问题。
+    /// </summary>
+    private static void CoreShutdownLifecycleChecks(string state, string repoRoot, string logs, string work, string videoDir)
+    {
+        static bool TryAcquireFromOtherThread(string name)
+        {
+            var acquired = false;
+            var probe = Task.Run(() =>
+            {
+                using var other = new Mutex(false, name, out _);
+                if (other.WaitOne(0))
+                {
+                    acquired = true;
+                    other.ReleaseMutex();
+                }
+            });
+            probe.Wait(TimeSpan.FromSeconds(5));
+            return acquired;
+        }
+
+        // 1) 扫描取消：刚写过的文件要等稳定窗口（2 秒），取消必须能在窗口里打断。
+        var cancelDir = Path.Combine(work, "cancel-scan");
+        Directory.CreateDirectory(cancelDir);
+        for (var i = 0; i < 3; i++) WriteDummy(cancelDir, $"c{i}.mp4");
+
+        var importer = new ImportService();
+        using (var cts = new CancellationTokenSource())
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            Exception? thrown = null;
+            var scan = Task.Run(() =>
+            {
+                try
+                {
+                    importer.Scan(new[] { cancelDir },
+                        new ImportOptions { StableSeconds = 2, StableSamples = 3 }, cts.Token);
+                }
+                catch (Exception ex) { thrown = ex; }
+            });
+            Thread.Sleep(200);
+            cts.Cancel();
+            scan.Wait(TimeSpan.FromSeconds(10));
+            sw.Stop();
+
+            Add("退出生命周期", "导入扫描在稳定窗口内可取消（不等满 2 秒）",
+                thrown is OperationCanceledException && sw.Elapsed.TotalSeconds < 1.8,
+                $"耗时={sw.Elapsed.TotalSeconds:0.00}s 异常={thrown?.GetType().Name ?? "(无)"}");
+        }
+
+        // 管道侧同样可取消：Add 必须把 token 传进扫描。
+        var addStore = new QueueStore(Path.Combine(state, "shutdown-add"));
+        using (var service = QueueTui.CreateService(addStore, repoRoot, logs))
+        using (var cts = new CancellationTokenSource())
+        {
+            var settings = new BatchSettings { OutputMode = "source", VideoProfile = "live", VideoMinGainPercent = 0 };
+            Exception? thrown = null;
+            var add = Task.Run(() =>
+            {
+                try { service.Add(new[] { cancelDir }, settings, cancellationToken: cts.Token); }
+                catch (Exception ex) { thrown = ex; }
+            });
+            Thread.Sleep(200);
+            cts.Cancel();
+            add.Wait(TimeSpan.FromSeconds(10));
+
+            Add("退出生命周期", "入队（管道侧）同样能被取消",
+                thrown is OperationCanceledException,
+                $"异常={thrown?.GetType().Name ?? "(无)"}");
+        }
+
+        // 2) 引擎不配合（假引擎不读取消文件）+ 1 秒上限：worker 收不敛，锁必须留着。
+        var fakeEngine = Path.Combine(work, "fake-engine-shutdown.ps1");
+        // 不带 param 块：必须容忍 EngineRunner 传的一长串命名参数（-Profile / -QueueJobId …）
+        File.WriteAllText(fakeEngine,
+            "# 假引擎：只睡，不读取消文件，模拟引擎不配合" + Environment.NewLine +
+            "Start-Sleep -Seconds 600" + Environment.NewLine +
+            "exit 0" + Environment.NewLine);
+
+        var heldName = "fbe-selftest-shutdown-held-" + Guid.NewGuid().ToString("N");
+        var heldMutex = new Mutex(true, heldName);
+        var heldStore = new QueueStore(Path.Combine(state, "shutdown-held"));
+        var held = QueueTui.CreateService(heldStore, repoRoot, logs);
+        held.Runner.ScriptResolver = _ => fakeEngine;
+        held.Add(new[] { Path.Combine(videoDir, "v1.mp4") }, new BatchSettings
+        {
+            OutputMode = "source",
+            VideoProfile = "live",
+            VideoMinGainPercent = 0
+        });
+        held.Start();
+        var running = WaitUntil(() => held.RunningSegment is not null, TimeSpan.FromSeconds(15));
+
+        var converged = QueueTui.ShutdownSequence(held, null, null, heldMutex, TimeSpan.FromSeconds(1));
+        var stolen = TryAcquireFromOtherThread(heldName);
+        Add("退出生命周期", "worker 未收敛时保留单实例锁（另一线程抢锁失败）",
+            running && !converged && !stolen,
+            $"进入运行中={running} 收敛={converged} 被别的线程抢到={stolen}");
+
+        // 收尾：强制终止假引擎让 worker 自己落地（Shutdown 幂等，不会再等一轮）。
+        held.KillCurrent();
+        WaitForIdle(held, TimeSpan.FromSeconds(60));
+        try { heldMutex.ReleaseMutex(); } catch { /* 忽略 */ }
+        heldMutex.Dispose();
+
+        // 3) 引擎配合（假引擎立刻退出）：worker 收敛，锁必须放掉。
+        var quickEngine = Path.Combine(work, "fake-engine-quick.ps1");
+        File.WriteAllText(quickEngine,
+            "# 假引擎：立刻退出，让 worker 正常收敛" + Environment.NewLine +
+            "exit 0" + Environment.NewLine);
+
+        var freeName = "fbe-selftest-shutdown-free-" + Guid.NewGuid().ToString("N");
+        var freeMutex = new Mutex(true, freeName);
+        var freeStore = new QueueStore(Path.Combine(state, "shutdown-free"));
+        var free = QueueTui.CreateService(freeStore, repoRoot, logs);
+        free.Runner.ScriptResolver = _ => quickEngine;
+        free.Add(new[] { Path.Combine(videoDir, "v1.mp4") }, new BatchSettings
+        {
+            OutputMode = "source",
+            VideoProfile = "live",
+            VideoMinGainPercent = 0
+        });
+        free.Start();
+        WaitForIdle(free, TimeSpan.FromSeconds(30));
+
+        var freeConverged = QueueTui.ShutdownSequence(free, null, null, freeMutex, TimeSpan.FromSeconds(10));
+        var acquired = TryAcquireFromOtherThread(freeName);
+        Add("退出生命周期", "worker 收敛后放掉单实例锁（另一线程能抢到）",
+            freeConverged && acquired,
+            $"收敛={freeConverged} 另一线程抢到={acquired}");
     }
 
     // ---------------- 派发线程与管道收尾（V3.29.7） ----------------
