@@ -367,12 +367,18 @@ public static class OutputSettings
 
         if (key == "mixed")
         {
-            var specs = new[] { "video", "image", "audio" }
+            // 混合批次只有"三类都记过、且记得完全一致"才自动回填。缺格不算一致：
+            // 只有 Video 记过时，去掉空值再 Distinct 只剩一个根，旧逻辑会把它当成三类共识悄悄沿用，
+            // 而用户根本没给图片/音频选过输出位置。
+            var kinds = new[] { "video", "image", "audio" };
+            var specs = kinds
                 .Select(k => settings.OutputRoots.TryGetValue(k, out var value) ? value : "")
-                .Where(value => !string.IsNullOrWhiteSpace(value))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
-            if (specs.Length == 1) return ApplySpec(settings, specs[0]);
+            if (specs.All(spec => !string.IsNullOrWhiteSpace(spec))
+                && specs.Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1)
+            {
+                return ApplySpec(settings, specs[0]);
+            }
             Clear(settings);
             return false;
         }

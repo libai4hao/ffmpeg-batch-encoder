@@ -85,18 +85,25 @@ public sealed class PreflightReport
         }
 
         EstimatedSeconds = seconds;
-        EstimateBasis = "AMF 3.0x / x265 0.5x（1080p 基准，按分辨率档位折算）";
+        EstimateBasis = "粗估（非完成时间承诺）：AMF 3.0x / x265 0.5x，1080p 基准，按分辨率档位折算";
     }
 
-    private static double ResolutionFactor(string? resolutionClass)
+    /// <summary>
+    /// 分辨率折算系数。必须按引擎给出的完整类名精确匹配：类名取值只有
+    /// SD_BELOW_720P / HD_720P_CLASS / FHD_1080P_CLASS / QHD_1440P_CLASS / UHD_4K_PLUS_CLASS 五个，
+    /// 用 Contains("720") 会把 SD_BELOW_720P 误判成 720p 档，用 Contains("2160") 则永远匹配不到
+    /// UHD_4K_PLUS_CLASS（3.5 成了死代码）。
+    /// 系数本身是经验值、方向未经各档实测校准（见 Performance-Estimates.md），
+    /// 所以 EstimateBasis 必须标成"粗估"，不能让界面把它当承诺。
+    /// </summary>
+    private static double ResolutionFactor(string? resolutionClass) => resolutionClass switch
     {
-        var cls = resolutionClass ?? "";
-        if (cls.Contains("2160", StringComparison.OrdinalIgnoreCase)) return 3.5;
-        if (cls.Contains("1440", StringComparison.OrdinalIgnoreCase)) return 2.2;
-        if (cls.Contains("1080", StringComparison.OrdinalIgnoreCase)) return 1.0;
-        if (cls.Contains("720", StringComparison.OrdinalIgnoreCase)) return 0.6;
-        return 0.5;
-    }
+        "UHD_4K_PLUS_CLASS" => 3.5,
+        "QHD_1440P_CLASS" => 2.2,
+        "FHD_1080P_CLASS" => 1.0,
+        "HD_720P_CLASS" => 0.6,
+        _ => 0.5
+    };
 }
 
 public sealed class PreflightOptions

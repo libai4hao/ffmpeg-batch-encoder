@@ -34,7 +34,7 @@ fbe-queue audio "D:\Music\In"    --out "D:\Music\Out"      # 音频·归档
 & 'D:\Tools\fbe\fbe-queue.exe'
 ```
 
-只想从源码直接跑（开发时）：`dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release`，然后 `.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe`。发布脚本会写 `fbe-repo.txt` 指回仓库，并在安装目录里的 exe 上跑一遍 139 项自检；细节见根 `README.md` 的「构建与发布」。
+只想从源码直接跑（开发时）：`dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release`，然后 `.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe`。发布脚本会写 `fbe-repo.txt` 指回仓库，并在安装目录里的 exe 上跑一遍 147 项自检；细节见根 `README.md` 的「构建与发布」。
 
 启动后按三步走：**F6 选模式**（列表，↑↓ + Enter）→ **F10 设置页**（第一项就是输出位置：源文件旁 / 指定目录）→ 直接落在**添加状态**，粘贴路径回车入队 → **F5 预检**（卡上 Enter 开跑）。第一次启动时如果还没选过模式，会直接把模式列表摆出来；**输出位置按类型各记一份**（V3.28.6）：换回用过的类型直接沿用上次的根，只有该类型第一次用、或混合输入各类型记的根不一致时才问一次。
 
@@ -142,8 +142,8 @@ AMF QP 只在 GPU（AMF 走 CQP）路径上生效；x265 的质量由 profile �
 
 ```powershell
 .\Test-Docs-Consistency.ps1                                    # 34 项：文档/代码/版本/计数/发布流程一致性
-& 'D:\Tools\fbe\fbe-queue.exe' selftest             # 139 项核心
-& 'D:\Tools\fbe\fbe-queue.exe' selftest --engines   # 161 项，含三引擎真实端到端
+& 'D:\Tools\fbe\fbe-queue.exe' selftest             # 147 项核心
+& 'D:\Tools\fbe\fbe-queue.exe' selftest --engines   # 169 项，含三引擎真实端到端
 ```
 
 队列自检要写临时目录：`%TEMP%` 不可写时会自动退到程序目录旁的 `.fbe-queue\`（并打印一行提示），所以不用先手动改 `$env:TEMP`——自检里没有任何一处绕开这个工作目录直接写 `%TEMP%`（V3.29.6 修掉了最后一处）。

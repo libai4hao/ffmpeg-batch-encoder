@@ -156,10 +156,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 139;
+    public const int CoreCheckCount = 147;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 161;
+    public const int EngineCheckCount = 169;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -205,6 +205,23 @@ public static class SelfTest
         Add("导入", "不支持类型被拒绝",
             unsup.Candidates.Count == 0 && unsup.Rejected.Any(r => r.Reason == RejectReason.Unsupported),
             unsup.Rejected.FirstOrDefault()?.Message ?? "");
+
+        // 属性读取本身会做文件系统访问（文件被删、ACL 变化、网络目录掉线），枚举之后才失败。
+        // 一个 entry 读不到属性不能终止整次扫描：记拒绝、跳过、继续扫其他文件。
+        var flaky = new ImportService
+        {
+            AttributeReader = info => info.Name == "v1.mp4"
+                ? throw new UnauthorizedAccessException("拒绝访问")
+                : info.Attributes
+        };
+        var partial = flaky.Scan(new[] { videoDir }, options);
+        var attrRejected = partial.Rejected
+            .Where(r => r.Message.Contains("属性"))
+            .ToList();
+        Add("导入", "属性读取失败只拒绝该 entry",
+            partial.Candidates.Count == 1 && attrRejected.Count == 1
+                && attrRejected[0].Path.EndsWith("v1.mp4", StringComparison.OrdinalIgnoreCase),
+            $"候选 {partial.Candidates.Count}（应为 1）/ 属性拒绝 {attrRejected.Count}（应为 1）");
     }
 
     private static void CoreTypeLockChecks(string state, string repoRoot, string logs,
@@ -403,6 +420,49 @@ public static class SelfTest
         Add("输出记忆", "混合各类型根不一致时问一次；选完后三类共用一个根",
             mixedAsked && afterMixed == "V:\\mixed-out",
             $"混合需询问={mixedAsked} 之后回到视频={afterMixed}");
+
+        // 混合模式只在三类都记过、且记得完全一致时才自动回填。
+        // 少一格不能算"一致"：只有 Video 记过时，去掉空值后 Distinct 只剩一个根，
+        // 旧逻辑会把它当成三类共识悄悄沿用，用户根本没为图片/音频选过输出位置。
+        var onlyVideo = new BatchSettings();
+        Modes.Find("video")!.Apply(onlyVideo);
+        OutputSettings.UseExternal(onlyVideo, "V:\\video-out");
+        Modes.Find("mixed")!.ApplyForModeSwitch(onlyVideo);
+        var onlyVideoAsked = OutputSettings.NeedsDecision(onlyVideo);
+        var onlyVideoRoot = onlyVideo.OutputRoot;
+
+        var sameThree = new BatchSettings();
+        Modes.Find("video")!.Apply(sameThree);
+        OutputSettings.UseExternal(sameThree, "V:\\all-out");
+        Modes.Find("image")!.ApplyForModeSwitch(sameThree);
+        OutputSettings.UseExternal(sameThree, "V:\\all-out");
+        Modes.Find("audio")!.ApplyForModeSwitch(sameThree);
+        OutputSettings.UseExternal(sameThree, "V:\\all-out");
+        Modes.Find("mixed")!.ApplyForModeSwitch(sameThree);
+        var sameThreeAuto = !OutputSettings.NeedsDecision(sameThree) && sameThree.OutputRoot == "V:\\all-out";
+
+        var conflictThree = new BatchSettings();
+        Modes.Find("video")!.Apply(conflictThree);
+        OutputSettings.UseExternal(conflictThree, "V:\\video-out");
+        Modes.Find("image")!.ApplyForModeSwitch(conflictThree);
+        OutputSettings.UseExternal(conflictThree, "V:\\image-out");
+        Modes.Find("audio")!.ApplyForModeSwitch(conflictThree);
+        OutputSettings.UseExternal(conflictThree, "V:\\video-out");
+        Modes.Find("mixed")!.ApplyForModeSwitch(conflictThree);
+        var conflictAsked = OutputSettings.NeedsDecision(conflictThree)
+            && conflictThree.OutputRoot.Length == 0;
+
+        Add("输出记忆", "混合模式：只有 Video 记过时仍要问（缺格不等于一致）",
+            onlyVideoAsked && onlyVideoRoot.Length == 0,
+            $"需询问={onlyVideoAsked} 根='{onlyVideoRoot}'");
+
+        Add("输出记忆", "混合模式：三类记忆一致时自动回填",
+            sameThreeAuto,
+            $"mode={sameThree.Mode} 根='{sameThree.OutputRoot}' needs={OutputSettings.NeedsDecision(sameThree)}");
+
+        Add("输出记忆", "混合模式：三类记忆不一致时清空并问一次",
+            conflictAsked,
+            $"需询问={conflictAsked} 根='{conflictThree.OutputRoot}'");
 
         // 已入队的批次设置是锁定的：切模式只改"下一批"，不能把在排队的文件挪走
         var stateSwitch = Path.Combine(state, "switch");
@@ -1696,6 +1756,35 @@ public static class SelfTest
             && progressB.Stage == "encode" && Math.Abs(progressB.Percent - 50) < 0.01,
             $"A={progressA.Stage}/{progressA.Percent} B={progressB.Stage}/{progressB.Percent}");
 
+        // 协议兜底：带 source 的行如果一个段都匹配不上，说明引擎报的文件不在这个组里
+        // （引擎版本错配、路径被改写、组被重新分块）。旧行为是回退到整组，一条 file-done
+        // 就能把全组都标成完成并写上同一个输出路径。
+        var missA = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\p\m1.mp4" }, State = SegmentState.Running };
+        var missB = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\p\m2.mp4" }, State = SegmentState.Running };
+        var missGroup = new RunGroup { Segments = new[] { missA, missB } };
+        var missErrors = new List<string>();
+        EngineRunner.ApplyProgressLine(
+            "{\"stage\":\"file-done\",\"percent\":100,\"source\":\"D:\\\\elsewhere\\\\ghost.mp4\",\"index\":1,\"total\":2,\"status\":\"SUCCESS\",\"output\":\"D:\\\\out\\\\ghost.mp4\"}",
+            missGroup, (stage, source) => missErrors.Add($"{stage}|{source}"));
+        Add("进度归属", "带 source 却匹配不到任何段时整行丢弃并记协议错误，不把终态写给整组",
+            missErrors.Count == 1 && missErrors[0] == "file-done|D:\\elsewhere\\ghost.mp4"
+            && missA.State == SegmentState.Running && missB.State == SegmentState.Running
+            && missA.FileStatus is null && missB.FileStatus is null
+            && missA.OutputPath is null && missB.OutputPath is null && missA.FinishedUtc is null,
+            $"协议错误={missErrors.Count}（{string.Join(",", missErrors)}）A={missA.State}/{missA.FileStatus ?? "(空)"}/{missA.OutputPath ?? "(空)"} B={missB.State}/{missB.FileStatus ?? "(空)"}/{missB.OutputPath ?? "(空)"}");
+
+        // 温控是批次级事件：引擎写的是传感器来源而不是文件路径，不能按 source 归属。
+        var sensor = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\p\s1.mp4" }, State = SegmentState.Running };
+        var sensorGroup = new RunGroup { Segments = new[] { sensor } };
+        var sensorErrors = new List<string>();
+        EngineRunner.ApplyProgressLine(
+            "{\"stage\":\"thermal-wait\",\"percent\":40,\"source\":\"gpu-hotspot\",\"index\":1,\"total\":3,\"celsius\":81.2}",
+            sensorGroup, (stage, source) => sensorErrors.Add($"{stage}|{source}"));
+        Add("进度归属", "thermal-wait 带非路径 source 时仍作用于整组（批次级事件不按 source 归属）",
+            sensorErrors.Count == 0 && sensor.WaitingFor is not null
+            && sensor.WaitingFor.Contains("降温等待", StringComparison.Ordinal),
+            $"协议错误={sensorErrors.Count} 等待={sensor.WaitingFor ?? "(空)"}");
+
         // V3.27.0：分块组里先完成的文件不能被“整组失败/取消”改判。
         var earlyA = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\p\x.mp4" } };
         var earlyB = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\p\y.mp4" } };
@@ -2064,6 +2153,40 @@ public static class SelfTest
             report.GpuCount == 1 && report.CpuCount == 1 && report.SkipCount == 1
             && report.UnknownEncoderCount == 0 && Math.Abs(report.EstimatedSeconds - expected) < 1.0,
             $"gpu={report.GpuCount} cpu={report.CpuCount} skip={report.SkipCount} 未知={report.UnknownEncoderCount} 估时={report.EstimatedSeconds:0.0}s（应 {expected:0.0}s）");
+
+        // 分辨率档位必须按精确类名匹配：Contains("720") 会把 SD_BELOW_720P 误命中 0.6，
+        // Contains("2160") 对 UHD_4K_PLUS_CLASS 根本不命中（3.5 是死代码）。
+        var tiers = new (string? Class, double Factor)[]
+        {
+            ("UHD_4K_PLUS_CLASS", 3.5),
+            ("QHD_1440P_CLASS", 2.2),
+            ("FHD_1080P_CLASS", 1.0),
+            ("HD_720P_CLASS", 0.6),
+            ("SD_BELOW_720P", 0.5),
+            (null, 0.5)
+        };
+        var tierOk = true;
+        var tierDetail = new List<string>();
+        foreach (var (cls, factor) in tiers)
+        {
+            var probe = new PreflightReport();
+            probe.Files.Add(new PreflightFile
+            {
+                Path = "t.mp4", Kind = MediaKind.Video, Status = "PLANNED",
+                PlannedEncoder = "amf-hevc", DurationSeconds = 100, ResolutionClass = cls
+            });
+            probe.Recount();
+            var expectedSeconds = 100 / (3.0 * factor);
+            var ok = Math.Abs(probe.EstimatedSeconds - expectedSeconds) < 0.01;
+            if (!ok) tierOk = false;
+            tierDetail.Add($"{cls ?? "(null)"}={probe.EstimatedSeconds:0.00}s(应 {expectedSeconds:0.00})");
+        }
+        Add("预检", "分辨率档位按精确类名折算（SD 不误命中 720p，4K 档真正生效）",
+            tierOk, string.Join(" ", tierDetail));
+
+        Add("预检", "估时明确标注为粗估而非完成时间承诺",
+            report.EstimateBasis.Contains("粗估") && report.EstimateBasis.Contains("1080p"),
+            report.EstimateBasis);
 
         // 动漫数据（V3.29.4）：沿用 movie 一档，两档码率扫描已定稿，不再标 temporary——
         // 界面与预检因此不再提示"参数临时"，用户看到的模式名就是最终结论。

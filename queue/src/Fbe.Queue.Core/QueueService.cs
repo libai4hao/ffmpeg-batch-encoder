@@ -1020,8 +1020,10 @@ public sealed class QueueService : IDisposable
     {
         var policy = batch.Settings.OrderPolicy;
         if (!string.Equals(policy, "video-first", StringComparison.OrdinalIgnoreCase)) return pending;
-        // 同类内再按预检结论排（V3.28.4）：GPU 一次只吃一条，CPU 能与它并行又不抢同一张卡，
-        // 所以先把 AMF 的段推上去，让 x265 的段在 GPU 跑的同时填进来。
+        // 同类内再按预检结论排（V3.28.4）：先把 AMF 的段推上去，x265 的段排在后面。
+        // 注意这只改变"谁先当队首"，不产生并发——派发线程一次只 await 一个组（见 WorkerIterationAsync），
+        // 单 Worker 的前提是宁可不并行也不让两个编码任务争同一张卡/同一批 CPU。
+        // 真要 AMF 与 x265 并行，必须另外设计 GPU/CPU 资源配额与调度，不能靠这里的顺序。
         // PlannedEncoder 为 null（没预检）时 EncoderRank 都给中间值，顺序与之前完全一致。
         return pending
             .OrderBy(s => KindRank(batch.KindOf(s)))

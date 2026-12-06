@@ -551,6 +551,14 @@ public sealed class EngineRunner
         int exitCode;
         ResultDto? result;
 
+        // 进度行里的 source 匹配不到组内任何段：记进事件日志和作业日志，别让它静默消失。
+        void OnProtocolError(string stage, string source)
+        {
+            LogLine(logPath, $"[queue] 进度协议错误：stage={stage} 的 source 不在本组内，已丢弃该行（source={source}）。");
+            try { _store.AppendEvent("progress-source-unmatched", new { jobId, stage, source }); }
+            catch { /* 事件写失败不影响收尾 */ }
+        }
+
         try
         {
             while (true)
@@ -561,7 +569,7 @@ public sealed class EngineRunner
                     try { File.WriteAllText(cancelPath, "cancel"); } catch { /* 忽略 */ }
                 }
 
-                progressOffset = ReadProgress(progressPath, progressOffset, remainder, group, onProgress);
+                progressOffset = ReadProgress(progressPath, progressOffset, remainder, group, onProgress, OnProtocolError);
 
                 if (job.CancelRequestedUtc is not null)
                 {
@@ -612,7 +620,7 @@ public sealed class EngineRunner
             }
 
             // 收尾再读一次进度，拿到最终 publish 阶段
-            ReadProgress(progressPath, progressOffset, remainder, group, onProgress);
+            ReadProgress(progressPath, progressOffset, remainder, group, onProgress, OnProtocolError);
 
             // 必须在 Dispose 之前取：Dispose 之后 ExitCode 读不到
             exitCode = SafeExitCode(process);
@@ -878,6 +886,9 @@ public sealed class EngineRunner
     /// 先解码再切行会把那一行解坏并静默丢弃。
     /// </summary>
     internal static long ReadProgress(string path, long offset, List<byte> remainder, RunGroup group, Action<Segment> onProgress)
+        => ReadProgress(path, offset, remainder, group, onProgress, null);
+
+    internal static long ReadProgress(string path, long offset, List<byte> remainder, RunGroup group, Action<Segment> onProgress, Action<string, string>? onProtocolError)
     {
         if (!File.Exists(path)) return offset;
 
@@ -907,7 +918,7 @@ public sealed class EngineRunner
 
             foreach (var line in complete.Split('\n', StringSplitOptions.RemoveEmptyEntries))
             {
-                ApplyProgressLine(line.Trim(), group);
+                ApplyProgressLine(line.Trim(), group, onProtocolError);
             }
 
             foreach (var segment in group.Segments) onProgress(segment);
@@ -919,7 +930,19 @@ public sealed class EngineRunner
         }
     }
 
+    /// <summary>进度行的 stage 是不是"针对某一个文件"的。批次级事件（温控、整批探针）不按 source 归属。</summary>
+    private static bool IsFileScopedStage(string? stage) =>
+        string.Equals(stage, "file-start", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(stage, "file-done", StringComparison.OrdinalIgnoreCase);
+
     internal static void ApplyProgressLine(string line, RunGroup group)
+        => ApplyProgressLine(line, group, null);
+
+    /// <param name="onProtocolError">
+    /// 带 source 却匹配不到组内任何段时回调（stage + source），调用方负责落事件日志。
+    /// 留空表示只丢这一行。
+    /// </param>
+    internal static void ApplyProgressLine(string line, RunGroup group, Action<string, string>? onProtocolError)
     {
         if (line.Length == 0 || line[0] != '{') return;
         try
@@ -977,7 +1000,18 @@ public sealed class EngineRunner
                 var matched = group.Segments
                     .Where(s => s.Inputs.Any(i => string.Equals(NormalizeForCompare(i), NormalizeForCompare(source), StringComparison.OrdinalIgnoreCase)))
                     .ToList();
-                if (matched.Count > 0) targets = matched;
+                if (matched.Count > 0)
+                {
+                    targets = matched;
+                }
+                else if (IsFileScopedStage(stage))
+                {
+                    // 引擎报的文件不在这个组里（版本错配、路径被改写、组被重新分块）。
+                    // 回退到整组会让一条 file-done 把全组都标成完成并写上同一个输出路径，
+                    // 所以整行丢弃并报协议错误，让组按引擎 result 的真实结局收场。
+                    onProtocolError?.Invoke(stage ?? "(无 stage)", source);
+                    return;
+                }
             }
             if (targets.Count < group.Segments.Count && percent.HasValue && index.HasValue && total is > 0)
             {

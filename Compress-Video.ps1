@@ -749,7 +749,9 @@ function Wait-ThermalHeadroom {
     # FR-9：等待必须是一条能被队列读到的进度记录，否则前端只能看到"进度不动了"。
     # percent 取文件边界口径（(index-1)/total），不伪造编码进度。
     $boundaryPercent = [math]::Max(0.0, (($Index - 1) / [math]::Max(1, $Total)) * 100.0)
-    $waitData = @{ celsius = [math]::Round($reading.Celsius, 1); threshold = $ThermalMaxC; resumeC = $resumeC; index = $Index; total = $Total; source = $reading.Source }
+    # 温控是批次级事件：这里写的是传感器来源，不是文件路径，不能占用 source 键
+    # （队列按 source 把进度归到单个文件，用它会让这一行匹配不到任何段）。
+    $waitData = @{ celsius = [math]::Round($reading.Celsius, 1); threshold = $ThermalMaxC; resumeC = $resumeC; index = $Index; total = $Total; sensorSource = $reading.Source }
     Write-QueueProgress "thermal-wait" $boundaryPercent $waitData
     $deadline = (Get-Date).AddMinutes($ThermalMaxWaitMinutes)
     $lastSampleC = $reading.Celsius

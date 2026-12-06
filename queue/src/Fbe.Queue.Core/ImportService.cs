@@ -37,6 +37,12 @@ public sealed class ImportService
         "_logs", "_ffmpeg-reports", "$RECYCLE.BIN", "System Volume Information"
     };
 
+    /// <summary>
+    /// 属性读取入口。默认值直接读 <see cref="FileSystemInfo.Attributes"/>；自检可换成抛异常的版本，
+    /// 用来验证"一个 entry 读不到属性只拒绝它自己、不终止整次扫描"。
+    /// </summary>
+    internal Func<FileSystemInfo, FileAttributes> AttributeReader { get; set; } = info => info.Attributes;
+
     public ImportResult Scan(IEnumerable<string> inputs, ImportOptions options)
     {
         var result = new ImportResult();
@@ -191,7 +197,24 @@ public sealed class ImportService
                     continue;
                 }
 
-                var attrs = info.Attributes;
+                FileAttributes attrs;
+                try
+                {
+                    // Attributes 本身会做文件系统访问：entry 枚举之后被删、ACL 变化、网络目录掉线都会在这里抛。
+                    // 一个 entry 读不到属性只能拒绝它自己，不能终止整次扫描。
+                    attrs = AttributeReader(info);
+                }
+                catch (Exception ex)
+                {
+                    result.Rejected.Add(new ImportReject
+                    {
+                        Path = entry,
+                        Reason = RejectReason.NotFound,
+                        Message = $"无法读取属性：{ex.Message}"
+                    });
+                    continue;
+                }
+
                 if (attrs.HasFlag(FileAttributes.ReparsePoint)) continue;      // 不跟随 junction / 符号链接
                 if (attrs.HasFlag(FileAttributes.Hidden) || attrs.HasFlag(FileAttributes.System)) continue;
 
