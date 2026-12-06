@@ -1,6 +1,6 @@
-﻿# fbe-queue：媒体队列 TUI 前端（MVP）
+# fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.12（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.13（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -26,8 +26,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 155 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 177 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 157 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 179 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -91,10 +91,23 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 卡上的 `plannedEncoder` 会写进 `Segment.PlannedEncoder`（一段内结论一致才写），
 `OrderPending` 因此在同类内按 `amf-hevc → 未知 → x265` 排：GPU 先跑，CPU 段随后填进来。
 
+**预检可取消、失败不拦开始（V3.29.13）**：预检跑着的时候 `Esc` 就是取消——引擎 `-Plan` 的进程树被终止、
+`preflight-*` 临时目录丢掉、状态回到"没跑过"；关窗口时也会先取消并有界等它收尾（不再留孤儿 `pwsh`）。
+引擎 `-Plan` 的技术性失败（起不来 / 超时 / 没吐 `result.json`）只降级成报告里的"计划不可用"，
+**不阻断开始**（PRD R10）：卡头会写"计划不可用（不拦开始）"，`Enter` 照常派发，只是 GPU/CPU 统计与估时不可信。
+真正的启动阻断仍只有三种：输出方式没定 / 输出根不可写 / 没有可处理的媒体文件。
+
+**无人值守（V3.29.13）**：`fbe-queue [模式] <路径...> -y [--out <目录> | --here]` 不再开 TUI——
+入队 → 预检 → 开跑 → 等全部段终态 → 打印汇总并退出，适合计划任务。
+退出码 `0` 全成功/跳过、`1` 有失败或中断、`2` 用法/配置/启动阻断（本次未开跑）、`130` 被 `Ctrl+C` 取消
+（第一次是取消整批、引擎按文件边界收尾；再按一次直接退出）。已有实例在跑时直接报错退出，不会把任务交给它。
+需要人做决定的那一步（输出方式没定、输出根不可写、预检有启动阻断）一律报错退出，绝不弹面板等按键。
+
 **预检（V3.28.2）**：`fbe-queue preflight [模式] <路径...> --out <目录> [--json]` 在开跑前给结论——
 扫描、校验输出方式与输出根可写、按卷对视频跑一次引擎 `-Plan`（命令行走 `EngineRunner.BuildArguments`，
 与真正派发同一条），汇总「GPU 几个 / CPU 几个 / 跳过几个 / 源大小 / 预计耗时」。
-退出码 `0` 可跑、`1` 有阻塞（未选输出方式、输出根不可写、没有可处理文件、`-Plan` 失败）、`2` 用法错。
+退出码 `0` 可跑、`1` 有启动阻断（未选输出方式、输出根不可写、没有可处理文件）、`2` 用法错；
+`-Plan` 的技术性失败不算 `1`，只在报告里进 `planUnavailable`（`--json` 里同时给 `planComplete`）。
 只覆盖视频：图片与音频引擎的 `-WhatIf` 是 `Write-Host` 文本、没有机读结果，报告里只给数量并标「未预检」。
 估时是经验倍速（AMF 3.0x / x265 0.5x，按分辨率档位折算），`estimateBasis` 一起显示，别当 benchmark；
 产物体积不预估——没有码率模型就不该编一个数。注意 `-Plan` 的 `skipReason` 在计划态是动作标签
@@ -272,9 +285,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=155 engines=177 -->
+<!-- queue-selftest: core=157 engines=179 -->
 
-`fbe-queue selftest`（155 项核心）与 `fbe-queue selftest --engines`（共 177 项）覆盖：
+`fbe-queue selftest`（157 项核心）与 `fbe-queue selftest --engines`（共 179 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

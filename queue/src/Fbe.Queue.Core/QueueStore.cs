@@ -58,18 +58,29 @@ public sealed class QueueStore
                     var json = File.ReadAllText(candidate, Encoding.UTF8);
                     var snapshot = JsonSerializer.Deserialize<QueueSnapshot>(json, JsonOptions);
                     if (snapshot is not null) return snapshot;
+
+                    // 反序列化成功但内容为 null：按损坏处理，退到 .bak
+                    QuarantineLocked(candidate, "快照内容为 null");
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException)
                 {
                     // 坏快照不静默丢弃：改名留证，再退到 .bak
-                    var quarantine = candidate + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
-                    try { File.Move(candidate, quarantine, true); } catch { /* 尽力而为 */ }
-                    AppendEventLocked("snapshot-corrupt", new { path = candidate, error = ex.Message });
+                    QuarantineLocked(candidate, ex.Message);
                 }
+                // 其余异常（UnauthorizedAccess / IOException / 安全策略）**不**当成"队列是空的"：
+                // 那会让程序拿一份空快照覆盖掉真实队列。交给调用方明确报错（V3.29.13）。
             }
 
             return new QueueSnapshot();
         }
+    }
+
+    /// <summary>把读不动的快照改名留证并记一条事件；改名失败也不能盖住原始异常。</summary>
+    private void QuarantineLocked(string candidate, string error)
+    {
+        var quarantine = candidate + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+        try { File.Move(candidate, quarantine, true); } catch { /* 尽力而为 */ }
+        AppendEventLocked("snapshot-corrupt", new { path = candidate, error });
     }
 
     public void Save(QueueSnapshot snapshot)

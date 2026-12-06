@@ -106,6 +106,13 @@ public static class Program
 
                 case "tui":
                 {
+                    // V3.29.13：`fbe-queue <路径> -y` 是给计划任务用的，不能再开 TUI——
+                    // 只要还需要人做一次选择（输出方式、混合确认、预检阻塞），面板就会一直挂在那儿等按键。
+                    if (parsed.Yes && parsed.InitialPaths.Count > 0)
+                    {
+                        return RunHeadless(stateDir, repoRoot, logDir, parsed);
+                    }
+
                     // `fbe-queue "D:\in"`（FR-11）：第一个词是路径 → 入队 + 弹预检卡，而不是"未知命令"。
                     // 已经有实例在跑时交给它（单写入者约定），否则自己开 TUI 并把路径带进去。
                     if (parsed.InitialPaths.Count > 0
@@ -313,7 +320,10 @@ public static class Program
         /// <summary>`fbe-queue "D:\in"` 这种"第一个词就是路径"的写法：路径带进 TUI 直接入队（FR-11）。</summary>
         public List<string> InitialPaths { get; } = new();
 
-        /// <summary>-y / --yes：预检通过就自动开跑（FR-14）。有阻塞项时仍然只弹卡。</summary>
+        /// <summary>
+        /// -y / --yes：无人值守执行（FR-14，V3.29.13 起有路径时不再开 TUI）。
+        /// 入队 → 预检 → 开跑 → 等跑完，按结果给退出码；需要人做决定时直接失败退出。
+        /// </summary>
         public bool Yes { get; set; }
         /// <summary>P-001：off（默认）/ reencode。只写默认设置，建批时冻结。</summary>
         public string? AudioFallback { get; set; }
@@ -487,6 +497,13 @@ public static class Program
             if (report.Warnings.Count > 6) Console.WriteLine($"    … 另有 {report.Warnings.Count - 6} 条");
         }
 
+        if (report.PlanUnavailable.Count > 0)
+        {
+            Console.WriteLine("  计划不可用（不阻断开始：统计与估时不完整）");
+            foreach (var item in report.PlanUnavailable.Take(3)) Console.WriteLine($"    ! {item}");
+            if (report.PlanUnavailable.Count > 3) Console.WriteLine($"    … 另有 {report.PlanUnavailable.Count - 3} 条");
+        }
+
         if (report.Blocking.Count > 0)
         {
             Console.WriteLine("  阻塞");
@@ -495,7 +512,9 @@ public static class Program
             return;
         }
 
-        Console.WriteLine("结论：可以开跑（TUI 里 Enter / F5）。");
+        Console.WriteLine(report.PlanComplete
+            ? "结论：可以开跑（TUI 里 Enter / F5）。"
+            : "结论：可以开跑，但预检计划不完整——编码器分流与耗时会按请求参数走，界面上的统计与估时不可信。");
     }
 
     private static void WritePreflightJson(BatchSettings settings, PreflightReport report)
@@ -523,6 +542,8 @@ public static class Program
             rejected = report.Rejected,
             warnings = report.Warnings,
             blocking = report.Blocking,
+            planComplete = report.PlanComplete,
+            planUnavailable = report.PlanUnavailable,
             files = report.Files.Select(f => new
             {
                 path = f.Path,
@@ -580,7 +601,7 @@ public static class Program
               fbe-queue video "D:\in" --here                视频·实拍，产物写在源文件旁（不覆盖）
               fbe-queue image "D:\pics" --out "D:\Out"      图片·照片
               fbe-queue "D:\in"                             第一个词是路径也行：入队 → 预检卡 → Enter 开跑
-              fbe-queue "D:\in" -y                          同上，但预检无阻塞就直接开跑（有阻塞仍只弹卡）
+              fbe-queue "D:\in" -y                          无人值守：入队 → 预检 → 开跑 → 等跑完再退出（不弹界面）
               fbe-queue                                      启动 TUI：F6 选模式 → F10 选输出方式 → Enter 加文件
 
             命令：
@@ -619,7 +640,8 @@ public static class Program
               --chunk-size <N>     视频/音频一次派发最多合并 N 个文件（默认 1 = 每文件一个进程）；
                                    只对之后新建的批次生效，已入队的批次设置已锁定
               --force-unstable     稳定判定没过（仍在写入）的文件也收进队列；会在消息里单独点名
-              -y / --yes           预检无阻塞就直接开跑（有阻塞项时仍然只弹卡，不会绕过检查）
+              -y / --yes           无人值守执行：有路径时不开 TUI，入队 → 预检 → 开跑 → 等全部段终态；
+                                   退出码 0 全成功/跳过，1 有失败，2 用法/配置/阻断（未开跑），130 被 Ctrl+C 取消
               以上覆盖项都只写"默认设置"，对已在跑的批次没有影响。
 
             TUI 按键（功能键为主，中文输入法会吞掉单字母）：
@@ -718,6 +740,220 @@ public static class Program
         if (OutputSettings.IsUnset(settings)) return "未选择（F10，或 --out <目录> / --here）";
         if (OutputSettings.IsSource(settings)) return "源文件旁";
         return string.IsNullOrWhiteSpace(settings.OutputRoot) ? "指定目录（未设置）" : $"指定目录 {settings.OutputRoot}";
+    }
+
+    /// <summary>
+    /// 无人值守执行（V3.29.13）：`fbe-queue &lt;路径...&gt; -y` 不再开 TUI。
+    /// 契约：入队 → 预检 → 开跑 → 等全部段终态 → 按结果给退出码；
+    /// 任何一步需要人做决定（输出方式没定、输出根不可写、预检有阻塞）就直接报错退出，绝不弹面板等人。
+    /// 退出码：0 全部成功/跳过；1 有失败或中断；2 用法/配置/阻断（本次未开跑）；130 被 Ctrl+C 取消。
+    /// </summary>
+    private static int RunHeadless(string stateDir, string repoRoot, string logDir, ParsedArgs parsed)
+    {
+        var inputs = new List<string>();
+        foreach (var p in parsed.InitialPaths) inputs.AddRange(MediaKinds.SplitInputLine(p));
+        if (inputs.Count == 0)
+        {
+            Console.Error.WriteLine("用法：fbe-queue [模式] <路径...> -y [--out <目录> | --here]");
+            return 2;
+        }
+
+        // 单写入者：抢不到实例锁就明确失败。无人值守不能"把任务交给正在跑的 TUI"——
+        // 那边没人替它汇报结果，退出码会是假的 0。
+        var instanceKey = PipeNameFor(stateDir);
+        Mutex? instanceMutex = null;
+        var owned = false;
+        try
+        {
+            try { instanceMutex = new Mutex(false, "Global\\" + instanceKey); }
+            catch (UnauthorizedAccessException) { instanceMutex = new Mutex(false, "Local\\" + instanceKey); }
+            try { owned = instanceMutex.WaitOne(TimeSpan.Zero); }
+            catch (AbandonedMutexException) { owned = true; }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"无法确认队列实例状态：{ex.Message}");
+            instanceMutex?.Dispose();
+            return 2;
+        }
+
+        if (!owned)
+        {
+            instanceMutex?.Dispose();
+            Console.Error.WriteLine("已有队列实例在运行：-y 是无人值守执行，不能把任务交给另一个实例（没人汇报结果）。");
+            Console.Error.WriteLine("先关掉那个实例再重试；本次什么都没入队。");
+            return 2;
+        }
+
+        var cancelFlag = 0;
+        ConsoleCancelEventHandler onCancel = (_, e) =>
+        {
+            if (Interlocked.CompareExchange(ref cancelFlag, 1, 0) == 0)
+            {
+                // 第一次 Ctrl+C：请求取消整批，让引擎按文件边界收尾，收尾完按 130 退出。
+                e.Cancel = true;
+                Console.Error.WriteLine("收到 Ctrl+C：正在取消整批（再按一次直接退出）。");
+            }
+            else
+            {
+                e.Cancel = false;
+            }
+        };
+        Console.CancelKeyPress += onCancel;
+
+        QueueService? service = null;
+        try
+        {
+            var store = new QueueStore(stateDir);
+            service = new QueueService(store, repoRoot, logDir);
+            service.StartWorker();
+            ApplyOverrides(service, parsed.Mode, parsed.Output, parsed.ChunkSize, parsed.OutputMode,
+                parsed.Flags.Contains("--overwrite"), parsed.Order, parsed.AudioFallback);
+
+            var defaults = service.ViewSnapshot().Defaults;
+            if (OutputSettings.NeedsDecision(defaults))
+            {
+                Console.Error.WriteLine("还没选输出方式：加 --out <目录> 或 --here 后重试（无人值守模式不会弹面板问）。");
+                return 2;
+            }
+            if (OutputSettings.IsExternal(defaults) && !QueueService.CanWriteDirectory(defaults.OutputRoot!))
+            {
+                Console.Error.WriteLine($"输出根不可写：{defaults.OutputRoot}");
+                return 2;
+            }
+
+            // 无人值守不会弹 F6：模式没设过就按引擎默认（live）走，并把这一点说清楚。
+            var modeText = string.IsNullOrWhiteSpace(defaults.Mode) ? "未设置（引擎按 live 默认）" : Modes.Describe(defaults.Mode);
+            Console.WriteLine($"模式 {modeText} · 输出 {OutputModeText(defaults)}");
+
+            // -y 已经表示"按默认答案走"，所以混合输入不再拦：等价于在 TUI 的确认卡上按 Enter。
+            var outcome = service.Add(inputs, forceUnstable: parsed.Flags.Contains("--force-unstable"), allowMixedKinds: true);
+            if (outcome.AcceptedCount == 0)
+            {
+                Console.Error.WriteLine(outcome.Message);
+                return 2;
+            }
+            Console.WriteLine($"入队 {outcome.AcceptedCount} 个文件{(outcome.BatchCreated ? "（新建批次）" : "（追加到当前批次）")}");
+
+            var batch = service.ViewSnapshot().CurrentBatch;
+            if (batch is null)
+            {
+                Console.Error.WriteLine("入队后没有可处理的批次：本次未开跑。");
+                return 2;
+            }
+
+            var pendingInputs = batch.Segments
+                .Where(s => s.State == SegmentState.Pending)
+                .SelectMany(s => s.Inputs)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
+            var preflight = new PreflightService(store, repoRoot, logDir);
+            PreflightReport report;
+            try
+            {
+                report = preflight.Run(pendingInputs, new PreflightOptions
+                {
+                    Settings = batch.Settings,
+                    StyleId = batch.Settings.Mode
+                });
+            }
+            catch (Exception ex)
+            {
+                // 预检自己崩了（不是"计划不可用"）：按 PRD R10 也不能拦开始，降级成警告。
+                Console.Error.WriteLine($"注意：预检自己失败了（{ex.Message}），按请求参数照常开跑。");
+                report = new PreflightReport();
+            }
+
+            var map = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in report.Files) map[file.Path] = file.PlannedEncoder;
+            if (map.Count > 0) service.ApplyPlan(map);
+
+            if (!report.Ok)
+            {
+                Console.Error.WriteLine("预检有启动阻断，本次未开跑：");
+                foreach (var blocking in report.Blocking) Console.Error.WriteLine($"  ! {blocking}");
+                Console.Error.WriteLine("文件仍留在待处理状态；修好后重跑同一条命令即可（重复路径会被去重）。");
+                return 2;
+            }
+            if (!report.PlanComplete)
+            {
+                Console.Error.WriteLine("注意：预检计划不完整（引擎 -Plan 失败/超时），按请求参数照常开跑；");
+                foreach (var item in report.PlanUnavailable.Take(3)) Console.Error.WriteLine($"  - {item}");
+            }
+
+            service.Start();
+            Console.WriteLine($"开始处理 {pendingInputs.Length} 个文件…");
+
+            var lastSignature = "";
+            var cancelDeadline = 0L;
+            while (true)
+            {
+                Thread.Sleep(500);
+                if (Volatile.Read(ref cancelFlag) == 1)
+                {
+                    if (cancelDeadline == 0)
+                    {
+                        cancelDeadline = Environment.TickCount64 + 60000;
+                        try { service.CancelBatch(); } catch { /* 已经停了 */ }
+                    }
+                    else if (Environment.TickCount64 >= cancelDeadline)
+                    {
+                        try { service.KillCurrent(); } catch { /* 已经退出 */ }
+                        cancelDeadline = long.MaxValue;
+                    }
+                }
+
+                var view = service.ViewSnapshot();
+                var current = view.CurrentBatch;
+                if (current is null) break;
+
+                var pending = current.CountOf(SegmentState.Pending);
+                var running = current.CountOf(SegmentState.Running);
+                var completed = current.CountOf(SegmentState.Completed);
+                var skipped = current.CountOf(SegmentState.Skipped);
+                var failed = current.CountOf(SegmentState.Failed) + current.CountOf(SegmentState.Interrupted);
+                var cancelledCount = current.CountOf(SegmentState.Cancelled);
+
+                var signature = $"{completed}/{skipped}/{failed}/{cancelledCount}/{pending}/{running}";
+                if (signature != lastSignature)
+                {
+                    lastSignature = signature;
+                    Console.WriteLine($"进度：成功 {completed} · 跳过 {skipped} · 失败 {failed} · 取消 {cancelledCount} · 待处理 {pending} · 进行中 {running}");
+                }
+
+                if (pending == 0 && running == 0) break;
+            }
+
+            var final = service.ViewSnapshot().CurrentBatch;
+            var okCount = final?.CountOf(SegmentState.Completed) ?? 0;
+            var skipCount = final?.CountOf(SegmentState.Skipped) ?? 0;
+            var failCount = (final?.CountOf(SegmentState.Failed) ?? 0) + (final?.CountOf(SegmentState.Interrupted) ?? 0);
+            var cancelCount = final?.CountOf(SegmentState.Cancelled) ?? 0;
+            Console.WriteLine($"结束：成功 {okCount} · 跳过 {skipCount} · 失败 {failCount} · 取消 {cancelCount}");
+            Console.WriteLine($"日志目录：{service.LogDirectory}");
+
+            if (Volatile.Read(ref cancelFlag) == 1 || cancelCount > 0) return 130;
+            return failCount > 0 ? 1 : 0;
+        }
+        finally
+        {
+            Console.CancelKeyPress -= onCancel;
+            if (service is not null)
+            {
+                try
+                {
+                    if (!service.Shutdown(QueueService.ShutdownTimeout))
+                    {
+                        Console.Error.WriteLine("队列没在超时内收敛：进程退出时由 OS 带走引擎进程树。");
+                    }
+                }
+                catch { /* 收尾失败不掩盖退出码 */ }
+                service.Dispose();
+            }
+            try { instanceMutex?.ReleaseMutex(); } catch { /* 忽略 */ }
+            instanceMutex?.Dispose();
+        }
     }
 
     private static int AddCommand(string stateDir, string repoRoot, string logDir, List<string> paths,

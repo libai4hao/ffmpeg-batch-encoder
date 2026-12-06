@@ -70,6 +70,22 @@ public static class QueueTui
         // 想整屏抄走也可以按 F11（复制当前视图）。
         Application.IsMouseDisabled = true;
         Application.Init();
+
+        // V3.29.13：预检的取消源放在 try 外——try 块里声明的局部量在 finally 里不可见，
+        // 而关闭序列必须能取消预检并等它收尾（否则 -Plan 的 pwsh 会变成孤儿）。
+        CancellationTokenSource? preflightCts = null;
+        Task? preflightTask = null;
+
+        /// <summary>退窗口时用：取消预检并有界等它收尾（不让 pwsh 变成孤儿进程）。</summary>
+        void CancelPreflightAndWait(TimeSpan timeout)
+        {
+            try { preflightCts?.Cancel(); } catch { /* 忽略 */ }
+            if (preflightTask is not null)
+            {
+                try { preflightTask.Wait(timeout); } catch { /* 取消/异常都算收尾 */ }
+            }
+        }
+
         try
         {
             // 状态目录写进标题：多开/换 --state-dir 时能一眼看出在看哪个队列。
@@ -275,6 +291,9 @@ public static class QueueTui
             var preflightError = "";
             var preflightRunning = false;
             var preflightShown = false;
+            // V3.29.13：预检要能取消。以前只有"跑完"一条路，关窗口时既不取消也不等，
+            // 后台 pwsh 还在读时长、TUI 已经退了（计划任务场景下就是孤儿进程）。
+            var preflightCancelled = false;
             // 汇总页（FR-8）：每个批次只自动弹一次；重试后再跑完会再弹一次（重试时清空）。
             var summaryShownFor = "";
 
@@ -349,7 +368,9 @@ public static class QueueTui
 
             static string OrderText(string policy) =>
                 string.Equals(policy, "as-added", StringComparison.OrdinalIgnoreCase)
-                    ? "按添加顺序"
+                    // V3.29.13：原来写"按添加顺序"，但调度只按类型首次出现定组序，组内还会把同类型
+                    // 同卷的段挑出来合并（PickGroup），不是严格逐文件 FIFO。文案别承诺做不到的事。
+                    ? "按类型首次出现顺序（同类同卷可合并）"
                     : "视频优先（视频 → 音频 → 图片）";
 
             static string ThreadText(int threads) => threads switch
@@ -765,13 +786,26 @@ public static class QueueTui
 
                 foreach (var warning in report.Warnings.Take(3)) lines.Add($"警告 · {warning}");
                 if (report.Warnings.Count > 3) lines.Add($"警告 · 另有 {report.Warnings.Count - 3} 条，Esc 关闭后看消息行");
+                // 计划不可用只影响统计与估时，不拦开始（V3.29.13，PRD R10）。
+                foreach (var item in report.PlanUnavailable.Take(2)) lines.Add($"计划不可用 · {item}");
+                if (report.PlanUnavailable.Count > 2) lines.Add($"计划不可用 · 另有 {report.PlanUnavailable.Count - 2} 条");
                 foreach (var block in report.Blocking.Take(3)) lines.Add($"阻塞 · {block}");
                 if (report.Blocking.Count > 3) lines.Add($"阻塞 · 另有 {report.Blocking.Count - 3} 条");
 
                 lines.Add("");
-                lines.Add(report.Ok
-                    ? "Enter 开跑 · O 改输出 · Esc 返回（改了别的设置重新按 F5 预检）"
-                    : "有阻塞项：Enter 不会开跑，先按 Esc 处理；只是输出位置不对可以按 O 改");
+                if (!report.Ok)
+                {
+                    lines.Add("有阻塞项：Enter 不会开跑，先按 Esc 处理；只是输出位置不对可以按 O 改");
+                }
+                else if (!report.PlanComplete)
+                {
+                    lines.Add("计划不可用：不影响开跑，编码器分流与耗时会按请求参数走，上面的统计/估时不可信");
+                    lines.Add("Enter 照常开跑 · O 改输出 · Esc 返回（想重跑预检就按 F5）");
+                }
+                else
+                {
+                    lines.Add("Enter 开跑 · O 改输出 · Esc 返回（改了别的设置重新按 F5 预检）");
+                }
                 return lines.ToArray();
             }
 
@@ -845,7 +879,13 @@ public static class QueueTui
             void OpenPreflightCard(PreflightReport report, BatchSettings settings)
             {
                 OpenPicker("preflight", "预检结果（Enter 开跑 · Esc 返回）", BuildPreflightLines(report, settings), 0);
-                pickerLabel.Text = $"预检结果   Enter {(report.Ok ? "开跑" : "不开跑（有阻塞）")} · Esc 返回";
+                // 计划不可用（引擎 -Plan 起不来/超时）不拦开始，但卡头要直说"统计与估时不可信"，
+                // 免得用户把 0 个 GPU/CPU 当成"这批全是跳过"。
+                pickerLabel.Text = report.Ok
+                    ? (report.PlanComplete
+                        ? "预检结果   Enter 开跑 · Esc 返回"
+                        : "预检结果   计划不可用（不拦开始）· Enter 照常开跑 · Esc 返回")
+                    : "预检结果   Enter 不开跑（有阻塞）· Esc 返回";
             }
 
             /// <summary>
@@ -867,21 +907,44 @@ public static class QueueTui
                 }
             }
 
+            bool IsPreflightRunning()
+            {
+                lock (preflightLock) return preflightRunning;
+            }
+
+            /// <summary>
+            /// 取消正在跑的预检（V3.29.13）。只置取消位：真正的收尾（杀引擎进程树、丢临时目录、
+            /// 写回状态）在预检线程的 finally 里做，UI 线程不碰进程。
+            /// </summary>
+            void CancelPreflight()
+            {
+                CancellationTokenSource? cts;
+                lock (preflightLock) { cts = preflightCts; }
+                if (cts is null) return;
+                try { cts.Cancel(); } catch { /* 已经释放 */ }
+                PushMessage("正在取消预检：会终止引擎 -Plan 进程，稍等一两秒。");
+                Refresh();
+            }
+
             void BeginPreflight(Batch batch)
             {
                 lock (preflightLock)
                 {
                     if (preflightRunning)
                     {
-                        PushMessage("预检还在跑（引擎 -Plan 要读一遍时长/像素格式），稍等再按 F5。");
+                        PushMessage("预检还在跑（引擎 -Plan 要读一遍时长/像素格式），Esc 可取消。");
                         return;
                     }
                     preflightRunning = true;
                     preflightError = "";
                     preflightReport = null;
                     preflightFor = "";
+                    preflightCancelled = false;
+                    preflightCts?.Dispose();
+                    preflightCts = new CancellationTokenSource();
                 }
 
+                var token = preflightCts!.Token;
                 var inputs = batch.Segments
                     .Where(s => s.State is SegmentState.Pending)
                     .SelectMany(s => s.Inputs)
@@ -890,13 +953,14 @@ public static class QueueTui
                 var settings = batch.Settings;
                 var style = string.IsNullOrWhiteSpace(settings.Mode) ? "video" : settings.Mode;
 
-                PushMessage($"预检中：{inputs.Length} 个文件（跑一次引擎 -Plan，通常几秒）。");
+                PushMessage($"预检中：{inputs.Length} 个文件（跑一次引擎 -Plan，通常几秒；Esc 取消）。");
                 Refresh();
 
-                Task.Run(() =>
+                preflightTask = Task.Run(() =>
                 {
                     PreflightReport? report = null;
                     var error = "";
+                    var cancelled = false;
                     try
                     {
                         var preflight = new PreflightService(store, repoRoot, service.LogDirectory);
@@ -905,8 +969,9 @@ public static class QueueTui
                             Settings = settings,
                             StyleId = style,
                             StableSeconds = 0
-                        });
+                        }, token);
                     }
+                    catch (OperationCanceledException) { cancelled = true; }
                     catch (Exception ex) { error = ex.Message; }
 
                     // 后台线程只写字段；开卡片、刷界面都在 UI 线程的定时器里做（PumpPreflight）
@@ -915,6 +980,7 @@ public static class QueueTui
                         preflightRunning = false;
                         preflightError = error;
                         preflightReport = report;
+                        preflightCancelled = cancelled;
                         preflightFor = report is null ? "" : SegmentKey(batch);
                         preflightShown = false;
                     }
@@ -950,7 +1016,9 @@ public static class QueueTui
 
                 if (ready is null)
                 {
-                    PushMessage($"预检没跑成：{error}");
+                    PushMessage(preflightCancelled
+                        ? "预检已取消：队列没动，改完设置再按 F5。"
+                        : $"预检没跑成：{error}");
                     Refresh();
                     return;
                 }
@@ -1208,6 +1276,15 @@ public static class QueueTui
                     return;
                 }
 
+                // V3.29.13：预检跑着的时候 Esc = 取消预检。以前这个键只关面板/输入行，
+                // 结果"取消预检"根本办不到，只能等 -Plan 跑完或直接关窗口（留下孤儿 pwsh）。
+                if (key.Equals(Key.Esc) && !pickerList.Visible && !input.Visible && IsPreflightRunning())
+                {
+                    CancelPreflight();
+                    key.Handled = true;
+                    return;
+                }
+
                 // 输入行开着：字符留给输入框，功能键照常生效
                 // （V3.25.8 之前这里是一律 return，于是"路径："框一开着按 F5 就完全没反应）
                 if (input.Visible)
@@ -1379,6 +1456,9 @@ public static class QueueTui
         finally
         {
             Application.Shutdown();
+            // V3.29.13：预检也要收尾。以前它既不在关闭序列里取消、也不被等待，
+            // 关窗口后 -Plan 的 pwsh 还在读时长（默认每卷 900 秒），退出码看着是 0。
+            CancelPreflightAndWait(TimeSpan.FromSeconds(10));
             // 顺序不能反：先让队列收敛（含引擎进程树），再决定放不放单实例锁。
             // 以前是先 mutex.Dispose()，而 service 的 Dispose 靠 using 在方法退出才跑，
             // 于是 worker 可能还在写快照、锁却已经没了——第二个实例能进来一起写。

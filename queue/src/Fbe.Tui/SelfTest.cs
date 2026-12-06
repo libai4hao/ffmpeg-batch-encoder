@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Fbe.Queue.Core;
@@ -158,10 +158,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 155;
+    public const int CoreCheckCount = 157;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 177;
+    public const int EngineCheckCount = 179;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -2464,6 +2464,38 @@ public static class SelfTest
         Add("预检", "输出方式未设置时给出阻塞而不起引擎",
             !blocked.Ok && blocked.Blocking.Any(b => b.Contains("输出方式")) && blocked.Files.Count == 0,
             $"阻塞={blocked.Blocking.Count} 结论={blocked.Files.Count} 首条={(blocked.Blocking.FirstOrDefault() ?? "无")}");
+
+        // V3.29.13（审阅 P1-3）：引擎 -Plan 的技术性失败只降级报告，不阻断开始——
+        // PRD R10"预检失败不阻断开始"。这里断言判定口径本身，不伪造一个坏引擎。
+        var planGap = new PreflightReport { VideoCount = 2 };
+        planGap.PlanUnavailable.Add("模拟：视频预检超时（exit=124）");
+        planGap.Recount();
+        Add("预检", "计划不可用不阻断开始（Ok 仍真，PlanComplete 假）",
+            planGap.Ok && !planGap.PlanComplete && planGap.Blocking.Count == 0,
+            $"Ok={planGap.Ok} PlanComplete={planGap.PlanComplete} 阻塞={planGap.Blocking.Count} 不可用={planGap.PlanUnavailable.Count}");
+
+        // V3.29.13（审阅 P1-2）：预检要能取消——取消令牌一置位就抛 OperationCanceledException，
+        // 且不把 preflight-* 临时目录留在 jobs 下。
+        var cancelStore = new QueueStore(Path.Combine(state, "preflight-cancel"));
+        var cancelLogs = Path.Combine(state, "preflight-cancel-logs");
+        Directory.CreateDirectory(cancelLogs);
+        var cancelService = new PreflightService(cancelStore, repoRoot, cancelLogs);
+        var cancelSettings = new BatchSettings();
+        OutputSettings.UseSource(cancelSettings);
+        var cancelCts = new CancellationTokenSource();
+        cancelCts.Cancel();
+        var cancelled = false;
+        try
+        {
+            cancelService.Run(new[] { videoDir }, new PreflightOptions { Settings = cancelSettings }, cancelCts.Token);
+        }
+        catch (OperationCanceledException) { cancelled = true; }
+        finally { cancelCts.Dispose(); }
+        var jobsRoot = Path.Combine(cancelLogs, "jobs");
+        var leftoverDirs = Directory.Exists(jobsRoot) ? Directory.GetDirectories(jobsRoot, "preflight-*").Length : 0;
+        Add("预检", "取消预检抛取消异常且不留临时目录",
+            cancelled && leftoverDirs == 0,
+            $"取消={cancelled} 残留目录={leftoverDirs}");
     }
 
     // ---------------- 冲突策略与顺序策略（V3.28.3） ----------------

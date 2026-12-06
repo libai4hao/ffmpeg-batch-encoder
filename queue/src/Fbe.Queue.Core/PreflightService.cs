@@ -36,7 +36,19 @@ public sealed class PreflightReport
     public List<string> Rejected { get; } = new();
 
     public List<string> Warnings { get; } = new();
+
+    /// <summary>
+    /// 真正的启动阻断：输出方式没定、输出根不可写、没有任何可处理的媒体。
+    /// 这些不修好，派发一定失败或一定做错，所以必须拦。
+    /// </summary>
     public List<string> Blocking { get; } = new();
+
+    /// <summary>
+    /// 预检自身不可用（V3.29.13）：引擎 -Plan 起不来、超时、没吐结果。
+    /// 与 <see cref="Blocking"/> 分开——**不阻断开始**（PRD R10："预检失败不阻断开始"）。
+    /// 代价是 GPU/CPU 统计与 ETA 不完整，不影响队列按请求参数跑。
+    /// </summary>
+    public List<string> PlanUnavailable { get; } = new();
 
     public string StyleId { get; set; } = "";
     public int VideoCount { get; set; }
@@ -50,7 +62,12 @@ public sealed class PreflightReport
     public double EstimatedSeconds { get; set; }
     public string EstimateBasis { get; set; } = "";
 
+    /// <summary>能不能开始：只看启动阻断。</summary>
     public bool Ok => Blocking.Count == 0;
+
+    /// <summary>计划信息是否完整（有结论且没有技术性失败）；不完整只影响统计与估时。</summary>
+    public bool PlanComplete => PlanUnavailable.Count == 0 && Files.Count > 0;
+
     public int TotalCount => Files.Count;
 
     /// <summary>
@@ -139,7 +156,7 @@ public sealed class PreflightService
         _runner = new EngineRunner(store, repoRoot, logDir);
     }
 
-    public PreflightReport Run(IEnumerable<string> paths, PreflightOptions options)
+    public PreflightReport Run(IEnumerable<string> paths, PreflightOptions options, CancellationToken cancellationToken = default)
     {
         var settings = options.Settings;
         var report = new PreflightReport { StyleId = options.StyleId };
@@ -161,6 +178,7 @@ public sealed class PreflightService
         }
 
         if (report.Blocking.Count > 0) return report;
+        cancellationToken.ThrowIfCancellationRequested();
 
         var scan = new ImportService().Scan(inputs, new ImportOptions
         {
@@ -168,7 +186,7 @@ public sealed class PreflightService
             StableSeconds = options.StableSeconds,
             StableSamples = 1,
             OutputRoot = OutputSettings.IsExternal(settings) ? settings.OutputRoot : null
-        });
+        }, cancellationToken);
 
         report.VideoCount = scan.CountOf(MediaKind.Video);
         report.ImageCount = scan.CountOf(MediaKind.Image);
@@ -196,10 +214,12 @@ public sealed class PreflightService
         var videos = scan.Candidates.Where(c => c.Kind == MediaKind.Video).ToList();
         foreach (var volumeGroup in videos.GroupBy(c => VolumeOf(c.Path), StringComparer.OrdinalIgnoreCase))
         {
-            var plan = RunPlanForVolume(volumeGroup.ToList(), settings, options);
-            if (plan.Blocking is not null)
+            cancellationToken.ThrowIfCancellationRequested();
+            var plan = RunPlanForVolume(volumeGroup.ToList(), settings, options, cancellationToken);
+            if (plan.Unavailable is not null)
             {
-                report.Blocking.Add(plan.Blocking);
+                // V3.29.13：技术性失败只降级报告，不拦开始（PRD R10）。
+                report.PlanUnavailable.Add(plan.Unavailable);
                 continue;
             }
             report.Files.AddRange(plan.Files);
@@ -220,7 +240,9 @@ public sealed class PreflightService
 
         AnnotateStyle(report, options.StyleId);
 
-        if (report.Files.Count == 0 && report.Blocking.Count == 0)
+        // 只有"既没有文件结论、也没有技术性失败记录"才算真的没拿到东西（那是程序缺陷）。
+        // 有 PlanUnavailable 时说明白"计划不完整"，让调用方自己决定怎么展示。
+        if (report.Files.Count == 0 && report.Blocking.Count == 0 && report.PlanUnavailable.Count == 0)
         {
             report.Blocking.Add("预检没有拿到任何文件结论。");
         }
@@ -246,10 +268,17 @@ public sealed class PreflightService
     {
         public List<PreflightFile> Files { get; init; } = new();
         public List<string> Warnings { get; init; } = new();
-        public string? Blocking { get; init; }
+
+        /// <summary>技术性失败（起不来 / 超时 / 没结果）：降级成"计划不可用"，不阻断开始。</summary>
+        public string? Unavailable { get; init; }
     }
 
-    private PlanChunk RunPlanForVolume(List<ImportCandidate> candidates, BatchSettings settings, PreflightOptions options)
+    /// <summary>预检目录保留策略：留最近 20 份、且不超过 7 天，免得 -Plan 每跑一次就在 jobs 下留一个目录。</summary>
+    private const int PreflightDirsKeep = 20;
+    private static readonly TimeSpan PreflightDirMaxAge = TimeSpan.FromDays(7);
+
+    private PlanChunk RunPlanForVolume(List<ImportCandidate> candidates, BatchSettings settings,
+        PreflightOptions options, CancellationToken cancellationToken)
     {
         var files = new List<PreflightFile>();
         var warnings = new List<string>();
@@ -265,6 +294,9 @@ public sealed class PreflightService
         var progressPath = Path.Combine(jobDir, "progress.jsonl");
         var resultPath = Path.Combine(jobDir, "result.json");
         var cancelPath = Path.Combine(jobDir, "cancel.flag");
+        var consoleLog = Path.Combine(jobDir, "pwsh-console.log");
+
+        PrunePreflightDirs();
         Directory.CreateDirectory(jobDir);
 
         List<string> args;
@@ -274,26 +306,40 @@ public sealed class PreflightService
         }
         catch (InvalidOperationException ex)
         {
-            return new PlanChunk { Blocking = $"无法构造预检命令：{ex.Message}" };
+            DiscardJobDir(jobDir);
+            return new PlanChunk { Unavailable = $"无法构造预检命令：{ex.Message}" };
         }
 
         // -Plan 只做计划不落产物；与 -QueueResultPath 同用已在 V3.28.1 实测通过。
         args.Add("-Plan");
 
-        var exitCode = RunProcess(_runner.PwshPath, args, jobDir, options.PlanTimeoutSeconds, out var tail);
+        var exitCode = RunProcess(_runner.PwshPath, args, jobDir, consoleLog, options.PlanTimeoutSeconds,
+            cancellationToken, out var tail);
+
+        // 取消：这次没结论，也不算失败。临时目录丢掉，异常交给调用方收尾。
+        if (exitCode == PreflightCancelledExit)
+        {
+            DiscardJobDir(jobDir);
+            cancellationToken.ThrowIfCancellationRequested();
+            return new PlanChunk { Unavailable = "预检已取消。" };
+        }
+
         var dto = EngineRunner.ReadResult(resultPath);
 
         if (dto is null)
         {
             return new PlanChunk
             {
-                Blocking = $"视频预检没有拿到结果（exit={exitCode}）：{tail}"
+                Unavailable = $"视频预检没有拿到结果（exit={exitCode}）：{tail}（日志：{consoleLog}）"
             };
         }
 
         if (exitCode != 0 && dto.Files.Count == 0)
         {
-            return new PlanChunk { Blocking = $"视频预检失败（exit={exitCode}）：{dto.SkipReason ?? tail}" };
+            return new PlanChunk
+            {
+                Unavailable = $"视频预检失败（exit={exitCode}）：{dto.SkipReason ?? tail}（日志：{consoleLog}）"
+            };
         }
 
         var byPath = new Dictionary<string, PreflightFile>(StringComparer.OrdinalIgnoreCase);
@@ -322,6 +368,10 @@ public sealed class PreflightService
                 warnings.Add($"预检漏了这个视频：{candidate.Path}（引擎 files[] 里没有）");
             }
         }
+
+        // 成功：结果已读进内存，临时目录（progress/result/console 日志）没有保留价值。
+        // 失败的分支上面直接 return，目录留着当证据，由 PrunePreflightDirs 兜底回收。
+        DiscardJobDir(jobDir);
 
         return new PlanChunk { Files = files, Warnings = warnings };
     }
@@ -359,7 +409,16 @@ public sealed class PreflightService
         }
     }
 
-    private static int RunProcess(string pwsh, List<string> args, string workDir, int timeoutSeconds, out string tail)
+    /// <summary>预检被取消时的返回码，与 ffmpeg/pwsh 的正常退出码区分开。</summary>
+    public const int PreflightCancelledExit = 130;
+
+    /// <summary>
+    /// 跑一次引擎 -Plan。输出走两条路：内存只留末尾 ≤8 KB 做报错摘要，完整输出追加到
+    /// jobDir 里的 pwsh-console.log（同样有 8 MB 上限）——以前是无限 StringBuilder，
+    /// 一个大目录的预检能把进程内存顶上去。
+    /// </summary>
+    private static int RunProcess(string pwsh, List<string> args, string workDir, string consoleLog,
+        int timeoutSeconds, CancellationToken cancellationToken, out string tail)
     {
         tail = "";
         var psi = new ProcessStartInfo(pwsh)
@@ -373,27 +432,89 @@ public sealed class PreflightService
         foreach (var a in args) psi.ArgumentList.Add(a);
 
         using var process = new Process { StartInfo = psi };
+
+        const int tailLimit = 8 * 1024;
+        const long logLimit = 8L * 1024 * 1024;
         var buffer = new StringBuilder();
-        process.OutputDataReceived += (_, e) => { if (e.Data is not null) lock (buffer) buffer.AppendLine(e.Data); };
-        process.ErrorDataReceived += (_, e) => { if (e.Data is not null) lock (buffer) buffer.AppendLine(e.Data); };
+        var logLock = new object();
+        var logBytes = 0L;
+        var logTruncated = false;
+        StreamWriter? log = null;
+        try
+        {
+            log = new StreamWriter(new FileStream(consoleLog, FileMode.Append, FileAccess.Write, FileShare.ReadWrite),
+                new UTF8Encoding(false)) { AutoFlush = false };
+        }
+        catch { log = null; /* 日志写不了不能让预检停摆：内存摘要还在 */ }
+
+        void Capture(string? line)
+        {
+            if (line is null) return;
+            lock (buffer)
+            {
+                buffer.AppendLine(line);
+                if (buffer.Length > tailLimit * 2) buffer.Remove(0, buffer.Length - tailLimit);
+            }
+
+            lock (logLock)
+            {
+                if (log is null || logTruncated) return;
+                try
+                {
+                    log.WriteLine(line);
+                    logBytes += line.Length + 2;
+                    if (logBytes >= logLimit)
+                    {
+                        logTruncated = true;
+                        log.WriteLine("…（输出超过 8 MB，后续已截断）");
+                        log.Flush();
+                    }
+                }
+                catch { /* 磁盘满/占用：丢掉这一行，不影响进程本身 */ }
+            }
+        }
+
+        process.OutputDataReceived += (_, e) => Capture(e.Data);
+        process.ErrorDataReceived += (_, e) => Capture(e.Data);
 
         try
         {
             process.Start();
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
-            if (!process.WaitForExit(Math.Max(10, timeoutSeconds) * 1000))
+
+            var deadline = Environment.TickCount64 + Math.Max(10, timeoutSeconds) * 1000L;
+            while (!process.WaitForExit(200))
             {
-                try { process.Kill(entireProcessTree: true); } catch { /* 已经退出 */ }
-                tail = "预检超时，已终止";
-                return 124;
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    KillTree(process);
+                    WaitBounded(process, 5000);
+                    tail = "预检已取消";
+                    return PreflightCancelledExit;
+                }
+                if (Environment.TickCount64 >= deadline)
+                {
+                    KillTree(process);
+                    WaitBounded(process, 5000);
+                    tail = "预检超时，已终止";
+                    return 124;
+                }
             }
-            process.WaitForExit();
+            process.WaitForExit();   // 再等一次，让异步读取把最后几行吐完
         }
         catch (Exception ex)
         {
             tail = ex.Message;
             return 1;
+        }
+        finally
+        {
+            lock (logLock)
+            {
+                try { log?.Flush(); } catch { /* 忽略 */ }
+                try { log?.Dispose(); } catch { /* 忽略 */ }
+            }
         }
 
         lock (buffer)
@@ -403,5 +524,44 @@ public sealed class PreflightService
             tail = text.Replace("\r", "").Replace("\n", " | ");
         }
         return process.ExitCode;
+    }
+
+    private static void KillTree(Process process)
+    {
+        try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { /* 已经退出 */ }
+    }
+
+    private static void WaitBounded(Process process, int milliseconds)
+    {
+        try { process.WaitForExit(milliseconds); } catch { /* 忽略 */ }
+    }
+
+    /// <summary>删掉一份预检临时目录；删不掉（被占用/权限）就留给保留策略下次回收。</summary>
+    private static void DiscardJobDir(string jobDir)
+    {
+        try { if (Directory.Exists(jobDir)) Directory.Delete(jobDir, true); } catch { /* 尽力而为 */ }
+    }
+
+    /// <summary>
+    /// 预检目录保留：只留最近 <see cref="PreflightDirsKeep"/> 份、且不超过 <see cref="PreflightDirMaxAge"/>。
+    /// 只动 jobs 下 preflight- 前缀的目录，队列真实任务的 job 目录一个都不碰。
+    /// </summary>
+    private void PrunePreflightDirs()
+    {
+        try
+        {
+            var jobsDir = Path.Combine(_logDir, "jobs");
+            if (!Directory.Exists(jobsDir)) return;
+            var dirs = new DirectoryInfo(jobsDir).GetDirectories("preflight-*")
+                .OrderByDescending(d => d.LastWriteTimeUtc)
+                .ToList();
+            var cutoff = DateTime.UtcNow - PreflightDirMaxAge;
+            for (var i = 0; i < dirs.Count; i++)
+            {
+                if (i < PreflightDirsKeep && dirs[i].LastWriteTimeUtc >= cutoff) continue;
+                try { dirs[i].Delete(true); } catch { /* 正在被别的预检用着就算了 */ }
+            }
+        }
+        catch { /* 清理失败不影响预检 */ }
     }
 }
