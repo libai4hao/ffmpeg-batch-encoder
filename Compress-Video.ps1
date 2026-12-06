@@ -774,13 +774,26 @@ function Wait-ThermalHeadroom {
     if ($reading.Celsius -lt $ThermalMaxC) { return $true }
     $script:ThermalPauseCount++
     Write-Log ("温度 {0:N1}℃ 达到暂停阈值 {1}℃，暂停到回落到 {2}℃ 以下（每 {3} 秒采样，最长等 {4} 分钟）| 文件 {5}/{6}" -f $reading.Celsius,$ThermalMaxC,$resumeC,$ThermalPollSeconds,$ThermalMaxWaitMinutes,$Index,$Total) "WARN" "thermal-pause" @{ celsius=$reading.Celsius; threshold=$ThermalMaxC; resumeC=$resumeC; source=$reading.Source; index=$Index; total=$Total } -Key -Tone warn
+    # FR-9：等待必须是一条能被队列读到的进度记录，否则前端只能看到"进度不动了"。
+    # percent 取文件边界口径（(index-1)/total），不伪造编码进度。
+    $boundaryPercent = [math]::Max(0.0, (($Index - 1) / [math]::Max(1, $Total)) * 100.0)
+    $waitData = @{ celsius = [math]::Round($reading.Celsius, 1); threshold = $ThermalMaxC; resumeC = $resumeC; index = $Index; total = $Total; source = $reading.Source }
+    Write-QueueProgress "thermal-wait" $boundaryPercent $waitData
     $deadline = (Get-Date).AddMinutes($ThermalMaxWaitMinutes)
+    $lastSampleC = $reading.Celsius
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Seconds $ThermalPollSeconds
         $reading = Get-ThermalReading
         if ($null -eq $reading) { continue }
+        if ([math]::Abs($reading.Celsius - $lastSampleC) -ge 0.1) {
+            # 温度变了就再写一条：前端拿它刷新"78℃→70℃"，也让"无进度"判定知道我们还在等。
+            $lastSampleC = $reading.Celsius
+            $waitData["celsius"] = [math]::Round($reading.Celsius, 1)
+            Write-QueueProgress "thermal-wait" $boundaryPercent $waitData
+        }
         if ($reading.Celsius -le $resumeC) {
             Write-Log ("温度回落到 {0:N1}℃，继续批次" -f $reading.Celsius) "INFO" "thermal-resume" @{ celsius=$reading.Celsius; resumeC=$resumeC; source=$reading.Source; index=$Index; total=$Total } -Key -Tone ok
+            Write-QueueProgress "thermal-resume" $boundaryPercent @{ celsius = [math]::Round($reading.Celsius, 1); index = $Index; total = $Total }
             return $true
         }
     }

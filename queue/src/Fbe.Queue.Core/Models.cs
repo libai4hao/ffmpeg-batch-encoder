@@ -105,6 +105,18 @@ public sealed class Segment
     public double? Speed { get; set; }
     public double? EtaSeconds { get; set; }
     public string? Encoder { get; set; }
+
+    /// <summary>
+    /// 等待中的原因（FR-9，显示层状态、不新增持久状态机）：引擎在文件边界写了 `thermal-wait` 时
+    /// 这里是"降温等待 78.4℃"，`thermal-resume` 或下一条普通进度到达时清空。
+    /// </summary>
+    public string? WaitingFor { get; set; }
+
+    /// <summary>最近一条进度记录的时间（本地进程时钟，只用于"无进度 N 分钟"判定，不进快照语义）。</summary>
+    public DateTime? LastProgressUtc { get; set; }
+
+    /// <summary>F8 已按下、引擎尚未退出：界面显示"取消中"而不是装作还在正常跑。</summary>
+    public DateTime? CancelRequestedUtc { get; set; }
     public long? SourceBytes { get; set; }
     public long? OutputBytes { get; set; }
 

@@ -849,9 +849,12 @@ public sealed class EngineRunner
             string? encoder = null;
             string? status = null, skipReason = null, output = null, validationLevel = null;
             long? sourceBytes = null, outputBytes = null;
+            double? celsius = null;
 
             if (root.TryGetProperty("stage", out var stageEl) && stageEl.ValueKind == JsonValueKind.String)
                 stage = stageEl.GetString();
+            if (root.TryGetProperty("celsius", out var celsiusEl) && celsiusEl.ValueKind == JsonValueKind.Number)
+                celsius = celsiusEl.GetDouble();
             if (root.TryGetProperty("source", out var sourceEl) && sourceEl.ValueKind == JsonValueKind.String)
                 source = sourceEl.GetString();
             if (root.TryGetProperty("percent", out var percentEl) && percentEl.ValueKind == JsonValueKind.Number)
@@ -906,6 +909,28 @@ public sealed class EngineRunner
                 if (encoder is not null) segment.Encoder = encoder;
                 if (sourceBytes.HasValue) segment.SourceBytes = sourceBytes.Value;
                 if (outputBytes.HasValue) segment.OutputBytes = outputBytes.Value;
+
+                // FR-9：温控等待是一条真实进度记录（引擎在文件边界写），队列据此显示"降温等待"，
+                // 而不是让用户对着不动的百分比猜是不是卡死了。thermal-resume 清掉等待态。
+                if (string.Equals(stage, "thermal-wait", StringComparison.OrdinalIgnoreCase))
+                {
+                    segment.WaitingFor = celsius is { } c ? $"降温等待 {c:0.#}℃" : "降温等待";
+                    segment.LastProgressUtc = DateTime.UtcNow;
+                }
+                else if (string.Equals(stage, "thermal-resume", StringComparison.OrdinalIgnoreCase))
+                {
+                    segment.WaitingFor = null;
+                    segment.LastProgressUtc = DateTime.UtcNow;
+                }
+                else
+                {
+                    // 其它进度都是"任务在动"的证据：无进度计时从这里重新开始
+                    segment.LastProgressUtc = DateTime.UtcNow;
+                    if (segment.WaitingFor is not null && !string.Equals(stage, "thermal-wait", StringComparison.OrdinalIgnoreCase))
+                    {
+                        segment.WaitingFor = null;
+                    }
+                }
 
                 // V3.27.0：逐文件事件让分块组里的每张图/每个视频在引擎返回前就有结局。
                 // 组内某个文件完成后再崩溃/强杀时，队列不会把已完成的文件一起改判中断。

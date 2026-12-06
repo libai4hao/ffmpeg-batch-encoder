@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.28.9（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.0（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -26,8 +26,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 123 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 144 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 127 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 148 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -134,14 +134,18 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 | `F6` | `m` | 选模式（列表：实拍 / 电影 / MMD / 图片 / 音频 / 混合；↑↓ + Enter，数字键直选，Esc 取消） |
 | `F10` | `o` | 设置页（V3.28.5）：输出位置 / 冲突策略 / 顺序策略 / 分块大小 / 解码·滤镜线程 / 验证超时。改动落在默认值，**未开跑的当前批次一起同步**；当前批次已开跑则只影响之后新建的批次。字母 `o` 仍直接打开输出方式 |
 | `F5` | `s` | 预检本批并弹卡（V3.28.4：卡上 `Enter` 才派发、`Esc` 返回；输入行开着也有效：先提交框里的路径再预检；空队列/已跑完会给提示；有阻塞项或目标目录不可写会拦住并给出改法） |
-| `F7` | `p` | 暂停 / 继续（只停止派发下一段，当前 FFmpeg 不受影响） |
+| F7 / Space | p | 暂停 / 继续（只停止派发下一段，当前 FFmpeg 不受影响）。Space 只在输入行与面板都没开时生效 |
 | `F8` | `c` | 取消当前段：按一次=文件边界停（写取消文件，引擎做完当前文件退出 90）；3 秒内再按=立即强杀（当前文件不完成，见下方「三种取消」） |
 | `F9` | `C` | 取消整批（当前段取消 + 其余 Pending 标记取消，批次结束释放类型锁）；要按两次，3 秒内有效 |
 | `F3` | `r` | 重试失败/中断/取消的段（新 attempt，不复用旧 partial） |
 | `F4` | `x` | 清理完成项（只影响队列展示，不删媒体、sidecar 或报告） |
 | `F11` / `Ctrl+Y` | — | 复制当前视图（状态、批次、队列、最近消息）到系统剪贴板 |
 | `F1` | — | 按键帮助（键位表 + 当前状态下的注意事项） |
-| `F12` | `q` | 退出 |
+| F12 | q | 退出 |
+
+批次全部终态后自动弹**汇总页**（V3.29.0，FR-8）：成功/跳过/失败/取消/中断计数、总节省与占比、失败原因逐条列（最多 8 条 + 另有 N 个）。卡上 Enter 返回待命、F3 只重跑失败段、L 打开本批日志目录、Ctrl+Y 复制本页。
+
+列表行的列数随窗口宽度降级（FR-7）：≥100 列给全列（进度条 + 百分比 + fps + ETA + 编码器），80–99 去 fps，60–79 去编码器与 ETA，<60 只留「图标 + 文件名 + 百分比」。底部提示行只列当前状态真能用的键（FR-6）；段在降温等待时显示 ⏸ 降温等待 78.4℃（引擎 	hermal-wait 进度记录），超过 60 秒没有进度显示 ⏸ 无进度，F8 按下后显示「取消中」。(V3.29.0)
 
 路径输入行里同样建议切到英文输入，或直接拖入/粘贴路径（粘贴不受输入法影响）。输入行开着时功能键仍生效（`F5` 先提交框里的路径再开始）；选择面板开着时字母键不穿透，避免误触 `c`（取消当前）或 `q`（退出）。
 
@@ -261,9 +265,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=123 engines=144 -->
+<!-- queue-selftest: core=127 engines=148 -->
 
-`fbe-queue selftest`（123 项核心）与 `fbe-queue selftest --engines`（共 144 项）覆盖：
+`fbe-queue selftest`（127 项核心）与 `fbe-queue selftest --engines`（共 148 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

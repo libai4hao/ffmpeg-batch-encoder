@@ -144,7 +144,10 @@ public static class QueueTui
                 {
                     var now = DateTime.UtcNow;
                     var lines = new List<string>(segments.Length);
-                    foreach (var segment in segments) lines.Add(BuildSegmentLine(segment, now));
+                    // FR-7 宽度降级：列表列宽跟着窗口走（≥100 全列 / 80 去 fps / 60 去编码器与 ETA / <60 单行）
+                    var width = win.Frame.Width > 0 ? win.Frame.Width : 100;
+                    foreach (var segment in segments)
+                        lines.Add(BuildSegmentLine(segment, now, batch.Settings.StallTimeoutSeconds, width));
 
                     var signature = string.Join("\n", lines);
                     if (signature != lastListSignature)
@@ -181,6 +184,12 @@ public static class QueueTui
                     recent = messages.TakeLast(4).ToArray();
                 }
                 messageBox.Text = string.Join("\n", recent);
+
+                // FR-6：底部只列"此刻真能用的键"，不是一张永远不变的完整清单。
+                var anyActive = batch is not null && batch.Segments.Any(s => s.State == SegmentState.Running);
+                var canceling = batch is not null && batch.Segments.Any(s => s.State == SegmentState.Running && s.CancelRequestedUtc is not null);
+                var hasFailed = batch is not null && batch.Segments.Any(s => s.State is SegmentState.Failed or SegmentState.Interrupted);
+                hint.Text = BuildHintLine(batch is null, paused, canceling, hasFailed, anyActive);
             }
 
             // 同一行输入框两用：add = 入队路径；output = 设置输出根。靠 purpose 区分，避免再堆一套控件。
@@ -237,6 +246,8 @@ public static class QueueTui
             var preflightError = "";
             var preflightRunning = false;
             var preflightShown = false;
+            // 汇总页（FR-8）：每个批次只自动弹一次；重试后再跑完会再弹一次（重试时清空）。
+            var summaryShownFor = "";
 
             static string SegmentKey(Batch batch)
             {
@@ -387,6 +398,14 @@ public static class QueueTui
                     service.Start();
                     PushMessage($"开始派发：{pending} 个待处理段（预检已确认）。");
                     Refresh();
+                    return;
+                }
+
+                if (purpose == "summary")
+                {
+                    // Enter = 返回待命（底部提示里的 L / F3 / Ctrl+Y 走别的分支，不会到这儿）
+                    ClosePicker();
+                    ShowInput("add");
                     return;
                 }
 
@@ -594,6 +613,11 @@ public static class QueueTui
                     OpenOutputPicker();
                     return true;
                 }
+                if (pickerPurpose == "summary" && (key.AsRune.Value is 'l' or 'L'))
+                {
+                    OpenLogDirectory();
+                    return true;
+                }
                 if (key.Equals(Key.Esc))
                 {
                     if (pickerPurpose == "output") outputContext = "";
@@ -676,7 +700,50 @@ public static class QueueTui
                 pickerLabel.Text = "混合输入   Enter 建成混合批次 · Esc 不建（文件不入队）";
             }
 
-            void OpenPreflightCard(PreflightReport report, BatchSettings settings)            {
+            /// <summary>汇总页（FR-8）：全部终态后自动出现；数字全部来自 Batch.Summarize。</summary>
+            void OpenSummaryPage(Batch batch)
+            {
+                OpenPicker("summary", "批次汇总（Enter 返回待命）", BuildSummaryPage(batch, DateTime.UtcNow), 0);
+                pickerLabel.Text = "批次汇总   Enter 返回待命 · F3 重试失败 · L 日志目录 · Ctrl+Y 复制本页";
+            }
+
+            /// <summary>批次全部终态且没被别的面板占着时，自动把汇总页摆出来（每批一次）。</summary>
+            void PumpSummary()
+            {
+                if (pickerList.Visible || input.Visible) return;
+                var batch = service.CurrentBatch;
+                if (batch is null || batch.Segments.Count == 0) return;
+                if (batch.Segments.Any(s => s.State.IsActive())) return;
+                if (summaryShownFor == batch.Id) return;
+                summaryShownFor = batch.Id;
+                OpenSummaryPage(batch);
+            }
+
+            /// <summary>L：打开本批的引擎日志目录（jobId 那层），没有就退到 jobs/ 根。</summary>
+            void OpenLogDirectory()
+            {
+                try
+                {
+                    var jobId = service.CurrentBatch?.Segments.Select(s => s.JobId).FirstOrDefault(id => !string.IsNullOrWhiteSpace(id));
+                    var dir = string.IsNullOrWhiteSpace(jobId)
+                        ? Path.Combine(logDir, "jobs")
+                        : Path.Combine(logDir, "jobs", jobId!);
+                    if (!Directory.Exists(dir)) dir = Path.Combine(logDir, "jobs");
+                    Directory.CreateDirectory(dir);
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{dir}\"")
+                    {
+                        UseShellExecute = true
+                    });
+                    PushMessage($"已打开日志目录：{dir}");
+                }
+                catch (Exception ex)
+                {
+                    PushMessage($"打不开日志目录：{ex.Message}");
+                }
+            }
+
+            void OpenPreflightCard(PreflightReport report, BatchSettings settings)
+            {
                 OpenPicker("preflight", "预检结果（Enter 开跑 · Esc 返回）", BuildPreflightLines(report, settings), 0);
                 pickerLabel.Text = $"预检结果   Enter {(report.Ok ? "开跑" : "不开跑（有阻塞）")} · Esc 返回";
             }
@@ -1078,6 +1145,13 @@ public static class QueueTui
                 }
                 else if (command == UiCommand.None && !isFunction)
                 {
+                    // Space = 暂停/继续（DESIGN-UX §5）。只在输入行和面板都没开时生效，否则空格是打字。
+                    if (key.Equals(Key.Space))
+                    {
+                        ExecuteCommand(UiCommand.TogglePause);
+                        key.Handled = true;
+                        return;
+                    }
                     command = MapLetter((char)key.AsRune.Value);
                 }
 
@@ -1101,6 +1175,7 @@ public static class QueueTui
                         OpenSettings();
                         break;
                     case UiCommand.Start:
+                        summaryShownFor = "";
                         StartIfReady();
                         break;
                     case UiCommand.TogglePause:
@@ -1136,6 +1211,7 @@ public static class QueueTui
                         }
                         break;
                     case UiCommand.Retry:
+                        summaryShownFor = "";
                         service.RetryFailed();
                         break;
                     case UiCommand.Clear:
@@ -1158,6 +1234,7 @@ public static class QueueTui
             {
                 Refresh();
                 PumpPreflight();
+                PumpSummary();
                 if (!startupPrompted)
                 {
                     startupPrompted = true;
@@ -1404,17 +1481,34 @@ public static class QueueTui
             _ => state.ToString()
         };
 
-    private static string StateIcon(SegmentState state) => state switch
-    {
-        SegmentState.Pending => "…",
-        SegmentState.Running => "▶",
-        SegmentState.Completed => "✓",
-        SegmentState.Skipped => "↷",
-        SegmentState.Failed => "✗",
-        SegmentState.Cancelled => "■",
-        SegmentState.Interrupted => "!",
-        _ => "?"
-    };
+    /// <summary>无色终端 / 显式要求时用 ASCII 图标（FR-7：图标这一重编码不能是唯一的重编码）。</summary>
+    internal static bool UseAsciiIcons =>
+        Environment.GetEnvironmentVariable("FBE_ASCII_ICONS") is "1" or "true"
+        || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("NO_COLOR"));
+
+    private static string StateIcon(SegmentState state, bool ascii = false) => ascii
+        ? state switch
+        {
+            SegmentState.Pending => ".",
+            SegmentState.Running => ">",
+            SegmentState.Completed => "+",
+            SegmentState.Skipped => "~",
+            SegmentState.Failed => "x",
+            SegmentState.Cancelled => "-",
+            SegmentState.Interrupted => "!",
+            _ => "?"
+        }
+        : state switch
+        {
+            SegmentState.Pending => "…",
+            SegmentState.Running => "▶",
+            SegmentState.Completed => "✓",
+            SegmentState.Skipped => "↷",
+            SegmentState.Failed => "✗",
+            SegmentState.Cancelled => "■",
+            SegmentState.Interrupted => "!",
+            _ => "?"
+        };
 
     /// <summary>耗时的短写法：秒级不补零，分钟级补两位秒，小时级省掉秒。</summary>
     internal static string FormatSpan(TimeSpan span)
@@ -1438,18 +1532,62 @@ public static class QueueTui
     }
 
     /// <summary>
-    /// 单行渲染。完成的文件给出"比率 + 耗时"，失败的给出"关键原因"，运行中仍显示进度。
-    /// 抽成纯函数是为了自检能直接断言这几个分支，不必真跑一遍界面。
+    /// 单行渲染。完成的文件给出"比率 + 耗时"，失败的给出"关键原因"，运行中给出进度/等待/取消中。
+    /// 抽成纯函数是为了自检能直接断言这几个分支（含宽度降级与等待态），不必真跑一遍界面。
+    /// width 只影响列数取舍：≥100 全列 / 80–99 去 fps / 60–79 去编码器与 ETA / &lt;60 单行文本。
     /// </summary>
-    internal static string BuildSegmentLine(Segment segment, DateTime nowUtc)
+    internal static string BuildSegmentLine(Segment segment, DateTime nowUtc, int stallTimeoutSeconds = 600, int width = 120)
     {
-        var icon = StateIcon(segment.State);
+        var icon = StateIcon(segment.State, UseAsciiIcons);
         var name = segment.DisplayName;
 
         switch (segment.State)
         {
             case SegmentState.Running:
-                return $"[{icon}] {name}  {segment.Percent:0.0}% {segment.Stage}".TrimEnd();
+            {
+                var parts = new List<string>();
+                // FR-9：取消中 > 降温等待 > 无进度 > 正常进度。都是"显示派生"状态，不改段本身。
+                if (segment.CancelRequestedUtc is not null)
+                {
+                    parts.Add("■ 取消中…再按 F8 立即终止");
+                }
+                else if (segment.WaitingFor is { Length: > 0 } waiting)
+                {
+                    parts.Add($"⏸ {waiting}");
+                }
+                else if (SegmentStall(segment, nowUtc) is { } stalled && stalled.TotalSeconds >= 60)
+                {
+                    var remain = Math.Max(0, stallTimeoutSeconds - (int)stalled.TotalSeconds);
+                    parts.Add($"⏸ 无进度 {FormatSpan(stalled)}" + (stallTimeoutSeconds > 0 ? $"，约 {FormatSpan(TimeSpan.FromSeconds(remain))} 后判定卡住" : ""));
+                }
+
+                if (width >= 100)
+                {
+                    if (parts.Count == 0) parts.Add(ProgressBarText(segment.Percent));
+                    parts.Add($"{segment.Percent:0}%");
+                    if (segment.Fps is { } fps) parts.Add($"{fps:0}fps");
+                    if (segment.EtaSeconds is { } eta) parts.Add($"ETA {FormatEta(eta)}");
+                    if (!string.IsNullOrWhiteSpace(segment.Encoder)) parts.Add(segment.Encoder);
+                }
+                else if (width >= 80)
+                {
+                    if (parts.Count == 0) parts.Add(ProgressBarText(segment.Percent));
+                    parts.Add($"{segment.Percent:0}%");
+                    if (segment.EtaSeconds is { } eta) parts.Add($"ETA {FormatEta(eta)}");
+                    if (!string.IsNullOrWhiteSpace(segment.Encoder)) parts.Add(segment.Encoder);
+                }
+                else if (width >= 60)
+                {
+                    if (parts.Count == 0) parts.Add(ProgressBarText(segment.Percent));
+                    parts.Add($"{segment.Percent:0}%");
+                }
+                else
+                {
+                    parts.Add($"{segment.Percent:0}%");
+                }
+
+                return $"[{icon}] {name}  {string.Join("  ", parts)}".TrimEnd();
+            }
 
             case SegmentState.Completed when segment.IsSkipped:
             case SegmentState.Skipped:
@@ -1480,6 +1618,76 @@ public static class QueueTui
             default:
                 return $"[{icon}] {name}  等待";
         }
+    }
+
+    /// <summary>距最近一条进度记录多久没动了；没记录（老快照/刚起）返回 null，不猜。</summary>
+    internal static TimeSpan? SegmentStall(Segment segment, DateTime nowUtc)
+    {
+        if (segment.LastProgressUtc is not { } last) return null;
+        var span = nowUtc - last;
+        return span < TimeSpan.Zero ? TimeSpan.Zero : span;
+    }
+
+    /// <summary>文本进度条（10 格）。无色终端只靠它和百分比读进度，所以它本身不能省。</summary>
+    internal static string ProgressBarText(double percent, int cells = 10)
+    {
+        var filled = (int)Math.Round(Math.Clamp(percent, 0, 100) / 100.0 * cells);
+        return new string('#', filled) + new string('-', Math.Max(0, cells - filled));
+    }
+
+    /// <summary>
+    /// 底部提示行（FR-6）：只列"此刻真能用的键"。全部终态时是汇总页的键，取消中时只有取消。
+    /// 纯函数，自检按状态断言集合。
+    /// </summary>
+    internal static string BuildHintLine(bool noBatch, bool paused, bool canceling, bool hasFailed, bool running)
+    {
+        if (canceling) return "取消中…再按 F8 立即终止";
+        if (noBatch) return "Enter/F2 添加  ·  F6 模式  ·  F10 设置  ·  F1 帮助  ·  F12 退出";
+        if (paused) return "Space 继续  ·  F9 取消整批  ·  F10 设置  ·  F1 帮助  ·  F12 退出";
+        if (running) return "Space 暂停  ·  F8 停当前  ·  F9 取消整批" + (hasFailed ? "  ·  F3 重试失败" : "");
+        return "Enter/F2 添加  ·  F5 开始（先预检）  ·  F6 模式  ·  F10 设置  ·  F4 清理"
+               + (hasFailed ? "  ·  F3 重试失败" : "") + "  ·  F12 退出";
+    }
+
+    /// <summary>汇总页正文（FR-8）。数字全部来自 Batch.Summarize，失败列表按段序取前 8 条。</summary>
+    internal static string[] BuildSummaryPage(Batch batch, DateTime nowUtc)
+    {
+        var summary = batch.Summarize(nowUtc);
+        var sourceBytes = batch.Segments.Sum(s => s.State == SegmentState.Completed ? s.SourceBytes ?? 0 : 0);
+        var outputBytes = batch.Segments.Sum(s => s.State == SegmentState.Completed ? s.OutputBytes ?? 0 : 0);
+        var ratio = sourceBytes > 0 ? outputBytes * 100.0 / sourceBytes : (double?)null;
+
+        var lines = new List<string>
+        {
+            $"{batch.KindSummary()} · {batch.Settings.Mode}    用时 {FormatSpan(summary.Elapsed)}",
+            $"成功 {summary.Ok}   跳过 {summary.Skipped}   失败 {summary.Failed}   取消 {summary.Cancelled}   中断 {summary.Interrupted}",
+            sourceBytes > 0
+                ? $"节省 {FormatBytes(summary.SavedBytes)}（原 {FormatBytes(sourceBytes)} → {FormatBytes(outputBytes)}" +
+                  (ratio is { } r ? $"，{r:0}%）" : "）")
+                : "节省 —（还没有双端字节数）"
+        };
+
+        var failures = batch.Segments
+            .Where(s => s.State is SegmentState.Failed or SegmentState.Interrupted)
+            .Take(8)
+            .ToList();
+        if (failures.Count > 0)
+        {
+            lines.Add("");
+            lines.Add("失败");
+            foreach (var segment in failures)
+            {
+                var reason = Shorten(segment.FailureReason ?? segment.Message, 60);
+                lines.Add($"  {StateIcon(segment.State, UseAsciiIcons)} {segment.DisplayName}" +
+                          (string.IsNullOrWhiteSpace(reason) ? "" : $"   {reason}"));
+            }
+            var more = batch.Segments.Count(s => s.State is SegmentState.Failed or SegmentState.Interrupted) - failures.Count;
+            if (more > 0) lines.Add($"  … 另有 {more} 个");
+        }
+
+        lines.Add("");
+        lines.Add("Enter 返回待命 · F3 重试失败 · L 打开日志目录 · Ctrl+Y 复制本页");
+        return lines.ToArray();
     }
 
     /// <summary>底部汇总：总耗时、成功/跳过/失败/取消/待处理与总数、总节省空间。</summary>

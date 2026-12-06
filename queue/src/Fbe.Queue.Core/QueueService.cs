@@ -827,6 +827,14 @@ public sealed class QueueService : IDisposable
 
         // 直接写取消文件：即使引擎进程尚未注册到 runner 也不会丢（避免启动竞态）
         var ok = WriteCancelFile(group.Segments[0]);
+        // FR-9："取消中"是显示层状态，靠这个时间戳让界面说真话（而不是继续装作在正常编码）。
+        lock (_gate)
+        {
+            foreach (var segment in group.Segments.Where(s => s.State == SegmentState.Running))
+            {
+                segment.CancelRequestedUtc = DateTime.UtcNow;
+            }
+        }
         _runner.RequestCancel(group);   // 已注册时顺便启动宽限计时
         _store.AppendEvent("cancel-current", new { groupId = group.Id, jobId = group.JobId, requested = ok });
         Raise(ok
@@ -1095,6 +1103,10 @@ public sealed class QueueService : IDisposable
                         {
                             segment.State = SegmentState.Running;
                             segment.StartedUtc = DateTime.UtcNow;
+                            // 上一轮留下的等待/取消态不能带进新一遍：否则界面一开跑就显示"取消中"
+                            segment.WaitingFor = null;
+                            segment.LastProgressUtc = DateTime.UtcNow;
+                            segment.CancelRequestedUtc = null;
                             segment.JobId = jobId;
                             segment.RunGroupId = picked.Count > 1 ? group.Id : null;
                             segment.ProgressPath = progressPath;

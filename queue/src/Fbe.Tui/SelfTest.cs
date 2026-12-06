@@ -153,10 +153,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 123;
+    public const int CoreCheckCount = 127;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 144;
+    public const int EngineCheckCount = 148;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1506,6 +1506,88 @@ public static class SelfTest
             earlyA.State == SegmentState.Completed && earlyB.State == SegmentState.Cancelled
             && singleEarly.State == SegmentState.Completed,
             $"A={earlyA.State}/{earlyA.FileStatus} B={earlyB.State}/{earlyB.FileStatus} solo={singleEarly.State}");
+
+        // FR-9：温控等待是引擎写的真实进度记录，不是前端猜出来的。注入 thermal-wait → 显示"降温等待"，
+        // thermal-resume → 清空；等待期间那条记录同时刷新"最近一次进度"，否则会被误判成"无进度"。
+        var thermal = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\p\t.mp4" }, State = SegmentState.Running };
+        var thermalGroup = new RunGroup { Segments = new[] { thermal } };
+        EngineRunner.ApplyProgressLine(
+            "{\"stage\":\"thermal-wait\",\"percent\":40,\"source\":\"D:\\\\p\\\\t.mp4\",\"index\":2,\"total\":5,\"celsius\":78.4}",
+            thermalGroup);
+        var waitText = thermal.WaitingFor;
+        var waitLine = QueueTui.BuildSegmentLine(thermal, DateTime.UtcNow, 600, 120);
+        EngineRunner.ApplyProgressLine(
+            "{\"stage\":\"thermal-resume\",\"percent\":40,\"source\":\"D:\\\\p\\\\t.mp4\",\"index\":2,\"total\":5,\"celsius\":69.5}",
+            thermalGroup);
+        Add("等待可见", "注入 thermal-wait 后状态行出现「降温等待」，thermal-resume 后消失（FR-9）",
+            waitText is not null && waitText.Contains("降温等待", StringComparison.Ordinal)
+            && waitText.Contains("78.4", StringComparison.Ordinal)
+            && waitLine.Contains("降温等待", StringComparison.Ordinal)
+            && thermal.WaitingFor is null && thermal.LastProgressUtc is not null,
+            $"等待={waitText} 行={waitLine} 恢复后={thermal.WaitingFor ?? "(空)"}");
+
+        // FR-7 宽度降级：≥100 全列 / 80–99 去 fps / 60–79 去编码器与 ETA / <60 单行
+        var wide = new Segment
+        {
+            Kind = MediaKind.Video,
+            Inputs = { @"D:\p\第07集.mkv" },
+            State = SegmentState.Running,
+            Percent = 68,
+            Fps = 42,
+            EtaSeconds = 360,
+            Encoder = "amf-hevc",
+            LastProgressUtc = DateTime.UtcNow
+        };
+        var line120 = QueueTui.BuildSegmentLine(wide, DateTime.UtcNow, 600, 120);
+        var line90 = QueueTui.BuildSegmentLine(wide, DateTime.UtcNow, 600, 90);
+        var line70 = QueueTui.BuildSegmentLine(wide, DateTime.UtcNow, 600, 70);
+        var line50 = QueueTui.BuildSegmentLine(wide, DateTime.UtcNow, 600, 50);
+        Add("宽度降级", "120 列含 fps/ETA/编码器，90 去 fps，70 去编码器与 ETA，50 只剩单行百分比（FR-7）",
+            line120.Contains("42fps", StringComparison.Ordinal) && line120.Contains("amf-hevc", StringComparison.Ordinal)
+            && !line90.Contains("fps", StringComparison.Ordinal) && line90.Contains("amf-hevc", StringComparison.Ordinal)
+            && !line70.Contains("amf-hevc", StringComparison.Ordinal) && !line70.Contains("ETA", StringComparison.Ordinal)
+            && line70.Contains("####", StringComparison.Ordinal)
+            && !line50.Contains("####", StringComparison.Ordinal) && line50.Contains("68%", StringComparison.Ordinal),
+            $"120={line120} | 90={line90} | 70={line70} | 50={line50}");
+
+        // FR-6：底部提示只列当前可用的键
+        var hintIdle = QueueTui.BuildHintLine(noBatch: false, paused: false, canceling: false, hasFailed: false, running: false);
+        var hintRun = QueueTui.BuildHintLine(false, false, false, false, true);
+        var hintFail = QueueTui.BuildHintLine(false, false, false, true, true);
+        var hintCancel = QueueTui.BuildHintLine(false, false, true, true, true);
+        Add("提示行", "待命/运行/有失败/取消中各列自己的键（FR-6）",
+            hintIdle.Contains("F5", StringComparison.Ordinal) && !hintIdle.Contains("F8", StringComparison.Ordinal)
+            && hintRun.Contains("Space 暂停", StringComparison.Ordinal) && hintRun.Contains("F8", StringComparison.Ordinal)
+            && !hintRun.Contains("F3", StringComparison.Ordinal)
+            && hintFail.Contains("F3 重试失败", StringComparison.Ordinal)
+            && hintCancel.Contains("取消中", StringComparison.Ordinal) && !hintCancel.Contains("Space", StringComparison.Ordinal),
+            $"待命={hintIdle} | 运行={hintRun} | 失败={hintFail} | 取消={hintCancel}");
+
+        // FR-8：汇总页数字来自 Batch.Summarize，失败列表逐条列出（最多 8 条 + 还有 N 个）
+        var summaryBatch = new Batch
+        {
+            MediaKind = MediaKind.Video,
+            State = BatchState.Completed,
+            Segments =
+            {
+                new Segment { Kind = MediaKind.Video, Inputs = { @"D:\p\ok1.mp4" }, State = SegmentState.Completed,
+                    SourceBytes = 1000, OutputBytes = 400,
+                    StartedUtc = DateTime.UtcNow.AddMinutes(-30), FinishedUtc = DateTime.UtcNow.AddMinutes(-20) },
+                new Segment { Kind = MediaKind.Video, Inputs = { @"D:\p\skip1.mp4" }, State = SegmentState.Completed,
+                    FileStatus = "SKIPPED_NOT_SMALLER", SkipReason = "SKIPPED_NOT_SMALLER" },
+                new Segment { Kind = MediaKind.Video, Inputs = { @"D:\p\bad.mp4" }, State = SegmentState.Failed,
+                    FailureReason = "校验失败：音频坏包" }
+            }
+        };
+        var summaryText = string.Join("\n", QueueTui.BuildSummaryPage(summaryBatch, DateTime.UtcNow));
+        Add("汇总页", "全部终态后汇总页含成功/跳过/失败/节省与失败原因（FR-8）",
+            summaryText.Contains("成功 1", StringComparison.Ordinal)
+            && summaryText.Contains("跳过 1", StringComparison.Ordinal)
+            && summaryText.Contains("失败 1", StringComparison.Ordinal)
+            && summaryText.Contains("节省 600 B", StringComparison.Ordinal)
+            && summaryText.Contains("校验失败：音频坏包", StringComparison.Ordinal)
+            && summaryText.Contains("F3 重试失败", StringComparison.Ordinal),
+            summaryText.Replace("\n", " | "));
 
         // V3.27.0：progress 文件被截断/轮转后必须从头重读，不能卡在旧 offset 之后。
         var truncPath = Path.Combine(Path.GetTempPath(), $"fbe-progress-{Guid.NewGuid():N}.jsonl");
