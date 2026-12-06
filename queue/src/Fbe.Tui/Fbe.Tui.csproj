@@ -15,4 +15,9 @@
     <ProjectReference Include="..\Fbe.Queue.Core\Fbe.Queue.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- 模式数据（V3.28.0）：跟着可执行文件走；文件缺失或写坏时回退 Modes.BuiltIn，不影响启动。 -->
+    <None Include="..\..\modes.json" Link="modes.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

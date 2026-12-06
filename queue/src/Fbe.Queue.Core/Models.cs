@@ -155,6 +155,20 @@ public sealed class BatchSettings
     public int VideoMinGainPercent { get; set; } = 5;
 
     /// <summary>
+    /// 视频编码器策略（V3.28.0）：auto = 引擎按源自行分流（8-bit 走 AMF、10-bit 走 x265）。
+    /// 只有模式里显式写了非 auto 才会被派发；auto 不传，保持旧批次命令行逐字不变。
+    /// 强制 amf-hevc 会让 10-bit 源整片 SKIPPED_AMF_10BIT，内置模式都不这么做。
+    /// </summary>
+    public string VideoEncoder { get; set; } = "auto";
+
+    /// <summary>
+    /// AMF 的 CQP I/P 量化参数（V3.28.0）。null = 不传，引擎用默认 24/26（旧批次行为）。
+    /// 只有 AMF 走 CQP 时才有意义：x265 路径用的是 profile 自带的 CRF，两者互不影响。
+    /// </summary>
+    public int? VideoAmfQpI { get; set; }
+    public int? VideoAmfQpP { get; set; }
+
+    /// <summary>
     /// 全解码验证超时秒数。-1 = 自动（引擎按媒体时长推导），0 = 不限时，>0 = 固定值。
     /// 以前队列不传这个参数，引擎默认 0，等于队列派发的任务在验证阶段永远不限时：
     /// 坏盘、断开的网络共享、卡死的解码器能把整批挂在那里。

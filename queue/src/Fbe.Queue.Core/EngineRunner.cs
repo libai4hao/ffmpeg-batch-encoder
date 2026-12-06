@@ -206,6 +206,22 @@ public sealed class EngineRunner
                 args.Add(settings.VideoProfile);
                 args.Add("-MinGainPercent");
                 args.Add(settings.VideoMinGainPercent.ToString());
+                // V3.28.0：模式开始携带编码器与 AMF QP。auto 不传——引擎默认就是 auto，
+                // 传与不传等价，但"不传"能让 V3.27.0 之前的批次命令行逐字不变（对照日志时省事）。
+                if (!string.IsNullOrWhiteSpace(settings.VideoEncoder)
+                    && !string.Equals(settings.VideoEncoder, "auto", StringComparison.OrdinalIgnoreCase))
+                {
+                    args.Add("-Encoder");
+                    args.Add(settings.VideoEncoder);
+                }
+                // QP 成对才传：只给一个等于让引擎拿默认值配一个自定义值，产物与门槛都对不上。
+                if (settings.VideoAmfQpI is int qpI && settings.VideoAmfQpP is int qpP)
+                {
+                    args.Add("-AmfQpI");
+                    args.Add(qpI.ToString());
+                    args.Add("-AmfQpP");
+                    args.Add(qpP.ToString());
+                }
                 args.Add("-NoProgress");
                 // 超时必须显式传：引擎默认 -VerifyTimeoutSeconds=0（不限时），队列不传就等于把
                 // "验证阶段无期限等待"这条缺陷留在生产路径上。-1 让引擎按媒体时长推导上限。

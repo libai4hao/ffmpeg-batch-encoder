@@ -66,11 +66,19 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 
 | 模式            | 短名                    | 引擎                   | 参数                                    |
 | ------------- | --------------------- | -------------------- | ------------------------------------- |
-| `video`       | `live` / `实拍`         | `Compress-Video.ps1` | `-Profile live`，收益门槛 5%               |
-| `video-movie` | `movie` / `电影`        | 同上                   | `-Profile movie`，收益门槛 5%              |
-| `video-mmd`   | `mmd`                 | 同上                   | `-Profile mmd`，收益门槛 5%                |
+| `video`       | `live` / `实拍`         | `Compress-Video.ps1` | `-Profile live`，收益门槛 5%，AMF QP 24/26    |
+| `video-movie` | `movie` / `电影`        | 同上                   | `-Profile movie`，收益门槛 5%，AMF QP 22/24   |
+| `video-mmd`   | `mmd`                 | 同上                   | `-Profile mmd`，收益门槛 5%，AMF QP 24/26     |
 | `image`       | `photo` / `照片`        | `Compress-Image.ps1` | `-Profile photo -TargetFormat Source` |
 | `audio`       | `archive` / `音频`      | `Compress-Audio.ps1` | `-Preset archive`，收益门槛 2%             |
+| `mixed`       | `mix` / `混合`          | 三类各走各的               | 视频 `live` / 图片 `photo` / 音频 `archive` |
+
+模式是**数据**，不是代码：改 `queue/modes.json` 就能调 profile、收益门槛、编码器与 AMF QP，
+不用改 C#。文件缺失或写坏时回退到代码内置的同一份默认值，队列照常启动。
+
+AMF QP 只在 GPU（AMF 走 CQP）路径上生效；x265 的质量由 profile 自带的 CRF 决定。
+电影 22/24 是当前取值，待 VMAF 扫描复核。`amf-hevc` 不被接受为默认编码器：
+强制 AMF 会让 10-bit 源整片 `SKIPPED_AMF_10BIT`，而电影/动漫素材里 10-bit 很常见。
 
 模式只决定风格，不决定位置：输出方式由 `--out` / `--here`（或 F10）单独定。选 `video` 模式后拖进图片，图片会被逐项拒绝并提示切模式，而不会把整批视频一起打回。
 

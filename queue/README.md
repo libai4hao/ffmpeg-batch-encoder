@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.27.0（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.28.0（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -55,6 +55,20 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 `docs/PRD-V3.26.0-MIXED-BATCH.md`，流程图见 `docs/MIXED-BATCH-FLOW.md`。
 **跨卷分块（V3.26.1）**：分块按「类型 + 卷根」分组，`D:` 与 `E:`、`\\nas\share1` 与 `\\nas\share2` 不会合进同一组；
 跨卷批次没有公共镜像根，外部输出模式下每段各自 `-InputPath`。图片一图一段：同卷图片在派发时仍合并成一次调用，跨卷不会合并；逐文件状态、产物与失败原因各自独立（V3.26.2）。
+
+**模式是数据（V3.28.0）**：模式表在 `queue/modes.json`，一个模式 = `id/label/kind/aliases` + 各类型 profile、
+收益门槛、`encoder`（`auto` / `x265`）与 `amfQpI/amfQpP`。改 JSON 就能调模式，不用改 C#、不用重编译。
+加载顺序是「可执行文件旁边 → 上溯 6 层 → 环境变量 `FBE_MODES_PATH`」；都找不到、或文件内容不合法时
+回退 `Modes.BuiltIn`（代码里同一份默认值），队列照常启动，`Modes.LoadError` 记下拒收原因。
+`amf-hevc` 会被整份拒收：强制 AMF 让 10-bit 源整片 `SKIPPED_AMF_10BIT`，而电影/动漫素材里 10-bit 很常见。
+`video-movie` 携带 AMF QP 22/24，实拍/MMD/混合仍是 24/26；x265 路径的质量仍由 profile 的 CRF 决定。
+队列只在模式声明非 `auto` 编码器时传 `-Encoder`、在 QP 成对时传 `-AmfQpI/-AmfQpP`，
+所以 V3.27.0 及更早批次的命令行逐字不变。
+
+**QP 迁移只对新批次生效（V3.28.0）**：QP 进参数指纹，换默认值本来会把存量电影产物从 `SKIPPED_EXISTS`
+打成 `SKIPPED_STALE_EXISTING` 并整库重压。`Compress-Video.ps1` 另算一份「按旧默认 24/26」的签名，
+只有本次 QP 偏离默认且清单与该旧签名逐字相同才复用，并每批记一次 `existing-qp-migration-grace`；
+按新 QP 重压过的产物写的是新 QP，宽限不会再命中。
 三个引擎的逐文件进度都按 `source` 只更新对应段；编码中收到取消会立即杀掉 ffmpeg 进程树并丢弃未发布临时文件。
 `-ChunkSize > 1` 只建议用于大量小文件，电影/动漫保持 1（省下的是每文件一次 pwsh 启动与估时探针）。
 TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值交给持有队列的实例写入，仍然是单写入者。

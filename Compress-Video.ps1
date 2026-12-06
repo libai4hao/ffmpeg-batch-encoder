@@ -473,6 +473,9 @@ $script:EstimateStartupOverheadSeconds = @{}
 $script:FfmpegVersionDriftLogged = $false
 # Same once-per-batch treatment for "auto reused an output produced by the other codec".
 $script:EncoderPolicyReuseLogged = $false
+# V3.28.0：模式开始携带 AMF QP（电影 22/24）。历史产物是按旧默认 24/26 压的，指纹因此不同；
+# 这条宽限只放行"就是旧默认值"这一种差异，且每批只提示一次。
+$script:QpMigrationGraceLogged = $false
 # Set once the normal summary is on disk; the batch loop's finally uses it to decide whether an
 # interrupted run still needs an aborted summary.
 $script:SummaryWritten = $false
@@ -2713,6 +2716,16 @@ function Test-ExistingOutput {
                     $encoderPolicyMatches = $true
                     $expectedManifestParamHash = Get-StringSha256 (Get-EncoderParamSignature $manifestActualEncoder $X265Pools $X265FrameThreads $CRF $Profile $AmfRateControl ([bool]$AmfVbaq) ([bool]$AmfPreAnalysis) $AmfQuality $AmfQpI $AmfQpP)
                 }
+                # 迁移宽限（V3.28.0）：QP 进了参数指纹，"改一次模式默认值"就等于"整库重压"。
+                # 这里额外算一份"按旧默认 24/26"的签名放行**这一次**迁移（电影 22/24）：
+                # 只认该组合，不做通用放宽——手工把 QP 调到别的值仍按参数不符处理，
+                # 否则"我要重压成 30/32"会被悄悄复用成 24/26 的旧产物。
+                $legacyQpParamHash = ""
+                $isQpMigrationTarget = ($Profile -eq "movie" -and $AmfQpI -eq 22 -and $AmfQpP -eq 24)
+                if ($isQpMigrationTarget -and -not [string]::IsNullOrEmpty($manifestParamHash)) {
+                    $legacyEncoderName = if ($Encoder -eq "auto" -and $manifestActualEncoder -in @("x265", "amf-hevc")) { $manifestActualEncoder } else { [string]$Encoder }
+                    $legacyQpParamHash = Get-StringSha256 (Get-EncoderParamSignature $legacyEncoderName $X265Pools $X265FrameThreads $CRF $Profile $AmfRateControl ([bool]$AmfVbaq) ([bool]$AmfPreAnalysis) $AmfQuality 24 26)
+                }
                 $manifestMatches =
                     $outputStructureMatches -and
                     ([string](Get-ObjectField $existingManifest "kitVersion" "") -eq $script:ManifestSchemaVersion) -and
@@ -2727,7 +2740,7 @@ function Test-ExistingOutput {
                     ([int](Get-ObjectField $existingManifest "maxShortEdge" 0) -eq [int]$MaxShortEdge) -and
                     ([int](Get-ObjectField $existingManifest "x265Pools" -1) -eq [int]$X265Pools) -and
                     ([int](Get-ObjectField $existingManifest "x265FrameThreads" -1) -eq [int]$X265FrameThreads) -and
-                    ($manifestParamHash -eq "" -or $manifestParamHash -eq $expectedManifestParamHash) -and
+                    ($manifestParamHash -eq "" -or $manifestParamHash -eq $expectedManifestParamHash -or ($legacyQpParamHash -ne "" -and $manifestParamHash -eq $legacyQpParamHash)) -and
                     ($manifestAudioPolicy -eq "" -or $manifestAudioPolicy -eq [string]$script:AudioPolicyVersion) -and
                     ([long](Get-ObjectField $existingManifest "outputBytes" -1) -eq [long]$expectedBytes)
                 # -Encoder auto is a routing policy, so a verified output produced by the other codec is
@@ -2738,6 +2751,11 @@ function Test-ExistingOutput {
                 if ($manifestMatches -and $manifestRequestedEncoder -ne [string]$Encoder -and -not $script:EncoderPolicyReuseLogged) {
                     Write-Log "续跑复用跨编码器产物（清单请求=$manifestRequestedEncoder 实际=$manifestActualEncoder，本次 -Encoder=$Encoder）；-Encoder auto 不会把已归档的 x265 产物改成 GPU 重压，需要时请对该目录使用 -Overwrite（本条仅记录一次）：$dest" "WARN" "encoder-policy-reuse" @{ source=$File.FullName; output=$dest; manifestEncoder=$manifestRequestedEncoder; manifestActualEncoder=$manifestActualEncoder; requestedEncoder=[string]$Encoder } -Key -Tone warn
                     $script:EncoderPolicyReuseLogged = $true
+                }
+                # 宽限命中要能被看见：否则"电影 QP 改了但产物没变"这件事只能靠猜。
+                if ($manifestMatches -and $legacyQpParamHash -ne "" -and $manifestParamHash -eq $legacyQpParamHash -and -not $script:QpMigrationGraceLogged) {
+                    Write-Log "迁移宽限：历史产物按旧默认 AMF QP 24/26 生成，与本次模式 QP $AmfQpI/$AmfQpP 不同，仍视为有效（本条仅记录一次；要按新 QP 重压请用 -Overwrite）：$dest" "INFO" "existing-qp-migration-grace" @{ source=$File.FullName; output=$dest; manifestQpI=24; manifestQpP=26; requestedQpI=$AmfQpI; requestedQpP=$AmfQpP } -Key -Tone decision
+                    $script:QpMigrationGraceLogged = $true
                 }
                 # FFmpeg version and the absolute source folder are provenance only, not resume keys:
                 # upgrading FFmpeg or moving/renaming the input folder must not invalidate verified outputs.

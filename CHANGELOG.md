@@ -1,4 +1,29 @@
-# Changelog
+﻿# Changelog
+
+## V3.28.0 — 模式数据化、编码器与 AMF QP 随模式下发（2026-12-06）
+
+第九批：复核 V3.27.0 后，收口方案层两处"说了没落地"——模式从代码里的硬编码变成数据，
+编码器与 AMF QP 真正随模式派发到引擎，电影模式在 GPU 路径上第一次有了实际差别。
+
+- **`queue/modes.json`**：模式配置集中在 `queue/modes.json`（`id/label/kind/aliases` + 各类型 profile、收益门槛、`encoder`、`amfQpI/amfQpP`），
+  `Modes` 启动时按"可执行文件旁边 → 上溯 6 层 → `FBE_MODES_PATH`"顺序查找，文件缺失或内容不合法时回退 `Modes.BuiltIn`（同一份默认值），
+  不会因为数据文件写坏而启动失败。`Modes.SourceLabel` / `Modes.LoadError` 暴露来源与错误，
+  状态栏和自检可以直接看出文件到底有没有被读到。
+- **数据校验**：`id` 唯一、`kind` 可识别、`amfQpI/amfQpP` 必须成对且落在 0..51；`encoder` 只接受 `auto` / `x265`——
+  写成 `amf-hevc` 整份文件被拒收，因为强制 AMF 会让 10-bit 源整片 `SKIPPED_AMF_10BIT`，这不是"选项不好"而是"数据写错"。
+  任何一条不合法都整份拒收并回退内置默认，半份模式表比坏值更难排查。
+- **派发**：`EngineRunner` 视频分支在模式声明非 `auto` 编码器时传 `-Encoder`，QP 成对时传 `-AmfQpI/-AmfQpP`。
+  `auto` 与"没有 QP"都不传，V3.27.0 及更早批次的命令行逐字不变。
+- **电影 22/24 落地**：`video-movie` 携带 QP 22/24，实拍/MMD/混合仍是 24/26。此前 AMF 走 CQP 只用引擎默认值，
+  三档 profile 只改 x265 的 CRF 与参数，8-bit 源在 auto 下实拍/电影/MMD 的产物完全相同；这一步才让"电影模式"在 GPU 路径上有意义。
+- **迁移宽限（只对新批次生效）**：QP 进了参数指纹，直接改默认值会把存量电影产物从 `SKIPPED_EXISTS` 打到 `SKIPPED_STALE_EXISTING`、整库重压。
+  `Compress-Video.ps1` 现在额外计算一份"按旧默认 24/26"的签名，只有"本次 QP 偏离默认 **且** 清单与该旧签名逐字相同"才放行，
+  并每批记一次 `existing-qp-migration-grace`；其它任何差异（CRF/profile/滤镜/尺寸）仍判 stale，
+  一旦以新模式重压，清单里就是新 QP，宽限分支自然不再命中。
+- **有意不做**：`动漫` 模式没有加——它的 QP 与 x265 参数尚未用样片扫描确定，套 MMD 的数值等于编数据；
+  数据文件已就位，参数定了加一行即可。预检汇总暂不覆盖图片与音频（用户选择先不做），视频侧 `-Plan` 已有能力未接进队列。
+- **回归**：`selftest` 110/110、`selftest --engines` 131/131、`Test-Docs-Consistency` 27/27、
+  新增 `Test-Video-Qp-Grace.ps1`（旧 QP 产物复用 + 30/32 不被误放行）、`Compress-Video.ps1` AST 解析通过。
 
 ## V3.27.0 — 逐文件结局、Skipped 状态、跨卷 Add 修复（2026-12-06）
 

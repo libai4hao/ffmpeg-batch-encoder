@@ -1,10 +1,16 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 namespace Fbe.Queue.Core;
 
 /// <summary>
-/// 模式（预设）= 一个名字打包"用哪个引擎 + 哪套 profile + 多高的收益门槛"。
+/// 模式（预设）= 一个名字打包"接哪类媒体 + 用哪个 profile + 多高的收益门槛 + 编码器策略"。
 /// 解决的问题：新建队列时 Defaults 里散着 VideoProfile / ImageProfile / AudioPreset /
 /// 三个门槛，TUI 里没有任何入口去改它们，于是只能靠改代码或手改 queue-v1.json。
 /// 模式只动"选哪个引擎、用哪套参数"，不碰输出目录（OutputRoot 是位置，不是风格）。
+///
+/// V3.28.0 起模式是**数据**：默认值来自仓库根的 <c>queue/modes.json</c>，
+/// 代码里的 <see cref="Modes.BuiltIn"/> 只是同一份内容的兜底，两者不一致以文件为准。
 /// </summary>
 public sealed class ModePreset
 {
@@ -25,6 +31,20 @@ public sealed class ModePreset
     public string AudioPreset { get; init; } = "";
     public double AudioMinGainPercent { get; init; }
 
+    /// <summary>
+    /// 视频编码器策略（V3.28.0）：auto = 引擎按源分流（8-bit → AMF，10-bit → x265）。
+    /// 只接受 auto / x265；强制 amf-hevc 会让 10-bit 源整片 SKIPPED_AMF_10BIT，
+    /// 而电影与动漫素材里 10-bit 很常见，所以内置模式一律 auto。
+    /// </summary>
+    public string Encoder { get; init; } = "auto";
+
+    /// <summary>
+    /// AMF CQP 的 I/P 量化参数。null = 不传，引擎用默认 24/26（与 V3.27.0 及更早的批次逐字一致）。
+    /// 只在 AMF 走 CQP 时有意义：x265 路径的质量由 profile 自带的 CRF 决定。
+    /// </summary>
+    public int? AmfQpI { get; init; }
+    public int? AmfQpP { get; init; }
+
     /// <summary>写进设置：模式名 + 该模式对应的引擎参数。不动 OutputMode / OutputRoot / ChunkSize。</summary>
     public void Apply(BatchSettings settings)
     {
@@ -32,8 +52,7 @@ public sealed class ModePreset
         switch (Kind)
         {
             case MediaKind.Video:
-                settings.VideoProfile = VideoProfile;
-                settings.VideoMinGainPercent = VideoMinGainPercent;
+                ApplyVideo(settings);
                 break;
             case MediaKind.Image:
                 settings.ImageProfile = ImageProfile;
@@ -46,14 +65,26 @@ public sealed class ModePreset
             case MediaKind.Mixed:
                 // 混合模式（V3.26.0）：三类参数各写一份默认值，引擎按段的类型取自己那几项。
                 // 少写一项就会出现"图片段跑的是上一个视频模式的残留 profile"这类跨类型串味。
-                settings.VideoProfile = VideoProfile;
-                settings.VideoMinGainPercent = VideoMinGainPercent;
+                ApplyVideo(settings);
                 settings.ImageProfile = ImageProfile;
                 settings.ImageTargetFormat = ImageTargetFormat;
                 settings.AudioPreset = AudioPreset;
                 settings.AudioMinGainPercent = AudioMinGainPercent;
                 break;
         }
+    }
+
+    /// <summary>
+    /// 视频那几项单独抽出来：混合模式也要写，但只写一遍，免得两个分支各写一份再漂移。
+    /// 模式没声明 QP（老数据文件）时写 null，派发端就不传 -AmfQpI/-AmfQpP。
+    /// </summary>
+    private void ApplyVideo(BatchSettings settings)
+    {
+        settings.VideoProfile = VideoProfile;
+        settings.VideoMinGainPercent = VideoMinGainPercent;
+        settings.VideoEncoder = Encoder;
+        settings.VideoAmfQpI = AmfQpI;
+        settings.VideoAmfQpP = AmfQpP;
     }
 
     /// <summary>
@@ -71,12 +102,26 @@ public sealed class ModePreset
     /// <summary>状态栏/提示用的一句话（不带媒体类型前缀时也看得懂）。</summary>
     public string Summary => Kind switch
     {
-        MediaKind.Video => $"视频 · {VideoProfile} · 收益门槛 {VideoMinGainPercent}%",
+        MediaKind.Video => $"视频 · {VideoProfile} · 收益门槛 {VideoMinGainPercent}%{EncoderQpText}",
         MediaKind.Image => $"图片 · {ImageProfile}/{ImageTargetFormat}",
         MediaKind.Audio => $"音频 · {AudioPreset} · 收益门槛 {AudioMinGainPercent}%",
-        MediaKind.Mixed => $"视频 {VideoProfile} · 图片 {ImageProfile} · 音频 {AudioPreset}（一批可混装）",
+        MediaKind.Mixed => $"视频 {VideoProfile}{EncoderQpText} · 图片 {ImageProfile} · 音频 {AudioPreset}（一批可混装）",
         _ => Label
     };
+
+    /// <summary>
+    /// 编码器与 QP 的一小段后缀。auto 不写"auto"而是写"GPU 优先"，因为用户看到的是行为；
+    /// 没有 QP 的老模式（或 x265 固定档）不追加任何内容，保持既有提示文案不变。
+    /// </summary>
+    private string EncoderQpText
+    {
+        get
+        {
+            if (AmfQpI is not int qpI || AmfQpP is not int qpP) return "";
+            var enc = string.Equals(Encoder, "x265", StringComparison.OrdinalIgnoreCase) ? "仅 CPU" : "GPU 优先";
+            return $" · {enc} QP {qpI}/{qpP}";
+        }
+    }
 
     /// <summary>选择面板/usage 里的一行：短名在前，长 Id 在后，用户两种都能敲。</summary>
     public string MenuLine => Aliases.Length == 0
@@ -87,28 +132,142 @@ public sealed class ModePreset
 public static class Modes
 {
     /// <summary>
-    /// 只用引擎真实接受的取值：视频 profile 是 live/movie/mmd（Compress-Video.ps1 的 ValidateSet），
-    /// 图片 profile 是 photo、目标格式默认 Source（与引擎默认一致），音频 preset 是 archive。
+    /// 模式文件的候选位置（V3.28.0）。先看可执行文件旁边（安装/发布后的形态），
+    /// 再往上看两层（仓库里 queue/src/Fbe.*/bin/Release/net10.0 → queue/modes.json）。
+    /// 都找不到就用 <see cref="BuiltIn"/>，所以把 fbe-queue 单文件拷走也能跑。
     /// </summary>
-    public static readonly IReadOnlyList<ModePreset> All = new List<ModePreset>
+    private static IEnumerable<string> CandidatePaths()
+    {
+        // 从可执行文件所在目录往上找：发布形态命中的是 exe 旁边那份；
+        // 仓库里命中的是 queue/modes.json（bin/Release/net10.0 要往上第 5 层才到 queue）。
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        for (var depth = 0; depth < 6 && dir is not null; depth++)
+        {
+            yield return Path.Combine(dir.FullName, "modes.json");
+            dir = dir.Parent;
+        }
+        var explicitPath = Environment.GetEnvironmentVariable("FBE_MODES_PATH");
+        if (!string.IsNullOrWhiteSpace(explicitPath)) yield return explicitPath;
+    }
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true
+    };
+
+    // 这两个属性必须声明在 Loaded 之前：静态字段按文本顺序初始化，写在后面会被自身的
+    // 初始值覆盖掉 Load() 刚写进去的来源与错误信息（踩过就再也查不出文件到底读没读到）。
+    /// <summary>模式从哪来：数据文件路径，或"内置默认"。状态栏/自检用来确认文件真的被读到。</summary>
+    public static string SourceLabel { get; private set; } = "内置默认";
+
+    /// <summary>文件存在但内容不合法时的原因；为空表示没有出错（含"没找到文件"）。</summary>
+    public static string LoadError { get; private set; } = "";
+
+    private static readonly IReadOnlyList<ModePreset> Loaded = Load();
+
+    /// <summary>当前生效的模式表。加载失败时等于 <see cref="BuiltIn"/>。</summary>
+    public static IReadOnlyList<ModePreset> All => Loaded;
+
+    private static IReadOnlyList<ModePreset> Load()
+    {
+        foreach (var path in CandidatePaths())
+        {
+            if (!File.Exists(path)) continue;
+            try
+            {
+                var doc = JsonSerializer.Deserialize<ModesDocument>(File.ReadAllText(path), JsonOptions);
+                var modes = Materialize(doc, out var problem);
+                if (modes.Count == 0)
+                {
+                    LoadError = $"{path}：{problem}";
+                    return BuiltIn;
+                }
+                SourceLabel = path;
+                return modes;
+            }
+            catch (Exception ex)
+            {
+                LoadError = $"{path}：{ex.GetType().Name} {ex.Message}";
+                return BuiltIn;
+            }
+        }
+        return BuiltIn;
+    }
+
+    /// <summary>DTO → 模式对象。逐条校验，任何一条不合法就整份拒收（半份模式表比坏值更难排查）。</summary>
+    private static List<ModePreset> Materialize(ModesDocument? doc, out string problem)
+    {
+        problem = "";
+        var result = new List<ModePreset>();
+        if (doc?.Modes is not { Count: > 0 })
+        {
+            problem = "modes 为空";
+            return result;
+        }
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var dto in doc.Modes)
+        {
+            if (string.IsNullOrWhiteSpace(dto.Id)) { problem = "有条目缺 id"; return new List<ModePreset>(); }
+            if (!seen.Add(dto.Id)) { problem = $"id 重复：{dto.Id}"; return new List<ModePreset>(); }
+            if (!Enum.TryParse<MediaKind>(dto.Kind, true, out var kind)) { problem = $"{dto.Id} 的 kind 不认识：{dto.Kind}"; return new List<ModePreset>(); }
+            var encoder = string.IsNullOrWhiteSpace(dto.Encoder) ? "auto" : dto.Encoder.Trim();
+            if (!string.Equals(encoder, "auto", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(encoder, "x265", StringComparison.OrdinalIgnoreCase))
+            {
+                // amf-hevc 会让 10-bit 源整片跳过，这不是"选项不好"而是"数据写错"，直接拒收。
+                problem = $"{dto.Id} 的 encoder 只能是 auto 或 x265：{dto.Encoder}";
+                return new List<ModePreset>();
+            }
+            if ((dto.AmfQpI is null) != (dto.AmfQpP is null)) { problem = $"{dto.Id} 的 amfQpI/amfQpP 必须成对出现"; return new List<ModePreset>(); }
+            foreach (var qp in new[] { dto.AmfQpI, dto.AmfQpP })
+            {
+                if (qp is int v && (v < 0 || v > 51)) { problem = $"{dto.Id} 的 AMF QP 超出 0..51：{v}"; return new List<ModePreset>(); }
+            }
+            result.Add(new ModePreset
+            {
+                Id = dto.Id,
+                Label = string.IsNullOrWhiteSpace(dto.Label) ? dto.Id : dto.Label,
+                Kind = kind,
+                Aliases = dto.Aliases ?? Array.Empty<string>(),
+                VideoProfile = dto.VideoProfile ?? "",
+                VideoMinGainPercent = dto.VideoMinGainPercent,
+                ImageProfile = dto.ImageProfile ?? "",
+                ImageTargetFormat = string.IsNullOrWhiteSpace(dto.ImageTargetFormat) ? "" : dto.ImageTargetFormat,
+                AudioPreset = dto.AudioPreset ?? "",
+                AudioMinGainPercent = dto.AudioMinGainPercent,
+                Encoder = encoder,
+                AmfQpI = dto.AmfQpI,
+                AmfQpP = dto.AmfQpP
+            });
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// 内置兜底：与 queue/modes.json 同一份内容。只负责"文件没了也能起来"，
+    /// 调整模式请改 JSON —— 两份不一致时以文件为准（`Modes.SourceLabel` 会指出当前用的是哪一份）。
+    /// </summary>
+    public static readonly IReadOnlyList<ModePreset> BuiltIn = new List<ModePreset>
     {
         new()
         {
             Id = "video", Label = "视频 · 实拍", Kind = MediaKind.Video,
             Aliases = new[] { "live", "实拍" },
-            VideoProfile = "live", VideoMinGainPercent = 5
+            VideoProfile = "live", VideoMinGainPercent = 5, Encoder = "auto", AmfQpI = 24, AmfQpP = 26
         },
         new()
         {
             Id = "video-movie", Label = "视频 · 电影", Kind = MediaKind.Video,
             Aliases = new[] { "movie", "电影" },
-            VideoProfile = "movie", VideoMinGainPercent = 5
+            VideoProfile = "movie", VideoMinGainPercent = 5, Encoder = "auto", AmfQpI = 22, AmfQpP = 24
         },
         new()
         {
             Id = "video-mmd", Label = "视频 · MMD", Kind = MediaKind.Video,
             Aliases = new[] { "mmd" },
-            VideoProfile = "mmd", VideoMinGainPercent = 5
+            VideoProfile = "mmd", VideoMinGainPercent = 5, Encoder = "auto", AmfQpI = 24, AmfQpP = 26
         },
         new()
         {
@@ -128,7 +287,7 @@ public static class Modes
             // 类型不再由"批次"决定，所以 Kind 用 Mixed 这个哨兵，锁与追加判定都按它走。
             Id = "mixed", Label = "混合 · 视频+图片+音频", Kind = MediaKind.Mixed,
             Aliases = new[] { "mix", "混合" },
-            VideoProfile = "live", VideoMinGainPercent = 5,
+            VideoProfile = "live", VideoMinGainPercent = 5, Encoder = "auto", AmfQpI = 24, AmfQpP = 26,
             ImageProfile = "photo", ImageTargetFormat = "Source",
             AudioPreset = "archive", AudioMinGainPercent = 2
         }
@@ -160,4 +319,32 @@ public static class Modes
     }
 
     public static string Ids => string.Join(" / ", All.Select(m => m.Id));
+
+    /// <summary>modes.json 的顶层结构。</summary>
+    private sealed class ModesDocument
+    {
+        [JsonPropertyName("schema")] public int Schema { get; set; }
+        [JsonPropertyName("modes")] public List<ModeDto>? Modes { get; set; }
+    }
+
+    /// <summary>
+    /// 与 modes.json 一一对应的字段。刻意用可空类型：文件里漏写一项要能被认出来，
+    /// 而不是悄悄变成 0 当成"QP 0"传到引擎。
+    /// </summary>
+    private sealed class ModeDto
+    {
+        [JsonPropertyName("id")] public string? Id { get; set; }
+        [JsonPropertyName("label")] public string? Label { get; set; }
+        [JsonPropertyName("kind")] public string? Kind { get; set; }
+        [JsonPropertyName("aliases")] public string[]? Aliases { get; set; }
+        [JsonPropertyName("encoder")] public string? Encoder { get; set; }
+        [JsonPropertyName("videoProfile")] public string? VideoProfile { get; set; }
+        [JsonPropertyName("videoMinGainPercent")] public int VideoMinGainPercent { get; set; }
+        [JsonPropertyName("amfQpI")] public int? AmfQpI { get; set; }
+        [JsonPropertyName("amfQpP")] public int? AmfQpP { get; set; }
+        [JsonPropertyName("imageProfile")] public string? ImageProfile { get; set; }
+        [JsonPropertyName("imageTargetFormat")] public string? ImageTargetFormat { get; set; }
+        [JsonPropertyName("audioPreset")] public string? AudioPreset { get; set; }
+        [JsonPropertyName("audioMinGainPercent")] public double AudioMinGainPercent { get; set; }
+    }
 }
