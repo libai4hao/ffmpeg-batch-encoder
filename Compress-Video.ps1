@@ -3100,6 +3100,10 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
     $estimatedEncodeSeconds = 0.0; $estimateRealtimeFactor = 0.0; $estimateSampleElapsedSeconds = 0.0; $estimatedOutputBytes = 0.0; $estimatedReductionPercent = 0.0
     $estimatedBatchRemainingSeconds = 0.0; $estimatedBatchFinishAt = ""; $estimateCountedInBatchTotal = $false
     $currentEncoderParamHash = Get-StringSha256 (Get-EncoderParamSignature $Encoder $X265Pools $X265FrameThreads $CRF $Profile $AmfRateControl ([bool]$AmfVbaq) ([bool]$AmfPreAnalysis) $AmfQuality $AmfQpI $AmfQpP)
+    # V3.29.12：低收益重试会就地抬高 $CRF/$AmfQpI/$AmfQpP。清单里的 crf 与 encoderParamHash 必须仍是"请求值"，
+    # 否则同参数续跑会把重试产物判成 SKIPPED_STALE_EXISTING（x265 比对 crf，auto 比对重算的指纹）；
+    # 实际生效的值另记在 effectiveCrf / amfQpI / amfQpP。
+    $requestedCrf = [int]$CRF; $requestedAmfQpI = [int]$AmfQpI; $requestedAmfQpP = [int]$AmfQpP
     $scaleFilter = ""; $needScale = $false; $sourceColorRange = ""
     # 封面临时文件路径：finally 里无条件引用，必须先初始化（strict mode 下未定义会盖掉原始异常）。
     $thumbCoverPath = ""; $thumbSource = "none"; $thumbStatus = "none"; $thumbBytes = 0L
@@ -3721,6 +3725,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         # 全解码校验按分钟算，而"产物比源还大"在编码结束那一刻就已经知道了。这里先按真实体积判一次：
         # 不达标且还有额度，就换更激进的参数重编到另一个临时文件，只有真的更小才替换当前产物。
         # 影响面只有"本来就要被门槛整份丢弃"的文件——现在能正常发布的文件一个字节都不会变。
+        # V3.29.12：$artifact* 永远是"当前 $temp 这份产物实际用的参数"。重试编码前才把 $AmfQpI/$CRF 抬高给 ffmpeg 计划用，
+        # 重试失败/没更小/被取消时立刻还原，避免 CSV、清单、日志记成一份没被采用的参数。
+        $artifactQpI = [int]$AmfQpI; $artifactQpP = [int]$AmfQpP; $artifactCrf = [int]$CRF
         $lowGainRetryCount = 0
         $lowGainRetryTrail = New-Object System.Collections.Generic.List[string]
         while ($LowGainRetries -gt 0 -and $lowGainRetryCount -lt $LowGainRetries -and $MinGainPercent -gt 0 -and -not $Plan) {
@@ -3728,7 +3735,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             $currentGain = if ($sourceBytes -gt 0) { [math]::Round((1 - ($currentBytes / [double]$sourceBytes)) * 100, 2) } else { 0.0 }
             if ($currentGain -ge $MinGainPercent) { break }
             if (Test-QueueCancelled) { break }
-            $nextQpI = [int]$AmfQpI; $nextQpP = [int]$AmfQpP; $nextCrf = [int]$CRF
+            $nextQpI = [int]$artifactQpI; $nextQpP = [int]$artifactQpP; $nextCrf = [int]$artifactCrf
             if ($actualEncoder -eq "amf-hevc" -and $AmfRateControl -eq "cqp") {
                 $nextQpI = [math]::Min(40, $nextQpI + 4); $nextQpP = [math]::Min(42, $nextQpP + 4)
                 if ($nextQpI -eq [int]$AmfQpI -and $nextQpP -eq [int]$AmfQpP) {
@@ -3748,9 +3755,11 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 break
             }
             # 重试产物与当前产物同目录，得先放得下：空间不够就老实放弃，别把盘写满。
-            $freeVar = Get-Variable -Name outputDriveFreeBytes -ErrorAction SilentlyContinue
-            if ($null -ne $freeVar -and [long]$freeVar.Value -gt 0 -and [long]$freeVar.Value -lt ($currentBytes + 64MB)) {
-                Write-Log ("收益不足，但输出盘剩余空间不够再放一份重试产物（剩余 {0:N0} MB / 需要约 {1:N0} MB），不重试：{2}" -f ([long]$freeVar.Value/1MB),(($currentBytes + 64MB)/1MB),$File.FullName) "WARN" "low-gain-retry-no-space" @{ source=$File.FullName; freeBytes=[long]$freeVar.Value; currentBytes=$currentBytes }
+            # 剩余空间必须现量：$outputDriveFreeBytes 是编码前的快照，那之后第一份产物已经占掉了 $currentBytes。
+            $freeNow = -1.0
+            try { $freeNow = [double][IO.DriveInfo]::new([IO.Path]::GetPathRoot($destDir)).AvailableFreeSpace } catch { $freeNow = -1.0 }
+            if ($freeNow -ge 0 -and $freeNow -lt ($currentBytes + 64MB)) {
+                Write-Log ("收益不足，但输出盘剩余空间不够再放一份重试产物（剩余 {0:N0} MB / 需要约 {1:N0} MB），不重试：{2}" -f ([long]$freeNow/1MB),(($currentBytes + 64MB)/1MB),$File.FullName) "WARN" "low-gain-retry-no-space" @{ source=$File.FullName; freeBytes=[long]$freeNow; currentBytes=$currentBytes }
                 break
             }
             $attemptNo = $lowGainRetryCount + 1
@@ -3767,6 +3776,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             $lowGainRetryCount = $attemptNo
             if ($retryResult.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $retryTemp) -or (Get-Item -LiteralPath $retryTemp).Length -lt 1024) {
                 try { if (Test-Path -LiteralPath $retryTemp) { Remove-Item -LiteralPath $retryTemp -Force } } catch { Write-SwallowedException "delete-failed-retry-temp" $_.Exception.Message }
+                $AmfQpI = $artifactQpI; $AmfQpP = $artifactQpP; $CRF = $artifactCrf
+                if (Test-QueueCancelled) { break }   # 取消导致 ffmpeg 被杀：不是"重试失败"，交给循环后的取消收口
                 Write-Log ("更激进重试编码失败（退出码 {0}），放弃重试，保留原参数产物并照常按门槛判定：{1}" -f $retryResult.ExitCode,$File.FullName) "WARN" "low-gain-retry-failed" @{ source=$File.FullName; attempt=$attemptNo; exitCode=$retryResult.ExitCode }
                 break
             }
@@ -3776,16 +3787,25 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 try { Remove-Item -LiteralPath $temp -Force } catch { Write-SwallowedException "delete-superseded-temp" $_.Exception.Message }
                 Move-Item -LiteralPath $retryTemp -Destination $temp -Force
                 $encodeResult = $retryResult
+                $artifactQpI = $nextQpI; $artifactQpP = $nextQpP; $artifactCrf = $nextCrf
                 $encodeSeconds = [math]::Round($encodeSeconds + $retryResult.ElapsedSeconds, 2)
                 $lowGainRetryTrail.Add(("{0} → {1:N2} MB（收益 {2:N2}%）" -f $escalationText,($retryBytes/1MB),$retryGain))
                 Write-Log ("重试产物更小（{0:N2} MB → {1:N2} MB，收益 {2:N2}%），已替换当前产物：{3}" -f ($currentBytes/1MB),($retryBytes/1MB),$retryGain,$File.FullName) "INFO" "low-gain-retry-adopted" @{ source=$File.FullName; attempt=$attemptNo; previousBytes=$currentBytes; retryBytes=$retryBytes; retryGainPercent=$retryGain } -Key -Tone decision
             } else {
                 try { Remove-Item -LiteralPath $retryTemp -Force } catch { Write-SwallowedException "delete-useless-retry-temp" $_.Exception.Message }
+                $AmfQpI = $artifactQpI; $AmfQpP = $artifactQpP; $CRF = $artifactCrf
                 Write-Log ("重试产物没有更小（{0:N2} MB，当前 {1:N2} MB），停止重试：{2}" -f ($retryBytes/1MB),($currentBytes/1MB),$File.FullName) "WARN" "low-gain-retry-no-gain" @{ source=$File.FullName; attempt=$attemptNo; retryBytes=$retryBytes; currentBytes=$currentBytes }
                 break
             }
         }
 
+        # V3.29.12：重试期间被取消，别再跑完整解码校验（按分钟算）才发现该丢弃。
+        if (Test-QueueCancelled) {
+            $script:QueueCancelRequested = $true
+            try { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } } catch { Write-SwallowedException "delete-cancelled-temp" $_.Exception.Message }
+            Write-Log "队列请求取消，丢弃本文件已完成但未发布的编码产物：$($File.Name)" "WARN" "queue-cancelled" @{ source=$File.FullName; index=$Index; total=$Total; phase="post-retry" } -Key -Tone warn
+            return
+        }
         Write-Log "编码结束，开始输出容器/流信息校验：$($File.Name)" "INFO" "validation-start" @{ source=$File.FullName; temp=$temp }
         if (-not $NoProgress) {
             Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status "文件 $Index/$Total 输出校验：$($File.Name)" -PercentComplete ([math]::Min(99.9,((($Index - 0.01) / [math]::Max(1,$Total)) * 100.0)))
@@ -3860,7 +3880,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         }
         if ($duration -gt 0) { $outBitrateMbps = [math]::Round(($outBytes * 8 / $duration) / 1000000, 3) }
         $manifestEncoderParamHash = if ($requestedEncoder -eq "auto") {
-            Get-StringSha256 (Get-EncoderParamSignature $actualEncoder $X265Pools $X265FrameThreads $CRF $Profile $AmfRateControl ([bool]$AmfVbaq) ([bool]$AmfPreAnalysis) $AmfQuality $AmfQpI $AmfQpP)
+            Get-StringSha256 (Get-EncoderParamSignature $actualEncoder $X265Pools $X265FrameThreads $requestedCrf $Profile $AmfRateControl ([bool]$AmfVbaq) ([bool]$AmfPreAnalysis) $AmfQuality $requestedAmfQpI $requestedAmfQpP)
         } else { $currentEncoderParamHash }
         $manifest = [ordered]@{
             kitVersion = $script:ManifestSchemaVersion
@@ -3875,7 +3895,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             encoder = $requestedEncoder
             actualEncoder = $actualEncoder
             outputMode = $OutputMode
-            crf = $CRF
+            crf = $requestedCrf   # 请求值（续跑比对用）；重试后实际用的值在 effectiveCrf / amfQpI / amfQpP
             preset = $Preset
             maxHeight = $MaxHeight
             maxShortEdge = $MaxShortEdge
@@ -3905,6 +3925,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             amfQuality = $AmfQuality
             amfQpI = $AmfQpI
             amfQpP = $AmfQpP
+            effectiveCrf = [int]$CRF
+            lowGainRetriesAdopted = [int]$lowGainRetryTrail.Count
             interlacePolicy = $InterlacePolicy
             amfVbaq = [bool]$AmfVbaq
             amfPreAnalysis = [bool]$AmfPreAnalysis

@@ -124,7 +124,7 @@ try {
     $retryEvents = @($case6Events | Where-Object { $_ -match '"event":"low-gain-retry"' })
     Assert-That ($retryEvents.Count -ge 1) "不达标时自动更激进重试（low-gain-retry 事件 $($retryEvents.Count) 条）"
     Assert-That (@($case6Events | Where-Object { $_ -match '"event":"low-gain-retry-exhausted"' }).Count -eq 0) "CRF 未到重试上限前不会因为到顶而放弃"
-    $case6Leftovers = @(Get-ChildItem -LiteralPath $outDir6 -Filter "*.retry*" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike "*\_logs\*" })
+    $case6Leftovers = @(Get-ChildItem -LiteralPath $outDir6 -Filter "*.retry*" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike "*_logs*" })
     Assert-That ($case6Leftovers.Count -eq 0) "重试临时文件不残留（_logs 里的重试 stderr 日志是正常产物）"
     if ($case6.Row.Status -eq "SUCCESS") {
         Assert-That ([double]$case6.Row.ReductionPercent -ge 3) "重试救回来时收益达标（$($case6.Row.ReductionPercent)%）"
@@ -133,6 +133,28 @@ try {
         Assert-That ($case6.Row.Status -eq "SKIPPED_NOT_SMALLER") "重试仍不达标时判 SKIPPED_NOT_SMALLER（实际 $($case6.Row.Status)）"
         Assert-That ([string]$case6.Row.SkipReason -match "retries=") "跳过原因记录了重试次数（$($case6.Row.SkipReason)）"
         Assert-That (@(Get-ChildItem -LiteralPath $outDir6 -Filter "*.hevc.mp4" -Recurse -File).Count -eq 0) "重试仍不达标时不发布"
+    }
+
+    # ---- 7. V3.29.12：重试救回来的产物，同参数续跑必须识别为已完成 ----
+    # 重试会把 CRF 抬高给 ffmpeg 用，但清单里的 crf / encoderParamHash 记的是"请求值"；记成实际值的话，
+    # 续跑会把产物判成 SKIPPED_STALE_EXISTING 并要求 -Overwrite。门槛按宽源在 CRF 16 的实测收益 +3 来定，
+    # 让第一遍必然不达标、CRF +3 重试才有机会达标；不钉"一定救得回来"，救不回来就只验跳过路径。
+    $base7 = Invoke-Batch $rich (Join-Path $WorkDirectory "out-retry-base") @{ CRF = 16; MinGainPercent = 0; LowGainRetries = 0 }
+    $threshold7 = [int][math]::Floor([double]$base7.Row.ReductionPercent) + 3
+    $outDir7 = Join-Path $WorkDirectory "out-retry-resume"
+    $case7 = Invoke-Batch $rich $outDir7 @{ CRF = 16; MinGainPercent = $threshold7; LowGainRetries = 2 }
+    $case7Events = @(Get-ChildItem -LiteralPath (Join-Path $outDir7 "_logs") -Filter "events-*.jsonl" | ForEach-Object { Get-Content -LiteralPath $_.FullName })
+    Assert-That (@($case7Events | Where-Object { $_ -match '"event":"low-gain-retry"' }).Count -ge 1) "宽源门槛 $threshold7%：第一遍不达标，触发了重试"
+    if ($case7.Row.Status -eq "SUCCESS") {
+        $case7Manifest = @(Get-ChildItem -LiteralPath $outDir7 -Filter "*.ffmpeg-batch.json" -Recurse -File | Where-Object { $_.FullName -notlike "*_logs*" })
+        Assert-That ($case7Manifest.Count -eq 1) "重试救回来时写了清单"
+        $case7Json = Get-Content -LiteralPath $case7Manifest[0].FullName -Raw | ConvertFrom-Json
+        Assert-That ([int]$case7Json.crf -eq 16) "清单 crf 记请求值 16（实际 $($case7Json.crf)）"
+        Assert-That ([int]$case7Json.effectiveCrf -gt 16 -and [int]$case7Json.lowGainRetriesAdopted -ge 1) "实际生效的 CRF 与采用的重试次数另有字段（effectiveCrf=$($case7Json.effectiveCrf) adopted=$($case7Json.lowGainRetriesAdopted)）"
+        $case7Rerun = Invoke-Batch $rich $outDir7 @{ CRF = 16; MinGainPercent = $threshold7; LowGainRetries = 2 }
+        Assert-That ($case7Rerun.Row.Status -eq "SKIPPED_EXISTS") "重试产物同参数续跑被识别为已完成（实际 $($case7Rerun.Row.Status)）"
+    } else {
+        Assert-That ($case7.Row.Status -eq "SKIPPED_NOT_SMALLER") "重试仍不达标时判 SKIPPED_NOT_SMALLER（实际 $($case7.Row.Status)）"
     }
 
     $testSucceeded = $true

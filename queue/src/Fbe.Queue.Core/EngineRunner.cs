@@ -160,8 +160,11 @@ public sealed class EngineRunner
         return batch.KindOf(group.Segments[0]);
     }
 
-    public List<string> BuildArguments(Batch batch, RunGroup group, string jobId, string progressPath, string resultPath, string cancelPath)
+    public List<string> BuildArguments(Batch batch, RunGroup group, string jobId, string progressPath, string resultPath, string cancelPath, string? logDir = null)
     {
+        // V3.29.12：日志目录由调用方在派发时取一次传进来；TUI 中途改目录时，同一个 job 的引擎日志与
+        // queue-<jobId>.log 不会各写各的。不传就用当前值（预检与测试沿用旧行为）。
+        var jobLogDir = logDir ?? _logDir;
         var settings = batch.Settings;
         // 引擎按"这一组的类型"选（V3.26.0）：混合批次里组内段全是同一类型，
         // 图片段走 Compress-Image、音频段走 Compress-Audio，互不串味。
@@ -345,7 +348,7 @@ public sealed class EngineRunner
         // queue-<jobId>.log 相邻。不指定的话引擎会按 runId 往 %LOCALAPPDATA% 默认日志根加目录，
         // 排队跑一夜就是几十个互不关联的 runId，排障时对不上号。
         args.Add("-LogDirectory");
-        args.Add(Path.Combine(_logDir, "jobs", jobId));
+        args.Add(Path.Combine(jobLogDir, "jobs", jobId));
 
         return args;
     }
@@ -494,14 +497,15 @@ public sealed class EngineRunner
         var progressPath = string.IsNullOrWhiteSpace(group.ProgressPath) ? Path.Combine(jobsDir, jobId + ".progress.jsonl") : group.ProgressPath;
         var resultPath = string.IsNullOrWhiteSpace(group.ResultPath) ? Path.Combine(jobsDir, jobId + ".result.json") : group.ResultPath;
         var cancelPath = string.IsNullOrWhiteSpace(group.CancelPath) ? Path.Combine(jobsDir, jobId + ".cancel") : group.CancelPath;
-        var logPath = Path.Combine(_logDir, $"queue-{jobId}.log");
+        var jobLogDir = _logDir;   // 取一次：这个 job 的全部日志都落在派发那一刻的目录里
+        var logPath = Path.Combine(jobLogDir, $"queue-{jobId}.log");
 
         group.JobId = jobId;
         group.ProgressPath = progressPath;
         group.ResultPath = resultPath;
         group.CancelPath = cancelPath;
 
-        var args = BuildArguments(batch, group, jobId, progressPath, resultPath, cancelPath);
+        var args = BuildArguments(batch, group, jobId, progressPath, resultPath, cancelPath, jobLogDir);
 
         var psi = new ProcessStartInfo
         {

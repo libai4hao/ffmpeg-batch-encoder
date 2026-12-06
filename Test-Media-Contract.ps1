@@ -591,7 +591,11 @@ $runnerPath = Join-Path $RepoRoot "queue\src\Fbe.Queue.Core\EngineRunner.cs"
 $runnerOk = $false
 if (Test-Path -LiteralPath $runnerPath -PathType Leaf) {
     $runnerText = Get-Content -LiteralPath $runnerPath -Raw
-    $runnerOk = ($runnerText -match '"\-LogDirectory"') -and ($runnerText -match 'Path\.Combine\(_logDir, "jobs", jobId\)')
+    # V3.29.12：日志目录改成"派发时取一次、传进 BuildArguments"，变量名从 _logDir 变成局部 jobLogDir。
+    # 契约锁的是"引擎日志落 <logDir>\jobs\<jobId>"和"调用方把这一次的目录传进去"，不锁变量名。
+    $runnerOk = ($runnerText -match '"\-LogDirectory"') -and
+                ($runnerText -match 'Path\.Combine\(\w+, "jobs", jobId\)') -and
+                ($runnerText -match 'BuildArguments\([^)]*jobLogDir\)')
 }
 Add-Result "日志落点" "队列按 job 指定引擎日志目录" 'EngineRunner 传 -LogDirectory <logDir>\jobs\<jobId>' $(if ($runnerOk) { "已接线" } else { "未接线" }) $(if ($runnerOk) { "PASS" } else { "FAIL" })
 

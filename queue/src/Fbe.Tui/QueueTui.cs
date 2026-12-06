@@ -816,10 +816,19 @@ public static class QueueTui
                 try
                 {
                     var jobId = service.ViewSnapshot().CurrentBatch?.Segments.Select(s => s.JobId).FirstOrDefault(id => !string.IsNullOrWhiteSpace(id));
-                    var dir = string.IsNullOrWhiteSpace(jobId)
-                        ? Path.Combine(logDir, "jobs")
-                        : Path.Combine(logDir, "jobs", jobId!);
-                    if (!Directory.Exists(dir)) dir = Path.Combine(logDir, "jobs");
+                    // V3.29.12：F10 改过日志目录后，新旧两处都可能有这个 job 的日志——先找 job 目录实际在哪，
+                    // 都没有再退到当前目录的 jobs 根。
+                    var currentLogDir = service.LogDirectory;
+                    string? dir = null;
+                    if (!string.IsNullOrWhiteSpace(jobId))
+                    {
+                        foreach (var root in new[] { currentLogDir, logDir })
+                        {
+                            var candidate = Path.Combine(root, "jobs", jobId!);
+                            if (Directory.Exists(candidate)) { dir = candidate; break; }
+                        }
+                    }
+                    dir ??= Path.Combine(currentLogDir, "jobs");
                     Directory.CreateDirectory(dir);
                     System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{dir}\"")
                     {
@@ -890,7 +899,7 @@ public static class QueueTui
                     var error = "";
                     try
                     {
-                        var preflight = new PreflightService(store, repoRoot, logDir);
+                        var preflight = new PreflightService(store, repoRoot, service.LogDirectory);
                         report = preflight.Run(inputs, new PreflightOptions
                         {
                             Settings = settings,

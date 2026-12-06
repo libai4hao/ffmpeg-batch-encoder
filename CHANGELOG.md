@@ -1,5 +1,42 @@
 # Changelog
 
+## V3.29.12 — 低收益重试的续跑缺陷、重试期取消、队列日志目录一致性（2026-12-07）
+
+编码参数、输出结构、清单 `kitVersion`、退出码都没动，已压好的产物不需要重压。这一版来自一次静态审阅（沙箱里没有 pwsh/dotnet，只读 V3.29.11 的新增代码及周边）加一份补丁：四条缺陷 + 一条未言明的不变式。
+
+**bug fix：重试救回来的产物，同参数续跑被判过期。**
+
+- 现象：V3.29.11 的低收益重试会把 `$AmfQpI`/`$AmfQpP`/`$CRF` 就地抬高再编一遍，清单也是用抬高后的值写的；而续跑比对的是"请求值"。x265（显式或 auto 回退）在 `crf` 上对不上，`-Encoder auto` 走 AMF 时重算的 `encoderParamHash` 也对不上，于是下一次同参数运行报 `SKIPPED_STALE_EXISTING` 并要求 `-Overwrite`。只有显式 `-Encoder amf-hevc` 因为清单哈希本来就是请求值而侥幸正常。
+- 修法：编码前捕获 `$requestedCrf`/`$requestedAmfQpI`/`$requestedAmfQpP`，清单的 `crf` 与 `encoderParamHash` 改记**请求值**；重试实际生效的 CRF 与采用次数另记新字段 `effectiveCrf`、`lowGainRetriesAdopted`（都可选，不影响旧清单，`kitVersion` 仍是 `3.8`）。实际生效的 AMF QP 仍在 `amfQpI`/`amfQpP`，该字段不参与续跑比对。
+- 边界：V3.29.11 已经写出、CRF/QP 被抬高的清单不会被追溯修正，这类文件续跑仍判过期，需要 `-Overwrite` 重压或手工把清单里的 `crf` 改回请求值。
+
+**bug fix：重试途中取消不再记成"重试失败"，也不再白跑一轮校验。**
+
+- 原逻辑只在循环开头检查取消：重试中被取消 → ffmpeg 被杀 → 记成 `low-gain-retry-failed`（误导性日志），随后照旧跑按分钟计的完整解码校验，直到发布前的取消检查才丢弃。现在循环一结束就按 `queue-cancelled`（`phase="post-retry"`）丢弃临时文件返回；重试失败分支也先还原参数、再判一次取消，不把"被取消"写成"重试失败"。
+
+**bug fix：重试前的剩余空间改成现量。**
+
+- 原先用编码前（第 3449 行附近）的 `$outputDriveFreeBytes` 快照判断，那时第一份产物还没落盘，等于把 `$currentBytes` 又算成可用空间。现在每次重试前对目标盘根做一次 `DriveInfo.AvailableFreeSpace`；读不到就跳过检查，回到"只按体积判"的旧行为。
+
+**不变式：没被采用的重试参数必须还原。**
+
+- 重试失败、重试后没有更小、或被取消时，立即把 `$AmfQpI`/`$AmfQpP`/`$CRF` 还原成当前 `$temp` 这份产物真正用的值。CSV、`ffmpeg-args` 日志与清单不会再记一份没被采用的参数（之前不出事，只是因为这些路径最终都走到 `SKIPPED_NOT_SMALLER`）。
+
+**队列：一次派发只用一份日志目录。**
+
+- `EngineRunner.BuildArguments` 增加可选参数 `logDir`；`StartJob` 在派发时取一次 `_logDir` 存进局部变量，同时用于 `queue-<jobId>.log` 与引擎的 `-LogDirectory`，中途改目录不会让同一个 job 的两份日志分家。
+- TUI"打开日志目录"先找 job 目录实际所在（当前目录，再找启动时捕获的旧目录），都没有才退到当前目录的 `jobs` 根；F10 改过日志目录后，`PreflightService` 也按当前 `service.LogDirectory` 构造，`preflight -Plan` 的日志不再落到旧目录。
+
+**测试与文档同步。**
+
+- `Test-Video-MinGain.ps1` 新增用例 7：宽源 + 门槛取"实测收益 + 3"，强制走"重试被采用"分支，断言清单 `crf` 是请求值、`effectiveCrf` 已抬高、`lowGainRetriesAdopted >= 1`，再同参数续跑必须 `SKIPPED_EXISTS`；32 → 37 项断言。该用例在 V3.29.11 代码上失败于"清单 crf 记请求值 16（实际 19）"。顺手把 `*\_logs\*` 改成 `*_logs*`，否则非 Windows 路径下过滤不掉日志目录里的重试 stderr，会误报"临时文件残留"。
+- `Test-Media-Contract.ps1` 的"队列按 job 指定引擎日志目录"不再锁变量名 `_logDir`，改为锁"落 `<logDir>\jobs\<jobId>`"与"调用方把这次派发的目录传进 `BuildArguments`"。
+- CODE-MAP §4.1 补 `effectiveCrf`/`lowGainRetriesAdopted` 与"`crf`/`encoderParamHash` 记请求值"这条不变式。
+
+自检 155 核心 / 177 含引擎，`Test-Video-MinGain` 37 项，文档一致性 34/34，全量 48 个 `Test-*.ps1` 全绿（`Invoke-Pipeline.ps1 -Stages Tests -KeepGoing`，491 秒）。
+
+**本轮没做**：预估驱动的首次 QP（用采样预估直接定第一个 QP 步长，而不是盲目 +4 再白编一遍）——等实际使用中仍常出现"白编一遍再丢弃"再补；movie 档继续默认 `-LowGainRetries 2`，默认值不变。
+
 ## V3.29.11 — 封面策略、收益不足自动重试、用户可读日志、可设日志路径（2026-12-07）
 
 编码参数、输出结构、清单字段、退出码都没动，已压好的产物不需要重压。这一版来自一次实际使用反馈：一个 4K60 高码率源"直接被跳过"，日志只有一句状态码；顺手把封面、日志可读性和日志落点一起补上。

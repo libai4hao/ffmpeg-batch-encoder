@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.11
+Package version: 3.29.12
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.11): 封面策略 `-CoverPolicy keep|overwrite`（默认保留源封面）、收益不足自动更激进重试 `-LowGainRetries`（默认 2，修掉"完整编码+全解码校验跑完才发现压完更大然后整份丢弃"）、引擎与队列两层日志改成用户可读（跳过/失败给原因，成功行给压缩率）、队列可设日志保存路径（CLI `--log-dir`、TUI F10 第 9 项，改完记住）。编码参数与输出结构不变；selftest 155 核心 / 177 含引擎，文档一致性 34/34，全量 48 个测试脚本全绿。
+Consistency (V3.29.12): 修掉低收益重试留下的续跑缺陷——清单的 `crf` 与 `encoderParamHash` 改记请求值，重试实际生效的 CRF 与采用次数另记 `effectiveCrf` / `lowGainRetriesAdopted`（否则重试救回来的产物在同参数续跑时被判 `SKIPPED_STALE_EXISTING`，除显式 `-Encoder amf-hevc` 外都中招）；重试途中取消不再记成"重试失败"、也不再白跑一轮全解码校验；重试前的剩余空间改成现量；队列一次派发只取一份日志目录（`queue-<id>.log` 与引擎日志同目录），"打开日志目录"与预检读当前目录。编码参数、输出结构、清单 `kitVersion` 与退出码不变；selftest 155 核心 / 177 含引擎，`Test-Video-MinGain` 37 项，文档一致性 34/34，全量 48 个测试脚本全绿。

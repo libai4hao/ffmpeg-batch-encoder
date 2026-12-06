@@ -27,6 +27,7 @@
 | V3.29.9 | 同一份审计（v3.29.6）剩余七项 + 本机编译/运行复核 | 界面直读内部可变对象、预检写回不在锁内、关闭时先放锁后等 worker、导入扫描不可取消等 | 七项全部落地（`ViewSnapshot` 只读入口 + 有界关闭序列），新增 7 项自检断言，见文末 §V3.29.9 |
 | V3.29.10 | 本机全量回归（48 个 `Test-*.ps1`）暴露的两个既有失败 | 图片基准与上传回归都在读 V3.25.15 之前的报表落点；基准 CSV/JSON 的 `Quality` 列导出成 `System.Object[]` | 两处落点对齐 + 循环变量改名；新增 `Invoke-Pipeline.ps1` 与 GitHub Actions 工作流，见文末 §V3.29.10 |
 | V3.29.11 | 用户实机反馈（一个 4K60 高码率源"直接被跳过"）+ 四项诉求 | 不是"没进批次"，而是完整编码 + 全解码校验 5 分 24 秒后产物比源还大（-12.65%），判 `SKIPPED_NOT_SMALLER` 整份丢弃；封面"保留/覆盖"无开关；日志只给状态码；队列日志落点不可设 | 新增 `-CoverPolicy` 与 `-LowGainRetries`（编码后先判体积、不达标先更激进重试）；引擎与 TUI 两层日志改成用户可读；队列 `--log-dir` / TUI F10 可设并记住，见文末 §V3.29.11 |
+| V3.29.12 | 外部静态审阅（v3.29.11 新增代码及周边）+ 补丁 | 四条缺陷：重试救回来的产物同参数续跑被判 `SKIPPED_STALE_EXISTING`（x265 比 `crf`、auto 比重算指纹）、重试中取消白跑一整轮校验还记成"重试失败"、剩余空间检查用的是编码前快照、队列日志目录改设置只生效一部分；外带一条"未采用的重试参数没还原"的不变式风险 | 四项已修（清单 `crf`/`encoderParamHash` 记请求值，实际值进 `effectiveCrf`/`lowGainRetriesAdopted`），`Test-Video-MinGain` 加用例 7，队列日志目录契约不再锁变量名，见文末 §V3.29.12 |
 
 ## 2. 仍开放的问题（截至 V3.22.1）
 
@@ -924,3 +925,36 @@ Phase 2 实机矩阵（12 个场景）见 `docs/CODE-MAP.md` §10.7；契约测�
 - **日志友好化只改引擎日志/控制台与 TUI 展示**：CSV 报表列与事件名、`GAIN_BELOW_THRESHOLD: source=` 前缀都没动，机器可读口径保持不变。
 - **"保留原有封面"是"沿用源封面"而不是"原样 `-c copy` 完全不规范化"**：超限的源封面仍会规范化到 mjpeg 硬上限内，这是既有 `Export-SourceCover` 行为，未改。
 - **该机 `fbe-queue.exe` 写 `%LOCALAPPDATA%` 与 `%TEMP%` 被拒（pwsh 正常）**的现象本轮未查明，与本次跳过无因果关系；用户交互环境下真实运行日志是写进 `%LOCALAPPDATA%` 的。
+
+## V3.29.12 复核（低收益重试的续跑缺陷、重试期取消、队列日志目录一致性）
+
+**来源**：外部静态审阅——审阅方沙箱里没有 pwsh 也没有 dotnet，只做静态阅读（V3.29.11 新增的低增益重试、封面策略、日志目录及其周边），没跑 selftest 与任何 `Test-*.ps1`；随后按审阅结论出补丁（`Compress-Video.ps1`、`Test-Video-MinGain.ps1`、`EngineRunner.cs`、`QueueTui.cs`），落地在本机验证。
+**范围**：四个文件 + 本机新增的一处契约测试调整（`Test-Media-Contract.ps1`）。编码参数、输出结构、清单 `kitVersion`、退出码未动。
+
+### 一、逐条处理
+
+| 条目 | 结论 | 处理 |
+|---|---|---|
+| 1. 重试过的输出在下一次运行被当成过期文件 | 成立，且比审阅描述的更容易触发：重试就地抬高 `$CRF`/`$AmfQpI`/`$AmfQpP`，清单跟着写抬高后的值；续跑比的是请求值。x265（显式或 auto 回退）在 `crf` 上对不上；`-Encoder auto` 走 AMF 时重算的 `encoderParamHash` 对不上；只有显式 `-Encoder amf-hevc` 侥幸正常 | 编码前捕获 `$requestedCrf`/`$requestedAmfQpI`/`$requestedAmfQpP`，清单 `crf` 与 `encoderParamHash` 记请求值；实际生效值进新字段 `effectiveCrf`/`lowGainRetriesAdopted`（可选，`kitVersion` 不动） |
+| 2. 重试中取消白费一轮校验 | 成立：取消只在循环开头检查，重试中被取消会先记一条 `low-gain-retry-failed`（误导），再跑完整解码校验，才在发布前丢弃 | 循环结束立刻按 `queue-cancelled`（`phase="post-retry"`）丢弃临时文件返回；重试失败分支先还原参数再判取消 |
+| 3. 剩余空间检查用的是过期数值 | 成立：`$outputDriveFreeBytes` 是编码前快照，第一份产物已占用 `$currentBytes` | 每次重试前对目标盘根现量 `DriveInfo.AvailableFreeSpace`；读不到就跳过检查，回到"只按体积判" |
+| 4. 日志目录设置只生效一部分 | 成立：F10 改目录后，"打开日志目录"与 `preflight -Plan` 仍用启动时捕获的 `logDir`；`EngineRunner` 在一次派发里两次读 `_logDir`，中途改目录会让 `queue-<id>.log` 与引擎日志分家 | `BuildArguments` 加可选参数 `logDir`，派发时取一次传下去；TUI 打开日志目录先找 job 目录实际所在（当前目录 → 旧目录 → 当前 `jobs` 根）；预检改用 `service.LogDirectory` |
+| 5. 被改动的变量依赖一个未言明的不变式 | 成立（潜在）：重试失败/没增益时 `$AmfQpI`/`$CRF` 已与 `$temp` 里的产物不对应，只因这些路径最终都走 `SKIPPED_NOT_SMALLER` 才没出事 | 引入 `$artifactQpI`/`$artifactQpP`/`$artifactCrf`（永远等于"当前 `$temp` 这份产物实际用的参数"），未采用时立即还原 |
+
+### 二、验证（本机 Windows + pwsh 7.6.4 + FFmpeg 2026-11-11 + dotnet SDK 10.0.404）
+
+- 补丁在 `git pull` 后的 `ea88063`（V3.29.11）上 `git apply --check` 干净通过，四个文件 73 增 16 删。
+- `dotnet build` Release：0 警告 0 错误（`BuildArguments` 的 `string? logDir = null` 调用方不传即沿用旧行为，自检全部照旧）。
+- `fbe-queue selftest`：155/155；`--engines`：177 项按流水线口径校验。
+- `Test-Video-MinGain.ps1`：37/37，用真 FFmpeg。用例 7 现场：`rich.mp4`（6.13 MB）+ 门槛 31%，首轮 CRF 16 → 28.73% 不达标 → 重试 1/2（CRF 19）→ 40.84% 被采用 → 清单 `crf=16`、`effectiveCrf=19`、`lowGainRetriesAdopted=1` → 同参数续跑 `SKIPPED_EXISTS`。补丁作者在 V3.29.11 代码上跑同一用例，失败于"清单 crf 记请求值 16（实际 19）"。
+- `Test-Media-Contract.ps1`：64 PASS / 1 WARN / 0 FAIL（WARN 是既有的"白名单无陈旧条目"）。它原先按字面锁 `Path.Combine(_logDir, "jobs", jobId)`，补丁把变量换成局部 `jobLogDir` 后即报"未接线"——判定改成锁"落 `<logDir>\jobs\<jobId>`"+"调用方把这次派发的目录传进 `BuildArguments`"，比只锁变量名更贴近要保的不变式。
+- `Test-Docs-Consistency.ps1`：34/34。
+- 全量 48 个 `Test-*.ps1`：48/48 通过（`Invoke-Pipeline.ps1 -Stages Tests -KeepGoing`，491 秒，summary 在 `.pipeline-logs\v32912`）。
+
+### 三、取舍与已知边界
+
+- **不追溯旧清单**：V3.29.11 已写出、CRF/QP 被抬高的清单不会被自动修正，这类文件续跑仍判 `SKIPPED_STALE_EXISTING`，要 `-Overwrite` 重压或手工把清单 `crf` 改回请求值。追溯改写清单等于在没有重编的情况下改参数记录，风险大于收益。
+- **movie 档继续默认 `-LowGainRetries 2`**：审阅建议"movie 下改为可选、batch/bulk 默认开"，但默认值改动会影响已有批次的耗时预期，本轮不动。
+- **预估驱动的首次 QP 不做**：审阅指出可以用现成的采样预估决定第一个 QP 步长，省掉一次白编。这属于策略改动而非缺陷修复，等实际使用中仍常出现"白编一遍再丢弃"再补。
+- **`Test-Media-Contract` 的改动是"锁不变式"不是"放松"**：从锁变量名改成同时锁落点形状与调用方传参，变量名以后再改不会假失败，但"引擎日志进 `<logDir>\jobs\<jobId>`"仍然会被抓到。
+
