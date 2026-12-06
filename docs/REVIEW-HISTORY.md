@@ -789,7 +789,7 @@ Phase 2 实机矩阵（12 个场景）见 `docs/CODE-MAP.md` §10.7；契约测�
 | P2 进程退出后 `await Task.WhenAll(outTask, errTask)` 无上限（`EngineRunner.cs` 533） | 成立。pwsh 退出、ffmpeg 仍握着继承句柄时永不返回，取消循环已退出 | 已修代码：`DrainWithinAsync`（`PipeDrainSeconds`=5）+ `TerminateJobOnly`；不置 `KillAttempted`，避免成功文件被记成 cancelled |
 | `Publish-Queue.ps1` 写死 135（13/188/195 行）与 `SelfTest.CoreCheckCount` 双源 | 成立（行号一致） | 已修代码：项数从 `SelfTest.cs` 正则读取，冒烟与安装后自检都按该值判 `PASS/FAIL`；新增文档契约 9.6 防回退 |
 | 哈希只去掉两处全量读中的一处，`Publish-Output` 仍全读，窗口语义没写清 | 成立 | 已改注释（`Publish-Output`）＋ README 续跑指纹段落写明"哈希读源那一刻的字节"这一取舍 |
-| 三个引擎 `ReadToEndAsync` 仍全量缓存 stderr；建议在 `Fbe.Common` 统一带超时运行器 | 成立（音频/视频/图片各有自己的等待与强杀辅助） | **未做，留在下一批**：统一运行器要改三处调用方对 `Error` 文本的依赖（AMF 回退分类、错误归因、图片失败原因），属接口契约改动 |
+| 三个引擎 `ReadToEndAsync` 仍全量缓存 stderr；建议在 `Fbe.Common` 统一带超时运行器 | 成立（音频/视频/图片各有自己的等待与强杀辅助） | **V3.29.8 已落地**：`Invoke-CapturedNative` + `Stop-NativeProcessTree` 进公共库，`Wait-ProcessExitBounded` 两份副本合一，三个引擎改为薄包装（详见下节与 `CHANGELOG` V3.29.8） |
 | `VERSION.txt` 55 KB、两段重复（V3.29.3/3.29.4、V3.28.0/3.28.1） | 成立：27 行长段，重复段逐字确认；`CHANGELOG.md` 无重复且历史完整 | 已改文档：`VERSION.txt` 收缩为版本信息 + 本版一句；历史只留 `CHANGELOG.md` |
 | P3 `Initialize-HashProvider` 失败后每次都重跑 `Add-Type` | 成立 | 已修：`$script:HashProviderState` 缓存失败 |
 | P3 续跑指纹已算过、后台又哈希一次（2888 行） | 成立 | 已修：`Start-SourceHashAsync` 先查 `SourceFingerprintCache`（路径+大小+ticks） |
@@ -812,3 +812,11 @@ Phase 2 实机矩阵（12 个场景）见 `docs/CODE-MAP.md` §10.7；契约测�
 
 - 审计报告里的行号与 v3.29.6 逐条对得上，没有"行号漂移导致误判"的情况。
 - `CODE-MAP` 里 `Test-Docs-Consistency` 的项数长期停在 27（实际 32）而无人发现，因为旧契约只对齐 README 与 QUICKSTART；这一条是本次新增 9.7 的直接原因。
+
+### 四、V3.29.8：最后一条（统一原生进程运行器）的落地取舍
+
+- **为什么当时标"接口契约改动"**：三个引擎的调用方都直接读 `Error` 文本——AMF 回退分类、严格解码取"第一条错误行"、图片失败原因都依赖它。把 `ReadToEndAsync` 换成"只留尾部"会改变这些判定，所以上一批没动。
+- **这次怎么绕开**：stderr 改成 `CopyToAsync` 边跑边写临时文件，进程退出后**整份读回**赋给 `Error`，文本语义与以前逐字一致；收益是运行期间不占内存、不阻塞在管道上、被强杀也留得下已产生的行，并且排空有 5 秒上限。
+- **强杀与等待**：`Stop-NativeProcessTree` 统一"杀树 + 10 秒收敛"，`Wait-ProcessExitBounded` 从视频/图片两份副本合成一份（事件名不变），音频保留"杀不掉就抛"的口径。`-Stage`、`-PollCancel`、`-TimeoutSeconds` 三个音频参数原样保留。
+- **验证**：`Invoke-CapturedNative` 单独跑了两组用例（正常退出码/stdout/stderr 捕获；超时强杀后已写出的 stderr 仍在、临时文件无残留），再跑 `Test-Stderr-Streaming`、`Test-Regression`、`Test-Media-Contract`、`Test-Audio-Encode`、`Test-Image-Regression`、`Test-Verify-Timeout`、`Test-Probe-Timeout`、`Test-Stall-Watchdog`、`Test-Image-Timeout`、`Test-Engine-PathLogic` 与两档自检。
+- **踩到的一个坑（已修）**：第一版把临时文件放在 `%TEMP%` 且没有兜底，结果在受管环境里 `selftest --engines` 从 161/161 掉到 149/161——`fbe-queue` 及其子进程写 `%TEMP%` 被拒（`fbe-queue probe` 直接报 `UnauthorizedAccessException`），三个引擎全部以 `exit=1` 起不来。教训是"日志载体"不能成为任务的单点依赖：现在临时文件打不开就退回 `ReadToEndAsync`，返回体用 `ErrorCapture=memory` 标明降级，`selftest --engines` 回到 161/161。

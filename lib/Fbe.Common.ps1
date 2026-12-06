@@ -104,3 +104,157 @@ function Register-QueueTemp {
         # 登记失败只影响"强杀后能不能清理"，不能影响编码本身
     }
 }
+
+function Stop-NativeProcessTree {
+    # 强杀之后必须有收敛窗口：进程处于不可中断状态（坏盘、休眠的 USB 盘、僵死的网络共享、
+    # 被挂起的驱动）时，裸 WaitForExit() 会把调用方一起挂死。
+    # 返回 $false 表示 10 秒内没收回，调用方据此改判失败，而不是继续去读 ExitCode。
+    param(
+        [Diagnostics.Process]$Process,
+        [int]$SettleMilliseconds = 10000,
+        [string]$Context = 'native'
+    )
+    if ($null -eq $Process) { return $true }
+    try { if ($Process.HasExited) { return $true } } catch { return $true }
+    # 已退出时 Kill 会抛异常，先树后单进程两级兜底，都失败也不影响后面的收敛等待。
+    try { $Process.Kill($true) } catch { try { $Process.Kill() } catch { } }
+    try { return $Process.WaitForExit($SettleMilliseconds) } catch { return $false }
+}
+
+function Wait-ProcessExitBounded {
+    # 所有等待都必须有天花板。超时后强杀进程树、再给 10 秒收敛窗口；
+    # 仍收不回来就返回 $false，由调用方决定怎么记失败。
+    # 这里要打日志，所以只有同时定义了 Write-Log 的引擎（视频、图片）调用它；
+    # 音频走 Invoke-CapturedNative 的内部强杀 + 自己的 throw 口径。
+    param([Diagnostics.Process]$Process, [int]$WaitMilliseconds, [string]$Context, [hashtable]$Data = $null)
+    if ($Process.HasExited) { return $true }
+    if ($Process.WaitForExit($WaitMilliseconds)) { return $true }
+    $eventData = @{ context = $Context; waitMilliseconds = $WaitMilliseconds }
+    if ($null -ne $Data) { foreach ($key in $Data.Keys) { $eventData[$key] = $Data[$key] } }
+    Write-Log "进程 $WaitMilliseconds 毫秒内未退出，强制终止（$Context）" "WARN" "process-kill-timeout" $eventData
+    try { $Process.Kill($true) } catch { try { $Process.Kill() } catch { } }
+    if ($Process.WaitForExit(10000)) { return $true }
+    Write-Log "强制终止后 10 秒仍未退出（$Context），放弃等待并交回调用方" "ERROR" "process-kill-unreaped" $eventData
+    return $false
+}
+
+function Invoke-CapturedNative {
+    <#
+    .SYNOPSIS
+        统一的"起进程 → 边跑边落盘 stderr → 超时/取消就杀树"执行器。
+    .DESCRIPTION
+        V3.29.8 起三个引擎共用这一份实现。以前各自 ReadToEndAsync，把全部标准错误堆在内存里
+        等到进程退出：ffmpeg 被强杀时日志是空的，子进程握着继承来的句柄时管道永远读不到末尾。
+
+        现在 stderr 用 CopyToAsync 直接写临时文件，进程退出后再读回给调用方做归因
+        （文本内容与以前一致，-FirstErrorLines 之类的口径不变），但：
+          - 运行期间不再把整条错误流攒在内存里，也不阻塞在 ReadToEndAsync 上；
+          - 进程退出后等排空也有上限（DrainMilliseconds），等不到就用已落盘的部分；
+          - 超时/取消的强杀与收敛窗口只有这一处实现。
+
+        返回值：ExitCode / Output / Error / ErrorCapture（file|memory）/ TimedOut / Cancelled / Killed / KilledSettled / Stage。
+    #>
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [string[]]$Arguments = @(),
+        [int]$TimeoutSeconds = 0,
+        [switch]$PollCancel,
+        [int]$PollMilliseconds = 250,
+        [switch]$BelowNormal,
+        [int]$DrainMilliseconds = 5000,
+        [string]$Stage = 'native'
+    )
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $FilePath
+    foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add([string]$argument) }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch { }
+    try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch { }
+
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $psi
+    $stderrPath = [IO.Path]::Combine([IO.Path]::GetTempPath(), ("fbe-stderr-{0}-{1}.tmp" -f $PID, [guid]::NewGuid().ToString('N')))
+    $stderrStream = $null
+    $copyTask = $null
+    $stdoutTask = $null
+    $stderrTask = $null
+    # 临时文件只是"边跑边落盘"的载体，不是任务成败的前提：受管环境里 %TEMP% 常被拒写
+    # （fbe-queue 自带探针会直接报 UnauthorizedAccessException，队列也因此退化到程序目录）。
+    # 打不开就退回 ReadToEndAsync 全量缓存（V3.29.8 之前的行为），绝不让整批文件跟着失败。
+    $capture = 'file'
+    $timedOut = $false
+    $cancelled = $false
+    $killed = $false
+    $settled = $true
+    try {
+        if (-not $process.Start()) { throw "无法启动进程：$FilePath" }
+        if ($BelowNormal) { try { $process.PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch { } }
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        try {
+            $stderrStream = [IO.File]::Open($stderrPath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+            $copyTask = $process.StandardError.BaseStream.CopyToAsync($stderrStream)
+        } catch {
+            if ($null -ne $stderrStream) { try { $stderrStream.Dispose() } catch { } ; $stderrStream = $null }
+            $capture = 'memory'
+            $stderrTask = $process.StandardError.ReadToEndAsync()
+        }
+
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $process.HasExited) {
+            if ($PollCancel -and (Test-QueueCancelled)) { $cancelled = $true; break }
+            if ($TimeoutSeconds -gt 0 -and $watch.Elapsed.TotalSeconds -ge $TimeoutSeconds) { $timedOut = $true; break }
+            Start-Sleep -Milliseconds $PollMilliseconds
+        }
+        if ($cancelled -or $timedOut) {
+            $killed = $true
+            $killStage = if ($cancelled) { 'cancel' } else { 'timeout' }
+            $settled = Stop-NativeProcessTree -Process $process -SettleMilliseconds 10000 -Context ("{0}-{1}" -f $Stage, $killStage)
+        }
+        if (-not $process.HasExited) {
+            # 已经强杀过还收不回来：读 ExitCode 只会抛一个看不出原因的错误，按失败交回调用方。
+            throw "进程在强制终止后仍未退出：$FilePath（$Stage）"
+        }
+
+        # 排空也要有上限：子进程可能继承了句柄，管道迟迟不到末尾时不能把收尾一起挂住。
+        # 超时就带着已落盘的内容返回——这正是"边跑边写日志"的意义。
+        if ($null -ne $copyTask) { try { [void]$copyTask.Wait($DrainMilliseconds) } catch { } }
+        $stdout = ""
+        if ($null -ne $stdoutTask) {
+            try { [void]$stdoutTask.Wait($DrainMilliseconds) } catch { }
+            if ($stdoutTask.IsCompleted -and -not $stdoutTask.IsFaulted) { $stdout = [string]$stdoutTask.GetAwaiter().GetResult() }
+        }
+        if ($null -ne $stderrStream) { try { $stderrStream.Dispose() } catch { } ; $stderrStream = $null }
+
+        $stderr = ""
+        if ($capture -eq 'file') {
+            try {
+                if (Test-Path -LiteralPath $stderrPath) { $stderr = [IO.File]::ReadAllText($stderrPath, [Text.Encoding]::UTF8) }
+            } catch { }
+        } elseif ($null -ne $stderrTask) {
+            try { [void]$stderrTask.Wait($DrainMilliseconds) } catch { }
+            if ($stderrTask.IsCompleted -and -not $stderrTask.IsFaulted) { try { $stderr = [string]$stderrTask.GetAwaiter().GetResult() } catch { } }
+        }
+
+        $exitCode = -1
+        try { $exitCode = [int]$process.ExitCode } catch { }
+        return [pscustomobject]@{
+            ExitCode = $exitCode
+            Output = $stdout
+            Error = $stderr
+            ErrorCapture = $capture
+            TimedOut = $timedOut
+            Cancelled = $cancelled
+            Killed = $killed
+            KilledSettled = $settled
+            Stage = $Stage
+            TimeoutSeconds = $TimeoutSeconds
+        }
+    } finally {
+        if ($null -ne $stderrStream) { try { $stderrStream.Dispose() } catch { } }
+        try { if (Test-Path -LiteralPath $stderrPath) { Remove-Item -LiteralPath $stderrPath -Force } } catch { }
+        $process.Dispose()
+    }
+}

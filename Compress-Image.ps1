@@ -674,22 +674,6 @@ function Exit-KeepAwake([bool]$Active) {
 }
 
 
-function Wait-ProcessExitBounded([Diagnostics.Process]$Process, [int]$WaitMilliseconds, [string]$Context, [hashtable]$Data = $null) {
-    # 裸 WaitForExit() 没有上限：子进程卡在不可中断状态（坏盘、休眠的 USB 盘、僵死的网络共享、
-    # 被挂起的驱动）时那一行永远不返回，整批停在原地且没有任何日志线索。所有等待都必须有天花板：
-    # 超时后强杀进程树、再给 10 秒收敛窗口；仍收不回来就返回 $false，由调用方改判失败。
-    if ($Process.HasExited) { return $true }
-    if ($Process.WaitForExit($WaitMilliseconds)) { return $true }
-    $eventData = @{ context = $Context; waitMilliseconds = $WaitMilliseconds }
-    if ($null -ne $Data) { foreach ($key in $Data.Keys) { $eventData[$key] = $Data[$key] } }
-    Write-Log "进程 $WaitMilliseconds 毫秒内未退出，强制终止（$Context）" "WARN" "process-kill-timeout" $eventData
-    try { $Process.Kill($true) } catch { try { $Process.Kill() } catch {} }
-    if ($Process.WaitForExit(10000)) { return $true }
-    Write-Log "强制终止后 10 秒仍未退出（$Context），放弃等待并交回调用方" "ERROR" "process-kill-unreaped" $eventData
-    return $false
-}
-
-
 function Release-OutputMutex {
     # 幂等释放：只在真正持有锁时 Release，Dispose 之后把状态清掉，重复调用是空操作。
     # 放在批次主体的 finally 里调用，任何出口（空输入、-WhatIf、预检抛错、Ctrl+C）都会走到。
@@ -708,87 +692,50 @@ function Release-OutputMutex {
 # 不走 PowerShell 的 2>：输出目录里带 [ ] 时会被当通配符（视频侧踩过，见 REVIEW-HISTORY V3.8.5）。
 # ---------------------------------------------------------------------------
 function Invoke-VipsNative([string[]]$Arguments, [string]$LogPath, [int]$TimeoutSeconds = 0) {
-    $psi = [Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $script:Vips
     # worker 模式强制单线程：并发靠进程数，不靠线程数（多线程只会同时抬高内存与 CPU 争抢）。
-    if ($script:VipsConcurrency -gt 0) { [void]$psi.ArgumentList.Add("--vips-concurrency=$($script:VipsConcurrency)") }
-    foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add([string]$argument) }
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch {}
-    try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch {}
-    $process = [Diagnostics.Process]::new()
-    $process.StartInfo = $psi
-    $timedOut = $false
-    try {
-        if (-not $process.Start()) { throw "无法启动进程：$script:Vips" }
-        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-        $stderrTask = $process.StandardError.ReadToEndAsync()
-        if ($TimeoutSeconds -gt 0) {
-            if (-not $process.WaitForExit([int]($TimeoutSeconds * 1000))) {
-                $timedOut = $true
-                # Kill 之后也必须有时限：进程处于不可中断状态时，裸 WaitForExit() 会把整批挂死。
-                [void](Wait-ProcessExitBounded -Process $process -WaitMilliseconds 10000 -Context "vips-timeout-kill" -Data @{ command = ($Arguments -join " ") })
-            }
-        } else {
-            # TimeoutSeconds = 0 是调用方明确要求"不限时"，保持历史语义。
-            $process.WaitForExit()
+    $all = @()
+    if ($script:VipsConcurrency -gt 0) { $all += "--vips-concurrency=$($script:VipsConcurrency)" }
+    $all += $Arguments
+    # V3.29.8：捕获统一走 lib\Fbe.Common.ps1（Invoke-CapturedNative），stderr 边跑边落盘，
+    # 不再用 ReadToEndAsync 把全部标准错误堆在内存里等到进程退出。
+    $captured = Invoke-CapturedNative -FilePath $script:Vips -Arguments $all -TimeoutSeconds $TimeoutSeconds -Stage 'vips' -DrainMilliseconds 5000
+    if ($captured.Killed) {
+        $killEvent = @{ command = ('vips ' + ($Arguments -join ' ')); settled = $captured.KilledSettled }
+        Write-Log "vips 未在预期时间内结束，强制终止" "WARN" "process-kill-timeout" $killEvent
+        if (-not $captured.KilledSettled) {
+            Write-Log "强制终止后 10 秒仍未退出（vips），放弃等待并交回调用方" "ERROR" "process-kill-unreaped" $killEvent
         }
-        if (-not $process.HasExited) { throw "vips 进程在强制终止后仍未退出：$script:Vips" }
-        $stdout = $stdoutTask.GetAwaiter().GetResult()
-        $stderr = $stderrTask.GetAwaiter().GetResult()
-        if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
-            $header = "`n--- vips " + ($Arguments -join " ") + "`n"
-            Add-Content -LiteralPath $LogPath -Value $header -Encoding UTF8
-            if (-not [string]::IsNullOrEmpty($stdout)) { Add-Content -LiteralPath $LogPath -Value $stdout -Encoding UTF8 }
-            if (-not [string]::IsNullOrEmpty($stderr)) { Add-Content -LiteralPath $LogPath -Value $stderr -Encoding UTF8 }
-        }
-        return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $stdout; Error = $stderr; TimedOut = $timedOut }
-    } finally {
-        $process.Dispose()
+    }
+    if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
+        $header = "`n--- vips " + ($Arguments -join " ") + "`n"
+        Add-Content -LiteralPath $LogPath -Value $header -Encoding UTF8
+        if (-not [string]::IsNullOrEmpty($captured.Output)) { Add-Content -LiteralPath $LogPath -Value $captured.Output -Encoding UTF8 }
+        if (-not [string]::IsNullOrEmpty($captured.Error)) { Add-Content -LiteralPath $LogPath -Value $captured.Error -Encoding UTF8 }
+    }
+    return [pscustomobject]@{
+        ExitCode = $captured.ExitCode
+        Output = $captured.Output
+        Error = $captured.Error
+        TimedOut = $captured.TimedOut
     }
 }
 
 function Invoke-VipsHeader([string[]]$Arguments, [int]$TimeoutSeconds = 60) {
-    $psi = [Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $script:VipsHeader
-    foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add([string]$argument) }
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch {}
-    try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch {}
-    $process = [Diagnostics.Process]::new()
-    $process.StartInfo = $psi
-    $timedOut = $false
-    try {
-        if (-not $process.Start()) { throw "无法启动进程：$script:VipsHeader" }
-        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-        $stderrTask = $process.StandardError.ReadToEndAsync()
-        if ($TimeoutSeconds -gt 0) {
-            if (-not $process.WaitForExit([int]($TimeoutSeconds * 1000))) {
-                $timedOut = $true
-                [void](Wait-ProcessExitBounded -Process $process -WaitMilliseconds 10000 -Context "vipsheader-timeout-kill" -Data @{ command = ($Arguments -join " ") })
-            }
-        } else {
-            # TimeoutSeconds = 0 是调用方明确要求"不限时"，保持历史语义。
-            $process.WaitForExit()
+    $captured = Invoke-CapturedNative -FilePath $script:VipsHeader -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds -Stage 'vipsheader' -DrainMilliseconds 5000
+    if ($captured.Killed) {
+        $killEvent = @{ command = ('vipsheader ' + ($Arguments -join ' ')); settled = $captured.KilledSettled }
+        Write-Log "vipsheader 未在预期时间内结束，强制终止" "WARN" "process-kill-timeout" $killEvent
+        if (-not $captured.KilledSettled) {
+            Write-Log "强制终止后 10 秒仍未退出（vipsheader），放弃等待并交回调用方" "ERROR" "process-kill-unreaped" $killEvent
         }
-        if (-not $process.HasExited) { throw "vipsheader 进程在强制终止后仍未退出：$script:VipsHeader" }
-        return [pscustomobject]@{
-            ExitCode = $process.ExitCode
-            Output = $stdoutTask.GetAwaiter().GetResult()
-            Error = $stderrTask.GetAwaiter().GetResult()
-            TimedOut = $timedOut
-        }
-    } finally {
-        $process.Dispose()
+    }
+    return [pscustomobject]@{
+        ExitCode = $captured.ExitCode
+        Output = $captured.Output
+        Error = $captured.Error
+        TimedOut = $captured.TimedOut
     }
 }
-
 # ---------------------------------------------------------------------------
 # 格式识别：只认魔数，扩展名只用于初筛（plan §4.1 "扩展名与内容不一致 → SKIPPED_FORMAT_MISMATCH"）
 # ---------------------------------------------------------------------------

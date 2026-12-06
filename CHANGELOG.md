@@ -1,5 +1,32 @@
 # Changelog
 
+## V3.29.8 — 三个引擎共用一份原生进程运行器（2026-12-06）
+
+补齐 v3.29.6 审计的最后一条：三个引擎都在用 `ReadToEndAsync` 把全部标准错误缓存到进程退出，等待与强杀辅助各写一套。这次统一到公共库，编码参数、输出结构、清单字段、退出码都没动，已压好的产物不需要重压。
+
+**`lib\Fbe.Common.ps1` 新增统一执行器。**
+
+- `Invoke-CapturedNative`：`ArgumentList` 起进程 → stderr 用 `CopyToAsync` 直接写临时文件（不再攒在内存里）→ 按 `-TimeoutSeconds` / 取消文件轮询 → 超时或取消就强杀进程树并给 10 秒收敛窗口 → 进程退出后把 stderr 读回给调用方做归因。返回 `ExitCode/Output/Error/ErrorCapture/TimedOut/Cancelled/Killed/KilledSettled`。
+- `Stop-NativeProcessTree`：强杀 + 收敛等待只有这一份；收不回来返回 `$false`，由调用方决定记什么失败。
+- `Wait-ProcessExitBounded` 从视频、图片两个引擎各抄一份的状态并入公共库（两份副本删除），签名与事件名（`process-kill-timeout` / `process-kill-unreaped`）不变，现有调用点（视频编码进度、图片 worker 槽位）无需改动。
+- 排空有上限（默认 5 秒）：子进程继承了 stdout/stderr 句柄时，不再出现"进程已退出但收尾永远等管道末尾"。
+- 临时文件打不开就降级：受管环境里 `%TEMP%` 常被拒写（`fbe-queue probe` 会直接报 `UnauthorizedAccessException`，队列本身也已退化到程序目录）。这种情况改回 `ReadToEndAsync` 全量缓存，返回体里 `ErrorCapture=memory` 标明走的是降级路径——诊断能力回到旧水平，但整批文件不会因为一个临时目录权限而全部失败。
+
+**三个引擎改为薄包装，各自保留自己的口径。**
+
+- 视频 `Invoke-LoggedNative`：捕获交给公共库，`Error` 仍是这次调用的完整 stderr，日志仍用 `Add-Content -LiteralPath` 追加（`[ ]` 目录的老坑不变）。
+- 音频 `Invoke-AudioNative`：保留 `-Stage` / `-PollCancel`（等待期间轮询取消文件）与 `TimeoutSeconds` 字段；`Stop-AudioProcessTree` 改为委托公共库，杀不掉时仍抛原来那句"疑似驱动/内核态阻塞"。
+- 图片 `Invoke-VipsNative` / `Invoke-VipsHeader`：并发参数前缀、`--- vips <args>` 日志头、stdout/stderr 追加顺序都保持原样。
+- 三处都不再自己 `ReadToEndAsync`，也不再各自实现超时强杀。
+
+**测试与文档同步。**
+
+- `Test-Engine-PathLogic` 的"公共库函数清单"补上三个新函数：点源必须早于它们的任何顶层调用，否则装载契约直接红。
+- `CODE-MAP` 的 `lib/Fbe.Common.ps1`、`Invoke-LoggedNative`、`Invoke-VipsNative` 三处描述改为"薄包装 + 统一执行器"。
+- `REVIEW-HISTORY` 里 v3.29.7 那条"未做"改为已落地并记录取舍。
+
+自检 139 核心 / 161 含引擎，文档一致性 34/34。
+
 ## V3.29.7 — 派发线程容错 / 管道收尾上限 / 发布门禁不再写死项数（2026-12-06）
 
 本次是 V3.29.6 静态审计的落地版：两条高/中优先级缺陷、六条低优先级加固，以及三处"代码与说明各说各话"。编码参数、输出结构、清单字段都没变，已压好的产物不需要重压。

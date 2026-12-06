@@ -42,7 +42,8 @@ $libRelative = 'lib\Fbe.Common.ps1'
 # lib\Fbe.Common.ps1 里的全部函数：点源必须早于它们在顶层的任何调用。
 $sharedFunctions = @(
     'Normalize-FullPath', 'Get-CommonAncestorDir', 'Get-ObjectField', 'Format-Clock',
-    'Get-StringSha256', 'Resolve-StageTimeout', 'Test-QueueCancelled', 'Register-QueueTemp'
+    'Get-StringSha256', 'Resolve-StageTimeout', 'Test-QueueCancelled', 'Register-QueueTemp',
+    'Stop-NativeProcessTree', 'Wait-ProcessExitBounded', 'Invoke-CapturedNative'
 )
 $cases = @(
     [pscustomobject]@{ Name = '同目录'; Paths = @('D:\a\b\x.mp4', 'D:\a\b\y.mp4'); Expected = 'D:\a\b' }

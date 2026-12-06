@@ -1,6 +1,6 @@
-Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.7
+﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
+Package version: 3.29.8
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.7): 派发线程不再静默死亡，进程退出后的管道等待有上限，发布门禁的项数改为从 SelfTest 读取。编码行为不变；selftest 139 核心 / 161 含引擎，文档一致性 34/34。
+Consistency (V3.29.8): 三个引擎的外部进程捕获统一到 lib\Fbe.Common.ps1 的 Invoke-CapturedNative，stderr 边跑边落盘、排空有上限、超时与取消只有一处强杀实现。编码参数与输出结构不变；selftest 139 核心 / 161 含引擎，文档一致性 34/34。

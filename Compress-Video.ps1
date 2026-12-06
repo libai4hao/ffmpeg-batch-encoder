@@ -774,22 +774,6 @@ function Wait-ThermalHeadroom {
 }
 
 
-function Wait-ProcessExitBounded([Diagnostics.Process]$Process, [int]$WaitMilliseconds, [string]$Context, [hashtable]$Data = $null) {
-    # 裸 WaitForExit() 没有上限：子进程卡在不可中断状态（坏盘、休眠的 USB 盘、僵死的网络共享、
-    # 被挂起的驱动）时那一行永远不返回，整批停在原地且没有任何日志线索。所有等待都必须有天花板：
-    # 超时后强杀进程树、再给 10 秒收敛窗口；仍收不回来就返回 $false，由调用方改判失败。
-    if ($Process.HasExited) { return $true }
-    if ($Process.WaitForExit($WaitMilliseconds)) { return $true }
-    $eventData = @{ context = $Context; waitMilliseconds = $WaitMilliseconds }
-    if ($null -ne $Data) { foreach ($key in $Data.Keys) { $eventData[$key] = $Data[$key] } }
-    Write-Log "进程 $WaitMilliseconds 毫秒内未退出，强制终止（$Context）" "WARN" "process-kill-timeout" $eventData
-    try { $Process.Kill($true) } catch { try { $Process.Kill() } catch { Write-SwallowedException "process-kill-$Context" $_.Exception.Message } }
-    if ($Process.WaitForExit(10000)) { return $true }
-    Write-Log "强制终止后 10 秒仍未退出（$Context），放弃等待并交回调用方" "ERROR" "process-kill-unreaped" $eventData
-    return $false
-}
-
-
 function Save-Report {
     if ($script:Rows.Count -gt $script:SavedRowCount) {
         $pending = New-Object System.Collections.Generic.List[object]
@@ -1369,49 +1353,31 @@ function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$L
     # so an output directory containing "[" or "]" fails with "wildcard path ... did not
     # resolve to a file". Capture both streams through ProcessStartInfo instead and append
     # stderr with Add-Content -LiteralPath, which treats the path literally.
+    #
+    # V3.29.8: the capture itself lives in lib\Fbe.Common.ps1 (Invoke-CapturedNative).
+    # stderr is streamed to a temp file while the process runs instead of being buffered by
+    # ReadToEndAsync until exit - a killed ffmpeg still leaves its warnings on disk, and a
+    # grandchild holding the inherited pipe can no longer block the drain forever.
     # TimeoutSeconds > 0 bounds the wait: the process tree is killed and TimedOut is set so the
     # caller can tell "ran too long" apart from "failed". 0 keeps the historical wait-forever.
-    $psi = [Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $FilePath
-    foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add([string]$argument) }
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch { Write-SwallowedException "pipe-encoding-stdout" $_.Exception.Message }
-    try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch { Write-SwallowedException "pipe-encoding-stderr" $_.Exception.Message }
-    $process = [Diagnostics.Process]::new()
-    $process.StartInfo = $psi
-    $timedOut = $false
-    try {
-        if (-not $process.Start()) { throw "无法启动进程：$FilePath" }
-        # probee/verify are short-lived but a stalled disk can make them long; BelowNormal keeps
-        # them out of the way of foreground work without changing their correctness.
-        try { $process.PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch { Write-SwallowedException "set-native-priority" $_.Exception.Message }
-        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-        $stderrTask = $process.StandardError.ReadToEndAsync()
-        if ($TimeoutSeconds -gt 0) {
-            if (-not $process.WaitForExit([int]($TimeoutSeconds * 1000))) {
-                $timedOut = $true
-                # Kill 之后也必须有时限：进程处于不可中断状态时，裸 WaitForExit() 会把调用方挂死。
-                [void](Wait-ProcessExitBounded -Process $process -WaitMilliseconds 10000 -Context "native-timeout-kill" -Data @{ file = $FilePath; timeoutSeconds = $TimeoutSeconds })
-            }
-        } else {
-            # TimeoutSeconds = 0 是调用方明确要求"不限时"（长解码验证），保持历史语义。
-            $process.WaitForExit()
+    $captured = Invoke-CapturedNative -FilePath $FilePath -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds `
+        -Stage 'native' -BelowNormal -DrainMilliseconds 5000
+    if ($captured.Killed) {
+        $killEvent = @{ file = $FilePath; timeoutSeconds = $TimeoutSeconds; settled = $captured.KilledSettled }
+        $reason = if ($captured.Cancelled) { 'native-cancel' } else { 'native-timeout' }
+        Write-Log "进程未在预期时间内结束，强制终止（$reason）" "WARN" "process-kill-timeout" $killEvent
+        if (-not $captured.KilledSettled) {
+            Write-Log "强制终止后 10 秒仍未退出（$reason），放弃等待并交回调用方" "ERROR" "process-kill-unreaped" $killEvent
         }
-        if (-not $process.HasExited) {
-            # 已经强杀过还是收不回来：读 ExitCode 只会抛一个看不出原因的错误，直接按失败交回调用方。
-            throw "进程在强制终止后仍未退出：$FilePath"
-        }
-        $stdout = $stdoutTask.GetAwaiter().GetResult()
-        $stderr = $stderrTask.GetAwaiter().GetResult()
-        if (-not [string]::IsNullOrEmpty($stderr) -and -not [string]::IsNullOrWhiteSpace($LogPath)) {
-            Add-Content -LiteralPath $LogPath -Value $stderr -Encoding UTF8
-        }
-        return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $stdout; Error = $stderr; TimedOut = $timedOut }
-    } finally {
-        $process.Dispose()
+    }
+    if (-not [string]::IsNullOrEmpty($captured.Error) -and -not [string]::IsNullOrWhiteSpace($LogPath)) {
+        Add-Content -LiteralPath $LogPath -Value $captured.Error -Encoding UTF8
+    }
+    return [pscustomobject]@{
+        ExitCode = $captured.ExitCode
+        Output = $captured.Output
+        Error = $captured.Error
+        TimedOut = $captured.TimedOut
     }
 }
 

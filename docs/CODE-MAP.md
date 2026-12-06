@@ -10,7 +10,7 @@
 
 ```
 Compress-Video.ps1        主脚本：一个文件 = 一条视频流水线（路由、估时、编码、校验、发布）
-lib/Fbe.Common.ps1        三个引擎共用的纯函数与队列小工具（`Normalize-FullPath`/`Get-CommonAncestorDir`/`Get-ObjectField`/`Format-Clock`/`Get-StringSha256`/`Resolve-StageTimeout`/`Test-QueueCancelled`/`Register-QueueTemp`）；引擎在 `Set-StrictMode` 之后点源它，实现只此一份。用点源而不是模块，是因为后两个函数要读引擎自己的 `$script:QueueActive`/`$QueueResultPath`/`$CancelFilePath`
+lib/Fbe.Common.ps1        三个引擎共用的纯函数、队列小工具与原生进程执行器（`Normalize-FullPath`/`Get-CommonAncestorDir`/`Get-ObjectField`/`Format-Clock`/`Get-StringSha256`/`Resolve-StageTimeout`/`Test-QueueCancelled`/`Register-QueueTemp`/`Stop-NativeProcessTree`/`Wait-ProcessExitBounded`/`Invoke-CapturedNative`）；引擎在 `Set-StrictMode` 之后点源它，实现只此一份。`Invoke-CapturedNative`（V3.29.8）是三个引擎唯一的原生进程入口：stderr 边跑边落盘（临时文件打不开则退回内存捕获并标 `ErrorCapture=memory`）、排空有上限、超时/取消只有一处强杀实现用点源而不是模块，是因为后两个函数要读引擎自己的 `$script:QueueActive`/`$QueueResultPath`/`$CancelFilePath`
 Run-NightBatch.ps1        批次编排：读 night-batch.json（或三个 -XxxInput 参数）串行调用主脚本，透传线程/AMF/温控参数
 Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比速度/体积，不改归档产物
 Measure-Gpu-Counters.ps1  旁路 GPU 采样（V3.22.1）：按间隔读 GPU Engine / Adapter Memory 计数器，输出逐行 CSV + 汇总 JSON，-ProcessName 只看编码进程；温度/功耗优先读 HWiNFO 共享内存（\Global\HWiNFO_SENS_SM2），其次 -ThermalProbeCommand，再回退 LHM；不参与编码
@@ -69,7 +69,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 | 输出校验 | `function Test-OutputMatchesPlan` | `Test-OutputMatchesPlan`：结构比对 + 全解码验证，不符即抛；返回输出探测结果 |
 | 发布 | `function Publish-Output` | `Publish-Output`：发布前复查源未变 → 删旧清单 → `Replace`/`Move` → 返回发布后体积 |
 | 编码执行 | `function Invoke-FfmpegWithProgress` | `Invoke-FfmpegWithProgress`：异步读 `-progress`、看门狗（`Kill($true)` 终止进程树）、编码中 ETA、Ctrl+C；`Invoke-FfmpegSampleEstimate` 逐点短样本估算速度/输出体积，位置由纯函数 `Get-EstimateSampleOffsets` 给出，逐点耗时用 `Measure-EstimateStartupOverhead` 量出的启动开销校正，是否继续采点由纯函数 `Test-EstimateSampleCostBudget` 决定，汇总用纯函数 `Get-MedianValue`（中位数抗单点异常） |
-| 通用进程 | `function Invoke-LoggedNative` | `Invoke-LoggedNative`：`ProcessStartInfo` 捕获双流、`-TimeoutSeconds`、`TimedOut` 标记 |
+| 通用进程 | `function Invoke-LoggedNative` | `Invoke-LoggedNative`：薄包装，捕获/超时/强杀走 `lib\Fbe.Common.ps1` 的 `Invoke-CapturedNative`（V3.29.8），本函数只负责把 stderr 追加到 `-LogPath` 并给出 `TimedOut` |
 | 探测与指纹 | `function Get-Probe` | `Get-Probe`（带探测超时）、SHA256、`Get-EncoderParamSignature`、尺寸/字节格式化、AAC 回退码率；`Get-ObjectField` 已抽到 `lib\Fbe.Common.ps1` |
 | HDR 元数据 | `function ConvertTo-X265DisplayCoordinate` | `ConvertTo-X265DisplayCoordinate`（ffprobe 分数 → x265 整数，色度 1/50000、亮度 1/10000）、`Get-HdrSideDataSummary`（纯函数，拼 master-display / max-cll）、`Get-HdrSideData`（解码首帧取 SEI，失败返回 `$null`） |
 | 隔行判定 | `function Get-InterlaceVerdict` | `Get-InterlaceVerdict`（阈值判定与场序推断）、`Get-InterlaceProbeOffsets`（10%/50%/90% 窗口）、`Get-InterlaceReading`（跑 `idet` 解析计数，取帧数最多的一条 summary） |
@@ -177,7 +177,7 @@ V3.20.0 现状：默认仍是 AMF 硬件编码 + CPU 解码/`scale`/`bwdif`；`-
 - 输出碰撞不是某个文件的状态，而是**整批不进循环**：`Assert-NoOutputCollision` 抛异常后，每个冲突源文件各写一条 `output-path-collision`，报告与汇总都不产生，退出码非 0。
 
 音频引擎（`Compress-Audio.ps1`，V3.23.0）使用独立状态枚举，不与上表混用：`PLANNED`（`-WhatIf` 计划模式，只出计划行不出产物）、`COMPLETED`（编码→验证→门槛→原子发布→sidecar 完成）、`SKIPPED_ALREADY_OPTIMAL`（archive 遇裸 `.flac`，或 preserve 预设——只探测不产出）、`SKIPPED_ALREADY_LOSSY`（有损源，绝无有损→有损）、`SKIPPED_UNSUPPORTED`（DSD 或 ffprobe 读不了，Reason 列带原因）、`SKIPPED_LOW_GAIN`（仅 archive：收益低于 `-AudioMinGainPercent` 或输出变大 `LargerThanSource=True`，不发布）、`SKIPPED_EXISTS`（sidecar 匹配复用）、`SKIPPED_UNTRACKED_EXISTING`（有产物无 sidecar，不覆盖，需 `-Overwrite`）、`SKIPPED_STALE_EXISTING`（sidecar 不匹配，需 `-Overwrite`）、`FAILED`（探测异常或编码失败，如多音频轨无法归档 FLAC 单轨容器）。编码参数：FLAC `-compression_level 8`、AAC `-b:a 192k`、Opus `-b:a 96k`；无损验证 framemd5 逐流比对，有损验证解码无错（`validationLevel=FULL_DECODE`）。
-外部进程一律走 `Invoke-AudioNative`（V3.25.13）：探测、编码、framemd5、全解码四处都有超时，
+外部进程一律走 `Invoke-AudioNative`（V3.25.13；V3.29.8 起捕获与强杀委托 `Invoke-CapturedNative`，只保留 `-Stage`/取消轮询与"杀不掉就抛"的口径）：探测、编码、framemd5、全解码四处都有超时，
 配置为 `-ProbeTimeoutSeconds`（默认 120）/`-EncodeTimeoutSeconds`（默认 -1=时长×6）/`-VerifyTimeoutSeconds`（默认 -1=时长×3），
 超时与取消都强杀进程树，卡死不再等于整批停住。
 FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐帧读 `framemd5`、一次只持有一行，
@@ -312,7 +312,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | 配置 | 已交付 | 读同目录 `image-profiles.json`；profile 或格式键缺失直接失败，不静默忽略。**这是图片侧唯一运行时真值**（与视频 `profiles.json` 的"文档副本"性质相反） |
 | 路径与输入 | 已交付 | 多输入根规范化、枚举、相对路径、`-InputName` 标签（数量必须与 `-InputPath` 一致）；递归用 `Get-ChildItem -File` 不穿符号链接目录；扫描时排除 `_logs`、`*.partial.*`、`*.image-batch.json`、`*.optimized.*`；`-OutputMode external`（默认，行为不变）输出根与输入根互相嵌套时启动即拒绝，`source` 产物落各源文件父目录命名 `<base>.optimized.<target-ext>`、与 `-OutputPath` 互斥、跳过输出根位置检查与输出根互斥量 |
 | 目标预检 | 已交付 | `Get-ImageOutputTarget` 一次算齐最终/临时路径；`Assert-NoOutputCollision` 编码前全批次查重（`OrdinalIgnoreCase`，`-Overwrite` 不豁免） |
-| 进程执行 | 已交付 | `ProcessStartInfo.ArgumentList`、双流异步读、`-FileTimeoutSeconds`、超时 `Kill($true)`；禁止 `Invoke-Expression` / `cmd /c` 拼串 |
+| 进程执行 | 已交付 | `ProcessStartInfo.ArgumentList`、`-FileTimeoutSeconds`、超时 `Kill($true)`（V3.29.8 起捕获与强杀委托 `lib\Fbe.Common.ps1` 的 `Invoke-CapturedNative`：stderr 边跑边落盘、排空有上限）；禁止 `Invoke-Expression` / `cmd /c` 拼串 |
 | 探测 | 已交付 | 门禁顺序：魔数 → "明确不支持"清单（HEIC/ISOBMFF/JXL/PDF/PSD/SVG/TGA 与 RAW 扩展名，不送引擎；TIFF/BMP/AVIF 已改为支持输入）→ `vipsheader -a` 拿全字段（宽高/页数/orientation/band/interpretation/位深/ICC）→ `n-pages`/`acTL` →（`-RequireCompleteFile` 时）尾部结束标记 → 支持矩阵。容器格式由 `Get-MagicFormat` 判（含 PSD、SVG 文本嗅探、TGA 尾部签名），扩展名只做初筛 |
 | 策略 | 已交付 | photo/graphics × 目标格式 × 缩放 × 元数据 × 背景色；不默认缩放/转格式/去元数据；特殊输入拒绝而非降级 |
 | 编码 | 已交付 | 单进程多段：autorot →（flatten）→（thumbnail 缩放）→ 保存到 `.partial`；中间文件同目录、失败必清 |
@@ -324,7 +324,7 @@ V3.10 的两类改动可以作为另外两个模板：
 ### 10.2 关键函数边界（实际函数名）
 
 - `Resolve-VipsTools`：发现并校验 `vips.exe` / `vipsheader.exe`（同目录、版本一致），返回两者绝对路径。
-- `Invoke-VipsNative` / `Invoke-VipsHeader`：参数数组 + 双流异步读 + 超时 + 进程树清理；所有 vips 调用的唯一入口，禁止拼接命令行。
+- `Invoke-VipsNative` / `Invoke-VipsHeader`：所有 vips 调用的唯一入口，禁止拼接命令行。V3.29.8 起捕获/超时/强杀走 `lib\Fbe.Common.ps1` 的 `Invoke-CapturedNative`，本函数只拼并发前缀、写 `--- vips <args>` 日志头并按"头→stdout→stderr"追加。
 - `Get-MagicFormat`：按文件头魔数判容器格式（JPEG/PNG/WebP/GIF/TIFF/HEIF 族），扩展名只做初筛。
 - `Get-MagicFormat`：按文件头魔数判容器（JPEG/PNG/GIF/BMP/TIFF/WebP/JXL/ISO-BMFF(HEIC·AVIF)/PDF/PSD），外加 SVG 文本嗅探与 TGA 尾部 `TRUEVISION-XFILE` 签名；认不出来返回 `UNKNOWN`，由调用方区分"损坏"与"不支持"。
 - `Test-PngHasAnimationControl`：自己扫 PNG 的 `acTL` 块——libvips 对 APNG 完全不可见，这是唯一能拦住"静默丢帧"的手段。

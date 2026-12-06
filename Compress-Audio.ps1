@@ -531,28 +531,17 @@ function Write-QueueProgress {
     }
 }
 
-# ---- 外部进程执行器（V3.25.13）----
-# 与 Compress-Video.ps1 的 Invoke-LoggedNative 同构，多了两个音频特有的点：
+# ---- 外部进程执行器（V3.29.8）----
+# 等待 / 强杀 / 双流捕获统一到 lib\Fbe.Common.ps1（Invoke-CapturedNative、Stop-NativeProcessTree），
+# 音频这里只剩两个包装，保住音频特有的两点：
 #   1) 等待期间轮询取消文件——以前只在 ffmpeg 返回之后才看一眼取消，进程卡死时按取消完全无效；
-#   2) 超时/取消都强杀进程树，并在杀不掉时抛错，而不是继续去读 ExitCode。
-
-function Wait-AudioProcessExit {
-    # 返回 exited / timeout / cancelled。$PollMilliseconds 决定响应速度，也决定空闲 CPU。
-    param([Diagnostics.Process]$Process, [int]$TimeoutSeconds, [bool]$PollCancel, [int]$PollMilliseconds = 250)
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    while (-not $Process.HasExited) {
-        if ($PollCancel -and (Test-QueueCancelled)) { return 'cancelled' }
-        if ($TimeoutSeconds -gt 0 -and $sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) { return 'timeout' }
-        Start-Sleep -Milliseconds $PollMilliseconds
-    }
-    return 'exited'
-}
+#   2) 超时/取消杀掉后收不回来就抛错，而不是继续去读 ExitCode。
+# v3.29.6 审计指出的"每个引擎各有一套 ReadToEndAsync + 等待 + 强杀"到此只剩一份实现。
 
 function Stop-AudioProcessTree {
     # 强杀之后必须有收敛窗口：进程处于不可中断状态时，裸 WaitForExit() 会把调用方一起挂死。
     param([Diagnostics.Process]$Process, [string]$Context)
-    try { $Process.Kill($true) } catch { }   # 已退出时抛异常，忽略
-    if (-not $Process.WaitForExit(10000)) {
+    if (-not (Stop-NativeProcessTree -Process $Process -SettleMilliseconds 10000 -Context $Context)) {
         throw "进程在强制终止后 10 秒仍未退出（$Context），疑似驱动/内核态阻塞"
     }
 }
@@ -565,51 +554,18 @@ function Invoke-AudioNative {
         [string]$Stage = 'native',
         [switch]$PollCancel
     )
-    $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $FilePath
-    foreach ($a in $Arguments) { $psi.ArgumentList.Add([string]$a) }
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch { }
-    try { $psi.StandardErrorEncoding = [Text.Encoding]::UTF8 } catch { }
-
-    $process = [Diagnostics.Process]::new()
-    $process.StartInfo = $psi
-    $timedOut = $false
-    $cancelled = $false
-    try {
-        if (-not $process.Start()) { throw "无法启动进程：$FilePath" }
-        try { $process.PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch { }
-        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-        $stderrTask = $process.StandardError.ReadToEndAsync()
-
-        $how = Wait-AudioProcessExit -Process $process -TimeoutSeconds $TimeoutSeconds -PollCancel ([bool]$PollCancel)
-        if ($how -eq 'timeout') {
-            $timedOut = $true
-            Stop-AudioProcessTree -Process $process -Context "$Stage-timeout"
-        } elseif ($how -eq 'cancelled') {
-            $cancelled = $true
-            Stop-AudioProcessTree -Process $process -Context "$Stage-cancel"
-        }
-
-        if (-not $process.HasExited) { throw "进程在强制终止后仍未退出：$FilePath（$Stage）" }
-        $stdout = $stdoutTask.GetAwaiter().GetResult()
-        $stderr = $stderrTask.GetAwaiter().GetResult()
-        return [pscustomobject]@{
-            ExitCode = $process.ExitCode
-            Output = $stdout
-            Error = $stderr
-            TimedOut = $timedOut
-            Cancelled = $cancelled
-            TimeoutSeconds = $TimeoutSeconds
-        }
-    } finally {
-        $process.Dispose()
+    # stderr 边跑边落盘：被强杀的 ffmpeg 也留下已经产生的错误行，不再因为 ReadToEndAsync 没返回而丢日志。
+    $captured = Invoke-CapturedNative -FilePath $FilePath -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds `
+        -Stage $Stage -PollCancel:$PollCancel -PollMilliseconds 250 -BelowNormal -DrainMilliseconds 5000
+    return [pscustomobject]@{
+        ExitCode = $captured.ExitCode
+        Output = $captured.Output
+        Error = $captured.Error
+        TimedOut = $captured.TimedOut
+        Cancelled = $captured.Cancelled
+        TimeoutSeconds = $TimeoutSeconds
     }
 }
-
 function Get-QueueFileResults {
     # 逐文件结果（V3.25.0）：队列把多个文件合成一次运行时，批次级 status 说不清每个文件的结局。
     return @($rows | ForEach-Object {
