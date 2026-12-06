@@ -11,14 +11,18 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $compress = Join-Path $PSScriptRoot "Compress-Video.ps1"
 if (-not (Test-Path -LiteralPath $compress -PathType Leaf)) { throw "找不到主程序：$compress" }
+$common = Join-Path $PSScriptRoot "lib\Fbe.Common.ps1"
+if (-not (Test-Path -LiteralPath $common -PathType Leaf)) { throw "找不到公共库：$common" }
 $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 $ffprobe = (Get-Command ffprobe -ErrorAction Stop).Source
 
 function Get-FunctionText([string]$Path, [string]$Name) {
     $tokens = $null; $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+    # 语法错误必须先炸：否则 ParseFile 仍会返回残缺 AST，被测函数照样能取到，测试全绿而引擎点源该文件会直接失败。
+    if ($errors.Count -gt 0) { throw "$Path 有语法错误：$($errors[0].Message)" }
     $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }, $true) | Select-Object -First 1
-    if (-not $fn) { throw "找不到函数：$Name" }
+    if (-not $fn) { throw "在 $Path 里找不到函数：$Name" }
     return $fn.Extent.Text
 }
 
@@ -34,7 +38,7 @@ function Write-Log { param($Message, $Level, $EventName, $Data) }
 function Write-SwallowedException { param($Context, $Message) }
 '@
 Invoke-Expression $stub
-. ([scriptblock]::Create((Get-FunctionText $compress "Get-ObjectField")))
+. ([scriptblock]::Create((Get-FunctionText $common "Get-ObjectField")))
 . ([scriptblock]::Create((Get-FunctionText $compress "ConvertTo-X265DisplayCoordinate")))
 . ([scriptblock]::Create((Get-FunctionText $compress "Get-HdrSideDataSummary")))
 

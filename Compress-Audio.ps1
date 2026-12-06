@@ -47,6 +47,11 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# 公共函数（路径 / 取值 / 格式化 / 队列小工具）只在 lib\Fbe.Common.ps1 定义一份，三个引擎点源同一份。
+$commonLib = Join-Path $PSScriptRoot "lib\Fbe.Common.ps1"
+if (-not (Test-Path -LiteralPath $commonLib -PathType Leaf)) { throw "缺少公共库：$commonLib" }
+. $commonLib
+
 
 # ---- 参数校验（对齐视频/图片引擎先例）----
 if ($OutputMode -eq 'source' -and $OutputPath) {
@@ -73,39 +78,6 @@ if (-not [string]::IsNullOrWhiteSpace($MirrorRoot) -and -not $hasInputList) {
 }
 $script:ListMode = $hasInputList
 $script:ListCandidates = $null
-
-function Get-CommonAncestorDir([string[]]$Paths) {
-    # 列表模式的镜像根：所有条目目录部分的公共前缀；跨卷或不同 UNC 共享（无公共根）返回 $null。
-    # 用 [IO.Path] 取卷根再比相对段：手工按分隔符切字符串会丢掉 UNC 前导 \\，
-    # 也会把 "D:\a.mkv","D:\b.mkv" 拼成 "D:\D:"；这里让 GetPathRoot 决定什么是"根"。
-    if ($null -eq $Paths -or $Paths.Count -eq 0) { return $null }
-    $dirs = @(foreach ($path in $Paths) {
-        $full = [IO.Path]::GetFullPath($path)
-        $dir = [IO.Path]::GetDirectoryName($full)
-        if ([string]::IsNullOrEmpty($dir)) { return $null }
-        $dir
-    })
-    if ($dirs.Count -eq 0) { return $null }
-    $root = [IO.Path]::GetPathRoot($dirs[0])
-    if ([string]::IsNullOrEmpty($root)) { return $null }
-    # UNC 的卷根必须是 \\server\share；不同共享的 GetPathRoot 各自成根，这里统一判为跨根。
-    if ($root.StartsWith('\\') -and @($root.TrimEnd('\','/') -split '[\\/]' | Where-Object { $_ -ne '' }).Count -lt 2) { return $null }
-    foreach ($dir in $dirs) {
-        if (-not [string]::Equals([IO.Path]::GetPathRoot($dir), $root, [StringComparison]::OrdinalIgnoreCase)) { return $null }
-    }
-    $seps = [char[]]@('\','/')
-    $common = @($dirs[0].Substring($root.Length).Split($seps, [StringSplitOptions]::RemoveEmptyEntries))
-    foreach ($dir in $dirs) {
-        $parts = @($dir.Substring($root.Length).Split($seps, [StringSplitOptions]::RemoveEmptyEntries))
-        $limit = [math]::Min($common.Count, $parts.Count)
-        $keep = 0
-        while ($keep -lt $limit -and $common[$keep].Equals($parts[$keep], [StringComparison]::OrdinalIgnoreCase)) { $keep++ }
-        if ($keep -eq 0) { $common = @(); break }
-        $common = @($common[0..($keep - 1)])
-    }
-    if ($common.Count -eq 0) { return $root.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar }
-    return [IO.Path]::Combine($root, ($common -join [IO.Path]::DirectorySeparatorChar))
-}
 
 # 候选扩展名（技术方案 §5.2）
 $script:AudioExtensions = @('.mp3','.m4a','.aac','.flac','.wav','.wave','.aiff','.aif',
@@ -559,37 +531,10 @@ function Write-QueueProgress {
     }
 }
 
-function Test-QueueCancelled {
-    return ($script:QueueActive -and $CancelFilePath -and (Test-Path -LiteralPath $CancelFilePath))
-}
-
 # ---- 外部进程执行器（V3.25.13）----
 # 与 Compress-Video.ps1 的 Invoke-LoggedNative 同构，多了两个音频特有的点：
 #   1) 等待期间轮询取消文件——以前只在 ffmpeg 返回之后才看一眼取消，进程卡死时按取消完全无效；
 #   2) 超时/取消都强杀进程树，并在杀不掉时抛错，而不是继续去读 ExitCode。
-function Resolve-StageTimeout {
-    param([int]$Configured, [double]$DurationSeconds, [double]$Factor = 1.5, [int]$Minimum = 120)
-    if ($Configured -gt 0) { return $Configured }
-    if ($Configured -eq 0) { return 0 }
-    if ($DurationSeconds -le 0) { return $Minimum }
-    return [int][math]::Ceiling([math]::Max($Minimum, $DurationSeconds * $Factor))
-}
-
-function Register-QueueTemp {
-    # 登记本次运行创建的临时产物。队列在强杀之后只删这里登记过的路径——
-    # 不按 *.partial.* 通配扫描（用户自己的 xxx.partial.flac 是合法源文件，通配会误删）。
-    param([string]$Path)
-    if ([string]::IsNullOrWhiteSpace($Path)) { return }
-    if (-not ($script:QueueActive -and $QueueResultPath -and $QueueJobId)) { return }
-    try {
-        $dir = Split-Path -Parent $QueueResultPath
-        if ([string]::IsNullOrWhiteSpace($dir)) { return }
-        $registry = Join-Path $dir ("{0}.temps.txt" -f $QueueJobId)
-        [IO.File]::AppendAllText($registry, $Path + "`n", [Text.UTF8Encoding]::new($false))
-    } catch {
-        # 登记失败只影响"强杀后能不能清理"，不能影响编码本身
-    }
-}
 
 function Wait-AudioProcessExit {
     # 返回 exited / timeout / cancelled。$PollMilliseconds 决定响应速度，也决定空闲 CPU。

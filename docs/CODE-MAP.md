@@ -10,6 +10,7 @@
 
 ```
 Compress-Video.ps1        主脚本：一个文件 = 一条视频流水线（路由、估时、编码、校验、发布）
+lib/Fbe.Common.ps1        三个引擎共用的纯函数与队列小工具（`Normalize-FullPath`/`Get-CommonAncestorDir`/`Get-ObjectField`/`Format-Clock`/`Get-StringSha256`/`Resolve-StageTimeout`/`Test-QueueCancelled`/`Register-QueueTemp`）；引擎在 `Set-StrictMode` 之后点源它，实现只此一份。用点源而不是模块，是因为后两个函数要读引擎自己的 `$script:QueueActive`/`$QueueResultPath`/`$CancelFilePath`
 Run-NightBatch.ps1        批次编排：读 night-batch.json（或三个 -XxxInput 参数）串行调用主脚本，透传线程/AMF/温控参数
 Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比速度/体积，不改归档产物
 Measure-Gpu-Counters.ps1  旁路 GPU 采样（V3.22.1）：按间隔读 GPU Engine / Adapter Memory 计数器，输出逐行 CSV + 汇总 JSON，-ProcessName 只看编码进程；温度/功耗优先读 HWiNFO 共享内存（\Global\HWiNFO_SENS_SM2），其次 -ThermalProbeCommand，再回退 LHM；不参与编码
@@ -57,18 +58,18 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 |---|---|---|
 | `param` | `[CmdletBinding()]` | 全部 CLI 参数，含 `-MaxShortEdge`、`-StallTimeoutSeconds`、`-VerifyTimeoutSeconds`、`-ProbeTimeoutSeconds`、`-ExcludeAmbiguousExtensions`、`-DecoderThreads`/`-FilterThreads`、`-AmfRateControl`/`-AmfQuality`/`-AmfQpI`/`-AmfQpP`/`-AmfVbaq`/`-AmfPreAnalysis`、`-OutputMode`、`-EstimateSampleSeconds`、`-SkipIfEstimatedGainBelowThreshold`、`-InterlacePolicy`/`-InterlaceProbeSeconds`、`-HardwareDecode`/`-HardwareScale`、`-MinGainPercent`、`-AudioFallback`（off|reencode，P-001）、温控七参数（`-ThermalMaxC`/`-ThermalResumeC`/`-ThermalPollSeconds`/`-ThermalMaxWaitMinutes`/`-ThermalProbeCommand`/`-ThermalProbeArguments`/`-ThermalRequireSensor`） |
 | 环境与校验 | `Set-StrictMode -Version Latest` | StrictMode、UTF-8 控制台、ffmpeg/ffprobe 解析、profile 表（live/movie/mmd）、尺寸参数互斥、三段超时阈值校验与温控回差校验（`ThermalResumeC < ThermalMaxC`）、`$script:ProbeTimeoutSeconds` |
-| 路径与运行态 | `function Normalize-FullPath` | `Normalize-FullPath`、`$script:RunId`、CSV 行容器、ETA 状态 |
+| 路径与运行态 | `$script:VideoExtensions = @(` | `$script:VideoExtensions`/`Test-VideoFileName`、`$script:RunId`、CSV 行容器、ETA 状态（`Normalize-FullPath` 已抽到 `lib\Fbe.Common.ps1`） |
 | 记账 | `function Write-Log` | `Write-Log`（JSONL 事件）、`Write-SwallowedException`（把 `catch {}` 里的清理失败记成 DEBUG，自身不会抛）、`Save-Report`（CSV，UTF-8 BOM，原子写） |
 | 电源 | `function Enter-KeepAwake` | `Enter-KeepAwake`/`Exit-KeepAwake`：P/Invoke `SetThreadExecutionState(ES_CONTINUOUS\|ES_SYSTEM_REQUIRED)`，批次结束或中断时恢复 |
 | 温控 | `function Find-LhmTemperature` | `Find-LhmTemperature`（LHM `data.json` 树内取 GPU Hot Spot > GPU Core / CPU Tctl）、`Get-ThermalReading`（外部探针 JSON → LHM 两路，读不到返回 `$null`）、`Wait-ThermalHeadroom`（**文件之间**检查；超阈值暂停采样、回落到回差以下继续、等满窗口则停机；`-ThermalRequireSensor` 决定读不到时是否停） |
-| 格式化 | `function Format-Clock` | `Format-Clock`、`Quote-WindowsArgument`（含空格/引号参数的 Windows 规则） |
+| 格式化 | `function Quote-WindowsArgument` | `Quote-WindowsArgument`（含空格/引号参数的 Windows 规则）；`Format-Clock` 已抽到 `lib\Fbe.Common.ps1` |
 | 参数装配 | `function New-FfmpegArgs` | `New-FfmpegArgs`：流映射、音轨/字幕策略、色彩标签、线程上限、AMF balanced/speed/quality + QP I/P、x265 Main/Main10、缩放/去隔行滤镜 → 返回参数表与色彩元数据；不调用 ffmpeg |
 | 续跑判定 | `function Test-ExistingOutput` | `Test-ExistingOutput`：既有输出四态 + 可复用指标（清单里的几何/体积/验证等级），返回 `Status`/`SkipReason`/`Metrics` |
 | 输出校验 | `function Test-OutputMatchesPlan` | `Test-OutputMatchesPlan`：结构比对 + 全解码验证，不符即抛；返回输出探测结果 |
 | 发布 | `function Publish-Output` | `Publish-Output`：发布前复查源未变 → 删旧清单 → `Replace`/`Move` → 返回发布后体积 |
 | 编码执行 | `function Invoke-FfmpegWithProgress` | `Invoke-FfmpegWithProgress`：异步读 `-progress`、看门狗（`Kill($true)` 终止进程树）、编码中 ETA、Ctrl+C；`Invoke-FfmpegSampleEstimate` 逐点短样本估算速度/输出体积，位置由纯函数 `Get-EstimateSampleOffsets` 给出，逐点耗时用 `Measure-EstimateStartupOverhead` 量出的启动开销校正，是否继续采点由纯函数 `Test-EstimateSampleCostBudget` 决定，汇总用纯函数 `Get-MedianValue`（中位数抗单点异常） |
 | 通用进程 | `function Invoke-LoggedNative` | `Invoke-LoggedNative`：`ProcessStartInfo` 捕获双流、`-TimeoutSeconds`、`TimedOut` 标记 |
-| 探测与指纹 | `function Get-Probe` | `Get-Probe`（带探测超时）、`Get-ObjectField`、SHA256、`Get-EncoderParamSignature`、尺寸/字节格式化、AAC 回退码率 |
+| 探测与指纹 | `function Get-Probe` | `Get-Probe`（带探测超时）、SHA256、`Get-EncoderParamSignature`、尺寸/字节格式化、AAC 回退码率；`Get-ObjectField` 已抽到 `lib\Fbe.Common.ps1` |
 | HDR 元数据 | `function ConvertTo-X265DisplayCoordinate` | `ConvertTo-X265DisplayCoordinate`（ffprobe 分数 → x265 整数，色度 1/50000、亮度 1/10000）、`Get-HdrSideDataSummary`（纯函数，拼 master-display / max-cll）、`Get-HdrSideData`（解码首帧取 SEI，失败返回 `$null`） |
 | 隔行判定 | `function Get-InterlaceVerdict` | `Get-InterlaceVerdict`（阈值判定与场序推断）、`Get-InterlaceProbeOffsets`（10%/50%/90% 窗口）、`Get-InterlaceReading`（跑 `idet` 解析计数，取帧数最多的一条 summary） |
 | 分辨率几何 | `function Get-ResolutionClass` | `Get-ResolutionClass`、`Get-DisplayGeometry`（旋转/SAR/显示尺寸） |
@@ -250,7 +251,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `Test-Hdr-And-Hardware.ps1`（V3.19.0） | HDR10 直通与硬解参数：分数→整数换算（色度 1/50000、亮度 1/10000）、master-display/max-cll 拼装与字段缺失、`New-FfmpegArgs` 的 `-hwaccel` 必须在 `-i` 之前、AMF 零拷贝 `-pix_fmt d3d11`、`vpp_amf` 路径不写 `-pix_fmt`、x265 不加 `-hwaccel_output_format`；再用真实 x265 样片端到端验证输出 VUI 与 mastering/CLL SEI 逐值还原，31 项断言 | 改 HDR 分类、SEI 解析或硬解参数装配 |
 | `Test-Encoder-Fallback.ps1`（V3.17.1） | `Get-EncoderFallbackVerdict` 七类 stderr 的 Allowed/Class、IO 与 amf 特征同时出现时以 IO 为准、22 项断言、不调 FFmpeg | 改 AMF 回退条件 |
 | `Test-Estimate-Sampling.ps1`（V3.18.0 / V3.20.0） | `Get-MedianValue`（奇数/偶数/空/含 0 与负数/单点异常）、`Get-EstimateSampleOffsets`（1/2/3/4/5 点的百分比与偏移、窗口不越界、15% 媒体预算与可调收紧、退化输入）与 `Test-EstimateSampleCostBudget`（快编码器短片收手、长片继续、慢编码器采满、速度未知不阻塞）、42 项断言、不调 FFmpeg | 改采样点位置、媒体预算、启动开销校正或成本闸门 |
-| `Test-Engine-PathLogic.ps1`（V3.27.0） | 三个引擎的 `Get-CommonAncestorDir` 逐引擎 AST 提取后跑 8 个用例（同目录/兄弟/卷根/跨卷/同与不同 UNC/单文件/大小写），不执行引擎主体，3×8=24 项 | 改公共祖先、UNC 归一或新增引擎时 |
+| `Test-Engine-PathLogic.ps1`（V3.27.0） | 公共路径逻辑与装载契约：逐引擎用 AST 验"顶层把 `lib\Fbe.Common.ps1` 赋给变量并点源、且早于任何顶层公共函数调用"（解析赋值与点源语句本身，不靠文本匹配），再验三个引擎解析到同一份实现，最后对该实现跑 8 个用例（同目录/兄弟/卷根/跨卷/同与不同 UNC/单文件/大小写），不执行引擎主体，共 12 项（3+1+8） | 改公共祖先、UNC 归一、点源接入或新增引擎时 |
 | `Test-Docs-Consistency.ps1`（V3.18.2） | 文档与代码一致性契约：BOM 覆盖、§6 参数表双向、§5 状态表双向、测试清单三处对齐、版本号三处一致、事件名 kebab-case、测试脚本 `# TEST-COUNT` 与 README/CODE-MAP 的"N 项"一致（Test-Media-Contract 因断言在分支/循环里，只比文档与标记、不比静态行数），并校验 queue/ 的自检项数标记、源码清单与适用基线，27 项断言、不调 FFmpeg/libvips | 加参数、加状态、加测试、改版本号、改 Write-Log 事件名或改断言行数之后 |
 | `Test-Video-MinGain.ps1`（V3.16.1） | 视频侧收益门槛：关闭时变大仍发布并写 `output-larger-than-source`；门槛 3 时 `SKIPPED_NOT_SMALLER`、0 产物、0 清单、临时文件已清、`file-skipped-low-gain` 带 `gainPercent`/`minGainPercent`、summary `lowGainSkipCount=1`、退出码 0；真省 82% 的源照常发布；门槛关闭（`-MinGainPercent 0`）时预检不越权——只发 `preflight-larger-output-estimate`，不发 `preflight-low-gain-risk`、不因 `-SkipIfEstimatedGainBelowThreshold` 跳过。26 项断言，用真 FFmpeg，不建桩 | 改门槛判定或发布顺序 |
 | `Test-Video-Qp-Grace.ps1`（V3.28.0） | QP 迁移宽限：旧默认 24/26 的产物在 `-Profile movie -AmfQpI 22 -AmfQpP 24` 下复用（`SKIPPED_EXISTS`、mtime 不变、`existing-qp-migration-grace` 恰好 1 条）；改成 30/32 仍 `SKIPPED_STALE_EXISTING` + `SOURCE_OR_ENCODING_SETTINGS_CHANGED`；auto 回退 x265 时自报 SKIP（QP 不进 x265 指纹） | 改 `Test-ExistingOutput` 的参数指纹/宽限判定 |
@@ -296,7 +297,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 ## 10. 图片流水线代码地图
 
-完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不抽公共模块、不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家。
+完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家；"不抽公共模块"这条在抽公共库之后只对编码/清单逻辑成立，纯函数与队列小工具已统一到 `lib\Fbe.Common.ps1`。
 
 **实现状态（Phase 2 / Phase 3 / Phase 4 / 受限并发 / Phase 5 部分均已交付）**：`Compress-Image.ps1` 2183 行、45 个函数，覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发、与视频侧一致的防休眠都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 65 项断言并把 10.4 的触点、并发限流与 policy 参数透传变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 35 项）、`Test-Image-Format-Safety.ps1`（16 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（11 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（16 项）、`Test-Image-Benchmark.ps1`（14 项）均于 2026-12-01 交付，首轮全绿，合计 148 项。Phase 4 已交付：`Benchmark-Image-Profile.ps1`（矩阵跑真实流水线 + PSNR/SSIM + 峰值内存采样，输出 CSV/JSON/Markdown），首轮结果在 `docs/IMAGE-QUALITY-BENCHMARK.md`。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
 

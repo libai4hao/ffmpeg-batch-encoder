@@ -29,6 +29,13 @@ public static class Program
         stateDir ??= ResolveDefaultDir("queue", out stateNote, out stateFellBack);
         logDir ??= ResolveDefaultDir("logs", out logNote, out logFellBack);
         repoRoot ??= ResolveRepoRoot();
+        if (repoRoot is not null && !IsRepoRoot(repoRoot))
+        {
+            Console.Error.WriteLine($"仓库目录不完整：{repoRoot}");
+            Console.Error.WriteLine(@"  需要同时存在 Compress-Video.ps1 与 lib\Fbe.Common.ps1（三个引擎启动时点源公共库）。");
+            Console.Error.WriteLine("  只拷走单个 .ps1 的目录不能当仓库根，请把整个仓库目录一起拷贝。");
+            return 2;
+        }
 
         if (stateDir is null || logDir is null)
         {
@@ -50,7 +57,7 @@ public static class Program
 
         if (repoRoot is null)
         {
-            Console.Error.WriteLine("找不到引擎脚本目录（Compress-Video.ps1）。请用 --repo 指定 ffmpeg-batch-encoder 仓库根目录。");
+            Console.Error.WriteLine(@"找不到引擎脚本目录（需要 Compress-Video.ps1 与 lib\Fbe.Common.ps1）。请用 --repo 指定 ffmpeg-batch-encoder 仓库根目录。");
             return 2;
         }
 
@@ -604,15 +611,23 @@ public static class Program
         return error is null ? 0 : 1;
     }
 
+    /// <summary>
+    /// 仓库根必须同时有引擎与公共库：三个引擎启动时点源 lib\Fbe.Common.ps1，缺了它每个任务都会在
+    /// 引擎启动处抛裸异常。只看 Compress-Video.ps1 会把"只拷了三个 .ps1"的目录认成合法仓库。
+    /// </summary>
+    private static bool IsRepoRoot(string dir) =>
+        File.Exists(Path.Combine(dir, "Compress-Video.ps1")) &&
+        File.Exists(Path.Combine(dir, "lib", "Fbe.Common.ps1"));
+
     private static string? ResolveRepoRoot()
     {
         var env = Environment.GetEnvironmentVariable("FBE_REPO");
-        if (!string.IsNullOrWhiteSpace(env) && File.Exists(Path.Combine(env, "Compress-Video.ps1"))) return env;
+        if (!string.IsNullOrWhiteSpace(env) && IsRepoRoot(env)) return env;
 
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir is not null)
         {
-            if (File.Exists(Path.Combine(dir.FullName, "Compress-Video.ps1"))) return dir.FullName;
+            if (IsRepoRoot(dir.FullName)) return dir.FullName;
             dir = dir.Parent;
         }
 
@@ -623,11 +638,11 @@ public static class Program
         if (File.Exists(pointer))
         {
             var target = File.ReadAllLines(pointer).Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0);
-            if (!string.IsNullOrWhiteSpace(target) && File.Exists(Path.Combine(target, "Compress-Video.ps1"))) return target;
+            if (!string.IsNullOrWhiteSpace(target) && IsRepoRoot(target)) return target;
         }
 
         var cwd = Directory.GetCurrentDirectory();
-        if (File.Exists(Path.Combine(cwd, "Compress-Video.ps1"))) return cwd;
+        if (IsRepoRoot(cwd)) return cwd;
 
         return null;
     }

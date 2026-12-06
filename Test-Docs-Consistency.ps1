@@ -63,6 +63,11 @@ function Get-ParamNames([string]$Path) {
 # 1. 编码：README 声称所有 .ps1 都是 UTF-8 BOM
 # ----------------------------------------------
 $ps1Files = @(Get-ChildItem -LiteralPath $repo -Filter "*.ps1" -File)
+# lib\ 下的公共库也是运行时脚本（三个引擎都点源它），缺 BOM 在某些环境下会按 ANSI 解码中文注释。
+$libDir = Join-Path $repo "lib"
+if (Test-Path -LiteralPath $libDir -PathType Container) {
+    $ps1Files += @(Get-ChildItem -LiteralPath $libDir -Filter "*.ps1" -File)
+}
 $noBom = @()
 foreach ($file in $ps1Files) {
     $bytes = [System.IO.File]::ReadAllBytes($file.FullName)

@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.4（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.5（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -31,7 +31,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
-引擎仓库根目录自动向上查找，也可用 `--repo <目录>` 指定。
+引擎仓库根目录自动向上查找，也可用 `--repo <目录>` 指定；两种方式都要求该目录同时存在 `Compress-Video.ps1` 与 `lib\Fbe.Common.ps1`（三个引擎启动时点源公共库），只有引擎脚本的目录会被直接拒绝。
 
 | 选项 | 含义 | 默认 |
 |---|---|---|

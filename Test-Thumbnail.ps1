@@ -16,7 +16,9 @@ $ErrorActionPreference = 'Stop'
 
 $repo = $PSScriptRoot
 $target = Join-Path $repo 'Compress-Video.ps1'
+$common = Join-Path $repo 'lib\Fbe.Common.ps1'
 if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw "缺少被测脚本：$target" }
+if (-not (Test-Path -LiteralPath $common -PathType Leaf)) { throw "缺少公共库：$common" }
 foreach ($tool in @('ffmpeg', 'ffprobe')) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "PATH 里没有 $tool，无法跑封面用例" }
 }
@@ -67,7 +69,15 @@ foreach ($name in @(
         'Get-EvenEdge', 'Get-ThumbnailTargetSize', 'Get-CoverSeekSeconds', 'Test-CoverHdrSource',
         'Get-ThumbnailParamSignature', 'Get-PrimaryVideoStreams', 'Get-PrimaryVideoStream', 'Get-CoverStream',
         'Export-SourceCover', 'New-ThumbnailImage', 'Test-ThumbnailImage')) {
-    . ([scriptblock]::Create((Get-FunctionText $target $name)))
+    # 公共函数已抽进 lib\Fbe.Common.ps1：先在引擎里找，找不到再去公共库；两个都没有才报错，并把两个路径都写出来。
+    $fnText = $null
+    $lastError = $null
+    foreach ($candidate in @($target, $common)) {
+        try { $fnText = Get-FunctionText $candidate $name; break }
+        catch { $lastError = $_.Exception.Message }
+    }
+    if ($null -eq $fnText) { throw "找不到函数 $name（已查 $target 与 $common）；最后一次错误：$lastError" }
+    . ([scriptblock]::Create($fnText))
 }
 
 # ---------------------------------------------------------------- 1. 取流入口

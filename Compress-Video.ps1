@@ -165,6 +165,11 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+# 公共函数（路径 / 取值 / 格式化 / 队列小工具）只在 lib\Fbe.Common.ps1 定义一份，三个引擎点源同一份。
+$commonLib = Join-Path $PSScriptRoot "lib\Fbe.Common.ps1"
+if (-not (Test-Path -LiteralPath $commonLib -PathType Leaf)) { throw "缺少公共库：$commonLib" }
+. $commonLib
+
 # Native FFmpeg/FFprobe diagnostics are UTF-8; decode them as UTF-8 so Chinese paths and
 # encoder messages are not garbled in redirected stderr/log files on Chinese Windows.
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
@@ -258,14 +263,6 @@ if ($ThermalMaxC -gt 0 -and $ThermalResumeC -ge $ThermalMaxC) {
 }
 
 
-function Normalize-FullPath([string]$Path) {
-    $full = [IO.Path]::GetFullPath($Path)
-    $rootPath = [IO.Path]::GetPathRoot($full)
-    if ($full.Length -gt $rootPath.Length) { return $full.TrimEnd('\','/') }
-    return $rootPath
-}
-
-
 $script:VideoExtensions = @(".m2ts",".m2t",".mts",".mpegts",".webm",".mp4",".mkv",".mov",".avi",".wmv",".m4v",".ts",".flv",".mpg",".mpeg",".mpe",".m1v",".m2v",".3gp",".3g2",".vob",".ogv",".mxf",".asf",".f4v")
 
 function Test-VideoFileName([string]$Name) {
@@ -295,38 +292,6 @@ if (-not [string]::IsNullOrWhiteSpace($MirrorRoot) -and -not $hasInputList) {
 $script:ListMode = $hasInputList
 $script:ListFiles = $null
 
-function Get-CommonAncestorDir([string[]]$Paths) {
-    # 列表模式的镜像根：所有条目目录部分的公共前缀；跨卷或不同 UNC 共享（无公共根）返回 $null。
-    # 用 [IO.Path] 取卷根再比相对段：手工按分隔符切字符串会丢掉 UNC 前导 \\，
-    # 也会把 "D:\a.mkv","D:\b.mkv" 拼成 "D:\D:"；这里让 GetPathRoot 决定什么是"根"。
-    if ($null -eq $Paths -or $Paths.Count -eq 0) { return $null }
-    $dirs = @(foreach ($path in $Paths) {
-        $full = [IO.Path]::GetFullPath($path)
-        $dir = [IO.Path]::GetDirectoryName($full)
-        if ([string]::IsNullOrEmpty($dir)) { return $null }
-        $dir
-    })
-    if ($dirs.Count -eq 0) { return $null }
-    $root = [IO.Path]::GetPathRoot($dirs[0])
-    if ([string]::IsNullOrEmpty($root)) { return $null }
-    # UNC 的卷根必须是 \\server\share；不同共享的 GetPathRoot 各自成根，这里统一判为跨根。
-    if ($root.StartsWith('\\') -and @($root.TrimEnd('\','/') -split '[\\/]' | Where-Object { $_ -ne '' }).Count -lt 2) { return $null }
-    foreach ($dir in $dirs) {
-        if (-not [string]::Equals([IO.Path]::GetPathRoot($dir), $root, [StringComparison]::OrdinalIgnoreCase)) { return $null }
-    }
-    $seps = [char[]]@('\','/')
-    $common = @($dirs[0].Substring($root.Length).Split($seps, [StringSplitOptions]::RemoveEmptyEntries))
-    foreach ($dir in $dirs) {
-        $parts = @($dir.Substring($root.Length).Split($seps, [StringSplitOptions]::RemoveEmptyEntries))
-        $limit = [math]::Min($common.Count, $parts.Count)
-        $keep = 0
-        while ($keep -lt $limit -and $common[$keep].Equals($parts[$keep], [StringComparison]::OrdinalIgnoreCase)) { $keep++ }
-        if ($keep -eq 0) { $common = @(); break }
-        $common = @($common[0..($keep - 1)])
-    }
-    if ($common.Count -eq 0) { return $root.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar }
-    return [IO.Path]::Combine($root, ($common -join [IO.Path]::DirectorySeparatorChar))
-}
 
 if ($script:ListMode) {
     if (-not (Test-Path -LiteralPath $InputListPath -PathType Leaf)) { throw "输入列表文件不存在：$InputListPath" }
@@ -564,9 +529,6 @@ $script:QueueCancelRequested = $false
 $script:QueueEncoder = $null
 $script:QueueSourceBytes = $null
 
-function Test-QueueCancelled {
-    return ($script:QueueActive -and -not [string]::IsNullOrEmpty($CancelFilePath) -and (Test-Path -LiteralPath $CancelFilePath))
-}
 
 function Write-QueueProgress([string]$Stage, [double]$Percent, [hashtable]$Extra = $null) {
     if (-not ($script:QueueActive -and $script:QueueProgressOk -and -not [string]::IsNullOrEmpty($QueueProgressPath))) { return }
@@ -854,13 +816,6 @@ function Save-Report {
         }
         $script:SavedRowCount = $script:Rows.Count
     }
-}
-
-
-function Format-Clock([double]$Seconds) {
-    if ($Seconds -lt 0 -or [double]::IsNaN($Seconds) -or [double]::IsInfinity($Seconds)) { return "--:--:--" }
-    $time = [TimeSpan]::FromSeconds($Seconds)
-    return ("{0:D2}:{1:D2}:{2:D2}" -f [int][math]::Floor($time.TotalHours),$time.Minutes,$time.Seconds)
 }
 
 
@@ -1388,8 +1343,6 @@ function Get-InterlaceReading {
 }
 
 
-
-
 function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$LogPath, [int]$TimeoutSeconds = 0) {
     # PowerShell's native stderr redirection (2>>) resolves the target as a wildcard path,
     # so an output directory containing "[" or "]" fails with "wildcard path ... did not
@@ -1497,40 +1450,6 @@ function Resolve-DecodeDefect([string]$OutputPath, [string]$SourcePath, [int]$Ti
 }
 
 
-function Register-QueueTemp {
-    # 登记本次运行创建的临时产物（队列强杀后只删这里登记过的路径）。
-    # 不按 *.partial.* 通配清理：xxx.partial.mp4 在本引擎里是合法源文件，通配会误删用户文件。
-    param([string]$Path)
-    if ([string]::IsNullOrWhiteSpace($Path)) { return }
-    if (-not ($script:QueueActive -and $QueueResultPath -and $QueueJobId)) { return }
-    try {
-        $dir = Split-Path -Parent $QueueResultPath
-        if ([string]::IsNullOrWhiteSpace($dir)) { return }
-        $registry = Join-Path $dir ("{0}.temps.txt" -f $QueueJobId)
-        [IO.File]::AppendAllText($registry, $Path + "`n", [Text.UTF8Encoding]::new($false))
-    } catch {
-        # 登记失败只影响"强杀后能不能清理"，不能影响编码本身
-    }
-}
-
-
-function Resolve-StageTimeout {
-    # 把"配置值"翻译成"本次实际用的秒数"。
-    #   -1 = 自动：按媒体时长推导（长视频给长上限，短视频给最小兜底），0 = 明确不限时，>0 = 固定值。
-    # 固定短超时会误杀长视频的全解码验证，固定长超时又让短视频卡死后白等——所以默认走自动。
-    param(
-        [int]$Configured,
-        [double]$DurationSeconds,
-        [double]$Factor = 1.5,
-        [int]$Minimum = 120
-    )
-    if ($Configured -gt 0) { return $Configured }
-    if ($Configured -eq 0) { return 0 }
-    if ($DurationSeconds -le 0) { return $Minimum }
-    return [int][math]::Ceiling([math]::Max($Minimum, $DurationSeconds * $Factor))
-}
-
-
 function Get-Probe([string]$Path) {
     # The timeout is what keeps a stuck source (bad disk, sleeping USB drive, dropped network
     # share) from hanging the whole batch during the very first step of the pipeline. On timeout
@@ -1550,14 +1469,6 @@ function Get-Probe([string]$Path) {
         throw "ffprobe 无法读取文件：$Path"
     }
     return ($result.Output | ConvertFrom-Json)
-}
-
-
-function Get-ObjectField($Object, [string]$Name, $Default = $null) {
-    if ($null -eq $Object) { return $Default }
-    $property = $Object.PSObject.Properties[$Name]
-    if ($null -ne $property) { return $property.Value }
-    return $Default
 }
 
 
@@ -1637,14 +1548,6 @@ function Get-HdrSideData([string]$Path) {
     $frames = @(Get-ObjectField $parsed "frames" @())
     if ($frames.Count -eq 0) { return $null }
     return Get-HdrSideDataSummary (Get-ObjectField $frames[0] "side_data_list" @())
-}
-
-
-function Get-StringSha256([string]$Text) {
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)))).Replace("-","")
-    } finally { $sha.Dispose() }
 }
 
 

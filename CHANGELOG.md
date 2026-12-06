@@ -1,5 +1,15 @@
 # Changelog
 
+## V3.29.5 — 抽公共库（2026-12-06）
+
+**批次 C：抽公共库。** 八个函数从三个引擎各自的副本收敛到 `lib\Fbe.Common.ps1` 一份，引擎启动时点源它。
+
+- 迁移的函数：`Normalize-FullPath`、`Get-CommonAncestorDir`、`Get-ObjectField`、`Format-Clock`、`Get-StringSha256`、`Resolve-StageTimeout`、`Test-QueueCancelled`、`Register-QueueTemp`；视频引擎少 8 个本地函数（78→70），音频少 4 个（26→22），图片少 6 个（51→45）。
+- 用点源而不是 `Import-Module`：`Test-QueueCancelled` / `Register-QueueTemp` 要读引擎自己的 `$script:QueueActive`、`$QueueResultPath`、`$QueueJobId`、`$CancelFilePath`，模块会把函数关进自己的会话状态，点源才会顺着调用方作用域解析。
+- 等价性：8 个函数与原实现逐字一致，只有 3 处有意差异——`Register-QueueTemp` 的注释合并了 mp4/flac 两种说法；音频 `Resolve-StageTimeout` 改用多行排版；音频 `Test-QueueCancelled` 的真值判断统一成 `-not [string]::IsNullOrEmpty(...)`（实测对 `$null`、空串、纯空格、数组都等价）。
+- 迁移提示：`lib\Fbe.Common.ps1` 必须与引擎同目录，只拷单个 `.ps1` 会在启动时抛"缺少公共库"；队列前端现在按"引擎 + 公共库同时存在"判定仓库根（`--repo` 与自动查找都一样），只有引擎脚本的目录会被直接拒绝。
+- 守卫：`Test-Engine-PathLogic` 从"3 引擎 × 8 用例 = 24 项"改成"3 装载契约 + 1 同一实现 + 8 用例 = 12 项"。装载契约解析赋值语句与点源语句本身——必须以 `$PSScriptRoot` 为基、点源在顶层且在赋值之后、早于任何顶层公共函数调用；旧的文本匹配判据会被引擎自己的注释骗过（实测路径写错、点源写进永不调用的函数、点源包在 `if` 里都能通过），新判据对变量改名与 `Join-Path` 的等价写法不误伤。pwsh 7 与 Windows PowerShell 5.1 均通过。
+
 ## V3.29.4 — 动漫参数定稿（2026-12-06）
 
 FR-4 第二段收尾：`EP06` 高码率样本两轮扫描完成，结论与低码率样本一致——**沿用 movie 的 profile 与 QP 22/24，摘掉 `temporary`**。
