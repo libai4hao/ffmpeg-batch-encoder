@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Fbe.Queue.Core;
 using Terminal.Gui.Drivers;
 using Terminal.Gui.Input;
@@ -71,6 +72,7 @@ public static class SelfTest
             CoreDispatchWiringCheck(state, repoRoot, logs);
             CoreGateChecks(state, repoRoot, logs);
             CoreCancelFallbackChecks(state, repoRoot, logs, work, videoDir);
+            CoreProgressPersistChecks(state, repoRoot, logs, work, videoDir);
             CoreChunkChecks(state, repoRoot, logs, work, videoDir);
             CoreMirrorRootChecks(state, repoRoot, logs, work);
             CoreVolumeAndSkipChecks(state, repoRoot, logs, work);
@@ -153,10 +155,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 129;
+    public const int CoreCheckCount = 135;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 151;
+    public const int EngineCheckCount = 157;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1199,7 +1201,7 @@ public static class SelfTest
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var task = runner.RunAsync(batch, group, _ => { }, CancellationToken.None);
-            var registered = SpinWait.SpinUntil(() => runner.HasRunning(group.Id), TimeSpan.FromSeconds(10));
+            var registered = WaitUntil(() => runner.HasRunning(group.Id), TimeSpan.FromSeconds(10));
             runner.RequestCancel(group);
             var finished = task.Wait(TimeSpan.FromSeconds(30));
             sw.Stop();
@@ -1256,6 +1258,142 @@ public static class SelfTest
             partialGone && File.Exists(realOutput) && File.Exists(userPartial),
             $"登记 partial 已删={partialGone} 产物保留={File.Exists(realOutput)} 用户 partial 保留={File.Exists(userPartial)}");
     }
+
+    // ---------------- 逐文件进度落盘 ----------------
+
+    /// <summary>
+    /// 组内某个文件已经 file-done、引擎进程还在跑的时候，这个结局必须已经写进快照。
+    /// 否则中途崩溃或掉电会把已完成的文件记成中断，重跑时每个都要重新哈希一遍源文件。
+    /// 假引擎写完一条 file-done 就继续睡，断言因此发生在"进程仍在跑"的窗口里。
+    /// </summary>
+    private static void CoreProgressPersistChecks(string state, string repoRoot, string logs, string work, string videoDir)
+    {
+        var fakeEngine = Path.Combine(work, "fake-engine-filedone.ps1");
+        // 不带 param 块：必须容忍 EngineRunner 传的一长串命名参数（-Profile / -QueueJobId …）
+        File.WriteAllText(fakeEngine,
+            "# 假引擎：写一条 file-done 后继续睡，模拟组内文件已完成、进程仍在跑" + Environment.NewLine +
+            "$progress = $null" + Environment.NewLine +
+            "for ($i = 0; $i -lt $args.Count - 1; $i++) { if ($args[$i] -eq '-QueueProgressPath') { $progress = $args[$i + 1] } }" + Environment.NewLine +
+            "$line = '{\"stage\":\"file-done\",\"status\":\"SUCCESS\",\"index\":1,\"total\":1,\"percent\":100}'" + Environment.NewLine +
+            "[IO.File]::AppendAllText($progress, $line + \"`n\", [Text.UTF8Encoding]::new($false))" + Environment.NewLine +
+            "Start-Sleep -Seconds 30" + Environment.NewLine +
+            "exit 0" + Environment.NewLine);
+
+        var progStore = new QueueStore(Path.Combine(state, "progress-persist"));
+        using var service = QueueTui.CreateService(progStore, repoRoot, logs);
+        service.Runner.ScriptResolver = _ => fakeEngine;
+        service.ProgressSaveThrottleSeconds = 0;
+
+        service.Add(new[] { Path.Combine(videoDir, "v1.mp4") }, new BatchSettings
+        {
+            OutputMode = "source",
+            VideoProfile = "live",
+            VideoMinGainPercent = 0
+        });
+        service.Start();
+
+        var persisted = WaitUntil(
+            () => IsTerminalStateText(SnapshotSegmentState(progStore.SnapshotPath)) && service.RunningSegment is not null,
+            TimeSpan.FromSeconds(12));
+        var onDisk = SnapshotSegmentState(progStore.SnapshotPath);
+        var groupStillRunning = service.RunningSegment is not null;
+
+        Add("进度落盘", "file-done 在引擎仍在运行时写进快照", persisted && groupStillRunning,
+            $"快照终态={onDisk ?? "(无)"} 引擎仍在跑={groupStillRunning}");
+
+        Add("进度落盘", "落盘的终态就是 file-done 给的结局（不是别的状态）",
+            onDisk == nameof(SegmentState.Completed),
+            $"磁盘={onDisk ?? "(无)"} 期望={nameof(SegmentState.Completed)}");
+
+        service.KillCurrent();
+        WaitForIdle(service, TimeSpan.FromSeconds(30));
+
+        // 节流窗口内不能写：进度回调是每轮轮询都触发的，不节流的话几百张小图会每张序列化一次整份快照。
+        var throttleStore = new QueueStore(Path.Combine(state, "progress-throttle"));
+        using var throttled = QueueTui.CreateService(throttleStore, repoRoot, logs);
+        throttled.Runner.ScriptResolver = _ => fakeEngine;
+        throttled.ProgressSaveThrottleSeconds = 30;
+        throttled.Add(new[] { Path.Combine(videoDir, "v1.mp4") }, new BatchSettings
+        {
+            OutputMode = "source",
+            VideoProfile = "live",
+            VideoMinGainPercent = 0
+        });
+        throttled.Start();
+
+        var fileDoneSeen = WaitUntil(() => throttled.RunningSegment?.State.IsTerminal() == true, TimeSpan.FromSeconds(12));
+        var throttledOnDisk = SnapshotSegmentState(throttleStore.SnapshotPath);
+        var throttledStillRunning = throttled.RunningSegment is not null;
+
+        Add("进度落盘", "节流窗口内 file-done 只改内存、不落盘（磁盘仍是 Running）",
+            fileDoneSeen && throttledStillRunning && throttledOnDisk == nameof(SegmentState.Running),
+            $"内存终态={fileDoneSeen} 引擎仍在跑={throttledStillRunning} 磁盘={throttledOnDisk ?? "(无)"}");
+
+        throttled.KillCurrent();
+        WaitForIdle(throttled, TimeSpan.FromSeconds(30));
+
+        // 进度回调里的落盘一旦外泄，EngineRunner.ReadProgress 会返回旧 offset 并无限重放同一段，
+        // 进度解析就永久停在那里、后面的 file-done 再也读不到——所以这里直接灌异常确认两层都不外泄。
+        Exception? captured = null;
+        var leaked = false;
+        try
+        {
+            QueueService.RunProgressSave(
+                () => throw new InvalidOperationException("进度落盘炸了"),
+                ex => captured = ex);
+        }
+        catch { leaked = true; }
+        Add("进度落盘", "进度回调里的落盘异常不外泄（外泄会让进度解析永久卡住）",
+            !leaked && captured is InvalidOperationException,
+            $"外泄={leaked} 捕获={captured?.GetType().Name ?? "(null)"}");
+
+        var leakedFromHandler = false;
+        try
+        {
+            QueueService.RunProgressSave(
+                () => throw new IOException("快照写不进去"),
+                _ => throw new InvalidOperationException("记事件也炸了"));
+        }
+        catch { leakedFromHandler = true; }
+        Add("进度落盘", "记录失败（onFailure 自己再抛）同样不外泄", !leakedFromHandler,
+            $"外泄={leakedFromHandler}");
+
+        using (var defaults = QueueTui.CreateService(new QueueStore(Path.Combine(state, "progress-defaults")), repoRoot, logs))
+        {
+            Add("进度落盘", "默认节流间隔是 10 秒",
+                defaults.ProgressSaveThrottleSeconds == 10,
+                $"实际={defaults.ProgressSaveThrottleSeconds}");
+        }
+    }
+
+    /// <summary>读快照里第一个段的状态文本；快照不存在、还在写或没有当前批次时返回 null。</summary>
+    private static string? SnapshotSegmentState(string snapshotPath)
+    {
+        try
+        {
+            if (!File.Exists(snapshotPath)) return null;
+            using var doc = JsonDocument.Parse(File.ReadAllText(snapshotPath, Encoding.UTF8));
+            if (!doc.RootElement.TryGetProperty("CurrentBatch", out var batch) || batch.ValueKind != JsonValueKind.Object) return null;
+            if (!batch.TryGetProperty("Segments", out var segments) || segments.ValueKind != JsonValueKind.Array) return null;
+            foreach (var segment in segments.EnumerateArray())
+            {
+                if (segment.TryGetProperty("State", out var state) && state.ValueKind == JsonValueKind.String)
+                {
+                    return state.GetString();
+                }
+            }
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>快照里的状态文本是不是终态（Pending/Running 之外的都算）。</summary>
+    private static bool IsTerminalStateText(string? state) =>
+        state is nameof(SegmentState.Completed) or nameof(SegmentState.Skipped) or nameof(SegmentState.Failed)
+            or nameof(SegmentState.Cancelled) or nameof(SegmentState.Interrupted);
 
     // ---------------- 镜像根与图片批（V3.25.1） ----------------
 
@@ -2269,6 +2407,18 @@ public static class SelfTest
             if (batch is null || !batch.HasActiveSegments()) return;
             Thread.Sleep(300);
         }
+    }
+
+    /// <summary>50ms 一跳地等条件成立；SpinWait.SpinUntil 在等进程启动这类长等待上会空转烧 CPU。</summary>
+    private static bool WaitUntil(Func<bool> predicate, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            if (predicate()) return true;
+            Thread.Sleep(50);
+        }
+        return predicate();
     }
 
     // ---------------- 工具 ----------------

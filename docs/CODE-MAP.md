@@ -237,6 +237,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `Test-Audio-Subtitles-Rotation.ps1` | 多音轨直通 / ALAC / AAC 回退、字幕转换、旋转 90° 尺寸 | 改音频/字幕/几何 |
 | `Test-Filename-Punctuation.ps1` | 中文、空格、`[]`、全角标点路径与输出结构（11 个文件） | 改路径处理 |
 | `Test-Stall-Watchdog.ps1` | 构建永久挂起的 ffmpeg 桩，验证阈值校验、约 3 秒杀进程、`FAILED`/事件、进程清理 | 改 `Invoke-FfmpegWithProgress` |
+| `Test-Stderr-Streaming.ps1` | 构建写完一行 stderr 就挂起的 ffmpeg 桩，从外部强杀整棵 pwsh 进程树后断言 ffmpeg 日志仍含那行 stderr | 改 `Invoke-FfmpegWithProgress` 的 stderr 落盘 |
 | `Test-Verify-Timeout.ps1`（V3.9） | 构建"只把 `-f null` 挂起、其余转发真实 FFmpeg"的桩，验证约 5 秒超时、`FAILED`、`decode-verify-timeout`、输出未发布、无残留 | 改 `Invoke-LoggedNative` / 校验段 |
 | `Test-Benchmark-Profile.ps1` | 基准脚本的旋转/SAR 几何、限高、样片长度、帧数统计、4:2:2 安全拒绝 | 改 `Benchmark-Profile.ps1` |
 | `Test-Probe-Timeout.ps1`（V3.10） | 编译一个永不返回的 `ffprobe` 桩，验证 `-ProbeTimeoutSeconds 3` 时每文件 `FAILED` + `probe-timeout`、无输出、无残留进程 | 改 `Get-Probe` / `Invoke-LoggedNative` |
@@ -263,7 +264,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 
 | `Test-Log-Directory.ps1`（V3.25.15） | 日志落点：三个引擎不传参数时落 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\<video|image|audio>\<runId>`、输出目录不再有 `_logs`、显式 `-LogDirectory` 原样生效、日志目录建不出来时降级 `%TEMP%` 并给出提示，20 项断言 | 改日志落点、`-LogDirectory` 或降级分支 |
 | `Test-Fault-Injection.ps1`（V3.25.15） | 故障注入：输出目录 ACL 拒写（逐文件 FAILED、退出码 1、无产物无 partial、秒级返回）、UNC 断链（快速失败、报错带路径）、目标文件被独占锁定（旧文件 SHA-256 不变、无 `.fbe-bak-*`、无 `.partial`）；ENOSPC 与跨卷回滚全链路显式标注未覆盖，15 项判定 + 2 项 SKIP | 改发布事务、错误路径或日志降级 |
-四条测试自己会造 FFmpeg 桩（`Test-Stall-Watchdog`、`Test-Verify-Timeout`、`Test-Probe-Timeout`、`Test-Benchmark-Stall`），需要 dotnet SDK；缺 SDK 时自动跳过并告警。
+五条测试自己会造 FFmpeg 桩（`Test-Stall-Watchdog`、`Test-Stderr-Streaming`、`Test-Verify-Timeout`、`Test-Probe-Timeout`、`Test-Benchmark-Stall`），需要 dotnet SDK；缺 SDK 时自动跳过并告警。
 
 ## 8. 改代码的触点清单
 
@@ -471,11 +472,11 @@ Phase 2 追加的续跑与记账项：
 它是**前端**，只通过三个引擎的队列参数（`-QueueJobId` / `-QueueProgressPath` / `-QueueResultPath` /
 `-CancelFilePath`，V3.25.0 起加 `-InputListPath` / `-MirrorRoot`）驱动引擎，不改引擎的编码行为。
 
-<!-- queue-selftest: core=129 engines=151 -->
+<!-- queue-selftest: core=135 engines=157 -->
 
 | 文件 | 职责 | 改动时的连带面 |
 |---|---|---|
-| `Fbe.Queue.Core/QueueService.cs` | 入队判定（单类型锁 / 混合锁定，V3.26.0）、单 Worker 调度（`StartWorker()` 起线程、`IsWorkerRunning` 可查；`Start()` 放行 + 派发前验目标目录可写 `CanWriteDirectory`，前端必须起线程）、追加/取消/重试/清理、崩溃对账、保留策略入口 `ApplyRetentionLocked`、模式筛选、换模式清空输出方式、未选输出方式时拒绝入队；`OrderPending` 按 `OrderPolicy` 决定队首（video-first / as-added）、`PickGroup` 只取队首同类型同卷的段（图片一图一段、派发时同卷合并）、`DescribeAcceptedKinds` 生成接受提示 | 任何状态机改动都要跑 `fbe-queue selftest`（核心 128 项） |
+| `Fbe.Queue.Core/QueueService.cs` | 入队判定（单类型锁 / 混合锁定，V3.26.0）、单 Worker 调度（`StartWorker()` 起线程、`IsWorkerRunning` 可查；`Start()` 放行 + 派发前验目标目录可写 `CanWriteDirectory`，前端必须起线程）、追加/取消/重试/清理、崩溃对账、保留策略入口 `ApplyRetentionLocked`、模式筛选、换模式清空输出方式、未选输出方式时拒绝入队；`OrderPending` 按 `OrderPolicy` 决定队首（video-first / as-added）、`PickGroup` 只取队首同类型同卷的段（图片一图一段、派发时同卷合并）、`DescribeAcceptedKinds` 生成接受提示 | 任何状态机改动都要跑 `fbe-queue selftest`（核心 135 项） |
 | `Fbe.Queue.Core/Modes.cs` | 模式（预设）：`video` / `video-movie` / `video-mmd` / `image` / `audio` / `mixed` → 引擎 + profile + 收益门槛 + 编码器策略 + AMF QP（V3.28.0 起从 `queue/modes.json` 读，`Modes.BuiltIn` 是同一份默认值的兜底）；`Apply` 只写自己那类字段（视频那几项走 `ApplyVideo`，混合模式复用同一段）；`SourceLabel` / `LoadError` 报告数据文件来源与拒收原因；`Aliases` 供命令行短名（movie / 电影 / photo / archive），`MenuLine` 供 TUI 选择列表 | 增删模式优先改 `queue/modes.json`，并同步 `Modes.BuiltIn`、`Program.Usage` 的模式表、`queue/README.md` 与 `docs/QUICKSTART.md`；`encoder` 只接受 auto / x265；profile 取值必须仍在引擎 `ValidateSet` 里 |
 | `Fbe.Queue.Core/QueueStore.cs` | `queue-v1.json` 原子快照（Replace + `.bak`）、`queue-events.jsonl` 追加与 8 MiB 轮转、`jobs/` 目录 | 改快照结构要兼容旧文件；改后缀要同步 `Retention.JobFileSuffixes` |
 | `Fbe.Queue.Core/Retention.cs` | 保留策略纯函数：`HistoryLimit = 30` 裁剪、jobs 文件删除计划 | 只认四种队列后缀，别扩成"删目录里的东西" |

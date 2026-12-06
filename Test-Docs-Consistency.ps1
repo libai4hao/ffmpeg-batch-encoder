@@ -244,18 +244,25 @@ if (-not $queueFilesPresent) {
         }
     }
 
-    # 正文数字：queue/README 的两处写法都必须落在声明值上
+    # 正文数字：两份文档里的每种写法都必须落在声明值上（数字写死不报错，写错了才报）。
+    # CODE-MAP 以前只查标记、不查正文，"核心 N 项"写错了也不会红。
     if ($coreDeclared -ge 0) {
+        # \s 会跨行匹配（"核心" 在行尾、数字在下一行），这里只认同一行内的空白
         $prosePatterns = @(
-            '核心逻辑\s*(\d+)\s*项',
-            '（(\d+)\s*项核心）',
-            '共\s*(\d+)\s*项'
+            '核心逻辑[ \t]*(\d+)[ \t]*项',
+            '核心[ \t]*(\d+)[ \t]*项',
+            '（(\d+)[ \t]*项核心）',
+            '共[ \t]*(\d+)[ \t]*项'
         )
-        foreach ($pattern in $prosePatterns) {
-            foreach ($m in [regex]::Matches($queueReadme, $pattern)) {
-                $value = [int]$m.Groups[1].Value
-                if ($value -ne $coreDeclared -and $value -ne $engineDeclared) {
-                    $issues += "queue/README 正文写 $value 项（模式 $pattern），与声明 $coreDeclared/$engineDeclared 都不符"
+        # CODE-MAP 里别的脚本也写"共 N 项"，只有提到 selftest 的行才是在说队列自检。
+        $mapSelftestLines = (@($map -split "`r?`n" | Where-Object { $_ -match 'selftest' }) -join "`n")
+        foreach ($docPair in @(@{ Label = "queue/README"; Body = $queueReadme }, @{ Label = "CODE-MAP"; Body = $mapSelftestLines })) {
+            foreach ($pattern in $prosePatterns) {
+                foreach ($m in [regex]::Matches($docPair["Body"], $pattern)) {
+                    $value = [int]$m.Groups[1].Value
+                    if ($value -ne $coreDeclared -and $value -ne $engineDeclared) {
+                        $issues += "$($docPair["Label"]) 正文写 $value 项（模式 $pattern），与声明 $coreDeclared/$engineDeclared 都不符"
+                    }
                 }
             }
         }

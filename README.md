@@ -15,6 +15,7 @@
 - `Test-Filename-Punctuation.ps1`：回归检查中文标点/全角扩展名分隔符、MTS/MPEG/3GP 等扩展名，以及带空格/中文/标点（含 `[ ]`）的目录和嵌套目录能被扫描、正常输出、覆盖发布且不产生 `..mp4`
 - `Test-Benchmark-Profile.ps1`：回归检查 Benchmark 的旋转显示尺寸、MaxHeight、短样片剩余时长、实际帧数/FPS、非 4:2:0 输入保护性拒绝
 - `Test-Stall-Watchdog.ps1`：构建编码期只输出一条进度后挂起的 ffmpeg 桩，回归检查主脚本看门狗的超时终止、`FAILED` 记录、`ffmpeg-stalled` 事件与进程清理
+- `Test-Stderr-Streaming.ps1`：构建写完一行 stderr 就挂起的 ffmpeg 桩，从外部强杀整棵 pwsh 进程树后回归检查 ffmpeg 日志里已经有那行 stderr（stderr 流式落盘，强杀或掉电不丢当前文件的诊断）
 - `Test-Verify-Timeout.ps1`：构建"只挂起全解码、其余转发真实 FFmpeg"的桩，回归检查解码验证超时终止、`FAILED` 记录、超时事件、输出未发布与进程清理
 - `Test-Probe-Timeout.ps1`：构建永不返回的 ffprobe 桩，回归检查探测超时终止、每个文件 `FAILED`/`probe-timeout`、批次继续处理其余文件、无输出残留
 - `Test-Benchmark-Stall.ps1`：构建只输出一行进度后挂起的 ffmpeg 桩，回归检查 Benchmark 的阈值校验、超时终止、`benchmark-stalled` 事件、半成品与进程清理
@@ -207,6 +208,9 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 
 # 挂起看门狗（需要 dotnet SDK 编译挂起桩；仅有运行时时自动跳过）：
 .\Test-Stall-Watchdog.ps1
+
+# stderr 流式落盘（需要 dotnet SDK；强杀 pwsh 进程树后 ffmpeg 日志仍须保留已产生的 stderr）：
+.\Test-Stderr-Streaming.ps1
 
 # 解码验证超时（V3.9，需要 dotnet SDK；桩只挂起 -f null 全解码，其余转给真实 FFmpeg）：
 .\Test-Verify-Timeout.ps1

@@ -79,7 +79,15 @@ public sealed class QueueStore
             snapshot.SavedUtc = DateTime.UtcNow;
             var tmp = SnapshotPath + ".tmp";
             var json = JsonSerializer.Serialize(snapshot, JsonOptions);
-            File.WriteAllText(tmp, json, new UTF8Encoding(false));
+            // 先把内容刷到磁盘再改名：File.Replace 只保证换名原子，掉电后 queue-v1.json 可能是
+            // 空文件或半截内容，Load 会隔离它并退到上一份 .bak，最近的进度就丢了。
+            using (var stream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+            {
+                writer.Write(json);
+                writer.Flush();
+                stream.Flush(flushToDisk: true);
+            }
 
             if (File.Exists(SnapshotPath))
             {

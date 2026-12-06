@@ -1,6 +1,6 @@
 # Changelog
 
-## V3.29.5 — 抽公共库（2026-12-06）
+## V3.29.5 — 抽公共库 / 落盘与可诊断性（2026-12-06）
 
 **批次 C：抽公共库。** 八个函数从三个引擎各自的副本收敛到 `lib\Fbe.Common.ps1` 一份，引擎启动时点源它。
 
@@ -9,6 +9,15 @@
 - 等价性：8 个函数与原实现逐字一致，只有 3 处有意差异——`Register-QueueTemp` 的注释合并了 mp4/flac 两种说法；音频 `Resolve-StageTimeout` 改用多行排版；音频 `Test-QueueCancelled` 的真值判断统一成 `-not [string]::IsNullOrEmpty(...)`（实测对 `$null`、空串、纯空格、数组都等价）。
 - 迁移提示：`lib\Fbe.Common.ps1` 必须与引擎同目录，只拷单个 `.ps1` 会在启动时抛"缺少公共库"；队列前端现在按"引擎 + 公共库同时存在"判定仓库根（`--repo` 与自动查找都一样），只有引擎脚本的目录会被直接拒绝。
 - 守卫：`Test-Engine-PathLogic` 从"3 引擎 × 8 用例 = 24 项"改成"3 装载契约 + 1 同一实现 + 8 用例 = 12 项"。装载契约解析赋值语句与点源语句本身——必须以 `$PSScriptRoot` 为基、点源在顶层且在赋值之后、早于任何顶层公共函数调用；旧的文本匹配判据会被引擎自己的注释骗过（实测路径写错、点源写进永不调用的函数、点源包在 `if` 里都能通过），新判据对变量改名与 `Join-Path` 的等价写法不误伤。pwsh 7 与 Windows PowerShell 5.1 均通过。
+
+**批次 A：落盘与可诊断性。** 三处"出事了才想起要留证据"的地方补上证据。
+
+- 逐文件进度落盘：组里有段进了终态（file-done）就把快照写下去，不等 worker-finish，中途崩溃或掉电不会把已完成的文件记成中断。节流默认 10 秒（`ProgressSaveThrottleSeconds`，0 = 每次终态变化都写），几百张小图的批次不必每张都序列化整份快照。
+- 落盘异常不外泄：进度回调从空 lambda 变成真落盘以后，异常一旦抛出去，`EngineRunner.ReadProgress` 会返回旧 offset 并无限重放同一段，进度解析永久停在那儿、后面的 file-done 再也读不到。`RunProgressSave` 把落盘与"记一条 `progress-save-failed` 事件"两层都包在 try 里，两层都不外泄。
+- 快照先落盘再换名：`QueueStore.Save` 以前只靠 `File.Replace` 的原子换名，掉电后 `queue-v1.json` 可能是空文件或半截内容，`Load` 会隔离它并退到上一份 `.bak`，最近的进度就丢了；现在先 `Flush(flushToDisk: true)` 再替换。
+- ffmpeg stderr 流式落盘：`ReadToEndAsync` 把整份日志留在内存、进程退出才写，强杀（F8 连按两次）或掉电会扔掉正在编码那个文件唯一的诊断。改成 `BaseStream.CopyToAsync` 直接写文件（`bufferSize: 1` 关掉 FileStream 自己的缓冲，每一块都已经在 OS 文件里）。日志文件在 `$process.Start()` 之前开，开不起来（目录不可写、磁盘满）就降级丢进 `Stream.Null` 并记 `ffmpeg-stderr-log-unavailable`——stderr 必须有人读，管道写满会把 ffmpeg 卡死。finally 里先等任务再 dispose，顺序反了会把还在路上的那一段连同日志一起丢掉。新增 `Test-Stderr-Streaming.ps1`：桩 ffmpeg 写一行 stderr 标记后永久挂起，从外部强杀整个 pwsh 进程树，断言日志里已经有那行标记。
+- 自检：批次 A2 的 2 项（file-done 落盘、落盘的就是 file-done 的结局）加本批 4 项（落盘异常不外泄、`onFailure` 自己再抛也不外泄、默认节流 10 秒、节流窗口内只改内存不落盘），`CoreCheckCount` 129→135、`EngineCheckCount` 151→157——新增检查时容易只改 `CoreCheckCount`，`--engines` 那次就会红；`queue/README` 与 `docs/CODE-MAP` 的标记与正文数字同步，两处 `SpinWait.SpinUntil` 换成 50ms 轮询。
+- 文档契约：`Test-Docs-Consistency` 的正文数字从只查 `queue/README` 扩到 `CODE-MAP`（只认提到 selftest 的行，别的脚本的"共 N 项"不算；`\s` 改成 `[ \t]`，否则"核心"在行尾、数字在下一行会跨行误报）。
 
 ## V3.29.4 — 动漫参数定稿（2026-12-06）
 

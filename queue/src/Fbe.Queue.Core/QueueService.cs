@@ -18,6 +18,8 @@ public sealed class QueueService : IDisposable
 
     private Task? _worker;
     private bool _paused;
+    private DateTime _lastProgressSaveUtc = DateTime.MinValue;
+    private int _progressTerminalSeen;
 
     /// <summary>
     /// 当前批次是否被 F5（Start）放行过。加文件只排队不放行：
@@ -96,6 +98,13 @@ public sealed class QueueService : IDisposable
     }
 
     public EngineRunner Runner => _runner;
+
+    /// <summary>
+    /// 逐文件进度落盘的最小间隔（秒）。file-done 让段进了终态，但引擎进程还在跑，
+    /// 这时把快照写下去，中途崩溃或掉电才不会把已完成的文件记成中断。
+    /// 节流是为了几百张小图的批次不必每张都序列化一次整个快照；0 = 每次终态变化都写。
+    /// </summary>
+    public int ProgressSaveThrottleSeconds { get; set; } = 10;
 
     // ---------------- 只读视图（UI 读取；结构性变更都在锁内） ----------------
 
@@ -1118,6 +1127,8 @@ public sealed class QueueService : IDisposable
                         batch = current;
                         RecomputeLocked();
                         SaveSnapshotSafe("worker-start");
+                        _progressTerminalSeen = 0;
+                        _lastProgressSaveUtc = DateTime.UtcNow;
                     }
                 }
             }
@@ -1139,7 +1150,7 @@ public sealed class QueueService : IDisposable
             EngineOutcome outcome;
             try
             {
-                outcome = await _runner.RunAsync(batch, group, _ => { }, _cts.Token).ConfigureAwait(false);
+                outcome = await _runner.RunAsync(batch, group, _ => OnGroupProgress(group), _cts.Token).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -1402,6 +1413,25 @@ public sealed class QueueService : IDisposable
         return false;
     }
 
+    /// <summary>
+    /// 进度回调里的落盘必须永不外泄：EngineRunner.ReadProgress 把 onProgress 放在 try 里，
+    /// 回调一旦抛出它就返回旧 offset，同一段 progress 会被无限重放、进度解析永久停在那儿，
+    /// 后续的 file-done 再也读不到。改动前这个回调是空 lambda，不可能抛；现在它会落盘，
+    /// 所以任何异常（序列化、事件处理器、已释放的 store）都要在这里吞掉并留一条事件。
+    /// 抽成 internal static 便于自检直接灌异常验证。
+    /// </summary>
+    internal static void RunProgressSave(Action save, Action<Exception> onFailure)
+    {
+        try
+        {
+            save();
+        }
+        catch (Exception ex)
+        {
+            try { onFailure(ex); } catch { /* 记录失败同样不能影响编码 */ }
+        }
+    }
+
     private void SaveSnapshotSafe(string context)
     {
         TrySaveWithRetry(() => _store.Save(_snapshot), ex =>
@@ -1409,6 +1439,34 @@ public sealed class QueueService : IDisposable
             try { _store.AppendEvent("snapshot-save-failed", new { context, error = ex.Message }); } catch { /* 事件写失败不影响主流程 */ }
             Raise($"队列状态保存失败（{context}）：{ex.Message}；将继续尝试，下次状态变化时重试。");
         });
+    }
+
+    /// <summary>
+    /// 引擎逐文件进度的落盘入口：组里有段进了终态（file-done）就把快照写下去，不等 worker-finish。
+    /// 进度本身由 EngineRunner 在锁外应用到段上——只改显示字段、不改结构，所以不持锁也不会崩；
+    /// 这里只负责把结果持久化，让中途崩溃或掉电后已完成的文件不被记成中断。
+    /// </summary>
+    private void OnGroupProgress(RunGroup group)
+    {
+        var terminal = 0;
+        foreach (var segment in group.Segments)
+        {
+            if (segment.State.IsTerminal()) terminal++;
+        }
+        if (terminal <= _progressTerminalSeen) return;
+
+        var now = DateTime.UtcNow;
+        if ((now - _lastProgressSaveUtc).TotalSeconds < ProgressSaveThrottleSeconds) return;
+
+        _progressTerminalSeen = terminal;
+        _lastProgressSaveUtc = now;
+        RunProgressSave(
+            () => { lock (_gate) { SaveSnapshotSafe("file-done"); } },
+            ex =>
+            {
+                try { _store.AppendEvent("progress-save-failed", new { error = ex.Message }); }
+                catch { /* 事件写失败同样不能让进度解析停住 */ }
+            });
     }
 
     private void RecomputeLocked()

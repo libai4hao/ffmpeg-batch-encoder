@@ -872,14 +872,32 @@ function Invoke-FfmpegWithProgress {
     $lastLog = [Diagnostics.Stopwatch]::StartNew()
     $lastState = @{}
     $exitCode = -1
-    $stderr = ""
+    $stderrStream = $null
+    $stderrTask = $null
     try {
+        # 日志文件要在启动 ffmpeg 之前开好：放在 Start() 之后的话，日志目录不可写或磁盘已满会让一个
+        # 刚开始的编码直接失败，而它缺的只是一份诊断日志。开不起来就降级——stderr 仍然必须有人读，
+        # 否则管道写满会把 ffmpeg 卡死，所以改成丢进 Stream.Null。
+        try {
+            $stderrStream = [IO.FileStream]::new($StderrLog, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read, 1)
+        } catch {
+            $stderrStream = $null
+            Write-Log "无法创建 ffmpeg stderr 日志，本次编码继续但丢弃 stderr：$StderrLog" "WARN" "ffmpeg-stderr-log-unavailable" @{ source=$DisplayName; index=$Index; total=$Total; reason=$_.Exception.Message }
+        }
         if (-not $process.Start()) { throw "无法启动 FFmpeg 进程" }
         # BelowNormal keeps a multi-hour encode from starving the desktop. x265 already caps its
         # thread pool, so this only lowers the scheduling class; failing to set it is cosmetic.
         try { $process.PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch { Write-SwallowedException "set-ffmpeg-priority" $_.Exception.Message }
-        # Drain stderr asynchronously while reading progress from stdout to avoid pipe deadlocks.
-        $stderrTask = $process.StandardError.ReadToEndAsync()
+        # Stream stderr straight to disk while reading progress from stdout. ReadToEndAsync kept the
+        # whole log in memory and only wrote it at process exit, so a hard kill of the pwsh tree
+        # (F8 twice) or a power drop threw away the only diagnostic for the file in flight.
+        # bufferSize 1 disables FileStream's own buffer: every chunk CopyToAsync hands over is
+        # already in the OS file rather than in this process, so killing it cannot lose the log.
+        $stderrTask = if ($null -ne $stderrStream) {
+            $process.StandardError.BaseStream.CopyToAsync($stderrStream)
+        } else {
+            $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        }
         # Read stdout through a timed async wait instead of a blocking ReadLine: a hung FFmpeg
         # (stalled disk/driver, dead network share) would otherwise block the whole batch forever
         # with no per-file watchdog. The 1 s wait slice also keeps Ctrl+C responsive.
@@ -892,10 +910,7 @@ function Invoke-FfmpegWithProgress {
                 if ($StallTimeoutSeconds -gt 0 -and $stallClock.Elapsed.TotalSeconds -ge $StallTimeoutSeconds) {
                     Write-Log "FFmpeg 超过 $StallTimeoutSeconds 秒无进度输出（疑似挂起），终止进程：$DisplayName" "ERROR" "ffmpeg-stalled" @{ source=$DisplayName; index=$Index; total=$Total; stallTimeoutSeconds=$StallTimeoutSeconds; elapsedSeconds=[math]::Round($clock.Elapsed.TotalSeconds,1) }
                     try { $process.Kill($true); [void]$process.WaitForExit(10000) } catch { try { $process.Kill() } catch { Write-SwallowedException "kill-stalled-ffmpeg" $_.Exception.Message } }
-                    try {
-                        $stalledStderr = $stderrTask.GetAwaiter().GetResult()
-                        [IO.File]::WriteAllText($StderrLog, [string]$stalledStderr, ([System.Text.UTF8Encoding]::new($false)))
-                    } catch { Write-SwallowedException "write-stalled-stderr" $_.Exception.Message }
+                    try { [void]$stderrTask.Wait(5000) } catch { Write-SwallowedException "drain-stalled-stderr" $_.Exception.Message }
                     throw "FFmpeg 超过 $StallTimeoutSeconds 秒没有任何进度输出（疑似挂起），已终止进程。stderr 日志：$StderrLog。可用 -StallTimeoutSeconds 调整阈值（0=关闭）；+faststart 重写大文件期间同样没有进度输出，阈值需覆盖该阶段。"
                 }
                 # 取消检查放进编码循环：只在文件边界查会让 2 小时的电影收尾后才停，
@@ -975,13 +990,11 @@ function Invoke-FfmpegWithProgress {
         if (-not (Wait-ProcessExitBounded -Process $process -WaitMilliseconds 60000 -Context "ffmpeg-post-stdout" -Data @{ source=$DisplayName; index=$Index; total=$Total })) {
             throw "FFmpeg 已停止输出但 60 秒内未退出，强制终止也无效：$DisplayName（stderr 日志：$StderrLog）。请检查该文件所在磁盘或网络共享。"
         }
-        $stderr = $stderrTask.GetAwaiter().GetResult()
-        $exitCode = $process.ExitCode
-        if (-not [string]::IsNullOrEmpty($stderr)) {
-            [IO.File]::WriteAllText($StderrLog, $stderr, ([System.Text.UTF8Encoding]::new($false)))
-        } else {
-            [IO.File]::WriteAllText($StderrLog, "", ([System.Text.UTF8Encoding]::new($false)))
+        # Everything ffmpeg wrote is already in the file; only the last chunk may still be in flight.
+        if (-not $stderrTask.Wait(10000)) {
+            Write-Log "FFmpeg 已退出但 stderr 仍有内容未落盘，日志可能不完整：$DisplayName" "WARN" "ffmpeg-stderr-drain-timeout" @{ source=$DisplayName; index=$Index; total=$Total; stderrLog=$StderrLog }
         }
+        $exitCode = $process.ExitCode
         if (-not $NoProgress) {
             # Encoding has ended, but keep the batch just below the file boundary until validation passes.
             $overallDone = (($Index - 0.01) / [math]::Max(1,$Total)) * 100.0
@@ -998,8 +1011,16 @@ function Invoke-FfmpegWithProgress {
                     [void](Wait-ProcessExitBounded -Process $process -WaitMilliseconds 10000 -Context "ffmpeg-finally-kill" -Data @{ source=$DisplayName })
                 }
             } catch { Write-SwallowedException "kill-ffmpeg-on-exit" $_.Exception.Message }
-            $process.Dispose()
         }
+        if ($stderrTask) {
+            # 进程收干净之后再等落盘：管道没关之前 CopyToAsync 不会结束，提前 Dispose 会把还在
+            # 路上的那一段连同日志一起丢掉。降级路径（没有日志文件）也要等，否则任务异常没人观察。
+            try { [void]$stderrTask.Wait(5000) } catch { Write-SwallowedException "drain-ffmpeg-stderr" $_.Exception.Message }
+        }
+        if ($stderrStream) {
+            try { $stderrStream.Dispose() } catch { Write-SwallowedException "close-ffmpeg-stderr" $_.Exception.Message }
+        }
+        if ($process) { $process.Dispose() }
     }
 }
 
