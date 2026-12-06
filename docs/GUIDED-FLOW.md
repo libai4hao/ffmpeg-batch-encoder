@@ -109,6 +109,7 @@ flowchart TD
 
 说明：组内规则沿用 R8，`PickGroup` 的行为不变（同类型同卷、不要求连续）；`OrderPolicy` 只决定"队首是哪一段"。
 `light-first` 不实现：单 Worker 下它的唯一收益是"短任务先完成"，代价是多一套排序与测试面，用户已确认放弃。
+V3.28.3 已实现类型层级（`QueueService.OrderPending`）；"视频内 GPU 先于 CPU"要等段上带预检结果（`Segment.PlannedEncoder`），随 TUI 预检卡一起做。
 
 ## 5. 界面状态机（显示层）
 

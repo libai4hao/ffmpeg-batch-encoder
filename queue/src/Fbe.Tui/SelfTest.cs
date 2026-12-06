@@ -77,6 +77,7 @@ public static class SelfTest
             CoreModeChecks(state, repoRoot, logs, videoDir, mixedDir);
             CoreMixedBatchChecks(state, repoRoot, logs, videoDir, mixedDir);
             CorePreflightChecks(state, repoRoot, logs, videoDir);
+            CorePolicyChecks(state, repoRoot, logs);
 
             if (withEngines)
             {
@@ -152,10 +153,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 113;
+    public const int CoreCheckCount = 115;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 134;
+    public const int EngineCheckCount = 136;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1649,6 +1650,47 @@ public static class SelfTest
         Add("预检", "输出方式未设置时给出阻塞而不起引擎",
             !blocked.Ok && blocked.Blocking.Any(b => b.Contains("输出方式")) && blocked.Files.Count == 0,
             $"阻塞={blocked.Blocking.Count} 结论={blocked.Files.Count} 首条={(blocked.Blocking.FirstOrDefault() ?? "无")}");
+    }
+
+    // ---------------- 冲突策略与顺序策略（V3.28.3） ----------------
+
+    private static void CorePolicyChecks(string state, string repoRoot, string logs)
+    {
+        var store = new QueueStore(Path.Combine(state, "policy"));
+        var runner = new EngineRunner(store, repoRoot, logs);
+        var outRoot = Path.Combine(state, "policy-out");
+        Directory.CreateDirectory(outRoot);
+
+        var batch = new Batch { MediaKind = MediaKind.Video };
+        batch.Settings.OutputMode = "external";
+        batch.Settings.OutputRoot = outRoot;
+        var group = new RunGroup { Segments = new[] { new Segment { Kind = MediaKind.Video, Inputs = { @"D:\in\a.mp4" } } } };
+
+        var skipArgs = string.Join(" ", runner.BuildArguments(batch, group, "job-skip", "p.jsonl", "r.json", "c.flag"));
+        batch.Settings.ConflictPolicy = "overwrite";
+        var overwriteArgs = string.Join(" ", runner.BuildArguments(batch, group, "job-ow", "p.jsonl", "r.json", "c.flag"));
+        Add("冲突策略", "默认 skip 不传 -Overwrite，overwrite 才传",
+            !skipArgs.Contains("-Overwrite") && overwriteArgs.Contains("-Overwrite")
+            && skipArgs.Contains("-Profile") && overwriteArgs.Contains("-Profile"),
+            $"skip 含={skipArgs.Contains("-Overwrite")} overwrite 含={overwriteArgs.Contains("-Overwrite")}");
+
+        // 顺序策略只决定"谁先当队首"，组内规则仍归 PickGroup。
+        var mixed = new Batch { MediaKind = MediaKind.Mixed };
+        var image = new Segment { Kind = MediaKind.Image, Inputs = { @"D:\in\a.jpg" } };
+        var video1 = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\in\b.mp4" } };
+        var audio = new Segment { Kind = MediaKind.Audio, Inputs = { @"D:\in\c.wav" } };
+        var video2 = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\in\d.mp4" } };
+        var pending = new List<Segment> { image, video1, audio, video2 };
+
+        var videoFirst = QueueService.OrderPending(mixed, pending);
+        mixed.Settings.OrderPolicy = "as-added";
+        var asAdded = QueueService.OrderPending(mixed, pending);
+        Add("顺序策略", "video-first 把视频提到队首，as-added 保持首次出现顺序",
+            videoFirst[0].Kind == MediaKind.Video && videoFirst[1].Kind == MediaKind.Video
+            && videoFirst[3].Kind == MediaKind.Image
+            && asAdded[0].Kind == MediaKind.Image && asAdded[1].Kind == MediaKind.Video
+            && pending[0].Kind == MediaKind.Image,
+            $"video-first={string.Join(",", videoFirst.Select(s => s.Kind))} as-added={string.Join(",", asAdded.Select(s => s.Kind))}");
     }
 
     // ---------------- 真实引擎端到端 ----------------

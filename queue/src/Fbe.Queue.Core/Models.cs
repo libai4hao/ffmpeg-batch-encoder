@@ -210,6 +210,23 @@ public sealed class BatchSettings
     public int ChunkSize { get; set; } = 1;
 
     /// <summary>
+    /// 组间派发顺序（V3.28.3）：
+    ///   video-first（默认）= 视频 → 音频 → 图片，视频排前面是因为它最慢、最容易堵住后面；
+    ///   as-added          = 按首次出现顺序，不看类型。
+    /// 组内规则不变（同类型同卷、不要求连续）。`light-first` 明确不实现：单 Worker 下它只换来
+    /// "短任务先完成"，却要多一套排序与测试面。
+    /// </summary>
+    public string OrderPolicy { get; set; } = "video-first";
+
+    /// <summary>
+    /// 已有同名产物怎么办（V3.28.3）：
+    ///   skip（默认）= 交给引擎的三态保护（SKIPPED_EXISTS 复用 / STALE / UNTRACKED），一个字节都不动；
+    ///   overwrite   = 派发时带 -Overwrite，引擎重压并覆盖（ReplaceFile，失败有备份回滚）。
+    /// 没有"加序号"：续跑靠清单认同一个产物，加序号会让每次重跑都生成新文件。
+    /// </summary>
+    public string ConflictPolicy { get; set; } = "skip";
+
+    /// <summary>
     /// 本批次的镜像根（V3.25.1）：列表模式下产物路径 = OutputRoot + 相对该根的路径。
     /// 必须在建批时固定，否则同一文件会随 -ChunkSize 分组落到不同子目录
     /// （分块派发刚上线时就是这样：a.mp4 + sub\b.mp4 同组时 b 落 out\sub\b.hevc.mp4，

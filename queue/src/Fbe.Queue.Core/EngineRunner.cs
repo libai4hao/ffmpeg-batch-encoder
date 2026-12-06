@@ -287,6 +287,13 @@ public sealed class EngineRunner
                 break;
         }
 
+        // 冲突策略（V3.28.3）：只有显式 overwrite 才传。默认 skip 不传，引擎按三态保护
+        // 复用或报 SKIPPED_*_EXISTING，与 V3.28.2 及更早的批次数字节不变。
+        if (string.Equals(settings.ConflictPolicy, "overwrite", StringComparison.OrdinalIgnoreCase))
+        {
+            args.Add("-Overwrite");
+        }
+
         args.Add("-ExitWithCode");
         args.Add("-QueueJobId");
         args.Add(jobId);

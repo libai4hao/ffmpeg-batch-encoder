@@ -1,5 +1,22 @@
 ﻿# Changelog
 
+## V3.28.3 — 冲突策略与顺序策略（2026-12-06）
+
+第十二批：把两个 P1 的"决定"落成开关。都只在建批时冻结，命令行只写默认设置。
+
+- **冲突策略 `ConflictPolicy`**：默认 `skip` 不传任何参数，已有同名产物仍走引擎自己的三态保护
+  （`SKIPPED_EXISTS` 复用 / `SKIPPED_STALE_EXISTING` / `SKIPPED_UNTRACKED_EXISTING`），一个字节都不动；
+  显式 `overwrite` 才在派发时加 `-Overwrite`（视频 `ReplaceFile`、失败有备份回滚；图片/音频同一开关）。
+  命令行 `--overwrite`。**没有"加序号"**：续跑靠清单认同一个产物，加序号会让每次重跑都生成新文件。
+- **顺序策略 `OrderPolicy`**：默认 `video-first`，`QueueService.OrderPending` 只决定"谁先当队首"
+  （视频 → 音频 → 图片，稳定的 `OrderBy`，同类型内部顺序不变），`PickGroup` 的组内规则完全不动；
+  `as-added` 保持首次出现顺序。`light-first` 按已确认口径不实现。命令行 `--order`。
+- **口径说明**：两项都是批次设置，`--overwrite` / `--order` 与 `--mode` / `--chunk-size` 一样只写默认设置，对已入队批次无效。
+- **回归**：`selftest` 115/115、`selftest --engines` 136/136。新增两项核心断言：
+  `BuildArguments` 默认不含 `-Overwrite`、overwrite 才含；`video-first` 把 `[图片, 视频, 音频, 视频]` 的队首变成视频且不改动原列表，
+  `as-added` 保持首次出现顺序。
+- **仍未做**：TUI 预检卡（以及段级 GPU/CPU 排序所需的 `Segment.PlannedEncoder`）、F10 设置页。
+
 ## V3.28.2 — 预检落地（`PreflightService` + `fbe preflight`）、动漫模式数据上线（2026-12-06）
 
 第十一批：V3.29.0 引导式流程的第一刀。开跑前先回答"能不能跑 / 分流几个 / 要多久"，

@@ -171,7 +171,7 @@ PreflightReport（新增，不落快照）
 | R13 输出记忆 | 按类型各记一份输出根；混合批次沿用 R7（一批一个根）：各类型记忆的根一致则用，不一致则问一次 |
 | R14 阻断条件 | 输出未设置、输出不可写、没有任何可识别输入。阻断时 TUI 在卡内说明并停留；CLI（含 `-y`）退出码 2 |
 | R15 派生状态不落盘 | 降温等待、无进度、取消中只是显示层，不进快照 |
-| R16 派发顺序 | 组内规则沿用 R8（同类型同卷）。组间由 `OrderPolicy` 决定：`video-first`（**默认**）= **视频 → 音频 → 图片**，视频内 GPU 先于 CPU；`as-added` = 按首次出现顺序。`light-first` 不实现（单 Worker 下多一套没人用的排序只会多一份测试面） |
+| R16 派发顺序 | 组内规则沿用 R8（同类型同卷）。组间由 `OrderPolicy` 决定：`video-first`（**默认**）= **视频 → 音频 → 图片**；`as-added` = 按首次出现顺序。`light-first` 不实现（单 Worker 下多一套没人用的排序只会多一份测试面）。**V3.28.3 已实现类型层级**；"视频内 GPU 先于 CPU"要等段上带预检结果（`Segment.PlannedEncoder`，TUI 预检卡那一步写入） |
 
 ## 9. 边界与已知限制
 
@@ -215,7 +215,7 @@ PreflightReport（新增，不落快照）
 
 ### 11.1 六项决定带来的设计增量（相对本 PRD 首版）
 
-- **D1** 顺序策略收成两个值 `video-first`/`as-added`，默认前者；`PickGroup` 的组内规则不动，只改组间挑选。视频组内按 `plannedEncoder` 把 `amf-hevc` 排在 `x265` 前。
+- **D1** 顺序策略收成两个值 `video-first`/`as-added`，默认前者；`QueueService.OrderPending` 只改"谁先当队首"，`PickGroup` 的组内规则不动（V3.28.3 已落地类型层级）。视频组内按 `plannedEncoder` 排 GPU/CPU 需要段级预检结果，随 TUI 预检卡一起做。
 - **D2** 动漫分两段上线（FR-4 已改）：第一段纯数据，第二段才是引擎新增 profile。
 - **D3** F10 接管设置页；输出方式改为卡内切换，功能键表按 `DESIGN-UX.md` 修订（F2 = 添加别名）。
 - **D4** `styles`/`modes` 兼容读取（§7.1），V3.28.0 刚发布的 `modes.json` 不改名。

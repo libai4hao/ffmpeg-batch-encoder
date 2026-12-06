@@ -62,7 +62,7 @@ public static class Program
             {
                 case "add":
                     return AddCommand(stateDir, repoRoot, logDir, parsed.Paths, parsed.ChunkSize,
-                        parsed.Mode, parsed.Output, parsed.OutputMode);
+                        parsed.Mode, parsed.Output, parsed.OutputMode, parsed.Flags.Contains("--overwrite"), parsed.Order);
 
                 case "status":
                     return StatusCommand(stateDir);
@@ -79,7 +79,7 @@ public static class Program
                         parsed.Flags.Contains("--keep"), parsed.WorkDir);
 
                 case "tui":
-                    return QueueTui.Run(stateDir, repoRoot, logDir, parsed.ChunkSize, parsed.Mode, parsed.Output, parsed.OutputMode);
+                    return QueueTui.Run(stateDir, repoRoot, logDir, parsed.ChunkSize, parsed.Mode, parsed.Output, parsed.OutputMode, parsed.Flags.Contains("--overwrite"), parsed.Order);
 
                 default:
                     return Usage($"未知命令：{command}");
@@ -163,6 +163,17 @@ public static class Program
                 case "--source":
                     parsed.OutputMode = "source";
                     break;
+                case "--order":
+                {
+                    if (i + 1 >= args.Length) return parsed.Fail("--order 需要 video-first 或 as-added");
+                    var orderArg = args[++i].Trim().ToLowerInvariant();
+                    if (orderArg != "video-first" && orderArg != "as-added")
+                    {
+                        return parsed.Fail($"未知顺序策略：{orderArg}；可选 video-first / as-added");
+                    }
+                    parsed.Order = orderArg;
+                    break;
+                }
                 case "--chunk-size":
                 {
                     if (i + 1 >= args.Length) return parsed.Fail("--chunk-size 需要整数参数");
@@ -226,6 +237,9 @@ public static class Program
         public string? OutputMode { get; set; }
 
         public int? ChunkSize { get; set; }
+
+        /// <summary>组间派发顺序（video-first / as-added）；null = 沿用默认设置。</summary>
+        public string? Order { get; set; }
         public string? WorkDir { get; set; }
         public string Command { get; set; } = "tui";
         public List<string> Positional { get; } = new();
@@ -522,6 +536,8 @@ public static class Program
               --log-dir <目录>     队列日志目录（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\logs）
               --repo <目录>        引擎脚本所在仓库根目录（默认自动向上查找）
               --mode <模式名>      显式指定模式（与第一个位置参数等价）
+              --overwrite          已有同名产物时重压并覆盖（默认跳过，交给引擎的三态保护）
+              --order <策略>       组间派发顺序：video-first（默认，视频→音频→图片）/ as-added
               --chunk-size <N>     视频/音频一次派发最多合并 N 个文件（默认 1 = 每文件一个进程）；
                                    只对之后新建的批次生效，已入队的批次设置已锁定
               --force-unstable     稳定判定没过（仍在写入）的文件也收进队列；会在消息里单独点名
@@ -576,15 +592,19 @@ public static class Program
     /// --out 与 --here 互斥（Parse 已拦），这里按"给了根就是 external、给了 source 就是源旁"落。
     /// </summary>
     public static void ApplyOverrides(QueueService service, string? mode, string? output, int? chunkSize,
-        string? outputMode = null)
+        string? outputMode = null, bool overwrite = false, string? order = null)
     {
-        if (mode is null && output is null && chunkSize is null && string.IsNullOrWhiteSpace(outputMode)) return;
+        if (mode is null && output is null && chunkSize is null && string.IsNullOrWhiteSpace(outputMode) && !overwrite && order is null) return;
         var modeChangesTarget = mode is not null && Modes.Find(mode) is not null
                                 && string.IsNullOrWhiteSpace(output)
                                 && !string.Equals(outputMode, "source", StringComparison.OrdinalIgnoreCase);
         service.UpdateDefaults(d =>
         {
             if (chunkSize is > 0) d.ChunkSize = chunkSize.Value;
+            // --overwrite 只写"默认设置"，对已入队批次无效：冲突策略在建批时冻结，
+            // 与模式/输出方式同一口径。
+            if (overwrite) d.ConflictPolicy = "overwrite";
+            if (!string.IsNullOrWhiteSpace(order)) d.OrderPolicy = order;
             // 命令行换模式与 TUI 的 F6 同一口径（V3.25.16）：模式换了就得重新说清产物放哪，
             // 不能沿用上一类的输出根。同一条命令里带了 --out / --here 就按给的来。
             if (modeChangesTarget) Modes.Find(mode!)!.ApplyForModeSwitch(d);
@@ -610,7 +630,7 @@ public static class Program
     }
 
     private static int AddCommand(string stateDir, string repoRoot, string logDir, List<string> paths,
-        int? chunkSize, string? mode, string? output, string? outputMode, bool forceUnstable = false)
+        int? chunkSize, string? mode, string? output, string? outputMode, bool overwrite, string? order, bool forceUnstable = false)
     {
         var inputs = new List<string>();
         foreach (var p in paths) inputs.AddRange(MediaKinds.SplitInputLine(p));
@@ -658,7 +678,7 @@ public static class Program
         {
             var store = new QueueStore(stateDir);
             using var service = new QueueService(store, repoRoot, logDir);
-            ApplyOverrides(service, mode, output, chunkSize, outputMode);
+            ApplyOverrides(service, mode, output, chunkSize, outputMode, overwrite, order);
             // 换过模式（或从没设过）时输出方式是"未选"：命令行也要一次说清楚，别等派发才报错。
             if (OutputSettings.NeedsDecision(service.Defaults))
             {

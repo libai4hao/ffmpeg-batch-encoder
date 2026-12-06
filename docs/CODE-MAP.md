@@ -469,16 +469,16 @@ Phase 2 追加的续跑与记账项：
 它是**前端**，只通过三个引擎的队列参数（`-QueueJobId` / `-QueueProgressPath` / `-QueueResultPath` /
 `-CancelFilePath`，V3.25.0 起加 `-InputListPath` / `-MirrorRoot`）驱动引擎，不改引擎的编码行为。
 
-<!-- queue-selftest: core=113 engines=134 -->
+<!-- queue-selftest: core=115 engines=136 -->
 
 | 文件 | 职责 | 改动时的连带面 |
 |---|---|---|
-| `Fbe.Queue.Core/QueueService.cs` | 入队判定（单类型锁 / 混合锁定，V3.26.0）、单 Worker 调度（`StartWorker()` 起线程、`IsWorkerRunning` 可查；`Start()` 放行 + 派发前验目标目录可写 `CanWriteDirectory`，前端必须起线程）、追加/取消/重试/清理、崩溃对账、保留策略入口 `ApplyRetentionLocked`、模式筛选、换模式清空输出方式、未选输出方式时拒绝入队；`PickGroup` 只取队首同类型同卷的段（图片一图一段、派发时同卷合并）、`DescribeAcceptedKinds` 生成接受提示 | 任何状态机改动都要跑 `fbe-queue selftest`（核心 113 项） |
+| `Fbe.Queue.Core/QueueService.cs` | 入队判定（单类型锁 / 混合锁定，V3.26.0）、单 Worker 调度（`StartWorker()` 起线程、`IsWorkerRunning` 可查；`Start()` 放行 + 派发前验目标目录可写 `CanWriteDirectory`，前端必须起线程）、追加/取消/重试/清理、崩溃对账、保留策略入口 `ApplyRetentionLocked`、模式筛选、换模式清空输出方式、未选输出方式时拒绝入队；`OrderPending` 按 `OrderPolicy` 决定队首（video-first / as-added）、`PickGroup` 只取队首同类型同卷的段（图片一图一段、派发时同卷合并）、`DescribeAcceptedKinds` 生成接受提示 | 任何状态机改动都要跑 `fbe-queue selftest`（核心 115 项） |
 | `Fbe.Queue.Core/Modes.cs` | 模式（预设）：`video` / `video-movie` / `video-mmd` / `image` / `audio` / `mixed` → 引擎 + profile + 收益门槛 + 编码器策略 + AMF QP（V3.28.0 起从 `queue/modes.json` 读，`Modes.BuiltIn` 是同一份默认值的兜底）；`Apply` 只写自己那类字段（视频那几项走 `ApplyVideo`，混合模式复用同一段）；`SourceLabel` / `LoadError` 报告数据文件来源与拒收原因；`Aliases` 供命令行短名（movie / 电影 / photo / archive），`MenuLine` 供 TUI 选择列表 | 增删模式优先改 `queue/modes.json`，并同步 `Modes.BuiltIn`、`Program.Usage` 的模式表、`queue/README.md` 与 `docs/QUICKSTART.md`；`encoder` 只接受 auto / x265；profile 取值必须仍在引擎 `ValidateSet` 里 |
 | `Fbe.Queue.Core/QueueStore.cs` | `queue-v1.json` 原子快照（Replace + `.bak`）、`queue-events.jsonl` 追加与 8 MiB 轮转、`jobs/` 目录 | 改快照结构要兼容旧文件；改后缀要同步 `Retention.JobFileSuffixes` |
 | `Fbe.Queue.Core/Retention.cs` | 保留策略纯函数：`HistoryLimit = 30` 裁剪、jobs 文件删除计划 | 只认四种队列后缀，别扩成"删目录里的东西" |
 | `Fbe.Queue.Core/ImportService.cs` | 路径/目录导入、类型识别、产物排除、稳定判定（整批一次窗口 + `StableSamples` 多次采样 + `ForceUnstable` 强制收） | 改排除规则要对照 `MediaKinds.IsToolOutput`；强制收的条目记在 `ImportResult.UnstableAccepted`，不能混进正常候选 |
-| `Fbe.Queue.Core/EngineRunner.cs` | 拼引擎命令行（`KindOfGroup` 按这一组的段类型选脚本与参数块，V3.26.0）、启动 pwsh 子进程、读 progress/result（`file-start`/`file-done` 落段终态）、取消与进程树终止；`ReadResult` 也把 `-Plan` 的 `plannedEncoder/sourceBytes/durationSeconds/pixelFormat/resolutionClass` 读进 `EngineFileResult` | 参数拼装是引擎契约的唯一出口，见 §6 |
+| `Fbe.Queue.Core/EngineRunner.cs` | 拼引擎命令行（`KindOfGroup` 按这一组的段类型选脚本与参数块，V3.26.0）、启动 pwsh 子进程、读 progress/result（`file-start`/`file-done` 落段终态）、取消与进程树终止；`ConflictPolicy=overwrite` 时追加 `-Overwrite`；`ReadResult` 也把 `-Plan` 的 `plannedEncoder/sourceBytes/durationSeconds/pixelFormat/resolutionClass` 读进 `EngineFileResult` | 参数拼装是引擎契约的唯一出口，见 §6 |
 | `Fbe.Queue.Core/PreflightService.cs` | 预检（V3.29.0）：扫描 → 校验输出方式与输出根可写 → 按卷对视频跑一次 `-Plan`（复用 `EngineRunner.BuildArguments`，与派发同一条命令行）→ `PreflightReport` 汇总 GPU/CPU/跳过、源大小、估时；图片/音频只报数量（引擎 `-WhatIf` 无机器可读结果） | 命令行必须走 `BuildArguments`，否则"预检说能跑、派发跑不动"；估时是经验倍速（`EstimateBasis` 必须一起显示）；`-Plan` 的 `skipReason` 在计划态是动作标签（`ENCODE_AS_IS`/`ENCODE_WITH_SCALE`），只有 `SKIPPED_*` 才算跳过 |
 | `Fbe.Queue.Core/MediaKinds.cs` | 扩展名分类、工具产物判定、`IsUnder` / `CommonAncestor` 路径工具 | 盘根/UNC 边界都有自检盯着 |
 | `Fbe.Queue.Core/Models.cs` | 快照模型（`QueueSnapshot` / `Batch` / `Segment`，段自带 `Kind`、批次可用 `MediaKind.Mixed`；`Batch.KindOf/KindsUsed/KindSummary`）、`SegmentState.Skipped` 与 `Segment.IsSkipped`（独立终态；旧快照按 `SKIPPED` 前缀回退）、拒绝原因枚举、展示口径（`Batch.Summarize` + `BatchSummary`、`Segment.RatioPercent` / `Elapsed` / `IsSkipped` / `FailureReason`） | 加字段走 `DefaultIgnoreCondition`，旧快照缺字段要有缺省；`Summarize` 是纯函数，改口径要同步 `SelfTest` 的展示断言 |

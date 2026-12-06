@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.28.2（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.28.3（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -26,8 +26,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 113 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 134 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 115 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 136 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -44,6 +44,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--here` / `--same-dir` | 输出方式改 `source`：产物写在源文件旁（同目录、换文件名，不覆盖源），不需要输出根 | external |
 | `--chunk-size` | 视频/音频一次派发最多合并 N 个文件（1~500） | 1（每文件一个进程） |
 | `--force-unstable` | 稳定判定没过（仍在写入）的文件也收进队列，记进 `UnstableAccepted` 并单独提示 | 关 |
+| `--overwrite` | 已有同名产物时带 `-Overwrite` 重压（引擎 ReplaceFile，失败有备份回滚）；不给则交给引擎三态保护 | 跳过 |
+| `--order` | 组间派发顺序：`video-first`（视频 → 音频 → 图片）或 `as-added` | `video-first` |
 
 **第一个位置参数可以直接是模式名**：`fbe-queue movie D:\in --out D:\Encoded` 等价于
 `fbe-queue add D:\in --mode video-movie --output D:\Encoded`。判据是这个词不是已存在的文件/目录，
@@ -72,6 +74,12 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 一次计划跑完就能算出「GPU 几个 / CPU 几个 / 跳过几个」和估时，不用再逐文件 ffprobe。
 `-Plan` 与 `-QueueResultPath`、`-QueueJobId` 可同用（V3.28.1 实测）；不加 `-Plan` 时输出与 V3.28.0 逐字一致。
 图片与音频引擎的 `-WhatIf` 仍是 `Write-Host` 文本、没有机器可读结果，预检只覆盖视频。
+
+**冲突与顺序（V3.28.3）**：`BatchSettings.ConflictPolicy` 默认 `skip`——不给 `-Overwrite`，已有产物走引擎自己的三态保护
+（`SKIPPED_EXISTS` 复用 / `SKIPPED_STALE_EXISTING` / `SKIPPED_UNTRACKED_EXISTING`），一个字节都不动；显式 `overwrite` 才传 `-Overwrite`。
+没有"加序号"：续跑靠清单认同一个产物，加序号会让每次重跑都生成新文件。
+`BatchSettings.OrderPolicy` 默认 `video-first`：只改"谁先当队首"，视频最慢所以排前面，组内规则（同类型同卷、不要求连续）不变；
+`as-added` 保持首次出现顺序。两项都在建批时冻结，`--overwrite` / `--order` 只写默认设置。
 
 **预检（V3.28.2）**：`fbe-queue preflight [模式] <路径...> --out <目录> [--json]` 在开跑前给结论——
 扫描、校验输出方式与输出根可写、按卷对视频跑一次引擎 `-Plan`（命令行走 `EngineRunner.BuildArguments`，
@@ -247,9 +255,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=113 engines=134 -->
+<!-- queue-selftest: core=115 engines=136 -->
 
-`fbe-queue selftest`（113 项核心）与 `fbe-queue selftest --engines`（共 134 项）覆盖：
+`fbe-queue selftest`（115 项核心）与 `fbe-queue selftest --engines`（共 136 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

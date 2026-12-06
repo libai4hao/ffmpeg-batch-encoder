@@ -968,6 +968,26 @@ public sealed class QueueService : IDisposable
     // ---------------- 调度 ----------------
 
     /// <summary>
+    /// 组间顺序（V3.28.3 R16）：只重排"谁先当队首"，组内规则仍由 <see cref="PickGroup"/> 决定。
+    /// 默认 video-first 把视频提到最前——它最慢，压在一堆图片后面时队列看起来像卡死；
+    /// as-added 保持首次出现顺序。用稳定的 OrderBy，同类型内部顺序不变。
+    /// </summary>
+    internal static List<Segment> OrderPending(Batch batch, List<Segment> pending)
+    {
+        var policy = batch.Settings.OrderPolicy;
+        if (!string.Equals(policy, "video-first", StringComparison.OrdinalIgnoreCase)) return pending;
+        return pending.OrderBy(s => KindRank(batch.KindOf(s))).ToList();
+    }
+
+    private static int KindRank(MediaKind kind) => kind switch
+    {
+        MediaKind.Video => 0,
+        MediaKind.Audio => 1,
+        MediaKind.Image => 2,
+        _ => 3
+    };
+
+    /// <summary>
     /// 本次派发要合成一组的段（V3.26.2）。混合批次里不同类型的段绝不能塞进同一个引擎调用：
     /// 一次 -InputListPath 只对应一个引擎脚本；跨卷（盘/UNC 共享）的段也不能合并，
     /// 否则引擎推导不出公共镜像根，整组启动即失败。所以只取"与队首同类型、同卷"的段。
@@ -1017,7 +1037,7 @@ public sealed class QueueService : IDisposable
                     {
                         // R5：一次一个分组。ChunkSize=1 时就是 V3.24 的"每文件一个进程"；
                         // >1 时把同类型连续的 Pending 段合成一次 -InputListPath 调用，省掉每文件的启动开销。
-                        var picked = PickGroup(current, pending, current.Settings.ChunkSize);
+                        var picked = PickGroup(current, OrderPending(current, pending), current.Settings.ChunkSize);
                         var jobId = Guid.NewGuid().ToString("N");
                         var progressPath = Path.Combine(_store.JobsDir, jobId + ".progress.jsonl");
                         var resultPath = Path.Combine(_store.JobsDir, jobId + ".result.json");
