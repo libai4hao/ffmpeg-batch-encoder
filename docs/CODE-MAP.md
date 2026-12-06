@@ -470,7 +470,7 @@ Phase 2 追加的续跑与记账项：
 它是**前端**，只通过三个引擎的队列参数（`-QueueJobId` / `-QueueProgressPath` / `-QueueResultPath` /
 `-CancelFilePath`，V3.25.0 起加 `-InputListPath` / `-MirrorRoot`）驱动引擎，不改引擎的编码行为。
 
-<!-- queue-selftest: core=128 engines=149 -->
+<!-- queue-selftest: core=129 engines=150 -->
 
 | 文件 | 职责 | 改动时的连带面 |
 |---|---|---|

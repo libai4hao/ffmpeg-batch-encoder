@@ -153,10 +153,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 128;
+    public const int CoreCheckCount = 129;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 149;
+    public const int EngineCheckCount = 150;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1549,6 +1549,18 @@ public static class SelfTest
             && line70.Contains("####", StringComparison.Ordinal)
             && !line50.Contains("####", StringComparison.Ordinal) && line50.Contains("68%", StringComparison.Ordinal),
             $"120={line120} | 90={line90} | 70={line70} | 50={line50}");
+
+        // FR-7 颜色一重：状态 → 颜色名是纯映射；NO_COLOR 非空时整条颜色编码关掉（只剩图标 + 文字）。
+        var colorNames = new[]
+        {
+            SegmentState.Pending, SegmentState.Running, SegmentState.Completed,
+            SegmentState.Skipped, SegmentState.Failed, SegmentState.Cancelled
+        }.Select(QueueTui.StateColorName).ToArray();
+        Add("颜色编码", "六种状态各有颜色、运行/完成/失败互不相同；NO_COLOR 置位则不着色（FR-7）",
+            colorNames.Distinct().Count() >= 5
+            && colorNames[1] != colorNames[2] && colorNames[2] != colorNames[4] && colorNames[1] != colorNames[4]
+            && QueueTui.ColorEnabled(null) && QueueTui.ColorEnabled("") && !QueueTui.ColorEnabled("1"),
+            $"颜色={string.Join(",", colorNames)}");
 
         // FR-6：底部提示只列当前可用的键
         var hintIdle = QueueTui.BuildHintLine(noBatch: false, paused: false, canceling: false, hasFailed: false, running: false);

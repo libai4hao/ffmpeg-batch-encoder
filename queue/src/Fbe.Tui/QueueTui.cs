@@ -4,6 +4,8 @@ using System.Text.Json;
 using Fbe.Queue.Core;
 using Terminal.Gui.App;
 using Terminal.Gui.Drivers;
+using Terminal.Gui.Drawing;
+using Attribute = Terminal.Gui.Drawing.Attribute;
 using Terminal.Gui.Input;
 using Terminal.Gui.ViewBase;
 using Terminal.Gui.Views;
@@ -73,10 +75,21 @@ public static class QueueTui
             // 状态目录写进标题：多开/换 --state-dir 时能一眼看出在看哪个队列。
             var win = new Window { Title = $"FFmpeg Batch Queue — 状态 {stateDir}" };
 
+            // 与列表行一一对应的段状态（颜色一重用）；列表为空时是空数组。
+            SegmentState[] visibleStates = Array.Empty<SegmentState>();
+
             var status = new Label { X = 1, Y = 0, Width = Dim.Fill(1), Text = "" };
             var current = new Label { X = 1, Y = 1, Width = Dim.Fill(1), Text = "" };
             var bar = new ProgressBar { X = 1, Y = 2, Width = Dim.Fill(1), Height = 1, Fraction = 0f };
             var list = new ListView { X = 1, Y = 3, Width = Dim.Fill(1), Height = Dim.Fill(9), CanFocus = false };
+            // FR-7 颜色一重：行前景色按状态给（图标与文字已在行文本里）。着色纯属增强——
+            // NO_COLOR 置位、或终端本来就不吃 16 色时，图标 + 文字仍然把状态说清楚。
+            var colorEnabled = ColorEnabled(Environment.GetEnvironmentVariable("NO_COLOR"));
+            list.RowRender += (_, e) =>
+            {
+                if (!colorEnabled || e.Row < 0 || e.Row >= visibleStates.Length) return;
+                e.RowAttribute = new Attribute(StateColor(visibleStates[e.Row]), Color.Black);
+            };
 
             // 两行：批次配置 + 汇总（总耗时 / 成功·跳过·失败 / 总节省）。AnchorEnd(8) 让出两行且不压住 messageBox。
             var batchInfo = new Label { X = 1, Y = Pos.AnchorEnd(8), Width = Dim.Fill(1), Height = 2, Text = "" };
@@ -144,10 +157,15 @@ public static class QueueTui
                 {
                     var now = DateTime.UtcNow;
                     var lines = new List<string>(segments.Length);
+                    var states = new List<SegmentState>(segments.Length);
                     // FR-7 宽度降级：列表列宽跟着窗口走（≥100 全列 / 80 去 fps / 60 去编码器与 ETA / <60 单行）
                     var width = win.Frame.Width > 0 ? win.Frame.Width : 100;
                     foreach (var segment in segments)
+                    {
                         lines.Add(BuildSegmentLine(segment, now, batch.Settings.StallTimeoutSeconds, width));
+                        states.Add(segment.State);
+                    }
+                    visibleStates = states.ToArray();
 
                     var signature = string.Join("\n", lines);
                     if (signature != lastListSignature)
@@ -175,6 +193,7 @@ public static class QueueTui
                         list.Source = new ListWrapper<string>(new System.Collections.ObjectModel.ObservableCollection<string>());
                     }
                     visibleLines = Array.Empty<string>();
+                    visibleStates = Array.Empty<SegmentState>();
                     batchInfo.Text = "批次：无（Enter/F2 添加文件或文件夹；F6 换模式；F10 设置页；可把文件拖到本窗口粘贴路径）";
                 }
 
@@ -1485,6 +1504,24 @@ public static class QueueTui
     internal static bool UseAsciiIcons =>
         Environment.GetEnvironmentVariable("FBE_ASCII_ICONS") is "1" or "true"
         || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("NO_COLOR"));
+
+    /// <summary>颜色一重是否开着：NO_COLOR 非空即关（与 UseAsciiIcons 同一开关，保持"无色"只留一处理解）。</summary>
+    internal static bool ColorEnabled(string? noColorValue) => string.IsNullOrEmpty(noColorValue);
+
+    /// <summary>状态 → 前景色。纯映射，便于自检；真正着色在 RowRender 里做。</summary>
+    internal static Color StateColor(SegmentState state) => state switch
+    {
+        SegmentState.Pending => Color.Gray,
+        SegmentState.Running => Color.BrightCyan,
+        SegmentState.Completed => Color.Green,
+        SegmentState.Skipped => Color.DarkGray,
+        SegmentState.Failed => Color.BrightRed,
+        SegmentState.Cancelled => Color.Yellow,
+        SegmentState.Interrupted => Color.Magenta,
+        _ => Color.Gray
+    };
+
+    internal static string StateColorName(SegmentState state) => StateColor(state).ToString();
 
     private static string StateIcon(SegmentState state, bool ascii = false) => ascii
         ? state switch

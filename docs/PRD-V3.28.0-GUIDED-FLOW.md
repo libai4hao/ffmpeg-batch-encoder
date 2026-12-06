@@ -1,7 +1,7 @@
 # PRD · V3.28.0 引导式流程（预检 · 风格 · 编码透传 · 运行体验）
 
-- 状态：**已定稿（2026-12-06，PRD §11 六项与两项补充均已确认）**；实现进展——V3.28.2 预检核心与 `fbe preflight`，V3.28.3 冲突/顺序策略，V3.28.4 TUI 预检卡（含段级 `PlannedEncoder`），V3.28.5 F10 设置页与卡内 `O`，V3.28.6 输出位置按类型记忆与混合根问一次（FR-12、R7 的输出根部分）；V3.28.8 修掉复核的四处偏差并交付 `fbe <路径>` 与 `-y`（FR-11、FR-14），V3.28.9 交付 FR-13 混合输入经确认建批；V3.29.0 交付汇总页（FR-8）、`thermal-wait` 可见化（FR-9）、按状态的提示行（FR-6）与宽度降级（FR-7，颜色一重未做）；V3.29.1 跑通动漫三档扫描并记录（结论：沿用 movie 参数，`temporary` 保留，见 `docs/2026-12-06-anime-params.md`）
-- 基线：V3.29.2 代码
+- 状态：**已定稿（2026-12-06，PRD §11 六项与两项补充均已确认）**；实现进展——V3.28.2 预检核心与 `fbe preflight`，V3.28.3 冲突/顺序策略，V3.28.4 TUI 预检卡（含段级 `PlannedEncoder`），V3.28.5 F10 设置页与卡内 `O`，V3.28.6 输出位置按类型记忆与混合根问一次（FR-12、R7 的输出根部分）；V3.28.8 修掉复核的四处偏差并交付 `fbe <路径>` 与 `-y`（FR-11、FR-14），V3.28.9 交付 FR-13 混合输入经确认建批；V3.29.0 交付汇总页（FR-8）、`thermal-wait` 可见化（FR-9）、按状态的提示行（FR-6）与宽度降级、颜色编码（FR-7）；V3.29.1 跑通动漫三档扫描并记录（结论：沿用 movie 参数，`temporary` 保留，见 `docs/2026-12-06-anime-params.md`）；V3.29.2 关闭 P-001（复制音频流归因与 `-AudioFallback`），V3.29.3 补齐 FR-7 的颜色一重
+- 基线：V3.29.3 代码
 - 影响范围：`queue/src/Fbe.Queue.Core`（模型、风格、预检、派发顺序、引擎适配）、`queue/src/Fbe.Tui`（界面、CLI、自检）；引擎脚本只增加**可选**机器接口字段与一个视频 profile
 - 关联文档：`docs/DESIGN-UX.md`（交互设计）、`docs/GUIDED-FLOW.md`（流程图）、`docs/PRD-V3.26.0-MIXED-BATCH.md`（混合批次，本 PRD 修订其 R3）、`docs/PRD-V3.23.0-MEDIA-QUEUE.md`（总 PRD）
 
@@ -63,7 +63,7 @@ V3.25.16 到 V3.27.0 三个版本把队列做得更稳（混合批次、逐文�
 | FR-4 | P0 | **动漫风格**：新增视频风格 `anime`。分两段上线——① 风格存在、解析到 `videoProfile=movie` 与 QP 22/24，预检卡标注"临时参数"；② 样片扫描定稿后，引擎 `-Profile anime` 进 `ValidateSet`、`Profiles` 加一行、`modes.json` 改一行 | ① `modes.json` 里 `anime.videoProfile=movie`，`BuildArguments` 对动漫风格含 `-AmfQpI 22 -AmfQpP 24`；② `-Profile anime` 被引擎接受且 `Test-Profile-Consistency` 通过 |
 | FR-5 | P1 | **冲突策略**：`skip`（默认）/ `overwrite`（传引擎 `-Overwrite`）；批次创建时锁定 | `overwrite` 批次重跑同一文件重新产出；`skip` 批次得到 `SKIPPED_EXISTS` |
 | FR-6 | P1 | **待命页与运行页重排**：待命页含输入框与最近路径；运行页含双行进度（当前文件 + 总体）；底部提示行只列当前可用的键 | 各状态下底部提示集合与 `DESIGN-UX.md` §4.3 一致（自检按状态断言） |
-| FR-7 | P1 | **视觉规范**：状态图标 + 颜色 + 文字三重编码；宽度降级四档；无色终端用 ASCII 图标 | 宽度 100 / 80 / 60 / 50 的渲染快照分别含 / 不含对应列（`BuildSnapshotText` 纯函数断言） |
+| FR-7 | P1 | **视觉规范**：状态图标 + 颜色 + 文字三重编码；宽度降级四档；无色终端用 ASCII 图标 | 宽度 100 / 80 / 60 / 50 的渲染快照分别含 / 不含对应列（`BuildSnapshotText` 纯函数断言）；`StateColorName` 六种状态各异且 `NO_COLOR` 置位时关闭着色 |
 | FR-8 | P1 | **汇总页**：全部终态后自动出现，含成功 / 跳过 / 失败 / 取消计数、总节省、失败列表、重试 / 打开日志 / 复制 | 批次终态时汇总数字与 `Batch.Summarize` 一致；`F3` 只重跑失败段 |
 | FR-9 | P1 | **等待状态可见化**：引擎新增 `thermal-wait` / `thermal-resume` 进度记录；队列据此显示"降温等待"；无进度超过 60 秒显示"无进度 + 倒计时"；取消中显示提示 | 注入 `thermal-wait` 记录后状态行出现"降温等待"；`thermal-resume` 后恢复 |
 | FR-10 | P2 | **顺序策略与设置页**：`light-first` / `as-added`；F2 设置页收纳线程、超时、ChunkSize、顺序、冲突策略 | `light-first` 下 `[视频, 图片, 音频]` 的派发顺序为 音频 → 图片 → 视频 |
