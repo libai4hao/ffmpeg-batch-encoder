@@ -27,7 +27,6 @@ public sealed class QueueService : IDisposable
     /// </summary>
     private bool _released;
     private RunGroup? _runningGroup;
-    private bool _disposed;
 
     public event Action<string>? Message;
     public event Action? Changed;
@@ -1674,7 +1673,6 @@ public sealed class QueueService : IDisposable
     {
         if (_shutdownDone) return _converged;
         _shutdownDone = true;
-        _disposed = true;
 
         // 先请求协作取消，再等 worker：反过来的话 worker 只会在超时之后才被要求取消。
         var running = _runningGroup;

@@ -31,6 +31,7 @@
 - 自检新增"视图快照"3 项（写回只碰 Pending 段、快照与内部脱钩、管道追加与界面读取并发）与"退出生命周期"4 项（扫描可取消、入队可取消、未收敛保留锁、收敛后放锁）：核心 139 → 154、含引擎 161 → 176。
 - `queue/README.md`、`docs/CODE-MAP.md`、`docs/QUICKSTART.md` 的 `queue-selftest` 标记与正文数字同步；CODE-MAP 的 `QueueService` / `Models` / `ImportService` / `QueueTui` 四行补上新增入口与"界面禁止直接读内部对象"的连带面。
 - 补回 `Compress-Video.ps1` 与 `QueueService.cs` 被编辑工具抹掉的 UTF-8 BOM（文档契约的 BOM 覆盖项会红）。
+- 清掉关闭序列重构后遗留的未使用字段（`QueueService._disposed`），`dotnet build` 回到 0 警告 0 错误。
 
 自检 154 核心 / 176 含引擎，文档一致性 34/34。
 
