@@ -27,6 +27,24 @@ public static class Program
         var stateFellBack = false;
         var logFellBack = false;
         stateDir ??= ResolveDefaultDir("queue", out stateNote, out stateFellBack);
+        if (logDir is null && stateDir is not null)
+        {
+            // V3.29.11：在 TUI 设置页里改过的日志目录记在状态快照里；命令行没给 --log-dir 时沿用它。
+            // 记的是"用户的选择"，所以这里仍然要过一遍写探针：盘掉了、权限改了，就退回默认位置而不是硬闯。
+            try
+            {
+                var persisted = new QueueStore(stateDir).Load().LogDirectory;
+                if (!string.IsNullOrWhiteSpace(persisted) && TryPrepareWritable(persisted))
+                {
+                    logDir = persisted;
+                    logNote = persisted;
+                }
+            }
+            catch
+            {
+                // 快照读不出来（损坏、被占用）就按默认位置走，不为一条偏好把队列拦在门外。
+            }
+        }
         logDir ??= ResolveDefaultDir("logs", out logNote, out logFellBack);
         repoRoot ??= ResolveRepoRoot();
         if (repoRoot is not null && !IsRepoRoot(repoRoot))
@@ -592,7 +610,8 @@ public static class Program
 
             其它选项：
               --state-dir <目录>   队列状态目录（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\queue）
-              --log-dir <目录>     队列日志目录（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\logs）
+              --log-dir <目录>     队列日志目录（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\logs）；
+                                   TUI 里按 F10 也能改，改完会记住，下次启动沿用
               --repo <目录>        引擎脚本所在仓库根目录（默认自动向上查找）
               --mode <模式名>      显式指定模式（与第一个位置参数等价）
               --overwrite          已有同名产物时重压并覆盖（默认跳过，交给引擎的三态保护）

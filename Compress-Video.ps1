@@ -34,6 +34,11 @@ param(
     # Minimum measured size gain before publishing. 5% is the safe archive default: do not replace
     # the source with an output that is larger or saves only a negligible amount. 0 disables the gate.
     [ValidateRange(0,100)][int]$MinGainPercent = 5,
+    # V3.29.11：实测收益不足（产物比源还大，或省不到门槛）时，自动换更激进的参数再编一次。
+    # 0 = 关闭（V3.29.10 及以前：完整编码 + 全解码校验跑完才发现不达标，然后整份丢弃）。
+    # 每次重试 AMF cqp 的 QP +4、x265 的 CRF +3；重试产物写另一个临时文件，只有真的更小才替换，
+    # 所以"本来就要丢弃的文件"只会多一次机会，不会让现在能正常发布的文件变差。
+    [ValidateRange(0,3)][int]$LowGainRetries = 2,
     # Output location: external preserves the historical mirrored output tree; source writes a
     # sibling *.hevc.mp4 beside each input. The source mode uses sidecar manifests to avoid rescanning
     # generated outputs and always writes to a different filename from the original.
@@ -94,6 +99,13 @@ param(
     [ValidateRange(160,1920)][int]$ThumbnailMaxEdge = 640,
     # JPEG quality for the cover (2-31, lower is better). 4 is about 38 KB at a 640 long edge.
     [ValidateRange(2,31)][int]$ThumbnailQuality = 4,
+    # V3.29.11 封面策略：源视频自带封面（attached_pic）时怎么办。
+    #   keep（默认）= 保留原有封面：能直通就直通（mjpeg / SAR 1:1 / 无旋转 / 未超长边与体积上限），
+    #                 超限才解码重编成规范化 mjpeg；源没有封面时照旧按 -Thumbnail 抽帧。
+    #   overwrite    = 即使源有封面也用抽帧封面覆盖它。
+    # 只在 -Thumbnail auto 时生效：显式给了 frame / source / none 就按显式值走，不被这个开关改写，
+    # 这样既有的清单指纹（thumbnailParamHash）口径不变，回填脚本 Add-VideoThumbnail.ps1 也不会漂移。
+    [ValidateSet("keep","overwrite")][string]$CoverPolicy = "keep",
     # Hardware decode via Direct3D11VA. Off by default on purpose: measured on the reference box
     # (i5-13400F + RX 6650 XT) it is SLOWER than software decode for 1080p H.264 (9.5x vs 13.3x) and
     # 4K HEVC 10-bit (7.3x vs 9.9x) because of surface copy/sync overhead. Kept as an opt-in for
@@ -3092,8 +3104,12 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
     # 封面临时文件路径：finally 里无条件引用，必须先初始化（strict mode 下未定义会盖掉原始异常）。
     $thumbCoverPath = ""; $thumbSource = "none"; $thumbStatus = "none"; $thumbBytes = 0L
     $thumbWidth = 0; $thumbHeight = 0; $thumbMode = [string]$Thumbnail
+    # V3.29.11：-CoverPolicy 只在 -Thumbnail auto 时改写"源有封面怎么办"，其余取值原样透传。
+    # 落到 effectiveThumbnail 上再参与指纹/清单/封面决策，既有清单口径（thumbnailParamHash）不变。
+    $effectiveThumbnail = if ($Thumbnail -eq "auto" -and $CoverPolicy -eq "overwrite") { "frame" } else { [string]$Thumbnail }
+    $thumbMode = [string]$effectiveThumbnail
     # 封面指纹独立于 encoderParamHash（D2）：改封面参数只影响封面决策与 WARN，不触发重压。
-    $currentThumbnailParamHash = Get-StringSha256 (Get-ThumbnailParamSignature $Thumbnail $ThumbnailPercent $ThumbnailMaxEdge $ThumbnailQuality)
+    $currentThumbnailParamHash = Get-StringSha256 (Get-ThumbnailParamSignature $effectiveThumbnail $ThumbnailPercent $ThumbnailMaxEdge $ThumbnailQuality)
 
 
     try {
@@ -3151,7 +3167,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
 
         if ((Test-Path -LiteralPath $dest) -and -not $Overwrite) {
-            $existing = Test-ExistingOutput -File $File -Dest $dest -ManifestPath $manifestPath -SourceBytes ([long]$sourceBytes) -CurrentEncoderParamHash ([string]$currentEncoderParamHash) -CurrentThumbnailParamHash ([string]$currentThumbnailParamHash) -ThumbnailMode ([string]$Thumbnail) -ResumeFingerprint $ResumeFingerprint -Index $Index -Total $Total
+            $existing = Test-ExistingOutput -File $File -Dest $dest -ManifestPath $manifestPath -SourceBytes ([long]$sourceBytes) -CurrentEncoderParamHash ([string]$currentEncoderParamHash) -CurrentThumbnailParamHash ([string]$currentThumbnailParamHash) -ThumbnailMode ([string]$effectiveThumbnail) -ResumeFingerprint $ResumeFingerprint -Index $Index -Total $Total
             if ($null -ne $existing.Status) { $status = $existing.Status }
             if ($null -ne $existing.SkipReason) { $skipReason = $existing.SkipReason }
             foreach ($metricName in $existing.Metrics.Keys) { Set-Variable -Name $metricName -Value $existing.Metrics[$metricName] }
@@ -3467,8 +3483,10 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
 
         $makeFfmpegPlan = {
-            param([string]$EncoderName, [string]$ThumbPath = "")
-            New-FfmpegArgs -File $File -VideoStream $v -AudioStreams $audioStreams -SubStreams $subStreams -NeedScale $needScale -ScaleFilter $(if ($needScale) { $scaleFilter } else { "" }) -ScaleWidth $outputWidth -ScaleHeight $outputHeight -Encoder $EncoderName -Profile $Profile -Preset $Preset -CRF $CRF -OutputPixelFormat $outputPixelFormat -OutputProfile $outputProfile -X265Pools $X265Pools -X265FrameThreads $X265FrameThreads -DecoderThreads $DecoderThreads -FilterThreads $FilterThreads -AmfRateControl $AmfRateControl -AmfQuality $AmfQuality -AmfQpI $AmfQpI -AmfQpP $AmfQpP -AmfVbaq ([bool]$AmfVbaq) -AmfPreAnalysis ([bool]$AmfPreAnalysis) -DeinterlaceFilter $deinterlaceFilter -HdrMasterDisplay $hdrMasterDisplay -HdrMaxCll $hdrMaxCll -HardwareDecode $fileHardwareDecode -HardwareScale ([bool]$fileHardwareScale) -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -PixelFormat $pixelFormat -ProgressRefreshSeconds $ProgressRefreshSeconds -Temp $temp -ThumbCoverPath $ThumbPath
+            param([string]$EncoderName, [string]$ThumbPath = "", [string]$TempOverride = "")
+            # V3.29.11：低收益重试要写另一个临时文件（成功才替换当前产物），所以临时路径可覆盖。
+            $planTemp = if ([string]::IsNullOrWhiteSpace($TempOverride)) { $temp } else { $TempOverride }
+            New-FfmpegArgs -File $File -VideoStream $v -AudioStreams $audioStreams -SubStreams $subStreams -NeedScale $needScale -ScaleFilter $(if ($needScale) { $scaleFilter } else { "" }) -ScaleWidth $outputWidth -ScaleHeight $outputHeight -Encoder $EncoderName -Profile $Profile -Preset $Preset -CRF $CRF -OutputPixelFormat $outputPixelFormat -OutputProfile $outputProfile -X265Pools $X265Pools -X265FrameThreads $X265FrameThreads -DecoderThreads $DecoderThreads -FilterThreads $FilterThreads -AmfRateControl $AmfRateControl -AmfQuality $AmfQuality -AmfQpI $AmfQpI -AmfQpP $AmfQpP -AmfVbaq ([bool]$AmfVbaq) -AmfPreAnalysis ([bool]$AmfPreAnalysis) -DeinterlaceFilter $deinterlaceFilter -HdrMasterDisplay $hdrMasterDisplay -HdrMaxCll $hdrMaxCll -HardwareDecode $fileHardwareDecode -HardwareScale ([bool]$fileHardwareScale) -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -PixelFormat $pixelFormat -ProgressRefreshSeconds $ProgressRefreshSeconds -Temp $planTemp -ThumbCoverPath $ThumbPath
         }
         $ffPlan = & $makeFfmpegPlan $actualEncoder
         $ffArgs = $ffPlan.Arguments
@@ -3483,7 +3501,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $thumbSource = "none"
         $thumbStatus = "none"
         $thumbBytes = 0L
-        if ($Thumbnail -ne "none") {
+        if ($effectiveThumbnail -ne "none") {
             $thumbCandidatePath = $temp + ".cover.jpg"
             $sourceCover = Get-CoverStream $probeStreams
             $outputAspect = if ($outputHeight -gt 0) { $outputWidth / [double]$outputHeight } else { 0.0 }
@@ -3506,22 +3524,22 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             $acceptedSource = "none"
             $failReason = ""
             # source 模式只继承、绝不取帧：源里没有封面就是"本文件不出封面"，这是正常结果不是失败。
-            if ($Thumbnail -eq "source" -and $null -eq $sourceCover) { $attempts = @(); $failReason = "SOURCE_HAS_NO_COVER" }
+            if ($effectiveThumbnail -eq "source" -and $null -eq $sourceCover) { $attempts = @(); $failReason = "SOURCE_HAS_NO_COVER" }
             foreach ($attempt in $attempts) {
                 if ($thumbWatch.Elapsed.TotalSeconds -ge $script:ThumbnailPhaseBudgetSeconds) { $failReason = "THUMBNAIL_TIMEOUT"; break }
                 $produced = $null
                 $producedSource = "none"
                 # auto/source 且源里确有封面：先尝试继承，规范化失败再按模式决定是否取帧。
-                if ($Thumbnail -in @("auto","source") -and $null -ne $sourceCover) {
+                if ($effectiveThumbnail -in @("auto","source") -and $null -ne $sourceCover) {
                     $produced = Export-SourceCover -Path $File.FullName -CoverStream $sourceCover -OutJpg $thumbCandidatePath -MaxEdge ([int]$attempt.Edge) -Quality ([int]$attempt.Quality) -LogPath $thumbLogPath
                     if ($null -ne $produced) { $producedSource = "source" } else { $failReason = "SOURCE_COVER_UNREADABLE" }
                 }
-                if ($null -eq $produced -and $Thumbnail -in @("auto","frame")) {
+                if ($null -eq $produced -and $effectiveThumbnail -in @("auto","frame")) {
                     $produced = New-ThumbnailImage -Path $File.FullName -Duration $duration -Percent $ThumbnailPercent -OutJpg $thumbCandidatePath -MaxEdge ([int]$attempt.Edge) -Quality ([int]$attempt.Quality) -VideoStream $v -VideoOrdinal 0 -LogPath $thumbLogPath
                     if ($null -ne $produced) { $producedSource = "frame" } else { $failReason = "FRAME_EXTRACT_FAILED" }
                 }
                 # source 模式没有回退路径：同一张读不出的封面重试三次只是多跑三次 ffmpeg。
-                if ($null -eq $produced -and $Thumbnail -eq "source" -and $null -ne $sourceCover) { break }
+                if ($null -eq $produced -and $effectiveThumbnail -eq "source" -and $null -ne $sourceCover) { break }
                 if ($null -eq $produced) { continue }
                 $verdict = Test-ThumbnailImage -Path $thumbCandidatePath -MaxEdge ([int]$attempt.Edge) -LogPath $thumbLogPath -ExpectedAspect $outputAspect -RequireAspectMatch ($producedSource -eq "frame")
                 if (-not $verdict.Ok) {
@@ -3545,18 +3563,20 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 $thumbBytes = [long]$finalVerdict.Bytes
                 $thumbWidth = [int]$finalVerdict.Width
                 $thumbHeight = [int]$finalVerdict.Height
-                Write-Log ("封面已生成：{0} | 来源={1} | {2}x{3} | {4:N1} KB{5}" -f $File.FullName,$thumbSource,$finalVerdict.Width,$finalVerdict.Height,($thumbBytes/1KB),$(if ($null -eq $accepted) { "（超过 60 KB 目标，已在硬上限内）" } else { "" })) "INFO" "thumbnail-created" @{ source=$File.FullName; output=$dest; thumbnailSource=$thumbSource; thumbnailBytes=$thumbBytes; width=$finalVerdict.Width; height=$finalVerdict.Height; seekSeconds=$(if ($thumbSource -eq "frame") { [double](Get-CoverSeekSeconds $duration $ThumbnailPercent) } else { $null }); targetBytes=$script:ThumbnailTargetBytes; hardMaxBytes=$script:ThumbnailHardMaxBytes; mode=$Thumbnail; percent=$ThumbnailPercent; maxEdge=$ThumbnailMaxEdge; quality=$ThumbnailQuality }
+                # 封面来源用"人话"再说一遍：source=沿用源封面，frame=抽帧；overwrite 时源封面是被主动换掉的。
+                $coverSourceText = if ($thumbSource -eq "source") { "沿用源封面" } elseif ($thumbSource -eq "frame" -and $null -ne $sourceCover) { "抽帧（已按 -CoverPolicy overwrite 覆盖源封面）" } elseif ($thumbSource -eq "frame") { "抽帧（源无封面）" } else { $thumbSource }
+                Write-Log ("封面已生成：{0} | 来源={1} | {2}x{3} | {4:N1} KB{5} | 封面策略={6}" -f $File.FullName,$coverSourceText,$finalVerdict.Width,$finalVerdict.Height,($thumbBytes/1KB),$(if ($null -eq $accepted) { "（超过 60 KB 目标，已在硬上限内）" } else { "" }),$CoverPolicy) "INFO" "thumbnail-created" @{ source=$File.FullName; output=$dest; thumbnailSource=$thumbSource; thumbnailBytes=$thumbBytes; width=$finalVerdict.Width; height=$finalVerdict.Height; seekSeconds=$(if ($thumbSource -eq "frame") { [double](Get-CoverSeekSeconds $duration $ThumbnailPercent) } else { $null }); targetBytes=$script:ThumbnailTargetBytes; hardMaxBytes=$script:ThumbnailHardMaxBytes; mode=$effectiveThumbnail; coverPolicy=$CoverPolicy; sourceHadCover=($null -ne $sourceCover); percent=$ThumbnailPercent; maxEdge=$ThumbnailMaxEdge; quality=$ThumbnailQuality }
             } else {
                 $thumbSource = "none"
                 try { if (Test-Path -LiteralPath $thumbCandidatePath) { Remove-Item -LiteralPath $thumbCandidatePath -Force } } catch { Write-SwallowedException "delete-failed-cover" $_.Exception.Message }
                 if ($failReason -eq "SOURCE_HAS_NO_COVER") {
-                    Write-Log ("源文件没有封面，-Thumbnail source 不为它生成封面（不取帧）：{0}" -f $File.FullName) "INFO" "thumbnail-skipped-no-source-cover" @{ source=$File.FullName; mode=$Thumbnail }
+                    Write-Log ("源文件没有封面，-Thumbnail source 不为它生成封面（不取帧）：{0}" -f $File.FullName) "INFO" "thumbnail-skipped-no-source-cover" @{ source=$File.FullName; mode=$effectiveThumbnail; coverPolicy=$CoverPolicy }
                 } else {
                     # 状态写 failed 而不是 none：否则下次无法区分"用户本来就要 none"和"auto 曾经失败"，
                     # 断点续跑会把一次偶发失败永久固化成无封面。
                     $thumbStatus = "failed"
                     $script:ThumbnailFailedCount++
-                    Write-Log ("封面生成失败，按无封面发布（本文件仍正常编码）：{0} | 模式={1} | 原因={2}" -f $File.FullName,$Thumbnail,$failReason) "WARN" "thumbnail-failed" @{ source=$File.FullName; mode=$Thumbnail; reason=$failReason; maxEdge=$ThumbnailMaxEdge; quality=$ThumbnailQuality }
+                    Write-Log ("封面生成失败，按无封面发布（本文件仍正常编码）：{0} | 模式={1} | 封面策略={2} | 原因={3}" -f $File.FullName,$effectiveThumbnail,$CoverPolicy,$failReason) "WARN" "thumbnail-failed" @{ source=$File.FullName; mode=$effectiveThumbnail; coverPolicy=$CoverPolicy; reason=$failReason; maxEdge=$ThumbnailMaxEdge; quality=$ThumbnailQuality }
                 }
             }
             if ($thumbCoverPath) {
@@ -3696,6 +3716,76 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             throw "FFmpeg 编码失败，退出码：$($encodeResult.ExitCode)。stderr 日志：$fileLogPath。末尾信息：$tail"
         }
         if (-not (Test-Path -LiteralPath $temp) -or (Get-Item -LiteralPath $temp).Length -lt 1024) { throw "输出文件不存在或异常过小" }
+
+        # ---- V3.29.11 低收益自动重试（-LowGainRetries）----
+        # 全解码校验按分钟算，而"产物比源还大"在编码结束那一刻就已经知道了。这里先按真实体积判一次：
+        # 不达标且还有额度，就换更激进的参数重编到另一个临时文件，只有真的更小才替换当前产物。
+        # 影响面只有"本来就要被门槛整份丢弃"的文件——现在能正常发布的文件一个字节都不会变。
+        $lowGainRetryCount = 0
+        $lowGainRetryTrail = New-Object System.Collections.Generic.List[string]
+        while ($LowGainRetries -gt 0 -and $lowGainRetryCount -lt $LowGainRetries -and $MinGainPercent -gt 0 -and -not $Plan) {
+            $currentBytes = [long](Get-Item -LiteralPath $temp).Length
+            $currentGain = if ($sourceBytes -gt 0) { [math]::Round((1 - ($currentBytes / [double]$sourceBytes)) * 100, 2) } else { 0.0 }
+            if ($currentGain -ge $MinGainPercent) { break }
+            if (Test-QueueCancelled) { break }
+            $nextQpI = [int]$AmfQpI; $nextQpP = [int]$AmfQpP; $nextCrf = [int]$CRF
+            if ($actualEncoder -eq "amf-hevc" -and $AmfRateControl -eq "cqp") {
+                $nextQpI = [math]::Min(40, $nextQpI + 4); $nextQpP = [math]::Min(42, $nextQpP + 4)
+                if ($nextQpI -eq [int]$AmfQpI -and $nextQpP -eq [int]$AmfQpP) {
+                    Write-Log ("收益不足，但 AMF QP 已到重试上限（qp_i=$AmfQpI / qp_p=$AmfQpP），不再重试：{0}" -f $File.FullName) "WARN" "low-gain-retry-exhausted" @{ source=$File.FullName; encoder=$actualEncoder; qpI=$AmfQpI; qpP=$AmfQpP }
+                    break
+                }
+                $escalationText = "AMF QP $AmfQpI/$AmfQpP → $nextQpI/$nextQpP"
+            } elseif ($actualEncoder -eq "x265") {
+                $nextCrf = [math]::Min(40, $nextCrf + 3)
+                if ($nextCrf -eq [int]$CRF) {
+                    Write-Log ("收益不足，但 x265 CRF 已到重试上限（CRF=$CRF），不再重试：{0}" -f $File.FullName) "WARN" "low-gain-retry-exhausted" @{ source=$File.FullName; encoder=$actualEncoder; crf=$CRF }
+                    break
+                }
+                $escalationText = "x265 CRF $CRF → $nextCrf"
+            } else {
+                Write-Log ("收益不足，但当前速率控制（编码器={0} / {1}）没有可靠的更省旋钮，不重试：{2}" -f $actualEncoder,$AmfRateControl,$File.FullName) "WARN" "low-gain-retry-unsupported" @{ source=$File.FullName; encoder=$actualEncoder; amfRateControl=$AmfRateControl }
+                break
+            }
+            # 重试产物与当前产物同目录，得先放得下：空间不够就老实放弃，别把盘写满。
+            $freeVar = Get-Variable -Name outputDriveFreeBytes -ErrorAction SilentlyContinue
+            if ($null -ne $freeVar -and [long]$freeVar.Value -gt 0 -and [long]$freeVar.Value -lt ($currentBytes + 64MB)) {
+                Write-Log ("收益不足，但输出盘剩余空间不够再放一份重试产物（剩余 {0:N0} MB / 需要约 {1:N0} MB），不重试：{2}" -f ([long]$freeVar.Value/1MB),(($currentBytes + 64MB)/1MB),$File.FullName) "WARN" "low-gain-retry-no-space" @{ source=$File.FullName; freeBytes=[long]$freeVar.Value; currentBytes=$currentBytes }
+                break
+            }
+            $attemptNo = $lowGainRetryCount + 1
+            # 重试产物必须保留原扩展名：ffmpeg 靠扩展名认输出容器，xxx.mp4.retry1 会直接
+            # "Unable to find a suitable output format"（实测退出码 -22）。
+            $retryTemp = [IO.Path]::Combine([IO.Path]::GetDirectoryName($temp), ([IO.Path]::GetFileNameWithoutExtension($temp) + ".retry$attemptNo" + [IO.Path]::GetExtension($temp)))
+            try { if (Test-Path -LiteralPath $retryTemp) { Remove-Item -LiteralPath $retryTemp -Force } } catch { Write-SwallowedException "delete-stale-retry-temp" $_.Exception.Message }
+            # 参数就地抬高：后续的清单指纹、CSV 行、ffmpeg 参数日志都读这几个变量，必须记成实际用的值。
+            $AmfQpI = $nextQpI; $AmfQpP = $nextQpP; $CRF = $nextCrf
+            $retryPlan = & $makeFfmpegPlan $actualEncoder $thumbCoverPath $retryTemp
+            $retryArgs = $retryPlan.Arguments
+            Write-Log ("收益不足（{0:N2} MB → {1:N2} MB，{2:N2}%，门槛 {3}%），自动更激进重试 {4}/{5}：{6} | {7}" -f $srcMB,($currentBytes/1MB),$currentGain,$MinGainPercent,$attemptNo,$LowGainRetries,$escalationText,$File.FullName) "WARN" "low-gain-retry" @{ source=$File.FullName; encoder=$actualEncoder; attempt=$attemptNo; maxAttempts=$LowGainRetries; escalation=$escalationText; currentBytes=$currentBytes; currentGainPercent=$currentGain; minGainPercent=$MinGainPercent; qpI=$AmfQpI; qpP=$AmfQpP; crf=$CRF } -Key -Tone warn
+            $retryResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$retryArgs.ToArray()) -DurationSeconds $duration -Index $Index -Total $Total -DisplayName ($File.Name + " [重试 $attemptNo]") -SourcePath $File.FullName -StderrLog ($fileLogPath + ".retry$attemptNo.log")
+            $lowGainRetryCount = $attemptNo
+            if ($retryResult.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $retryTemp) -or (Get-Item -LiteralPath $retryTemp).Length -lt 1024) {
+                try { if (Test-Path -LiteralPath $retryTemp) { Remove-Item -LiteralPath $retryTemp -Force } } catch { Write-SwallowedException "delete-failed-retry-temp" $_.Exception.Message }
+                Write-Log ("更激进重试编码失败（退出码 {0}），放弃重试，保留原参数产物并照常按门槛判定：{1}" -f $retryResult.ExitCode,$File.FullName) "WARN" "low-gain-retry-failed" @{ source=$File.FullName; attempt=$attemptNo; exitCode=$retryResult.ExitCode }
+                break
+            }
+            $retryBytes = [long](Get-Item -LiteralPath $retryTemp).Length
+            $retryGain = if ($sourceBytes -gt 0) { [math]::Round((1 - ($retryBytes / [double]$sourceBytes)) * 100, 2) } else { 0.0 }
+            if ($retryBytes -lt $currentBytes) {
+                try { Remove-Item -LiteralPath $temp -Force } catch { Write-SwallowedException "delete-superseded-temp" $_.Exception.Message }
+                Move-Item -LiteralPath $retryTemp -Destination $temp -Force
+                $encodeResult = $retryResult
+                $encodeSeconds = [math]::Round($encodeSeconds + $retryResult.ElapsedSeconds, 2)
+                $lowGainRetryTrail.Add(("{0} → {1:N2} MB（收益 {2:N2}%）" -f $escalationText,($retryBytes/1MB),$retryGain))
+                Write-Log ("重试产物更小（{0:N2} MB → {1:N2} MB，收益 {2:N2}%），已替换当前产物：{3}" -f ($currentBytes/1MB),($retryBytes/1MB),$retryGain,$File.FullName) "INFO" "low-gain-retry-adopted" @{ source=$File.FullName; attempt=$attemptNo; previousBytes=$currentBytes; retryBytes=$retryBytes; retryGainPercent=$retryGain } -Key -Tone decision
+            } else {
+                try { Remove-Item -LiteralPath $retryTemp -Force } catch { Write-SwallowedException "delete-useless-retry-temp" $_.Exception.Message }
+                Write-Log ("重试产物没有更小（{0:N2} MB，当前 {1:N2} MB），停止重试：{2}" -f ($retryBytes/1MB),($currentBytes/1MB),$File.FullName) "WARN" "low-gain-retry-no-gain" @{ source=$File.FullName; attempt=$attemptNo; retryBytes=$retryBytes; currentBytes=$currentBytes }
+                break
+            }
+        }
+
         Write-Log "编码结束，开始输出容器/流信息校验：$($File.Name)" "INFO" "validation-start" @{ source=$File.FullName; temp=$temp }
         if (-not $NoProgress) {
             Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status "文件 $Index/$Total 输出校验：$($File.Name)" -PercentComplete ([math]::Min(99.9,((($Index - 0.01) / [math]::Max(1,$Total)) * 100.0)))
@@ -3725,8 +3815,10 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             $reduction = $gainPercent
             $largerThanSource = $tempBytes -gt $sourceBytes
             $status = "SKIPPED_NOT_SMALLER"
-            $skipReason = "GAIN_BELOW_THRESHOLD: source=$sourceBytes output=$tempBytes gain=$gainPercent% threshold=$MinGainPercent%"
-            Write-Log ("跳过（收益不足）：{0} | {1:N2} MB -> {2:N2} MB（{3:N2}%，门槛 {4}%），不发布，源文件保持原样" -f $File.FullName,$srcMB,$outMB,$gainPercent,$MinGainPercent) "WARN" "file-skipped-low-gain" @{ source=$File.FullName; output=$dest; sourceBytes=$sourceBytes; outputBytes=$tempBytes; gainPercent=$gainPercent; minGainPercent=$MinGainPercent; status=$status } -Key -Tone warn
+            $retryNote = if ($lowGainRetryCount -le 0) { "" } elseif ($lowGainRetryTrail.Count -gt 0) { "；已自动更激进重试 $lowGainRetryCount 次（$($lowGainRetryTrail -join '；')）仍不达标" } else { "；已自动更激进重试 $lowGainRetryCount 次但没产出更小的产物，仍不达标" }
+            $skipReason = "GAIN_BELOW_THRESHOLD: source=$sourceBytes output=$tempBytes gain=$gainPercent% threshold=$MinGainPercent% retries=$lowGainRetryCount"
+            $gainWord = if ($largerThanSource) { "压完反而比源大" } else { "只省了 $gainPercent%" }
+            Write-Log ("跳过（收益不足）：{0} | 原因：{1}（源 {2:N2} MB → 产物 {3:N2} MB，{4:N2}%，门槛 {5}%）{6} | 不发布，源文件保持原样" -f $File.Name,$gainWord,$srcMB,$outMB,$gainPercent,$MinGainPercent,$retryNote) "WARN" "file-skipped-low-gain" @{ source=$File.FullName; output=$dest; sourceBytes=$sourceBytes; outputBytes=$tempBytes; gainPercent=$gainPercent; minGainPercent=$MinGainPercent; lowGainRetries=$lowGainRetryCount; status=$status } -Key -Tone warn
             return
         }
 
@@ -3797,7 +3889,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             # 因此它只是记录，不参与复用判定。
             outputVideoStreamCount = [int]$verify.VideoStreamCount
             # 封面决策全部可选，旧清单缺失即"没有封面信息"（D1：不升 kitVersion，靠字段存在性判断）。
-            thumbnailMode = [string]$Thumbnail
+            thumbnailMode = [string]$effectiveThumbnail
             thumbnailSource = [string]$thumbSource
             thumbnailStatus = [string]$thumbStatus
             thumbnailWidth = [int]$thumbWidth
@@ -3857,7 +3949,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $validationLevel = if ($NoDecodeVerify) { "STRUCTURE_ONLY" } else { "FULL_DECODE" }
         $estimateNote = if ($estimateCountedInBatchTotal -and $estimatedEncodeSeconds -gt 0) { " | 估时 {0}（实际 {1}，偏差 {2:N0}%）" -f (Format-Clock $estimatedEncodeSeconds),(Format-Clock ($encodeSeconds + $estimateSampleElapsedSeconds)),((($encodeSeconds + $estimateSampleElapsedSeconds) - $estimatedEncodeSeconds) / $estimatedEncodeSeconds * 100) } else { "" }
         $thumbNote = if ($thumbStatus -eq "created") { " | 封面={0}x{1}/{2}KB" -f $thumbWidth,$thumbHeight,[math]::Round($thumbBytes / 1KB, 0) } else { "" }
-        Write-Log ("成功：{0} | {1:N2} MB -> {2:N2} MB | 缩减 {3:N2}% | 压缩比 {4}:1 | 编码器={5} | {6:N2} FPS | 实时倍速 {7:N2}x | 验证={8}{9}{10}" -f $dest,$srcMB,$outMB,$reduction,$ratio,$actualEncoder,$encodeFPS,$realTimeFactor,$validationLevel,$estimateNote,$thumbNote) "INFO" "file-success" @{ source=$File.FullName; output=$dest; status="SUCCESS"; index=$Index; total=$Total; resolutionClass=$resolutionClass; outputResolutionClass=$outputResolutionClass; width=$width; height=$height; displayWidth=$displayWidth; displayHeight=$displayHeight; outputWidth=$outputWidth; outputHeight=$outputHeight; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; framesEncoded=$encodedFrameCount; encodeFPS=$encodeFPS; realtimeFactor=$realTimeFactor; encodeSeconds=$encodeSeconds; validationLevel=$validationLevel; actualEncoder=$actualEncoder; thumbnailMode=[string]$thumbMode; thumbnailSource=[string]$thumbSource; thumbnailStatus=[string]$thumbStatus; thumbnailWidth=[int]$thumbWidth; thumbnailHeight=[int]$thumbHeight; thumbnailBytes=[long]$thumbBytes; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimateDeviationPercent=$(if ($estimateCountedInBatchTotal -and $estimatedEncodeSeconds -gt 0) { [math]::Round((($encodeSeconds + $estimateSampleElapsedSeconds) - $estimatedEncodeSeconds) / $estimatedEncodeSeconds * 100,0) } else { $null }); ffmpegLog=$fileLogPath } -Key -Tone ok
+        Write-Log ("成功：{0} | 压缩率 {1:N2}%（{2:N2} MB → {3:N2} MB，压缩比 {4}:1）| 编码器={5} | {6:N2} FPS | 实时倍速 {7:N2}x | 验证={8}{9}{10} | 输出={11}" -f (Split-Path -Leaf $dest),$reduction,$srcMB,$outMB,$ratio,$actualEncoder,$encodeFPS,$realTimeFactor,$validationLevel,$estimateNote,$thumbNote,$dest) "INFO" "file-success" @{ source=$File.FullName; output=$dest; status="SUCCESS"; index=$Index; total=$Total; resolutionClass=$resolutionClass; outputResolutionClass=$outputResolutionClass; width=$width; height=$height; displayWidth=$displayWidth; displayHeight=$displayHeight; outputWidth=$outputWidth; outputHeight=$outputHeight; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; framesEncoded=$encodedFrameCount; encodeFPS=$encodeFPS; realtimeFactor=$realTimeFactor; encodeSeconds=$encodeSeconds; validationLevel=$validationLevel; actualEncoder=$actualEncoder; thumbnailMode=[string]$thumbMode; thumbnailSource=[string]$thumbSource; thumbnailStatus=[string]$thumbStatus; thumbnailWidth=[int]$thumbWidth; thumbnailHeight=[int]$thumbHeight; thumbnailBytes=[long]$thumbBytes; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimateDeviationPercent=$(if ($estimateCountedInBatchTotal -and $estimatedEncodeSeconds -gt 0) { [math]::Round((($encodeSeconds + $estimateSampleElapsedSeconds) - $estimatedEncodeSeconds) / $estimatedEncodeSeconds * 100,0) } else { $null }); ffmpegLog=$fileLogPath } -Key -Tone ok
     }
     catch {
         $catchRan = $true
@@ -3872,7 +3964,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             $skipReason = "not-media"
             Write-Log "跳过（不是媒体文件）：$($File.FullName)" "WARN" "file-skip-not-media" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; error=$errorText }
         } else {
-            Write-Log "失败：$($File.FullName) | $errorText" "ERROR" "file-failed" @{ source=$File.FullName; output=$dest; status="FAILED"; index=$Index; total=$Total; error=$errorText; ffmpegLog=$fileLogPath }
+            Write-Log ("失败：{0} | 原因：{1} | 日志：{2}" -f $File.Name,$errorText,$fileLogPath) "ERROR" "file-failed" @{ source=$File.FullName; output=$dest; status="FAILED"; index=$Index; total=$Total; error=$errorText; ffmpegLog=$fileLogPath }
         }
     }
     finally {
@@ -3908,6 +4000,21 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         if ($thumbCoverPath -and -not ($status -ne "SUCCESS" -and $KeepFailedTemp)) {
             if ([IO.File]::Exists($thumbCoverPath)) {
                 try { [IO.File]::Delete($thumbCoverPath) } catch { Write-SwallowedException "delete-cover-temp" $_.Exception.Message }
+            }
+        }
+        # V3.29.11：低收益重试的临时产物（$temp.retryN）不能靠上面的 $temp 那一条兜住——重试中途
+        # 抛异常时它会留在盘上。无条件清掉：能走到这里说明本次重试已经收口，产物要么已并入 $temp，
+        # 要么已被判定无用。
+        if ($temp) {
+            try {
+                # 与重试时的命名同口径：<无扩展名>.retryN<原扩展名>，所以通配符要落在扩展名之前。
+                $retryLeftovers = @([IO.Directory]::GetFiles([IO.Path]::GetDirectoryName($temp), ([IO.Path]::GetFileNameWithoutExtension($temp) + ".retry*")))
+            } catch {
+                $retryLeftovers = @()
+                Write-SwallowedException "enumerate-retry-temp" $_.Exception.Message
+            }
+            foreach ($retryLeftover in $retryLeftovers) {
+                try { [IO.File]::Delete($retryLeftover) } catch { Write-SwallowedException "delete-retry-temp" $_.Exception.Message }
             }
         }
         if ($status -eq "SUCCESS" -and $encodeSeconds -gt 0 -and $sourceBytes -gt 0) {
@@ -4002,7 +4109,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         } elseif ($status -ne "SUCCESS" -and $status -notlike "SKIPPED*" -and $status -ne "PLANNED") {
             Write-Log "文件结束状态：$status | $($File.FullName)" "ERROR" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; error=$errorText }
         } elseif ($status -like "SKIPPED*" -or $status -eq "PLANNED") {
-            Write-Log "文件结束状态：$status | $($File.FullName)" "INFO" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; reason=$skipReason }
+            Write-Log ("文件结束状态：{0} | {1} | 原因：{2}" -f $status,(Split-Path -Leaf $File.FullName),$skipReason) "INFO" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; reason=$skipReason }
         } else {
             Write-Log "文件处理完成：$($File.FullName)" "INFO" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total }
         }
@@ -4021,10 +4128,14 @@ $policyText = switch ($Encoder) {
     "amf-hevc" { "固定 AMF hevc_amf（$AmfRateControl quality=$AmfQuality QP $AmfQpI/$AmfQpP）" }
     default { "固定 x265 $Preset（CRF $CRF，pools $X265Pools/ft $X265FrameThreads）" }
 }
-$guardText = "收益门槛 $(if ($MinGainPercent -gt 0) { "$MinGainPercent%，不足不发布" } else { "关闭（变大也发布）" }) · 隔行 $(if ($InterlacePolicy -eq "auto") { "auto（bwdif 去隔行）" } else { "skip（保护性跳过）" }) · 预估采样 $(if ($EstimateSampleSeconds -gt 0) { "$EstimateSampleSeconds 秒" } else { "关闭" }) · 温控 $(if ($ThermalMaxC -gt 0) { "$ThermalMaxC℃ 停 / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃" } else { "关闭" }) · 挂起看门狗 $(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" })"
-Write-Log "本批任务：$resolvedInput → $($script:OutputRoot)（$modeText）| Profile=$Profile | $(if ($Plan) { "计划模式：只判定，不编码、不写产物" } else { "开始执行" })" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; resumeFingerprint=$ResumeFingerprint; plan=[bool]$Plan; logDirectory=$script:LogFile } -Key -Tone batch
+$gainGuardText = if ($MinGainPercent -gt 0) {
+    if ($LowGainRetries -gt 0) { "$MinGainPercent%，不足不发布（不达标先自动更激进重试 $LowGainRetries 次）" } else { "$MinGainPercent%，不足不发布" }
+} else { "关闭（变大也发布）" }
+$coverGuardText = if ($CoverPolicy -eq "overwrite") { "覆盖（源有封面也抽帧替换）" } else { "保留原有（默认）" }
+$guardText = "收益门槛 $gainGuardText · 封面策略 $coverGuardText · 隔行 $(if ($InterlacePolicy -eq "auto") { "auto（bwdif 去隔行）" } else { "skip（保护性跳过）" }) · 预估采样 $(if ($EstimateSampleSeconds -gt 0) { "$EstimateSampleSeconds 秒" } else { "关闭" }) · 温控 $(if ($ThermalMaxC -gt 0) { "$ThermalMaxC℃ 停 / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃" } else { "关闭" }) · 挂起看门狗 $(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" })"
+Write-Log "本批任务：$resolvedInput → $($script:OutputRoot)（$modeText）| Profile=$Profile | $(if ($Plan) { "计划模式：只判定，不编码、不写产物" } else { "开始执行" })" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; lowGainRetries=$LowGainRetries; coverPolicy=$CoverPolicy; resumeFingerprint=$ResumeFingerprint; plan=[bool]$Plan; logDirectory=$script:LogFile } -Key -Tone batch
 Write-Log "编码策略：$policyText" "INFO" "batch-start-policy" @{ encoder=$Encoder; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; preset=$Preset; crf=$CRF } -Key -Tone decision
-Write-Log "保护策略：$guardText" "INFO" "batch-start-guard" @{ minGainPercent=$MinGainPercent; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; thermalMaxC=$ThermalMaxC; stallTimeoutSeconds=$StallTimeoutSeconds } -Key -Tone decision
+Write-Log "保护策略：$guardText" "INFO" "batch-start-guard" @{ minGainPercent=$MinGainPercent; lowGainRetries=$LowGainRetries; coverPolicy=$CoverPolicy; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; thermalMaxC=$ThermalMaxC; stallTimeoutSeconds=$StallTimeoutSeconds } -Key -Tone decision
 if ($Plan -and $script:SourceOutputMode) {
     Write-Log "计划模式不写入源目录：计划报表与日志位于 $logDir" "INFO" "plan-log-location" @{ logDir=$logDir; inputRoot=$script:InputRoot } -Key -Tone note
 }

@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.10
+Package version: 3.29.11
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.10): 修掉两个既有失败测试的根因（图片基准与上传回归都在读 V3.25.15 之前的报表落点，顺带修好基准 CSV/JSON 的 Quality 列），新增一键流水线 Invoke-Pipeline.ps1 与 GitHub Actions 工作流。编码参数与输出结构不变；selftest 154 核心 / 176 含引擎，文档一致性 34/34，全量 48 个测试脚本全绿。
+Consistency (V3.29.11): 封面策略 `-CoverPolicy keep|overwrite`（默认保留源封面）、收益不足自动更激进重试 `-LowGainRetries`（默认 2，修掉"完整编码+全解码校验跑完才发现压完更大然后整份丢弃"）、引擎与队列两层日志改成用户可读（跳过/失败给原因，成功行给压缩率）、队列可设日志保存路径（CLI `--log-dir`、TUI F10 第 9 项，改完记住）。编码参数与输出结构不变；selftest 155 核心 / 177 含引擎，文档一致性 34/34，全量 48 个测试脚本全绿。

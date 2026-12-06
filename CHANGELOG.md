@@ -1,5 +1,40 @@
 # Changelog
 
+## V3.29.11 — 封面策略、收益不足自动重试、用户可读日志、可设日志路径（2026-12-07）
+
+编码参数、输出结构、清单字段、退出码都没动，已压好的产物不需要重压。这一版来自一次实际使用反馈：一个 4K60 高码率源"直接被跳过"，日志只有一句状态码；顺手把封面、日志可读性和日志落点一起补上。
+
+**封面：源有封面时怎么办，变成一个显式选项。**
+
+- 新增 `-CoverPolicy keep|overwrite`，默认 `keep`（保留原有）。只在 `-Thumbnail auto` 下生效：`overwrite` 等价于把有效模式改成 `frame`，即源里已有封面也抽帧替换；`keep` 沿用源封面（能直通就直通，超限才规范化）。
+- 有效模式落在一个 `$effectiveThumbnail` 上，贯穿指纹、既有产物判定、清单 `thumbnailMode`、封面决策与日志；`Get-ThumbnailParamSignature` 的签名与实现保持不变，避免与 `Add-VideoThumbnail.ps1` 里的副本漂移（`Test-Thumbnail.ps1` 会比对）。
+- 封面日志改成能看出封面从哪来：`来源=沿用源封面 / 抽帧（源无封面）/ 抽帧（已按 -CoverPolicy overwrite 覆盖源封面）`，并带 `封面策略=`。批次保护策略行与 `batch-start` 数据都加了 `coverPolicy`。
+
+**bug fix：压完比源还大时，不再白跑一遍再整份丢弃。**
+
+- 现象：`羽川翼_1.mp4`（H.264 Main 4096×2160@59.94、52 Mbps、276.79 s）按 movie 档 AMF CQP 22/24 压完是 1,960.35 MB，比源 1,740.18 MB 还大（收益 -12.65%，门槛 5%），完整编码 + 全解码校验跑完 5 分 24 秒才判 `SKIPPED_NOT_SMALLER`。编码前预估其实已经 WARN 过"预计缩减 4.62% / 门槛 5%"，但默认不因预估跳过，于是照旧白跑。
+- 修法：新增 `-LowGainRetries`（`ValidateRange(0,3)`，默认 2，0 = 关闭）。编码结束后、全解码校验之前先按真实体积判一次；不达标且还有额度时，AMF cqp 的 QP +4（上限 40/42）、x265 的 CRF +3（上限 40），重编到另一个保留原扩展名的临时文件（`<无扩展名>.retryN<原扩展名>`），只有真的更小才替换当前产物。
+- 重试失败、输出盘空间不够、参数已到顶、队列取消都会放弃并保留原产物，照常按门槛判定；跳过原因追加 `retries=N`，跳过日志写明重试轨迹；`finally` 无条件清理 `.retry*` 临时文件。新增事件 `low-gain-retry`、`low-gain-retry-adopted`、`low-gain-retry-failed`、`low-gain-retry-no-gain`、`low-gain-retry-exhausted`、`low-gain-retry-unsupported`、`low-gain-retry-no-space`。
+- 代价说明：默认开启后，一个注定要被丢弃的文件最多多编 2 次。要旧行为就显式 `-LowGainRetries 0`；`Test-Video-MinGain.ps1` 的"门槛丢弃"用例就是显式关掉重试来保住原断言。
+
+**日志：给人看，不是给状态码看。**
+
+- 引擎成功行：`成功：{文件名} | 压缩率 {reduction}%（{源} MB → {产物} MB，压缩比 {ratio}:1）| … | 输出={dest}`。
+- 引擎跳过行：`跳过（收益不足）：{文件名} | 原因：压完反而比源大 / 只省了 x%（源 → 产物，gain%，门槛 N%）[；已自动更激进重试 N 次（轨迹）仍不达标] | 不发布，源文件保持原样`；失败行：`失败：{文件名} | 原因：{errorText} | 日志：{fileLogPath}`；`文件结束状态` 行补 `| 原因：{skipReason}`。事件名与 `GAIN_BELOW_THRESHOLD: source=` 前缀一律不变（契约测试依赖）。
+- 队列 TUI：跳过行改成 `跳过：{中文原因}`——15 种 `SKIPPED_*` 映射成人话，`SKIPPED_NOT_SMALLER` 走 `DescribeLowGain` 给出"压完反而比源大 / 压完几乎没省（源→产物），已自动更激进重试 N 次仍不达标"；完成行由 `比率 {ratio}%` 改成 `压缩率 {100-ratio}%`（宽度够时再补 `源 → 产物`）。CSV 报表列没动。
+
+**日志保存路径：可设，并且记住。**
+
+- 队列新增日志目录设置：`fbe-queue --log-dir <目录>`，不给时读状态快照里记住的值（仍过一遍写探针，不可用就回落默认位置）；TUI 的 F10 设置页从 6 项扩到 9 项 + 关闭，新增"封面策略 / 低收益重试 / 日志保存路径"，改完写进状态文件。引擎侧 `-LogDirectory` 早已支持，本次只把它接到队列上。
+
+**测试与文档同步。**
+
+- `Test-Video-MinGain.ps1` 新增重试用例（断言 `low-gain-retry` 事件 ≥1、无 `low-gain-retry-exhausted`、非 `_logs` 目录无 `*.retry*` 残留、成功/仍跳过两条分支自洽），26 → 32 项断言。
+- 队列自检新增 1 项"收益不足的跳过行说人话"：核心 154 → 155、含引擎 176 → 177；`queue/README.md`、`docs/CODE-MAP.md`、`docs/QUICKSTART.md` 的 `queue-selftest` 标记与正文数字同步。
+- CODE-MAP §6 补 `-LowGainRetries` 与 `-CoverPolicy` 两行参数落点，`-MinGainPercent` 的生效点改成"编码后先按真实体积判、不达标先重试，再做全解码校验与发布判定"。
+
+自检 155 核心 / 177 含引擎，文档一致性 34/34，全量 48 个 `Test-*.ps1` 全绿。
+
 ## V3.29.10 — 两个既有失败测试的根因修复 + 一键流水线（2026-12-07）
 
 编码参数、输出结构、清单字段、退出码都没动，已压好的产物不需要重压。这一版只做两件事：把全量回归里长期红着的两个脚本修绿，并给"改完到发布"加一条固定入口。

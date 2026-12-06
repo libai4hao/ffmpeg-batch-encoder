@@ -158,10 +158,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 154;
+    public const int CoreCheckCount = 155;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 176;
+    public const int EngineCheckCount = 177;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -885,13 +885,27 @@ public static class SelfTest
             FinishedUtc = now.AddSeconds(-1)
         };
         var pending = new Segment { State = SegmentState.Pending, Inputs = { @"D:\in\d.mp4" } };
+        // V3.29.11：这条是"用户实际踩到的那一行"——4K60 高码率源压完反而更大，被判 SKIPPED_NOT_SMALLER。
+        // 断言它显示的是人话（体积变化 + 重试次数），而不是 GAIN_BELOW_THRESHOLD 原文。
+        // 故意不进 batch：批次的计数断言按 4 段写死，多一段会把它们全带偏。
+        var lowGainSkipped = new Segment
+        {
+            State = SegmentState.Completed,
+            Inputs = { @"D:\in\e.mp4" },
+            FileStatus = "SKIPPED_NOT_SMALLER",
+            SkipReason = "GAIN_BELOW_THRESHOLD: source=1824705793 output=2055123148 gain=-12.65% threshold=5% retries=2",
+            SourceBytes = 1824705793,
+            OutputBytes = 2055123148,
+            StartedUtc = now.AddSeconds(-6),
+            FinishedUtc = now.AddSeconds(-1)
+        };
 
         var batch = new Batch { MediaKind = MediaKind.Video };
         batch.Segments.AddRange(new[] { done, skipped, failed, pending });
 
         var summary = batch.Summarize(now);
-        Add("展示", "完成行给出压制比率与耗时",
-            QueueTui.BuildSegmentLine(done, now).Contains("比率 38%", StringComparison.Ordinal)
+        Add("展示", "完成行在文件名后给出压缩率与耗时",
+            QueueTui.BuildSegmentLine(done, now).Contains("压缩率 62%", StringComparison.Ordinal)
             && QueueTui.BuildSegmentLine(done, now).Contains("2s", StringComparison.Ordinal),
             QueueTui.BuildSegmentLine(done, now));
         Add("展示", "失败行给出关键原因（过长截断，不让一行吃掉整个屏幕）",
@@ -901,6 +915,11 @@ public static class SelfTest
         Add("展示", "跳过行单独标注原因，不混进成功数",
             QueueTui.BuildSegmentLine(skipped, now).Contains("跳过", StringComparison.Ordinal) && summary.Skipped == 1,
             QueueTui.BuildSegmentLine(skipped, now));
+        Add("展示", "收益不足的跳过行说人话：给体积变化与重试次数，不甩状态码原文",
+            QueueTui.BuildSegmentLine(lowGainSkipped, now).Contains("压完反而比源大", StringComparison.Ordinal)
+            && QueueTui.BuildSegmentLine(lowGainSkipped, now).Contains("重试 2 次", StringComparison.Ordinal)
+            && !QueueTui.BuildSegmentLine(lowGainSkipped, now).Contains("GAIN_BELOW_THRESHOLD", StringComparison.Ordinal),
+            QueueTui.BuildSegmentLine(lowGainSkipped, now));
         Add("展示", "批次汇总：成功/跳过/失败/待处理/总数与总耗时",
             summary.Ok == 1 && summary.Skipped == 1 && summary.Failed == 1 && summary.Pending == 1
             && summary.Total == 4 && Math.Abs(summary.Elapsed.TotalSeconds - 9) < 0.001,

@@ -72,7 +72,7 @@ public sealed class EngineRunner
 {
     private readonly QueueStore _store;
     private readonly string _repoRoot;
-    private readonly string _logDir;
+    private string _logDir;
     private readonly string _pwsh;
     private readonly Func<IJobObject> _jobFactory;
 
@@ -119,6 +119,16 @@ public sealed class EngineRunner
     public string PwshPath => _pwsh;
     public string RepoRoot => _repoRoot;
     public string LogDir => _logDir;
+
+    /// <summary>
+    /// V3.29.11：改日志目录（TUI 设置页）。只影响之后派发的 job——已经在跑的 job 的
+    /// queue-&lt;jobId&gt;.log 与 jobs\&lt;jobId&gt; 目录已经打开/写定，中途搬家会留下半截文件。
+    /// </summary>
+    public void SetLogDirectory(string dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir)) return;
+        _logDir = dir;
+    }
 
     private static string ResolvePwsh(string? explicitPath)
     {
@@ -246,6 +256,19 @@ public sealed class EngineRunner
                     args.Add(qpP.ToString());
                 }
                 args.Add("-NoProgress");
+                // V3.29.11：封面策略与低收益重试。只有偏离引擎默认（keep / 2 次）才传，
+                // 与上面 Encoder / QP 同一口径：默认设置下命令行逐字不变。
+                if (!string.IsNullOrWhiteSpace(settings.VideoCoverPolicy)
+                    && !string.Equals(settings.VideoCoverPolicy, "keep", StringComparison.OrdinalIgnoreCase))
+                {
+                    args.Add("-CoverPolicy");
+                    args.Add(settings.VideoCoverPolicy);
+                }
+                if (settings.VideoLowGainRetries != 2)
+                {
+                    args.Add("-LowGainRetries");
+                    args.Add(settings.VideoLowGainRetries.ToString());
+                }
                 // 超时必须显式传：引擎默认 -VerifyTimeoutSeconds=0（不限时），队列不传就等于把
                 // "验证阶段无期限等待"这条缺陷留在生产路径上。-1 让引擎按媒体时长推导上限。
                 args.Add("-VerifyTimeoutSeconds");

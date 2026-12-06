@@ -98,6 +98,57 @@ public sealed class QueueService : IDisposable
 
     public EngineRunner Runner => _runner;
 
+    /// <summary>当前日志目录（V3.29.11）：队列自己的 queue-&lt;jobId&gt;.log 与引擎日志都落在这里。</summary>
+    public string LogDirectory => _runner.LogDir;
+
+    /// <summary>
+    /// 改日志保存目录并记住它（V3.29.11）。先探针再落：写不进去就拒绝，不把队列带进一个写不了的目录。
+    /// 只影响之后派发的 job；已经在跑的那个 job 的日志留在原处。
+    /// </summary>
+    public bool TrySetLogDirectory(string dir, out string error)
+    {
+        error = "";
+        if (string.IsNullOrWhiteSpace(dir))
+        {
+            error = "目录不能为空";
+            return false;
+        }
+
+        string full;
+        try
+        {
+            full = Path.GetFullPath(dir);
+        }
+        catch (Exception ex)
+        {
+            error = $"不是有效路径：{ex.Message}";
+            return false;
+        }
+
+        if (!TryProbeDirectory(full, out var probeError))
+        {
+            error = $"目录不可写：{probeError}";
+            return false;
+        }
+
+        lock (_gate)
+        {
+            _runner.SetLogDirectory(full);
+            _snapshot.LogDirectory = full;
+            try
+            {
+                _store.Save(_snapshot);
+            }
+            catch (Exception ex)
+            {
+                // 目录已经切过去了，只是没记住：本次会话照常写新目录，下次启动回默认位置。
+                error = $"已切到新目录，但写回状态失败（下次启动会回默认位置）：{ex.Message}";
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>
     /// 逐文件进度落盘的最小间隔（秒）。file-done 让段进了终态，但引擎进程还在跑，
     /// 这时把快照写下去，中途崩溃或掉电才不会把已完成的文件记成中断。

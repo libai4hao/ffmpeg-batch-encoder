@@ -66,8 +66,9 @@ try {
     Assert-That ($largerEvents.Count -ge 1) "门槛关闭时留下 output-larger-than-source 告警"
 
     # ---- 2. 门槛 3：变大 → SKIPPED_NOT_SMALLER，不发布 ----
+    # V3.29.11 起默认会"不达标先更激进重试"，这条用例要验的是门槛本身的丢弃路径，所以显式关掉重试。
     $outDir2 = Join-Path $WorkDirectory "out-gate"
-    $case2 = Invoke-Batch $narrow $outDir2 @{ CRF = 16; MinGainPercent = 3 }
+    $case2 = Invoke-Batch $narrow $outDir2 @{ CRF = 16; MinGainPercent = 3; LowGainRetries = 0 }
     Assert-That ($case2.Row.Status -eq "SKIPPED_NOT_SMALLER") "门槛 3 时判 SKIPPED_NOT_SMALLER（实际 $($case2.Row.Status)）"
     Assert-That ([string]::IsNullOrEmpty([string]$case2.Row.Output)) "跳过行不记录 output"
     Assert-That ($case2.Row.SkipReason -like "GAIN_BELOW_THRESHOLD*") "跳过原因写明门槛（$($case2.Row.SkipReason)）"
@@ -114,8 +115,28 @@ try {
     Assert-That ($case5.Row.Status -eq "SKIPPED_ESTIMATED_LOW_GAIN") "门槛开启 + 显式要求：预检跳过（状态 $($case5.Row.Status)）"
     Assert-That (@(Get-ChildItem -LiteralPath $outDir5 -Filter "*.hevc.mp4" -Recurse -File).Count -eq 0) "预检跳过时没有产出"
 
+    # ---- 6. V3.29.11：不达标先自动更激进重试（默认 -LowGainRetries 2）----
+    # 断言只钉"重试确实发生、临时文件不残留、结果自洽"，不钉"重试一定救得回来"——
+    # 合成样片能不能靠 CRF +3 压到门槛以下取决于编码器，不该让回归测试跟着抖。
+    $outDir6 = Join-Path $WorkDirectory "out-retry"
+    $case6 = Invoke-Batch $narrow $outDir6 @{ CRF = 16; MinGainPercent = 3; LowGainRetries = 2 }
+    $case6Events = @(Get-ChildItem -LiteralPath (Join-Path $outDir6 "_logs") -Filter "events-*.jsonl" | ForEach-Object { Get-Content -LiteralPath $_.FullName })
+    $retryEvents = @($case6Events | Where-Object { $_ -match '"event":"low-gain-retry"' })
+    Assert-That ($retryEvents.Count -ge 1) "不达标时自动更激进重试（low-gain-retry 事件 $($retryEvents.Count) 条）"
+    Assert-That (@($case6Events | Where-Object { $_ -match '"event":"low-gain-retry-exhausted"' }).Count -eq 0) "CRF 未到重试上限前不会因为到顶而放弃"
+    $case6Leftovers = @(Get-ChildItem -LiteralPath $outDir6 -Filter "*.retry*" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike "*\_logs\*" })
+    Assert-That ($case6Leftovers.Count -eq 0) "重试临时文件不残留（_logs 里的重试 stderr 日志是正常产物）"
+    if ($case6.Row.Status -eq "SUCCESS") {
+        Assert-That ([double]$case6.Row.ReductionPercent -ge 3) "重试救回来时收益达标（$($case6.Row.ReductionPercent)%）"
+        Assert-That (@(Get-ChildItem -LiteralPath $outDir6 -Filter "*.hevc.mp4" -Recurse -File).Count -eq 1) "重试救回来时产物已发布"
+    } else {
+        Assert-That ($case6.Row.Status -eq "SKIPPED_NOT_SMALLER") "重试仍不达标时判 SKIPPED_NOT_SMALLER（实际 $($case6.Row.Status)）"
+        Assert-That ([string]$case6.Row.SkipReason -match "retries=") "跳过原因记录了重试次数（$($case6.Row.SkipReason)）"
+        Assert-That (@(Get-ChildItem -LiteralPath $outDir6 -Filter "*.hevc.mp4" -Recurse -File).Count -eq 0) "重试仍不达标时不发布"
+    }
+
     $testSucceeded = $true
-    Write-Host "视频侧最小收益门槛回归通过：$assertions 项断言（关闭时发布并告警 / 开启时跳过且不发布不写清单 / 事件与 summary 计数一致 / 真变小仍发布 / 预检不越过关闭的门槛）。"
+    Write-Host "视频侧最小收益门槛回归通过：$assertions 项断言（关闭时发布并告警 / 开启时跳过且不发布不写清单 / 事件与 summary 计数一致 / 真变小仍发布 / 预检不越过关闭的门槛 / 不达标自动更激进重试）。"
 }
 finally {
     if ($testSucceeded -and -not $KeepWorkDirectory) {

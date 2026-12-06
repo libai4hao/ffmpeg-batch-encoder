@@ -237,6 +237,19 @@ public sealed class BatchSettings
     public int? VideoAmfQpP { get; set; }
 
     /// <summary>
+    /// 封面策略（V3.29.11）：源视频自带 attached_pic 封面时怎么办。
+    /// keep（默认，与引擎默认一致）= 保留原有封面；overwrite = 即使源有封面也用抽帧封面覆盖。
+    /// 只有非 keep 才派发 -CoverPolicy，默认值下命令行逐字不变。
+    /// </summary>
+    public string VideoCoverPolicy { get; set; } = "keep";
+
+    /// <summary>
+    /// 收益不足时自动更激进重试的次数（V3.29.11）：AMF cqp 的 QP +4 / x265 的 CRF +3。
+    /// 2 = 引擎默认（与不传等价，所以默认不派发）；0 = 关闭，回到"编完不达标直接丢弃"。
+    /// </summary>
+    public int VideoLowGainRetries { get; set; } = 2;
+
+    /// <summary>
     /// P-001：全解码校验失败且归因是"复制音频流不可解"时的兜底。off（默认）保持历史行为；
     /// reencode 会把音频重编码一次再校验，代价是音轨不再流复制。建批时冻结，改默认值不影响已入队批次。
     /// </summary>
@@ -616,6 +629,14 @@ public sealed class QueueSnapshot
     public Batch? CurrentBatch { get; set; }
     public List<Batch> History { get; set; } = new();
     public BatchSettings Defaults { get; set; } = new();
+
+    /// <summary>
+    /// 日志保存目录（V3.29.11）。空 = 用默认位置（%LOCALAPPDATA%\FFmpegBatchEncoder\logs）。
+    /// 在 TUI 设置页里改过就记在这里，下次启动直接沿用；命令行 --log-dir 仍然优先。
+    /// 存的是"用户的选择"而不是解析结果：默认位置不可写时的回退每次启动重新算，不写回快照。
+    /// </summary>
+    public string LogDirectory { get; set; } = "";
+
     public DateTime SavedUtc { get; set; } = DateTime.UtcNow;
 }
 

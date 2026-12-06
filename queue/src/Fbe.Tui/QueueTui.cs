@@ -223,14 +223,22 @@ public static class QueueTui
             void ShowInput(string purpose)
             {
                 inputPurpose = purpose;
-                inputLabel.Text = purpose == "output" ? "输出目录：" : "路径：";
+                inputLabel.Text = purpose switch
+                {
+                    "output" => "输出目录：",
+                    "logdir" => "日志目录：",
+                    _ => "路径："
+                };
                 inputLabel.X = 1;
-                input.X = purpose == "output" ? 13 : 7;
+                input.X = purpose is "output" or "logdir" ? 13 : 7;
                 inputLabel.Visible = true;
                 input.Visible = true;
-                input.Text = purpose == "output"
-                    ? (string.IsNullOrWhiteSpace(service.ViewSnapshot().Defaults.OutputRoot) ? "" : service.ViewSnapshot().Defaults.OutputRoot)
-                    : "";
+                input.Text = purpose switch
+                {
+                    "output" => (string.IsNullOrWhiteSpace(service.ViewSnapshot().Defaults.OutputRoot) ? "" : service.ViewSnapshot().Defaults.OutputRoot),
+                    "logdir" => service.LogDirectory,
+                    _ => ""
+                };
                 input.SetFocus();
             }
 
@@ -358,6 +366,17 @@ public static class QueueTui
                 _ => seconds >= 60 ? $"{seconds / 60} 分钟" : $"{seconds} 秒"
             };
 
+            static string CoverText(string policy) =>
+                string.Equals(policy, "overwrite", StringComparison.OrdinalIgnoreCase)
+                    ? "覆盖（源有封面也用抽帧封面替换）"
+                    : "保留原有（默认：沿用源封面，超限才规范化）";
+
+            static string RetryText(int retries) => retries switch
+            {
+                <= 0 => "关闭（编完不达标直接丢弃）",
+                _ => $"{retries} 次（AMF QP +4 / x265 CRF +3）"
+            };
+
             void OpenSettings()
             {
                 var view = service.ViewSnapshot();
@@ -376,7 +395,10 @@ public static class QueueTui
                     $"4. 分块大小：{d.ChunkSize}（1 = 每文件一个进程）",
                     $"5. 解码线程：{ThreadText(d.DecoderThreads)}",
                     $"6. 验证超时：{TimeoutText(d.VerifyTimeoutSeconds)}",
-                    "7. 关闭"
+                    $"7. 封面策略：{CoverText(d.VideoCoverPolicy)}",
+                    $"8. 低收益重试：{RetryText(d.VideoLowGainRetries)}",
+                    $"9. 日志保存路径：{service.LogDirectory}",
+                    "10. 关闭"
                 };
                 OpenPicker("settings", $"设置（{scope}）：", items, 0);
             }
@@ -548,6 +570,26 @@ public static class QueueTui
                                 "4. 30 分钟"
                             }, 0);
                             return;
+                        case 6:
+                            OpenPicker("set-cover", "源视频自带封面时怎么办：", new[]
+                            {
+                                "1. 保留原有（默认：沿用源封面，超限才规范化）",
+                                "2. 覆盖（源有封面也用抽帧封面替换）"
+                            }, string.Equals(service.ViewSnapshot().Defaults.VideoCoverPolicy, "overwrite", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
+                            return;
+                        case 7:
+                            OpenPicker("set-retry", "收益不足时自动更激进重试几次：", new[]
+                            {
+                                "1. 0 次（关闭：编完不达标直接丢弃）",
+                                "2. 1 次",
+                                "3. 2 次（默认：AMF QP +4 / x265 CRF +3）"
+                            }, Math.Clamp(service.ViewSnapshot().Defaults.VideoLowGainRetries, 0, 2));
+                            return;
+                        case 8:
+                            ClosePicker();
+                            PushMessage("日志保存路径：填目录后回车确认，Esc 取消。改完会记住，下次启动沿用。");
+                            ShowInput("logdir");
+                            return;
                         default:
                             ClosePicker();
                             return;
@@ -617,6 +659,32 @@ public static class QueueTui
                     {
                         service.UpdateDefaults(d => d.VerifyTimeoutSeconds = seconds);
                         ReopenSettings($"验证超时 → {TimeoutText(seconds)}");
+                        return;
+                    }
+                    ClosePicker();
+                    return;
+                }
+
+                if (purpose == "set-cover")
+                {
+                    if (index is 0 or 1)
+                    {
+                        var policy = index == 1 ? "overwrite" : "keep";
+                        service.UpdateDefaults(d => d.VideoCoverPolicy = policy);
+                        ReopenSettings($"封面策略 → {CoverText(policy)}");
+                        return;
+                    }
+                    ClosePicker();
+                    return;
+                }
+
+                if (purpose == "set-retry")
+                {
+                    if (index is >= 0 and <= 2)
+                    {
+                        // 选项顺序就是次数本身（0 / 1 / 2），省掉一张对照表。
+                        service.UpdateDefaults(d => d.VideoLowGainRetries = index);
+                        ReopenSettings($"低收益重试 → {RetryText(index)}");
                         return;
                     }
                     ClosePicker();
@@ -1022,6 +1090,28 @@ public static class QueueTui
 
             void SubmitText(string text, string purpose)
             {
+                if (purpose == "logdir")
+                {
+                    var rawLog = text.Trim().Trim('"');
+                    if (rawLog.Length == 0)
+                    {
+                        PushMessage("未输入日志目录，已取消。");
+                        return;
+                    }
+                    if (service.TrySetLogDirectory(rawLog, out var logError))
+                    {
+                        PushMessage(string.IsNullOrEmpty(logError)
+                            ? $"日志保存路径 → {service.LogDirectory}（已记住，下次启动沿用；正在跑的 job 仍写原目录）"
+                            : $"日志保存路径 → {service.LogDirectory}（{logError}）");
+                    }
+                    else
+                    {
+                        PushMessage($"日志目录没改成：{logError}");
+                    }
+                    Refresh();
+                    return;
+                }
+
                 if (purpose == "output")
                 {
                     var raw = text.Trim().Trim('"');
@@ -1647,12 +1737,20 @@ public static class QueueTui
 
             case SegmentState.Completed when segment.IsSkipped:
             case SegmentState.Skipped:
-                return $"[{icon}] {name}  跳过 {Shorten(segment.SkipReason, 48)}".TrimEnd();
+                return $"[{icon}] {name}  跳过：{HumanizeSkipReason(segment)}".TrimEnd();
 
             case SegmentState.Completed:
             {
                 var parts = new List<string>();
-                if (segment.RatioPercent is { } ratio) parts.Add($"比率 {ratio:0}%");
+                if (segment.RatioPercent is { } ratio)
+                {
+                    // 比率是"产物占源多少"，用户想看的是"省了多少"：换算成压缩率，紧跟文件名。
+                    parts.Add($"压缩率 {100 - ratio:0}%");
+                    if (width >= 100 && segment.SourceBytes is > 0 && segment.OutputBytes is > 0)
+                    {
+                        parts.Add($"{FormatBytes(segment.SourceBytes.Value)} → {FormatBytes(segment.OutputBytes.Value)}");
+                    }
+                }
                 if (segment.Elapsed(nowUtc) is { } elapsed) parts.Add(FormatSpan(elapsed));
                 return parts.Count == 0 ? $"[{icon}] {name}  完成" : $"[{icon}] {name}  {string.Join(" · ", parts)}";
             }
@@ -1674,6 +1772,55 @@ public static class QueueTui
             default:
                 return $"[{icon}] {name}  等待";
         }
+    }
+
+    /// <summary>
+    /// V3.29.11：把引擎的 SKIPPED_* 状态翻译成人话。界面以前直接甩 SkipReason 原文
+    /// （"GAIN_BELOW_THRESHOLD: source=1824705793 outpu…"），用户只看到一串代码，
+    /// 就以为"莫名其妙被跳过"。未知状态仍回落到原文，不吞信息。
+    /// </summary>
+    internal static string HumanizeSkipReason(Segment segment)
+    {
+        // 机器口径是逐文件 FileStatus（V3.26.1）；老快照没有它就退回 EngineStatus，再不行才回落原文。
+        var status = !string.IsNullOrWhiteSpace(segment.FileStatus) ? segment.FileStatus! : (segment.EngineStatus ?? "");
+        var reason = segment.SkipReason ?? "";
+        var text = status switch
+        {
+            "SKIPPED_EXISTS" => "已有产物且参数一致，直接复用",
+            "SKIPPED_STALE_EXISTING" => "已有产物但源或参数变了，需要重压（可加 --overwrite）",
+            "SKIPPED_INVALID_EXISTING" => "已有产物校验不过（解码失败或与清单不符），需要重压",
+            "SKIPPED_UNTRACKED_EXISTING" => "同名产物不是本工具压的，不会动它（改名或删掉再跑）",
+            "SKIPPED_LOCKED" => "另一个队列实例正在处理同一目标",
+            "SKIPPED_HDR" => "HDR 源（10-bit / 广色域）不压，避免破坏色彩",
+            "SKIPPED_AMBIGUOUS_BT2020" => "BT.2020 标记不明确，无法安全判定色彩，不压",
+            "SKIPPED_AMF_10BIT" => "10-bit 源不能用 AMF 硬件编码，不压",
+            "SKIPPED_UNSUPPORTED_FORMAT" => "源格式或像素格式不支持",
+            "SKIPPED_INTERLACED" => "隔行源，按隔行策略跳过",
+            "SKIPPED_ESTIMATED_LOW_GAIN" => "编码前预估压不动，直接跳过（省掉整段编码）",
+            "SKIPPED_NOT_SMALLER" => DescribeLowGain(segment, reason),
+            "SKIPPED_EXISTING_HEVC" => "源已经是 HEVC，再压没有收益",
+            "SKIPPED_NOT_MEDIA" => "不是可处理的媒体文件",
+            _ => ""
+        };
+        if (!string.IsNullOrWhiteSpace(text)) return text;
+        return string.IsNullOrWhiteSpace(reason) ? "原因未记录（详见日志）" : Shorten(reason, 48);
+    }
+
+    /// <summary>收益不足的具体说法：给体积变化与"已经自动重试过几次"，让"为什么被跳过"一眼可读。</summary>
+    private static string DescribeLowGain(Segment segment, string reason)
+    {
+        var retries = 0;
+        var match = System.Text.RegularExpressions.Regex.Match(reason ?? "", @"retries=(\d+)");
+        if (match.Success) int.TryParse(match.Groups[1].Value, out retries);
+
+        var head = segment.OutputBytes is > 0 && segment.SourceBytes is > 0 && segment.OutputBytes > segment.SourceBytes
+            ? "压完反而比源大"
+            : "压完几乎没省";
+        var size = segment.SourceBytes is > 0 && segment.OutputBytes is > 0
+            ? $"（{FormatBytes(segment.SourceBytes.Value)} → {FormatBytes(segment.OutputBytes.Value)}）"
+            : "";
+        var tail = retries > 0 ? $"，已自动更激进重试 {retries} 次仍不达标" : "";
+        return head + size + tail;
     }
 
     /// <summary>距最近一条进度记录多久没动了；没记录（老快照/刚起）返回 null，不猜。</summary>

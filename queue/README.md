@@ -1,6 +1,6 @@
 ﻿# fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.10（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.11（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -26,8 +26,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 154 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 176 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 155 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 177 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -39,7 +39,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | 选项 | 含义 | 默认 |
 |---|---|---|
 | `--state-dir` | 队列状态目录（`queue-v1.json`、`queue-events.jsonl`、`jobs/`） | `%LOCALAPPDATA%\FFmpegBatchEncoder\queue` |
-| `--log-dir` | 队列日志目录（每任务 `queue-<jobId>.log`） | `%LOCALAPPDATA%\FFmpegBatchEncoder\logs` |
+| `--log-dir` | 队列日志目录（每任务 `queue-<jobId>.log`；引擎日志在 `<--log-dir>\jobs\<jobId>\`）。不给时读状态里记住的值（V3.29.11，TUI 按 `F10` 第 9 项也能改，改完记住），仍过一遍写探针，不可用就回落默认位置 | `%LOCALAPPDATA%\FFmpegBatchEncoder\logs` |
 | `--repo` | 引擎脚本所在仓库根目录 | 自动查找 |
 | `--mode` | 模式预设：`video` / `video-movie` / `video-anime` / `video-mmd` / `image` / `audio` / `mixed`，也认 `movie` / `电影` / `anime` / `动漫` / `mmd` / `photo` / `archive` / `mix` / `混合` 等短名 | 未设置（沿用字段默认） |
 | `--json` | 只对 `preflight` 生效：输出机读报告（计数、逐文件字段、警告、阻塞） | 关 |
@@ -137,7 +137,7 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 |---|---|---|
 | `Enter` / `F2` | `a` | 添加文件/文件夹（入队） |
 | `F6` | `m` | 选模式（列表：实拍 / 电影 / MMD / 图片 / 音频 / 混合；↑↓ + Enter，数字键直选，Esc 取消） |
-| `F10` | `o` | 设置页（V3.28.5）：输出位置 / 冲突策略 / 顺序策略 / 分块大小 / 解码·滤镜线程 / 验证超时。改动落在默认值，**未开跑的当前批次一起同步**；当前批次已开跑则只影响之后新建的批次。字母 `o` 仍直接打开输出方式 |
+| `F10` | `o` | 设置页（V3.28.5，V3.29.11 扩到 9 项）：输出位置 / 冲突策略 / 顺序策略 / 分块大小 / 解码·滤镜线程 / 验证超时 / **封面策略（保留原有 `keep` / 覆盖 `overwrite`）** / **低收益重试次数（0~3，默认 2）** / **日志保存路径**。改动落在默认值，**未开跑的当前批次一起同步**；当前批次已开跑则只影响之后新建的批次。日志保存路径写进状态文件记住，之后不给 `--log-dir` 也按它走。字母 `o` 仍直接打开输出方式 |
 | `F5` | `s` | 预检本批并弹卡（V3.28.4：卡上 `Enter` 才派发、`Esc` 返回；输入行开着也有效：先提交框里的路径再预检；空队列/已跑完会给提示；有阻塞项或目标目录不可写会拦住并给出改法） |
 | F7 / Space | p | 暂停 / 继续（只停止派发下一段，当前 FFmpeg 不受影响）。Space 只在输入行与面板都没开时生效 |
 | `F8` | `c` | 取消当前段：按一次=文件边界停（写取消文件，引擎做完当前文件退出 90）；3 秒内再按=立即强杀（当前文件不完成，见下方「三种取消」） |
@@ -263,7 +263,8 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
   `*.partial.*` 不会被前端删除（partial 不带 jobId，前端不做猜测性删除），只记日志。
 - 图片转 JPEG 时前端自动传 `-AlphaBackground "255 255 255"`（引擎要求，否则启动即报错）。
 - 图片任务由队列强制 `-MaxWorkers 1`。
-- 引擎日志由队列按 job 指定落点：`<--log-dir>\jobs\<jobId>\`（V3.25.15 起，引擎不再往输出目录写 `_logs`）；队列自己的 `queue-<jobId>.log` 在 `<--log-dir>` 根下。
+- 引擎日志由队列按 job 指定落点：`<--log-dir>\jobs\<jobId>\`（V3.25.15 起，引擎不再往输出目录写 `_logs`）；队列自己的 `queue-<jobId>.log` 在 `<--log-dir>` 根下。V3.29.11 起落点可在 TUI 的 `F10` 第 9 项里改并记住（写进状态文件），命令行不给 `--log-dir` 时就读这份记住的值。
+- 视频侧两项新设置（V3.29.11）：**封面策略** `keep`（默认，源有封面就沿用）/ `overwrite`（源有封面也抽帧替换）与**低收益重试** `0~3`（默认 2：压完比源大或省不到门槛时，自动把 AMF QP +4 / x265 CRF +3 再编，仍不达标才跳过并写明重试次数）。只在偏离引擎默认时才会往引擎命令行里加 `-CoverPolicy` / `-LowGainRetries`，所以默认命令行与 V3.29.10 逐字相同。
 - Terminal.Gui 2.6 的静态 `Application` API 已标记过时（编译有 6 条 CS0618 警告），后续可迁移到 `IApplication`。
 - 自检里「淘汰批次的 jobs 文件删除」这一条：受管沙箱/安全软件可能把 `File.Delete` 变成"返回成功但文件仍在"
   （重命名、复制正常），此时该项改按事件里 `deletedJobFiles` 计数对账，并在详情里标 `删除生效=False`。
@@ -271,9 +272,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=154 engines=176 -->
+<!-- queue-selftest: core=155 engines=177 -->
 
-`fbe-queue selftest`（154 项核心）与 `fbe-queue selftest --engines`（共 176 项）覆盖：
+`fbe-queue selftest`（155 项核心）与 `fbe-queue selftest --engines`（共 177 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、
@@ -282,5 +283,5 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 运行中拒绝其它类型、取消当前段（exit 90 / Cancelled）、取消后无 partial 残留、
 取消回退（作业对象绑定失败仍能强杀、绑定成功但 Terminate 失败时回退进程树、强杀只执行一次、未注册组不谎报成功、
 强杀清理只删登记的 `*.partial*` 而不碰真实产物与未登记文件）、
-`ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定（整批只等一个窗口 + 多次采样抓住仍在写入的文件 + ForceUnstable 收下并单独记账）、展示口径（完成行比率/耗时、失败行关键原因、跳过单独计数、汇总行总耗时与成功/跳过/失败/待处理/共 N/总节省、输出变大写体积增加、字节按 MB 或 GB 格式化）、线程口径（默认 -1 自动半核、队列显式透传、自定义值不改写）、保留策略（裁到 30 个批次 / 只删已知后缀的陈旧 jobs 文件 / 启动收敛 / `history-pruned` 留痕）、全程源文件 SHA-256 不变、
+`ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定（整批只等一个窗口 + 多次采样抓住仍在写入的文件 + ForceUnstable 收下并单独记账）、展示口径（完成行比率/耗时、失败行关键原因、跳过单独计数、汇总行总耗时与成功/跳过/失败/待处理/共 N/总节省、输出变大写体积增加、字节按 MB 或 GB 格式化、收益不足的跳过行说人话——给体积变化与重试次数而不甩状态码原文）、线程口径（默认 -1 自动半核、队列显式透传、自定义值不改写）、保留策略（裁到 30 个批次 / 只删已知后缀的陈旧 jobs 文件 / 启动收敛 / `history-pruned` 留痕）、全程源文件 SHA-256 不变、
 队列快照不写入源目录。

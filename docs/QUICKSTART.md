@@ -34,7 +34,7 @@ fbe-queue audio "D:\Music\In"    --out "D:\Music\Out"      # 音频·归档
 & 'D:\Tools\fbe\fbe-queue.exe'
 ```
 
-只想从源码直接跑（开发时）：`dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release`，然后 `.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe`。发布脚本会写 `fbe-repo.txt` 指回仓库，并在安装目录里的 exe 上跑一遍 154 项自检；细节见根 `README.md` 的「构建与发布」。
+只想从源码直接跑（开发时）：`dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release`，然后 `.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe`。发布脚本会写 `fbe-repo.txt` 指回仓库，并在安装目录里的 exe 上跑一遍 155 项自检；细节见根 `README.md` 的「构建与发布」。
 
 启动后按三步走：**F6 选模式**（列表，↑↓ + Enter）→ **F10 设置页**（第一项就是输出位置：源文件旁 / 指定目录）→ 直接落在**添加状态**，粘贴路径回车入队 → **F5 预检**（卡上 Enter 开跑）。第一次启动时如果还没选过模式，会直接把模式列表摆出来；**输出位置按类型各记一份**（V3.28.6）：换回用过的类型直接沿用上次的根，只有该类型第一次用、或混合输入各类型记的根不一致时才问一次。
 
@@ -46,13 +46,13 @@ fbe-queue audio "D:\Music\In"    --out "D:\Music\Out"      # 音频·归档
 放在仓库目录里运行时，本机会拦掉对媒体目录的写入，`F5` 会直接报"输出目录不可写"。
 想先确认某个目录到底能不能写，跑 `fbe-queue probe "<目录>"` 就行。
 
-`--state-dir` / `--log-dir` 默认在 `%LOCALAPPDATA%\FFmpegBatchEncoder\` 下。若该位置不可写（受管环境常见），程序会自动依次退到 `%APPDATA%`、用户目录、`%TEMP%`，最后退到**程序目录旁的 `.fbe-queue\`**，并把实际使用的路径打在启动信息里；也可以用 `--state-dir` / `--log-dir` 自己指定。注意状态目录决定「看到的是哪个队列」，换目录等于换一个队列。
+`--state-dir` / `--log-dir` 默认在 `%LOCALAPPDATA%\FFmpegBatchEncoder\` 下。若该位置不可写（受管环境常见），程序会自动依次退到 `%APPDATA%`、用户目录、`%TEMP%`，最后退到**程序目录旁的 `.fbe-queue\`**，并把实际使用的路径打在启动信息里；也可以用 `--state-dir` / `--log-dir` 自己指定。日志目录也可以在 TUI 的 `F10` 第 9 项里改，改完会记住，之后不给 `--log-dir` 也按它走。注意状态目录决定「看到的是哪个队列」，换目录等于换一个队列。
 
 | 功能键            | 字母        | 作用                                       |
 | -------------- | --------- | ---------------------------------------- |
 | `Enter` / `F2` | `a`       | 添加文件 / 文件夹（也可把文件拖进终端窗口，等于粘贴路径）           |
 | `F6`           | `m`       | 选模式（列表：实拍 / 电影 / 动漫 / MMD / 图片 / 音频 / 混合，数字键可直选）   |
-| `F10`          | `o`       | 设置页：输出位置 / 冲突策略 / 顺序策略 / 分块·线程·验证超时（字母 `o` 仍直接开输出） |
+| `F10`          | `o`       | 设置页：输出位置 / 冲突策略 / 顺序策略 / 分块·线程·验证超时 / 封面策略 / 低收益重试 / 日志保存路径（字母 `o` 仍直接开输出） |
 | `F5`           | `s`       | 预检并弹卡（`Enter` 才开跑；路径输入行开着也能按；空队列会提示先加文件；有阻塞项或目标目录不可写会拦住并说明改法） |
 | `F7`           | `p`       | 暂停 / 继续（只停派发下一段，当前 FFmpeg 不受影响）          |
 | `F8` / `F9`    | `c` / `C` | 取消当前段 / 取消整批（F9 要按两次，3 秒内生效）              |
@@ -120,6 +120,15 @@ AMF QP 只在 GPU（AMF 走 CQP）路径上生效；x265 的质量由 profile �
 # 关掉收益门槛（默认至少缩减 5% 才发布；关闭后变大也发布，只告警）
 .\Compress-Video.ps1 -InputPath "D:\Videos\In" -OutputPath "D:\Out" -MinGainPercent 0 -Recursive
 
+# 压完比源大 / 省不到门槛时，默认会自动换更激进的参数再试最多 2 次；不想要重试就关掉
+.\Compress-Video.ps1 -InputPath "D:\Videos\In" -OutputPath "D:\Out" -LowGainRetries 0 -Recursive
+
+# 源里本来有封面：默认沿用（keep）；要抽帧覆盖掉源封面就显式指定
+.\Compress-Video.ps1 -InputPath "D:\Videos\In" -OutputPath "D:\Out" -CoverPolicy overwrite -Recursive
+
+# 日志/报表落点（不给就用 %LOCALAPPDATA%\FFmpegBatchEncoder\logs\video\<runId>）
+.\Compress-Video.ps1 -InputPath "D:\Videos\In" -OutputPath "D:\Out" -LogDirectory "D:\Logs\fbe" -Recursive
+
 # 图片换格式 / 换档；JPEG 目标需给透明底色
 .\Compress-Image.ps1 -InputPath "D:\Shots" -OutputPath "D:\Shots-Out" -Profile graphics -TargetFormat WebP
 .\Compress-Image.ps1 -InputPath "D:\Logos" -OutputPath "D:\Logos-Out" -TargetFormat JPEG -AlphaBackground "255 255 255"
@@ -142,8 +151,8 @@ AMF QP 只在 GPU（AMF 走 CQP）路径上生效；x265 的质量由 profile �
 
 ```powershell
 .\Test-Docs-Consistency.ps1                                    # 34 项：文档/代码/版本/计数/发布流程一致性
-& 'D:\Tools\fbe\fbe-queue.exe' selftest             # 154 项核心
-& 'D:\Tools\fbe\fbe-queue.exe' selftest --engines   # 176 项，含三引擎真实端到端
+& 'D:\Tools\fbe\fbe-queue.exe' selftest             # 155 项核心
+& 'D:\Tools\fbe\fbe-queue.exe' selftest --engines   # 177 项，含三引擎真实端到端
 ```
 
 队列自检要写临时目录：`%TEMP%` 不可写时会自动退到程序目录旁的 `.fbe-queue\`（并打印一行提示），所以不用先手动改 `$env:TEMP`——自检里没有任何一处绕开这个工作目录直接写 `%TEMP%`（V3.29.6 修掉了最后一处）。
