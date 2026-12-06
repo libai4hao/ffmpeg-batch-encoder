@@ -73,6 +73,7 @@
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `docs/QUICKSTART.md`：**快速使用（5 分钟）**——脚本直调 / CLI / TUI 三入口的最小命令、TUI 模式与输出根、按键表、跑完怎么自检
 - `docs/USAGE.md`：**使用文档**——只讲怎么用（场景选型、干跑、按内容选档、结果查看、续跑、排错速查、验收清单），参数全表与设计取舍仍在本 README
+- `docs/TROUBLESHOOTING.md`：**排障手册**——"某文件为什么没出产物"的固定定位顺序（队列 → 作业 → 引擎 → FFmpeg 四层证据链）、没进批次/跳过/失败三类判定树、状态码读法、预估与收益门槛的关系、标准复现动作，以及 4K60 源被判跳过的完整复盘
 - `docs/CLI-AND-TUI-USAGE.md`：**CLI 与 TUI 使用文档**——按任务给命令、退出码约定、队列机器接口；引擎脚本本身无交互，交互前端是 `queue/` 下的 `fbe-queue`
 - `queue/README.md`：**队列前端 `fbe-queue` 使用与设计说明**（`queue/`，.NET 10 + Terminal.Gui）——常驻队列、模式预设（含混合模式）与输出根、分块派发、镜像根、保留策略与自检命令；代码地图见 `docs/CODE-MAP.md` §11
 - `docs/PRD-V3.26.0-MIXED-BATCH.md`：**混合模式 PRD**——一个批次同时装视频/图片/音频的目标、规则（R0/R1/R3/R5/R8）、数据模型、交互与验收

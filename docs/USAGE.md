@@ -243,10 +243,13 @@ Register-ScheduledTask -TaskName "fbe-night" -Action $action -Trigger $trigger -
 
 ## 七、排错速查
 
+先分清三类：**没进批次**（导入就被拒，引擎没起）/ **跳过**（跑了但主动不发布，源文件原样）/ **失败**（真出错）。区分方法和逐层定位顺序见 `docs/TROUBLESHOOTING.md`。
+
 | 症状 | 先查 | 处置 |
 | --- | --- | --- |
 | 整批 0 个候选 | 输入根是否写对、是否需要 `-Recursive`、扩展名是否在白名单 | 干跑一次看扫描结果 |
 | 视频全跳过 | CSV 的 `SkipReason`：HDR、隔行、10bit+AMF 都会整类跳过 | 换 `-Encoder x265` 或接受跳过 |
+| 视频被判跳过且原因含 `GAIN_BELOW_THRESHOLD` | `retries=` 与跳过行里的体积变化：是"压完更大"还是"只省一点" | 默认已自动更激进重试 2 次（`-LowGainRetries`）；仍不达标属正常结论，想更省画质改 profile/QP，想关重试用 `-LowGainRetries 0` |
 | 图片整批 `SKIPPED_LOCKED` | 是否有另一个实例还在跑同一输出根 | 等它结束；异常退出会留互斥量，重启会话即可 |
 | 图片某文件 `FAILED` 且原因含 `magickload` | libvips 构建缺 ImageMagick | 换构建，或先把 BMP 转成 PNG/JPEG |
 | 图片透明转 JPEG 报缺底色 | 目标格式是 JPEG（含 AVIF 源推导出的 JPEG） | 加 `-AlphaBackground "255 255 255"` |
