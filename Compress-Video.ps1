@@ -1363,12 +1363,16 @@ function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$L
     $captured = Invoke-CapturedNative -FilePath $FilePath -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds `
         -Stage 'native' -BelowNormal -DrainMilliseconds 5000
     if ($captured.Killed) {
-        $killEvent = @{ file = $FilePath; timeoutSeconds = $TimeoutSeconds; settled = $captured.KilledSettled }
-        $reason = if ($captured.Cancelled) { 'native-cancel' } else { 'native-timeout' }
-        Write-Log "进程未在预期时间内结束，强制终止（$reason）" "WARN" "process-kill-timeout" $killEvent
+        $killContext = if ($captured.KillReason -eq 'cancel') { 'native-cancel-kill' } else { 'native-timeout-kill' }
+        $killEvent = @{ file = $FilePath; timeoutSeconds = $TimeoutSeconds; waitedMilliseconds = $captured.WaitedMilliseconds; settled = $captured.KilledSettled }
+        Write-Log ("进程 {0} 毫秒内未退出，强制终止（{1}）" -f $captured.WaitedMilliseconds, $killContext) "WARN" "process-kill-timeout" $killEvent
         if (-not $captured.KilledSettled) {
-            Write-Log "强制终止后 10 秒仍未退出（$reason），放弃等待并交回调用方" "ERROR" "process-kill-unreaped" $killEvent
+            Write-Log ("强制终止后 10 秒仍未退出（{0}），放弃等待并交回调用方" -f $killContext) "ERROR" "process-kill-unreaped" $killEvent
         }
+    }
+    if (-not $captured.OutputComplete) {
+        # 排空有上限：stdout 没取全时 Output 可能只是前半段，ffprobe JSON / framemd5 都解析不出完整结论。
+        Write-Log ("stdout 未在排空上限内取全，解析结果不可信（{0}）" -f $FilePath) "WARN" "native-stdout-truncated" @{ file = $FilePath; exitCode = $captured.ExitCode }
     }
     if (-not [string]::IsNullOrEmpty($captured.Error) -and -not [string]::IsNullOrWhiteSpace($LogPath)) {
         Add-Content -LiteralPath $LogPath -Value $captured.Error -Encoding UTF8

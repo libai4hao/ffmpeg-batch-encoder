@@ -10,7 +10,7 @@
 
 ```
 Compress-Video.ps1        主脚本：一个文件 = 一条视频流水线（路由、估时、编码、校验、发布）
-lib/Fbe.Common.ps1        三个引擎共用的纯函数、队列小工具与原生进程执行器（`Normalize-FullPath`/`Get-CommonAncestorDir`/`Get-ObjectField`/`Format-Clock`/`Get-StringSha256`/`Resolve-StageTimeout`/`Test-QueueCancelled`/`Register-QueueTemp`/`Stop-NativeProcessTree`/`Wait-ProcessExitBounded`/`Invoke-CapturedNative`）；引擎在 `Set-StrictMode` 之后点源它，实现只此一份。`Invoke-CapturedNative`（V3.29.8）是三个引擎唯一的原生进程入口：stderr 边跑边落盘（临时文件打不开则退回内存捕获并标 `ErrorCapture=memory`）、排空有上限、超时/取消只有一处强杀实现用点源而不是模块，是因为后两个函数要读引擎自己的 `$script:QueueActive`/`$QueueResultPath`/`$CancelFilePath`
+lib/Fbe.Common.ps1        三个引擎共用的纯函数、队列小工具与原生进程执行器（`Normalize-FullPath`/`Get-CommonAncestorDir`/`Get-ObjectField`/`Format-Clock`/`Get-StringSha256`/`Resolve-StageTimeout`/`Test-QueueCancelled`/`Register-QueueTemp`/`Stop-NativeProcessTree`/`Wait-ProcessExitBounded`/`Invoke-CapturedNative`）；引擎在 `Set-StrictMode` 之后点源它，实现只此一份。`Invoke-CapturedNative`（V3.29.8）是三个引擎唯一的原生进程入口：stderr 边跑边落盘（临时文件打不开则退回内存捕获并标 `ErrorCapture=memory`）、排空有上限（两流并行等同一预算）、stdout 用 `OutputComplete` 交回完整性、超时/取消只有一处强杀实现用点源而不是模块，是因为后两个函数要读引擎自己的 `$script:QueueActive`/`$QueueResultPath`/`$CancelFilePath`
 Run-NightBatch.ps1        批次编排：读 night-batch.json（或三个 -XxxInput 参数）串行调用主脚本，透传线程/AMF/温控参数
 Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比速度/体积，不改归档产物
 Measure-Gpu-Counters.ps1  旁路 GPU 采样（V3.22.1）：按间隔读 GPU Engine / Adapter Memory 计数器，输出逐行 CSV + 汇总 JSON，-ProcessName 只看编码进程；温度/功耗优先读 HWiNFO 共享内存（\Global\HWiNFO_SENS_SM2），其次 -ThermalProbeCommand，再回退 LHM；不参与编码

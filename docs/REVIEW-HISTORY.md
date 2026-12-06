@@ -820,3 +820,8 @@ Phase 2 实机矩阵（12 个场景）见 `docs/CODE-MAP.md` §10.7；契约测�
 - **强杀与等待**：`Stop-NativeProcessTree` 统一"杀树 + 10 秒收敛"，`Wait-ProcessExitBounded` 从视频/图片两份副本合成一份（事件名不变），音频保留"杀不掉就抛"的口径。`-Stage`、`-PollCancel`、`-TimeoutSeconds` 三个音频参数原样保留。
 - **验证**：`Invoke-CapturedNative` 单独跑了两组用例（正常退出码/stdout/stderr 捕获；超时强杀后已写出的 stderr 仍在、临时文件无残留），再跑 `Test-Stderr-Streaming`、`Test-Regression`、`Test-Media-Contract`、`Test-Audio-Encode`、`Test-Image-Regression`、`Test-Verify-Timeout`、`Test-Probe-Timeout`、`Test-Stall-Watchdog`、`Test-Image-Timeout`、`Test-Engine-PathLogic` 与两档自检。
 - **踩到的一个坑（已修）**：第一版把临时文件放在 `%TEMP%` 且没有兜底，结果在受管环境里 `selftest --engines` 从 161/161 掉到 149/161——`fbe-queue` 及其子进程写 `%TEMP%` 被拒（`fbe-queue probe` 直接报 `UnauthorizedAccessException`），三个引擎全部以 `exit=1` 起不来。教训是"日志载体"不能成为任务的单点依赖：现在临时文件打不开就退回 `ReadToEndAsync`，返回体用 `ErrorCapture=memory` 标明降级，`selftest --engines` 回到 161/161。
+- **同轮自查评审又修四处（P1/P2 各一，P3 两处）**：
+  - 等待循环原本 `Start-Sleep -Milliseconds 250`，进程 10 毫秒退出也要睡满；视频/图片在父提交里用的是 `WaitForExit(ms)`，统一时等于给它们加了固定延迟。实测 `cmd /c exit 0` 299 ms → 改成"事件等待一个切片"后 66 ms（父提交 40 ms）。
+  - `stdout` 同样受 5 秒排空上限，取不全时返回空串且 `ExitCode` 可能为 0——ffprobe JSON、`framemd5`、`vipsheader` 都会把"没读到"当成"没有内容"。现在返回 `OutputComplete`，包装层记 `native-stdout-truncated`。
+  - 临时文件改名 `.partial` 并 `Register-QueueTemp` 登记，否则引擎被强杀后 `%TEMP%` 里的 `fbe-stderr-*.tmp` 无人清理（队列只删登记过且含 `.partial` 的路径）。
+  - 排空改并行（原来 stdout 5 秒 + stderr 5 秒串行），强杀日志恢复毫秒数与 `*-timeout-kill` 关键词，音频"疑似驱动/内核态阻塞"回到超时/取消路径。

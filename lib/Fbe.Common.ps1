@@ -152,7 +152,8 @@ function Invoke-CapturedNative {
           - 进程退出后等排空也有上限（DrainMilliseconds），等不到就用已落盘的部分；
           - 超时/取消的强杀与收敛窗口只有这一处实现。
 
-        返回值：ExitCode / Output / Error / ErrorCapture（file|memory）/ TimedOut / Cancelled / Killed / KilledSettled / Stage。
+        返回值：ExitCode / Output / OutputComplete（stdout 是否取全）/ Error / ErrorCapture（file|memory）/
+        TimedOut / Cancelled / Killed / KilledSettled / KillReason（timeout|cancel）/ WaitedMilliseconds / Stage。
     #>
     param(
         [Parameter(Mandatory)][string]$FilePath,
@@ -176,7 +177,26 @@ function Invoke-CapturedNative {
 
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $psi
-    $stderrPath = [IO.Path]::Combine([IO.Path]::GetTempPath(), ("fbe-stderr-{0}-{1}.tmp" -f $PID, [guid]::NewGuid().ToString('N')))
+    # 文件名带 .partial 并登记进队列的临时产物清单：引擎被强杀（F8 连按两次、掉电、崩溃）时
+    # finally 走不到，队列收尾只会删"登记过且文件名含 .partial"的路径
+    # （见 EngineRunner.CleanupRegisteredTemps），不登记就是 %TEMP% 里只增不减的垃圾。
+    $stderrPath = [IO.Path]::Combine([IO.Path]::GetTempPath(), ("fbe-stderr-{0}-{1}.partial.tmp" -f $PID, [guid]::NewGuid().ToString('N')))
+    Register-QueueTemp -Path $stderrPath
+    # 手动跑（没有队列收拾）时顺手清一次一天前的同类残留；每个进程只扫一次，别让扫描进热路径。
+    if (-not (Get-Variable -Name FbeStderrSwept -Scope Script -ErrorAction SilentlyContinue)) {
+        try { Set-Variable -Name FbeStderrSwept -Scope Script -Value $true } catch { }
+        try {
+            $staleBefore = [DateTime]::UtcNow.AddHours(-24)
+            $staleDir = [IO.Path]::GetDirectoryName($stderrPath)
+            foreach ($stale in @(Get-ChildItem -LiteralPath $staleDir -Filter 'fbe-stderr-*.partial.tmp' -File -ErrorAction SilentlyContinue)) {
+                try {
+                    if ($stale.LastWriteTimeUtc -lt $staleBefore -and $stale.FullName -ne $stderrPath) {
+                        Remove-Item -LiteralPath $stale.FullName -Force -ErrorAction Stop
+                    }
+                } catch { }
+            }
+        } catch { }
+    }
     $stderrStream = $null
     $copyTask = $null
     $stdoutTask = $null
@@ -205,27 +225,44 @@ function Invoke-CapturedNative {
         $watch = [Diagnostics.Stopwatch]::StartNew()
         while (-not $process.HasExited) {
             if ($PollCancel -and (Test-QueueCancelled)) { $cancelled = $true; break }
+            # 用内核事件等一个"不超过轮询间隔"的切片，而不是傻睡：进程 10 毫秒就退出时
+            # 不该再等满 250 毫秒（图片批次每文件 3~5 次调用，攒起来是好几分钟）。
+            $remaining = if ($TimeoutSeconds -gt 0) { $TimeoutSeconds * 1000 - $watch.Elapsed.TotalMilliseconds } else { $PollMilliseconds }
+            $slice = [int][Math]::Min($PollMilliseconds, [Math]::Max(0, $remaining))
+            if ($slice -le 0) { $timedOut = $true; break }
+            if ($process.WaitForExit($slice)) { break }
             if ($TimeoutSeconds -gt 0 -and $watch.Elapsed.TotalSeconds -ge $TimeoutSeconds) { $timedOut = $true; break }
-            Start-Sleep -Milliseconds $PollMilliseconds
         }
+        $waitedMilliseconds = [int]$watch.Elapsed.TotalMilliseconds
+        $killReason = $null
         if ($cancelled -or $timedOut) {
             $killed = $true
-            $killStage = if ($cancelled) { 'cancel' } else { 'timeout' }
-            $settled = Stop-NativeProcessTree -Process $process -SettleMilliseconds 10000 -Context ("{0}-{1}" -f $Stage, $killStage)
+            $killReason = if ($cancelled) { 'cancel' } else { 'timeout' }
+            $settled = Stop-NativeProcessTree -Process $process -SettleMilliseconds 10000 -Context ("{0}-{1}" -f $Stage, $killReason)
         }
         if (-not $process.HasExited) {
             # 已经强杀过还收不回来：读 ExitCode 只会抛一个看不出原因的错误，按失败交回调用方。
-            throw "进程在强制终止后仍未退出：$FilePath（$Stage）"
+            throw ("进程在强制终止后仍未退出：{0}（{1}-{2}），疑似驱动/内核态阻塞" -f $FilePath, $Stage, $killReason)
         }
 
         # 排空也要有上限：子进程可能继承了句柄，管道迟迟不到末尾时不能把收尾一起挂住。
         # 超时就带着已落盘的内容返回——这正是"边跑边写日志"的意义。
-        if ($null -ne $copyTask) { try { [void]$copyTask.Wait($DrainMilliseconds) } catch { } }
-        $stdout = ""
-        if ($null -ne $stdoutTask) {
-            try { [void]$stdoutTask.Wait($DrainMilliseconds) } catch { }
-            if ($stdoutTask.IsCompleted -and -not $stdoutTask.IsFaulted) { $stdout = [string]$stdoutTask.GetAwaiter().GetResult() }
+        # 两个流并行等同一个预算，而不是各等一份（串行时病态路径单次要 5+5 秒）。
+        $drainTasks = @()
+        if ($null -ne $copyTask) { $drainTasks += $copyTask }
+        if ($null -ne $stdoutTask) { $drainTasks += $stdoutTask }
+        if ($null -ne $stderrTask) { $drainTasks += $stderrTask }
+        if ($drainTasks.Count -gt 0) {
+            try { [void][Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]$drainTasks, [int]$DrainMilliseconds) } catch { }
         }
+
+        $stdout = ""
+        $outputComplete = ($null -eq $stdoutTask)
+        if ($null -ne $stdoutTask) {
+            $outputComplete = [bool]$stdoutTask.IsCompleted -and (-not $stdoutTask.IsFaulted)
+            if ($outputComplete) { try { $stdout = [string]$stdoutTask.GetAwaiter().GetResult() } catch { $outputComplete = $false; $stdout = "" } }
+        }
+
         if ($null -ne $stderrStream) { try { $stderrStream.Dispose() } catch { } ; $stderrStream = $null }
 
         $stderr = ""
@@ -234,7 +271,6 @@ function Invoke-CapturedNative {
                 if (Test-Path -LiteralPath $stderrPath) { $stderr = [IO.File]::ReadAllText($stderrPath, [Text.Encoding]::UTF8) }
             } catch { }
         } elseif ($null -ne $stderrTask) {
-            try { [void]$stderrTask.Wait($DrainMilliseconds) } catch { }
             if ($stderrTask.IsCompleted -and -not $stderrTask.IsFaulted) { try { $stderr = [string]$stderrTask.GetAwaiter().GetResult() } catch { } }
         }
 
@@ -243,12 +279,15 @@ function Invoke-CapturedNative {
         return [pscustomobject]@{
             ExitCode = $exitCode
             Output = $stdout
+            OutputComplete = $outputComplete
             Error = $stderr
             ErrorCapture = $capture
             TimedOut = $timedOut
             Cancelled = $cancelled
             Killed = $killed
             KilledSettled = $settled
+            KillReason = $killReason
+            WaitedMilliseconds = $waitedMilliseconds
             Stage = $Stage
             TimeoutSeconds = $TimeoutSeconds
         }

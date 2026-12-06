@@ -700,11 +700,15 @@ function Invoke-VipsNative([string[]]$Arguments, [string]$LogPath, [int]$Timeout
     # 不再用 ReadToEndAsync 把全部标准错误堆在内存里等到进程退出。
     $captured = Invoke-CapturedNative -FilePath $script:Vips -Arguments $all -TimeoutSeconds $TimeoutSeconds -Stage 'vips' -DrainMilliseconds 5000
     if ($captured.Killed) {
-        $killEvent = @{ command = ('vips ' + ($Arguments -join ' ')); settled = $captured.KilledSettled }
-        Write-Log "vips 未在预期时间内结束，强制终止" "WARN" "process-kill-timeout" $killEvent
+        $killContext = if ($captured.KillReason -eq 'cancel') { 'vips-cancel-kill' } else { 'vips-timeout-kill' }
+        $killEvent = @{ command = ('vips ' + ($Arguments -join ' ')); waitedMilliseconds = $captured.WaitedMilliseconds; settled = $captured.KilledSettled }
+        Write-Log ("进程 {0} 毫秒内未退出，强制终止（{1}）" -f $captured.WaitedMilliseconds, $killContext) "WARN" "process-kill-timeout" $killEvent
         if (-not $captured.KilledSettled) {
-            Write-Log "强制终止后 10 秒仍未退出（vips），放弃等待并交回调用方" "ERROR" "process-kill-unreaped" $killEvent
+            Write-Log ("强制终止后 10 秒仍未退出（{0}），放弃等待并交回调用方" -f $killContext) "ERROR" "process-kill-unreaped" $killEvent
         }
+    }
+    if (-not $captured.OutputComplete) {
+        Write-Log ("stdout 未在排空上限内取全，vips 输出可能不完整（{0}）" -f ('vips ' + ($Arguments -join ' '))) "WARN" "native-stdout-truncated" @{ exitCode = $captured.ExitCode }
     }
     if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
         $header = "`n--- vips " + ($Arguments -join " ") + "`n"
@@ -723,11 +727,15 @@ function Invoke-VipsNative([string[]]$Arguments, [string]$LogPath, [int]$Timeout
 function Invoke-VipsHeader([string[]]$Arguments, [int]$TimeoutSeconds = 60) {
     $captured = Invoke-CapturedNative -FilePath $script:VipsHeader -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds -Stage 'vipsheader' -DrainMilliseconds 5000
     if ($captured.Killed) {
-        $killEvent = @{ command = ('vipsheader ' + ($Arguments -join ' ')); settled = $captured.KilledSettled }
-        Write-Log "vipsheader 未在预期时间内结束，强制终止" "WARN" "process-kill-timeout" $killEvent
+        $killContext = if ($captured.KillReason -eq 'cancel') { 'vipsheader-cancel-kill' } else { 'vipsheader-timeout-kill' }
+        $killEvent = @{ command = ('vipsheader ' + ($Arguments -join ' ')); waitedMilliseconds = $captured.WaitedMilliseconds; settled = $captured.KilledSettled }
+        Write-Log ("进程 {0} 毫秒内未退出，强制终止（{1}）" -f $captured.WaitedMilliseconds, $killContext) "WARN" "process-kill-timeout" $killEvent
         if (-not $captured.KilledSettled) {
-            Write-Log "强制终止后 10 秒仍未退出（vipsheader），放弃等待并交回调用方" "ERROR" "process-kill-unreaped" $killEvent
+            Write-Log ("强制终止后 10 秒仍未退出（{0}），放弃等待并交回调用方" -f $killContext) "ERROR" "process-kill-unreaped" $killEvent
         }
+    }
+    if (-not $captured.OutputComplete) {
+        Write-Log ("stdout 未在排空上限内取全，vipsheader 输出可能不完整（{0}）" -f ('vipsheader ' + ($Arguments -join ' '))) "WARN" "native-stdout-truncated" @{ exitCode = $captured.ExitCode }
     }
     return [pscustomobject]@{
         ExitCode = $captured.ExitCode

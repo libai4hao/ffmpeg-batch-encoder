@@ -12,6 +12,13 @@
 - 排空有上限（默认 5 秒）：子进程继承了 stdout/stderr 句柄时，不再出现"进程已退出但收尾永远等管道末尾"。
 - 临时文件打不开就降级：受管环境里 `%TEMP%` 常被拒写（`fbe-queue probe` 会直接报 `UnauthorizedAccessException`，队列本身也已退化到程序目录）。这种情况改回 `ReadToEndAsync` 全量缓存，返回体里 `ErrorCapture=memory` 标明走的是降级路径——诊断能力回到旧水平，但整批文件不会因为一个临时目录权限而全部失败。
 
+**同轮自查评审后的四处修正（V3.29.8 收尾）。**
+
+- 等待从"傻睡 250 ms"改成"内核事件等一个不超过轮询间隔的切片"：进程 10 毫秒退出时不再陪睡到 250 毫秒。实测 `cmd /c exit 0` 单次从 299 ms 回到 66 ms（父提交 40 ms）。视频、图片原来用 `WaitForExit(ms)`，这次统一时差点给它们加了固定延迟——图片每文件 3~5 次 vips 调用，500 张批次就是好几分钟。
+- `stdout` 的排空上限不再静默：返回体新增 `OutputComplete`，取不全时视频/图片各记一条 `native-stdout-truncated` WARN。以前 `GetAwaiter().GetResult()` 是无上限等到底，改成有上限后"空串"会被下游当成"没有流/读不到尺寸"。
+- 临时文件改名 `fbe-stderr-*.partial.tmp` 并调 `Register-QueueTemp` 登记：引擎被强杀（F8 连按两次、掉电、崩溃）时 finally 走不到，队列收尾只删"登记过且文件名含 `.partial`"的路径；顺带每个进程只扫一次 24 小时前的同类残留。
+- 排空改为两个流并行等同一个预算（原来串行，病态路径单次最多 10 秒）；强杀日志恢复了毫秒数与 `native-timeout-kill` / `vips-timeout-kill` 这类关键词，音频"疑似驱动/内核态阻塞"那句也回到超时/取消路径上。
+
 **三个引擎改为薄包装，各自保留自己的口径。**
 
 - 视频 `Invoke-LoggedNative`：捕获交给公共库，`Error` 仍是这次调用的完整 stderr，日志仍用 `Add-Content -LiteralPath` 追加（`[ ]` 目录的老坑不变）。
