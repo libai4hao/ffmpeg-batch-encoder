@@ -1158,8 +1158,9 @@ V3.29.16 交付后做了一轮"代码 ↔ 文档"一致性检验并列出剩余�
 ### 五、验证（本机 pwsh 7.6.4 / dotnet 10.0.404 / FFmpeg 2026-11-11）
 
 - `dotnet build queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release --no-incremental`：0 警告 0 错误。
-- `selftest --strict-skip`：170 PASS / 0 FAIL / 0 SKIP。
-- 全量门禁（`Invoke-Pipeline.ps1`）与打包验证见本轮收尾记录；`Test-Video-Source-Output` 已含 `-ReplaceUntracked` 分支并实跑通过。
+- `selftest --strict-skip`：170 PASS / 0 FAIL / 0 SKIP（发布产物与 `D:\Tools\fbe` 安装后的那份各跑一次，均 170/0/0）。
+- 打包：`Publish-Queue.ps1 -Destination D:\Tools\fbe -Force`（win-x64、框架依赖）——冒烟自检与安装后自检都 170 PASS；`publish-info.txt` 记录 `version: 3.29.17` 与本次构建的 HEAD 提交（供以后对账，不写死在文档里）。安装后实敲 `--replace-source` 得到明确的用法错误（不是静默无效）。
+- 全量门禁：`Invoke-Pipeline.ps1 -SkipPublish` 的 Environment/Build/SelfTest/Docs 全绿，Tests 阶段 47/48 通过，唯一失败是 `Test-Source-Hash-Background.ps1`——它要把 1 秒样片稀疏扩展到 4 GB，而本机 C: 只剩 3.2 GB，`SetLength` 报"磁盘空间不足"。把 `TEMP` 指到 D: 重跑 Tests 阶段：48 个测试脚本全部通过（`Test-Source-Hash-Background` 6.5s OK）。这条是环境限制，不是代码回归，但下次在这台机器上跑全量门禁要先把 TEMP 挪到 D:。
 
 ### 六、仍未做（沿用上一轮的账，本轮未碰）
 
