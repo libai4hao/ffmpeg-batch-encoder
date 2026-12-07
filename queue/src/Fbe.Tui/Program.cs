@@ -12,6 +12,37 @@ namespace Fbe.Tui;
 
 public static class Program
 {
+    /// <summary>
+    /// V3.29.20：TUI 里显示当前版本。VERSION.txt 是唯一版本源（打包时放在包根、构建时拷到输出目录），
+    /// 从可执行文件所在目录逐级向上找；找不到就显示 dev，绝不因为缺文件影响启动。
+    /// </summary>
+    public static string AppVersion { get; } = ResolveVersion();
+
+    private static string ResolveVersion()
+    {
+        try
+        {
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            for (var depth = 0; dir is not null && depth < 6; depth++, dir = dir.Parent)
+            {
+                var candidate = Path.Combine(dir.FullName, "VERSION.txt");
+                if (!File.Exists(candidate)) continue;
+                foreach (var line in File.ReadLines(candidate))
+                {
+                    // VERSION.txt 的写法是 "Package version: 3.29.20"；只认形如 x.y.z 的版本号，
+                    // 避免把 "Package:" 那行当版本。
+                    var match = System.Text.RegularExpressions.Regex.Match(line, @"\b(\d+\.\d+\.\d+)\b");
+                    if (match.Success) return "V" + match.Groups[1].Value;
+                }
+            }
+        }
+        catch
+        {
+            // 版本号只是显示用：读不到就 dev，不影响队列。
+        }
+        return "dev";
+    }
+
     public static int Main(string[] args)
     {
         var parsed = Parse(args);
@@ -677,8 +708,8 @@ public static class Program
     private static int Usage(string? error = null)
     {
         if (error is not null) Console.Error.WriteLine(error);
-        Console.WriteLine("""
-            fbe-queue — FFmpeg Batch Encoder 队列前端
+        Console.WriteLine($"""
+            fbe-queue — FFmpeg Batch Encoder 队列前端 {Program.AppVersion}
 
             三步就够：干什么（模式）→ 输出在哪（输出方式）→ 入队
               fbe-queue movie "D:\in" --out "D:\Encoded"    视频·电影，产物镜像到输出根

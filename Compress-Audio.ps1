@@ -29,9 +29,15 @@ param(
     [ValidateSet("archive","preserve","portable-aac","compact-opus")][string]$Preset = "archive",
     [double]$AudioMinGainPercent = 2,                   # 仅 archive 无损转换用（收益门槛）
     [switch]$Overwrite,                                 # 无此开关时既有产物走三态保护（见 README §10）
+    # V3.29.20：与视频/图片统一的"无主同名产物"规则——源文件旁模式下，没有本工具 sidecar 的
+    # 同名文件一律不覆盖（-Overwrite 也不放行），只有这个开关能显式放行。外部输出模式下无意义。
+    [switch]$ReplaceUntracked,
     [switch]$WhatIf,                                    # 只探测与路由，不编码不发布
     [switch]$ExitWithCode,
     [Alias('LogDirectory')][string]$LogDir = "",
+    # V3.29.20：与视频引擎同名同义——把 sidecar 集中到指定目录（队列在源文件旁模式下用），
+    # 素材目录只留产物。只影响 sidecar 的读写落点，产物与临时文件命名不变。
+    [string]$ManifestDirectory = "",
     # ---- 队列机器接口（技术方案 §8.4；QueueJobId 为空 = CLI 行为完全不变）----
     [string]$QueueJobId = "",
     [string]$QueueProgressPath = "",   # JSONL 只追加：stage/percent/fps/speed/etaSeconds/encoder/sourceBytes/outputBytes/timestampUtc
@@ -59,6 +65,25 @@ if ($OutputMode -eq 'source' -and $OutputPath) {
 }
 if ($OutputMode -eq 'external' -and -not $OutputPath) {
     throw "external 输出模式必须指定 -OutputPath（或改用 -OutputMode source）。"
+}
+# V3.29.20：清单集中存放（与视频引擎同一套解析）。只影响 sidecar 落点，产物与临时文件不变。
+$script:ManifestRoot = ""
+if (-not [string]::IsNullOrWhiteSpace($ManifestDirectory)) {
+    $manifestDirFull = ""
+    $resolvedManifestDir = Resolve-Path -LiteralPath $ManifestDirectory -ErrorAction SilentlyContinue
+    if ($null -ne $resolvedManifestDir) { $manifestDirFull = Normalize-FullPath $resolvedManifestDir.Path }
+    if ([string]::IsNullOrWhiteSpace($manifestDirFull)) {
+        try {
+            [void][IO.Directory]::CreateDirectory($ManifestDirectory)
+            $manifestDirFull = Normalize-FullPath $ManifestDirectory
+        } catch {
+            throw "清单目录不可建：$ManifestDirectory | $($_.Exception.Message)"
+        }
+    }
+    $script:ManifestRoot = $manifestDirFull
+}
+if ($OutputMode -ne 'source' -and $ReplaceUntracked) {
+    Write-Warning "-ReplaceUntracked 只在 -OutputMode source 下有意义，本次按未指定处理。"
 }
 # 队列机器接口只在 QueueJobId 非空时激活；CLI 不传四参数 = 行为与 V3.22.1 完全一致
 $script:QueueActive = [bool]$QueueJobId
@@ -218,6 +243,18 @@ function Get-AudioPlan {
 }
 
 # ---- 输出目标（PRD §5.1/§5.2：external 镜像目录结构，source 源文件旁）----
+function Get-AudioManifestPath([string]$Dest) {
+    # V3.29.20：与视频引擎的 Get-ManifestFilePath 同一规则——默认 <产物>.audio-batch.json；
+    # 指定 -ManifestDirectory 时集中存放，文件名 = "产物名 + 产物绝对路径哈希"，
+    # 下次运行（哪怕换了 job 目录）仍能按产物路径算回同一份清单。
+    if ([string]::IsNullOrWhiteSpace($script:ManifestRoot)) { return ($Dest + ".audio-batch.json") }
+    $full = [IO.Path]::GetFullPath($Dest)
+    $hash = Get-StringSha256 ($full.ToLowerInvariant())
+    $name = [IO.Path]::GetFileName($full)
+    if ($name.Length -gt 150) { $name = $name.Substring(0, 110) + "~" + $name.Substring($name.Length - 39) }
+    return (Join-Path $script:ManifestRoot ($name + "-" + $hash.Substring(0, 16) + ".audio-batch.json"))
+}
+
 function Get-AudioOutputTarget {
     param([System.IO.FileInfo]$File, [string]$PlanName)
     # 产物命名两种模式一致（PRD §5.2）
@@ -240,7 +277,7 @@ function Get-AudioOutputTarget {
         DestDir = $destDir
         Dest = $dest
         Partial = "{0}.partial.{1}{2}" -f $dest, $script:RunId, $suffix
-        Sidecar = "$dest.audio-batch.json"
+        Sidecar = (Get-AudioManifestPath $dest)
     }
 }
 
@@ -271,17 +308,13 @@ function Assert-AudioNoOutputCollision {
 # （备份还原、同步工具回写、脚本原地覆盖后恢复 mtime）只靠前两项抓不到。
 function Test-AudioSourceUnchanged {
     param([System.IO.FileInfo]$File, [long]$Length, [datetime]$WriteTimeUtc, [string]$Sha256 = '')
-    $now = Get-Item -LiteralPath $File.FullName -Force
-    if ($now.Length -ne $Length -or $now.LastWriteTimeUtc.Ticks -ne $WriteTimeUtc.Ticks) { return $false }
-    if (-not [string]::IsNullOrEmpty($Sha256)) {
-        if ((Get-AudioFileSha256 -Path $File.FullName) -ne $Sha256) { return $false }
-    }
-    return $true
+    # V3.29.20：判定逻辑搬进 lib\Fbe.Common.ps1（三个引擎同一条），这里只保留历史签名。
+    return (Test-FileFingerprint -Path $File.FullName -Length $Length -WriteTimeUtcTicks $WriteTimeUtc.Ticks -Sha256 $Sha256)
 }
 
 function Get-AudioFileSha256 {
     param([string]$Path)
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    return (Get-FileSha256 -Path $Path)
 }
 
 # 发布：目标已存在（-Overwrite 重编码）时原子替换，不支持 ReplaceFile 的卷（exFAT/FAT32、部分 SMB）
@@ -327,7 +360,9 @@ function Write-AudioSidecar {
         bitDepth = [int]$Probe.BitDepth
         validationLevel = $ValidationLevel
     }
-    $record | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $SidecarPath -Encoding utf8BOM
+    # V3.29.20：sidecar 走公共原子写（临时文件 + 移动），编码中崩溃不会留下半截 JSON。
+    # BOM 保留：历史文件的编码不变，外部工具按 UTF-8 BOM 打开仍正常。
+    Write-JsonFileAtomically -Path $SidecarPath -Object $record -Depth 4 -Bom
 }
 
 function Test-SidecarMatches {
@@ -702,11 +737,17 @@ foreach ($file in $candidates) {
             if ($WhatIf) {
                 # 计划模式：只出 PLANNED 行，不编码不产出
             }
-            elseif ((Test-Path -LiteralPath $target.Dest) -and -not $Overwrite) {
+            elseif ((Test-Path -LiteralPath $target.Dest) -and (
+                    -not $Overwrite -or
+                    # V3.29.20：源目录模式下的无主同名文件即使给了 -Overwrite 也不覆盖（与视频/图片统一），
+                    # 只有 -ReplaceUntracked 显式放行才落到编码分支。
+                    ($OutputMode -eq 'source' -and
+                     -not (Test-Path -LiteralPath $target.Sidecar) -and
+                     -not $ReplaceUntracked))) {
                 # 既有目标三态判定（对齐视频/图片引擎先例：无 sidecar 不覆盖）
                 $destBytes = (Get-Item -LiteralPath $target.Dest).Length
                 if (-not (Test-Path -LiteralPath $target.Sidecar)) {
-                    $plan = @{ Status = 'SKIPPED_UNTRACKED_EXISTING'; Plan = ''; Reason = '目标已存在但无 sidecar，不覆盖（-Overwrite 重编码）' }
+                    $plan = @{ Status = 'SKIPPED_UNTRACKED_EXISTING'; Plan = ''; Reason = '目标已存在但无 sidecar，不覆盖；确认是产物后用 -ReplaceUntracked 显式替换' }
                     $needsAttention++
                 }
                 elseif (Test-SidecarMatches -SidecarPath $target.Sidecar -File $file -DestBytes $destBytes) {

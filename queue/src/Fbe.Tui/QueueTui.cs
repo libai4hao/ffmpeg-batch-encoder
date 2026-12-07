@@ -104,8 +104,8 @@ public static class QueueTui
 
         try
         {
-            // 状态目录写进标题：多开/换 --state-dir 时能一眼看出在看哪个队列。
-            var win = new Window { Title = $"FFmpeg Batch Queue — 状态 {stateDir}" };
+            // 状态目录写进标题：多开/换 --state-dir 时能一眼看出在看哪个队列；版本号跟着标题走（V3.29.20）。
+            var win = new Window { Title = $"FFmpeg Batch Queue {Program.AppVersion} — 状态 {stateDir}" };
 
             // 与列表行一一对应的段状态（颜色一重用）；列表为空时是空数组。
             SegmentState[] visibleStates = Array.Empty<SegmentState>();
@@ -1369,10 +1369,51 @@ public static class QueueTui
                 }
             };
 
+            // V3.29.20：拖入路径的兜底识别。Windows 终端把"拖进窗口的文件"当成逐键输入送进来
+            // （一整串字符，没有 Enter），而 TUI 平时把字母当热键——于是路径里第一个能映射的字母
+            // 可能直接触发取消/退出，其余字符被丢掉，表现就是"拖进去没反应"。
+            // 这里把没有输入框时的可打印字符先收进缓冲：90ms 内没有新字符才算一段输完，
+            // 整段能解析成现存路径就按拖入处理，否则按原来的按键语义逐个执行（字母热键、空格暂停）。
+            var dropBuffer = new System.Text.StringBuilder();
+            var dropLastUtc = DateTime.MinValue;
+
+            void FlushDropBuffer()
+            {
+                if (dropBuffer.Length == 0) return;
+                var text = dropBuffer.ToString();
+                dropBuffer.Clear();
+                if (TryHandleDroppedText(text)) return;
+                foreach (var ch in text)
+                {
+                    if (ch == ' ') { ExecuteCommand(UiCommand.TogglePause); continue; }
+                    var asCommand = MapLetter(ch);
+                    if (asCommand != UiCommand.None) ExecuteCommand(asCommand);
+                }
+            }
+
             win.KeyDown += (_, key) =>
             {
                 var isFunction = IsFunctionKey(key);
                 var command = MapFunctionKey(key);
+
+                // 拖入缓冲优先：功能键先结算掉前面那段字符，字符本身只入缓冲不立即执行。
+                if (input.Visible || pickerList.Visible)
+                {
+                    if (dropBuffer.Length > 0) FlushDropBuffer();
+                }
+                else if (!isFunction && key.AsRune.Value is >= 0x20 and < 0x10000 and not 0x7f)
+                {
+                    dropBuffer.Append((char)key.AsRune.Value);
+                    dropLastUtc = DateTime.UtcNow;
+                    key.Handled = true;
+                    return;
+                }
+                else if (dropBuffer.Length > 0)
+                {
+                    FlushDropBuffer();
+                    // 缓冲里的字符可能已经打开了输入行/面板；后续按键按新状态重新判定。
+                    if (pickerList.Visible) { key.Handled = true; return; }
+                }
 
                 // Ctrl+Y = 复制当前视图。F11 在 conhost 里会被终端的"全屏"抢走（实测按下去应用收不到），
                 // 所以复制必须再给一个终端不会拦的组合键；Ctrl 组合也不受中文输入法影响。
@@ -1570,6 +1611,13 @@ public static class QueueTui
                 };
             }
 
+            // 拖入缓冲的空闲结算：一段字符 90ms 没有后续就当作输完，交给 TryHandleDroppedText 判定。
+            Application.AddTimeout(TimeSpan.FromMilliseconds(120), () =>
+            {
+                if (dropBuffer.Length > 0 && (DateTime.UtcNow - dropLastUtc).TotalMilliseconds > 90) FlushDropBuffer();
+                return true;
+            });
+
             Refresh();
             Application.Run(win);
         }
@@ -1632,6 +1680,7 @@ public static class QueueTui
     /// <summary>F1 帮助面板里的按键表（也是这份 TUI 的按键契约，改键要一起改这里和文档）。</summary>
     private static readonly string[] KeyHelpLines =
     {
+        $"版本 {Program.AppVersion}（VERSION.txt；标题栏同款）",
         "Enter / F2      添加文件或文件夹（可一次多行；把文件拖进窗口等于粘贴路径）",
         "F5              开始派发（输入行开着时：先提交框里的路径再开始）",
         "F7              暂停 / 继续派发（正在编码的那个任务不会被打断）",

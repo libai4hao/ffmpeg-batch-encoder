@@ -1222,3 +1222,37 @@ V3.29.16 交付后做了一轮"代码 ↔ 文档"一致性检验并列出剩余�
 - **音频 `-Overwrite` 仍会覆盖"没有 sidecar"的同名产物**（视频自 3.29.16 起不区分 `-Overwrite` 一律跳过）。这是行为差异，不是缺陷，但混批时用户容易以为两侧一致；要统一得先定"无主产物在音频侧算不算可覆盖"。
 - **CI 仍没有 PR 阶段**。自托管 Windows Runner 不该执行不可信 PR 代码，这个取舍保留；要补就用托管 Runner 跑构建/核心自检/文档契约/静态检查，真实引擎与发布仍留在合并后。
 - 混合批次的清单目录规则仍未定义（源目录模式下集中清单目前只对纯视频批次生效）。
+
+## V3.29.20 收尾（V3.29.19 的四条开放项 + 两条用户反馈）
+
+### 一、处理范围与决定
+
+| 开放项 | 决定 | 依据 |
+|---|---|---|
+| 音频无主产物是否可被 `-Overwrite` 覆盖 | **统一为"不可"**：源目录模式下没有本工具清单的同名文件，`-Overwrite` 一律不覆盖，只有 `-ReplaceUntracked` 放行；音频/图片新增该开关 | 视频自 V3.29.17 已这么做；混批时两侧行为不一致比"多一个开关"更难解释。外部输出目录归本工具，仍由 `-Overwrite` 直接覆盖 |
+| 集中清单目录是否只服务视频 | **扩到三类媒体** | 混合批次里"视频集中、音频/图片散落"没有可解释的规则；统一落 `<日志根>\manifests`，后缀区分即可 |
+| 公共能力继续抽取 | 抽**指纹判定**与**清单原子写**；发布已在 V3.29.19 抽出 | 这三项在三个引擎里语义完全相同；取消检查点各引擎阶段不同（视频解码验证前后、音频发布前、图片每图边界），强行合并会掩盖阶段差异，保留 |
+| CI 增加 PR 阶段 | 新增 `pr.yml`，托管 Windows Runner 跑构建/核心自检/文档契约/脚本语法解析 | 自托管 Runner 仍不接不可信 PR；合并前的可见性由托管 Runner 提供 |
+
+两条用户反馈：TUI 显示版本号；拖入 Everything 选中的文件/文件夹无效。
+
+### 二、修法与取舍
+
+- **无主产物**：音频/图片的 `elseif (存在 && -not $Overwrite)` 改成"存在 &&（未给 Overwrite || 源目录模式 && 无清单 && 未给 ReplaceUntracked）"，走原来的三态判定；给出 `ReplaceUntracked` 时落回编码分支。队列派发条件去掉 `MediaKind.Video` 限制。`BatchSettings.VideoReplaceUntracked` 不改名（已持久化的状态文件里就是这个字段），注释改为三类通用。
+- **集中清单**：音频新增 `Get-AudioManifestPath`、图片新增 `Get-ManifestPath` 的集中分支与 `Get-ExistingManifestPath` 读回退，规则与视频 `Get-ManifestFilePath` 逐字对齐（产物绝对路径小写哈希前 16 位，长名头尾截断）。图片 worker 通过作业文件的 `manifestDirectory` / `replaceUntracked` 继承父进程设置——否则并发模式下 worker 会把清单写回素材目录。
+- **公共库**：新增 `Get-FileSha256`（文件哈希）、`Test-FileFingerprint`（长度+mtime+可选 SHA-256）、`Write-TextFileAtomically` / `Write-JsonFileAtomically`（同目录临时文件 + `Move(overwrite)`，exFAT/SMB 上退化为删除后移动）。音频的 `Test-AudioSourceUnchanged` / `Write-AudioSidecar`、图片的 `Write-ImageManifest` / `Get-FileSha256` 改为调用；视频保留 `FbeNative.Hash` 加速实现（同契约，性能优先），发布前的三项复核逻辑本来就在。
+- **TUI 版本号**：`Program.AppVersion` 从 `VERSION.txt` 读（构建时拷贝到输出目录，向上最多 6 级；用 `\d+\.\d+\.\d+` 取版本，避免把 `Package:` 行当版本），标题、F1 帮助第一行、`help` 页头三处显示。
+- **拖入路径**：Windows 终端把拖放的文件当逐键输入送入（不带 Enter），此前路径里第一个能映射的字母会触发取消/退出，其余字符被丢弃。现在主界面把可打印字符先收进缓冲，90ms 无后续才结算：整段能解析成现存路径就走 `TryHandleDroppedText`（与粘贴同一套过滤/混合确认），否则按原字母热键逐个执行；功能键到达前先结算缓冲，避免"拖入 + F5"串味。bracketed paste 通道不变。
+
+### 三、测试与验证
+
+- `Test-Audio-Encode.ps1` 19→21：Run K（无主产物 `-Overwrite` 跳过且文件未动、`-ReplaceUntracked` 替换成功）、Run L（`-ManifestDirectory` 集中一份清单、产物旁 0 份）。
+- `Test-Image-Source-Output.ps1` 新增 3 项断言（集中清单 1 份/旁路 0 份、`-Overwrite` 跳过无主产物、`-ReplaceUntracked` 替换），21 项全过。
+- `SelfTest.cs` 两条断言改口径（三类媒体都派发 `-ManifestDirectory` / `-ReplaceUntracked`），计数保持 176 / 195。
+- `dotnet build` 0 警告 0 错误；`Test-Audio-Encode` 21/21；`Test-Image-Source-Output` 21/21；`Test-Image-Metadata` 11/11。
+- `pr.yml` 未在本机执行（workflow 只能在 GitHub 上跑）；其步骤与本机已验证的命令一致（构建、`selftest --strict-skip`、`Test-Docs-Consistency`、`.ps1` 语法解析）。
+
+### 四、仍未做
+
+- 取消检查点、sidecar 之外的临时文件注册（`Register-QueueTemp` 已在库里）仍是各引擎自己调用；取消语义差异如上，不强行合并。
+- 图片引擎的"无主产物"测试只覆盖 source 模式；external 模式沿用 `-Overwrite` 覆盖，未新增断言（行为未变）。

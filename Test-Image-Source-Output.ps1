@@ -371,6 +371,41 @@ try {
         $rejected = ($run.ExitCode -ne 0) -and ($run.Output -match 'optimized')
         Add-Result "拒绝本工具产物作为输入" "显式单文件被拒绝并给原因" "exit≠0 且输出说明 .optimized. 不是候选" "exit=$($run.ExitCode)" $(if ($rejected) { "PASS" } else { "FAIL" })
     }
+    # =======================================================================
+    # 断言 9：-ManifestDirectory 集中清单 + 无主同名产物规则（V3.29.20）
+    # =======================================================================
+    Test-Case "集中清单与无主产物" {
+        $dir = Join-Path $WorkRoot "manifest"
+        $src = Join-Path $dir "src"; $man = Join-Path $dir "manifests"
+        [void][IO.Directory]::CreateDirectory($src)
+        New-RgbJpeg (Join-Path $src "a.jpg")
+
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputMode", "source", "-Profile", "photo", "-VipsPath", $script:Vips, "-ManifestDirectory", $man, "-LogDirectory", (Join-Path $src "_logs"), "-ExitWithCode")
+        $dest = Join-Path $src "a.optimized.jpg"
+        $central = @(Get-ChildItem -LiteralPath $man -Filter "*.image-batch.json" -File -ErrorAction SilentlyContinue)
+        $beside = Test-Path -LiteralPath "$dest.image-batch.json"
+        $centralOk = $run.ExitCode -eq 0 -and (Test-Path -LiteralPath $dest) -and $central.Count -eq 1 -and -not $beside
+        Add-Result "集中清单与无主产物" "清单落到指定目录、产物旁无 sidecar" "1 份集中清单 + 0 份旁路清单" "集中=$($central.Count) 旁路=$beside exit=$($run.ExitCode)" $(if ($centralOk) { "PASS" } else { "FAIL" })
+
+        # 制造"无主同名产物"：删掉清单，产物换成不可解码的文本。
+        # 没开 -ReplaceUntracked 时即使 -Overwrite 也必须跳过，且原文件一个字节都不动。
+        Get-ChildItem -LiteralPath $man -Filter "*.image-batch.json" -File | Remove-Item -Force
+        Set-Content -LiteralPath $dest -Value "not-an-image" -NoNewline
+        $userHash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash
+        $skipRun = Invoke-Compress @("-InputPath", $src, "-OutputMode", "source", "-Profile", "photo", "-VipsPath", $script:Vips, "-ManifestDirectory", $man, "-Overwrite", "-LogDirectory", (Join-Path $src "_logs"), "-ExitWithCode")
+        $rows = Get-ReportRows $src
+        $skipRow = @($rows | Where-Object { $_.File -eq "a.jpg" } | Select-Object -Last 1)[0]
+        $untouched = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -eq $userHash
+        $skipOk = $skipRow -and $skipRow.Status -eq "SKIPPED_UNTRACKED_EXISTING" -and $untouched
+        Add-Result "集中清单与无主产物" "-Overwrite 不覆盖无清单同名产物" "SKIPPED_UNTRACKED_EXISTING 且原文件未动" "$(if ($skipRow) { $skipRow.Status } else { '无行' }) 未动=$untouched exit=$($skipRun.ExitCode)" $(if ($skipOk) { "PASS" } else { "FAIL" })
+
+        $repRun = Invoke-Compress @("-InputPath", $src, "-OutputMode", "source", "-Profile", "photo", "-VipsPath", $script:Vips, "-ManifestDirectory", $man, "-Overwrite", "-ReplaceUntracked", "-LogDirectory", (Join-Path $src "_logs"), "-ExitWithCode")
+        $rows = Get-ReportRows $src
+        $repRow = @($rows | Where-Object { $_.File -eq "a.jpg" } | Select-Object -Last 1)[0]
+        $replaced = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ne $userHash
+        $repOk = $repRow -and $repRow.Status -in @("SUCCESS", "COMPLETED") -and $replaced
+        Add-Result "集中清单与无主产物" "-ReplaceUntracked 放行替换" "SUCCESS/COMPLETED 且产物已换" "$(if ($repRow) { $repRow.Status } else { '无行' }) 已替换=$replaced exit=$($repRun.ExitCode)" $(if ($repOk) { "PASS" } else { "FAIL" })
+    }
 } finally {
     $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count
     $fail = @($script:Results | Where-Object Verdict -eq "FAIL").Count

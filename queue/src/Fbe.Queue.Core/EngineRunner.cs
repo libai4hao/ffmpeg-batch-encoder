@@ -334,10 +334,10 @@ public sealed class EngineRunner
             args.Add("-Overwrite");
         }
 
-        // V3.29.17：显式覆盖"没有来源清单的同名产物"。只有视频 + 源文件旁 + 开关打开才派发：
-        // 这个参数在视频引擎里只对源文件旁模式生效，且默认关闭时命令行逐字不变。
+        // V3.29.20：显式覆盖"没有来源清单的同名产物"。源目录模式下三个引擎语义一致
+        // （视频/音频/图片都只在 -ReplaceUntracked 时放行无清单同名文件），所以不再按媒体类型限制；
+        // 开关默认关闭时命令行逐字不变。
         if (batch.Settings.VideoReplaceUntracked
-            && batch.MediaKind == MediaKind.Video
             && string.Equals(batch.Settings.OutputMode, "source", StringComparison.OrdinalIgnoreCase))
         {
             args.Add("-ReplaceUntracked");
@@ -359,12 +359,11 @@ public sealed class EngineRunner
         args.Add("-LogDirectory");
         args.Add(Path.Combine(jobLogDir, "jobs", jobId));
 
-        // V3.29.14：源文件旁模式把侧车清单集中到日志根下的 manifests/，素材目录只留产物。
+        // V3.29.14/3.29.20：源文件旁模式把清单集中到日志根下的 manifests/，素材目录只留产物。
         // 引擎按"产物绝对路径"算清单名，所以下一次运行（换了 job 也一样）仍能找回同一份清单续跑。
-        // 只有视频引擎有这个参数：音频/图片脚本没声明它，传过去会 "A parameter cannot be found"，
-        // 整个 job 起不来（V3.29.14 漏检，V3.29.15 补）。
-        if (batch.MediaKind == MediaKind.Video
-            && string.Equals(batch.Settings.OutputMode, "source", StringComparison.OrdinalIgnoreCase))
+        // 三个引擎都支持这个参数（视频 V3.29.14，音频/图片 V3.29.20），命名后缀各自保留
+        // （.ffmpeg-batch.json / .audio-batch.json / .image-batch.json），互不误读。
+        if (string.Equals(batch.Settings.OutputMode, "source", StringComparison.OrdinalIgnoreCase))
         {
             args.Add("-ManifestDirectory");
             args.Add(Path.Combine(jobLogDir, "manifests"));

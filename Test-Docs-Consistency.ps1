@@ -350,7 +350,7 @@ Assert-That ($parserOptions.Count -gt 10 -and $docTableOptions.Count -gt 8 -and 
     "队列 / 选项表没有解析器不认识的选项" `
     ("解析器 $($parserOptions.Count) 个，表里 $($docTableOptions.Count) 个；幽灵：" + ($ghostOptions -join ", "))
 
-$usageText = [regex]::Match($programText, '(?s)Console\.WriteLine\("""(.*?)"""\);').Groups[1].Value
+$usageText = [regex]::Match($programText, '(?s)Console\.WriteLine\(\$?"""(.*?)"""\);').Groups[1].Value
 $helpMissing = @($parserOptions | Where-Object { $usageText -notmatch [regex]::Escape($_) })
 Assert-That ($usageText.Length -gt 500 -and $helpMissing.Count -eq 0) "队列 / 每个选项都出现在 fbe-queue help" (
     "help 缺：" + ($helpMissing -join ", "))

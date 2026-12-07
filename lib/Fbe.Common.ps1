@@ -62,6 +62,68 @@ function Format-Clock([double]$Seconds) {
     return ("{0:D2}:{1:D2}:{2:D2}" -f [int][math]::Floor($time.TotalHours),$time.Minutes,$time.Seconds)
 }
 
+function Get-FileSha256([string]$Path) {
+    # V3.29.20：三个引擎共用的源文件内容哈希。原来视频/图片各写一份、音频另叫 Get-AudioFileSha256，
+    # 三份实现必须同时正确才有意义——抽到这里以后，"发布前复核内容"只有一处可改。
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw "Get-FileSha256：路径为空" }
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+}
+
+function Test-FileFingerprint {
+    # 发布前复核源文件未变（长度 + mtime + 可选 SHA-256）。
+    # 只比大小/mtime 抓不到"同长度、同时间戳"的原地改写（备份还原、同步工具回写、脚本先覆盖后恢复 mtime），
+    # 所以调用方应当把编码开始前取到的哈希一起传进来。
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][long]$Length,
+        [Parameter(Mandatory)][long]$WriteTimeUtcTicks,
+        [string]$Sha256 = ''
+    )
+    $now = Get-Item -LiteralPath $Path -Force
+    if ($null -eq $now) { return $false }
+    if ($now.Length -ne $Length -or $now.LastWriteTimeUtc.Ticks -ne $WriteTimeUtcTicks) { return $false }
+    if (-not [string]::IsNullOrEmpty($Sha256)) {
+        if ((Get-FileSha256 -Path $Path) -ne $Sha256) { return $false }
+    }
+    return $true
+}
+
+function Write-TextFileAtomically {
+    # 清单 / sidecar 这类"要么是旧版本、要么是新版本"的小文件统一走这里（V3.29.20）。
+    # 先写同目录临时文件再移动：写一半断电时目标要么不存在、要么还是旧的，不会留下半截 JSON。
+    # 目标已存在时 Move(..., overwrite=true) 在 NTFS 是原子替换；exFAT/SMB 上失败就退回删除后移动——
+    # 这些文件丢了可以由产物重建，不值得像发布产物那样做备份回滚。
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Text,
+        [switch]$Bom
+    )
+    $dir = Split-Path -Parent $Path
+    if ([string]::IsNullOrWhiteSpace($dir)) { $dir = '.' }
+    if (-not (Test-Path -LiteralPath $dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+    $temp = Join-Path $dir (([IO.Path]::GetFileName($Path)) + ".tmp-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    $encoding = [Text.UTF8Encoding]::new([bool]$Bom)
+    [IO.File]::WriteAllText($temp, $Text, $encoding)
+    try {
+        [IO.File]::Move($temp, $Path, $true)
+    } catch [System.IO.IOException], [System.UnauthorizedAccessException], [System.PlatformNotSupportedException] {
+        if (Test-Path -LiteralPath $Path) { [IO.File]::Delete($Path) }
+        [IO.File]::Move($temp, $Path)
+    } finally {
+        if (Test-Path -LiteralPath $temp) { try { [IO.File]::Delete($temp) } catch { } }
+    }
+}
+
+function Write-JsonFileAtomically {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][AllowNull()]$Object,
+        [int]$Depth = 6,
+        [switch]$Bom
+    )
+    Write-TextFileAtomically -Path $Path -Text ($Object | ConvertTo-Json -Depth $Depth) -Bom:$Bom
+}
+
 function Get-StringSha256([string]$Text) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try {

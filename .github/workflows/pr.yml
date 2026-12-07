@@ -1,0 +1,55 @@
+name: pr
+
+# 合并前验证（V3.29.20）：只跑"不需要 FFmpeg / libvips / 自托管机器"的那一层，使用 GitHub 托管 Runner。
+# 目的不是替代 main 上的全量流水线，而是让 PR 在合并前就能发现构建、核心自检、文档契约和脚本语法问题。
+# 安全边界：托管 Runner 是临时虚拟机，执行 fork PR 的代码不会碰到维护者的机器和数据。
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 安装 .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: 构建队列（0 警告 0 错误）
+        shell: pwsh
+        run: dotnet build queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release -warnaserror
+
+      - name: 核心自检（不依赖 FFmpeg / libvips）
+        shell: pwsh
+        run: dotnet run -c Release --no-build --project queue\src\Fbe.Tui -- selftest --strict-skip
+
+      - name: 文档契约
+        shell: pwsh
+        run: pwsh -NoProfile -NonInteractive -File .\Test-Docs-Consistency.ps1
+
+      - name: 脚本语法静态检查
+        shell: pwsh
+        run: |
+          $failed = @()
+          Get-ChildItem -Path . -Filter *.ps1 -Recurse | ForEach-Object {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $failed += "$($_.FullName): $($errors[0].Message)"
+            }
+          }
+          if ($failed.Count -gt 0) { $failed | ForEach-Object { Write-Error $_ }; exit 1 }
+          "所有 .ps1 语法解析通过"

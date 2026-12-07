@@ -1,5 +1,46 @@
 ﻿# Changelog
 
+## V3.29.20 — 收掉四类遗留项 + TUI 版本号与拖入路径（2026-12-07）
+
+V3.29.19 交付时列了四条"仍未做"的开放项，这版把它们做完；另外处理两条用户反馈。编码参数与队列状态机不动。
+
+**无主同名产物规则三引擎统一（原开放项 ②）。**
+
+- 音频/图片引擎新增 `-ReplaceUntracked`。源目录模式下，目标已存在但没有本工具清单时，`-Overwrite` 不再覆盖（与视频 V3.29.17 一致），只有 `-ReplaceUntracked` 放行；外部输出目录仍归本工具，`-Overwrite` 直接覆盖。
+- 队列 `EngineRunner` 对三种媒体都在 `source` 模式派发 `-ReplaceUntracked`；`BatchSettings.VideoReplaceUntracked` 保留原名（不破坏已持久化状态），语义改为三类通用。
+
+**集中清单目录扩到三引擎（原开放项 ④）。**
+
+- 音频/图片新增 `-ManifestDirectory`：源目录模式下清单集中到 `<日志根>\manifests`，文件名 = 产物名 + 产物绝对路径哈希，后缀各自保留（`.audio-batch.json` / `.image-batch.json`）；读清单时集中目录找不到会回退产物旁的旧 sidecar。
+- 队列对所有媒体在 `source` 模式都传该参数。**混合批次同一条规则**：按类型分组派发、共用同一个 `manifests\`，靠后缀区分；不再有"只有纯视频批次才集中"的例外。
+- 图片并发 worker 通过作业文件继承 `manifestDirectory` / `replaceUntracked`，避免 worker 把清单写回素材目录。
+
+**公共能力继续抽取（原开放项 ①）。**
+
+- `lib\Fbe.Common.ps1` 新增 `Get-FileSha256`、`Test-FileFingerprint`、`Write-TextFileAtomically`、`Write-JsonFileAtomically`。
+- 音频的指纹复核与 sidecar 写入、图片的清单写入改为调用公共实现；视频保留任务内的原生加速哈希（同一契约，性能优先）。取消检查点仍按各引擎阶段语义保留（视频有解码验证前后两个点、音频在发布前、图片在每图边界），没有强行合并。
+
+**CI 分层（原开放项 ③）。**
+
+- 新增 `.github/workflows/pr.yml`：PR 在 GitHub 托管 Windows Runner 上跑构建（`-warnaserror`）、核心自检、文档契约、全脚本语法解析；不执行 FFmpeg/libvips 集成测试，也不碰自托管机器。`pipeline.yml` 仍只在 main 与手动触发。
+
+**TUI 显示版本号。**
+
+- `Program.AppVersion` 从 `VERSION.txt` 读取（构建时拷到输出目录，向上最多找 6 级，找不到显示 `dev`），标题为 `FFmpeg Batch Queue V3.29.20 — 状态 <目录>`，F1 帮助第一行同款，`help` 页头也带版本。
+
+**拖入路径兜底。**
+
+- 终端把拖入的文件当逐键输入送入时（没有 Enter），TUI 先缓冲可打印字符，90ms 无后续才结算：整段能解析成现存路径就按拖入入队，否则按原来的字母热键逐个执行。此前路径里第一个能映射的字母可能直接触发取消/退出，其余字符被丢弃，表现为"拖进去没反应"。
+
+**测试与文档。**
+
+- `Test-Audio-Encode.ps1` 19 → 21 项（无主产物 `-Overwrite` 跳过 / `-ReplaceUntracked` 替换；`-ManifestDirectory` 集中清单）。
+- `Test-Image-Source-Output.ps1` 新增"集中清单与无主产物"3 项断言（21 项）。
+- `SelfTest.cs` 两条既有断言改写为三类媒体口径（计数仍 176 / 195）。
+- `VERSION.txt`、README、QUICKSTART、CODE-MAP、CLI 文档、`queue/README` 同步；`REVIEW-HISTORY` 记录本轮取舍。
+
+**验证**：`dotnet build` 0 警告 0 错误；`fbe-queue selftest --strict-skip` 176 PASS；`Test-Docs-Consistency.ps1` 38/38；音频 21/21、图片源目录 21/21、图片元数据 11/11。
+
 ## V3.29.19 — 修掉 V3.29.15 静态审阅的五条：IPC 协议、音频发布/指纹、CLI 参数、文档契约（2026-12-07）
 
 5 条发现全部在当前代码上复核成立（其中 `--overwrite` / `--replace-untracked` 已在 3.29.17/18 补过透传，但 `--chunk-size` / `--order` / `--audio-fallback` 一直在管道里蒸发）。这版只修接口边界，不动编码参数、不动队列状态机。

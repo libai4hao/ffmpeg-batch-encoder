@@ -1367,8 +1367,7 @@ public static class SelfTest
         Add("清单落点", "源文件旁模式把清单集中到 <日志目录>\\manifests（与日志同根）",
             manifestArg == Path.Combine(logA, "manifests"), $"manifestDir={manifestArg}");
 
-        // V3.29.15：只有视频引擎声明了 -ManifestDirectory。音频/图片脚本不认这个参数，
-        // 传过去直接 "A parameter cannot be found"，源文件旁模式整批起不来（V3.29.14 漏检）。
+        // V3.29.20：三个引擎都声明了 -ManifestDirectory，源文件旁模式一律集中清单（混合批次同规则）。
         var audioSourceBatch = new Batch
         {
             MediaKind = MediaKind.Audio,
@@ -1376,12 +1375,20 @@ public static class SelfTest
         };
         var audioSourceGroup = new RunGroup { Segments = new[] { new Segment { Inputs = { Path.Combine(work, "s.wav") } } } };
         var audioSourceArgs = runner.BuildArguments(audioSourceBatch, audioSourceGroup, "job-src-a", "p.json", "r.json", "c.flag", logA);
-        Add("清单落点", "音频/图片源文件旁模式不传 -ManifestDirectory（脚本没声明该参数）",
-            !audioSourceArgs.Contains("-ManifestDirectory"),
-            audioSourceArgs.Contains("-ManifestDirectory") ? "仍然传了，音频/图片引擎会启动失败" : "未传");
+        var imageSourceBatch = new Batch
+        {
+            MediaKind = MediaKind.Image,
+            Settings = new BatchSettings { OutputMode = "source" }
+        };
+        var imageSourceGroup = new RunGroup { Segments = new[] { new Segment { Inputs = { Path.Combine(work, "s.jpg") } } } };
+        var imageSourceArgs = runner.BuildArguments(imageSourceBatch, imageSourceGroup, "job-src-i", "p.json", "r.json", "c.flag", logA);
+        Add("清单落点", "源文件旁模式三个引擎都传 -ManifestDirectory（混合批次同一条规则）",
+            ValueOf(audioSourceArgs, "-ManifestDirectory") == Path.Combine(logA, "manifests")
+            && ValueOf(imageSourceArgs, "-ManifestDirectory") == Path.Combine(logA, "manifests"),
+            $"audio={ValueOf(audioSourceArgs, "-ManifestDirectory")} image={ValueOf(imageSourceArgs, "-ManifestDirectory")}");
 
-        // V3.29.17：-ReplaceUntracked 是"替换没有清单的同名产物"的唯一放行。三个条件缺一不可：
-        // 视频引擎（参数只有它声明）、源目录输出（外部输出没有""无清单产物""这回事）、开关打开。
+        // V3.29.20：-ReplaceUntracked 是"替换没有清单的同名产物"的唯一放行，三种媒体同一口径：
+        // 源目录输出 + 开关打开才派发；外部输出没有"无清单产物"这回事。
         // 默认关闭时命令行必须逐字不变——否则老批次的指纹/行为都会被这次改动带偏。
         var replaceBatch = new Batch
         {
@@ -1397,11 +1404,26 @@ public static class SelfTest
             Settings = new BatchSettings { OutputMode = "external", OutputRoot = Path.Combine(work, "rep-out"), VideoReplaceUntracked = true }
         };
         var extArgs = runner.BuildArguments(extBatch, sourceGroup, "job-rep-3", "p.json", "r.json", "c.flag", logA);
-        Add("覆盖无清单", "-ReplaceUntracked 只在 视频 · 源目录输出 · 开关打开 时派发",
+        var audioReplaceBatch = new Batch
+        {
+            MediaKind = MediaKind.Audio,
+            Settings = new BatchSettings { OutputMode = "source", VideoReplaceUntracked = true }
+        };
+        var audioReplaceArgs = runner.BuildArguments(audioReplaceBatch, audioSourceGroup, "job-rep-4", "p.json", "r.json", "c.flag", logA);
+        var imageReplaceBatch = new Batch
+        {
+            MediaKind = MediaKind.Image,
+            Settings = new BatchSettings { OutputMode = "source", VideoReplaceUntracked = true }
+        };
+        var imageReplaceArgs = runner.BuildArguments(imageReplaceBatch, imageSourceGroup, "job-rep-5", "p.json", "r.json", "c.flag", logA);
+        Add("覆盖无清单", "-ReplaceUntracked 只在 源目录输出 · 开关打开 时派发（视频/音频/图片一致）",
             replaceArgs.Contains("-ReplaceUntracked")
+            && audioReplaceArgs.Contains("-ReplaceUntracked")
+            && imageReplaceArgs.Contains("-ReplaceUntracked")
             && !keepArgs.Contains("-ReplaceUntracked")
             && !extArgs.Contains("-ReplaceUntracked"),
-            $"开关开={replaceArgs.Contains("-ReplaceUntracked")} 开关关={keepArgs.Contains("-ReplaceUntracked")} " +
+            $"视频={replaceArgs.Contains("-ReplaceUntracked")} 音频={audioReplaceArgs.Contains("-ReplaceUntracked")} " +
+            $"图片={imageReplaceArgs.Contains("-ReplaceUntracked")} 开关关={keepArgs.Contains("-ReplaceUntracked")} " +
             $"外部输出={extArgs.Contains("-ReplaceUntracked")}");
 
         // V3.29.14：拖入/粘贴的路径按当前模式过滤：视频批次只收视频（目录照收），

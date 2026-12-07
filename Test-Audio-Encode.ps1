@@ -48,7 +48,8 @@ $WorkDirectory = (Resolve-Path -LiteralPath $WorkDirectory).Path
 
 function Invoke-Engine {
     param([string]$InputPath, [string]$OutputPath, [string]$Preset, [string]$OutputMode,
-          [string]$LogDir, [double]$AudioMinGainPercent = -1, [switch]$Overwrite)
+          [string]$LogDir, [double]$AudioMinGainPercent = -1, [switch]$Overwrite,
+          [switch]$ReplaceUntracked, [string]$ManifestDirectory)
     $args = [System.Collections.Generic.List[string]]::new()
     $args.Add('-NoLogo'); $args.Add('-NoProfile'); $args.Add('-NonInteractive')
     $args.Add('-ExecutionPolicy'); $args.Add('Bypass')
@@ -60,6 +61,8 @@ function Invoke-Engine {
     if ($LogDir) { $args.Add('-LogDir'); $args.Add($LogDir) }
     if ($AudioMinGainPercent -ge 0) { $args.Add('-AudioMinGainPercent'); $args.Add("$AudioMinGainPercent") }
     if ($Overwrite) { $args.Add('-Overwrite') }
+    if ($ReplaceUntracked) { $args.Add('-ReplaceUntracked') }
+    if ($ManifestDirectory) { $args.Add('-ManifestDirectory'); $args.Add($ManifestDirectory) }
     $args.Add('-ExitWithCode')
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $script:pwsh
@@ -479,6 +482,58 @@ Test-Case 'Run J：编码期间源被同长度改写 → FAILED 且零产物' {
                  "产物=$(Test-Path -LiteralPath $dest) partial=$($partials.Count)") `
         -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
     if (-not $ok -and $text) { Write-Host ($text.Substring(0, [math]::Min(600, $text.Length))) }
+}
+
+# ---- Run K：源目录无主同名产物：-Overwrite 不覆盖，-ReplaceUntracked 才替换（V3.29.20）----
+Test-Case 'Run K：源目录无主产物 -Overwrite 不覆盖、-ReplaceUntracked 才替换' {
+    $inK = Join-Path $WorkDirectory 'inK'
+    New-Item -ItemType Directory -Path $inK -Force | Out-Null
+    Copy-Item -LiteralPath $sineWav -Destination (Join-Path $inK 'tone.wav') -Force
+    $dest = Join-Path $inK 'tone.archive.flac'
+    $sidecar = "$dest.audio-batch.json"
+
+    $r1 = Invoke-Engine -InputPath $inK -OutputMode 'source' -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logK1')
+    $firstOk = (Test-Path -LiteralPath $dest) -and (Test-Path -LiteralPath $sidecar)
+
+    # 抹掉来源清单，把产物换成"别人的同名文件"：大小/内容都不同，且不是可解码音频。
+    Remove-Item -LiteralPath $sidecar -Force -ErrorAction SilentlyContinue
+    Set-Content -LiteralPath $dest -Value 'not-our-product' -NoNewline
+    $userBytes = (Get-Item -LiteralPath $dest).Length
+    $userHash = Get-FileSha256 $dest
+
+    $r2 = Invoke-Engine -InputPath $inK -OutputMode 'source' -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logK2') -Overwrite
+    $row2 = Get-RowByFile (Get-ReportRows -LogRoot (Join-Path $WorkDirectory 'logK2')) 'tone.wav'
+    $untouched = (Get-FileSha256 $dest) -eq $userHash
+
+    $r3 = Invoke-Engine -InputPath $inK -OutputMode 'source' -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logK3') -Overwrite -ReplaceUntracked
+    $row3 = Get-RowByFile (Get-ReportRows -LogRoot (Join-Path $WorkDirectory 'logK3')) 'tone.wav'
+    $replaced = (Get-FileSha256 $dest) -ne $userHash -and (Test-Path -LiteralPath $sidecar)
+
+    # 需要人看一眼的跳过（SKIPPED_*_EXISTING）按引擎口径是 exit 1，不是 0。
+    $ok = $firstOk -and $r2.ExitCode -eq 1 -and $row2 -and $row2.Status -eq 'SKIPPED_UNTRACKED_EXISTING' -and $untouched `
+        -and $r3.ExitCode -eq 0 -and $row3 -and $row3.Status -eq 'COMPLETED' -and $replaced
+    Add-Result -Area 'Run K' -Check '无主同名产物：-Overwrite 跳过、-ReplaceUntracked 替换' `
+        -Expected 'SKIPPED_UNTRACKED_EXISTING → COMPLETED' `
+        -Actual ("首发=$firstOk 二次=$(if ($row2) { $row2.Status } else { 'exit=' + $r2.ExitCode }) 原文件未动=$untouched " +
+                 "三次=$(if ($row3) { $row3.Status } else { 'exit=' + $r3.ExitCode }) 已替换=$replaced 用户文件=$userBytes 字节") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
+# ---- Run L：-ManifestDirectory 把 sidecar 集中存放（V3.29.20）----
+Test-Case 'Run L：-ManifestDirectory 集中清单，产物旁不再写 sidecar' {
+    $inL = Join-Path $WorkDirectory 'inL'
+    New-Item -ItemType Directory -Path $inL -Force | Out-Null
+    Copy-Item -LiteralPath $sineWav -Destination (Join-Path $inL 'tone.wav') -Force
+    $manL = Join-Path $WorkDirectory 'manifestsL'
+    $r = Invoke-Engine -InputPath $inL -OutputMode 'source' -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logL') -ManifestDirectory $manL
+    $dest = Join-Path $inL 'tone.archive.flac'
+    $central = @(Get-ChildItem -LiteralPath $manL -Filter '*.audio-batch.json' -File -ErrorAction SilentlyContinue)
+    $beside = Test-Path -LiteralPath "$dest.audio-batch.json"
+    $ok = $r.ExitCode -eq 0 -and (Test-Path -LiteralPath $dest) -and $central.Count -eq 1 -and -not $beside
+    Add-Result -Area 'Run L' -Check '清单落到指定目录、产物旁无 sidecar' `
+        -Expected '1 份集中清单 + 0 份旁路清单' `
+        -Actual ("集中=$($central.Count) 旁路=$beside exit=$($r.ExitCode)") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
 }
 
 # ---- 汇总 ----

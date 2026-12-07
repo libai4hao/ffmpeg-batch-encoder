@@ -112,6 +112,9 @@ param(
     [string[]]$InputName = @(),
     [switch]$Recursive,
     [switch]$Overwrite,
+    # V3.29.20：源文件旁模式下，没有本工具清单的同名图片即使给了 -Overwrite 也不覆盖；
+    # 只有这个开关显式放行（与视频/音频同一规则）。
+    [switch]$ReplaceUntracked,
     [switch]$KeepFailedTemp,
     [switch]$WhatIf,
     [switch]$NoDecodeVerify,
@@ -139,7 +142,9 @@ param(
     [ValidateRange(0,2147483647)][int]$WorkerParentPid = 0,
     # V3.25.15：日志/CSV/summary 默认不再写进输出根，产物目录只剩图片。
     # 空 = 默认目录（%LOCALAPPDATA%\FFmpegBatchEncoder\logs\image\<runId>）；显式指定则原样使用。
-    [string]$LogDirectory = ""
+    [string]$LogDirectory = "",
+    # V3.29.20：清单集中存放（与视频/音频同名同义），只影响清单落点，产物/临时文件/日志不变。
+    [string]$ManifestDirectory = ""
 )
 
 
@@ -314,6 +319,13 @@ if (-not [string]::IsNullOrWhiteSpace($WorkerJobsFile)) {
     }
     $AlphaBackground = [string]$workerJob.settings.alphaBackground
     $Overwrite = [bool]$workerJob.settings.overwrite
+    # V3.29.20：无主产物放行与清单集中目录必须与父进程一致，否则并发批次里 worker 会把清单写回素材目录。
+    if ($null -ne $workerJob.settings.PSObject.Properties['replaceUntracked']) {
+        $ReplaceUntracked = [bool]$workerJob.settings.replaceUntracked
+    }
+    if ($null -ne $workerJob.settings.PSObject.Properties['manifestDirectory']) {
+        $ManifestDirectory = [string]$workerJob.settings.manifestDirectory
+    }
     $KeepFailedTemp = [bool]$workerJob.settings.keepFailedTemp
     $NoDecodeVerify = [bool]$workerJob.settings.noDecodeVerify
     $VerifyExistingDecode = [bool]$workerJob.settings.verifyExistingDecode
@@ -410,6 +422,26 @@ foreach ($spec in $script:InputSpecs) {
 
 if ($OutputMode -eq "source" -and -not [string]::IsNullOrWhiteSpace($OutputPath)) {
     throw "-OutputMode source 与 -OutputPath 不能同时指定；源目录模式会把输出放在每个源文件旁边。"
+}
+
+# V3.29.20：清单集中存放（与视频/音频同一套解析）。只影响清单读写落点。
+$script:ManifestRoot = ""
+if (-not [string]::IsNullOrWhiteSpace($ManifestDirectory)) {
+    $manifestDirFull = ""
+    $resolvedManifestDir = Resolve-Path -LiteralPath $ManifestDirectory -ErrorAction SilentlyContinue
+    if ($null -ne $resolvedManifestDir) { $manifestDirFull = Normalize-FullPath $resolvedManifestDir.Path }
+    if ([string]::IsNullOrWhiteSpace($manifestDirFull)) {
+        try {
+            [void][IO.Directory]::CreateDirectory($ManifestDirectory)
+            $manifestDirFull = Normalize-FullPath $ManifestDirectory
+        } catch {
+            throw "清单目录不可建：$ManifestDirectory | $($_.Exception.Message)"
+        }
+    }
+    $script:ManifestRoot = $manifestDirFull
+}
+if ($OutputMode -ne "source" -and $ReplaceUntracked) {
+    Write-Warning "-ReplaceUntracked 只在 -OutputMode source 下有意义，本次按未指定处理。"
 }
 
 if ($OutputMode -eq "source") {
@@ -1386,17 +1418,7 @@ function Get-JpegPassthrough([string]$ImageFormat) {
 # ---------------------------------------------------------------------------
 # Phase 2：清单、策略签名、产物校验、完整解码、CSV
 # ---------------------------------------------------------------------------
-function Get-FileSha256([string]$Path) {
-    $sha = [Security.Cryptography.SHA256]::Create()
-    $stream = $null
-    try {
-        $stream = [IO.File]::OpenRead($Path)
-        return ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace("-","")
-    } finally {
-        if ($stream) { $stream.Dispose() }
-        $sha.Dispose()
-    }
-}
+# V3.29.20：Get-FileSha256 由 lib\Fbe.Common.ps1 提供（三个引擎同一条实现）。
 
 function Get-PolicyDescriptor([string]$ResolvedTargetFormat) {
     # 只放"会改变产物字节"的决策；日志路径、并发等不影响产物的东西不进签名，
@@ -1419,10 +1441,28 @@ function Get-PolicySignature([string]$ResolvedTargetFormat) {
     return Get-StringSha256 $canonical
 }
 
-function Get-ManifestPath([string]$Dest) { return ($Dest + ".image-batch.json") }
+function Get-ManifestPath([string]$Dest) {
+    # V3.29.20：与视频/音频同规则——默认 <产物>.image-batch.json；指定 -ManifestDirectory 时集中存放，
+    # 文件名 = 产物名 + 产物绝对路径哈希（下一次运行仍能按产物路径找回来）。
+    if ([string]::IsNullOrWhiteSpace($script:ManifestRoot)) { return ($Dest + ".image-batch.json") }
+    $full = [IO.Path]::GetFullPath($Dest)
+    $hash = Get-StringSha256 ($full.ToLowerInvariant())
+    $name = [IO.Path]::GetFileName($full)
+    if ($name.Length -gt 150) { $name = $name.Substring(0, 110) + "~" + $name.Substring($name.Length - 39) }
+    return (Join-Path $script:ManifestRoot ($name + "-" + $hash.Substring(0, 16) + ".image-batch.json"))
+}
+
+function Get-ExistingManifestPath([string]$Dest) {
+    # 读的落点回退：集中目录找不到就看产物旁的旧清单（历史运行留下的），避免已有产物被当成无主。
+    $canonical = Get-ManifestPath $Dest
+    if (Test-Path -LiteralPath $canonical -PathType Leaf) { return $canonical }
+    $legacy = $Dest + ".image-batch.json"
+    if ($legacy -ne $canonical -and (Test-Path -LiteralPath $legacy -PathType Leaf)) { return $legacy }
+    return $canonical
+}
 
 function Read-ImageManifest([string]$Dest) {
-    $path = Get-ManifestPath $Dest
+    $path = Get-ExistingManifestPath $Dest
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
     try {
         $document = (Get-Content -LiteralPath $path -Raw -Encoding UTF8) | ConvertFrom-Json
@@ -1435,11 +1475,8 @@ function Read-ImageManifest([string]$Dest) {
 }
 
 function Write-ImageManifest([string]$Dest, $Record) {
-    $path = Get-ManifestPath $Dest
-    $temp = $path + ".tmp"
-    $json = $Record | ConvertTo-Json -Depth 8
-    [IO.File]::WriteAllText($temp, $json, (New-Object Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $temp -Destination $path -Force
+    # V3.29.20：清单原子写走公共实现（编码中崩溃不会留下半截 JSON）。
+    Write-JsonFileAtomically -Path (Get-ManifestPath $Dest) -Object $Record -Depth 8
 }
 
 function Test-OutputStructure([string]$Path, [string]$ExpectFormat, [int]$ExpectWidth, [int]$ExpectHeight, [long]$ExpectLength) {
@@ -1562,7 +1599,7 @@ function Get-ResumeDecision([string]$Dest, [string]$SourcePath, [string]$PolicyS
     # 全对上 → exists（复用）。只有 -Overwrite 才无条件重压，调用方负责。
     $manifest = Read-ImageManifest $Dest
     if ($null -eq $manifest) {
-        return [pscustomobject]@{ Status = "SKIPPED_UNTRACKED_EXISTING"; Reason = "目标已存在但没有清单，无法证明是本源的产物；如需重压请加 -Overwrite"; Manifest = $null; ValidationLevel = "UNKNOWN" }
+        return [pscustomobject]@{ Status = "SKIPPED_UNTRACKED_EXISTING"; Reason = "目标已存在但没有清单，无法证明是本源的产物；源目录模式下 -Overwrite 也不覆盖，确认后加 -ReplaceUntracked"; Manifest = $null; ValidationLevel = "UNKNOWN" }
     }
     $schema = 0
     [void][int]::TryParse([string](Get-ObjectField $manifest "schemaVersion" 0), [ref]$schema)
@@ -1655,7 +1692,13 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
         [void][IO.Directory]::CreateDirectory($target.DestDir)
 
         # 续跑：五态判定（untracked / stale / invalid / exists / 继续处理）。
-        if ((Test-Path -LiteralPath $dest) -and -not $Overwrite) {
+        # V3.29.20：源目录模式下的无主同名图片即使给了 -Overwrite 也不覆盖（与视频/音频统一），
+        # 只有 -ReplaceUntracked 显式放行才进入重新编码分支。
+        if ((Test-Path -LiteralPath $dest) -and (
+                -not $Overwrite -or
+                ($OutputMode -eq "source" -and
+                 -not (Test-Path -LiteralPath (Get-ManifestPath $dest)) -and
+                 -not $ReplaceUntracked))) {
             $decision = Get-ResumeDecision $dest $item.File.FullName $policySignature
             if ($decision.Status -eq "SKIPPED_EXISTS" -and $VerifyExistingDecode) {
                 # -VerifyExistingDecode：对复用的产物强制重做完整解码（不是只补 STRUCTURE_ONLY）。
@@ -2089,6 +2132,8 @@ function Invoke-ImageWorkerBatch {
             minGainPercent     = [int]$MinGainPercent
             alphaBackground    = $AlphaBackground
             overwrite          = [bool]$Overwrite
+            replaceUntracked   = [bool]$ReplaceUntracked
+            manifestDirectory  = [string]$script:ManifestRoot
             keepFailedTemp     = [bool]$KeepFailedTemp
             noDecodeVerify     = [bool]$NoDecodeVerify
             verifyExistingDecode = [bool]$VerifyExistingDecode

@@ -18,6 +18,8 @@
   <ItemGroup>
     <!-- 模式数据（V3.28.0）：跟着可执行文件走；文件缺失或写坏时回退 Modes.BuiltIn，不影响启动。 -->
     <None Include="..\..\modes.json" Link="modes.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- V3.29.20：TUI 标题要显示版本；VERSION.txt 是唯一版本源，跟可执行文件一起发。 -->
+    <None Include="..\..\..\VERSION.txt" Link="VERSION.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>
