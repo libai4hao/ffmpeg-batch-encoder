@@ -2880,7 +2880,7 @@ function Test-ExistingOutput {
             if ($existingVideo.Count -eq 0 -or [string](Get-ObjectField $existingVideo[0] "codec_name" "") -ne "hevc") {
                 $skipReason = "EXISTING_OUTPUT_IS_NOT_VALID_HEVC"
                 $status = "SKIPPED_INVALID_EXISTING"
-                Write-Log "目标文件不是可识别的 HEVC 视频；不会自动覆盖，请检查后使用 -Overwrite：$dest" "ERROR"
+                Write-Log "目标文件不是可识别的 HEVC 视频；不会自动覆盖。有来源清单时用 -Overwrite 覆盖，没有清单时用 -ReplaceUntracked（源文件不动）：$dest" "ERROR"
             } elseif (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
                 $skipReason = "EXISTING_OUTPUT_HAS_NO_PROVENANCE_SIDECAR"
                 $status = "SKIPPED_UNTRACKED_EXISTING"
