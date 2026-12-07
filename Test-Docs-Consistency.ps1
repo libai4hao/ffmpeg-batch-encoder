@@ -471,6 +471,43 @@ if (-not $mapDocCount.Success) {
 }
 Assert-That ($mapCountProblems.Count -eq 0) "契约自计数 / CODE-MAP 的项数与 README 一致" ($mapCountProblems -join "；")
 
+# 9.8 方案文档的版本声明：PROJECT-PLAN 的"当前代码版本"必须等于 VERSION。
+# 8.1 只认"适用版本 / 适用基线 / 行号基准"开头，PROJECT-PLAN 用的是"当前代码版本"，
+# 所以在它写到 V3.29.13 而仓库已经 3.29.20 时，38 项照样全绿。
+$projectPlanPath = Join-Path $repo "docs\PROJECT-PLAN.md"
+$planProblems = @()
+if (-not (Test-Path -LiteralPath $projectPlanPath -PathType Leaf)) {
+    $planProblems += "缺 docs/PROJECT-PLAN.md"
+} else {
+    $planText = Get-Content -LiteralPath $projectPlanPath -Raw
+    $planVersion = [regex]::Match($planText, '当前代码版本\s*V([0-9]+\.[0-9]+\.[0-9]+)')
+    if (-not $planVersion.Success) {
+        $planProblems += "PROJECT-PLAN 没写'当前代码版本 Vx.y.z'"
+    } elseif ($planVersion.Groups[1].Value -ne $vVersion) {
+        $planProblems += "PROJECT-PLAN 写 V$($planVersion.Groups[1].Value)，VERSION 是 V$vVersion"
+    }
+}
+Assert-That ($planProblems.Count -eq 0) "方案 / PROJECT-PLAN 的当前版本与 VERSION 一致" ($planProblems -join "；")
+
+# 9.9 文档引用：正文里《…》点名的文档必须在 docs/ 下真的存在。
+# V3.30 之前 queue/README 引了两份不存在的文档，全绿也没人发现——"引用了什么"从来没人对账。
+$referenceFiles = @(Get-ChildItem -LiteralPath (Join-Path $repo "docs") -Recurse -Filter *.md -File)
+$queueReadmePath = Join-Path $repo "queue\README.md"
+foreach ($extra in @($readmePath, $queueReadmePath)) {
+    if (Test-Path -LiteralPath $extra -PathType Leaf) { $referenceFiles += Get-Item -LiteralPath $extra }
+}
+$docNames = @($referenceFiles | ForEach-Object { $_.BaseName })
+$deadRefs = New-Object System.Collections.Generic.List[string]
+foreach ($file in $referenceFiles) {
+    $text = Get-Content -LiteralPath $file.FullName -Raw
+    foreach ($m in [regex]::Matches($text, '《([^》]{2,60})》')) {
+        $title = $m.Groups[1].Value.Trim()
+        $hit = @($docNames | Where-Object { $_ -like "*$title*" })
+        if ($hit.Count -eq 0) { $deadRefs.Add("$($file.Name)：$title") }
+    }
+}
+Assert-That ($deadRefs.Count -eq 0) "文档引用 / 《…》点名的文档都在 docs 下" ("找不到：" + (($deadRefs | Select-Object -Unique) -join "；"))
+
 # 9.5 自计数：README 写的"N 项断言"必须等于本脚本实际断言数（含这一条自己）。
 # 没有它，9.1-9.4 只保证"几处互相一致"，而它们可以一起落后于实际断言数。
 $declaredTotal = if ($readmeDocCount.Success) { [int]$readmeDocCount.Groups[1].Value } else { -1 }

@@ -1,0 +1,255 @@
+# V3.30 架构与方案（基于 V3.29.20 代码核对）
+
+- 日期：2026-12-07（修订版；上一版基线 V3.29.15）
+- 核对对象：工作区 `main` @ `d423e9f`，包版本 3.29.20（`VERSION.txt`）
+- 取代：`FBE-V3.30-Architecture-Pack` 中与代码不符的部分（见 §2）；WPF 前端与 OLE 拖放接收端作废（§1）
+- 方法与限制：静态阅读（`queue/src` 全部核心文件、三个引擎的清单与队列接口段、`Publish-Queue.ps1`、`Repair-ResumeManifest.ps1`、README/CHANGELOG）+ 实跑 `Test-Docs-Consistency.ps1`（PASS 38 / FAIL 0）。**未构建、未跑 `selftest` 与引擎自检**；"已验证"指读到了对应代码行。
+
+## 1. 方向与边界
+
+1. 前端只有三种：**脚本执行、CLI、TUI**。不做 WPF / 桌面 GUI。`queue/README.md:157` 的"需要 WPF 前端"、`:277` 的"真 OLE 拖放（需 WPF）"，以及 `docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md` 的 WPF 路线，按本文件作废（§8）。
+2. "从 Everything 选中直接入队"用**命令行入口**解决（§4.4），不依赖 OLE 拖放。
+3. 保持：三个 PowerShell 引擎、单 Worker、单写入者、JSON 原子快照 + JSONL 事件、批次设置冻结、源文件只读。这些在代码里已经成立。
+4. 变更原则：每项独立提交；编码参数、产物命名、清单 `kitVersion` 不动；先修正确性，再加能力。
+
+## 2. 基线核对：此前判断 vs V3.29.20 实情
+
+| # | 此前的说法 | 代码实情（V3.29.20） | 结论 |
+|---|---|---|---|
+| 1 | 需要统一 `ImportService`、拆 Preview/Commit | `ImportService.Scan` 是唯一扫描入口；`QueueService.Add` 锁外扫描、锁内重新去重；没有"预览后等人确认"的前端 | 不拆（ADR-004） |
+| 2 | 输出目录排除要按路径段 | `MediaKinds.IsUnder` 已按目录 + 分隔符比较，`D:\out2` 不命中 `D:\out`（`MediaKinds.cs:82-91`） | 已满足 |
+| 3 | 稳定性采样逐文件，1000 个文件要几分钟 | 整批共用一个窗口，按 `StableSamples` 分轮采样，只采样 120 秒内写过的文件（`ImportService.cs:8-14,100-106`） | 撤回 |
+| 4 | 单实例锁未定义 | `Global\FbeQueue-<状态目录哈希>` + 无权限退 `Local\` + `Abandoned` 接管（`Program.cs:984-987,1220-1223`；`QueueTui.cs:42-46`） | 已满足 |
+| 5 | 临时文件要先登记后创建 | `Register-QueueTemp` 在创建 `.partial` 前登记（`Compress-Video.ps1:3181`），清单临时文件同样（`:4022`） | 已满足 |
+| 6 | CLI 无非交互语义 | `-y` 已交付；`add` 的管道路径在 3.29.19 统一 | 已满足 |
+| 7 | 管道 `add` 静默丢设置、退出码恒 0 | 3.29.19 已改结构化请求/回执：`QueueAddRequest` 10 个字段、先校验后应用、`ExitCodeFor` 0/1/2（`Program.cs:836,852,878`） | **已修**，只剩协议层缺口（§3 P2-2） |
+| 8 | 集中清单"有 sidecar 回退" | 视频 3.29.16 已加（`Compress-Video.ps1:2233`）、图片 3.29.20 有（`Compress-Image.ps1:1455`）、**音频没有**（`Compress-Audio.ps1:246-256,740-760`） | 部分成立；音频是新缺陷（§3 P1-1） |
+| 9 | `Repair-ResumeManifest` 不认识集中清单 | 3.29.16 已按"源目录 + 产物路径哈希"定位，失配报 `SKIP_OUTPUT_NOT_FOUND`（`Repair-ResumeManifest.ps1:177-245`） | 已修，原文该条删除 |
+| 10 | 快照 `SchemaVersion` 只写不读 | `Models.cs:632` 唯一定义；`QueueStore.Load` 只反序列化（`QueueStore.cs:49-59`） | 成立（§3 P2-3） |
+| 11 | 应拆 Domain/Application/Infrastructure 目录 | `Fbe.Queue.Core` 10 个平铺文件，`QueueService.cs` 1773 行，每天多个补丁落在这里 | 不搬目录，按需拆 partial（§4.2） |
+| 12 | 需要 Attempt / DispatchGroup / EngineRun 实体 | `Segment` 已是"每文件一段"，`Attempt` + `RunGroupId` 够用 | 不加 |
+| 13 | 引擎协议无版本 | 三个引擎的 progress/result 都没有 `schemaVersion`（`Compress-Video.ps1:579-600,624-647`） | 成立（§3 P3-4） |
+| 14 | 队列与引擎版本偏差无检查；发布不含引擎 | 成立。但 `Program.AppVersion` 已读 `VERSION.txt`（`Program.cs:16-32`），比对只差几行 | 成立（§3 P3-6） |
+
+## 3. 缺口（按严重度，已按 3.29.20 重排）
+
+### P1-1　音频清单没有读回退（3.29.20 引入）
+
+**证据**
+- `Compress-Audio.ps1:246-256`：`Get-AudioManifestPath` 只算集中路径（`<ManifestRoot>\<名>-<哈希16>.audio-batch.json`）。
+- `Compress-Audio.ps1:740-760`：判断"目标存在"时只 `Test-Path $target.Sidecar`，没有回退。
+- 对照：视频 `Compress-Video.ps1:2233-2241`、图片 `Compress-Image.ps1:1455-1462` 都有旁车回退。
+- 3.29.20 起队列对三种媒体都传 `-ManifestDirectory`（`EngineRunner.cs:362-369`；`SelfTest.cs:1385-1388`）。
+
+**触发**：升级到 3.29.20 后第一次续跑（旧 sidecar 在产物旁）；或改日志目录、清理 `manifests\`、换机器。
+
+**后果**：已编码音频全部变成 `SKIPPED_UNTRACKED_EXISTING`，计入失败、退出码 1；视频/图片同场景是 `SKIPPED_EXISTS`。用户只能 `-ReplaceUntracked` 重压，等于丢了续跑。
+
+**修法**：抄图片的 `Get-ExistingManifestPath`；发布时清掉旁车旧 sidecar（对齐视频 `2569-2573`）；补一条升级回归。
+
+### P1-2　中央清单仍绑定日志目录
+
+**证据**
+- `EngineRunner.cs:362-369`：源目录模式传 `-ManifestDirectory <该次 job 日志目录>\manifests`。
+- 快照里有 `LogDirectory`（`Models.cs:647`），没有清单目录字段；F10 改日志目录只换日志。
+- 3.29.16 之后后果降级：`Assert-NoOutputCollision` 不再把"有产物没清单"算碰撞（`Compress-Video.ps1:2294-2299`），改逐文件 `SKIPPED_UNTRACKED_EXISTING`。
+
+**后果**：无数据丢失，但改日志目录 / 清 `manifests\` / 换机器后，对应文件不能续跑，按失败计入。
+
+**修法**：§4.5。注意 `SelfTest.cs:1367,1386` 把"清单在 `<日志>\manifests`"写死了，解耦必须同步改这两条断言。
+
+### P2-2　管道服务端：单实例、串行、无读超时、无 ACL
+
+`QueueTui.cs:2267-2300`：每轮新建一个 `NamedPipeServerStream(..., 1, Byte, Asynchronous)`；`ReadLineAsync(ct)` 的令牌是整个 TUI 运行期共用的 `pipeCts`（`:82`），没有单连接读超时，只连不发的客户端会卡住整个循环；没有 `PipeOptions.CurrentUserOnly`；`HandleAddRequest` 在循环里同步执行（稳定窗口 2 秒 × 3 轮）。
+
+客户端侧：`Connect(1500)` + 5 秒总预算（`Program.cs:1288,1318`），拿不到就回退抢实例锁。
+
+这条直接决定 Everything / Send To 入口能不能用：外部工具会连续、并发地调用 `add`。
+
+### P2-3　快照 `SchemaVersion` 只写不读
+
+`Models.cs:632` 定义 `SchemaVersion = 1`，`QueueStore.Load` 不检查（`QueueStore.cs:49-59`）。旧 exe 读到新快照会按旧模型反序列化，下次 `Save` 丢掉新字段。
+
+### P3-4　队列 progress / result 没有版本字段
+
+`Write-QueueProgress` / `Write-QueueResult`（`Compress-Video.ps1:579,624`）的负载没有 `schemaVersion`、`engine`；`Test-Queue-Machine-Interface.ps1` 只覆盖字段齐全与原子写。
+
+### P3-5　手写深拷贝
+
+`Segment.Clone` / `Batch.DeepClone` / `BatchSettings.Clone`（`Models.cs:159-161,335,578-589`）注释自己写明"漏了不会报错，只会显示错"。可用一条反射自检消掉。
+
+### P3-6　版本偏差无检查；发布不含引擎
+
+`Publish-Queue.ps1` 只拷 exe、依赖、`modes.json`，再写 `fbe-repo.txt`（`:12-20,176,252`）；`-Zip` 不含指针。队列侧只把 `VERSION.txt` 读来显示（`Program.cs:16-32`），没有和引擎的比对。
+
+### P3-7　图片发布不清理旁车旧清单
+
+视频发布前会删 `<产物>.ffmpeg-batch.json`（`Compress-Video.ps1:2569-2573`）；图片只在读时回退（`Compress-Image.ps1:1455-1462`）。集中目录被清掉时，旧旁车会被当成现行记录。
+
+### 文档漂移
+
+- `docs/PROJECT-PLAN.md:5` 写"当前代码版本 V3.29.13"，实际 3.29.20。
+- `queue/README.md:157` 仍写"需要 WPF 前端"并引用一份不存在的 WPF-vs-TUI 评估，`docs/` 下没有这份文件；`:277` 仍写"真 OLE 拖放（需 WPF）"。
+- `docs/` 下 6 份含 WPF 表述：`2026-12-06-v3.27.0-review`、`CLI-AND-TUI-USAGE`、`DESIGN-UX`、`PRD-V3.23.0-MEDIA-QUEUE`、`PRD-V3.28.0-GUIDED-FLOW`、`V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN`。
+- `Test-Docs-Consistency.ps1` 38 项全绿，但没有覆盖"PROJECT-PLAN 版本"和"引用的文档名存在"。
+
+## 4. 目标架构
+
+### 4.1 总览
+
+```text
+ 脚本 / 计划任务         终端（TUI）               Everything / Send To / 资源管理器
+        │                    │                              │
+        └── fbe-queue CLI ───┴──────── 命名管道 IPC v1 ──────┘   （一个 owner）
+                                  │
+                   ┌──────────────▼───────────────┐
+                   │ Fbe.Queue.Core（同一程序集）   │
+                   │  Intake（导入+入队 一条车道）  │
+                   │  QueueService（状态/调度）     │
+                   │  PreflightService（视频计划）  │
+                   │  EngineRunner（进程/Job Object）│
+                   │  QueueStore（快照 + 事件）     │
+                   └──────────────┬───────────────┘
+                                  │ 命令行参数 + progress.jsonl / result.json
+              Compress-Video.ps1 · Compress-Image.ps1 · Compress-Audio.ps1
+                                  │
+                      产物 · 清单（Manifest 链，§4.5）· 日志
+```
+
+### 4.2 Queue.Core 内部边界：按需拆，不搬目录
+
+不新建 Domain/Application/Infrastructure，不拆程序集（ADR-008）。`QueueService`（1773 行）按职责拆 partial，每次只拆一块，且和该块的功能改动同一提交：
+
+| 拆出 | 内容 | 触发时机 |
+|---|---|---|
+| `QueueService.Intake.cs` | `Add`、`ApplyAddLocked`、混合确认、`KnownPaths` | 做 IPC v1 时 |
+| `QueueService.Settings.cs` | `UpdateDefaults`、`TrySetLogDirectory`、清单目录 | 做 P1-2 时 |
+| `QueueService.Dispatch.cs` | 派发、取消、重试 | 暂不动 |
+
+同时加反射自检：`Segment` / `Batch` / `BatchSettings` 的每个可序列化属性都被对应 `Clone` 覆盖。
+
+### 4.3 IPC v1（在 3.29.19 的信封上加，不重写）
+
+3.29.19 已经有 `QueueAddRequest` / `QueueAddResponse` 与退出码。这一版只补协议层：
+
+请求（UTF-8，单行 JSON，≤1 MiB）：
+
+```json
+{"v":1,"id":"<guid>","op":"add",
+ "paths":["D:\\in\\a.mkv","D:\\in\\dir"],
+ "overrides":{"mode":"video-movie","output":"D:\\Encoded","outputMode":"external",
+              "chunkSize":1,"overwrite":false,"replaceUntracked":false,
+              "order":"video-first","audioFallback":"off","forceUnstable":false}}
+```
+
+响应：
+
+```json
+{"v":1,"id":"<guid>","ok":true,"code":"accepted",
+ "accepted":12,"rejected":[{"path":"…","reason":"ModeMismatch"}],
+ "batchCreated":false,"mode":"video-movie","outputMode":"external","message":"…"}
+```
+
+- `op`：`hello`（回协议版本、包版本 `AppVersion`、引擎 `VERSION.txt`）、`add`、`status`。
+- `code`：`accepted` / `partial` / `rejected` / `busy` / `bad-request` / `version-unsupported`。
+- 退出码维持 3.29.19 的口径：有入队 → 0，全部被拒 → 1，请求本身失败/忙 → 2。
+- `overrides` 与 CLI 的写默认设置项一一对应；覆盖类开关（`overwrite`、`replaceUntracked`）是**一次性**，不得写进默认设置（3.29.18 口径）。
+- 服务端：`PipeOptions.CurrentUserOnly | Asynchronous`，允许多个监听实例（上限 4）；每连接 5 秒读超时与长度上限；`add` 进串行车道（`SemaphoreSlim(1)`），队列深度上限 16，超出回 `busy`，接受连接不再被扫描阻塞。
+- 兼容：没有 `v` 的请求视为旧格式，按 3.29.19 语义处理并回旧结构；未知 `v` 回 `version-unsupported`，不猜。
+
+### 4.4 Everything / Send To 入口（零 GUI）
+
+- 新增 `add --list <文件>` 与 `--stdin`：UTF-8，每行一个路径，规避 CreateProcess 约 32767 字符上限。
+- 提供 `fbe-queue-add.cmd` 薄包装，供 `shell:sendto` 快捷方式与 Everything 自定义命令调用。
+- 需要实测：多选时是"一次启动带全部路径"还是"逐个启动"。逐个启动依赖 §4.3 的并发接入与串行车道，不会丢请求。
+- 终端拖入（bracketed paste，3.29.20 起另有 90ms 整段路径兜底）保持不变，仍是 TUI 内第一入口。
+
+### 4.5 清单（Manifest）链
+
+**原则**：清单位置与日志目录解耦；读取有链；写入只有一处；迁移工具只复制不删除。
+
+- **主目录** `ManifestDirectory`：新增快照字段。**升级种子**取当前 `LogDirectory\manifests`（存量中央清单就在这里），新装用 `%LOCALAPPDATA%\FFmpegBatchEncoder\manifests`；解析一次后持久化，不再随日志目录或回退逻辑重算。不可写时整批不派发并说明改法，不静默降级。
+- **读取链**（三引擎共用同一规则）：
+  1. 主目录 `<名>-<产物路径哈希前16位>.<后缀>.json`
+  2. 快照里记录的历史中央目录（`LegacyManifestDirectories`：日志目录每变一次，就把当时的 `ManifestDirectory` 追加进去，只增不减）
+  3. 紧挨产物的 `<产物>.<后缀>.json`
+- **写入**只写主目录。命中旧位置的清单用于续跑判定；该产物下次成功发布时在主目录写新清单。视频在发布前删掉该产物旁的旧 sidecar（`Compress-Video.ps1:2569-2573`），图片补齐同样动作。
+- **音频先补回退**（P1-1）：与图片同形，8 行，含发布时清理旁车。
+- **冲突**：主目录优先；否则以"清单记录的产物大小/源指纹与现状一致"者为准；两份旧清单互相矛盾 → 按未托管处理。
+- 作用范围：三引擎 + 源文件旁模式（3.29.20 起三种媒体都走中央目录）；外部输出模式的清单仍在产物旁。
+- 自检同步：`SelfTest.cs:1367,1386` 改断言"清单落在快照记录的 `ManifestDirectory`"，并新增"改日志目录后仍 `SKIPPED_EXISTS`"。
+
+### 4.6 引擎契约：带版本，参数仍是唯一真值
+
+- 三引擎 progress 每行、result 顶层加 `schemaVersion: 1`、`engine`。
+- C# 增加 `EngineContract` 读取层：缺版本按 v0 兼容并记 `contract-legacy`；未知主版本让该段失败并写明原因。
+- 启动时比对 `<repo>\VERSION.txt` 与队列包版本（`AppVersion` 已存在）：次版本不同 → 状态行与预检警告；主版本不同 → 拒绝派发。`hello` 回包带这两个值。
+- 不引入 `request.json`，参数仍由 `EngineRunner.BuildArguments` 生成。
+- 图片/音频的机读预检推迟：只有能给出 GPU/CPU 分流或可信估时才有价值。
+
+### 4.7 状态与恢复
+
+- `QueueStore.Load` 读 `SchemaVersion`：高于当前 → 拒绝加载并说明所需版本，不进入"空快照"；低于当前 → 迁移后加载，迁移前留 `.bak`。现有 `Flush(flushToDisk:true)` + `File.Replace` + `.bak` 保留（`QueueStore.cs:93-106`）。
+- 事件 JSONL 保持现状（轮转、写失败不影响主流程），不加 `seq`/`eventId`。
+
+### 4.8 发布
+
+- `Publish-Queue.ps1 -Bundle`：把三个引擎、`lib\Fbe.Common.ps1`、`profiles.json`、`image-profiles.json`、`VERSION.txt` 拷到安装目录 `engine\`。`ResolveRepoRoot` 现顺序是 `--repo` > `FBE_REPO` > 从 exe 目录逐级上溯找到的仓库 > `fbe-repo.txt` > 当前目录（`Program.cs:795-821`）；`<exe>\engine` 插在 `fbe-repo.txt` 之后、当前目录之前。
+- 带 `-Bundle` 的包写 `publish-info.txt` 记录哈希；`-Zip` 可在另一台机器解压即用（PowerShell 7、FFmpeg 仍是外部依赖）。
+- 不带 `-Bundle` 行为不变。不做安装器、不自动下载外部二进制。
+
+## 5. 路线图
+
+| 阶段 | 内容 | 版本 | 出口条件 |
+|---|---|---|---|
+| **R1 正确性** | ① 音频清单回退（P1-1）② 清单主目录固化 + 读取链（P1-2）③ `SchemaVersion` 加载校验 ④ 反射克隆自检 | 3.29.x 补丁 | §6-A；不改编码参数与产物命名 |
+| **R2 入口** | IPC v1 信封 + 服务端并发/ACL/超时；`--list/--stdin`；`fbe-queue-add.cmd`；Intake 拆分 | 3.30.0 | §6-B |
+| **R3 契约** | `schemaVersion`/`engine` + 读取层 + 版本偏差检查 | 3.30.x | §6-C |
+| **R4 发布** | `-Bundle` | 3.30.x | 干净机器解压后 `selftest --engines` 通过 |
+| **R5 机会性** | Settings/Dispatch partial、文档对齐（§8）、图片清理旁车 | 随功能走 | 无行为变化 |
+| 推迟 | 图片/音频机读预检；事件订阅；多前端状态同步；清单复制工具 | — | 出现使用方再议 |
+
+顺序理由：R1 第一项修的是升级当天就会出的问题，且不依赖新能力；R2 的 Everything 入口会放大 P2-2，必须与 IPC v1 同时做。参数透传与退出码已在 3.29.19 交付，不占 R2。
+
+## 6. 测试与验收增量
+
+**A. 清单链（R1）**
+1. 3.29.19 形态的音频（sidecar 在产物旁）+ 队列传中央目录：续跑判 `SKIPPED_EXISTS`，不重编码。
+2. 源文件旁模式跑完一个视频 → 改日志目录 → 重跑：`SKIPPED_EXISTS`，产物不被重写。
+3. 主目录与旧目录各一份且矛盾：按未托管处理，不覆盖。
+4. 默认日志目录不可写导致回落：清单仍读写主目录。
+5. 主目录不可写：整批不派发，消息给出改法。
+6. 迁移不删除：旧清单文件的存在性与哈希不变（引擎只清"该产物旁"那一份）。
+7. `SchemaVersion` 高于当前：拒绝加载，快照未被改动。
+
+**B. IPC（R2）**
+1. `add --overwrite --replace-untracked --order as-added --chunk-size 4 --audio-fallback reencode` 每项都生效（与直接路径逐项对齐）。
+2. 退出码：全部被拒 → 1；部分被拒 → 0 且列出被拒项；队列满 → 2。
+3. 同一路径并发 `add` 只产生一个 Segment。
+4. 客户端只连不发：5 秒内断开，其它客户端不受影响。
+5. 扫描大目录期间，第二个客户端连接成功并排队。
+6. 新 CLI → 旧 TUI、旧 CLI → 新 TUI 各一次，行为符合 §4.3。
+7. `--list` 含 5000 个路径、中文/空格/方括号。
+
+**C. 契约（R3）**
+1. 三引擎 success/skip/fail/cancel 结果都带 `schemaVersion`，契约测试断言。
+2. 注入 `schemaVersion: 99`：该段失败并写明原因，其它段不受影响。
+3. 引擎次版本不同 → 警告；主版本不同 → 拒绝派发。
+
+**D. 既有回归**：`selftest`（核心 176，`SelfTest.cs:182`）、`selftest --engines`（195）、`Test-Docs-Consistency.ps1`（38）、`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、49 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
+
+## 7. 不做
+
+- 不做 WPF / 桌面 GUI、OLE 拖放、托盘、安装器、自动更新。
+- 不拆程序集，不做 Domain/Application/Infrastructure 目录重排。
+- 不引入 Preview/Commit 两段式导入、Attempt/EngineRun 实体、`request.json`。
+- 不引入 SQLite；不默认启用多编码 Worker；导入阶段不跑 ffprobe。
+- 迁移工具不自动删除、搬移、改写已有清单（引擎在重压单个产物时清理它旁边的旧 sidecar 属既有行为，保留）。
+
+## 8. 文档对齐清单
+
+1. `docs/PROJECT-PLAN.md:5`：版本改到 3.29.20，补指向本文件。
+2. `queue/README.md`：删 `:157` 的"需要 WPF 前端"与那条指向不存在文档的评估引用，删 `:277` 的"真 OLE 拖放（需 WPF）"，改为指向 §4.4。
+3. `docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`、`docs/PRD-V3.23.0-MEDIA-QUEUE.md`：文首加状态行"WPF 部分已作废（见 ARCHITECTURE-V3.30 §1）"，不删历史内容。
+4. `docs/DESIGN-UX.md`、`docs/PRD-V3.28.0-GUIDED-FLOW.md`、`docs/CLI-AND-TUI-USAGE.md`、`docs/2026-12-06-v3.27.0-review.md`：逐处核对 WPF 表述。
+5. `Test-Docs-Consistency.ps1` 加两项：`PROJECT-PLAN.md` 的"当前代码版本"等于 `VERSION.txt`；文档里引用的《…》在 `docs/` 下存在。
