@@ -224,6 +224,47 @@ function New-Apng {
     Remove-TempFile $plain
 }
 
+function New-PngWithHugeMetadata {
+    # 结构合法、但首个 IDAT 落在 1 MB 之外的 PNG（IHDR 后插一个 >1 MB 的 tEXt）。
+    # libvips 能正常打开（探测通过），主脚本的 APNG 扫描却看不到 IDAT——只能说"无法确认"。
+    # 以前这种情况会被当成静态放行，现在必须 fail-closed。
+    param([string]$Path, [string]$WorkDir, [int]$TextBytes = 1050000, [int]$Width = 320, [int]$Height = 240)
+
+    $gray = ConvertTo-VipsPath (Join-Path $WorkDir "hugemeta-gray.v")
+    $plain = ConvertTo-VipsPath (Join-Path $WorkDir "hugemeta-plain.png")
+    Invoke-Vips @("gaussnoise", $gray, "$Width", "$Height", "--mean", "128", "--sigma", "10") | Out-Null
+    Invoke-Vips @("copy", $gray, $plain) | Out-Null
+
+    $png = [IO.File]::ReadAllBytes((Join-Path $WorkDir "hugemeta-plain.png"))
+    $ihdrEnd = 33   # 8 字节签名 + 25 字节 IHDR 块
+
+    $payload = [byte[]]([Text.Encoding]::Latin1.GetBytes("Comment`0" + ('A' * ($TextBytes - 8))))
+    $type = [Text.Encoding]::ASCII.GetBytes("tEXt")
+    $crc = Get-Crc32 -Data ([byte[]]($type + $payload))
+    $chunk = New-Object System.Collections.Generic.List[byte]
+    $chunk.AddRange([byte[]]@(
+        [byte](($payload.Length -shr 24) -band 0xFF),
+        [byte](($payload.Length -shr 16) -band 0xFF),
+        [byte](($payload.Length -shr 8) -band 0xFF),
+        [byte]($payload.Length -band 0xFF)))
+    $chunk.AddRange($type)
+    $chunk.AddRange($payload)
+    $chunk.AddRange([byte[]]@(
+        [byte](($crc -shr 24) -band 0xFF),
+        [byte](($crc -shr 16) -band 0xFF),
+        [byte](($crc -shr 8) -band 0xFF),
+        [byte]($crc -band 0xFF)))
+
+    $composed = New-Object System.Collections.Generic.List[byte]
+    $composed.AddRange([byte[]]$png[0..($ihdrEnd - 1)])
+    $composed.AddRange($chunk)
+    $composed.AddRange([byte[]]$png[$ihdrEnd..($png.Length - 1)])
+    [IO.File]::WriteAllBytes($Path, $composed.ToArray())
+
+    Remove-TempFile $gray
+    Remove-TempFile $plain
+}
+
 # ---------------------------------------------------------------------------
 # 调用主脚本与读取结果
 # ---------------------------------------------------------------------------
@@ -442,6 +483,60 @@ try {
         $produced = @(Get-ImageOutputs $out)
         Add-Result "伪装扩展名" "不产出图片" "0 个产物" "$($produced.Count) 个" $(if ($produced.Count -eq 0) { "PASS" } else { "FAIL" })
         Add-Result "伪装扩展名" "不误判为失败" "exit=0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
+    }
+
+    # =======================================================================
+    # 用例 5：APNG 判定 fail-closed——无法确认时按动图跳过，不静默丢帧
+    # =======================================================================
+    Test-Case "APNG 无法确认" {
+        $dir = New-CaseDir "apng-unknown"
+        $src = Join-Path $dir "src"
+        $out = Join-Path $dir "out"
+        $tmp = Join-Path $dir "tmp"
+        New-PngWithHugeMetadata (Join-Path $src "hugemeta.png") $tmp
+
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $rows = Get-ReportRows $out
+        $row = $rows | Where-Object File -eq "hugemeta.png"
+        $status = if ($row) { [string]$row.Status } else { "(无记录)" }
+        $reason = if ($row) { [string]$row.Reason } else { "" }
+        Add-Result "APNG 无法确认" "首个 IDAT 在 1 MB 外按动图跳过" "SKIPPED_ANIMATED_OR_MULTIPAGE" $status $(if ($status -eq "SKIPPED_ANIMATED_OR_MULTIPAGE") { "PASS" } else { "FAIL" })
+        Add-Result "APNG 无法确认" "原因写明无法确认" "原因含'无法确认'" $reason $(if ($reason -like "*无法确认*") { "PASS" } else { "FAIL" })
+        $produced = @(Get-ImageOutputs $out | Where-Object Name -like "hugemeta*")
+        Add-Result "APNG 无法确认" "不产出该文件产物" "0 个" "$($produced.Count) 个" $(if ($produced.Count -eq 0) { "PASS" } else { "FAIL" })
+        Add-Result "APNG 无法确认" "跳过不算失败" "exit=0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
+    }
+
+    # =======================================================================
+    # 用例 6：输出卷磁盘预检——需求下限 512 MB、读得到空间时留 ok 事件
+    # =======================================================================
+    Test-Case "磁盘预检" {
+        $dir = New-CaseDir "diskcheck"
+        $src = Join-Path $dir "src"
+        $out = Join-Path $dir "out"
+        $tmp = Join-Path $dir "tmp"
+        New-RgbJpeg (Join-Path $src "small.jpg") 400 300
+
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $row = (Get-ReportRows $out) | Where-Object File -eq "small.jpg"
+        Add-Result "磁盘预检" "空间充足时照常处理" "small.jpg=SUCCESS" "$(if ($row) { $row.Status } else { '(无记录)' })" $(if ($row -and $row.Status -eq "SUCCESS") { "PASS" } else { "FAIL" })
+
+        $eventFile = Get-ChildItem -LiteralPath (Join-Path $out "_logs") -Filter "events-image-*.jsonl" -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime | Select-Object -Last 1
+        $okEvent = $null
+        $insufficient = $false
+        if ($eventFile) {
+            $lines = @(Get-Content -LiteralPath $eventFile.FullName)
+            $okLine = $lines | Where-Object { $_ -match 'image-disk-space-ok' } | Select-Object -First 1
+            if ($okLine) { $okEvent = $okLine | ConvertFrom-Json }
+            $insufficient = @($lines | Where-Object { $_ -match 'batch-disk-space-insufficient' }).Count -gt 0
+        }
+        $required = if ($okEvent) { [long]$okEvent.requiredBytes } else { -1 }
+        Add-Result "磁盘预检" "留 ok 事件且需求=512 MB 下限" "requiredBytes=536870912" $(if ($okEvent) { "$required" } else { "(无事件)" }) $(if ($required -eq 536870912) { "PASS" } else { "FAIL" })
+        $free = if ($okEvent) { [long]$okEvent.freeBytes } else { -1 }
+        Add-Result "磁盘预检" "ok 事件带可用空间" "freeBytes>0" "$free" $(if ($free -gt 0) { "PASS" } else { "FAIL" })
+        Add-Result "磁盘预检" "空间够用时不出失败事件" "无 batch-disk-space-insufficient" $(if ($insufficient) { "出现" } else { "未出现" }) $(if (-not $insufficient) { "PASS" } else { "FAIL" })
+        Add-Result "磁盘预检" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
     }
 } finally {
     $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count

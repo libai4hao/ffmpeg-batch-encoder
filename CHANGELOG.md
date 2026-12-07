@@ -1,5 +1,22 @@
 # Changelog
 
+## V3.29.27 — 图片并发面前半：重叠输入去重、输出卷预检、APNG fail-closed（2026-12-08）
+
+复审清单里图片并发面的前三条（后半是输出根互斥与探测下放 worker，另开一版）。三条都指向同一类问题：**失败发生在不该发生的地方，而且失败理由与真实原因无关**。
+
+### 修正
+- 重叠输入按完整路径去重（`Compress-Image.ps1`）。`-InputPath a,a\sub -Recursive` 会让 `sub` 下的文件被枚举两次；worker 按源 `FullName` 认领切片、序号却按条目顺序分配，后一条覆盖前一条的序号，收尾时缺行补成 `FAILED`。现在扫描过滤之后用 `HashSet[string]`（`OrdinalIgnoreCase`）按 `FullName` 去重、保留首次出现的根标签与相对路径，丢弃数写 `batch-input-duplicates-merged`（WARN，payload `dropped` / `remaining`）。
+- 输出卷磁盘预检。编码前按去重后的计划估算需求：`max(512 MB, 源总量 × 60%)`（`Get-RequiredOutputBytes`），用 `[IO.DriveInfo]` 读目标卷可用空间（`Get-OutputFreeBytes`，UNC 与无盘符返回 `$null`）。不够：`batch-disk-space-insufficient`（ERROR，带 `freeBytes`/`requiredBytes`/`outputDir`/`plannedCount`/`sourceBytes`）+ 控制台两行红字 + `exit 2`；够用：`image-disk-space-ok`（DEBUG）；读不到：`image-disk-space-unknown`（WARN）并继续。只在父进程（非 worker）且确有产物计划时执行。
+- APNG 判定 fail-closed。`Test-PngHasAnimationControl` 改为三态 `animated` / `static` / `unknown`：读不满 8 字节、签名不是 PNG、chunk 头读不满、`length` 越界（<0 或 >8 MB）、1 MB 窗口内走不到 IDAT、`catch` 全部判 `unknown`；调用点改成 `if ($apngState -ne 'static')` 就 `SKIPPED_ANIMATED_OR_MULTIPAGE`，reason 分「含 `acTL`」与「无法确认是否 APNG」两种。以前异常路径 `return $false`，读不动的 PNG 会被当静态图编码，APNG 静默丢帧。
+
+### 测试
+- `Test-Image-Format-Safety.ps1` 16 → 25 项：新增用例「APNG 无法确认」（构造 IHDR 后塞 >1 MB `tEXt`、首个 IDAT 落在 1 MB 之外的**合法** PNG，断言判 `SKIPPED_ANIMATED_OR_MULTIPAGE`、reason 含「无法确认」、零产物、exit 0）与「磁盘预检」（断言 `image-disk-space-ok` 的 `requiredBytes` 恰为 512 MB 下限、`freeBytes > 0`、不出现失败事件、exit 0）。
+- `Test-Image-Source-Output.ps1` 21 → 24 项：新增「重叠输入去重」用例（两个重叠输入根 + `-Recursive`，断言报表恰 2 行、`batch-input-duplicates-merged` 存在、exit 0）。该用例经一层临时启动脚本传数组参数——`pwsh -File` 不能把多个 token 绑到 `[string[]]`，测试辅助函数因此加了 `-ScriptPath`。
+- 回归：`Test-Image-Regression` 36、`Test-Image-Metadata` 11、`Test-Image-Tiff` 21、`Test-Image-Bmp` 17、`Test-Image-Heif-Avif` 16、`Test-Image-Filename` 10、`Test-Image-Environment` 均 exit 0。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 186 PASS / 1 SKIP、`selftest --engines` 208 PASS / 1 SKIP——两项 SKIP 都来自本机 `File.Delete` 被虚拟化（`--strict-skip` 因此不通过，与本次改动无关，`ProbeDeleteWorks` 按设计降级）；`Test-Docs-Consistency` 43/43；改动的 `.ps1` 在 pwsh 7.6 下解析 0 错误、BOM 保留。
+
+
 ## V3.29.26 — 自我复核的四条修正（2026-12-08）
 
 V3.29.25 落地后把那份 diff 当外部提交重新审了一遍，发现四处"改对了方向但没收干净"的地方。

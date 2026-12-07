@@ -152,14 +152,16 @@ function New-RgbJpeg {
 # 调用主脚本与读取结果
 # ---------------------------------------------------------------------------
 function Invoke-Compress {
-    param([string[]]$Arguments)
+    # -ScriptPath 默认主脚本；需要按 PowerShell 原生方式传数组参数（如多输入根）时，
+    # 由一个临时启动脚本包一层再调这里——pwsh -File 无法把多个 token 绑到 [string[]]。
+    param([string[]]$Arguments, [string]$ScriptPath = $script:CompressScript)
 
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $script:Pwsh
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    foreach ($argument in (@("-NoProfile", "-NonInteractive", "-File", $script:CompressScript) + $Arguments)) {
+    foreach ($argument in (@("-NoProfile", "-NonInteractive", "-File", $ScriptPath) + $Arguments)) {
         [void]$psi.ArgumentList.Add([string]$argument)
     }
     $process = [Diagnostics.Process]::new()
@@ -405,6 +407,43 @@ try {
         $replaced = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ne $userHash
         $repOk = $repRow -and $repRow.Status -in @("SUCCESS", "COMPLETED") -and $replaced
         Add-Result "集中清单与无主产物" "-ReplaceUntracked 放行替换" "SUCCESS/COMPLETED 且产物已换" "$(if ($repRow) { $repRow.Status } else { '无行' }) 已替换=$replaced exit=$($repRun.ExitCode)" $(if ($repOk) { "PASS" } else { "FAIL" })
+    }
+
+    # =======================================================================
+    # 重叠输入去重（V3.29.27）：D:\a 与 D:\a\sub 同时给时，同一物理文件只处理一次
+    # =======================================================================
+    Test-Case "重叠输入去重" {
+        $case = Join-Path $WorkRoot "overlap"
+        $root = Join-Path $case "a"
+        $sub = Join-Path $root "sub"
+        [void][IO.Directory]::CreateDirectory($sub)
+        $out = Join-Path $case "out"
+        [void][IO.Directory]::CreateDirectory($out)
+        New-RgbJpeg (Join-Path $root "x.jpg") 400 300
+        New-RgbJpeg (Join-Path $sub "y.jpg") 400 300
+
+        # pwsh -File 不能把多个 token 绑到 [string[]]，所以用一层启动脚本按原生方式传数组。
+        $launcher = Join-Path $case "run-overlap.ps1"
+        $launcherText = @"
+& '$script:CompressScript' -InputPath '$root','$sub' -InputName 'all','sub' -OutputPath '$out' ``
+    -LogDirectory '$(Join-Path $out "_logs")' -Profile photo -Recursive -VipsPath '$script:Vips' -ExitWithCode
+exit `$LASTEXITCODE
+"@
+        [IO.File]::WriteAllText($launcher, $launcherText, [Text.UTF8Encoding]::new($true))
+
+        $run = Invoke-Compress -Arguments @() -ScriptPath $launcher
+        $rows = Get-ReportRows $out
+        $rowCount = @($rows).Count
+        Add-Result "重叠输入去重" "重叠根下的同一文件只出行一次" "2 行（x.jpg、sub\y.jpg）" "$rowCount 行：$(Format-Statuses $rows)" $(if ($rowCount -eq 2) { "PASS" } else { "FAIL" })
+
+        $eventFile = Get-ChildItem -LiteralPath (Join-Path $out "_logs") -Filter "events-image-*.jsonl" -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime | Select-Object -Last 1
+        $merged = $false
+        if ($eventFile) {
+            $merged = @(Get-Content -LiteralPath $eventFile.FullName | Where-Object { $_ -match 'batch-input-duplicates-merged' }).Count -ge 1
+        }
+        Add-Result "重叠输入去重" "留一条 batch-input-duplicates-merged 事件" "事件存在" $(if ($merged) { "存在" } else { "缺失" }) $(if ($merged) { "PASS" } else { "FAIL" })
+        Add-Result "重叠输入去重" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
     }
 } finally {
     $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count

@@ -944,27 +944,31 @@ function Test-PngHasAnimationControl([string]$Path) {
     # 逐个类型判定，最多走到第一个 IDAT 就停。
     # 不能像早期实现那样在 8 KB 文本里 Contains("acTL")：tEXt/iTXt 里出现这四个字符就会把普通
     # PNG 误判成动图而整张跳过（libvips 8.18.8 看不到 acTL，只能自己扫）。
+    # V3.29.27 起改成三态 'animated' / 'static' / 'unknown'，并且 fail-closed：
+    # 读不出来、结构不认识、1 MB 内还没走到 IDAT —— 一律 'unknown'，调用方按动图跳过。
+    # 以前所有异常路径 return $false，等于把"没看懂"当成"静态"，正好放过它存在的意义。
     $stream = $null
     try {
         $stream = [IO.File]::OpenRead($Path)
         $header = New-Object byte[] 8
-        if ($stream.Read($header, 0, 8) -ne 8) { return $false }
-        if ($header[0] -ne 0x89 -or $header[1] -ne 0x50 -or $header[2] -ne 0x4E -or $header[3] -ne 0x47) { return $false }
+        if ($stream.Read($header, 0, 8) -ne 8) { return 'unknown' }
+        if ($header[0] -ne 0x89 -or $header[1] -ne 0x50 -or $header[2] -ne 0x4E -or $header[3] -ne 0x47) { return 'unknown' }
         $offset = 8
         while ($offset -lt 1048576) {
             $chunkHeader = New-Object byte[] 8
-            if ($stream.Read($chunkHeader, 0, 8) -ne 8) { return $false }
+            if ($stream.Read($chunkHeader, 0, 8) -ne 8) { return 'unknown' }
             $length = [System.Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($chunkHeader, 0))
             $type = [Text.Encoding]::ASCII.GetString($chunkHeader, 4, 4)
-            if ($type -eq "acTL") { return $true }
-            if ($type -eq "IDAT" -or $type -eq "IEND") { return $false }
-            if ($length -lt 0 -or $length -gt 8388608) { return $false }
+            if ($type -eq "acTL") { return 'animated' }
+            if ($type -eq "IDAT" -or $type -eq "IEND") { return 'static' }
+            if ($length -lt 0 -or $length -gt 8388608) { return 'unknown' }
             [void]$stream.Seek([int64]$length + 4, [IO.SeekOrigin]::Current)
             $offset += 12 + $length
         }
-        return $false
+        # 前 1 MB 全是元数据块：acTL 可能还在后面，不能判静态。
+        return 'unknown'
     } catch {
-        return $false
+        return 'unknown'
     } finally {
         if ($stream) { $stream.Dispose() }
     }
@@ -973,6 +977,27 @@ function Test-PngHasAnimationControl([string]$Path) {
 function Convert-EnumToken([string]$Value) {
     if ($Value -match 'VIPS_[A-Z_]+_([A-Za-z0-9]+)\s*\)') { return $Matches[1].ToLowerInvariant() }
     return $Value.Trim().ToLowerInvariant()
+}
+
+function Get-RequiredOutputBytes([long]$SourceBytes) {
+    # 输出卷预检口径（V3.29.27）：图片产物按"源的 60%"估——优化型编码正常不会比原图大，
+    # 个别变大的是收益门槛与 -Overwrite 各自的事；再留 512 MB 给日志/清单/CSV/临时文件。
+    $scaled = [long][math]::Ceiling([double]$SourceBytes * 0.6)
+    return [long][math]::Max(512MB, $scaled)
+}
+
+function Get-OutputFreeBytes([string]$Path) {
+    # 输出卷可用字节；读不到（UNC、无盘符、权限不足）返回 $null，调用方按"预检不了"处理，
+    # 不因为读不到空间就拒绝整批。
+    try {
+        $full = [IO.Path]::GetFullPath($Path)
+        $root = [IO.Path]::GetPathRoot($full)
+        if ([string]::IsNullOrWhiteSpace($root)) { return $null }
+        if ($root.StartsWith('\\')) { return $null }
+        return [long]([IO.DriveInfo]::new($root).AvailableFreeSpace)
+    } catch {
+        return $null
+    }
 }
 
 function Get-AlphaFromHeader([string]$Interpretation, [int]$Bands) {
@@ -1228,6 +1253,21 @@ $items = @($items | Where-Object {
     return $true
 })
 
+# 重叠输入去重（V3.29.27）：同时给 D:\a 与 D:\a\sub 时，同一物理文件会被枚举两次；
+# worker 按源 FullName 认领，序号却按条目顺序分配，后一条会覆盖前一条的序号，
+# 最后被补成"worker 未回传 FAILED"。按完整路径去重，保留首次出现（含它的根标签与相对路径）。
+$uniqueItems = New-Object System.Collections.Generic.List[object]
+$seenItemPaths = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$duplicateItemCount = 0
+foreach ($item in $items) {
+    if ($seenItemPaths.Add($item.File.FullName)) { $uniqueItems.Add($item) } else { $duplicateItemCount++ }
+}
+if ($duplicateItemCount -gt 0) {
+    Write-Log ("重叠输入合并：{0} 条重复条目被丢弃（按完整路径去重，保留首次出现），候选 {1} 个" -f $duplicateItemCount, $uniqueItems.Count) "WARN" "batch-input-duplicates-merged" @{ dropped = $duplicateItemCount; remaining = $uniqueItems.Count }
+}
+# 注意：不要写 @($uniqueItems)——本机 pwsh 对 @(List[object]) 会抛 "Argument types do not match"。
+$items = $uniqueItems.ToArray()
+
 if ($items.Count -eq 0) {
     Write-Log "没有找到可处理的图片文件（扩展名白名单见脚本头部）。" "WARN" "batch-empty" @{ input = ($InputPath -join '; ') }
     Write-Host "没有找到可处理的图片文件。"
@@ -1315,9 +1355,19 @@ foreach ($item in $items) {
         $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_ANIMATED_OR_MULTIPAGE"; Reason = "多帧/多页（n-pages=$($probe.Pages)），首版整体跳过"; Probe = $probe; TargetFormat = ""; ContainerFormat = $magic })
         continue
     }
-    if ($magic -eq "PNG" -and (Test-PngHasAnimationControl $item.File.FullName)) {
-        $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_ANIMATED_OR_MULTIPAGE"; Reason = "APNG（含 acTL，libvips 看不到这个块），转存会静默丢帧"; Probe = $probe; TargetFormat = ""; ContainerFormat = $magic })
-        continue
+    if ($magic -eq "PNG") {
+        # V3.29.27：三态判定 + fail-closed。'unknown'（读不出来/结构不认识/首个 IDAT 在 1 MB 之外）
+        # 以前会被当成"静态"放行，而这正是这个函数要拦的那类文件。
+        $apngState = Test-PngHasAnimationControl $item.File.FullName
+        if ($apngState -ne 'static') {
+            $apngReason = if ($apngState -eq 'animated') {
+                "APNG（含 acTL，libvips 看不到这个块），转存会静默丢帧"
+            } else {
+                "无法确认是否 APNG（读不出块结构，或首个 IDAT 在 1 MB 之外），按动图跳过（fail-closed）"
+            }
+            $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_ANIMATED_OR_MULTIPAGE"; Reason = $apngReason; Probe = $probe; TargetFormat = ""; ContainerFormat = $magic })
+            continue
+        }
     }
 
     if ($script:SupportedSourceFormats -notcontains $magic) {
@@ -1361,6 +1411,35 @@ if ($WhatIf) {
     if ($ExitWithCode) { exit $global:ImageBatchExitCode }
     return
 }
+}
+
+# ---------------------------------------------------------------------------
+# 输出卷磁盘剩余预检（V3.29.27）：写满时失败会散落在最后几张图上，日志/清单/CSV 也可能
+# 一起写坏（同一个卷）。宁可开跑前停一次，并给出"可用 / 需要"两个数。
+# 只在父进程判定：worker 子进程不重复跑（它们看到的是同一块盘，结论一样）。
+# ---------------------------------------------------------------------------
+if ($null -eq $workerJob -and $planned.Count -gt 0) {
+    $firstDest = (Get-ImageOutputTarget $planned[0].Item).Dest
+    $outputDir = Split-Path -Parent $firstDest
+    $freeBytes = if ([string]::IsNullOrWhiteSpace($outputDir)) { $null } else { Get-OutputFreeBytes $outputDir }
+    if ($null -eq $freeBytes) {
+        Write-Log "读不到输出卷剩余空间（$outputDir），本次跳过磁盘预检" "WARN" "image-disk-space-unknown" @{ path = $outputDir }
+    } else {
+        $plannedSourceBytes = 0L
+        foreach ($entry in $planned) { $plannedSourceBytes += [long]$entry.Item.File.Length }
+        $requiredBytes = Get-RequiredOutputBytes $plannedSourceBytes
+        if ($freeBytes -lt $requiredBytes) {
+            $spaceMessage = "输出卷剩余 {0}，本批预计需要 {1}（{2} 张，源合计 {3}）。已停止，未产出任何文件。" -f (Format-ByteSize $freeBytes),(Format-ByteSize $requiredBytes),$planned.Count,(Format-ByteSize $plannedSourceBytes)
+            Write-Log $spaceMessage "ERROR" "batch-disk-space-insufficient" @{ freeBytes = $freeBytes; requiredBytes = $requiredBytes; outputDir = $outputDir; plannedCount = $planned.Count; sourceBytes = $plannedSourceBytes }
+            Write-Host ""
+            Write-Host $spaceMessage -ForegroundColor Red
+            Write-Host "腾出空间，或把 -OutputPath 指到别的卷后重跑。"
+            $global:ImageBatchExitCode = 2
+            if ($ExitWithCode) { exit $global:ImageBatchExitCode }
+            return
+        }
+        Write-Log ("输出卷剩余 {0}，预检需要 {1}（{2} 张）" -f (Format-ByteSize $freeBytes),(Format-ByteSize $requiredBytes),$planned.Count) "DEBUG" "image-disk-space-ok" @{ freeBytes = $freeBytes; requiredBytes = $requiredBytes; plannedCount = $planned.Count }
+    }
 }
 
 # worker 模式：只保留自己那一片（按文件序号对 worker 数取模）。
