@@ -75,7 +75,7 @@ pwsh -NoProfile -File .\Test-Image-Environment.ps1
   -ManifestDirectory "$env:LOCALAPPDATA\FFmpegBatchEncoder\logs\video\manifests"
 ```
 
-清单文件名 = 产物名 + 产物绝对路径哈希，读、写、产物排除扫描都走同一落点，下一次运行仍能按路径找回并续跑；不传该参数时行为与以前一致。队列在"源文件旁"模式下自动传 `<日志目录>\manifests`，素材目录只留产物。`Repair-ResumeManifest.ps1` 仍只认产物旁的 sidecar，不扫描集中清单。
+清单文件名 = 产物名 + 产物绝对路径哈希，读、写、产物排除扫描都走同一落点，下一次运行仍能按路径找回并续跑；不传该参数时行为与以前一致。队列在"源文件旁"模式下、且批次是视频时自动传 `<日志目录>\manifests`，素材目录只留产物（音频/图片脚本没有这个参数，传了会启动失败）。`Repair-ResumeManifest.ps1` 仍只认产物旁的 sidecar，不扫描集中清单。
 
 ### 3.3 夜间顺序批次
 

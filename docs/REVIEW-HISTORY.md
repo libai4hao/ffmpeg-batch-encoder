@@ -1037,3 +1037,36 @@ Phase 2 实机矩阵（12 个场景）见 `docs/CODE-MAP.md` §10.7；契约测�
 
 - 集中清单不在 `Repair-ResumeManifest.ps1` 的扫描范围（它只认产物旁的 sidecar）。
 - 终端若不发 bracketed paste（老 conhost），拖入仍表现为"粘贴进输入行 + 回车"，行为与以前一致。
+
+## V3.29.15 一致性核对（V3.29.14 的两处"写了没做到"）
+
+**来源**：V3.29.14 交付后按"代码 ↔ 文档"复核，先跑契约再逐条对文档描述。
+
+### 一、怎么发现的
+
+- `Test-Docs-Consistency` 34/34、`dotnet build` 0/0 都绿，但 `fbe-queue selftest` 出现 1 项 FAIL（`取消回退 :: 强杀清理只删登记的 partial`）。
+- 往下查发现失败不是产品缺陷：工作目录日志写"已请求删除但仍在（句柄未释放）"，但独立 .NET 进程里 `File.Delete` 不抛错、文件仍在，P/Invoke `DeleteFileW` 同样返回 TRUE——当前执行环境的文件系统把删除虚拟化了。同一断言在 `79f7af7`（V3.29.13）上同样失败（156/157），不是 V3.29.14 引入。
+
+### 二、修的两个真问题
+
+| 问题 | 现象 | 修法 |
+|---|---|---|
+| `-y` 的模式在前写法 | 文档写 `fbe-queue [模式] <路径...> -y`，实际解析落 `add`：打印"已新建"、退出 0、零派发；`fbe-queue video <路径> -y --here` 实测零产物 | 模式分支带 `-y` 且有路径时并入路径优先那一支（`Command=tui` + `InitialPaths`），由 `tui` 分支转 `RunHeadless` |
+| 清单目录不看媒体类型 | 源文件旁模式下音频/图片批次也收到 `-ManifestDirectory`，脚本没声明该参数，job 以 `A parameter cannot be found` 起不来（exit=1、零产物） | 追加条件限定 `batch.MediaKind == MediaKind.Video`；音频/图片回到 V3.29.13 的参数集 |
+
+### 三、自检调整
+
+- 新增 3 项：模式在前 `-y` 解析成无人值守、模式在前不带 `-y` 仍是 `add`、音频源文件旁不传 `-ManifestDirectory`。核心 161 → 164，含引擎 183 → 186。
+- 新增 `SKIP` 档：删除被虚拟化的环境里"登记 partial 已删除"无从判定，降级并写明原因；"产物与用户 partial 不被误删"仍照判。`自检结果` 行改为 `PASS / FAIL / SKIP` 三段。
+
+### 四、验证（本机 pwsh 7.6.4 / dotnet 10.0.404 / FFmpeg 2026-11-11）
+
+- `dotnet build` 0 警告 0 错误；`fbe-queue selftest` 163 PASS / 0 FAIL / 1 SKIP（164）；`--engines` 同口径 185 / 0 / 1（186）。
+- `Test-Docs-Consistency` 34/34；`Test-Video-MinGain`、`Test-Video-Source-Output`、`Test-Media-Contract`、`Test-Resume-Fingerprint`、`Test-Manifest-Migration` 退出码 0（本轮未改动引擎）。
+- 端到端：`fbe-queue audio <wav> -y --here` 成功（`a.archive.flac` + 旁 sidecar，退出码 0），修复前同一命令 exit=1 且零产物；`fbe-queue video <路径> -y --here` 能进入编码（本机低收益重试因删除被虚拟化而失败，属环境限制）。
+
+### 五、仍未做
+
+- 集中清单不在 `Repair-ResumeManifest.ps1` 的扫描范围（文档已写明，工具未扩展）。
+- TUI 拖入/粘贴仍无自动化用例，只有 `SelectDropPaths` 的纯逻辑断言；老 conhost 无 bracketed paste 的退化路径未真机验证。
+- "覆盖源文件模式"仍按 `OutputMode=source` 理解（产物写源文件旁），与"冲突策略=overwrite / 替换源文件"不是一回事，口径待确认。

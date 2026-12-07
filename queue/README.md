@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.14（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.15（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -26,8 +26,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 161 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 183 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 164 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 186 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -102,6 +102,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 退出码 `0` 全成功/跳过、`1` 有失败或中断、`2` 用法/配置/启动阻断（本次未开跑）、`130` 被 `Ctrl+C` 取消
 （第一次是取消整批、引擎按文件边界收尾；再按一次直接退出）。已有实例在跑时直接报错退出，不会把任务交给它。
 需要人做决定的那一步（输出方式没定、输出根不可写、预检有启动阻断）一律报错退出，绝不弹面板等按键。
+模式在前、路径在前两种写法等价（V3.29.15）：`fbe-queue video D:\in -y --here` 与 `fbe-queue D:\in -y --here` 都进同一条无人值守路径；
+不带 `-y` 时保持旧语义（`video <路径>` = 建批次，`<路径>` = 开 TUI）。
 
 **预检（V3.28.2）**：`fbe-queue preflight [模式] <路径...> --out <目录> [--json]` 在开跑前给结论——
 扫描、校验输出方式与输出根可写、按卷对视频跑一次引擎 `-Plan`（命令行走 `EngineRunner.BuildArguments`，
@@ -214,9 +216,10 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
   取消回退靠这个状态选路，不靠 `TerminateJobObject` 的返回值（作业为空时它同样返回 TRUE）。
 - **进度**：增量 tail progress JSONL，只更新内存，不每次重写快照。
 - **线程口径**：视频任务显式带 `-DecoderThreads` / `-FilterThreads`（`BatchSettings`，默认 -1 = 引擎取半数核），不再让引擎吃满全部核。
-- **清单落点（V3.29.14）**：`OutputMode=source`（源文件旁）时队列额外传 `-ManifestDirectory <日志目录>\manifests`，
-  `*.ffmpeg-batch.json` 不再散进素材目录；引擎按"产物绝对路径哈希"命名并查找，续跑判定与以前一致。集中清单不在
-  `Repair-ResumeManifest.ps1` 的扫描范围内（该脚本仍只认产物旁的 sidecar）。
+- **清单落点（V3.29.14，V3.29.15 收口）**：`OutputMode=source`（源文件旁）且批次是视频时，队列额外传
+  `-ManifestDirectory <日志目录>\manifests`，`*.ffmpeg-batch.json` 不再散进素材目录；引擎按"产物绝对路径哈希"命名并查找，
+  续跑判定与以前一致。音频/图片脚本没有这个参数，传过去会 "A parameter cannot be found" 整批起不来，所以只对视频传。
+  集中清单不在 `Repair-ResumeManifest.ps1` 的扫描范围内（该脚本仍只认产物旁的 sidecar）。
 - **崩溃对账**：启动时 `Running` 段一律标 `Interrupted`（绝不静默标 Completed），`Pending` 保留。
 
 ### 列表行与汇总行（V3.25.14）
@@ -291,9 +294,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=161 engines=183 -->
+<!-- queue-selftest: core=164 engines=186 -->
 
-`fbe-queue selftest`（161 项核心）与 `fbe-queue selftest --engines`（共 183 项）覆盖：
+`fbe-queue selftest`（164 项核心）与 `fbe-queue selftest --engines`（共 186 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

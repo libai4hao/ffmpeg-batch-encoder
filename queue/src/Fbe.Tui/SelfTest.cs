@@ -1,4 +1,4 @@
-﻿using System.Security.Cryptography;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Fbe.Queue.Core;
@@ -18,6 +18,8 @@ public static class SelfTest
         public string Area { get; init; } = "";
         public string Name { get; init; } = "";
         public bool Pass { get; init; }
+        /// <summary>本机不具备判定条件（例如文件系统把删除虚拟化）时置位：不算通过，也不算失败。</summary>
+        public bool Skipped { get; init; }
         public string Detail { get; init; } = "";
     }
 
@@ -114,13 +116,15 @@ public static class SelfTest
         Console.WriteLine();
         foreach (var check in Results)
         {
-            Console.WriteLine($"  [{(check.Pass ? "PASS" : "FAIL")}] {check.Area} :: {check.Name}（{check.Detail}）");
+            var tag = check.Skipped ? "SKIP" : check.Pass ? "PASS" : "FAIL";
+            Console.WriteLine($"  [{tag}] {check.Area} :: {check.Name}（{check.Detail}）");
         }
 
-        var pass = Results.Count(c => c.Pass);
-        var fail = Results.Count(c => !c.Pass);
+        var pass = Results.Count(c => c.Pass && !c.Skipped);
+        var fail = Results.Count(c => !c.Pass && !c.Skipped);
+        var skip = Results.Count(c => c.Skipped);
         Console.WriteLine();
-        Console.WriteLine($"自检结果：PASS {pass} / FAIL {fail}（共 {Results.Count} 项）");
+        Console.WriteLine($"自检结果：PASS {pass} / FAIL {fail} / SKIP {skip}（共 {Results.Count} 项）");
 
         // 项数的单一事实源（Test-Docs-Consistency 会拿它跟 queue/README 与 CODE-MAP 对账）。
         // 加/删断言时同步改这两个常量，忘了就会在这里红。
@@ -158,13 +162,36 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 161;
+    public const int CoreCheckCount = 164;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 183;
+    public const int EngineCheckCount = 186;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
+
+    /// <summary>本机不具备判定条件时的降级：既不算通过也不算失败，明细里必须写清为什么。</summary>
+    private static void AddSkipped(string area, string name, string detail) =>
+        Results.Add(new Check { Area = area, Name = name, Skipped = true, Detail = detail });
+
+    /// <summary>
+    /// 探针：这台机器上的删除是不是真的生效。某些受管环境（文件系统过滤驱动/快照沙箱）里
+    /// DeleteFile 返回成功、文件却仍在——那就无法判定“已删掉”，只能降级成 SKIP。
+    /// </summary>
+    private static bool ProbeDeleteWorks(string dir)
+    {
+        var probe = Path.Combine(dir, ".delete-probe-" + Guid.NewGuid().ToString("N")[..8] + ".tmp");
+        try
+        {
+            File.WriteAllText(probe, "x");
+            File.Delete(probe);
+            return !File.Exists(probe);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     // ---------------- 核心逻辑 ----------------
 
@@ -766,6 +793,18 @@ public static class SelfTest
             MediaKinds.VolumeKey(@"D:\a\b.mkv") == "D:"
             && MediaKinds.VolumeKey(@"\\nas\share\a\x.mkv").Equals(@"\\nas\share", StringComparison.OrdinalIgnoreCase),
             $"{MediaKinds.VolumeKey(@"D:\a\b.mkv")} / {MediaKinds.VolumeKey(@"\\nas\share\a\x.mkv")}");
+
+        // V3.29.15：`fbe-queue video <路径> -y` 以前落到 add，打印"已新建"就退出 0、根本没开跑。
+        // 模式在前的写法必须和路径在前的写法一样进无人值守。
+        var modeYes = Program.Parse(new[] { "video", @"D:\in\a.mp4", "-y" });
+        Add("命令行解析", "模式在前的 -y 进无人值守（不落 add）",
+            modeYes.Command == "tui" && modeYes.Yes && modeYes.InitialPaths.Count == 1 && modeYes.Mode == "video",
+            $"command={modeYes.Command} yes={modeYes.Yes} initial={modeYes.InitialPaths.Count} mode={modeYes.Mode}");
+
+        var modeAdd = Program.Parse(new[] { "video", @"D:\in\a.mp4" });
+        Add("命令行解析", "模式在前不带 -y 仍是 add（只建批不开跑）",
+            modeAdd.Command == "add" && modeAdd.Paths.Count == 1 && modeAdd.InitialPaths.Count == 0,
+            $"command={modeAdd.Command} paths={modeAdd.Paths.Count} initial={modeAdd.InitialPaths.Count}");
     }
 
     // ---------------- 分块派发（V3.25.0：-InputListPath） ----------------
@@ -1123,6 +1162,19 @@ public static class SelfTest
         var manifestArg = ValueOf(sourceArgs, "-ManifestDirectory");
         Add("清单落点", "源文件旁模式把清单集中到 <日志目录>\\manifests（与日志同根）",
             manifestArg == Path.Combine(logA, "manifests"), $"manifestDir={manifestArg}");
+
+        // V3.29.15：只有视频引擎声明了 -ManifestDirectory。音频/图片脚本不认这个参数，
+        // 传过去直接 "A parameter cannot be found"，源文件旁模式整批起不来（V3.29.14 漏检）。
+        var audioSourceBatch = new Batch
+        {
+            MediaKind = MediaKind.Audio,
+            Settings = new BatchSettings { OutputMode = "source" }
+        };
+        var audioSourceGroup = new RunGroup { Segments = new[] { new Segment { Inputs = { Path.Combine(work, "s.wav") } } } };
+        var audioSourceArgs = runner.BuildArguments(audioSourceBatch, audioSourceGroup, "job-src-a", "p.json", "r.json", "c.flag", logA);
+        Add("清单落点", "音频/图片源文件旁模式不传 -ManifestDirectory（脚本没声明该参数）",
+            !audioSourceArgs.Contains("-ManifestDirectory"),
+            audioSourceArgs.Contains("-ManifestDirectory") ? "仍然传了，音频/图片引擎会启动失败" : "未传");
 
         // V3.29.14：拖入/粘贴的路径按当前模式过滤：视频批次只收视频（目录照收），
         // 图片、非媒体、不存在的路径分别计数且不重复入队。
@@ -1508,9 +1560,26 @@ public static class SelfTest
             partialGone = !File.Exists(ownedPartial);
         }
 
-        Add("取消回退", "强杀清理只删登记的 partial（真实产物与未登记的用户 partial 都保留）",
-            partialGone && File.Exists(realOutput) && File.Exists(userPartial),
-            $"登记 partial 已删={partialGone} 产物保留={File.Exists(realOutput)} 用户 partial 保留={File.Exists(userPartial)}");
+        // 先确认这台机器的删除是不是真生效：受管环境里 DeleteFile 会"报成功但不删"，
+        // 那种情况下"已删掉"无从判定，只能降级成 SKIP；"没误删产物"这半仍然要判。
+        var deletesWork = ProbeDeleteWorks(cleanDir);
+        var keptOk = File.Exists(realOutput) && File.Exists(userPartial);
+        if (!keptOk)
+        {
+            Add("取消回退", "强杀清理只删登记的 partial（真实产物与未登记的用户 partial 都保留）", false,
+                $"误删：产物保留={File.Exists(realOutput)} 用户 partial 保留={File.Exists(userPartial)}");
+        }
+        else if (!deletesWork)
+        {
+            AddSkipped("取消回退", "强杀清理只删登记的 partial（真实产物与未登记的用户 partial 都保留）",
+                "本机删除被虚拟化（File.Delete 不抛错但文件仍在），跳过“登记 partial 已删除”判定；产物与用户 partial 均保留");
+        }
+        else
+        {
+            Add("取消回退", "强杀清理只删登记的 partial（真实产物与未登记的用户 partial 都保留）",
+                partialGone && keptOk,
+                $"登记 partial 已删={partialGone} 产物保留={File.Exists(realOutput)} 用户 partial 保留={File.Exists(userPartial)}");
+        }
     }
 
     // ---------------- 逐文件进度落盘 ----------------

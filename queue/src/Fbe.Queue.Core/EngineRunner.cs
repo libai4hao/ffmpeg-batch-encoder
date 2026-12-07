@@ -352,7 +352,10 @@ public sealed class EngineRunner
 
         // V3.29.14：源文件旁模式把侧车清单集中到日志根下的 manifests/，素材目录只留产物。
         // 引擎按"产物绝对路径"算清单名，所以下一次运行（换了 job 也一样）仍能找回同一份清单续跑。
-        if (string.Equals(batch.Settings.OutputMode, "source", StringComparison.OrdinalIgnoreCase))
+        // 只有视频引擎有这个参数：音频/图片脚本没声明它，传过去会 "A parameter cannot be found"，
+        // 整个 job 起不来（V3.29.14 漏检，V3.29.15 补）。
+        if (batch.MediaKind == MediaKind.Video
+            && string.Equals(batch.Settings.OutputMode, "source", StringComparison.OrdinalIgnoreCase))
         {
             args.Add("-ManifestDirectory");
             args.Add(Path.Combine(jobLogDir, "manifests"));

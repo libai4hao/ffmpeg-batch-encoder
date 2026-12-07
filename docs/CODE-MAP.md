@@ -1,4 +1,4 @@
-﻿# 代码地图 — ffmpeg-batch-encoder
+# 代码地图 — ffmpeg-batch-encoder
 
 行号基准：**V3.29.13（2026-12-07）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
@@ -193,7 +193,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | 参数 | 校验 | 生效点 | 进清单 | 进 CSV/summary |
 |---|---|---|---|---|
 | `-InputPath` / `-OutputPath` / `-OutputMode` | `OutputMode=external` 默认保持外部目录；`source` 输出到每个源文件同目录，且不允许同时指定 `-OutputPath` | 路径解析、`Get-OutputTarget`、碰撞预检 | 否 | summary、CSV、事件 |
-| `-ManifestDirectory` | 目录，默认空（V3.29.14） | 空 = 清单仍写 `<产物>.ffmpeg-batch.json`；给定时清单集中到该目录，文件名 = 产物名 + 产物绝对路径哈希，读取、写入与产物排除扫描都走同一落点，续跑仍能按路径找回；队列在 `OutputMode=source` 时传 `<日志目录>\manifests` | `Get-ManifestFilePath`、`Get-OutputTarget`、`Get-VideoFiles` | 否 | `manifestPath` 记录实际路径 |
+| `-ManifestDirectory` | 目录，默认空（V3.29.14） | 空 = 清单仍写 `<产物>.ffmpeg-batch.json`；给定时清单集中到该目录，文件名 = 产物名 + 产物绝对路径哈希，读取、写入与产物排除扫描都走同一落点，续跑仍能按路径找回；队列在视频批次 + `OutputMode=source` 时传 `<日志目录>\manifests`（音频/图片脚本没有该参数，不传） | `Get-ManifestFilePath`、`Get-OutputTarget`、`Get-VideoFiles` | 否 | `manifestPath` 记录实际路径 |
 | `-InputListPath`（V3.25.0 视频/音频，V3.25.1 图片） | 与 `-InputPath` 互斥：两者必须且只能给一个（同时给或都不给都在启动即抛错）；UTF-8 文本、一行一个文件路径，空行与 `#` 开头行忽略、条目去重，缺失或扩展名不符的条目跳过并记一条 WARN `input-list-entries-skipped`；条目跨盘且非 `-OutputMode source` 时抛错 | 列表装载（视频在 `Test-VideoFileName` 定义之后、音频在 `Test-AudioCandidate` 定义之后、图片在 `Get-InputSpecs` 之前）、`Get-CommonAncestorDir` 求所有条目的公共父目录作镜像根；列表模式不扫描目录，故跳过「输出目录不能位于输入目录之内」检查；图片列表模式整批共用一个镜像根、`Label` 留空、按相对根路径落盘（`100\IMG_0001.jpg` → `out\100\IMG_0001.jpg`），并跳过 `.optimized.` 产物 | 否 | 队列 result JSON 的 `files[]`（`Get-QueueFileResults`：path/status/output/skipReason/validationLevel，与 CSV 报表同源；V3.28.1 起 `-Plan` 模式再加 plannedEncoder/sourceBytes/durationSeconds/pixelFormat/resolutionClass，供队列预检直接汇总） |
 | `-MirrorRoot`（V3.25.1，视频/音频/图片） | 只在 `-InputListPath` 下有效（配合 `-InputPath` 或都不给列表都抛错，措辞「-MirrorRoot 只在 -InputListPath 下生效」）；必须是绝对路径，且必须是列表里每个条目的父目录或更上层，越界条目在启动时报错并列出前 3 个 | 取代 `Get-CommonAncestorDir` 的自动求根，作为整批的镜像根 → `Get-RelativeFilePath` → `Get-OutputTarget` / `Get-ImageOutputTarget`；同一个文件无论和谁分到一组，落到同一个产物路径（队列分块派发靠它保证布局稳定） | 否 | 不写入；产物路径体现在 CSV `Output`、summary、`files[].output` |
 | `-Encoder` | 默认 `auto`：支持的 SDR 8-bit 4:2:0 优先 AMF；其他已支持路径按能力回退 x265；显式 `x265`/`amf-hevc` 可固定 | 逐文件编码器路由与 AMF 初始化回退 | 是（编码参数签名） | CSV、summary、batch-start、事件 |
@@ -480,11 +480,11 @@ Phase 2 追加的续跑与记账项：
 它是**前端**，只通过三个引擎的队列参数（`-QueueJobId` / `-QueueProgressPath` / `-QueueResultPath` /
 `-CancelFilePath`，V3.25.0 起加 `-InputListPath` / `-MirrorRoot`）驱动引擎，不改引擎的编码行为。
 
-<!-- queue-selftest: core=161 engines=183 -->
+<!-- queue-selftest: core=164 engines=186 -->
 
 | 文件 | 职责 | 改动时的连带面 |
 |---|---|---|
-| `Fbe.Queue.Core/QueueService.cs` | 入队判定（单类型锁 / 混合锁定，V3.26.0）、单 Worker 调度（`StartWorker()` 起线程、`IsWorkerRunning` 可查；`Start()` 放行 + 派发前验目标目录可写 `CanWriteDirectory`，前端必须起线程）、追加/取消/重试/清理、崩溃对账、保留策略入口 `ApplyRetentionLocked`、模式筛选、换模式清空输出方式、未选输出方式时拒绝入队；`OrderPending` 按 `OrderPolicy` 决定队首（video-first / as-added）、`PickGroup` 只取队首同类型同卷的段（图片一图一段、派发时同卷合并）、`DescribeAcceptedKinds` 生成接受提示；界面只读入口 `ViewSnapshot()`（在 `_gate` 内深拷批次/段/默认设置）与预检结论写回 `ApplyPlan()`（只写 Pending 段）；`CurrentBatch` / `Defaults` / `RunningSegment` 保留给自检与内部流程，界面禁止使用；`Shutdown(timeout)` 有界等 worker 收敛并返回是否收敛（幂等，`Dispose()` 只是它的 60 秒版本）；`Add(..., cancellationToken)` 把取消传进导入扫描；V3.29.11 起日志落点可设：`LogDirectory` 属性与 `TrySetLogDirectory(dir, out error)`（先 `TryProbeDirectory` 探针，再切 runner、写 `_snapshot.LogDirectory`、`_store.Save`，失败不落盘） | 任何状态机改动都要跑 `fbe-queue selftest`（核心 161 项） |
+| `Fbe.Queue.Core/QueueService.cs` | 入队判定（单类型锁 / 混合锁定，V3.26.0）、单 Worker 调度（`StartWorker()` 起线程、`IsWorkerRunning` 可查；`Start()` 放行 + 派发前验目标目录可写 `CanWriteDirectory`，前端必须起线程）、追加/取消/重试/清理、崩溃对账、保留策略入口 `ApplyRetentionLocked`、模式筛选、换模式清空输出方式、未选输出方式时拒绝入队；`OrderPending` 按 `OrderPolicy` 决定队首（video-first / as-added）、`PickGroup` 只取队首同类型同卷的段（图片一图一段、派发时同卷合并）、`DescribeAcceptedKinds` 生成接受提示；界面只读入口 `ViewSnapshot()`（在 `_gate` 内深拷批次/段/默认设置）与预检结论写回 `ApplyPlan()`（只写 Pending 段）；`CurrentBatch` / `Defaults` / `RunningSegment` 保留给自检与内部流程，界面禁止使用；`Shutdown(timeout)` 有界等 worker 收敛并返回是否收敛（幂等，`Dispose()` 只是它的 60 秒版本）；`Add(..., cancellationToken)` 把取消传进导入扫描；V3.29.11 起日志落点可设：`LogDirectory` 属性与 `TrySetLogDirectory(dir, out error)`（先 `TryProbeDirectory` 探针，再切 runner、写 `_snapshot.LogDirectory`、`_store.Save`，失败不落盘） | 任何状态机改动都要跑 `fbe-queue selftest`（核心 164 项） |
 | `Fbe.Queue.Core/Modes.cs` | 模式（预设）：`video` / `video-movie` / `video-mmd` / `image` / `audio` / `mixed` → 引擎 + profile + 收益门槛 + 编码器策略 + AMF QP（V3.28.0 起从 `queue/modes.json` 读，`Modes.BuiltIn` 是同一份默认值的兜底）；`Apply` 只写自己那类字段（视频那几项走 `ApplyVideo`，混合模式复用同一段）；`SourceLabel` / `LoadError` 报告数据文件来源与拒收原因；`Aliases` 供命令行短名（movie / 电影 / photo / archive），`MenuLine` 供 TUI 选择列表 | 增删模式优先改 `queue/modes.json`，并同步 `Modes.BuiltIn`、`Program.Usage` 的模式表、`queue/README.md` 与 `docs/QUICKSTART.md`；`encoder` 只接受 auto / x265；profile 取值必须仍在引擎 `ValidateSet` 里 |
 | `Fbe.Queue.Core/QueueStore.cs` | `queue-v1.json` 原子快照（Replace + `.bak`）、`queue-events.jsonl` 追加与 8 MiB 轮转、`jobs/` 目录；V3.29.13 起 `Load()` 区分两类失败：JSON 损坏 → 改名隔离 + 退 `.bak`，磁盘/权限/占用等 IO 失败 → 原样抛出（上层报错退出 2），**不当成"队列是空的"** | 改快照结构要兼容旧文件；改后缀要同步 `Retention.JobFileSuffixes`；`Load()` 的 catch 不许再包住 IO 异常 |
 | `Fbe.Queue.Core/Retention.cs` | 保留策略纯函数：`HistoryLimit = 30` 裁剪、jobs 文件删除计划 | 只认四种队列后缀，别扩成"删目录里的东西" |

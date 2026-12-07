@@ -288,6 +288,15 @@ public static class Program
         {
             // 压制视频 → 模式 → 输出方式：第一个词就是模式
             parsed.Mode ??= preset.Id;
+            // V3.29.15：模式在前的写法也要吃 -y。以前这里固定落到 add，`video <路径> -y`
+            // 只建批次、打印一句"已新建"就退出 0，计划任务等于什么都没跑。
+            // 有 -y 且有路径时并入"路径优先"那一支，由 tui 分支转 RunHeadless。
+            if (parsed.Yes && parsed.Positional.Count > 1)
+            {
+                parsed.Command = "tui";
+                parsed.InitialPaths.AddRange(parsed.Positional.Skip(1));
+                return parsed;
+            }
             parsed.Command = "add";
             parsed.Paths.AddRange(parsed.Positional.Skip(1));
             return parsed;

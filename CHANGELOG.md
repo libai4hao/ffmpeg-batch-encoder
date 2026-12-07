@@ -1,5 +1,26 @@
 # Changelog
 
+## V3.29.15 — 修 `-y` 的模式在前写法与源文件旁模式的非视频批次（2026-12-07）
+
+V3.29.14 交付后按"代码 ↔ 文档"逐项复核，发现两处说的是做了、实际没做到。这一版只修这两个缺口，编码参数、产物命名与清单 `kitVersion` 不变。
+
+**`-y` 的模式在前写法现在真的会跑。**
+
+- `fbe-queue [模式] <路径...> -y` 是 V3.29.13 CHANGELOG 与 queue/README 写明的用法，但解析器一遇到首词是模式就固定落 `add`：打印"已新建视频批次"、退出 0，从头到尾没派发过一个文件，计划任务里等于空跑。实测 `fbe-queue video <路径> -y --here` 只建批次、零产物。
+- 修法：模式分支里带 `-y` 且有路径时并入"路径优先"那一支（`Command=tui` + `InitialPaths`），由 `tui` 分支转 `RunHeadless`，与 `fbe-queue <路径> -y` 完全同一条路。不带 `-y` 仍是 `add`（只建批），`video -y` 这种没有路径的写法也不改语义。
+
+**源文件旁模式的清单目录只给视频。**
+
+- V3.29.14 的 `EngineRunner.BuildArguments` 只看 `OutputMode=source` 就追加 `-ManifestDirectory`，但只有 `Compress-Video.ps1` 声明了这个参数。音频/图片批次在源文件旁模式下直接以 `A parameter cannot be found that matches parameter name 'ManifestDirectory'` 起不来（exit=1、零产物）。实测 `fbe-queue audio <wav> -y --here` 复现。
+- 修法：追加条件加上 `batch.MediaKind == MediaKind.Video`。视频行为不变，音频/图片回到 V3.29.13 的参数集。
+
+**自检。**
+
+- 新增 3 项：模式在前的 `-y` 解析成无人值守、模式在前不带 `-y` 仍是 `add`、音频源文件旁不传 `-ManifestDirectory`。核心 161 → 164，含引擎 183 → 186。
+- `SelfTest` 增加 `SKIP` 档：本机文件系统把删除虚拟化时（`File.Delete` 不抛错、文件仍在，独立进程里 `DeleteFileW` 也返回 TRUE），`取消回退` 的"登记 partial 已删除"无从判定，降级为 SKIP 并写明原因；"产物与用户 partial 不被误删"仍照判。这类环境里真实编码的重试也会因此失败，属于环境限制，不是清理逻辑的缺陷。
+
+**文档同步。** 自检计数 164/186、`queue-selftest` 标记与正文数字、VERSION/README 标题/CHANGELOG 三处版本号；queue/README 与 CLI 文档写明清单目录只对视频传、`-y` 两种写法等价。
+
 ## V3.29.14 — 拖入即入队、清单与日志同根、重试中取消的回归（2026-12-07）
 
 承接 V3.29.12/13 的外部审阅：把两条"没有自动化用例"的缺口补成回归，另加三项队列体验改动。编码参数、产物命名、清单 `kitVersion` 与既有 CLI 行为不变。
