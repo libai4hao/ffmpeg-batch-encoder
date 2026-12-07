@@ -2264,19 +2264,34 @@ public static class QueueTui
         return span.TotalHours >= 1 ? $"{(int)span.TotalHours}:{span:mm\\:ss}" : $"{span:mm\\:ss}";
     }
 
+    /// <summary>
+    /// 入队管道的单连接读超时（V3.29.24）。以前 ReadLineAsync 只挂会话级 CT，一个"连上但不发"的
+    /// 客户端就能永久占住 maxInstances=1 的服务端实例，后续 fbe-queue add 全部失败。
+    /// 10 s 远高于本机 CLI 写入一行 JSON 的时间，正常入队不会撞上。
+    /// </summary>
+    private static readonly TimeSpan PipeReadTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>入队请求的单行长度上限（V3.29.24）：粘贴一个超长路径列表也不该把内存读爆。</summary>
+    private const int PipeMaxRequestChars = 32 * 1024;
+
     private static async Task PipeServerLoop(string pipeName, QueueService service, Action<string> log, CancellationToken ct)
     {
+        // 仅当前用户可连接（Windows）：管道以前用默认 DACL，本机任意进程都能提交路径，
+        // 让 TUI 以当前用户权限去编码任意文件。普通用户账户下影响有限，但没有理由放开。
+        var options = PipeOptions.Asynchronous;
+        if (OperatingSystem.IsWindows()) options |= PipeOptions.CurrentUserOnly;
+
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                using var server = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+                using var server = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, options);
                 await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
 
                 var reader = new StreamReader(server, Encoding.UTF8);
                 var writer = new StreamWriter(server, new UTF8Encoding(false)) { AutoFlush = true };
 
-                var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                var line = await ReadBoundedLineAsync(reader, PipeMaxRequestChars, PipeReadTimeout, ct).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(line))
                 {
                     // V3.29.19：解析/应用/入队都在 HandleAddRequest 里（自检能直接调用），
@@ -2291,10 +2306,42 @@ public static class QueueTui
             {
                 break;
             }
+            catch (TimeoutException)
+            {
+                log($"命名管道连接 {PipeReadTimeout.TotalSeconds:0} 秒内没有发来请求，已断开（不阻塞后续入队）。");
+            }
+            catch (InvalidDataException ex)
+            {
+                log($"命名管道请求被拒绝：{ex.Message}");
+            }
             catch (Exception ex)
             {
                 log($"命名管道异常：{ex.Message}");
                 try { await Task.Delay(500, ct).ConfigureAwait(false); } catch { break; }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 读一行，带长度上限与单行超时（V3.29.24）。StreamReader.ReadLineAsync 既没有行长上限，
+    /// 也只认会话级 CT；这里改成按块读并自己找换行。
+    /// </summary>
+    private static async Task<string?> ReadBoundedLineAsync(StreamReader reader, int maxChars, TimeSpan timeout, CancellationToken ct)
+    {
+        var builder = new StringBuilder();
+        var buffer = new char[4096];
+        while (true)
+        {
+            var read = await reader.ReadAsync(buffer.AsMemory(), ct).AsTask().WaitAsync(timeout, ct).ConfigureAwait(false);
+            if (read <= 0) return builder.Length == 0 ? null : builder.ToString();
+            for (var i = 0; i < read; i++)
+            {
+                if (buffer[i] == '\n') return builder.ToString().TrimEnd('\r');
+                builder.Append(buffer[i]);
+                if (builder.Length > maxChars)
+                {
+                    throw new InvalidDataException($"入队请求超过 {maxChars} 字符上限，已断开该连接。");
+                }
             }
         }
     }

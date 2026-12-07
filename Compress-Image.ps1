@@ -459,8 +459,15 @@ if ($OutputMode -eq "source") {
         }
         $OutputPath = Join-Path (Split-Path -Parent $firstRoot) "encoded-images"
     }
-    [void][IO.Directory]::CreateDirectory($OutputPath)
-    $script:OutputRoot = Normalize-FullPath (Resolve-Path -LiteralPath $OutputPath).ProviderPath
+    if ($WhatIf) {
+        # V3.29.24：-WhatIf 的契约是"不产出图片、不改已有产物"（CODE-MAP §10.7），
+        # 以前这里无条件建目录，dry-run 会凭空在归档盘上留下空目录。预检只需要路径本身，
+        # 不解析真实大小写（目录还不存在，Resolve-Path 会直接抛错）。
+        $script:OutputRoot = Normalize-FullPath $OutputPath
+    } else {
+        [void][IO.Directory]::CreateDirectory($OutputPath)
+        $script:OutputRoot = Normalize-FullPath (Resolve-Path -LiteralPath $OutputPath).ProviderPath
+    }
     $outputPrefix = $script:OutputRoot + [IO.Path]::DirectorySeparatorChar
 
     foreach ($spec in $script:InputSpecs) {
@@ -1942,6 +1949,18 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
         $fileBase = (($Index - 1) / [math]::Max(1, $Total)) * 100.0
         $fileSpan = 100.0 / [math]::Max(1, $Total)
         if ($script:QueueActive) { Write-QueueProgress "publish" ($fileBase + $fileSpan * 0.75) @{ encoder = "libvips"; source = [string]$item.File.FullName; index = [int]$Index; total = [int]$Total; sourceBytes = [long]$sourceLengthBefore; outputBytes = [long]$outputLength } }
+        # V3.29.24：发布前先清两份旧清单（规范落点 + 产物旁的历史 sidecar），对齐视频引擎
+        # Compress-Video.ps1 的发布口径。读清单会回退到 legacy sidecar（见 Get-ExistingManifestPath），
+        # 不清的话换过 -ManifestDirectory 之后，续跑可能读到"上一版产物"的指纹，把不合格的旧件
+        # 误判成合格归档（复审 P3-7）。
+        $publishedManifest = Get-ManifestPath $dest
+        if (Test-Path -LiteralPath $publishedManifest) {
+            Remove-Item -LiteralPath $publishedManifest -Force
+        }
+        $legacyImageManifest = $dest + ".image-batch.json"
+        if ($legacyImageManifest -ne $publishedManifest -and (Test-Path -LiteralPath $legacyImageManifest)) {
+            Remove-Item -LiteralPath $legacyImageManifest -Force
+        }
         Move-Item -LiteralPath $target.Partial -Destination $dest -Force
         foreach ($stage in $stages) {
             if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }

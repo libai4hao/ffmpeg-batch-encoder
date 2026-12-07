@@ -183,10 +183,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 181;
+    public const int CoreCheckCount = 183;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 203;
+    public const int EngineCheckCount = 205;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1771,6 +1771,38 @@ public static class SelfTest
             && onDisk.QueueId == "legacy-queue"
             && File.Exists(oldStore.BackupPath),
             $"异常={migrateError?.GetType().Name ?? "(无)"} 内存={migrated?.SchemaVersion} 磁盘={onDisk?.SchemaVersion} 队列={migrated?.QueueId} bak={File.Exists(oldStore.BackupPath)}");
+
+        // V3.29.24：反序列化"能解析"不等于"合法"。JSON 里显式的 null 集合会被属性初始化器覆盖，
+        // 越界整数枚举会被 JsonStringEnumConverter 静默收下——两者都会在后续 NRE 或 switch 里
+        // 变成"看起来像真的"坏状态。这里分别断言：null 归一化成空集合、越界枚举按损坏隔离。
+        var nullStore = new QueueStore(Path.Combine(state, "schema-null-collections"));
+        File.WriteAllText(nullStore.SnapshotPath,
+            "{\"SchemaVersion\": " + QueueStore.CurrentSchemaVersion + ", \"QueueId\": \"null-collections\", " +
+            "\"History\": null, \"Defaults\": null, \"LockedMediaKind\": \"None\", \"CurrentBatch\": null}");
+        QueueSnapshot? nullLoaded = null;
+        Exception? nullError = null;
+        try { nullLoaded = nullStore.Load(); } catch (Exception ex) { nullError = ex; }
+        Add("快照健壮性", "显式 null 的集合被归一化成空集合，不抛 NRE 也不隔离文件",
+            nullError is null
+            && nullLoaded?.QueueId == "null-collections"
+            && nullLoaded.History is { Count: 0 }
+            && nullLoaded.Defaults is not null
+            && Directory.GetFiles(nullStore.StateDir, "*.corrupt-*").Length == 0,
+            $"异常={nullError?.GetType().Name ?? "(无)"} 历史={nullLoaded?.History?.Count.ToString() ?? "(null)"} 默认设置={(nullLoaded?.Defaults is null ? "null" : "ok")}");
+
+        var badEnumDir = Path.Combine(state, "schema-bad-enum");
+        var badEnumStore = new QueueStore(badEnumDir);
+        File.WriteAllText(badEnumStore.SnapshotPath,
+            "{\"SchemaVersion\": " + QueueStore.CurrentSchemaVersion + ", \"QueueId\": \"bad-enum\", " +
+            "\"LockedMediaKind\": \"None\", \"CurrentBatch\": {\"State\": 99, \"Segments\": null}}");
+        QueueSnapshot? badEnumLoaded = null;
+        Exception? badEnumError = null;
+        try { badEnumLoaded = badEnumStore.Load(); } catch (Exception ex) { badEnumError = ex; }
+        Add("快照健壮性", "越界整数枚举按损坏处理：隔离原文件并退回空快照，不把未知状态当 Pending",
+            badEnumError is null
+            && badEnumLoaded?.QueueId != "bad-enum"
+            && Directory.GetFiles(badEnumDir, "*.corrupt-*").Length == 1,
+            $"异常={badEnumError?.GetType().Name ?? "(无)"} 载入={badEnumLoaded?.QueueId ?? "(空)"} 隔离={Directory.GetFiles(badEnumDir, "*.corrupt-*").Length}");
     }
 
     // ---------------- 取消回退（P1-02） ----------------

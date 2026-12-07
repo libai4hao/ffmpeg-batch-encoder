@@ -1,6 +1,8 @@
 ﻿#Requires -Version 7.0
 # V3.28.0 QP 迁移宽限回归：电影模式开始携带 AMF QP 22/24，历史产物（旧默认 24/26）必须仍被复用，
 # 而手工改成别的 QP 必须仍判 STALE —— 宽限是"这一次迁移专用"，不是通用放宽。
+# V3.29.24 起 movie 的 22/24 由引擎自己给（调用方不传 -AmfQpI/-AmfQpP 时生效），本脚本同时钉住
+# "直调 -Profile movie 真的产出 22/24"这条以前没有任何测试比对的契约。
 [CmdletBinding()]
 param(
     [string]$WorkDirectory = (Join-Path $env:TEMP ("ffmpeg-batch-qp-grace-" + (Get-Date -Format "yyyyMMdd-HHmmss-fff"))),
@@ -49,8 +51,8 @@ try {
     & $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i "testsrc2=size=640x360:rate=25:duration=8" -c:v libx264 -preset veryfast -crf 12 -pix_fmt yuv420p $source
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $source)) { throw "无法生成源样片" }
 
-    # [1/3] 旧默认：不传 QP，产物清单里记的是 24/26。
-    $s1 = Invoke-Encode @{}
+    # [1/4] 显式旧默认 24/26：模拟 V3.29.23 及以前"电影档实际跑 24/26"的历史产物。
+    $s1 = Invoke-Encode @{ AmfQpI = 24; AmfQpP = 26 }
     $row1 = Get-Row $s1
     if ($row1.Status -ne "SUCCESS") { throw "首次编码未成功：$($row1.Status) / $($row1.Error)" }
     if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "缺少 sidecar：$manifestPath" }
@@ -63,11 +65,15 @@ try {
         $testOk = $true
         return
     }
+    if ([int]$manifest.amfQpI -ne 24 -or [int]$manifest.amfQpP -ne 26) {
+        throw "旧默认产物的清单 QP 不是 24/26：$($manifest.amfQpI)/$($manifest.amfQpP)"
+    }
     $mtime = (Get-Item -LiteralPath $dest).LastWriteTimeUtc
-    Write-Host "PASS     旧默认     首次编码成功且清单记录实际编码器=$actualEncoder" -ForegroundColor Green
+    Write-Host "PASS     旧默认     显式 24/26 编码成功，清单记录 24/26，实际编码器=$actualEncoder" -ForegroundColor Green
 
-    # [2/3] 电影模式新 QP（22/24）：旧产物必须复用，且只记一次宽限事件。
-    $s2 = Invoke-Encode @{ AmfQpI = 22; AmfQpP = 24 }
+    # [2/4] 电影档引擎默认（V3.29.24 起 movie=22/24，调用方不传 QP）：旧产物必须复用，
+    # 且只记一次宽限事件——这正是"直调 -Profile movie 不再跑 24/26、但存量不被整库重压"的契约。
+    $s2 = Invoke-Encode @{}
     $row2 = Get-Row $s2
     if ($row2.Status -ne "SKIPPED_EXISTS") { throw "旧 QP 产物未被复用：$($row2.Status) / $($row2.SkipReason)" }
     if ((Get-Item -LiteralPath $dest).LastWriteTimeUtc -ne $mtime) { throw "旧 QP 产物被重写（mtime 变了）" }
@@ -76,7 +82,7 @@ try {
     if ($grace.Count -ne 1) { throw "宽限事件数量不对：$($grace.Count)" }
     Write-Host "PASS     迁移宽限   旧 QP 产物复用为 SKIPPED_EXISTS，mtime 未变，宽限事件 1 条" -ForegroundColor Green
 
-    # [3/3] 手工改成别的 QP（30/32）：宽限不得命中，必须回到 STALE。
+    # [3/4] 手工改成别的 QP（30/32）：宽限不得命中，必须回到 STALE。
     $s3 = Invoke-Encode @{ AmfQpI = 30; AmfQpP = 32 }
     $row3 = Get-Row $s3
     if ($row3.Status -ne "SKIPPED_STALE_EXISTING") { throw "非迁移目标的 QP 被误放行：$($row3.Status)" }
@@ -84,8 +90,19 @@ try {
     if ((Get-Item -LiteralPath $dest).LastWriteTimeUtc -ne $mtime) { throw "判 STALE 时仍改动了产物" }
     Write-Host "PASS     宽限边界   30/32 判 SKIPPED_STALE_EXISTING，不误放行" -ForegroundColor Green
 
+    # [4/4] 电影档引擎默认必须真的改变产物：-Overwrite 以 profile movie（不传 QP）重压，
+    # 清单应记 22/24。复审指出"没有任何测试比对产物 QP"，这条补上那个缺口。
+    $s4 = Invoke-Encode @{ Overwrite = $true }
+    $row4 = Get-Row $s4
+    if ($row4.Status -ne "SUCCESS") { throw "默认 QP 重压未成功：$($row4.Status) / $($row4.Error)" }
+    $manifest4 = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    if ([int]$manifest4.amfQpI -ne 22 -or [int]$manifest4.amfQpP -ne 24) {
+        throw "profile movie 默认 QP 没有落到 22/24：$($manifest4.amfQpI)/$($manifest4.amfQpP)"
+    }
+    Write-Host "PASS     电影默认   不传 QP 的 movie 产物清单记录 22/24" -ForegroundColor Green
+
     $testOk = $true
-    Write-Host "QP 迁移宽限回归通过：旧默认产物复用、新 QP 不重压、非迁移目标仍判 stale。" -ForegroundColor Green
+    Write-Host "QP 迁移宽限回归通过：旧默认产物复用、新 QP 不重压、非迁移目标仍判 stale、movie 默认落到 22/24。" -ForegroundColor Green
     Write-Host "现场：$WorkDirectory"
 }
 finally {

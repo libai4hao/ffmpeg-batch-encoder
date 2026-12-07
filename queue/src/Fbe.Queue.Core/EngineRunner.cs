@@ -869,15 +869,33 @@ public sealed class EngineRunner
         }
     }
 
+    // V3.29.24：stdout / stderr 两条 DrainAsync 在同一进程里并发往同一个 queue-<jobId>.log 落行。
+    // File.AppendAllText 打开的是独占写句柄（FileShare.Read），两个写者撞上就是 IOException，
+    // 而外层的 catch 会把它吞掉 —— 引擎日志静默丢行，事后排障只能看到半截。改为进程内串行化，
+    // 并放开 FileShare.ReadWrite，让日志查看器不再挡住写入；失败改为计数留痕，不再完全无声。
+    private static readonly object LogGate = new();
+    private static int _logWriteFailures;
+
+    /// <summary>本进程内写引擎日志失败的次数（上层可据此提示"日志可能不完整"）。</summary>
+    internal static int LogWriteFailures => Volatile.Read(ref _logWriteFailures);
+
     private static void LogLine(string logPath, string line)
     {
+        var bytes = new UTF8Encoding(false).GetBytes(line + Environment.NewLine);
         try
         {
-            File.AppendAllText(logPath, line + Environment.NewLine, new UTF8Encoding(false));
+            lock (LogGate)
+            {
+                using var stream = new FileStream(logPath, FileMode.Append, FileAccess.Write,
+                    FileShare.ReadWrite, 4096, FileOptions.None);
+                stream.Write(bytes, 0, bytes.Length);
+            }
         }
-        catch
+        catch (Exception ex)
         {
-            // 忽略
+            // 日志写失败不影响任务结果，但必须留下可查的痕迹。
+            Interlocked.Increment(ref _logWriteFailures);
+            System.Diagnostics.Debug.WriteLine($"queue-log-write-failed {logPath}: {ex.Message}");
         }
     }
 

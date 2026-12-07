@@ -728,143 +728,163 @@ $idx = 0
 $script:LastOutputPath = ''
 foreach ($file in $candidates) {
     $idx++
-    # 协作取消检查点：文件边界（Review Focus #3：不留半正式文件）
-    if (Test-QueueCancelled) { $script:QueueCancelRequested = $true; break }
-    Write-QueueProgress -Stage 'file-start' -Percent (($idx - 1) / $total * 100) -Extra @{ source = $file.FullName; index = $idx; total = $total }
-    $pct = $idx / $total * 100
-    $extra = @{
-        OutputBytes = ''; GainPercent = ''; LargerThanSource = 'False'; ValidationLevel = ''; OutputPath = ''
-    }
-    Write-QueueProgress -Stage 'probe' -Percent (($idx - 0.9) / $total * 100) -Extra @{ sourceBytes = $file.Length; source = $file.FullName; index = $idx; total = $total }
-    $probe = Get-AudioProbe -Path $file.FullName
-    if (-not $probe.Ok) {
-        $plan = @{ Status = 'SKIPPED_UNSUPPORTED'; Plan = ''; Reason = [string]$probe.Reason }
-        $probeProps = @{ Codec = ''; SampleRate = ''; Channels = 0; BitDepth = 0; DurationSeconds = 0; AudioTracks = 0; HasAttachedPic = $false }
-    } else {
-        $plan = Get-AudioPlan -Probe $probe -PresetName $Preset -Extension $file.Extension.ToLowerInvariant()
-        $probeProps = $probe
-        if ($plan.Status -eq 'PLANNED') {
-            $target = Get-AudioOutputTarget -File $file -PlanName $plan.Plan
-            $extra.OutputPath = $target.Dest
-            # V3.29.21：判定"有没有本工具的清单"要沿"集中目录 → 产物旁"找。
-            # 只认规范位置时，升级到 3.29.20（清单改成集中）或换过 -ManifestDirectory 之后，
-            # 旧产物旁边的 sidecar 会被无视，整批音频被判成无主。
-            $existingSidecar = Get-ExistingAudioManifestPath $target.Dest
-            if ($WhatIf) {
-                # 计划模式：只出 PLANNED 行，不编码不产出
-            }
-            elseif ((Test-Path -LiteralPath $target.Dest) -and (
-                    -not $Overwrite -or
-                    # V3.29.20：源目录模式下的无主同名文件即使给了 -Overwrite 也不覆盖（与视频/图片统一），
-                    # 只有 -ReplaceUntracked 显式放行才落到编码分支。
-                    ($OutputMode -eq 'source' -and
-                     -not (Test-Path -LiteralPath $existingSidecar) -and
-                     -not $ReplaceUntracked))) {
-                # 既有目标三态判定（对齐视频/图片引擎先例：无 sidecar 不覆盖）
-                $destBytes = (Get-Item -LiteralPath $target.Dest).Length
-                if (-not (Test-Path -LiteralPath $existingSidecar)) {
-                    $plan = @{ Status = 'SKIPPED_UNTRACKED_EXISTING'; Plan = ''; Reason = '目标已存在但无 sidecar，不覆盖；确认是产物后用 -ReplaceUntracked 显式替换' }
-                    $needsAttention++
+    # V3.29.24：逐文件异常隔离。主循环以前没有 per-file try/catch，而报表(907)/summary(915)
+    # 在循环之后：任何一个文件抛异常（建目录、删 partial、取文件、写 sidecar、写事件）都会冒出
+    # 循环——整批中止、剩余文件不处理，连已处理文件的结局都落不下盘。视频引擎有 Invoke-One
+    # 这一层，音频漏了。这里先给 catch 备好默认值，异常只把本文件记 FAILED，循环继续。
+    $plan = @{ Status = 'FAILED'; Plan = ''; Reason = '未处理' }
+    $probeProps = @{ Codec = ''; SampleRate = ''; Channels = 0; BitDepth = 0; DurationSeconds = 0; AudioTracks = 0; HasAttachedPic = $false }
+    $extra = @{ OutputBytes = ''; GainPercent = ''; LargerThanSource = 'False'; ValidationLevel = ''; OutputPath = '' }
+    $target = $null
+    try {
+        # 协作取消检查点：文件边界（Review Focus #3：不留半正式文件）
+        if (Test-QueueCancelled) { $script:QueueCancelRequested = $true; break }
+        Write-QueueProgress -Stage 'file-start' -Percent (($idx - 1) / $total * 100) -Extra @{ source = $file.FullName; index = $idx; total = $total }
+        $pct = $idx / $total * 100
+        $extra = @{
+            OutputBytes = ''; GainPercent = ''; LargerThanSource = 'False'; ValidationLevel = ''; OutputPath = ''
+        }
+        Write-QueueProgress -Stage 'probe' -Percent (($idx - 0.9) / $total * 100) -Extra @{ sourceBytes = $file.Length; source = $file.FullName; index = $idx; total = $total }
+        $probe = Get-AudioProbe -Path $file.FullName
+        if (-not $probe.Ok) {
+            $plan = @{ Status = 'SKIPPED_UNSUPPORTED'; Plan = ''; Reason = [string]$probe.Reason }
+            $probeProps = @{ Codec = ''; SampleRate = ''; Channels = 0; BitDepth = 0; DurationSeconds = 0; AudioTracks = 0; HasAttachedPic = $false }
+        } else {
+            $plan = Get-AudioPlan -Probe $probe -PresetName $Preset -Extension $file.Extension.ToLowerInvariant()
+            $probeProps = $probe
+            if ($plan.Status -eq 'PLANNED') {
+                $target = Get-AudioOutputTarget -File $file -PlanName $plan.Plan
+                $extra.OutputPath = $target.Dest
+                # V3.29.21：判定"有没有本工具的清单"要沿"集中目录 → 产物旁"找。
+                # 只认规范位置时，升级到 3.29.20（清单改成集中）或换过 -ManifestDirectory 之后，
+                # 旧产物旁边的 sidecar 会被无视，整批音频被判成无主。
+                $existingSidecar = Get-ExistingAudioManifestPath $target.Dest
+                if ($WhatIf) {
+                    # 计划模式：只出 PLANNED 行，不编码不产出
                 }
-                elseif (Test-SidecarMatches -SidecarPath $existingSidecar -File $file -DestBytes $destBytes) {
-                    $plan = @{ Status = 'SKIPPED_EXISTS'; Plan = ''; Reason = 'sidecar 匹配，复用既有产物' }
+                elseif ((Test-Path -LiteralPath $target.Dest) -and (
+                        -not $Overwrite -or
+                        # V3.29.20：源目录模式下的无主同名文件即使给了 -Overwrite 也不覆盖（与视频/图片统一），
+                        # 只有 -ReplaceUntracked 显式放行才落到编码分支。
+                        ($OutputMode -eq 'source' -and
+                         -not (Test-Path -LiteralPath $existingSidecar) -and
+                         -not $ReplaceUntracked))) {
+                    # 既有目标三态判定（对齐视频/图片引擎先例：无 sidecar 不覆盖）
+                    $destBytes = (Get-Item -LiteralPath $target.Dest).Length
+                    if (-not (Test-Path -LiteralPath $existingSidecar)) {
+                        $plan = @{ Status = 'SKIPPED_UNTRACKED_EXISTING'; Plan = ''; Reason = '目标已存在但无 sidecar，不覆盖；确认是产物后用 -ReplaceUntracked 显式替换' }
+                        $needsAttention++
+                    }
+                    elseif (Test-SidecarMatches -SidecarPath $existingSidecar -File $file -DestBytes $destBytes) {
+                        $plan = @{ Status = 'SKIPPED_EXISTS'; Plan = ''; Reason = 'sidecar 匹配，复用既有产物' }
+                    }
+                    else {
+                        $plan = @{ Status = 'SKIPPED_STALE_EXISTING'; Plan = ''; Reason = 'sidecar 不匹配（源或参数已变），需 -Overwrite 重编码' }
+                        $needsAttention++
+                    }
                 }
-                else {
-                    $plan = @{ Status = 'SKIPPED_STALE_EXISTING'; Plan = ''; Reason = 'sidecar 不匹配（源或参数已变），需 -Overwrite 重编码' }
-                    $needsAttention++
-                }
-            }
-            elseif ($Preset -eq 'archive' -and $probe.AudioTracks -gt 1) {
-                # FLAC 容器单音轨：多音轨归档必然丢轨，预检直接失败而不是留给 ffmpeg 报错
-                $plan = @{ Status = 'FAILED'; Plan = ''; Reason = "多音频轨（$($probe.AudioTracks)）无法归档到 FLAC 单轨容器" }
-                $failed++
-            }
-            else {
-                # ffmpeg 不会自建输出目录：镜像子目录必须先建好再编码
-                New-Item -ItemType Directory -Path $target.DestDir -Force | Out-Null
-                $srcStamp = Get-Item -LiteralPath $file.FullName -Force   # 发布前复核源未变的基准（PRD §5.4 #7）
-                # V3.29.19：内容基准必须在编码开始前取（发布后再算等于用"当前源"给"旧内容的产物"背书）。
-                $srcSha = Get-AudioFileSha256 -Path $file.FullName
-                Write-QueueProgress -Stage 'encode' -Percent (($idx - 0.75) / $total * 100) -Extra @{ sourceBytes = $file.Length; source = $file.FullName; index = $idx; total = $total }
-                $enc = Invoke-AudioEncode -File $file -Target $target -Probe $probe -PlanName $plan.Plan
-                if ($enc.Cancelled) {
-                    # 编码中被取消（执行器轮询到取消文件后已强杀 ffmpeg）：丢弃本 RunId 的 partial
-                    Remove-Item -LiteralPath $target.Partial -Force -ErrorAction SilentlyContinue
-                    $script:QueueCancelRequested = $true
-                    break
-                }
-                if (-not $enc.Ok) {
-                    $plan = @{ Status = 'FAILED'; Plan = ''; Reason = [string]$enc.Reason }
+                elseif ($Preset -eq 'archive' -and $probe.AudioTracks -gt 1) {
+                    # FLAC 容器单音轨：多音轨归档必然丢轨，预检直接失败而不是留给 ffmpeg 报错
+                    $plan = @{ Status = 'FAILED'; Plan = ''; Reason = "多音频轨（$($probe.AudioTracks)）无法归档到 FLAC 单轨容器" }
                     $failed++
                 }
-                elseif (Test-QueueCancelled) {
-                    # 编码期间收到取消：丢弃本 RunId 的 partial，不进入验证/发布
-                    Remove-Item -LiteralPath $target.Partial -Force -ErrorAction SilentlyContinue
-                    $script:QueueCancelRequested = $true
-                    break
-                }
                 else {
-                    Write-QueueProgress -Stage 'verify' -Percent (($idx - 0.5) / $total * 100) -Extra @{ sourceBytes = $file.Length; outputBytes = $enc.Bytes; source = $file.FullName; index = $idx; total = $total }
-                    $verify = Test-AudioVerified -File $file -Target $target -PlanName $plan.Plan -DurationSeconds ([double]$probe.DurationSeconds)
-                    if (-not $verify.Ok) {
-                        Remove-Item -LiteralPath $target.Partial -Force
-                        $plan = @{ Status = 'FAILED'; Plan = ''; Reason = [string]$verify.Reason }
+                    # ffmpeg 不会自建输出目录：镜像子目录必须先建好再编码
+                    New-Item -ItemType Directory -Path $target.DestDir -Force | Out-Null
+                    $srcStamp = Get-Item -LiteralPath $file.FullName -Force   # 发布前复核源未变的基准（PRD §5.4 #7）
+                    # V3.29.19：内容基准必须在编码开始前取（发布后再算等于用"当前源"给"旧内容的产物"背书）。
+                    $srcSha = Get-AudioFileSha256 -Path $file.FullName
+                    Write-QueueProgress -Stage 'encode' -Percent (($idx - 0.75) / $total * 100) -Extra @{ sourceBytes = $file.Length; source = $file.FullName; index = $idx; total = $total }
+                    $enc = Invoke-AudioEncode -File $file -Target $target -Probe $probe -PlanName $plan.Plan
+                    if ($enc.Cancelled) {
+                        # 编码中被取消（执行器轮询到取消文件后已强杀 ffmpeg）：丢弃本 RunId 的 partial
+                        Remove-Item -LiteralPath $target.Partial -Force -ErrorAction SilentlyContinue
+                        $script:QueueCancelRequested = $true
+                        break
+                    }
+                    if (-not $enc.Ok) {
+                        $plan = @{ Status = 'FAILED'; Plan = ''; Reason = [string]$enc.Reason }
                         $failed++
                     }
                     elseif (Test-QueueCancelled) {
-                        # 发布原子替换前的最后一道取消检查点（Review Focus #3）
-                        Remove-Item -LiteralPath $target.Partial -Force
+                        # 编码期间收到取消：丢弃本 RunId 的 partial，不进入验证/发布
+                        Remove-Item -LiteralPath $target.Partial -Force -ErrorAction SilentlyContinue
                         $script:QueueCancelRequested = $true
                         break
                     }
                     else {
-                        $gain = if ($file.Length -gt 0) { [math]::Round((1 - $enc.Bytes / $file.Length) * 100, 2) } else { 0 }
-                        $larger = $enc.Bytes -ge $file.Length
-                        if ($Preset -eq 'archive' -and $gain -lt $AudioMinGainPercent) {
-                            # 收益门槛仅 archive（技术方案 §9.2：有损预设按质量目标，不走门槛）
+                        Write-QueueProgress -Stage 'verify' -Percent (($idx - 0.5) / $total * 100) -Extra @{ sourceBytes = $file.Length; outputBytes = $enc.Bytes; source = $file.FullName; index = $idx; total = $total }
+                        $verify = Test-AudioVerified -File $file -Target $target -PlanName $plan.Plan -DurationSeconds ([double]$probe.DurationSeconds)
+                        if (-not $verify.Ok) {
                             Remove-Item -LiteralPath $target.Partial -Force
-                            $plan = @{ Status = 'SKIPPED_LOW_GAIN'; Plan = ''; Reason = "收益 {0}% 低于门槛 {1}%，不发布" -f $gain, $AudioMinGainPercent }
-                            $extra.OutputBytes = $enc.Bytes; $extra.GainPercent = $gain; $extra.LargerThanSource = "$larger"
-                        }
-                        elseif (-not (Test-AudioSourceUnchanged -File $file -Length $srcStamp.Length -WriteTimeUtc $srcStamp.LastWriteTimeUtc -Sha256 $srcSha)) {
-                            # 编码期间源被改写（含"同长度同时间戳"的改写）：partial 对应的是旧源，不能发布（PRD §5.4 #7）
-                            Remove-Item -LiteralPath $target.Partial -Force
-                            $plan = @{ Status = 'FAILED'; Plan = ''; Reason = '编码期间源文件已变化，不发布' }
+                            $plan = @{ Status = 'FAILED'; Plan = ''; Reason = [string]$verify.Reason }
                             $failed++
                         }
+                        elseif (Test-QueueCancelled) {
+                            # 发布原子替换前的最后一道取消检查点（Review Focus #3）
+                            Remove-Item -LiteralPath $target.Partial -Force
+                            $script:QueueCancelRequested = $true
+                            break
+                        }
                         else {
-                            Write-QueueProgress -Stage 'publish' -Percent (($idx - 0.25) / $total * 100) -Extra @{ sourceBytes = $file.Length; outputBytes = $enc.Bytes; source = $file.FullName; index = $idx; total = $total }
-                            $publishError = ''
-                            try {
-                                Publish-AudioFile -Partial $target.Partial -Dest $target.Dest
-                            } catch {
-                                # 替换失败且回滚失败会抛到这里：本文件记 FAILED，带上备份路径的原始信息，整批继续。
-                                $publishError = $_.Exception.Message
+                            $gain = if ($file.Length -gt 0) { [math]::Round((1 - $enc.Bytes / $file.Length) * 100, 2) } else { 0 }
+                            $larger = $enc.Bytes -ge $file.Length
+                            if ($Preset -eq 'archive' -and $gain -lt $AudioMinGainPercent) {
+                                # 收益门槛仅 archive（技术方案 §9.2：有损预设按质量目标，不走门槛）
+                                Remove-Item -LiteralPath $target.Partial -Force
+                                $plan = @{ Status = 'SKIPPED_LOW_GAIN'; Plan = ''; Reason = "收益 {0}% 低于门槛 {1}%，不发布" -f $gain, $AudioMinGainPercent }
+                                $extra.OutputBytes = $enc.Bytes; $extra.GainPercent = $gain; $extra.LargerThanSource = "$larger"
                             }
-                            if ($publishError) {
-                                Remove-Item -LiteralPath $target.Partial -Force -ErrorAction SilentlyContinue
-                                $plan = @{ Status = 'FAILED'; Plan = ''; Reason = "发布失败：$publishError" }
+                            elseif (-not (Test-AudioSourceUnchanged -File $file -Length $srcStamp.Length -WriteTimeUtc $srcStamp.LastWriteTimeUtc -Sha256 $srcSha)) {
+                                # 编码期间源被改写（含"同长度同时间戳"的改写）：partial 对应的是旧源，不能发布（PRD §5.4 #7）
+                                Remove-Item -LiteralPath $target.Partial -Force
+                                $plan = @{ Status = 'FAILED'; Plan = ''; Reason = '编码期间源文件已变化，不发布' }
                                 $failed++
-                            } else {
-                                $destBytes = (Get-Item -LiteralPath $target.Dest).Length
-                                # V3.29.21：集中清单替换成功后，清掉产物旁的旧 sidecar（与视频引擎同口径）。
-                                # 否则集中目录被清掉时，回退会读到"上一版产物"的指纹，把新产物判成 STALE。
-                                $legacySidecar = $target.Dest + ".audio-batch.json"
-                                if ($legacySidecar -ne $target.Sidecar -and (Test-Path -LiteralPath $legacySidecar)) {
-                                    Remove-Item -LiteralPath $legacySidecar -Force
+                            }
+                            else {
+                                Write-QueueProgress -Stage 'publish' -Percent (($idx - 0.25) / $total * 100) -Extra @{ sourceBytes = $file.Length; outputBytes = $enc.Bytes; source = $file.FullName; index = $idx; total = $total }
+                                $publishError = ''
+                                try {
+                                    Publish-AudioFile -Partial $target.Partial -Dest $target.Dest
+                                } catch {
+                                    # 替换失败且回滚失败会抛到这里：本文件记 FAILED，带上备份路径的原始信息，整批继续。
+                                    $publishError = $_.Exception.Message
                                 }
-                                # sidecar 记编码前的基准（长度/mtime/哈希），不记发布后重算的当前值。
-                                Write-AudioSidecar -SidecarPath $target.Sidecar -File $file -Dest $target.Dest -DestBytes $destBytes -Probe $probe -ValidationLevel 'FULL_DECODE' -SourceSha256 $srcSha -SourceLength $srcStamp.Length -SourceLastWriteUtcTicks $srcStamp.LastWriteTimeUtc.Ticks
-                                $plan = @{ Status = 'COMPLETED'; Plan = $plan.Plan; Reason = '已发布' }
-                                $extra.OutputBytes = $destBytes; $extra.GainPercent = $gain; $extra.LargerThanSource = "$larger"
-                                $extra.ValidationLevel = 'FULL_DECODE'
-                                $script:LastOutputPath = $target.Dest
+                                if ($publishError) {
+                                    Remove-Item -LiteralPath $target.Partial -Force -ErrorAction SilentlyContinue
+                                    $plan = @{ Status = 'FAILED'; Plan = ''; Reason = "发布失败：$publishError" }
+                                    $failed++
+                                } else {
+                                    $destBytes = (Get-Item -LiteralPath $target.Dest).Length
+                                    # V3.29.21：集中清单替换成功后，清掉产物旁的旧 sidecar（与视频引擎同口径）。
+                                    # 否则集中目录被清掉时，回退会读到"上一版产物"的指纹，把新产物判成 STALE。
+                                    $legacySidecar = $target.Dest + ".audio-batch.json"
+                                    if ($legacySidecar -ne $target.Sidecar -and (Test-Path -LiteralPath $legacySidecar)) {
+                                        Remove-Item -LiteralPath $legacySidecar -Force
+                                    }
+                                    # sidecar 记编码前的基准（长度/mtime/哈希），不记发布后重算的当前值。
+                                    Write-AudioSidecar -SidecarPath $target.Sidecar -File $file -Dest $target.Dest -DestBytes $destBytes -Probe $probe -ValidationLevel 'FULL_DECODE' -SourceSha256 $srcSha -SourceLength $srcStamp.Length -SourceLastWriteUtcTicks $srcStamp.LastWriteTimeUtc.Ticks
+                                    $plan = @{ Status = 'COMPLETED'; Plan = $plan.Plan; Reason = '已发布' }
+                                    $extra.OutputBytes = $destBytes; $extra.GainPercent = $gain; $extra.LargerThanSource = "$larger"
+                                    $extra.ValidationLevel = 'FULL_DECODE'
+                                    $script:LastOutputPath = $target.Dest
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    } catch {
+        $caught = $_
+        $plan = @{ Status = 'FAILED'; Plan = ''; Reason = "处理异常：$($caught.Exception.Message)" }
+        $failed++
+        if ($null -ne $target) {
+            try { Remove-Item -LiteralPath $target.Partial -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        try {
+            Write-Event -Event 'file-exception' -File $file.Name -Extra @{ level = 'error'; reason = [string]$plan.Reason; exceptionType = $caught.Exception.GetType().Name }
+        } catch { }
     }
     if ($plan.Status -eq 'FAILED') { Write-Event -Event 'file-failed' -File $file.Name -Extra @{ reason = [string]$plan.Reason } }
     elseif ($plan.Status -eq 'COMPLETED') { Write-Event -Event 'file-completed' -File $file.Name -Extra @{ output = $extra.OutputPath; bytes = $extra.OutputBytes } }

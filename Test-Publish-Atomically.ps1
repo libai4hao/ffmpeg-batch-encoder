@@ -109,7 +109,37 @@ try {
         ($threw -and (Read-Text $dst) -eq 'OLD-6' -and (Read-Text $src) -eq 'NEW-6' -and @(Get-Backups).Count -eq 0) `
         "threw=$threw dest=$(Read-Text $dst) src=$(Read-Text $src)"
 
-    # ---- 7. 源临时文件不存在：发布前就拒绝，目标不动 ----
+    # ---- 8. 上次回退发布死在半路（目标已改名、新文件未就位）：先回收备份，别让文件"凭空消失" ----
+    # V3.29.24：覆盖式移动之前就崩溃/掉电会留下"目标不存在 + `.fbe-bak-*` 还在"的现场。
+    $crashDir = Join-Path $root 'case8'
+    New-Item -ItemType Directory -Path $crashDir -Force | Out-Null
+    $src = Join-Path $crashDir 'case8.partial.mp4'
+    $dst = Join-Path $crashDir 'case8.mp4'
+    New-Text $src 'NEW-8'
+    New-Text ($dst + '.fbe-bak-20260101-000000-000') 'OLD-8'
+    $events = [System.Collections.Generic.List[object]]::new()
+    $threw = $false
+    $message = ''
+    try {
+        Publish-FileAtomically -Source $src -Destination $dst -OnEvent {
+            param([string]$Name, [string]$Level, [string]$Message, [hashtable]$Data)
+            $events.Add([pscustomobject]@{ Name = $Name; Level = $Level; Message = $Message; Data = $Data })
+        } | Out-Null
+    } catch { $threw = $true; $message = $_.Exception.Message }
+    $recoverEvent = @($events | Where-Object Name -eq 'publish-backup-recovered')
+    $leftovers = @(Get-ChildItem -LiteralPath $crashDir -Filter '*.fbe-bak-*' -File -ErrorAction SilentlyContinue)
+    Check '孤儿备份：目标缺失时先把旧文件移回，再按"目标已存在"拒绝覆盖' `
+        ($threw -and $message -like '*目标文件已存在*' -and (Read-Text $dst) -eq 'OLD-8' -and
+         $recoverEvent.Count -eq 1 -and $leftovers.Count -eq 0) `
+        "threw=$threw dest=$(Read-Text $dst) 回收事件=$($recoverEvent.Count) 残留备份=$($leftovers.Count)"
+
+    # ---- 9. 回收后再给 -Overwrite：新文件就位、不残留备份 ----
+    New-Text $src 'NEW-9'
+    Publish-FileAtomically -Source $src -Destination $dst -Overwrite | Out-Null
+    Check '孤儿备份 + -Overwrite：恢复后正常覆盖，备份不残留' `
+        ((Read-Text $dst) -eq 'NEW-9' -and
+         @(Get-ChildItem -LiteralPath $crashDir -Filter '*.fbe-bak-*' -File -ErrorAction SilentlyContinue).Count -eq 0) `
+        "dest=$(Read-Text $dst)"
     $missing = Join-Path $root 'case7.partial.flac'
     $dst = Join-Path $root 'case7.flac'
     New-Text $dst 'OLD-7'

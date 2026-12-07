@@ -33,6 +33,12 @@ public sealed class QueueStore
     /// </summary>
     public const long EventsRotateBytes = 8L * 1024 * 1024;
 
+    /// <summary>
+    /// 单个快照文件的大小上限（V3.29.24）。正常快照是几十 KB；读到几十 MB 的文件只可能是写坏的
+    /// 巨型 JSON，一次性 ReadAllText 会把它整个读进内存。超限按损坏处理（隔离 + 退 .bak）。
+    /// </summary>
+    public const long MaxSnapshotBytes = 64L * 1024 * 1024;
+
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -61,12 +67,23 @@ public sealed class QueueStore
                 if (!File.Exists(candidate)) continue;
                 try
                 {
+                    var length = new FileInfo(candidate).Length;
+                    if (length > MaxSnapshotBytes)
+                    {
+                        QuarantineLocked(candidate, $"快照文件过大（{length} 字节，上限 {MaxSnapshotBytes}）");
+                        continue;
+                    }
                     var json = File.ReadAllText(candidate, Encoding.UTF8);
                     var snapshot = JsonSerializer.Deserialize<QueueSnapshot>(json, JsonOptions);
                     if (snapshot is not null)
                     {
+                        // V3.29.24："能解析"不等于"合法"。显式 null 的集合、越界整数枚举都会被
+                        // System.Text.Json 照单全收，随后 History.Count / foreach(Segments) 直接 NRE，
+                        // 或让未知状态在 switch 里落成 Pending。归一化 + 校验失败一律当损坏处理。
+                        NormalizeAndValidate(snapshot);
                         // V3.29.23：版本高于当前就拒绝，不退 .bak、不当空队列——那会把真实队列
                         // 降级成"什么都没了"。低版本先迁移再返回（迁移前的文件由 Save 的 Replace 留成 .bak）。
+                        // 0 / 负数 = 文件里没写版本（旧格式），同样走迁移而不是当成当前版。
                         if (snapshot.SchemaVersion > CurrentSchemaVersion)
                         {
                             throw new QueueSchemaTooNewException(snapshot.SchemaVersion, CurrentSchemaVersion, candidate);
@@ -90,7 +107,7 @@ public sealed class QueueStore
                 // 那会让程序拿一份空快照覆盖掉真实队列。交给调用方明确报错（V3.29.13）。
             }
 
-            return new QueueSnapshot();
+            return new QueueSnapshot { SchemaVersion = CurrentSchemaVersion };
         }
     }
 
@@ -114,11 +131,57 @@ public sealed class QueueStore
         AppendEventLocked("snapshot-corrupt", new { path = candidate, error });
     }
 
+    /// <summary>
+    /// 反序列化后的语义校验（V3.29.24）。属性初始化器（<c>= new()</c>）挡不住 JSON 里显式的
+    /// <c>"history": null</c>：System.Text.Json 会把集合覆盖成 null。枚举同理——JsonStringEnumConverter
+    /// 默认允许整数，<c>"state": 99</c> 会被静默接受成未定义值。这里把 null 归一化成空集合，
+    /// 越界枚举直接判非法（抛 <see cref="JsonException"/>，由 Load 走隔离 + 退 .bak）。
+    /// </summary>
+    private static void NormalizeAndValidate(QueueSnapshot snapshot)
+    {
+        snapshot.History ??= new List<Batch>();
+        snapshot.Defaults ??= new BatchSettings();
+        RequireDefined(snapshot.LockedMediaKind, nameof(QueueSnapshot.LockedMediaKind));
+        foreach (var batch in snapshot.History)
+        {
+            NormalizeAndValidate(batch);
+        }
+        if (snapshot.CurrentBatch is not null)
+        {
+            NormalizeAndValidate(snapshot.CurrentBatch);
+        }
+    }
+
+    private static void NormalizeAndValidate(Batch batch)
+    {
+        batch.Segments ??= new List<Segment>();
+        batch.Settings ??= new BatchSettings();
+        RequireDefined(batch.MediaKind, nameof(Batch.MediaKind));
+        RequireDefined(batch.State, nameof(Batch.State));
+        foreach (var segment in batch.Segments)
+        {
+            segment.Inputs ??= new List<string>();
+            RequireDefined(segment.State, nameof(Segment.State));
+            RequireDefined(segment.Kind, nameof(Segment.Kind));
+        }
+    }
+
+    private static void RequireDefined<TEnum>(TEnum value, string field) where TEnum : struct, Enum
+    {
+        if (!Enum.IsDefined(value))
+        {
+            throw new JsonException($"{field} 的取值 {(int)(object)value} 不是已定义的枚举值");
+        }
+    }
+
     public void Save(QueueSnapshot snapshot)
     {
         lock (_gate)
         {
             snapshot.SavedUtc = DateTime.UtcNow;
+            // V3.29.24：版本号由写入口统一盖，不依赖调用方是否记得设；新快照默认 0（"没写过版本"）
+            // 也不会被原样写回磁盘、逼下一次运行再迁移一遍。
+            snapshot.SchemaVersion = CurrentSchemaVersion;
             var tmp = SnapshotPath + ".tmp";
             var json = JsonSerializer.Serialize(snapshot, JsonOptions);
             // 先把内容刷到磁盘再改名：File.Replace 只保证换名原子，掉电后 queue-v1.json 可能是

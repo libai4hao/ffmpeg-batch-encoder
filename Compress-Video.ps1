@@ -261,6 +261,23 @@ $threadText = @{
     Decoder = if ($DecoderThreads -gt 0) { "$DecoderThreads" + $(if ($script:DecoderThreadsAuto) { '（自动:半核）' } else { '' }) } else { 'ffmpeg 默认(全部核)' }
     Filter  = if ($FilterThreads -gt 0) { "$FilterThreads" + $(if ($script:FilterThreadsAuto) { '（自动:半核）' } else { '' }) } else { 'ffmpeg 默认(全部核)' }
 }
+# V3.29.24：电影档 22/24 以前只在队列入口成立（queue/modes.json → EngineRunner → -AmfQpI/-AmfQpP），
+# 直调 -Profile movie 和夜间批次（Run-NightBatch.ps1 只传 Profile）实际仍跑参数默认 24/26，
+# 与 README/QUICKSTART/CODE-MAP 写的"电影=22/24"不是一回事，而且没有任何测试比对产物 QP。
+# 这里把 modes.json 的同一条映射搬进引擎：只在调用方没有显式传 -AmfQpI / -AmfQpP 时套用，
+# 队列传值仍然优先；已有 24/26 的旧电影产物由续跑的迁移宽限（见 SKIPPED_STALE_EXISTING 前的
+# isQpMigrationTarget）放行，不会因为这次对齐把整库重压一遍。
+if (-not $PSBoundParameters.ContainsKey('AmfQpI') -or -not $PSBoundParameters.ContainsKey('AmfQpP')) {
+    $profileQp = @{
+        live  = @{ I = 24; P = 26 }
+        movie = @{ I = 22; P = 24 }
+        mmd   = @{ I = 24; P = 26 }
+    }[$Profile]
+    if ($null -ne $profileQp) {
+        if (-not $PSBoundParameters.ContainsKey('AmfQpI')) { $AmfQpI = [int]$profileQp.I }
+        if (-not $PSBoundParameters.ContainsKey('AmfQpP')) { $AmfQpP = [int]$profileQp.P }
+    }
+}
 if ($CRF -le 0) { $CRF = [int]$script:Profiles[$Profile].CRF }
 if ($MaxShortEdge -gt 0 -and $MaxHeight -gt 0) {
     throw "MaxShortEdge 与 MaxHeight 不能同时指定：前者按短边限制（横屏与竖屏像素预算一致），后者按高度限制（保留旧行为）。请只保留一个。"

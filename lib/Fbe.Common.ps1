@@ -387,6 +387,30 @@ function Publish-FileAtomically {
     }
 
     if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) { throw "要发布的临时文件不存在：$Source" }
+
+    # V3.29.24：上一次回退发布若死在"旧文件已改名、新文件还没就位"这两步之间（掉电、强杀、
+    # 蓝屏），目标会不存在而 .fbe-bak-* 备份还在原地，对用户表现为"文件凭空消失"，
+    # 下一次续跑又会把它当缺失重压。这里先把最新的备份移回目标，再按正常流程发布。
+    if (-not (Test-Path -LiteralPath $Destination)) {
+        # 每次发布都多一次目录枚举，用 .NET 的 GetFiles（比 Get-ChildItem 轻）而不是管线。
+        $backupPattern = [IO.Path]::GetFileName($Destination) + $BackupSuffix + '*'
+        $backupDir = [IO.Path]::GetDirectoryName($Destination)
+        if (-not [string]::IsNullOrEmpty($backupDir) -and (Test-Path -LiteralPath $backupDir -PathType Container)) {
+            $orphanPath = $null
+            $orphanTime = [DateTime]::MinValue
+            foreach ($candidate in [IO.Directory]::GetFiles($backupDir, $backupPattern)) {
+                $stamp = [IO.File]::GetLastWriteTimeUtc($candidate)
+                if ($stamp -gt $orphanTime) { $orphanTime = $stamp; $orphanPath = $candidate }
+            }
+            if ($null -ne $orphanPath) {
+                [IO.File]::Move($orphanPath, $Destination)
+                & $emit 'publish-backup-recovered' 'WARN' `
+                    ("发现上次发布遗留的旧文件备份，已移回目标再继续：{0}" -f $Destination) `
+                    @{ output = $Destination; backup = $orphanPath }
+            }
+        }
+    }
+
     if (-not (Test-Path -LiteralPath $Destination)) {
         [IO.File]::Move($Source, $Destination)
         return [pscustomobject]@{ Fallback = $false; BackupPath = '' }
@@ -409,6 +433,19 @@ function Publish-FileAtomically {
     & $emit 'publish-replace-fallback' 'WARN' `
         ("原子替换不可用（{0}），改用带备份的覆盖式移动：{1}" -f $replaceException.GetType().Name, $Destination) `
         @{ output = $Destination; error = $replaceException.Message }
+
+    # V3.29.24：先试"覆盖式移动"——同卷（含 exFAT/FAT32 移动硬盘与多数 SMB 共享）上它就是一次
+    # 改名，目标不会出现"不存在"的窗口，以前的备份舞步只在跨卷时才真正必要。
+    try {
+        [IO.File]::Move($Source, $Destination, $true)
+        return [pscustomobject]@{ Fallback = $true; BackupPath = '' }
+    } catch {
+        # 跨卷移动不支持覆盖，落到下面的备份舞步（这条路两端都有兜底）。
+        $overwriteException = $_.Exception
+    }
+    & $emit 'publish-backup-dance' 'WARN' `
+        ("覆盖式移动不可用（{0}），改用带备份的移动：{1}" -f $overwriteException.GetType().Name, $Destination) `
+        @{ output = $Destination; error = $overwriteException.Message }
 
     $backup = $Destination + $BackupSuffix + (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
     [IO.File]::Move($Destination, $backup)

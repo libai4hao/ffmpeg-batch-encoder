@@ -629,7 +629,12 @@ public readonly record struct BatchSummary(
 
 public sealed class QueueSnapshot
 {
-    public int SchemaVersion { get; set; } = QueueStore.CurrentSchemaVersion;
+    /// <summary>
+    /// 快照格式版本。默认 <b>0</b> 而不是当前版（V3.29.24）：以前默认当前版，导致"文件里根本没有
+    /// SchemaVersion 字段"的旧快照被判成"已是当前版"，迁移分支永不触发。0 表示"没写过版本"，
+    /// 一律走迁移；落盘时由 <see cref="QueueStore.Save"/> 统一盖成当前版。
+    /// </summary>
+    public int SchemaVersion { get; set; }
     public string QueueId { get; set; } = Guid.NewGuid().ToString("N");
 
     /// <summary>类型锁：当前批次仍有非终态段时等于批次类型，否则为 None。</summary>

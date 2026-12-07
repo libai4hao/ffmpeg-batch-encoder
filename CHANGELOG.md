@@ -1,5 +1,22 @@
 # Changelog
 
+## V3.29.24 — 复审 8 条 Must fix 落地（2026-12-08）
+
+一轮只读全仓复审（设计 + 实现 + 五轴 code review）挑出的 8 条 Must fix，逐条修掉。改动集中在跨线程/跨进程边界、反序列化合法性、以及"文档说做了、实际只在一个入口做"的漂移。
+
+- **入队管道（安全）**：`QueueTui.PipeServerLoop` 在 Windows 上带 `PipeOptions.CurrentUserOnly`，单连接读超时 10 s、单行长上限 32 KiB（`ReadBoundedLineAsync`）。以前默认 DACL 下本机任意进程都能提交路径；`maxInstances=1` 时一个只连不发的客户端会把后续 `fbe-queue add` 全部卡死。
+- **引擎日志（正确性）**：`EngineRunner.LogLine` 改进程内 `lock` 串行 + `FileShare.ReadWrite`，写失败累计 `LogWriteFailures` 并留 Debug 痕迹。以前 stdout/stderr 两路 `DrainAsync` 并发 `File.AppendAllText`，撞 `IOException` 后被 `catch {}` 吞掉，日志静默丢行。
+- **快照反序列化（正确性）**：`QueueStore.Load` 反序列化后走 `NormalizeAndValidate`：显式 `null` 集合归一化成空集合，越界整数枚举与超过 64 MiB 的快照判损坏并隔离退 `.bak`；`QueueSnapshot.SchemaVersion` 默认值从"当前版"改成 0（缺字段的旧快照走迁移，不再被判成已是最新），`Save` 统一盖当前版本。
+- **图片引擎（正确性/完整性）**：`-WhatIf` 不再无条件建输出目录（`Compress-Image.ps1` 的输出根解析分成 dry-run 与真实两条路）；发布前删规范清单与产物旁 `<dest>.image-batch.json`，对齐视频引擎，避免换过 `-ManifestDirectory` 后 `Get-ExistingManifestPath` 回退读到上一版指纹。
+- **音频引擎（正确性）**：主循环加 per-file `try/catch`：建目录、删 partial、取文件、写 sidecar、写事件的异常只把本文件记 `FAILED`（新增 `file-exception` 事件），循环继续，报表与 summary 照写。视频有 `Invoke-One` 这一层，音频以前没有。
+- **原子发布（完整性）**：`Publish-FileAtomically` 的回退路径先试 `[IO.File]::Move(src,dst,$true)`（同卷含 exFAT/SMB 上就是一次改名，不存在"目标短暂消失"的窗口），不支持时才走备份舞步；目标缺失且发现 `.fbe-bak-*` 时先把备份移回并记 `publish-backup-recovered`。
+- **电影 QP 对齐（设计↔实现）**：`Compress-Video.ps1` 补 profile→AMF QP 映射（movie=22/24，live/mmd=24/26），仅在调用方未显式传 `-AmfQpI/-AmfQpP` 时生效。以前 22/24 只由 `queue/modes.json`→`EngineRunner` 传入，直调 `-Profile movie` 与 `Run-NightBatch.ps1` 实际跑 24/26；已有 24/26 电影产物由既有的 `isQpMigrationTarget` 宽限放行，不会整库重压。
+- **自检**：新增两条"快照健壮性"断言（null 集合归一化、越界枚举隔离），181/203 → 183/205；`queue/README`、`CODE-MAP` 的 `queue-selftest` 标记与正文数字、`QUICKSTART`/根 `README` 的计数同步。
+
+**未包含**：review 里的 Should fix（ForceKill 非原子守卫、图片 TOCTOU/旧清单以外的并发面、`Search-Logs` 导出公式注入、`-warnaserror` 门禁、`Search-Logs` 内存口径等）留待下一轮；本清单只落在 Must fix。
+
+**验证**（本机真机跑）：`dotnet build` 0 错误（仅 `Program.cs` 既有 CS8604 警告）；`fbe-queue selftest` 183/183、`selftest --engines --strict-skip` 205/205；`Test-Docs-Consistency` 40/40；`Test-Publish-Atomically` 9/9（新增孤儿备份回收两条）；`Test-Video-Qp-Grace` 4/4（新增"movie 默认真的产出 22/24"）；`Test-Regression` 全通过；`Test-Image-Source-Output` 21/21；`Test-Audio-Routing` 15/15、`Test-Audio-Encode` 23/23；`Test-Media-Contract` 64/65（1 条既有 WARN）；`Test-Queue-Machine-Interface` 38/38。手动核过两处副作用：`-WhatIf` 不再建输出目录；换 `-ManifestDirectory` 覆盖发布后产物旁 legacy 清单被清掉。改动的 `.ps1` 在 pwsh 7.6 与 5.1 下语法解析均 0 错误。
+
 ## V3.29.23 — 快照 SchemaVersion 参与加载判定（2026-12-07）
 
 `QueueSnapshot.SchemaVersion` 一直只写不读。旧版 exe 碰上新版队列写的快照时，会按旧模型反序列化（未知字段丢掉），下一次 `Save` 把新字段永久写没——队列看起来"空了"或历史批次缺字段，且没有任何提示。

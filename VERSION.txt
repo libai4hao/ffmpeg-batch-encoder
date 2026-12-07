@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.23
+Package version: 3.29.24
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.23): 快照 SchemaVersion 真正参与加载判定。① `QueueStore.CurrentSchemaVersion` 作单一来源，`QueueSnapshot.SchemaVersion` 默认值取它。② 读到更高版本抛 `QueueSchemaTooNewException`：不隔离原文件、不退 .bak、不返回空快照；`Program.Main` 在进 TUI / 入队前就拦下并退出 2，消息给出所需版本与处置办法。③ 读到低版本走 `MigrateLocked`：补版本号、落盘，迁移前内容由 `File.Replace` 留成 .bak，并记 `snapshot-migrated` 事件。④ 自检 179/201 → 181/203（新增两条快照版本断言），音频测试 23 项，图片源目录测试 21 项。
+Consistency (V3.29.24): 全仓复审的 8 条 Must fix 落地（只读静态审查 → 逐条修复 + 本机编译/自检验证）。① 入队命名管道改 `PipeOptions.CurrentUserOnly`（Windows），单连接 10 s 读超时 + 32 KiB 行长上限；以前默认 DACL 下本机任意进程都能提交路径，且一个"只连不发"的客户端能永久占住 `maxInstances=1`。② 引擎日志 stdout/stderr 双流改进程内串行写入 + `FileShare.ReadWrite`，写失败计数留痕；以前两路 `File.AppendAllText` 撞 `IOException` 被 `catch {}` 吞掉，引擎日志静默丢行。③ 快照反序列化加语义校验：显式 null 集合归一化成空集合、越界整数枚举与超过 64 MiB 的快照按损坏隔离并退 `.bak`、`SchemaVersion` 缺省为 0 走迁移、写入口统一盖当前版本（以前"能解析即合法"，且缺版本字段被判成已是当前版、迁移空转）。④ 图片引擎 `-WhatIf` 不再建输出目录；发布前清规范清单与产物旁 legacy sidecar（对齐视频引擎的清理口径），避免换过 `-ManifestDirectory` 后续跑读到上一版指纹。⑤ 音频主循环加 per-file try/catch：单文件异常只记本文件 FAILED，报表与 summary 照写、剩余文件继续（以前任一异常冒出循环，整批中止且报表不落盘）。⑥ `Publish-FileAtomically` 回退路径先试覆盖式移动（同卷不再有"目标短暂不存在"的窗口），目标缺失时回收上次遗留的 `.fbe-bak-*`。⑦ `Compress-Video.ps1` 补 profile→AMF QP 映射（movie=22/24，live/mmd 维持 24/26），只在调用方未显式传 `-AmfQpI/-AmfQpP` 时生效；直调 `-Profile movie` 与夜间批次不再跑 24/26，已有 24/26 电影产物由既有迁移宽限放行，不会整库重压。⑧ 自检 181/203 → 183/205（新增两条快照健壮性断言：null 集合归一化、越界枚举隔离）。

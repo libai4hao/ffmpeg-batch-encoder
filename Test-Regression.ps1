@@ -351,8 +351,9 @@ try {
     $amfRow = $amfRows[0]
     if ($amfRow.Status -ne "SKIPPED_AMF_10BIT") { throw "10-bit 源在 AMF 下应保护性跳过，实际 $($amfRow.Status)" }
     if ($amfRow.RateControl -ne "CQP") { throw "AMF 行的 RateControl 应为 CQP，实际 $($amfRow.RateControl)" }
-    if ([int]$amfRow.QualityTarget -ne 24 -or [int]$amfRow.CRF -ne 21) { throw "AMF 行应记录独立 QP I=24，同时保留兼容 CRF=21：QualityTarget=$($amfRow.QualityTarget) CRF=$($amfRow.CRF)" }
-    if ([int]$amfRow.QpI -ne 24 -or [int]$amfRow.QpP -ne 26) { throw "AMF 行 QpI/QpP 应为 24/26，实际 $($amfRow.QpI)/$($amfRow.QpP)" }
+    # V3.29.24：movie 的 AMF QP 由引擎自己给（22/24），不再落在参数默认 24/26。
+    if ([int]$amfRow.QualityTarget -ne 22 -or [int]$amfRow.CRF -ne 21) { throw "AMF 行应记录独立 QP I=22（movie 档），同时保留兼容 CRF=21：QualityTarget=$($amfRow.QualityTarget) CRF=$($amfRow.CRF)" }
+    if ([int]$amfRow.QpI -ne 22 -or [int]$amfRow.QpP -ne 24) { throw "AMF 行 QpI/QpP 应为 movie 档的 22/24，实际 $($amfRow.QpI)/$($amfRow.QpP)" }
 
     Write-Host "[14/14] 验证 Profile 定义在主脚本、Benchmark 与 profiles.json 三处一致……"
     & (Join-Path $PSScriptRoot "Test-Profile-Consistency.ps1")
