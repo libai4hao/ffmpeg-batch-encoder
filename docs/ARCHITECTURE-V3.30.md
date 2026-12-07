@@ -47,7 +47,7 @@
 
 **修法（V3.29.21 已落地）**：`Get-ExistingAudioManifestPath` 沿"集中目录 → 产物旁"找；集中清单发布成功后清掉旁车旧 sidecar；`Test-Audio-Encode.ps1` 新增 Run M（升级形态 → `SKIPPED_EXISTS`）与 Run N（集中发布后旁车已清），23 项全绿。
 
-### P1-2　中央清单仍绑定日志目录
+### P1-2　中央清单仍绑定日志目录（3.29.22 已修）
 
 **证据**
 - `EngineRunner.cs:362-369`：源目录模式传 `-ManifestDirectory <该次 job 日志目录>\manifests`。
@@ -56,7 +56,7 @@
 
 **后果**：无数据丢失，但改日志目录 / 清 `manifests\` / 换机器后，对应文件不能续跑，按失败计入。
 
-**修法**：§4.5。注意 `SelfTest.cs:1367,1386` 把"清单在 `<日志>\manifests`"写死了，解耦必须同步改这两条断言。
+**修法（V3.29.22 已落地）**：§4.5。快照新增 `ManifestDirectory`，启动时用 `ManifestPaths.Resolve` 解析一次并写回；`EngineRunner` 不再按 `<日志>\manifests` 现算。`SelfTest.cs` 的两条"清单落点"断言改成"落在固定主目录、改日志目录不变"，另加一条解析优先级断言。
 
 ### P2-2　管道服务端：单实例、串行、无读超时、无 ACL
 
@@ -123,7 +123,7 @@
 | 拆出 | 内容 | 触发时机 |
 |---|---|---|
 | `QueueService.Intake.cs` | `Add`、`ApplyAddLocked`、混合确认、`KnownPaths` | 做 IPC v1 时 |
-| `QueueService.Settings.cs` | `UpdateDefaults`、`TrySetLogDirectory`、清单目录 | 做 P1-2 时 |
+| `QueueService.Settings.cs` | `UpdateDefaults`、`TrySetLogDirectory`、清单目录 | 设置项再增加、需要单独测这段时 |
 | `QueueService.Dispatch.cs` | 派发、取消、重试 | 暂不动 |
 
 同时加反射自检：`Segment` / `Batch` / `BatchSettings` 的每个可序列化属性都被对应 `Clone` 覆盖。
@@ -168,16 +168,16 @@
 
 **原则**：清单位置与日志目录解耦；读取有链；写入只有一处；迁移工具只复制不删除。
 
-- **主目录** `ManifestDirectory`：新增快照字段。**升级种子**取当前 `LogDirectory\manifests`（存量中央清单就在这里），新装用 `%LOCALAPPDATA%\FFmpegBatchEncoder\manifests`；解析一次后持久化，不再随日志目录或回退逻辑重算。不可写时整批不派发并说明改法，不静默降级。
-- **读取链**（三引擎共用同一规则）：
-  1. 主目录 `<名>-<产物路径哈希前16位>.<后缀>.json`
-  2. 快照里记录的历史中央目录（`LegacyManifestDirectories`：日志目录每变一次，就把当时的 `ManifestDirectory` 追加进去，只增不减）
-  3. 紧挨产物的 `<产物>.<后缀>.json`
-- **写入**只写主目录。命中旧位置的清单用于续跑判定；该产物下次成功发布时在主目录写新清单。视频在发布前删掉该产物旁的旧 sidecar（`Compress-Video.ps1:2569-2573`），图片补齐同样动作。
+- **主目录** `ManifestDirectory`（V3.29.22 已落地）：快照字段，启动时 `ManifestPaths.Resolve` 解析一次并写回。**升级种子**取当前 `LogDirectory\manifests`（存量中央清单就在这里），新装用 `%LOCALAPPDATA%\FFmpegBatchEncoder\manifests`；解析后持久化，不再随日志目录重算。不可写时整批不派发并把原因写进 `ErrorTail`，不静默降级。
+- **读取链**（三引擎共用同一规则；第 1、3 层已实现，第 2 层随 R3 做）：
+  1. 主目录 `<名>-<产物路径哈希前16位>.<后缀>.json`（视频/图片/音频都已实现）
+  2. 快照里记录的历史中央目录（`LegacyManifestDirectories`：主目录每改一次就把旧值追加进去，只增不减）——**待 R3**：当前只有主目录一个值，主目录换了就只剩旁车回退
+  3. 紧挨产物的 `<产物>.<后缀>.json`（视频 3.29.16、图片 3.29.20、音频 3.29.21）
+- **写入**只写主目录。命中旧位置的清单用于续跑判定；该产物下次成功发布时在主目录写新清单。视频/音频在发布后删掉该产物旁的旧 sidecar（`Compress-Video.ps1:2569-2573`、音频 3.29.21），图片待补同样动作。
 - **音频先补回退**（P1-1）：与图片同形，8 行，含发布时清理旁车。
 - **冲突**：主目录优先；否则以"清单记录的产物大小/源指纹与现状一致"者为准；两份旧清单互相矛盾 → 按未托管处理。
 - 作用范围：三引擎 + 源文件旁模式（3.29.20 起三种媒体都走中央目录）；外部输出模式的清单仍在产物旁。
-- 自检同步：`SelfTest.cs:1367,1386` 改断言"清单落在快照记录的 `ManifestDirectory`"，并新增"改日志目录后仍 `SKIPPED_EXISTS`"。
+- 自检同步（V3.29.22 已落地）：`SelfTest` 断言"清单落在快照记录的 `ManifestDirectory`"与"改日志目录后仍不变"，并加解析优先级（种子 / 默认根 / 快照值）。
 
 ### 4.6 引擎契约：带版本，参数仍是唯一真值
 
@@ -202,7 +202,7 @@
 
 | 阶段 | 内容 | 版本 | 出口条件 |
 |---|---|---|---|
-| **R1 正确性** | ① 音频清单回退（P1-1，3.29.21 已完成）② 清单主目录固化 + 读取链（P1-2）③ `SchemaVersion` 加载校验 ④ 反射克隆自检 | 3.29.x 补丁 | §6-A；不改编码参数与产物命名 |
+| **R1 正确性** | ① 音频清单回退（P1-1，3.29.21 已完成）② 清单主目录固化（P1-2，3.29.22 已完成；历史目录链随 R3）③ `SchemaVersion` 加载校验 ④ 反射克隆自检 | 3.29.x 补丁 | §6-A；不改编码参数与产物命名 |
 | **R2 入口** | IPC v1 信封 + 服务端并发/ACL/超时；`--list/--stdin`；`fbe-queue-add.cmd`；Intake 拆分 | 3.30.0 | §6-B |
 | **R3 契约** | `schemaVersion`/`engine` + 读取层 + 版本偏差检查 | 3.30.x | §6-C |
 | **R4 发布** | `-Bundle` | 3.30.x | 干净机器解压后 `selftest --engines` 通过 |
@@ -221,6 +221,8 @@
 5. 主目录不可写：整批不派发，消息给出改法。
 6. 迁移不删除：旧清单文件的存在性与哈希不变（引擎只清"该产物旁"那一份）。
 7. `SchemaVersion` 高于当前：拒绝加载，快照未被改动。
+
+> 3.29.22 已覆盖：1（音频 Run M/N 的等价形态）、2（自检断言改日志目录后 `-ManifestDirectory` 不变）、5 的守卫代码（失败分支需实机用只读目录验证）。3/4/6/7 待 R1 余下项与 R3。
 
 **B. IPC（R2）**
 1. `add --overwrite --replace-untracked --order as-added --chunk-size 4 --audio-fallback reencode` 每项都生效（与直接路径逐项对齐）。

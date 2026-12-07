@@ -1,6 +1,6 @@
-﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.21
+Package: FFmpeg Multi-Resolution Batch Encoding Kit
+Package version: 3.29.22
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.21): 补 V3.29.20 的一处漏项——音频清单只有集中写法、没有读回退。① 音频引擎新增 `Get-ExistingAudioManifestPath`：集中目录找不到就回退产物旁的旧 `.audio-batch.json`（与视频/图片同形），三态判定改用它；升级后第一次续跑不再把已编码音频判成 `SKIPPED_UNTRACKED_EXISTING`。② 集中清单发布成功后清掉旁车旧 sidecar（与视频同口径），避免集中目录被清空后回退读到上一版指纹。③ 编码参数、产物命名、清单格式与 `kitVersion` 未变；外部输出模式行为不变。自检计数 176 / 195，音频测试 23 项，图片源目录测试 21 项。
+Consistency (V3.29.22): 清单主目录与日志目录解耦。① `QueueSnapshot` 新增 `ManifestDirectory`，启动时由 `ManifestPaths.Resolve` 解析一次并写回：快照里记的 → `<日志>\manifests` 已有清单（升级种子）→ `%LOCALAPPDATA%\FFmpegBatchEncoder\manifests`。② `EngineRunner` 源目录模式的 `-ManifestDirectory` 改传固定主目录，派发前先建目录、建不出来整批不派发并把原因写进 ErrorTail。③ 改日志目录（F10）不再搬清单，续跑不再因此判无主；历史中央目录读取链仍留到 R3。④ 自检 176/195 → 179/201（新增解析优先级与"改日志目录后清单目录不变"，并修正上一版陈旧的含引擎计数），音频测试 23 项，图片源目录测试 21 项。

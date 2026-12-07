@@ -1279,5 +1279,6 @@ V3.29.16 交付后做了一轮"代码 ↔ 文档"一致性检验并列出剩余�
 
 ### 四、仍未做
 
-- 清单主目录固化、`SchemaVersion` 加载校验、IPC 信封与服务端并发/ACL、发布 `-Bundle`，按 ARCHITECTURE §5 的 R1（余下三项）–R4 排期。
+- `SchemaVersion` 加载校验、历史中央目录读取链、反射克隆自检、IPC 信封与服务端并发/ACL、发布 `-Bundle`，按 ARCHITECTURE §5 的 R1（余下两项）–R4 排期。
 - 音频读回退已在 V3.29.21 落地（`Get-ExistingAudioManifestPath` + 发布后清旁车，Run M/N 两条回归），不再列为待办。
+- 清单主目录固化已在 V3.29.22 落地（`QueueSnapshot.ManifestDirectory` + `ManifestPaths.Resolve` + 派发前可写守卫；自检 178 项，新增解析优先级与"改日志目录不变"三条断言）。

@@ -36,6 +36,17 @@ public sealed class QueueService : IDisposable
         _store = store;
         _runner = new EngineRunner(store, repoRoot, logDir, pwshPath);
         _snapshot = store.Load();
+
+        // V3.29.22：清单主目录解析一次、写进快照。升级种子是当时的 <日志>\manifests（存量中央清单
+        // 就在这里），新装落 %LOCALAPPDATA%\FFmpegBatchEncoder\manifests；之后改日志目录不再动它。
+        var manifestDir = ManifestPaths.Resolve(_snapshot.ManifestDirectory, _runner.LogDir);
+        _runner.SetManifestDirectory(manifestDir);
+        if (!string.Equals(_snapshot.ManifestDirectory, manifestDir, StringComparison.OrdinalIgnoreCase))
+        {
+            _snapshot.ManifestDirectory = manifestDir;
+            try { _store.Save(_snapshot); } catch { /* 下一次写入会带上 */ }
+        }
+
         Reconcile();
         MigrateMirrorRoot();
         lock (_gate) ApplyRetentionLocked();
@@ -100,6 +111,9 @@ public sealed class QueueService : IDisposable
 
     /// <summary>当前日志目录（V3.29.11）：队列自己的 queue-&lt;jobId&gt;.log 与引擎日志都落在这里。</summary>
     public string LogDirectory => _runner.LogDir;
+
+    /// <summary>集中清单主目录（V3.29.22）：与日志目录解耦，改日志目录不影响它。</summary>
+    public string ManifestDirectory => _runner.ManifestDirectory;
 
     /// <summary>
     /// 改日志保存目录并记住它（V3.29.11）。先探针再落：写不进去就拒绝，不把队列带进一个写不了的目录。

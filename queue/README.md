@@ -1,6 +1,6 @@
-﻿# fbe-queue：媒体队列 TUI 前端（MVP）
+# fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.21（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.22（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 定下的 TUI 单类型批次口径（单类型锁、拖放只入队、不移动源文件）。
 
@@ -26,8 +26,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 176 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 195 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 179 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 201 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -227,15 +227,16 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
   取消回退靠这个状态选路，不靠 `TerminateJobObject` 的返回值（作业为空时它同样返回 TRUE）。
 - **进度**：增量 tail progress JSONL，只更新内存，不每次重写快照。
 - **线程口径**：视频任务显式带 `-DecoderThreads` / `-FilterThreads`（`BatchSettings`，默认 -1 = 引擎取半数核），不再让引擎吃满全部核。
-- **清单落点（V3.29.14 起，V3.29.20 覆盖三类媒体）**：`OutputMode=source`（源文件旁）时，队列对所有媒体类型都传
-  `-ManifestDirectory <日志目录>\manifests`：视频 `.ffmpeg-batch.json`、音频 `.audio-batch.json`、图片 `.image-batch.json`
+- **清单落点（V3.29.14 起，V3.29.20 覆盖三类媒体，V3.29.22 与日志目录解耦）**：`OutputMode=source`（源文件旁）时，队列对所有媒体类型都传
+  `-ManifestDirectory <清单主目录>`：视频 `.ffmpeg-batch.json`、音频 `.audio-batch.json`、图片 `.image-batch.json`
   都不再散进素材目录；引擎按"产物绝对路径哈希"命名并查找，续跑判定与以前一致。**混合批次同一条规则**——
   按媒体类型分组派发，各组写同一个 `manifests\`，靠后缀区分，互不误读；不存在"只有纯视频批次才集中"的例外。
-  `manifests\` 是续跑依据，**不要清理**；清理了或换了日志目录也不会重压——没有清单的同名产物逐文件跳过
+  `manifests\` 是续跑依据，**不要清理**；清理了也不会重压——没有清单的同名产物逐文件跳过
   （`SKIPPED_UNTRACKED_EXISTING`，源目录模式下给不给 `-Overwrite` 都一样，那个文件可能是真正的同名源），
   只影响那一个文件，同批其它文件照常编；确认不是源就用 `--replace-untracked` 显式放行（V3.29.20 起三种媒体一致）。
-  集中目录**默认随日志目录**（`<--log-dir>\manifests`，不是 per-job），改日志目录等于换清单落点。
-  读清单时集中目录找不到会回退产物旁的 sidecar。
+  主目录在启动时解析一次并写进状态文件：升级首跑沿用 `<--log-dir>\manifests` 里的存量清单，新装落
+  `%LOCALAPPDATA%\FFmpegBatchEncoder\manifests`；**改日志目录只换日志，清单不动**。主目录建不出来时整批不派发并写明原因。
+  读清单时主目录找不到会回退产物旁的 sidecar。
   `Repair-ResumeManifest.ps1` 也认集中清单（按"源目录 + 路径哈希"定位，哈希不符报 `SKIP_OUTPUT_NOT_FOUND`）。
 - **崩溃对账**：启动时 `Running` 段一律标 `Interrupted`（绝不静默标 Completed），`Pending` 保留。
 
@@ -311,9 +312,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=176 engines=195 -->
+<!-- queue-selftest: core=179 engines=201 -->
 
-`fbe-queue selftest`（176 项核心）与 `fbe-queue selftest --engines`（共 195 项）覆盖：
+`fbe-queue selftest`（179 项核心）与 `fbe-queue selftest --engines`（共 201 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、同名词文件夹在场时模式优先、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external、未知选项直接报错、`--` 之后的词当路径）、命名管道（请求体透传 `--chunk-size` / `--order` / `--audio-fallback` / 两个一次性开关、回执按 Accepted/Rejected 算退出码、参数非法时服务端整批拒绝）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

@@ -1,4 +1,17 @@
-﻿# Changelog
+# Changelog
+
+## V3.29.22 — 清单主目录与日志目录解耦（2026-12-07）
+
+以前集中清单按"派发那一刻的日志目录\manifests"现算。F10 改一次日志目录，清单就跟着搬家：旧位置的清单留在原地、新 job 找不到，整批产物判 `SKIPPED_UNTRACKED_EXISTING`，续跑等于丢了。
+
+- `QueueSnapshot` 新增 `ManifestDirectory`；新文件 `ManifestPaths` 负责解析：快照里记的 → `<日志>\manifests` 已有 `*.json`（升级种子，存量清单就在这）→ `%LOCALAPPDATA%\FFmpegBatchEncoder\manifests`。启动时解析一次写回快照，之后与日志目录无关。
+- `EngineRunner` 源目录模式的 `-ManifestDirectory` 改传这个固定目录；派发前先建目录，建不出来整批不派发并把原因写进 `ErrorTail`（不静默降级）。
+- `QueueService` 构造时解析并持久化；新增只读属性 `ManifestDirectory`。
+- `SelfTest`：改写两条"清单落点"断言（固定主目录、改日志目录后不变），新增"解析优先级"一条；176/195 → 179/201。自检把默认根钉到临时目录（`ManifestPaths.RootOverride`），不再依赖用户 `%LOCALAPPDATA%` 是否可写。
+- 顺带修掉一处陈旧计数：`EngineCheckCount` 在 3.29.21 时声明 195，实测 198（三条引擎侧断言只在特定批次状态下才加），现按本机实测 200 对齐。
+- 历史中央目录读取链（`LegacyManifestDirectories`）仍未做，随 R3 与契约读取层一起加；当前读取链是"主目录 → 产物旁 sidecar"，三引擎一致。
+
+**验证**：`dotnet build` 0 警告 0 错误；`selftest --strict-skip` 179/179；`selftest --engines --strict-skip` 201/201；`Test-Docs-Consistency.ps1` 40/40；媒体契约 64 PASS / 1 WARN / 0 FAIL。
 
 ## V3.29.21 — 音频清单读回退（2026-12-07）
 

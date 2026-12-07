@@ -646,6 +646,14 @@ public sealed class QueueSnapshot
     /// </summary>
     public string LogDirectory { get; set; } = "";
 
+    /// <summary>
+    /// 集中清单主目录（V3.29.22）。空 = 尚未解析：启动时由 <see cref="ManifestPaths.Resolve"/>
+    /// 定一次（升级取当时 <see cref="LogDirectory"/> 下的 manifests 作种子，新装落
+    /// %LOCALAPPDATA%\FFmpegBatchEncoder\manifests），之后写回这里、不再跟着日志目录走。
+    /// 存的是解析结果：改日志目录不会改它，否则改一次日志就丢一次续跑。
+    /// </summary>
+    public string ManifestDirectory { get; set; } = "";
+
     public DateTime SavedUtc { get; set; } = DateTime.UtcNow;
 }
 

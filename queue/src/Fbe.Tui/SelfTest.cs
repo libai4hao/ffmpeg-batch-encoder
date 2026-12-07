@@ -47,6 +47,8 @@ public static class SelfTest
 
         try
         {
+            // 自检把"新装默认清单根"钉到工作目录：不依赖用户 profile 是否可写（V3.29.22）。
+            ManifestPaths.RootOverride = Path.Combine(work, "manifest-root-default");
             var videoDir = MakeDir(inputs, "video");
             var imageDir = MakeDir(inputs, "image");
             var audioDir = MakeDir(inputs, "audio");
@@ -108,6 +110,7 @@ public static class SelfTest
         }
         finally
         {
+            ManifestPaths.RootOverride = null;
             if (!keep && Directory.Exists(work))
             {
                 try { Directory.Delete(work, true); } catch { /* 忽略 */ }
@@ -179,10 +182,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 176;
+    public const int CoreCheckCount = 179;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 195;
+    public const int EngineCheckCount = 201;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1354,8 +1357,24 @@ public static class SelfTest
             ValueOf(logArgsPinned, "-LogDirectory") == Path.Combine(logA, "jobs", "job-log-3"),
             $"a={ValueOf(logArgsA, "-LogDirectory")} b={ValueOf(logArgsB, "-LogDirectory")} pinned={ValueOf(logArgsPinned, "-LogDirectory")}");
 
-        // V3.29.14：源文件旁模式把侧车清单集中到 <日志目录>\manifests，素材目录只留产物；
+        // V3.29.22：清单主目录与日志目录解耦。解析只看磁盘：快照里记的 > <日志>\manifests 有清单 > 默认根。
+        var seedRoot = Path.Combine(work, "seed-log");
+        Directory.CreateDirectory(Path.Combine(seedRoot, "manifests"));
+        File.WriteAllText(Path.Combine(seedRoot, "manifests", "seed.ffmpeg-batch.json"), "{}");
+        var seededDir = ManifestPaths.Resolve("", seedRoot);
+        var freshDir = ManifestPaths.Resolve("", Path.Combine(work, "empty-log"));
+        var configuredDir = ManifestPaths.Resolve(Path.Combine(work, "cfg-manifests"), seedRoot);
+        Add("清单主目录", "升级种子取 <日志>\\manifests，新装落 LOCALAPPDATA，快照里记的优先",
+            seededDir == Path.Combine(seedRoot, "manifests")
+            && freshDir == ManifestPaths.DefaultRoot
+            && configuredDir == Path.GetFullPath(Path.Combine(work, "cfg-manifests")),
+            $"seeded={seededDir} fresh={freshDir} configured={configuredDir}");
+
+        // V3.29.14/3.29.22：源文件旁模式把侧车清单写进固定的主目录，素材目录只留产物；
         // 引擎按产物绝对路径算清单名，所以下一次运行仍能找回同一份清单续跑。
+        var manifestRootA = Path.Combine(work, "manifest-root-a");
+        var originalManifestDir = runner.ManifestDirectory;
+        runner.SetManifestDirectory(manifestRootA);
         var sourceBatch = new Batch
         {
             MediaKind = MediaKind.Video,
@@ -1364,8 +1383,31 @@ public static class SelfTest
         var sourceGroup = new RunGroup { Segments = new[] { new Segment { Inputs = { Path.Combine(work, "s.mp4") } } } };
         var sourceArgs = runner.BuildArguments(sourceBatch, sourceGroup, "job-src-1", "p.json", "r.json", "c.flag", logA);
         var manifestArg = ValueOf(sourceArgs, "-ManifestDirectory");
-        Add("清单落点", "源文件旁模式把清单集中到 <日志目录>\\manifests（与日志同根）",
-            manifestArg == Path.Combine(logA, "manifests"), $"manifestDir={manifestArg}");
+        Add("清单落点", "源文件旁模式把清单写进固定的主目录（不再跟日志目录走）",
+            manifestArg == manifestRootA, $"manifestDir={manifestArg}");
+
+        // 换日志目录后清单落点不变：F10 只换日志，不打断续跑。
+        var sourceArgsB = runner.BuildArguments(sourceBatch, sourceGroup, "job-src-2", "p.json", "r.json", "c.flag", logB);
+        Add("清单落点", "改日志目录后清单主目录不变",
+            ValueOf(sourceArgsB, "-ManifestDirectory") == manifestRootA,
+            $"logA→{manifestArg} logB→{ValueOf(sourceArgsB, "-ManifestDirectory")}");
+
+        // 服务层：解析后写回快照；之后改日志目录只换日志，快照里的清单主目录不动。
+        var mfState = new QueueStore(Path.Combine(state, "manifest-dir"));
+        var mfLogA = Path.Combine(work, "mf-log-a");
+        var mfLogB = Path.Combine(work, "mf-log-b");
+        using (var mfService = new QueueService(mfState, repoRoot, mfLogA))
+        {
+            var resolvedDir = mfService.ManifestDirectory;
+            var persistedDir = mfState.Load().ManifestDirectory;
+            mfService.TrySetLogDirectory(mfLogB, out _);
+            Add("清单主目录", "QueueService 解析后写回快照，改日志目录后主目录不变",
+                resolvedDir.Length > 0
+                && string.Equals(persistedDir, resolvedDir, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(mfService.ManifestDirectory, resolvedDir, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(mfService.LogDirectory, Path.GetFullPath(mfLogB), StringComparison.OrdinalIgnoreCase),
+                $"resolved={resolvedDir} snapshot={persistedDir} after={mfService.ManifestDirectory} log={mfService.LogDirectory}");
+        }
 
         // V3.29.20：三个引擎都声明了 -ManifestDirectory，源文件旁模式一律集中清单（混合批次同规则）。
         var audioSourceBatch = new Batch
@@ -1383,9 +1425,10 @@ public static class SelfTest
         var imageSourceGroup = new RunGroup { Segments = new[] { new Segment { Inputs = { Path.Combine(work, "s.jpg") } } } };
         var imageSourceArgs = runner.BuildArguments(imageSourceBatch, imageSourceGroup, "job-src-i", "p.json", "r.json", "c.flag", logA);
         Add("清单落点", "源文件旁模式三个引擎都传 -ManifestDirectory（混合批次同一条规则）",
-            ValueOf(audioSourceArgs, "-ManifestDirectory") == Path.Combine(logA, "manifests")
-            && ValueOf(imageSourceArgs, "-ManifestDirectory") == Path.Combine(logA, "manifests"),
+            ValueOf(audioSourceArgs, "-ManifestDirectory") == manifestRootA
+            && ValueOf(imageSourceArgs, "-ManifestDirectory") == manifestRootA,
             $"audio={ValueOf(audioSourceArgs, "-ManifestDirectory")} image={ValueOf(imageSourceArgs, "-ManifestDirectory")}");
+        runner.SetManifestDirectory(originalManifestDir);
 
         // V3.29.20：-ReplaceUntracked 是"替换没有清单的同名产物"的唯一放行，三种媒体同一口径：
         // 源目录输出 + 开关打开才派发；外部输出没有"无清单产物"这回事。

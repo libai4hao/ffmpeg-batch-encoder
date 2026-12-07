@@ -40,10 +40,10 @@
 - **后果：** 旧 exe 不会用旧模型读新快照再在保存时丢字段。
 
 ## ADR-006：清单位置与日志目录解耦；读取走链、写入单点
-- **状态：** Proposed（部分已实现：视频 3.29.16、图片 3.29.20、音频 3.29.21 均有旁车回退）
+- **状态：** Partially Accepted（`ManifestDirectory` 3.29.22 已落地；旁车回退视频 3.29.16、图片 3.29.20、音频 3.29.21；历史中央目录链随 R3）
 - **决定：**
-  1. 新增持久化 `ManifestDirectory`。升级首跑以"当前 `LogDirectory\manifests`"为种子（存量中央清单在这里），新装用 `%LOCALAPPDATA%`；解析一次后固定。
-  2. 三引擎统一读取链：主目录 → 历史中央目录（`LegacyManifestDirectories`）→ 产物旁 sidecar。
+  1. 新增持久化 `ManifestDirectory`（3.29.22：`ManifestPaths.Resolve` 解析一次写回快照，改日志目录不再动它）。升级首跑以"当前 `LogDirectory\manifests` 里已有清单"为种子，新装用 `%LOCALAPPDATA%`。
+  2. 三引擎统一读取链：主目录 → 历史中央目录（`LegacyManifestDirectories`，待 R3）→ 产物旁 sidecar。
   3. 只写主目录；命中旧位置只用于判定。
   4. 音频补 `Get-ExistingManifestPath`（V3.29.21 已落地：`Compress-Audio.ps1` 的 `Get-ExistingAudioManifestPath`，集中目录找不到就回退旁车；此前升级后已编码音频全变 `SKIPPED_UNTRACKED_EXISTING`）。
   5. 迁移工具只复制不删除；引擎重压单个产物时清理它旁边的旧 sidecar（视频已如此，`Compress-Video.ps1:2569-2573`；图片补上）。

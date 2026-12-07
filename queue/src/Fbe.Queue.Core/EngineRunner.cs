@@ -73,6 +73,7 @@ public sealed class EngineRunner
     private readonly QueueStore _store;
     private readonly string _repoRoot;
     private string _logDir;
+    private string _manifestDir;
     private readonly string _pwsh;
     private readonly Func<IJobObject> _jobFactory;
 
@@ -111,6 +112,7 @@ public sealed class EngineRunner
         _store = store;
         _repoRoot = Path.GetFullPath(repoRoot);
         _logDir = Path.GetFullPath(logDir);
+        _manifestDir = ManifestPaths.Resolve(null, _logDir);
         Directory.CreateDirectory(_logDir);
         _pwsh = ResolvePwsh(pwshPath);
         _jobFactory = jobFactory ?? (() => new JobObject());
@@ -119,6 +121,16 @@ public sealed class EngineRunner
     public string PwshPath => _pwsh;
     public string RepoRoot => _repoRoot;
     public string LogDir => _logDir;
+
+    /// <summary>集中清单主目录（V3.29.22）：源文件旁模式三个引擎都写这里，与日志目录无关。</summary>
+    public string ManifestDirectory => _manifestDir;
+
+    /// <summary>设定清单主目录。只在启动时按快照解析一次，改日志目录不会调它。</summary>
+    public void SetManifestDirectory(string dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir)) return;
+        _manifestDir = Path.GetFullPath(dir);
+    }
 
     /// <summary>
     /// V3.29.11：改日志目录（TUI 设置页）。只影响之后派发的 job——已经在跑的 job 的
@@ -359,14 +371,12 @@ public sealed class EngineRunner
         args.Add("-LogDirectory");
         args.Add(Path.Combine(jobLogDir, "jobs", jobId));
 
-        // V3.29.14/3.29.20：源文件旁模式把清单集中到日志根下的 manifests/，素材目录只留产物。
-        // 引擎按"产物绝对路径"算清单名，所以下一次运行（换了 job 也一样）仍能找回同一份清单续跑。
-        // 三个引擎都支持这个参数（视频 V3.29.14，音频/图片 V3.29.20），命名后缀各自保留
-        // （.ffmpeg-batch.json / .audio-batch.json / .image-batch.json），互不误读。
+        // V3.29.22：清单主目录与日志目录解耦。这里给的是启动时解析、写进快照的那一个：
+        // 换日志目录（F10）只换日志，不再把清单一起搬走——搬走会让下一次续跑按无主处理。
         if (string.Equals(batch.Settings.OutputMode, "source", StringComparison.OrdinalIgnoreCase))
         {
             args.Add("-ManifestDirectory");
-            args.Add(Path.Combine(jobLogDir, "manifests"));
+            args.Add(_manifestDir);
         }
 
         return args;
@@ -525,6 +535,28 @@ public sealed class EngineRunner
         group.CancelPath = cancelPath;
 
         var args = BuildArguments(batch, group, jobId, progressPath, resultPath, cancelPath, jobLogDir);
+
+        // V3.29.22：清单主目录不可写时整批不派发，并把原因写进队列日志与 ErrorTail。
+        // 不静默降级到日志目录——那份清单下次可能就找不到了，等于悄悄丢掉续跑。
+        if (string.Equals(batch.Settings.OutputMode, "source", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                Directory.CreateDirectory(_manifestDir);
+            }
+            catch (Exception ex)
+            {
+                LogLine(logPath, $"[queue] 清单主目录不可写：{_manifestDir}（{ex.GetType().Name}: {ex.Message}）");
+                return new EngineOutcome
+                {
+                    ExitCode = -1,
+                    Status = "failed",
+                    ResultMissing = true,
+                    LogPath = logPath,
+                    ErrorTail = $"清单主目录不可写：{_manifestDir}。换一个可写的日志/清单目录后重试。"
+                };
+            }
+        }
 
         var psi = new ProcessStartInfo
         {
