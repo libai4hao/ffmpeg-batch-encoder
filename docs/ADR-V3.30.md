@@ -40,12 +40,12 @@
 - **后果：** 旧 exe 不会用旧模型读新快照再在保存时丢字段。
 
 ## ADR-006：清单位置与日志目录解耦；读取走链、写入单点
-- **状态：** Proposed（部分已实现：视频 3.29.16、图片 3.29.20 有旁车回退）
+- **状态：** Proposed（部分已实现：视频 3.29.16、图片 3.29.20、音频 3.29.21 均有旁车回退）
 - **决定：**
   1. 新增持久化 `ManifestDirectory`。升级首跑以"当前 `LogDirectory\manifests`"为种子（存量中央清单在这里），新装用 `%LOCALAPPDATA%`；解析一次后固定。
   2. 三引擎统一读取链：主目录 → 历史中央目录（`LegacyManifestDirectories`）→ 产物旁 sidecar。
   3. 只写主目录；命中旧位置只用于判定。
-  4. 音频补 `Get-ExistingManifestPath`（现状 `Compress-Audio.ps1:246-256,740-760` 没有回退，升级后已编码音频全变 `SKIPPED_UNTRACKED_EXISTING`）。
+  4. 音频补 `Get-ExistingManifestPath`（V3.29.21 已落地：`Compress-Audio.ps1` 的 `Get-ExistingAudioManifestPath`，集中目录找不到就回退旁车；此前升级后已编码音频全变 `SKIPPED_UNTRACKED_EXISTING`）。
   5. 迁移工具只复制不删除；引擎重压单个产物时清理它旁边的旧 sidecar（视频已如此，`Compress-Video.ps1:2569-2573`；图片补上）。
 - **原因：** 中央清单随日志目录（P1-2），加上音频无回退（P1-1），会让续跑在升级、改日志目录、换机器三种场景下失效。
 - **风险与约束：** 多份矛盾清单按未托管处理；任何路径不得因此触发 `-Overwrite` 或批量重压。自检 `SelfTest.cs:1367,1386` 必须同步改断言。

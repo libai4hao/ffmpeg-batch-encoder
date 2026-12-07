@@ -255,6 +255,18 @@ function Get-AudioManifestPath([string]$Dest) {
     return (Join-Path $script:ManifestRoot ($name + "-" + $hash.Substring(0, 16) + ".audio-batch.json"))
 }
 
+function Get-ExistingAudioManifestPath([string]$Dest) {
+    # V3.29.21：读清单时的落点回退（与视频/图片同形）。
+    # 集中目录里找不到，就看产物旁的旧 sidecar——V3.29.20 之前的运行、或 -ManifestDirectory
+    # 换过目录时留下的。写入口径不变，仍写 Get-AudioManifestPath 算出的规范位置；回退只影响"读"，
+    # 避免已有产物被当成无主（升级后整批音频被判 SKIPPED_UNTRACKED_EXISTING）。
+    $canonical = Get-AudioManifestPath $Dest
+    if (Test-Path -LiteralPath $canonical -PathType Leaf) { return $canonical }
+    $legacy = $Dest + ".audio-batch.json"
+    if ($legacy -ne $canonical -and (Test-Path -LiteralPath $legacy -PathType Leaf)) { return $legacy }
+    return $canonical
+}
+
 function Get-AudioOutputTarget {
     param([System.IO.FileInfo]$File, [string]$PlanName)
     # 产物命名两种模式一致（PRD §5.2）
@@ -734,6 +746,10 @@ foreach ($file in $candidates) {
         if ($plan.Status -eq 'PLANNED') {
             $target = Get-AudioOutputTarget -File $file -PlanName $plan.Plan
             $extra.OutputPath = $target.Dest
+            # V3.29.21：判定"有没有本工具的清单"要沿"集中目录 → 产物旁"找。
+            # 只认规范位置时，升级到 3.29.20（清单改成集中）或换过 -ManifestDirectory 之后，
+            # 旧产物旁边的 sidecar 会被无视，整批音频被判成无主。
+            $existingSidecar = Get-ExistingAudioManifestPath $target.Dest
             if ($WhatIf) {
                 # 计划模式：只出 PLANNED 行，不编码不产出
             }
@@ -742,15 +758,15 @@ foreach ($file in $candidates) {
                     # V3.29.20：源目录模式下的无主同名文件即使给了 -Overwrite 也不覆盖（与视频/图片统一），
                     # 只有 -ReplaceUntracked 显式放行才落到编码分支。
                     ($OutputMode -eq 'source' -and
-                     -not (Test-Path -LiteralPath $target.Sidecar) -and
+                     -not (Test-Path -LiteralPath $existingSidecar) -and
                      -not $ReplaceUntracked))) {
                 # 既有目标三态判定（对齐视频/图片引擎先例：无 sidecar 不覆盖）
                 $destBytes = (Get-Item -LiteralPath $target.Dest).Length
-                if (-not (Test-Path -LiteralPath $target.Sidecar)) {
+                if (-not (Test-Path -LiteralPath $existingSidecar)) {
                     $plan = @{ Status = 'SKIPPED_UNTRACKED_EXISTING'; Plan = ''; Reason = '目标已存在但无 sidecar，不覆盖；确认是产物后用 -ReplaceUntracked 显式替换' }
                     $needsAttention++
                 }
-                elseif (Test-SidecarMatches -SidecarPath $target.Sidecar -File $file -DestBytes $destBytes) {
+                elseif (Test-SidecarMatches -SidecarPath $existingSidecar -File $file -DestBytes $destBytes) {
                     $plan = @{ Status = 'SKIPPED_EXISTS'; Plan = ''; Reason = 'sidecar 匹配，复用既有产物' }
                 }
                 else {
@@ -831,6 +847,12 @@ foreach ($file in $candidates) {
                                 $failed++
                             } else {
                                 $destBytes = (Get-Item -LiteralPath $target.Dest).Length
+                                # V3.29.21：集中清单替换成功后，清掉产物旁的旧 sidecar（与视频引擎同口径）。
+                                # 否则集中目录被清掉时，回退会读到"上一版产物"的指纹，把新产物判成 STALE。
+                                $legacySidecar = $target.Dest + ".audio-batch.json"
+                                if ($legacySidecar -ne $target.Sidecar -and (Test-Path -LiteralPath $legacySidecar)) {
+                                    Remove-Item -LiteralPath $legacySidecar -Force
+                                }
                                 # sidecar 记编码前的基准（长度/mtime/哈希），不记发布后重算的当前值。
                                 Write-AudioSidecar -SidecarPath $target.Sidecar -File $file -Dest $target.Dest -DestBytes $destBytes -Probe $probe -ValidationLevel 'FULL_DECODE' -SourceSha256 $srcSha -SourceLength $srcStamp.Length -SourceLastWriteUtcTicks $srcStamp.LastWriteTimeUtc.Ticks
                                 $plan = @{ Status = 'COMPLETED'; Plan = $plan.Plan; Reason = '已发布' }

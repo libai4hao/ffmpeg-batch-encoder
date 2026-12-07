@@ -536,6 +536,50 @@ Test-Case 'Run L：-ManifestDirectory 集中清单，产物旁不再写 sidecar'
         -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
 }
 
+# ---- Run M：旧 sidecar 在产物旁、清单已集中 → 续跑仍判 SKIPPED_EXISTS（V3.29.21）----
+# 3.29.20 把清单改成集中存放却没有读回退：升级后第一次续跑，旧产物会被当成"无主"。
+Test-Case 'Run M：旁车旧清单仍在、集中目录为空 → 续跑复用不判无主' {
+    $inM = Join-Path $WorkDirectory 'inM'
+    New-Item -ItemType Directory -Path $inM -Force | Out-Null
+    Copy-Item -LiteralPath $sineWav -Destination (Join-Path $inM 'tone.wav') -Force
+    $destM = Join-Path $inM 'tone.archive.flac'
+    $legacyM = "$destM.audio-batch.json"
+    # 第一次按 V3.29.20 之前的形态跑：清单落在产物旁。
+    $r1 = Invoke-Engine -InputPath $inM -OutputMode 'source' -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logM1')
+    $hashM = if (Test-Path -LiteralPath $destM) { Get-FileSha256 $destM } else { '' }
+    # 第二次按 3.29.20 的形态跑：清单集中到新目录（空），产物旁的旧 sidecar 还在。
+    $manM = Join-Path $WorkDirectory 'manifestsM'
+    $r2 = Invoke-Engine -InputPath $inM -OutputMode 'source' -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logM2') -ManifestDirectory $manM
+    $row2 = Get-RowByFile (Get-ReportRows -LogRoot (Join-Path $WorkDirectory 'logM2')) 'tone.wav'
+    $hashAfter = if (Test-Path -LiteralPath $destM) { Get-FileSha256 $destM } else { '' }
+    $ok = $r1.ExitCode -eq 0 -and (Test-Path -LiteralPath $legacyM) -and $r2.ExitCode -eq 0 `
+        -and $row2 -and $row2.Status -eq 'SKIPPED_EXISTS' -and $hashAfter -eq $hashM
+    Add-Result -Area 'Run M' -Check '升级后旧旁车清单仍被读到：SKIPPED_EXISTS、产物不动' `
+        -Expected 'SKIPPED_EXISTS 字节不变' `
+        -Actual ("首发=$($r1.ExitCode) 旁车=$(Test-Path -LiteralPath $legacyM) 二次=$(if ($row2) { $row2.Status } else { 'exit=' + $r2.ExitCode }) 字节不变=$($hashAfter -eq $hashM)") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
+# ---- Run N：集中清单覆盖发布时清掉旁车旧 sidecar（V3.29.21）----
+# 不清的话，集中目录被清空后回退会读到"上一版产物"的指纹，把新产物判成 STALE。
+Test-Case 'Run N：-ManifestDirectory + -Overwrite 发布后旁车旧清单被清掉' {
+    $inN = Join-Path $WorkDirectory 'inN'
+    New-Item -ItemType Directory -Path $inN -Force | Out-Null
+    Copy-Item -LiteralPath $sineWav -Destination (Join-Path $inN 'tone.wav') -Force
+    $destN = Join-Path $inN 'tone.archive.flac'
+    $legacyN = "$destN.audio-batch.json"
+    $null = Invoke-Engine -InputPath $inN -OutputMode 'source' -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logN1')
+    $legacyBefore = Test-Path -LiteralPath $legacyN
+    $manN = Join-Path $WorkDirectory 'manifestsN'
+    $r2 = Invoke-Engine -InputPath $inN -OutputMode 'source' -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logN2') -ManifestDirectory $manN -Overwrite
+    $centralN = @(Get-ChildItem -LiteralPath $manN -Filter '*.audio-batch.json' -File -ErrorAction SilentlyContinue)
+    $ok = $legacyBefore -and $r2.ExitCode -eq 0 -and $centralN.Count -eq 1 -and -not (Test-Path -LiteralPath $legacyN)
+    Add-Result -Area 'Run N' -Check '集中发布：1 份集中清单、旁车旧清单已清' `
+        -Expected '集中=1 旁车=0' `
+        -Actual ("首发旁车=$legacyBefore 集中=$($centralN.Count) 旁车=$(Test-Path -LiteralPath $legacyN) exit=$($r2.ExitCode)") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
 # ---- 汇总 ----
 $pass = @($results | Where-Object Verdict -eq 'PASS').Count
 $fail = @($results | Where-Object Verdict -eq 'FAIL').Count

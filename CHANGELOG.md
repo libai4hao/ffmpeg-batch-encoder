@@ -1,5 +1,17 @@
 ﻿# Changelog
 
+## V3.29.21 — 音频清单读回退（2026-12-07）
+
+V3.29.20 把集中清单扩到音频时漏了读回退：升级后第一次续跑，产物旁的旧 `.audio-batch.json` 不被读，已编码音频全部变成 `SKIPPED_UNTRACKED_EXISTING`（exit 1）；视频/图片同场景是 `SKIPPED_EXISTS`。
+
+- 音频引擎新增 `Get-ExistingAudioManifestPath`：集中目录找不到就回退产物旁的旧 sidecar（与视频 `Get-ManifestFilePath`、图片 `Get-ManifestPath` 同形）。三态判定改用它，"有没有本工具清单"不再只看规范位置。
+- 集中清单发布成功后清掉旁车旧 sidecar（与视频引擎同口径）；否则集中目录被清空后，回退会读到上一版产物的指纹，把新产物判成 `SKIPPED_STALE_EXISTING`。
+- 编码参数、产物命名、清单格式与 `kitVersion` 均未变；外部输出模式行为不变（清单本来就在产物旁）。
+- `Test-Audio-Encode.ps1` 21 → 23：Run M（旧旁车 + 空集中目录 → `SKIPPED_EXISTS`、产物字节不变）、Run N（`-ManifestDirectory` + `-Overwrite` 发布后旁车旧清单已清、集中 1 份）。
+- `VERSION.txt`、README、QUICKSTART、CODE-MAP、CLI 文档、`queue/README`、PROJECT-PLAN 同步；`ARCHITECTURE-V3.30` 的 P1-1 标记为已修。
+
+**验证**：`Test-Audio-Encode.ps1` 23/23；`Test-Docs-Consistency.ps1` 40/40。本轮只改引擎脚本与文档，未重跑 `dotnet build` / `selftest`。
+
 ## V3.29.20 — 收掉四类遗留项 + TUI 版本号与拖入路径（2026-12-07）
 
 V3.29.19 交付时列了四条"仍未做"的开放项，这版把它们做完；另外处理两条用户反馈。编码参数与队列状态机不动。

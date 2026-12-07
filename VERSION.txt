@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.20
+Package version: 3.29.21
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.20): 收掉 V3.29.19 遗留的四类开放项，并补两项用户请求。① 无主同名产物规则三引擎统一：源目录模式下没有本工具清单的同名文件，`-Overwrite` 一律不覆盖，只有 `-ReplaceUntracked` 放行（音频/图片新增该开关，队列对三种媒体都派发）。② 集中清单目录从"只有视频"扩到三引擎：音频/图片新增 `-ManifestDirectory`，源目录模式统一落到 `<日志根>\manifests`，后缀各自保留（`.ffmpeg-batch.json` / `.audio-batch.json` / `.image-batch.json`），混合批次同一条规则；读清单保留"产物旁旧 sidecar"回退。③ 公共能力继续抽取：`lib\Fbe.Common.ps1` 新增 `Get-FileSha256`、`Test-FileFingerprint`、`Write-TextFileAtomically`、`Write-JsonFileAtomically`，音频/图片的指纹判定与清单写入改为调用；视频保留任务内原生加速哈希（同一契约），取消检查点按各引擎阶段语义保留。④ CI 分层：新增 `.github/workflows/pr.yml`，PR 用托管 Windows Runner 跑构建（警告即错误）、核心自检、文档契约与全脚本语法解析；自托管全量流水线仍只在 main。⑤ TUI 标题与 F1 帮助显示当前版本（`VERSION.txt` 跟可执行文件发布）。⑥ 拖入路径兜底：终端把拖入文件当逐键输入送入时，TUI 先缓冲 90ms，整段能解析成现存路径就按拖入入队，不再被字母热键吞掉。自检计数 176 / 195，音频测试 21 项，图片源目录测试 21 项。
+Consistency (V3.29.21): 补 V3.29.20 的一处漏项——音频清单只有集中写法、没有读回退。① 音频引擎新增 `Get-ExistingAudioManifestPath`：集中目录找不到就回退产物旁的旧 `.audio-batch.json`（与视频/图片同形），三态判定改用它；升级后第一次续跑不再把已编码音频判成 `SKIPPED_UNTRACKED_EXISTING`。② 集中清单发布成功后清掉旁车旧 sidecar（与视频同口径），避免集中目录被清空后回退读到上一版指纹。③ 编码参数、产物命名、清单格式与 `kitVersion` 未变；外部输出模式行为不变。自检计数 176 / 195，音频测试 23 项，图片源目录测试 21 项。

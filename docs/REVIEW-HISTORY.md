@@ -1279,4 +1279,5 @@ V3.29.16 交付后做了一轮"代码 ↔ 文档"一致性检验并列出剩余�
 
 ### 四、仍未做
 
-- 音频清单回退、清单主目录固化、`SchemaVersion` 加载校验、IPC 信封与服务端并发/ACL、发布 `-Bundle`，按 ARCHITECTURE §5 的 R1–R4 排期。
+- 清单主目录固化、`SchemaVersion` 加载校验、IPC 信封与服务端并发/ACL、发布 `-Bundle`，按 ARCHITECTURE §5 的 R1（余下三项）–R4 排期。
+- 音频读回退已在 V3.29.21 落地（`Get-ExistingAudioManifestPath` + 发布后清旁车，Run M/N 两条回归），不再列为待办。

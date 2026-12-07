@@ -33,7 +33,7 @@
 
 ## 3. 缺口（按严重度，已按 3.29.20 重排）
 
-### P1-1　音频清单没有读回退（3.29.20 引入）
+### P1-1　音频清单没有读回退（3.29.20 引入，3.29.21 已修）
 
 **证据**
 - `Compress-Audio.ps1:246-256`：`Get-AudioManifestPath` 只算集中路径（`<ManifestRoot>\<名>-<哈希16>.audio-batch.json`）。
@@ -45,7 +45,7 @@
 
 **后果**：已编码音频全部变成 `SKIPPED_UNTRACKED_EXISTING`，计入失败、退出码 1；视频/图片同场景是 `SKIPPED_EXISTS`。用户只能 `-ReplaceUntracked` 重压，等于丢了续跑。
 
-**修法**：抄图片的 `Get-ExistingManifestPath`；发布时清掉旁车旧 sidecar（对齐视频 `2569-2573`）；补一条升级回归。
+**修法（V3.29.21 已落地）**：`Get-ExistingAudioManifestPath` 沿"集中目录 → 产物旁"找；集中清单发布成功后清掉旁车旧 sidecar；`Test-Audio-Encode.ps1` 新增 Run M（升级形态 → `SKIPPED_EXISTS`）与 Run N（集中发布后旁车已清），23 项全绿。
 
 ### P1-2　中央清单仍绑定日志目录
 
@@ -202,7 +202,7 @@
 
 | 阶段 | 内容 | 版本 | 出口条件 |
 |---|---|---|---|
-| **R1 正确性** | ① 音频清单回退（P1-1）② 清单主目录固化 + 读取链（P1-2）③ `SchemaVersion` 加载校验 ④ 反射克隆自检 | 3.29.x 补丁 | §6-A；不改编码参数与产物命名 |
+| **R1 正确性** | ① 音频清单回退（P1-1，3.29.21 已完成）② 清单主目录固化 + 读取链（P1-2）③ `SchemaVersion` 加载校验 ④ 反射克隆自检 | 3.29.x 补丁 | §6-A；不改编码参数与产物命名 |
 | **R2 入口** | IPC v1 信封 + 服务端并发/ACL/超时；`--list/--stdin`；`fbe-queue-add.cmd`；Intake 拆分 | 3.30.0 | §6-B |
 | **R3 契约** | `schemaVersion`/`engine` + 读取层 + 版本偏差检查 | 3.30.x | §6-C |
 | **R4 发布** | `-Bundle` | 3.30.x | 干净机器解压后 `selftest --engines` 通过 |
