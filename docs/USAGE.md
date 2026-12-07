@@ -201,7 +201,7 @@ Get-Content "$env:LOCALAPPDATA\FFmpegBatchEncoder\logs\video\*\events-*.jsonl" |
 | `ABORTED` | 被 Ctrl+C 中断，本次不算失败；`.partial` 已清理 | 重跑即可 |
 | `PLANNED` | 干跑/`-WhatIf` 的预览，没动文件 | 不用 |
 | `SKIPPED_EXISTS` | 清单、源指纹、策略、产物全都对得上，复用 | 不用 |
-| `SKIPPED_UNTRACKED_EXISTING` | 目标文件存在但没有清单 | 要（除非确定是自己手动放的） |
+| `SKIPPED_UNTRACKED_EXISTING` | 目标文件存在但没有清单 | 要（除非确定是自己手动放的）。源文件旁模式下 `-Overwrite` 也不覆盖，只能删掉这一个产物后重跑 |
 | `SKIPPED_STALE_EXISTING` | 源变了，或 profile/质量/格式/工具版本变了 | 要（`-Overwrite` 重压） |
 | `SKIPPED_INVALID_EXISTING` | 既有产物结构或解码校验不过 | 要 |
 | `SKIPPED_LOCKED` | 另一个实例正占着同一个输出根 | 等它跑完 |

@@ -75,7 +75,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 | HDR 元数据 | `function ConvertTo-X265DisplayCoordinate` | `ConvertTo-X265DisplayCoordinate`（ffprobe 分数 → x265 整数，色度 1/50000、亮度 1/10000）、`Get-HdrSideDataSummary`（纯函数，拼 master-display / max-cll）、`Get-HdrSideData`（解码首帧取 SEI，失败返回 `$null`） |
 | 隔行判定 | `function Get-InterlaceVerdict` | `Get-InterlaceVerdict`（阈值判定与场序推断）、`Get-InterlaceProbeOffsets`（10%/50%/90% 窗口）、`Get-InterlaceReading`（跑 `idet` 解析计数，取帧数最多的一条 summary） |
 | 分辨率几何 | `function Get-ResolutionClass` | `Get-ResolutionClass`、`Get-DisplayGeometry`（旋转/SAR/显示尺寸） |
-| 路径与文件枚举 | `function Convert-Fraction` | `Convert-Fraction`、`Is-UnderPath`、`Get-VideoNameInfo`、`Get-VideoFiles`（仅 source 模式排除 `.hevc.mp4`、sidecar 与 partial/sample 临时文件；两种模式都统计"已排除 N 个本工具产物"）、相对路径、`Get-OutputTarget`（external/source 输出路径唯一真源）、`Assert-NoOutputCollision`（批次级冲突预检）、大小 |
+| 路径与文件枚举 | `function Convert-Fraction` | `Convert-Fraction`、`Is-UnderPath`、`Get-VideoNameInfo`、`Get-VideoFiles`（仅 source 模式排除 `.hevc.mp4`、sidecar 与 partial/sample 临时文件；两种模式都统计"已排除 N 个本工具产物"）、相对路径、`Get-OutputTarget`（external/source 输出路径唯一真源）、`Assert-NoOutputCollision`（批次级冲突预检：只查"一对源映到同一目标"与"目标就是本批源"）、大小 |
 | 回退分类 | `function Get-EncoderFallbackVerdict` | 纯函数：AMF 失败是否值得重试 x265。IO（磁盘满/权限/写失败）与源文件（损坏/缺失/截断）返回 `Allowed=$false`，编码器错误与空 stderr 返回 `Allowed=$true`；`Class`/`Why` 进日志 |
 | **`Invoke-One`** | `function Invoke-One` | 单文件全流程，见 §3 |
 | 批次主流程 | `$ffmpegVersion = (& $script:FFmpeg -version` | 输出根校验 → `ffmpeg -version` → `batch-start` → 扫描（此时还不持休眠请求）→ **碰撞预检**（`Assert-NoOutputCollision` 调用）→ `try { 取防休眠锁（`Enter-KeepAwake`）→ for 循环（每个文件前 `Wait-ThermalHeadroom`，不通过则 break 并置 `thermalHalted`）→ 分等级汇总 → 写 summary } finally { `Exit-KeepAwake`（唯一恢复点，幂等）→ 未写 summary 时按 `aborted: true` 补写 }` → 退出码（`thermalHalted` 也算 1）→ 返回 `kind="batch-summary"` 结果对象（含 `thermalHalted`/`thermalPauseCount`） |
@@ -86,7 +86,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 |---|---|---|---|
 | 1 | `$sourceLastWriteUtcTicks = [long]$File.LastWriteTimeUtc.Ticks` | `Get-OutputTarget` 一次算齐 `dest` / `temp` / `manifestPath`（与碰撞预检同一个函数，不再有第二份命名规则），源指纹（大小 + mtime ticks + SHA-256；`-ResumeFingerprint` 默认 `hash`） | 源在扫描后消失 → `FAILED` |
 | 2 | `$mutexName = "Global\FFmpegBatch_" + $destHash` | 取输出目录命名 mutex（创建失败退 `Local\`），读已有清单与结构 | 撞锁 → `SKIPPED_LOCKED` |
-| 3 | `if ((Test-Path -LiteralPath $dest) -and -not $Overwrite) {` | 既有输出四态判定（`hash` 口径下清单缺 `sourceSha256` 判 `MANIFEST_HAS_NO_SOURCE_SHA256`、同长同 mtime 但内容变了判 `SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME`）；续跑几何优先读清单的 `sourceDisplayWidth/Height`，旧清单缺字段则 `Get-Probe` 重新算显示尺寸（`$resumeProbe`），`-VerifyExistingDecode` 可复核全解码 | `SKIPPED_EXISTS` / `SKIPPED_STALE_EXISTING` / `SKIPPED_INVALID_EXISTING` / `SKIPPED_UNTRACKED_EXISTING` |
+| 3 | `# V3.29.16：没有清单的同名产物不再让整批终止` | 既有输出判定。源文件旁模式下 `-Overwrite` 遇到无清单的同名产物直接跳过、不覆盖（可能是真正的 `X.hevc.mp4` 源，事件 `file-skip-untracked-overwrite`）；其余情况进四态判定（`hash` 口径下清单缺 `sourceSha256` 判 `MANIFEST_HAS_NO_SOURCE_SHA256`、同长同 mtime 但内容变了判 `SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME`）；续跑几何优先读清单的 `sourceDisplayWidth/Height`，旧清单缺字段则 `Get-Probe` 重新算显示尺寸（`$resumeProbe`），`-VerifyExistingDecode` 可复核全解码 | `SKIPPED_EXISTS` / `SKIPPED_STALE_EXISTING` / `SKIPPED_INVALID_EXISTING` / `SKIPPED_UNTRACKED_EXISTING` |
 | 4 | `$probe = Get-Probe $File.FullName` | `Get-Probe`（受 `-ProbeTimeoutSeconds` 约束），取主视频流与格式时长 | 探测超时/读不了 → `FAILED`（事件 `probe-timeout`）；ffprobe 报不是媒体 → `SKIPPED_NOT_MEDIA` |
 | 5 | `$textSubtitleCodecs = @(` | 流分类：音频、文本字幕、位图字幕、附件、data；逐类记录丢弃原因 | 仅记录，不中断 |
 | 6 | `$looksHDR = $hdrFormat -ne ""` | HDR / DV / BT.2020 门禁：HDR10（PQ+BT.2020+10bit 4:2:0）放行并取 SEI 做直通，DV/HLG/仅侧数据一律跳过 | `SKIPPED_HDR`（带 `hdrSkipReason`）/ `SKIPPED_AMBIGUOUS_BT2020` |
@@ -129,7 +129,7 @@ V3.29.12 追加 2 个**全部可选**的低收益重试字段：`effectiveCrf`�
 
 每行 `{ timestamp, runId, level, event, message, profile, encoder, crf, preset, …data }`（`data` 的键直接平铺到对象顶层）。排查时先按 `event` 过滤：`batch-start` → `batch-scan` → **`output-path-collision`**（批次被拒）→ `source-probe` → `file-start` → `file-skip*` / `validation-start` → `decode-verify-*` → `file-success` / `file-failed` → `file-finish` → `batch-finish`。
 
-V3.10 新增/常用事件：`probe-timeout`（ffprobe 超时，本文件 `FAILED`）、`output-path-collision`（一对源文件映射到同一输出）、`resume-geometry-probe-failed`（旧清单缺几何字段且重新探测失败，回落编码尺寸并告警）、`ambiguous-extensions-excluded`（开了 `-ExcludeAmbiguousExtensions`，扫描阶段跳过了 ts/mts/mpe，payload 带 `count` 与前 10 个 `sample`）、`file-success`/`file-skip` 的 `validationLevel` 字段。Benchmark 侧有 `benchmark-stalled`（定义在 `Benchmark-Profile.ps1`）。V3.25.15 起新增 `log-dir-fallback`：日志目录建不出来时退到 `%TEMP%\ffmpeg-batch-encoder-<engine>-logs-<runId>`，payload 带 requested/fallback/error。
+V3.10 新增/常用事件：`probe-timeout`（ffprobe 超时，本文件 `FAILED`）、`output-path-collision`（一对源文件映射到同一输出）、`file-skip-untracked-overwrite`（V3.29.16：源文件旁模式下无清单的同名产物，`-Overwrite` 也不覆盖）、`resume-geometry-probe-failed`（旧清单缺几何字段且重新探测失败，回落编码尺寸并告警）、`ambiguous-extensions-excluded`（开了 `-ExcludeAmbiguousExtensions`，扫描阶段跳过了 ts/mts/mpe，payload 带 `count` 与前 10 个 `sample`）、`file-success`/`file-skip` 的 `validationLevel` 字段。Benchmark 侧有 `benchmark-stalled`（定义在 `Benchmark-Profile.ps1`）。V3.25.15 起新增 `log-dir-fallback`：日志目录建不出来时退到 `%TEMP%\ffmpeg-batch-encoder-<engine>-logs-<runId>`，payload 带 requested/fallback/error。
 
 V3.15 新增：`keep-awake-on` / `keep-awake-off`（防休眠请求与恢复）、`keep-awake-failed`（系统拒绝，批次仍会跑但可能被空闲睡眠挂起）、`file-skip-not-media`（ffprobe 判定不是媒体，`SKIPPED_NOT_MEDIA`）、`file-aborted`（Ctrl+C 中断本文件）、`batch-aborted`（批次被中断，补写的 summary 带 `aborted: true`）、`swallowed-exception`（原先裸 `catch {}` 吞掉的清理异常，DEBUG 级，payload 带 `context` / `error`）、`plan-decision`（`-Plan` 干跑的单文件决策：输出尺寸、类别、缩放表达式、音轨/字幕数）。
 
@@ -152,7 +152,7 @@ V3.24.0 封面事件：`thumbnail-created`（成功出图，payload 带 `thumbna
 | `SKIPPED_INVALID_EXISTING` | `EXISTING_OUTPUT_DECODE_VERIFY_TIMEOUT` | 步 3 | V3.9：复核解码超时 |
 | `SKIPPED_INVALID_EXISTING` | `EXISTING_OUTPUT_IS_NOT_VALID_HEVC` | 步 2 | 目标文件不是合法 HEVC |
 | `SKIPPED_INVALID_EXISTING` | `EXISTING_OUTPUT_UNREADABLE_OR_MANIFEST_INVALID: …` | 步 2 | 读不了或清单坏 |
-| `SKIPPED_UNTRACKED_EXISTING` | `EXISTING_OUTPUT_HAS_NO_PROVENANCE_SIDECAR` | 步 3 | 有文件无清单，不认领 |
+| `SKIPPED_UNTRACKED_EXISTING` | `EXISTING_OUTPUT_HAS_NO_PROVENANCE_SIDECAR` | 步 3 | 有文件无清单，不认领；源文件旁模式下 `-Overwrite` 也不覆盖 |
 | `SKIPPED_LOCKED` | `OUTPUT_IS_BEING_PROCESSED_BY_ANOTHER_INSTANCE` | 步 2 | 另一个实例在写同目录 |
 | `SKIPPED_HDR` | `HDR_OR_DOLBY_VISION: …` | 步 6 | HDR/DV 隔离 |
 | `SKIPPED_AMBIGUOUS_BT2020` | `BT2020_PRIMARIES_WITH_UNKNOWN_OR_UNSUPPORTED_TRANSFER` | 步 6 | BT.2020 标签不全 |

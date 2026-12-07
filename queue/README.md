@@ -85,7 +85,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 图片与音频引擎的 `-WhatIf` 仍是 `Write-Host` 文本、没有机器可读结果，预检只覆盖视频。
 
 **冲突与顺序（V3.28.3）**：`BatchSettings.ConflictPolicy` 默认 `skip`——不给 `-Overwrite`，已有产物走引擎自己的三态保护
-（`SKIPPED_EXISTS` 复用 / `SKIPPED_STALE_EXISTING` / `SKIPPED_UNTRACKED_EXISTING`），一个字节都不动；显式 `overwrite` 才传 `-Overwrite`。
+（`SKIPPED_EXISTS` 复用 / `SKIPPED_STALE_EXISTING` / `SKIPPED_UNTRACKED_EXISTING`），一个字节都不动；显式 `overwrite` 才传 `-Overwrite`。例外是源文件旁模式下的 `SKIPPED_UNTRACKED_EXISTING`：那个同名文件可能是真正的 `X.hevc.mp4` 源，给了 `-Overwrite` 也跳过（V3.29.16），要重压只能先删掉那一个产物。
 没有"加序号"：续跑靠清单认同一个产物，加序号会让每次重跑都生成新文件。
 `BatchSettings.OrderPolicy` 默认 `video-first`：只改"谁先当队首"，视频最慢所以排前面，组内规则（同类型同卷、不要求连续）不变；
 `as-added` 保持首次出现顺序。两项都在建批时冻结，`--overwrite` / `--order` 只写默认设置。

@@ -1,4 +1,4 @@
-﻿# 排障手册：一个文件"为什么没出产物"
+# 排障手册：一个文件"为什么没出产物"
 
 这份文档只讲一件事：**拿到"某个文件没产出/被跳过/失败了"的报告，按固定顺序把原因定位到具体一行日志**。
 日志在哪、每个状态码是什么意思、预检与门槛的关系、以及 2026-12-06 那次 4K60 源被判跳过的完整复盘，都在这里。
@@ -66,7 +66,7 @@ Select-String -Path '<队列日志根>\jobs\<jobId>\events-*.jsonl' -Pattern 'fi
 
 ## 5. 判定树：进了批次，但终态不对
 
-- **`SKIPPED_EXISTS` / `SKIPPED_UNTRACKED_EXISTING` / `SKIPPED_STALE_EXISTING`**：输出位置已有产物（有/无/不匹配 sidecar）。不是故障，是续跑保护；要重压加 `-Overwrite`（队列 `--overwrite`）。
+- **`SKIPPED_EXISTS` / `SKIPPED_UNTRACKED_EXISTING` / `SKIPPED_STALE_EXISTING`**：输出位置已有产物（有/无/不匹配 sidecar）。不是故障，是续跑保护；`SKIPPED_STALE_EXISTING` / `SKIPPED_INVALID_EXISTING` 要重压加 `-Overwrite`（队列 `--overwrite`），`SKIPPED_UNTRACKED_EXISTING` 在源文件旁模式下加 `-Overwrite` 也不覆盖（可能是同名源文件），只能先删掉那一个产物。
 - **`SKIPPED_NOT_SMALLER`**：压完不划算，主动不发布。原因列形如 `GAIN_BELOW_THRESHOLD: source=… output=… gain=…% threshold=…% retries=N`。
   `gain` 为负就是"压完反而更大"；`retries=N` 表示已经自动更激进重试过 N 次仍不达标（V3.29.11）。
 - **`SKIPPED_ESTIMATED_LOW_GAIN`**：只在你显式加了 `-SkipIfEstimatedGainBelowThreshold` 时才会出现——按采样预估就放弃，连编码都没开始。

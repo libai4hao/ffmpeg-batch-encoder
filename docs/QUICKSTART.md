@@ -34,7 +34,7 @@ fbe-queue audio "D:\Music\In"    --out "D:\Music\Out"      # 音频·归档
 & 'D:\Tools\fbe\fbe-queue.exe'
 ```
 
-只想从源码直接跑（开发时）：`dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release`，然后 `.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe`。发布脚本会写 `fbe-repo.txt` 指回仓库，并在安装目录里的 exe 上跑一遍 164 项自检；细节见根 `README.md` 的「构建与发布」。
+只想从源码直接跑（开发时）：`dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release`，然后 `.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe`。发布脚本会写 `fbe-repo.txt` 指回仓库，并在安装目录里的 exe 上跑一遍 167 项自检；细节见根 `README.md` 的「构建与发布」。
 
 启动后按三步走：**F6 选模式**（列表，↑↓ + Enter）→ **F10 设置页**（第一项就是输出位置：源文件旁 / 指定目录）→ 直接落在**添加状态**，粘贴路径回车入队 → **F5 预检**（卡上 Enter 开跑）。第一次启动时如果还没选过模式，会直接把模式列表摆出来；**输出位置按类型各记一份**（V3.28.6）：换回用过的类型直接沿用上次的根，只有该类型第一次用、或混合输入各类型记的根不一致时才问一次。
 
