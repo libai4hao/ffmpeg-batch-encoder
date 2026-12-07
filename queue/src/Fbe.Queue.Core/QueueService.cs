@@ -306,6 +306,21 @@ public sealed class QueueService : IDisposable
         NotifyChanged();
     }
 
+    /// <summary>
+    /// 只替换默认设置，**不**同步当前批次（V3.29.16）：无人值守的 -y 覆盖是"这一次"的，
+    /// 收尾时把进门前那份默认设置原样还回去。走 <see cref="UpdateDefaults"/> 会把还回去的值
+    /// 再刷给已经跑完的批次，把"这一批实际按什么设置跑的"留档也一起改掉。
+    /// </summary>
+    public void RestoreDefaults(BatchSettings settings)
+    {
+        lock (_gate)
+        {
+            _snapshot.Defaults = settings.Clone();
+            _store.Save(_snapshot);
+        }
+        NotifyChanged();
+    }
+
     public void StartWorker()
     {
         // 线程已经退出（异常收尾或取消）时必须能重新拉起，否则队列看起来"有线程"，实际没人接信号。

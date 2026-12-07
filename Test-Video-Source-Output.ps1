@@ -57,23 +57,64 @@ try {
     catch { $reject = $_.Exception.Message -match "OutputMode source 与 -OutputPath 不能同时指定" }
     if (-not $reject) { throw "源目录模式未拒绝冲突的 OutputPath" }
 
-    # An untracked existing sibling could be a genuine source named *.hevc.mp4. Even with
-    # -Overwrite, source mode must refuse rather than clobber that ambiguous file.
+    # An untracked existing sibling could be a genuine source named *.hevc.mp4, so source mode never
+    # overwrites it — not even with -Overwrite. But it must be a per-file skip, not a batch veto
+    # (V3.29.16): the rest of the batch still has to run.
     $collisionDir = Join-Path $WorkDirectory "source-collision"
     New-Item -ItemType Directory -Force -Path $collisionDir | Out-Null
-    $collisionSource = Join-Path $collisionDir "movie.mp4"
-    $collisionTarget = Join-Path $collisionDir "movie.hevc.mp4"
-    Copy-Item -LiteralPath $source -Destination $collisionSource
+    Copy-Item -LiteralPath $source -Destination (Join-Path $collisionDir "aaa.mp4")
+    Copy-Item -LiteralPath $source -Destination (Join-Path $collisionDir "bbb.mp4")
+    $collisionTarget = Join-Path $collisionDir "bbb.hevc.mp4"
     Copy-Item -LiteralPath $source -Destination $collisionTarget
     $collisionHash = (Get-FileHash -LiteralPath $collisionTarget -Algorithm SHA256).Hash
-    $collisionRejected = $false
-    try { & $compress -InputPath $collisionDir -LogDirectory (Join-Path $collisionDir '_logs') -OutputMode source -Encoder x265 -CRF 34 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 0 -Overwrite -NoProgress | Out-Null }
-    catch { $collisionRejected = $_.Exception.Message -match "同目录目标已存在但没有本工具清单" }
-    if (-not $collisionRejected) { throw "源目录模式未拒绝没有 provenance sidecar 的既有目标文件" }
+    $collisionSummary = & $compress -InputPath $collisionDir -LogDirectory (Join-Path $collisionDir '_logs') -OutputMode source -Encoder x265 -CRF 34 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 0 -Overwrite -NoProgress |
+        Where-Object { $null -ne $_ -and $_.PSObject.Properties["kind"] -and $_.kind -eq "batch-summary" } | Select-Object -Last 1
+    if (-not $collisionSummary) { throw "无清单同名目标的批次没有返回 batch-summary（整批被拒了）" }
+    $collisionRows = @(Import-Csv -LiteralPath $collisionSummary.report)
+    $skippedRow = @($collisionRows | Where-Object { $_.Source -like "*bbb.mp4" })
+    $encodedRow = @($collisionRows | Where-Object { $_.Source -like "*aaa.mp4" })
+    if ($skippedRow.Count -ne 1 -or $skippedRow[0].Status -ne "SKIPPED_UNTRACKED_EXISTING") {
+        throw "无清单的同名目标没有逐文件跳过：$($skippedRow[0].Status)"
+    }
+    if ($encodedRow.Count -ne 1 -or $encodedRow[0].Status -ne "SUCCESS") {
+        throw "同批的其它文件被无清单目标拖住没编：$($encodedRow[0].Status)"
+    }
+    if ([int]$collisionSummary.exitCode -ne 1) { throw "无清单的同名目标应计入需处理（exitCode=1），实际 $($collisionSummary.exitCode)" }
     if ((Get-FileHash -LiteralPath $collisionTarget -Algorithm SHA256).Hash -ne $collisionHash) { throw "源目录模式覆盖了没有清单的既有文件" }
 
+    # V3.29.16: a centralized manifest must be found by the next run (nothing is written beside the
+    # product), and a lost / rotated manifest directory must degrade to a per-file skip instead of
+    # "the whole batch is refused" — that was the failure mode when manifests moved under the log root.
+    $centralDir = Join-Path $WorkDirectory "source-central"
+    New-Item -ItemType Directory -Force -Path $centralDir | Out-Null
+    Copy-Item -LiteralPath $source -Destination (Join-Path $centralDir "ccc.mp4")
+    $centralProduct = Join-Path $centralDir "ccc.hevc.mp4"
+    $manifestA = Join-Path $WorkDirectory "manifests-a"
+    $manifestB = Join-Path $WorkDirectory "manifests-b"
+    $centralCommon = @{
+        InputPath = $centralDir; OutputMode = "source"; Encoder = "x265"; CRF = 34; Preset = "ultrafast"
+        MinGainPercent = 0; EstimateSampleSeconds = 0; NoProgress = $true; LogDirectory = (Join-Path $centralDir '_logs')
+    }
+    function Get-BatchSummary($run) { $run | Where-Object { $null -ne $_ -and $_.PSObject.Properties["kind"] -and $_.kind -eq "batch-summary" } | Select-Object -Last 1 }
+    $central1 = Get-BatchSummary (& $compress @centralCommon -ManifestDirectory $manifestA)
+    if (-not (Test-Path -LiteralPath $centralProduct -PathType Leaf)) { throw "集中清单模式没有产出：$centralProduct" }
+    if (Test-Path -LiteralPath ($centralProduct + ".ffmpeg-batch.json")) { throw "集中清单模式仍在产物旁写了 sidecar" }
+    $centralManifests = @(Get-ChildItem -LiteralPath $manifestA -Filter "*.ffmpeg-batch.json" -File -ErrorAction SilentlyContinue)
+    if ($centralManifests.Count -ne 1) { throw "集中清单目录应有 1 份清单，实际 $($centralManifests.Count)" }
+    $centralHash = (Get-FileHash -LiteralPath $centralProduct -Algorithm SHA256).Hash
+
+    $central2 = Get-BatchSummary (& $compress @centralCommon -ManifestDirectory $manifestA)
+    $centralRow2 = @(Import-Csv -LiteralPath $central2.report)[0]
+    if ($centralRow2.Status -ne "SKIPPED_EXISTS") { throw "集中清单没能按产物路径找回，续跑判 $($centralRow2.Status)" }
+
+    $central3 = Get-BatchSummary (& $compress @centralCommon -ManifestDirectory $manifestB)
+    $centralRow3 = @(Import-Csv -LiteralPath $central3.report)[0]
+    if ($centralRow3.Status -ne "SKIPPED_UNTRACKED_EXISTING") { throw "换了清单目录后应逐文件跳过，实际 $($centralRow3.Status)" }
+    if ([int]$central3.exitCode -ne 1) { throw "无清单的既有产物应计入需处理（exitCode=1），实际 $($central3.exitCode)" }
+    if ((Get-FileHash -LiteralPath $centralProduct -Algorithm SHA256).Hash -ne $centralHash) { throw "换了清单目录后产物被重写" }
+
     $testOk = $true
-    Write-Host "源目录输出与处理前估时回归通过：输出不覆盖源文件、sidecar 存在、ETA 写入 CSV/JSONL、重复扫描不把产物作为输入。" -ForegroundColor Green
+    Write-Host "源目录输出与处理前估时回归通过：输出不覆盖源文件、sidecar 存在、ETA 写入 CSV/JSONL、重复扫描不把产物作为输入；集中清单可续跑、清单目录丢失时逐文件跳过。"
     Write-Host "输出：$output"
     Write-Host "报告：$($summary.report)"
 }

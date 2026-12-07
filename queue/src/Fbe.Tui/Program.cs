@@ -101,8 +101,11 @@ public static class Program
                         parsed.Output, parsed.OutputMode, parsed.Flags.Contains("--json"));
 
                 case "selftest":
+                    // V3.29.16：CI 上 SKIP 等于没测。--strict-skip（或环境变量）把"判不了"当成失败。
                     return SelfTest.Run(stateDir, repoRoot, logDir, parsed.Flags.Contains("--engines"),
-                        parsed.Flags.Contains("--keep"), parsed.WorkDir);
+                        parsed.Flags.Contains("--keep"), parsed.WorkDir,
+                        parsed.Flags.Contains("--strict-skip")
+                        || string.Equals(Environment.GetEnvironmentVariable("FBE_SELFTEST_REQUIRE_NO_SKIP"), "1", StringComparison.Ordinal));
 
                 case "tui":
                 {
@@ -275,16 +278,26 @@ public static class Program
         }
 
         var first = parsed.Positional[0];
+        // V3.29.16：首词同时是模式名、后面还跟着别的参数时，模式优先。素材目录里叫 anime / movie /
+        // photo / audio 的文件夹很常见，以前 File.Exists/Directory.Exists 抢在前面，`fbe-queue anime D:\x -y`
+        // 会把模式丢掉、还把这个文件夹本身入队（计划任务里就是跑错东西）。
+        // 只有一个词时仍是"已存在就是路径"（`fbe-queue video` 指那个文件夹），-y 的模式写法也要靠这里。
+        var modePreset = Modes.Find(first);
+        // 只有一个词时仍然是"已存在的路径优先"：`fbe-queue video` 指的就是当前目录里那个文件夹。
+        if (modePreset is not null && parsed.Positional.Count <= 1 && (File.Exists(first) || Directory.Exists(first)))
+        {
+            modePreset = null;
+        }
         // 第一个词是"已经存在的文件/目录" → 路径优先（FR-11）：入队、弹预检卡，由 TUI 接手。
         // 这一支以前会落到"未知命令"，用户拖进一个文件夹只能得到一句用法错误。
-        if (File.Exists(first) || Directory.Exists(first))
+        if (modePreset is null && (File.Exists(first) || Directory.Exists(first)))
         {
             parsed.Command = "tui";
             parsed.InitialPaths.AddRange(parsed.Positional);
             return parsed;
         }
 
-        if (Modes.Find(first) is { } preset)
+        if (modePreset is { } preset)
         {
             // 压制视频 → 模式 → 输出方式：第一个词就是模式
             parsed.Mode ??= preset.Id;
@@ -708,39 +721,47 @@ public static class Program
     /// 把命令行覆盖项写进默认设置（模式 / 输出方式 / 输出根 / 分块大小）。只在建批时被克隆走，
     /// 所以对已在跑的批次没有影响——这一点在 usage 和文档里都写明。
     /// --out 与 --here 互斥（Parse 已拦），这里按"给了根就是 external、给了 source 就是源旁"落。
+    /// 交互式入口（TUI / add）走这里：命令行定下的设置要留给这个会话后续建批用。
     /// </summary>
     public static void ApplyOverrides(QueueService service, string? mode, string? output, int? chunkSize,
         string? outputMode = null, bool overwrite = false, string? order = null, string? audioFallback = null)
     {
         if (mode is null && output is null && chunkSize is null && string.IsNullOrWhiteSpace(outputMode) && !overwrite && order is null && string.IsNullOrWhiteSpace(audioFallback)) return;
+        service.UpdateDefaults(d => ApplyOverridesTo(d, mode, output, chunkSize, outputMode, overwrite, order, audioFallback));
+    }
+
+    /// <summary>
+    /// 覆盖项落到某一份设置上。交互入口把它包进 <see cref="QueueService.UpdateDefaults"/>，
+    /// 无人值守则在收尾时用快照把默认设置原样还回去（V3.29.16）。
+    /// </summary>
+    public static void ApplyOverridesTo(BatchSettings d, string? mode, string? output, int? chunkSize,
+        string? outputMode = null, bool overwrite = false, string? order = null, string? audioFallback = null)
+    {
         var modeChangesTarget = mode is not null && Modes.Find(mode) is not null
                                 && string.IsNullOrWhiteSpace(output)
                                 && !string.Equals(outputMode, "source", StringComparison.OrdinalIgnoreCase);
-        service.UpdateDefaults(d =>
+        if (chunkSize is > 0) d.ChunkSize = chunkSize.Value;
+        // P-001：只写默认设置（建批时冻结），与 --overwrite / --order 同一口径。
+        if (!string.IsNullOrWhiteSpace(audioFallback)) d.AudioFallback = audioFallback.ToLowerInvariant();
+        // --overwrite 只写"默认设置"，对已入队批次无效：冲突策略在建批时冻结，
+        // 与模式/输出方式同一口径。
+        if (overwrite) d.ConflictPolicy = "overwrite";
+        if (!string.IsNullOrWhiteSpace(order)) d.OrderPolicy = order;
+        // 命令行换模式与 TUI 的 F6 同一口径：走 ApplyForModeSwitch，也就是"套预设 + 回填该类型记过的输出位置"
+        // （V3.28.6 起同类型沿用记忆；没记过才回到未选）。以前这里的注释还写着"换模式一律清空输出根"，
+        // 那是 V3.25.16 的行为，早已不是现在的语义。
+        if (modeChangesTarget) Modes.Find(mode!)!.ApplyForModeSwitch(d);
+        else if (mode is not null && Modes.Find(mode) is { } preset) preset.Apply(d);
+        // --out / --here 必须走 UseExternal / UseSource：直接赋 OutputMode/OutputRoot 会绕开
+        // "按类型记忆"（V3.28.6），于是命令行定下的根在 TUI 里换个类型再换回来就丢了。
+        if (!string.IsNullOrWhiteSpace(output))
         {
-            if (chunkSize is > 0) d.ChunkSize = chunkSize.Value;
-            // P-001：只写默认设置（建批时冻结），与 --overwrite / --order 同一口径。
-            if (!string.IsNullOrWhiteSpace(audioFallback)) d.AudioFallback = audioFallback.ToLowerInvariant();
-            // --overwrite 只写"默认设置"，对已入队批次无效：冲突策略在建批时冻结，
-            // 与模式/输出方式同一口径。
-            if (overwrite) d.ConflictPolicy = "overwrite";
-            if (!string.IsNullOrWhiteSpace(order)) d.OrderPolicy = order;
-            // 命令行换模式与 TUI 的 F6 同一口径：走 ApplyForModeSwitch，也就是"套预设 + 回填该类型记过的输出位置"
-            // （V3.28.6 起同类型沿用记忆；没记过才回到未选）。以前这里的注释还写着"换模式一律清空输出根"，
-            // 那是 V3.25.16 的行为，早已不是现在的语义。
-            if (modeChangesTarget) Modes.Find(mode!)!.ApplyForModeSwitch(d);
-            else if (mode is not null && Modes.Find(mode) is { } preset) preset.Apply(d);
-            // --out / --here 必须走 UseExternal / UseSource：直接赋 OutputMode/OutputRoot 会绕开
-            // "按类型记忆"（V3.28.6），于是命令行定下的根在 TUI 里换个类型再换回来就丢了。
-            if (!string.IsNullOrWhiteSpace(output))
-            {
-                OutputSettings.UseExternal(d, Path.GetFullPath(output));
-            }
-            if (string.Equals(outputMode, "source", StringComparison.OrdinalIgnoreCase))
-            {
-                OutputSettings.UseSource(d);
-            }
-        });
+            OutputSettings.UseExternal(d, Path.GetFullPath(output));
+        }
+        if (string.Equals(outputMode, "source", StringComparison.OrdinalIgnoreCase))
+        {
+            OutputSettings.UseSource(d);
+        }
     }
 
     /// <summary>输出方式的一句话（TUI 状态栏、CLI 回显、status 共用）。</summary>
@@ -811,11 +832,16 @@ public static class Program
         Console.CancelKeyPress += onCancel;
 
         QueueService? service = null;
+        // V3.29.16：-y 的覆盖是"这一次"的。以前它直接写默认设置，计划任务里跑过一次 --overwrite，
+        // 之后不带该参数的运行和交互式 TUI 都会继续覆盖已验收的产物——没有任何地方会把它清零。
+        // 这里先留一份快照，收尾（含取消、异常、预检阻断）时原样还回去。
+        BatchSettings? defaultsBeforeOverrides = null;
         try
         {
             var store = new QueueStore(stateDir);
             service = new QueueService(store, repoRoot, logDir);
             service.StartWorker();
+            defaultsBeforeOverrides = service.ViewSnapshot().Defaults.Clone();
             ApplyOverrides(service, parsed.Mode, parsed.Output, parsed.ChunkSize, parsed.OutputMode,
                 parsed.Flags.Contains("--overwrite"), parsed.Order, parsed.AudioFallback);
 
@@ -950,6 +976,12 @@ public static class Program
             Console.CancelKeyPress -= onCancel;
             if (service is not null)
             {
+                if (defaultsBeforeOverrides is not null)
+                {
+                    // 还默认设置（只动 defaults，不回写这一批：批次设置在建批时就已经冻结并留档）。
+                    try { service.RestoreDefaults(defaultsBeforeOverrides); }
+                    catch (Exception ex) { Console.Error.WriteLine($"注意：默认设置没能还原（{ex.Message}），下次运行会沿用它。"); }
+                }
                 try
                 {
                     if (!service.Shutdown(QueueService.ShutdownTimeout))

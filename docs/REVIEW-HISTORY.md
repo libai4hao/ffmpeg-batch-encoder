@@ -1070,3 +1070,49 @@ Phase 2 实机矩阵（12 个场景）见 `docs/CODE-MAP.md` §10.7；契约测�
 - 集中清单不在 `Repair-ResumeManifest.ps1` 的扫描范围（文档已写明，工具未扩展）。
 - TUI 拖入/粘贴仍无自动化用例，只有 `SelectDropPaths` 的纯逻辑断言；老 conhost 无 bracketed paste 的退化路径未真机验证。
 - "覆盖源文件模式"仍按 `OutputMode=source` 理解（产物写源文件旁），与"冲突策略=overwrite / 替换源文件"不是一回事，口径待确认。
+
+## V3.29.16 复核（V3.29.15 静态审阅的 5 条）
+
+**来源**：外部静态审阅只读了 V3.29.14/15 的增量（`-ManifestDirectory`、`Parse`/`RunHeadless`、TUI 拖入粘贴、`EngineRunner.BuildArguments`），指出 2 处设计 + 3 处实现问题。本机把每条都对回源码复核了一遍，全部成立，按 D1 → D2 → C1 → D3 → C2 的顺序修。
+
+### 一、逐条核对
+
+| 编号 | 审阅结论 | 复核结果 |
+|---|---|---|
+| D1（P1） | 清单集中在 `<日志目录>\manifests`，`Assert-NoOutputCollision` 对"目标存在但无清单"整批抛错，源文件旁模式的整批重跑会被拒 | 成立。`Invoke-One` 的 `SKIPPED_UNTRACKED_EXISTING` 分支确实走不到（整批在预检就抛出） |
+| D2（P2） | `ApplyOverrides` 走 `UpdateDefaults`，`-y --overwrite` 把 `ConflictPolicy` 持久改成 overwrite，代码里没有清零 | 成立。全仓只有自检与 TUI 开关会写回 `skip` |
+| D3（P2） | `Parse` 先判 `File.Exists/Directory.Exists` 再判模式，同名文件夹会让模式丢失、文件夹本身入队 | 成立。`queue/README` 里还把这条当既定行为写着 |
+| C1（P2） | `SplitInputLine` 只按空格/tab 拆，不按换行拆；Everything 的无引号多行粘贴会全碎 | 成立。自检只覆盖引号写法，所以一直是绿的 |
+| C2（P3） | 集中清单文件名比历史写法多 17 个字符，长文件名逼近 255 | 成立（`-` + 16 位哈希） |
+| C3（P3） | SKIP 不影响退出码 | 成立；不过 `Invoke-Pipeline` 的 `PASS != 声明项数` 检查会间接红掉，只是报错看不出是 SKIP |
+
+### 二、修法与取舍
+
+- **D1**：碰撞预检只保留"两个源写同一个目标"。无清单的既有产物改由逐文件判定，且**给不给 `-Overwrite` 都跳过**——同目录的 `X.hevc.mp4` 可能是用户真正的源，整批重压时被顺手换掉是不可逆的数据丢失。审阅建议"降为逐文件跳过"，这里按"跳过而不是覆盖"落地，与音频侧一直是"不区分 `-Overwrite`"的口径对齐。
+- **D1 回退**：读清单走 `Get-ExistingManifestPath`（集中目录 → 产物旁 sidecar），写仍写规范位置；发布前两份旧清单都删，避免回退读到被替换前的旧指纹。
+- **D1 连带**：`Repair-ResumeManifest.ps1` 认集中清单——产物名拼不回来（还会被 C2 截断），所以按"源目录 + 产物绝对路径哈希"定位，哈希不符报 `SKIP_OUTPUT_NOT_FOUND`；新状态补进输出顺序（否则"跳过 1"一条都不打印）。
+- **D2**：进门前留默认设置快照，`finally` 里用 `QueueService.RestoreDefaults` 原样还原；它只写 defaults、不回写批次（批次设置建批时已冻结留档）。审阅的"改成一次性覆盖"要动 `Add` 的签名与多条调用路径，收益不抵风险。
+- **D3**：首词是模式名且后面还有参数时模式优先；单词仍"已存在即路径"。`.\anime` 这类写法永远是路径。
+- **C1**：先拆行 → 整行（去引号）是现存路径就整行收下 → 否则回退引号/空格拆分。
+- **C2**：产物名 > 150 字符时头尾各留一段（`~` 连接），实测 169 字符产物名 → 185 字符清单名。
+- **C3**：`--strict-skip` + `FBE_SELFTEST_REQUIRE_NO_SKIP=1`；`Invoke-Pipeline` 的 SelfTest 段默认带上。
+
+### 三、自检与回归
+
+- 自检新增 3 项：多行粘贴整行收下、同名词文件夹在场时模式优先、`-y` 覆盖后默认设置还原。核心 164 → 167，含引擎 186 → 189。
+- `Test-Video-Source-Output.ps1`：加"集中清单可续跑 / 清单目录丢失时逐文件跳过且产物字节不变 / 无清单目标不被 `-Overwrite` 覆盖、同批其它文件照常编"。
+- `Test-RepairManifest-Roundtrip.ps1`：加集中清单定位（补写成功）与哈希不符（`SKIP_OUTPUT_NOT_FOUND`）。
+- `Test-Media-Contract.ps1`：源目录保护的静态断言改为盯 `file-skip-untracked-overwrite` 事件。
+
+### 四、验证（本机 pwsh 7.6.4 / dotnet 10.0.404 / FFmpeg 2026-11-11）
+
+- `selftest --strict-skip`：167 PASS / 0 FAIL / 0 SKIP；`dotnet build` 0 警告 0 错误。
+- `Test-Video-Source-Output`、`Test-RepairManifest-Roundtrip`、`Test-Media-Contract`（64 PASS / 1 WARN）、`Test-Docs-Consistency` 全过。
+- 长文件名实测：160 字中文名 + 3 秒样片，清单名 185 字符，第二次运行 `SKIPPED_EXISTS`。
+- 真机：`fbe-queue video <目录> -y --here --overwrite` 跑完后 `queue-v1.json` 的 defaults 仍是 `skip`/`external`，批次设置 `overwrite`/`source`。
+
+### 五、仍未做
+
+- `add` 的 `--overwrite` 仍会写进默认设置（那是"命令行定下的会话设置"口径）；只有 `-y` 改成一次性。要统一得先定"`add` 到底算不算会话设置"。
+- 老 conhost 无 bracketed paste 的退化路径仍未真机验证。
+- "覆盖源文件"与 `OutputMode=source` 的命名口径仍未定，文档已补一句"`--here` 不是替换原片"兜住误读。

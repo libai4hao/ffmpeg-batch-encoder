@@ -157,12 +157,36 @@ public static class MediaKinds
         return Path.Combine(volume, string.Join(Path.DirectorySeparatorChar, common));
     }
 
-    /// <summary>把终端拖放/粘贴进来的一行拆成路径列表（支持带引号的多路径）。</summary>
+    /// <summary>把终端拖放/粘贴进来的一段文本拆成路径列表（支持带引号的多路径）。</summary>
     public static List<string> SplitInputLine(string line)
     {
         var result = new List<string>();
         if (string.IsNullOrWhiteSpace(line)) return result;
 
+        // V3.29.16：先按换行拆。Everything 的"复制完整路径"是每行一个、不带引号，以前只按空格拆，
+        // 路径里的空格会把一行拆成几段不存在的路径，换行符还会被粘进路径，整次粘贴白给。
+        foreach (var rawLine in line.Split(new[] { "\r\n", "\n", "\r" }, StringSplitOptions.None))
+        {
+            var text = rawLine.Trim();
+            if (text.Length == 0) continue;
+
+            // 整行就是现存路径（带不带引号都算）：整行收下，不再按空格猜。
+            var whole = text.Trim('"').Trim();
+            if (whole.Length > 0 && (File.Exists(whole) || Directory.Exists(whole)))
+            {
+                result.Add(whole);
+                continue;
+            }
+
+            SplitQuotedTokens(text, result);
+        }
+
+        return result;
+    }
+
+    /// <summary>按引号与空白拆分一行（Explorer 拖入的 <c>"D:\a b\1.mp4" "D:\c\2.mp4"</c>）。</summary>
+    private static void SplitQuotedTokens(string line, List<string> result)
+    {
         var current = new System.Text.StringBuilder();
         var inQuotes = false;
         foreach (var c in line)
@@ -184,10 +208,5 @@ public static class MediaKinds
             current.Append(c);
         }
         if (current.Length > 0) result.Add(current.ToString());
-
-        return result
-            .Select(p => p.Trim().Trim('"'))
-            .Where(p => p.Length > 0)
-            .ToList();
     }
 }

@@ -172,12 +172,58 @@ function Save-Backup([string]$ManifestPath) {
     return $backup
 }
 
+function Get-PathKey([string]$FilePath) {
+    # 与 Compress-Video.ps1 的 Get-ManifestFilePath 同一算法：产物绝对路径小写后的 SHA-256 前 16 位。
+    $full = [IO.Path]::GetFullPath($FilePath).ToLowerInvariant()
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($full)))).Replace("-", "").Substring(0, 16)
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-CentralManifestParts([string]$ManifestPath) {
+    # 集中清单（V3.29.14 起）= <产物名（长名会被截断）>-<16 位哈希>.ffmpeg-batch.json。
+    # 返回 $null 就是历史写法——清单躺在产物旁边，去掉后缀即产物路径。
+    $name = [IO.Path]::GetFileName($ManifestPath)
+    if (-not $name.EndsWith($videoSuffix, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    $stem = $name.Substring(0, $name.Length - $videoSuffix.Length)
+    $match = [regex]::Match($stem, '^(?<base>.+)-(?<key>[0-9A-Fa-f]{16})$')
+    if (-not $match.Success) { return $null }
+    return [pscustomobject]@{
+        Base = $match.Groups['base'].Value
+        Key  = $match.Groups['key'].Value.ToUpperInvariant()
+    }
+}
+
+function Find-CentralOutput([string]$SourcePath, $Parts) {
+    # source 模式下产物一定与源同目录。先按清单名里的 base 直取（截断过的名字会落空），
+    # 再用路径哈希在源目录里核对一遍；都对不上才算找不到，不靠文件名猜。
+    $dir = Split-Path -Parent $SourcePath
+    if ([string]::IsNullOrWhiteSpace($dir) -or -not (Test-Path -LiteralPath $dir -PathType Container)) { return "" }
+    $direct = Join-Path $dir $Parts.Base
+    if (Test-Path -LiteralPath $direct -PathType Leaf) {
+        if ((Get-PathKey $direct) -eq $Parts.Key) { return $direct }
+    }
+    foreach ($candidate in (Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue)) {
+        if ((Get-PathKey $candidate.FullName) -eq $Parts.Key) { return $candidate.FullName }
+    }
+    return ""
+}
+
 function Repair-VideoManifest([string]$ManifestPath) {
     $row = New-Row "Video" $ManifestPath
-    $dest = $ManifestPath.Substring(0, $ManifestPath.Length - $videoSuffix.Length)
-    $row.Output = $dest
-    if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) {
-        return Complete-Row $row "SKIP_OUTPUT_MISSING" "清单在，但产物文件不存在"
+    # V3.29.16：集中清单（<产物名>-<16 位哈希>.ffmpeg-batch.json）的产物路径不能靠"去掉后缀"还原，
+    # 先按历史写法算出候选；集中清单等读到 source 之后按"源目录 + 路径哈希"定位。
+    $central = Get-CentralManifestParts $ManifestPath
+    $dest = ""
+    if ($null -eq $central) {
+        $dest = $ManifestPath.Substring(0, $ManifestPath.Length - $videoSuffix.Length)
+        $row.Output = $dest
+        if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) {
+            return Complete-Row $row "SKIP_OUTPUT_MISSING" "清单在，但产物文件不存在"
+        }
     }
 
     $record = Read-ManifestJson $ManifestPath
@@ -189,7 +235,16 @@ function Repair-VideoManifest([string]$ManifestPath) {
     $sourcePath = [string](Get-ObjectField $record "source" "")
     $row.Source = $sourcePath
     if ([string]::IsNullOrWhiteSpace($sourcePath) -or -not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
-        return Complete-Row $row "SKIP_SOURCE_MISSING" "清单记录的源文件不存在"
+        # 集中清单的产物在源文件旁边：源不在了，连该扫哪个目录都不知道，只能明说定位不了。
+        return Complete-Row $row "SKIP_SOURCE_MISSING" $(if ($null -ne $central) { "集中清单记录的源文件不存在，无法按源目录定位产物" } else { "清单记录的源文件不存在" })
+    }
+
+    if ($null -ne $central) {
+        $dest = Find-CentralOutput $sourcePath $central
+        if ([string]::IsNullOrWhiteSpace($dest)) {
+            return Complete-Row $row "SKIP_OUTPUT_NOT_FOUND" "集中清单在源目录里按路径哈希找不到对应产物"
+        }
+        $row.Output = $dest
     }
 
     $source = Get-Item -LiteralPath $sourcePath
@@ -372,7 +427,7 @@ foreach ($manifestPath in $targets) {
     }
 }
 
-$order = @("ADOPTED", "WOULD_ADOPT", "ALREADY_OK", "SKIP_SOURCE_CONTENT_CHANGED", "SKIP_SOURCE_CHANGED", "SKIP_OUTPUT_SIZE_MISMATCH", "SKIP_OUTPUT_SIZE_UNKNOWN", "SKIP_OUTPUT_MISSING", "SKIP_SOURCE_MISSING", "SKIP_NO_MTIME", "SKIP_NO_SOURCE_NODE", "SKIP_OLD_SCHEMA", "FAILED")
+$order = @("ADOPTED", "WOULD_ADOPT", "ALREADY_OK", "SKIP_SOURCE_CONTENT_CHANGED", "SKIP_SOURCE_CHANGED", "SKIP_OUTPUT_SIZE_MISMATCH", "SKIP_OUTPUT_SIZE_UNKNOWN", "SKIP_OUTPUT_MISSING", "SKIP_OUTPUT_NOT_FOUND", "SKIP_SOURCE_MISSING", "SKIP_NO_MTIME", "SKIP_NO_SOURCE_NODE", "SKIP_OLD_SCHEMA", "FAILED")
 foreach ($status in $order) {
     $group = @($results | Where-Object { $_.Status -eq $status })
     if ($group.Count -eq 0) { continue }

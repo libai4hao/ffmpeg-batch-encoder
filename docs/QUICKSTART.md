@@ -1,4 +1,4 @@
-# 快速使用（5 分钟）
+﻿# 快速使用（5 分钟）
 
 三个入口做的是同一件事，按习惯挑一个：**脚本直调**（一条命令跑完就结束）、**CLI**（`fbe-queue` 一行入队，适合批处理 / 计划任务）、**TUI**（常驻队列，适合一边丢文件一边跑）。参数全表和设计取舍在根 `README.md`，按场景的详细用法在 `docs/USAGE.md` 与 `docs/CLI-AND-TUI-USAGE.md`；本文只解决「第一次怎么跑起来」。
 
@@ -151,8 +151,8 @@ AMF QP 只在 GPU（AMF 走 CQP）路径上生效；x265 的质量由 profile �
 
 ```powershell
 .\Test-Docs-Consistency.ps1                                    # 34 项：文档/代码/版本/计数/发布流程一致性
-& 'D:\Tools\fbe\fbe-queue.exe' selftest             # 164 项核心
-& 'D:\Tools\fbe\fbe-queue.exe' selftest --engines   # 186 项，含三引擎真实端到端
+& 'D:\Tools\fbe\fbe-queue.exe' selftest             # 167 项核心
+& 'D:\Tools\fbe\fbe-queue.exe' selftest --engines   # 189 项，含三引擎真实端到端
 ```
 
 队列自检要写临时目录：`%TEMP%` 不可写时会自动退到程序目录旁的 `.fbe-queue\`（并打印一行提示），所以不用先手动改 `$env:TEMP`——自检里没有任何一处绕开这个工作目录直接写 `%TEMP%`（V3.29.6 修掉了最后一处）。

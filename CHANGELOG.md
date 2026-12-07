@@ -1,5 +1,43 @@
 # Changelog
 
+## V3.29.16 — 复核 V3.29.15：清单不再是整批开关、无人值守不再改默认设置（2026-12-07）
+
+按 V3.29.15 的静态审阅逐条复核后修的 5 处（2 处设计、3 处实现）。编码参数、产物命名、清单 `kitVersion` 与清单格式都没动，改的只有队列侧的落点判定和引擎的碰撞/跳过判定。
+
+**D1（P1）清单集中存放不再让源文件旁模式的整批重跑被拒。**
+
+- `Assert-NoOutputCollision` 把"目标已存在但没有本工具清单"当成碰撞整批抛错。换了日志目录、清理过 `manifests\`、换机器或用另一台机器挂载素材重跑，同一批素材会因为一个已有产物找不到清单而整批被拒，一个文件都不编；`Invoke-One` 里本来写好的 `SKIPPED_UNTRACKED_EXISTING` 分支和"只删这一个输出文件后重跑"的提示永远走不到。
+- 修法：碰撞预检只留"两个源写同一个目标"（那才是真的 1:1 破坏）。"目标存在但没清单"降为逐文件判定，且**给不给 `-Overwrite` 都跳过**——那个同名文件可能是用户真正的 `X.hevc.mp4` 源，`-Overwrite` 也不该替人做这个决定（此前是整批拒绝：保护在，可用性没了）。
+- 读清单时集中目录找不到就回退产物旁的 sidecar；发布前把两份旧清单一起删掉，避免回退读到的旧记录留在原地。
+- `Repair-ResumeManifest.ps1` 同步认集中清单：产物名拼不回来时按"源目录 + 产物绝对路径哈希"定位，哈希不符报 `SKIP_OUTPUT_NOT_FOUND`，不靠文件名猜。新状态补进 `-WhatIf`/报告的输出顺序（否则统计里"跳过 1"但一条都不打印）。
+
+**D2（P2）`-y` 的覆盖不再写进持久默认值。**
+
+- `RunHeadless` 走 `ApplyOverrides` → `service.UpdateDefaults`，`--overwrite` / `--out` / `--here` / 模式都会落到默认设置里，而代码里只有"设为 overwrite"没有清零。计划任务跑过一次 `--overwrite`，之后不带它的运行和交互式 TUI 都会继续覆盖已验收的产物。
+- 修法：进门前留一份默认设置快照，收尾（正常结束、取消、预检阻断、异常）用新增的 `QueueService.RestoreDefaults` 原样还回去。它只写 defaults、不回写批次：批次设置在建批时已冻结留档，这一批实际按什么跑的不能被收尾改掉。
+
+**D3（P2）模式词与"已存在的路径"的优先级。**
+
+- 以前先判 `File.Exists/Directory.Exists` 再判模式。素材目录里恰好有 `anime` / `movie` / `photo` / `audio` 文件夹时，`fbe-queue anime D:\x -y` 会把模式丢掉，还把这个文件夹本身入队。
+- 修法：首词是模式名、后面还跟着参数时模式优先；只有一个词时仍是"已存在就是路径"（`fbe-queue video` 指那个文件夹）。要入队同名文件夹写 `.\anime`。文档同时写明 `--here` 是"产物写在源旁、另起文件名"，不是"替换原片"。
+
+**C1（P2）多行粘贴按行拆。**
+
+- `SplitInputLine` 只把空格和 tab 当分隔符，`TryHandleDroppedText` 把整段粘贴原样交给它。Everything 的"复制完整路径"每行一个、不带引号，路径带空格会被拆碎、换行符会被粘进路径，整次粘贴判成"路径不存在"。自检只测了引号加空格的写法，所以一直是绿的。
+- 修法：先按 `\r\n` / `\n` / `\r` 拆行；整行（去引号后）是现存路径就整行收下；否则回退到引号/空格拆分。
+
+**C2（P3）集中清单的文件名封顶。**
+
+- 集中写法比历史写法多 17 个字符，动漫的长文件名更容易顶到单路径组件 255 的上限。产物名超过 150 字符时头尾各留一段（`~` 连接），唯一性仍由哈希保证。实测 160 字的中文名 + 3 秒样片：清单名 185 字符，续跑仍判 `SKIPPED_EXISTS`。
+
+**C3（P3）CI 上 SKIP 不再算通过。**
+
+- `selftest` 新增 `--strict-skip`（或环境变量 `FBE_SELFTEST_REQUIRE_NO_SKIP=1`）：SKIP > 0 直接退出 1 并列出是哪几条。删除被虚拟化的环境里"取消回退删除 partial"会降级成 SKIP，不加这个开关那条回归在 CI 里等于没跑；`Invoke-Pipeline.ps1` 的 SelfTest 段默认带上它。
+
+**回归与验证。** 新增 3 项自检（多行粘贴整行收下、同名词文件夹在场时模式优先、`-y` 覆盖后默认设置还原），核心 164 → 167、含引擎 186 → 189。`Test-Video-Source-Output.ps1` 加"集中清单可续跑 / 清单目录丢失时逐文件跳过 / 无清单目标不被 `-Overwrite` 覆盖且同批其它文件照常编"，`Test-RepairManifest-Roundtrip.ps1` 加集中清单定位与哈希不符两条，`Test-Media-Contract.ps1` 的源目录保护断言改为盯新的跳过事件。实跑：`selftest --strict-skip` 167 PASS / 0 FAIL / 0 SKIP；`Test-Video-Source-Output`、`Test-RepairManifest-Roundtrip`、`Test-Media-Contract`（64 PASS / 1 WARN）、`Test-Docs-Consistency` 全过；真机验证 `-y --overwrite --here` 跑完后 `queue-v1.json` 的 defaults 仍是 `skip`/`external`，批次设置是 `overwrite`/`source`。
+
+**文档同步。** 自检计数 167/189、`queue-selftest` 标记、VERSION/README 标题、queue/README 的适用基线；queue/README 与 CLI 文档写明 `manifests\` 不能清、清了会逐文件跳过而不是整批拒绝，以及 `Repair-ResumeManifest.ps1` 现在认集中清单。
+
 ## V3.29.15 — 修 `-y` 的模式在前写法与源文件旁模式的非视频批次（2026-12-07）
 
 V3.29.14 交付后按"代码 ↔ 文档"逐项复核，发现两处说的是做了、实际没做到。这一版只修这两个缺口，编码参数、产物命名与清单 `kitVersion` 不变。

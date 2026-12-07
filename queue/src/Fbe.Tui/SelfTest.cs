@@ -25,7 +25,12 @@ public static class SelfTest
 
     private static readonly List<Check> Results = new();
 
-    public static int Run(string stateDir, string repoRoot, string logDir, bool withEngines, bool keep, string? workRoot = null)
+    /// <param name="requireNoSkip">
+    /// V3.29.16：SKIP 只能说明"本机判不了"，不能当通过。CI 上必须每一项都真的判过，
+    /// 否则"取消回退删除 partial"这种回归在虚拟化了删除的环境里会静默变成零覆盖。
+    /// </param>
+    public static int Run(string stateDir, string repoRoot, string logDir, bool withEngines, bool keep, string? workRoot = null,
+        bool requireNoSkip = false)
     {
         var work = string.IsNullOrWhiteSpace(workRoot)
             ? CreateWorkDir(Path.GetTempPath())
@@ -66,7 +71,7 @@ public static class SelfTest
             CoreImportChecks(videoDir, imageDir, audioDir, outputDir);
             CoreTypeLockChecks(state, repoRoot, logs, videoDir, imageDir, audioDir, mixedDir);
             CoreReconcileChecks(state, repoRoot, logs, videoDir);
-            CorePathParsingChecks();
+            CorePathParsingChecks(work);
             CoreKeyChecks();
             CoreMetricsChecks();
             CoreThreadChecks(state, repoRoot, logs, work);
@@ -136,6 +141,18 @@ public static class SelfTest
             return 2;
         }
 
+        // SKIP 不是通过：--strict-skip 下只要有一项判不了就红，并把"为什么判不了"再打一遍。
+        if (requireNoSkip && skip > 0)
+        {
+            Console.WriteLine();
+            Console.WriteLine($"自检要求零 SKIP（--strict-skip），实际 {skip} 项判不了：");
+            foreach (var check in Results.Where(c => c.Skipped))
+            {
+                Console.WriteLine($"  [SKIP] {check.Area} :: {check.Name}（{check.Detail}）");
+            }
+            return 1;
+        }
+
         return fail == 0 ? 0 : 1;
     }
 
@@ -162,10 +179,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 164;
+    public const int CoreCheckCount = 167;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 186;
+    public const int EngineCheckCount = 189;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -763,12 +780,58 @@ public static class SelfTest
             $"锁={service.LockedMediaKind}，Pending={batch?.CountOf(SegmentState.Pending)}");
     }
 
-    private static void CorePathParsingChecks()
+    private static void CorePathParsingChecks(string work)
     {
         var parsed = MediaKinds.SplitInputLine("\"D:\\a b\\1.mp4\" \"D:\\c\\2.mkv\" D:\\d\\3.mp4");
         Add("输入解析", "终端拖放粘贴的多路径可解析",
             parsed.Count == 3 && parsed[0] == "D:\\a b\\1.mp4",
             string.Join(" | ", parsed));
+
+        // V3.29.16：终端一次粘进来的多行路径（Everything 的"复制完整路径"没有引号，路径里带空格）。
+        // 以前只按空格拆，整行被拆碎、换行符被粘进路径，一次粘贴一个都收不下。
+        var pasteDir = Path.Combine(work, "paste-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(pasteDir);
+        try
+        {
+            var paste1 = Path.Combine(pasteDir, "a b.mp4");
+            var paste2 = Path.Combine(pasteDir, "c d.mkv");
+            File.WriteAllText(paste1, "x");
+            File.WriteAllText(paste2, "x");
+            var multiLine = MediaKinds.SplitInputLine(paste1 + "\r\n" + paste2 + "\r\n");
+            var singleQuoted = MediaKinds.SplitInputLine("\"" + paste1 + "\"");
+            Add("输入解析", "多行粘贴按行拆开、含空格的路径整行收下",
+                multiLine.Count == 2 && multiLine[0] == paste1 && multiLine[1] == paste2
+                && singleQuoted.Count == 1 && singleQuoted[0] == paste1,
+                $"多行={string.Join(" | ", multiLine)}；单行引号={string.Join(" | ", singleQuoted)}");
+        }
+        finally
+        {
+            try { Directory.Delete(pasteDir, true); } catch { /* 忽略 */ }
+        }
+
+        // V3.29.16：素材目录里叫 anime / movie / photo 的文件夹很常见。首词既是模式名、后面还有参数时
+        // 必须按模式解释，否则模式丢失、文件夹本身还会被入队；只有一个词时仍按"已存在的路径"。
+        var modeWordDir = Path.Combine(work, "modeword-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(Path.Combine(modeWordDir, "anime"));
+        var cwd = Directory.GetCurrentDirectory();
+        try
+        {
+            Directory.SetCurrentDirectory(modeWordDir);
+            var modeWins = Program.Parse(new[] { "anime", @"D:\in\a.mp4", "-y" });
+            var singleWordPath = Program.Parse(new[] { "anime" });
+            Add("命令行解析", "同名文件夹在场时模式词优先（首词是模式 + 后面有参数）",
+                modeWins.Command == "tui" && modeWins.Mode == "video-anime" && modeWins.Yes
+                && modeWins.InitialPaths.Count == 1 && modeWins.InitialPaths[0] == @"D:\in\a.mp4"
+                && singleWordPath.Command == "tui" && singleWordPath.InitialPaths.Count == 1
+                && singleWordPath.InitialPaths[0] == "anime",
+                $"多参数 command={modeWins.Command} mode={modeWins.Mode} initial={modeWins.InitialPaths.Count}；" +
+                $"单词 command={singleWordPath.Command} initial={string.Join(",", singleWordPath.InitialPaths)}");
+        }
+        finally
+        {
+            Directory.SetCurrentDirectory(cwd);
+            try { Directory.Delete(modeWordDir, true); } catch { /* 忽略 */ }
+        }
 
         // V3.26.1：公共祖先的四个边界。盘根不能拼出 D:\D:，UNC 不能丢 \\，不同共享/不同盘必须判为跨根。
         var deep = MediaKinds.CommonAncestor(new[] { @"D:\Media\A\x.mkv", @"D:\Media\B\y.mkv" });
@@ -2700,6 +2763,25 @@ public static class SelfTest
             ordered[0].PlannedEncoder == "amf-hevc"
             && ordered[1].PlannedEncoder is null && ordered[2].PlannedEncoder == "x265",
             $"顺序={string.Join(",", ordered.Select(s => s.PlannedEncoder ?? "null"))}");
+
+        // V3.29.16：无人值守的 -y 覆盖以前走 UpdateDefaults，会把 --overwrite / 模式 / 输出根留在
+        // 持久默认值里——计划任务跑过一次，之后不带该参数的交互式 TUI 也会继续覆盖。收尾必须还原。
+        var oneShotStore = new QueueStore(Path.Combine(state, "oneshot"));
+        using var oneShotService = new QueueService(oneShotStore, repoRoot, logs);
+        var beforeOverrides = oneShotService.ViewSnapshot().Defaults.Clone();
+        var snapshotToRestore = oneShotService.ViewSnapshot().Defaults.Clone();
+        Program.ApplyOverrides(oneShotService, "video", null, null, "source", overwrite: true);
+        var afterOverrides = oneShotService.ViewSnapshot().Defaults;
+        var overridden = afterOverrides.ConflictPolicy == "overwrite" && afterOverrides.OutputMode == "source";
+        oneShotService.RestoreDefaults(snapshotToRestore);
+        var restored = oneShotService.ViewSnapshot().Defaults;
+        Add("无人值守", "-y 的覆盖只作用于本次，收尾把默认设置还回去",
+            overridden
+            && restored.ConflictPolicy == beforeOverrides.ConflictPolicy
+            && restored.OutputMode == beforeOverrides.OutputMode
+            && restored.Mode == beforeOverrides.Mode,
+            $"覆盖后 conflict={afterOverrides.ConflictPolicy}/output={afterOverrides.OutputMode}；" +
+            $"还原后 conflict={restored.ConflictPolicy}/output={restored.OutputMode}/mode={restored.Mode}");
     }
 
     // ---------------- 真实引擎端到端 ----------------

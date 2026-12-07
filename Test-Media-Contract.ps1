@@ -406,8 +406,8 @@ if (Test-Path -LiteralPath $nightScript) {
 $videoEncoderAuto = $videoText -match '\[ValidateSet\("auto","x265","amf-hevc"\)\]\[string\]\$Encoder = "auto"'
 Add-Result "编码器路由" "默认 GPU 优先自动路由" 'Encoder 默认 auto，按位深/像素格式选择 AMF 或 x265' $(if ($videoEncoderAuto) { "默认 auto" } else { "未找到 auto 默认" }) $(if ($videoEncoderAuto) { "PASS" } else { "FAIL" })
 $outputModeSource = $videoText -match '\[ValidateSet\("external","source"\)\]\[string\]\$OutputMode = "external"'
-$sourceOutputProtected = ($videoText -match 'sourcePaths.Contains\(\$key\)') -and ($videoText -match '同目录目标已存在但没有本工具清单，拒绝覆盖')
-Add-Result "输出路径" "可选源目录输出且不覆盖源文件" 'OutputMode external|source；源/目标碰撞预检' $(if ($outputModeSource -and $sourceOutputProtected) { "源目录模式与碰撞保护存在" } else { "声明或保护缺失" }) $(if ($outputModeSource -and $sourceOutputProtected) { "PASS" } else { "FAIL" })
+$sourceOutputProtected = ($videoText -match 'sourcePaths.Contains\(\$key\)') -and ($videoText -match 'file-skip-untracked-overwrite')
+Add-Result "输出路径" "可选源目录输出且不覆盖源文件" 'OutputMode external|source；源/目标碰撞预检；无清单的既有目标连 -Overwrite 都不覆盖' $(if ($outputModeSource -and $sourceOutputProtected) { "源目录模式与碰撞保护存在" } else { "声明或保护缺失" }) $(if ($outputModeSource -and $sourceOutputProtected) { "PASS" } else { "FAIL" })
 $estimateParam = $videoText -match '\[ValidateRange\(0,60\)\]\[int\]\$EstimateSampleSeconds = 8'
 $estimateEvent = $videoText -match 'encode-time-estimate'
 $estimateCsv = $videoText -match 'EstimatedEncodeSeconds'

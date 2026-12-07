@@ -1,6 +1,6 @@
-Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.15
+﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
+Package version: 3.29.16
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.15): 修两条 V3.29.14 的实际缺口。① `-y` 的文档写法 `fbe-queue [模式] <路径...> -y` 以前落进 add，只建批次、打印"已新建"就退出 0，从未开跑；现在模式在前的写法与路径在前完全等价，有路径就进 RunHeadless。② 源文件旁模式的 `-ManifestDirectory` 以前不看媒体类型就追加，音频/图片脚本没声明该参数，job 直接以 "A parameter cannot be found" 起不来；现在只有视频批次才传。自检加 3 项（模式在前 -y 的解析、模式在前不带 -y 仍是 add、音频源文件旁不传清单目录），核心 164 / 含引擎 186；删除被文件系统虚拟化的环境下 `取消回退` 的"已删掉"判定降级为 SKIP（误删判定仍照判）。文档一致性 34/34。
+Consistency (V3.29.16): 复核 V3.29.15 后修 5 处。① 清单集中存放不再让源文件旁模式的整批重跑被拒——"目标已存在但没清单"降为逐文件跳过（给不给 `-Overwrite` 都跳过），读清单回退产物旁 sidecar，`Repair-ResumeManifest.ps1` 也认集中清单。② `-y` 的 `--overwrite` / 模式 / 输出根不再写进持久默认值，收尾原样还原。③ 首词是模式名且后面还有参数时模式优先，同名文件夹不再抢走模式。④ 多行粘贴先按行拆、整行是现存路径就整行收下。⑤ 集中清单的产物名超过 150 字符时截断。`selftest` 新增 `--strict-skip`（SKIP 算失败，流水线默认带）。自检加 3 项，核心 164 → 167 / 含引擎 186 → 189。

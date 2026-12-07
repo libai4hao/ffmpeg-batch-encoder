@@ -193,7 +193,9 @@ $stageBodies = @{
         Write-Step '队列自检：源码态 selftest'
         $expected = if ($WithEngines) { Get-DeclaredCount 'EngineCheckCount' } else { Get-DeclaredCount 'CoreCheckCount' }
         # 不加 --no-build：单独选这个阶段时也要能自己构建起来。
-        $arguments = @('run', '-c', 'Release', '--project', $queueProject, '--', 'selftest', '--repo', $repo)
+        # --strict-skip（V3.29.16）：CI 上"本机判不了"不算通过。虚拟化了删除的环境里，
+        # "取消回退删除 partial"会降级成 SKIP，不加这个开关那条回归等于没跑。
+        $arguments = @('run', '-c', 'Release', '--project', $queueProject, '--', 'selftest', '--repo', $repo, '--strict-skip')
         if ($WithEngines) { $arguments += '--engines' }
         $log = Join-Path $LogRoot 'selftest.log'
         $run = Invoke-Child 'dotnet' $arguments $log

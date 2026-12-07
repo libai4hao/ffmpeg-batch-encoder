@@ -77,6 +77,60 @@ try {
     $after2 = [IO.File]::ReadAllText($manifest2)
     Check "用例2 SKIP_OUTPUT_SIZE_UNKNOWN" ($r2.Text -match '\[SKIP_OUTPUT_SIZE_UNKNOWN\]') ("exit=" + $r2.ExitCode)
     Check "用例2 清单未改" ($after2 -ceq $before2) ("len " + $before2.Length + " -> " + $after2.Length)
+
+    # ---------- 用例 3：集中清单（V3.29.14 起的 <产物名>-<路径哈希>.ffmpeg-batch.json） ----------
+    # 这种清单的名字拼不出产物路径，工具必须按"源目录 + 产物绝对路径哈希"定位（V3.29.16），
+    # 否则队列在源文件旁模式产出的清单它会全部判成 SKIP_OUTPUT_MISSING。
+    function Get-PathKey([string]$FilePath) {
+        $full = [IO.Path]::GetFullPath($FilePath).ToLowerInvariant()
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($full)))).Replace("-", "").Substring(0, 16)
+        } finally {
+            $sha.Dispose()
+        }
+    }
+
+    $d3 = Join-Path $WorkDirectory "case-central"
+    $srcDir3 = Join-Path $d3 "media"
+    $manDir3 = Join-Path $d3 "manifests"
+    New-Item -ItemType Directory -Force -Path $srcDir3, $manDir3 | Out-Null
+    $src3 = Join-Path $srcDir3 "clip.mp4"
+    [IO.File]::WriteAllBytes($src3, (New-Object byte[] 4096))
+    (Get-Item -LiteralPath $src3).LastWriteTimeUtc = [datetime]::new(2026, 1, 2, 3, 4, 5, [System.DateTimeKind]::Utc)
+    $out3 = Join-Path $srcDir3 "clip.hevc.mp4"
+    [IO.File]::WriteAllBytes($out3, (New-Object byte[] 2048))
+    $m3 = [ordered]@{
+        kitVersion              = "3.8"
+        source                  = $src3
+        sourceBytes             = 4096
+        sourceLastWriteUtcTicks = (Get-Item -LiteralPath $src3).LastWriteTimeUtc.Ticks
+        sourceSha256            = ""
+        fingerprintMode         = "metadata"
+        outputBytes             = 2048
+    }
+    $manifest3 = Join-Path $manDir3 ("clip.hevc.mp4-" + (Get-PathKey $out3) + ".ffmpeg-batch.json")
+    [IO.File]::WriteAllText($manifest3, ($m3 | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
+    $r3 = Invoke-Repair $manDir3
+    $after3 = [IO.File]::ReadAllText($manifest3)
+    Check "用例3 集中清单能定位产物并补写" (($r3.Text -match '\[ADOPTED\]') -and ($after3 -match '"sourceSha256":\s*"[0-9A-F]{64}"')) ("exit=" + $r3.ExitCode)
+
+    # 哈希对不上就必须报"找不到"，不能退回按文件名猜（猜错就会给别人的产物补指纹）。
+    $m3b = [ordered]@{
+        kitVersion              = "3.8"
+        source                  = $src3
+        sourceBytes             = 4096
+        sourceLastWriteUtcTicks = (Get-Item -LiteralPath $src3).LastWriteTimeUtc.Ticks
+        sourceSha256            = ""
+        fingerprintMode         = "metadata"
+        outputBytes             = 2048
+    }
+    $manDir3b = Join-Path $d3 "manifests-b"
+    New-Item -ItemType Directory -Force -Path $manDir3b | Out-Null
+    $manifest3b = Join-Path $manDir3b "clip.hevc.mp4-0000000000000000.ffmpeg-batch.json"
+    [IO.File]::WriteAllText($manifest3b, ($m3b | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
+    $r3b = Invoke-Repair $manDir3b
+    Check "用例3b 哈希不符判 SKIP_OUTPUT_NOT_FOUND" ($r3b.Text -match '\[SKIP_OUTPUT_NOT_FOUND\]') ("exit=" + $r3b.ExitCode)
 } finally {
     if ($failures.Count -gt 0) {
         Write-Host ""

@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.15（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.16（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -26,8 +26,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 164 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 186 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 167 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 189 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -53,9 +53,14 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 
 **第一个位置参数可以直接是模式名**：`fbe-queue movie D:\in --out D:\Encoded` 等价于
 `fbe-queue add D:\in --mode video-movie --output D:\Encoded`。判据是这个词不是已存在的文件/目录，
-所以真的有个叫 `video` 的目录时照旧当路径。`--out` 与 `--here` 互斥，同时给会被拒。
+所以真的有个叫 `video` 的目录、又只给了这一个词时照旧当路径。
+**首词既是模式名、后面还跟着别的参数时模式优先（V3.29.16）**：素材目录里叫 `anime` / `movie` / `photo` /
+`audio` 的文件夹很常见，以前"已存在"抢在前面，`fbe-queue anime D:\x -y` 会把模式丢掉、还把这个文件夹本身
+入队（计划任务里就是跑错东西）；确实要入队这种同名文件夹时写 `.\anime`。`--out` 与 `--here` 互斥，同时给会被拒。
 
 `--mode` / `--out` / `--here` / `--chunk-size` 都写进**默认设置**，只对之后新建的批次生效；已入队的批次设置在建批时冻结。
+**`-y` 无人值守的覆盖是一次性的（V3.29.16）**：命令跑完（含取消、预检阻断、异常）会把默认设置原样还回去，
+计划任务里跑过一次 `--overwrite` 不会让之后不带它的交互式 TUI 继续覆盖。`--here` 指"产物写在源文件旁、另起文件名"，不是"替换原片"。
 `--mode` 单独给出（同一条命令里没带 `--out` / `--here`）时会把输出方式清成"未选"，要求重新确认落点（V3.25.16，和 TUI 的 F6 同一口径）；`fbe-queue add` 沿用上次设置则不受影响。
 **混合模式（V3.26.0）**：`--mode mixed`（别名 `mix` / `混合`）允许一个批次同时装视频、图片、音频；
 没选它时，空队列拖进混合目录不再整次拒绝：先弹一张确认卡（`Enter` 建成 / `Esc` 不建，V3.28.9 的 R3'），确认后建的仍是普通混合批次。选它之后追加任意类型都收，状态行显示「混合（视频 2 / 图片 5 / 音频 1）」，
@@ -216,10 +221,13 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
   取消回退靠这个状态选路，不靠 `TerminateJobObject` 的返回值（作业为空时它同样返回 TRUE）。
 - **进度**：增量 tail progress JSONL，只更新内存，不每次重写快照。
 - **线程口径**：视频任务显式带 `-DecoderThreads` / `-FilterThreads`（`BatchSettings`，默认 -1 = 引擎取半数核），不再让引擎吃满全部核。
-- **清单落点（V3.29.14，V3.29.15 收口）**：`OutputMode=source`（源文件旁）且批次是视频时，队列额外传
+- **清单落点（V3.29.14，V3.29.15 收口，V3.29.16 加固）**：`OutputMode=source`（源文件旁）且批次是视频时，队列额外传
   `-ManifestDirectory <日志目录>\manifests`，`*.ffmpeg-batch.json` 不再散进素材目录；引擎按"产物绝对路径哈希"命名并查找，
   续跑判定与以前一致。音频/图片脚本没有这个参数，传过去会 "A parameter cannot be found" 整批起不来，所以只对视频传。
-  集中清单不在 `Repair-ResumeManifest.ps1` 的扫描范围内（该脚本仍只认产物旁的 sidecar）。
+  `manifests\` 是续跑依据，**不要清理**；清理了或换了日志目录也不会重压——没有清单的同名产物逐文件跳过
+  （`SKIPPED_UNTRACKED_EXISTING`，给不给 `-Overwrite` 都一样，那个文件可能是真正的 `X.hevc.mp4` 源），
+  只影响那一个文件，同批其它文件照常编。读清单时集中目录找不到会回退产物旁的 sidecar。
+  `Repair-ResumeManifest.ps1` 也认集中清单（按"源目录 + 路径哈希"定位，哈希不符报 `SKIP_OUTPUT_NOT_FOUND`）。
 - **崩溃对账**：启动时 `Running` 段一律标 `Interrupted`（绝不静默标 Completed），`Pending` 保留。
 
 ### 列表行与汇总行（V3.25.14）
@@ -294,9 +302,24 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=164 engines=186 -->
+<!-- queue-selftest: core=167 engines=189 -->
 
-`fbe-queue selftest`（164 项核心）与 `fbe-queue selftest --engines`（共 186 项）覆盖：
+`fbe-queue selftest`（167 项核心）与 `fbe-queue selftest --engines`（共 189 项）覆盖：
+导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
+崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
+命令行三步化（第一个词是模式即 add、同名词文件夹在场时模式优先、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、
+分块派发（默认 `ChunkSize=1`、单文件分组仍走 `-InputPath`、多文件分组改用
+`-InputListPath` 且列表落在 jobs 目录/无 BOM）、音频/视频/图片真实引擎端到端、运行中追加、
+运行中拒绝其它类型、取消当前段（exit 90 / Cancelled）、取消后无 partial 残留、
+取消回退（作业对象绑定失败仍能强杀、绑定成功但 Terminate 失败时回退进程树、强杀只执行一次、未注册组不谎报成功、
+强杀清理只删登记的 `*.partial*` 而不碰真实产物与未登记文件）、
+`ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定（整批只等一个窗口 + 多次采样抓住仍在写入的文件 + ForceUnstable 收下并单独记账）、展示口径（完成行比率/耗时、失败行关键原因、跳过单独计数、汇总行总耗时与成功/跳过/失败/待处理/共 N/总节省、输出变大写体积增加、字节按 MB 或 GB 格式化、收益不足的跳过行说人话——给体积变化与重试次数而不甩状态码原文）、线程口径（默认 -1 自动半核、队列显式透传、自定义值不改写）、保留策略（裁到 30 个批次 / 只删已知后缀的陈旧 jobs 文件 / 启动收敛 / `history-pruned` 留痕）、
+多行粘贴（每行一个、路径带空格、带不带引号）、无人值守覆盖只作用于本次、全程源文件 SHA-256 不变、
+队列快照不写入源目录。
+
+**CI 上必须零 SKIP（V3.29.16）**：`selftest --strict-skip`（或环境变量 `FBE_SELFTEST_REQUIRE_NO_SKIP=1`）
+把"本机判不了"当失败并列出是哪几条。删除被虚拟化的环境里，"取消回退删除 partial"会降级成 SKIP，
+不加这个开关那条回归在 CI 里等于没跑；`Invoke-Pipeline.ps1` 的 SelfTest 段默认带上它。
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

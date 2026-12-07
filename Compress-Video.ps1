@@ -2212,7 +2212,21 @@ function Get-ManifestFilePath([string]$Dest) {
     if ([string]::IsNullOrWhiteSpace($script:ManifestRoot)) { return ($Dest + ".ffmpeg-batch.json") }
     $full = [IO.Path]::GetFullPath($Dest)
     $hash = Get-StringSha256 ($full.ToLowerInvariant())
-    return (Join-Path $script:ManifestRoot ([IO.Path]::GetFileName($full) + "-" + $hash.Substring(0, 16) + ".ffmpeg-batch.json"))
+    $name = [IO.Path]::GetFileName($full)
+    # V3.29.16：集中写法比历史写法多 "-" + 16 位哈希 = 17 个字符，动漫的长文件名本来就容易顶到
+    # 单个路径组件 255 的上限。唯一性由哈希保证，产物名只留给人看，超过 150 就头尾各留一段。
+    if ($name.Length -gt 150) { $name = $name.Substring(0, 110) + "~" + $name.Substring($name.Length - 39) }
+    return (Join-Path $script:ManifestRoot ($name + "-" + $hash.Substring(0, 16) + ".ffmpeg-batch.json"))
+}
+
+function Get-ExistingManifestPath([string]$Dest, [string]$CanonicalPath) {
+    # V3.29.16：读清单时的落点回退。集中目录里找不到，就看产物旁的 sidecar（历史写法、手工搬回来的
+    # 归档、或 -ManifestDirectory 换过目录的旧运行留下的）。写入口径不变，仍写 Get-ManifestFilePath
+    # 算出的规范位置；回退只影响"读"，避免已有产物被误判成无主而白压一遍。
+    if (Test-Path -LiteralPath $CanonicalPath -PathType Leaf) { return $CanonicalPath }
+    $legacy = $Dest + ".ffmpeg-batch.json"
+    if ($legacy -ne $CanonicalPath -and (Test-Path -LiteralPath $legacy -PathType Leaf)) { return $legacy }
+    return $CanonicalPath
 }
 
 function Get-OutputTarget([System.IO.FileInfo]$File) {
@@ -2266,14 +2280,12 @@ function Assert-NoOutputCollision {
             $collisions.Add([pscustomobject]@{ Output = $target.Dest; First = $file.FullName; Second = "现有源文件路径，拒绝覆盖" })
             continue
         }
-        # A pre-existing sibling output without our provenance sidecar is ambiguous: it may be
-        # a real source whose name happens to collide with this output (e.g. movie.hevc.mp4),
-        # or an untracked manual file. Never let -Overwrite turn that ambiguity into data loss.
-        # A sidecar is the proof that this exact path was previously published by this tool.
-        if ($script:SourceOutputMode -and (Test-Path -LiteralPath $target.Dest) -and -not (Test-Path -LiteralPath $target.Manifest)) {
-            $collisions.Add([pscustomobject]@{ Output = $target.Dest; First = $file.FullName; Second = "同目录目标已存在但没有本工具清单，拒绝覆盖" })
-            continue
-        }
+        # V3.29.16：这里以前把"目标已存在但没有本工具清单"也算成碰撞并整批终止。它其实不是碰撞
+        # （没有两个源写同一个目标），而是"这一个文件该不该跳过"——Invoke-One 的
+        # SKIPPED_UNTRACKED_EXISTING 分支本来就在判这件事，提示语也写着"只删这一个输出文件后重跑"。
+        # 整批终止把那条提示变成了死代码：清单集中存放后，换日志目录、清理过 manifests/、把素材挂到
+        # 另一台机器重跑，都会让一批已有产物因为找不到清单而整批被拒，一个文件都不编。
+        # 现在交给逐文件判定：不给 -Overwrite 走三态保护，给了 -Overwrite 也照样跳过（见 Invoke-One）。
         $first = $null
         if ($seen.TryGetValue($key, [ref]$first)) {
             $collisions.Add([pscustomobject]@{ Output = $target.Dest; First = $first.FullName; Second = $file.FullName })
@@ -2542,6 +2554,12 @@ function Publish-Output {
         }
         if (Test-Path -LiteralPath $manifestPath) {
             Remove-Item -LiteralPath $manifestPath -Force
+        }
+        # V3.29.16：读清单可能回退到产物旁的旧 sidecar（见 Get-ExistingManifestPath）。发布前两份
+        # 都要清掉，否则被替换前的旧记录会留在原地，下次续跑读到的是"上一版产物"的指纹。
+        $legacyManifest = $dest + ".ffmpeg-batch.json"
+        if ($legacyManifest -ne $manifestPath -and (Test-Path -LiteralPath $legacyManifest)) {
+            Remove-Item -LiteralPath $legacyManifest -Force
         }
         if (Test-Path -LiteralPath $dest) {
             if ($Overwrite) {
@@ -2822,6 +2840,8 @@ function Test-ExistingOutput {
         [int]$Total = 1
     )
     $dest = $Dest; $manifestPath = $ManifestPath; $sourceBytes = $SourceBytes
+    # V3.29.16：集中目录里读不到时回退产物旁的旧 sidecar（同一份清单的另一种历史落点）。
+    $manifestPath = Get-ExistingManifestPath $dest $manifestPath
     $currentEncoderParamHash = $CurrentEncoderParamHash
     $currentThumbnailParamHash = $CurrentThumbnailParamHash
     $thumbnailMode = $ThumbnailMode
@@ -3208,6 +3228,17 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             return
         }
 
+
+        # V3.29.16：没有清单的同名产物不再让整批终止（见 Assert-NoOutputCollision），也绝不因为
+        # -Overwrite 就覆盖它：那个文件可能是用户真正的 HEVC 源（movie.mp4 旁边的 movie.hevc.mp4），
+        # 整批重压时被顺手换掉就是不可逆的数据丢失。逐文件跳过，出路是"只删这一个文件后重跑"。
+        if ($script:SourceOutputMode -and (Test-Path -LiteralPath $dest) -and $Overwrite -and
+            -not (Test-Path -LiteralPath (Get-ExistingManifestPath $dest $manifestPath))) {
+            $status = "SKIPPED_UNTRACKED_EXISTING"
+            $skipReason = "EXISTING_OUTPUT_HAS_NO_PROVENANCE_SIDECAR"
+            Write-Log "目标文件缺少本工程来源清单，即使给了 -Overwrite 也不覆盖（可能是同名源文件）；确认要重压时只删除这一个输出文件后重跑：$dest" "WARN" "file-skip-untracked-overwrite" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
+            return
+        }
 
         if ((Test-Path -LiteralPath $dest) -and -not $Overwrite) {
             $existing = Test-ExistingOutput -File $File -Dest $dest -ManifestPath $manifestPath -SourceBytes ([long]$sourceBytes) -CurrentEncoderParamHash ([string]$currentEncoderParamHash) -CurrentThumbnailParamHash ([string]$currentThumbnailParamHash) -ThumbnailMode ([string]$effectiveThumbnail) -ResumeFingerprint $ResumeFingerprint -Index $Index -Total $Total
