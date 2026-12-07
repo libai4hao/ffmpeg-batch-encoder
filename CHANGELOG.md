@@ -1,5 +1,22 @@
 # Changelog
 
+## V3.29.29 — 图片并发面收尾：探测下放到 worker（2026-12-08）
+
+复审第 ⑤ 条：`vipsheader -a` 以前全在父进程串行跑，`-MaxWorkers` 只加速编码，探测这段等待不受并发影响。
+
+### 修正
+- `Compress-Image.ps1` 扫描阶段的探测改为按需：非 `-WhatIf` 一律不探，`Entry.Probe` 置空，作业文件里的 `probe` 字段随之不再带像素信息；`-WhatIf` 仍旧在父进程探（预检清单要真结果）。
+- 依赖探测的三道门禁（读头失败 / 多帧多页 / 格式白名单）下移到 `Invoke-OneImage` 进门处，顺序与文案与下放前逐字一致；APNG 自扫 `acTL` 与 `-RequireCompleteFile` 的尾部标记不需要 vips，留在父进程并提到探测之前。
+- 新增 `New-ProbeGateRow`：跳过行统一由它生成，宽高/alpha/方向照样记账，避免"串行与并发在被跳过的行上字段不同"。
+- 新增 `Get-ImagePeakBytes`：把单 worker 峰值公式（像素×通道×样本字节×8 + 96 MB）收敛成一份；`Get-EffectiveWorkerCount` 在整批都没有 `Probe` 时改为探"源文件最大的那一张"当锚点（`workers-peak-anchored`），探不出来才退回 512 MB 定值。
+
+### 测试
+- `Test-Image-Regression.ps1` 36 → 41 项：新增「探测下放」用例（3 个候选 = 2 张噪声 JPEG + 1 个双帧 GIF）——断言作业文件 3/3 条 `probe=null`、多帧 GIF 在 worker 侧被判 `SKIPPED_ANIMATED_OR_MULTIPAGE`、串行与并发逐条状态/原因相同且宽高仍是 320x240、`-WhatIf` 预览仍能把该 GIF 标成多帧跳过。
+- 回归：`Test-Image-Regression` 41、`Test-Image-Format-Safety` 25、`Test-Image-Source-Output` 27、`Test-Image-Metadata` 11、`Test-Image-Tiff` 21、`Test-Image-Bmp` 17、`Test-Image-Heif-Avif` 16、`Test-Image-Filename` 10、`Test-Image-Timeout` 8、`Test-Image-Benchmark` 14、`Test-Publish-Atomically` 9 全绿。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 187/187、`selftest --engines` 209/209（本机 `File.Delete` 虚拟化导致的偶发 SKIP 这次没出现）；`Test-Docs-Consistency` 43/43；改动的 `.ps1` 在 pwsh 7.6 下解析 0 错误、BOM 保留。
+
+
 ## V3.29.28 — 图片并发面后半：source 模式输入根锁、发布 TOCTOU（2026-12-08）
 
 复审第 ① 条的两个口子都在 source 模式：没有集中输出根，于是既不抢锁，发布也不设防。

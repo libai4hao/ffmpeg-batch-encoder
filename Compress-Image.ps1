@@ -1407,6 +1407,44 @@ foreach ($item in $items) {
         continue
     }
 
+    # V3.29.29：APNG 判定不需要 vips（自己扫 PNG 块），提到探测之前——探测下放后，
+    # 这是父进程还能零成本拦住的最后一道"动图"门禁。
+    if ($magic -eq "PNG") {
+        # V3.29.27：三态判定 + fail-closed。'unknown'（读不出来/结构不认识/首个 IDAT 在 1 MB 之外）
+        # 以前会被当成"静态"放行，而这正是这个函数要拦的那类文件。
+        $apngState = Test-PngHasAnimationControl $item.File.FullName
+        if ($apngState -ne 'static') {
+            $apngReason = if ($apngState -eq 'animated') {
+                "APNG（含 acTL，libvips 看不到这个块），转存会静默丢帧"
+            } else {
+                "无法确认是否 APNG（读不出块结构，或首个 IDAT 在 1 MB 之外），按动图跳过（fail-closed）"
+            }
+            $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_ANIMATED_OR_MULTIPAGE"; Reason = $apngReason; Probe = $null; TargetFormat = ""; ContainerFormat = $magic })
+            continue
+        }
+    }
+    if ($RequireCompleteFile) {
+        $complete = Test-SourceFileComplete $item.File.FullName $magic
+        if (-not $complete.Complete) {
+            $work.Add([pscustomobject]@{ Item = $item; Status = "FAILED"; Reason = $complete.Reason; Probe = $null; TargetFormat = ""; ContainerFormat = $magic })
+            continue
+        }
+    }
+
+    # 变量名不能叫 $targetFormat：PowerShell 变量名大小写不敏感，会直接改写参数 $TargetFormat，
+    # 结果是"第一个文件是 PNG 之后整批都变 PNG"（已踩过）。
+    $resolvedTargetFormat = Get-ImageTargetFormat $magic $TargetFormat
+
+    if (-not $WhatIf) {
+        # V3.29.29：探测下放。vipsheader 一次一个进程（几十到几百毫秒），以前全在父进程串行做，
+        # -MaxWorkers 只并行编码、探测照旧排队。这里不再探，交给真正处理该文件的 Invoke-OneImage：
+        # 并发模式下就是各 worker 自己并行探，串行模式下顺序与以前完全一致。
+        # 依赖探测的三道门禁（读头失败 / 多帧多页 / 格式白名单）随之下移，判定文案不变。
+        # -WhatIf 例外：预检清单要真结果，仍旧在父进程探。
+        $work.Add([pscustomobject]@{ Item = $item; Status = ""; Reason = ""; Probe = $null; TargetFormat = $resolvedTargetFormat; ContainerFormat = $magic })
+        continue
+    }
+
     $probe = Get-ImageProbe $item.File.FullName
     if (-not $probe.Ok) {
         $work.Add([pscustomobject]@{ Item = $item; Status = "FAILED"; Reason = "无法读取图片头：$($probe.Error)"; Probe = $null; TargetFormat = ""; ContainerFormat = "" })
@@ -1419,36 +1457,11 @@ foreach ($item in $items) {
         $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_ANIMATED_OR_MULTIPAGE"; Reason = "多帧/多页（n-pages=$($probe.Pages)），首版整体跳过"; Probe = $probe; TargetFormat = ""; ContainerFormat = $magic })
         continue
     }
-    if ($magic -eq "PNG") {
-        # V3.29.27：三态判定 + fail-closed。'unknown'（读不出来/结构不认识/首个 IDAT 在 1 MB 之外）
-        # 以前会被当成"静态"放行，而这正是这个函数要拦的那类文件。
-        $apngState = Test-PngHasAnimationControl $item.File.FullName
-        if ($apngState -ne 'static') {
-            $apngReason = if ($apngState -eq 'animated') {
-                "APNG（含 acTL，libvips 看不到这个块），转存会静默丢帧"
-            } else {
-                "无法确认是否 APNG（读不出块结构，或首个 IDAT 在 1 MB 之外），按动图跳过（fail-closed）"
-            }
-            $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_ANIMATED_OR_MULTIPAGE"; Reason = $apngReason; Probe = $probe; TargetFormat = ""; ContainerFormat = $magic })
-            continue
-        }
-    }
-
     if ($script:SupportedSourceFormats -notcontains $magic) {
         $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_UNSUPPORTED_FORMAT"; Reason = "首版不支持 $magic 输入（见方案 §4.1）"; Probe = $probe; TargetFormat = ""; ContainerFormat = $magic })
         continue
     }
-    if ($RequireCompleteFile) {
-        $complete = Test-SourceFileComplete $item.File.FullName $magic
-        if (-not $complete.Complete) {
-            $work.Add([pscustomobject]@{ Item = $item; Status = "FAILED"; Reason = $complete.Reason; Probe = $probe; TargetFormat = ""; ContainerFormat = $magic })
-            continue
-        }
-    }
 
-    # 变量名不能叫 $targetFormat：PowerShell 变量名大小写不敏感，会直接改写参数 $TargetFormat，
-    # 结果是"第一个文件是 PNG 之后整批都变 PNG"（已踩过）。
-    $resolvedTargetFormat = Get-ImageTargetFormat $magic $TargetFormat
     $work.Add([pscustomobject]@{ Item = $item; Status = ""; Reason = ""; Probe = $probe; TargetFormat = $resolvedTargetFormat; ContainerFormat = $magic })
 }
 
@@ -1729,6 +1742,22 @@ function New-Row([object]$Item, [string]$Status, [string]$Reason) {
     }
 }
 
+# V3.29.29：探测下放后，"读头失败 / 多帧多页 / 格式白名单"这三道门禁在 Invoke-OneImage 里收口。
+# 这些行既要保住判定文案（与下放前父进程一致），也要保住宽高/alpha/方向的记账，
+# 否则并发与串行的 CSV 会在"被跳过的行"上出现字段差异。
+function New-ProbeGateRow([object]$Item, [object]$Probe, [string]$Status, [string]$Reason, [string]$TargetFormat) {
+    $row = New-Row $Item $Status $Reason
+    $row.TargetFormat = $TargetFormat
+    # 探测成功才有像素信息可记；读头失败时按 New-Row 的默认值（0/false/1）出行。
+    if ($null -ne $Probe -and $Probe.Ok) {
+        $row.SourceWidth = $Probe.Width
+        $row.SourceHeight = $Probe.Height
+        $row.HasAlpha = [bool]$Probe.HasAlpha
+        $row.Orientation = [int]$Probe.Orientation
+    }
+    return $row
+}
+
 # ---------------------------------------------------------------------------
 # 单文件流水线
 # ---------------------------------------------------------------------------
@@ -1826,6 +1855,34 @@ function Remove-TempArtifacts([object]$Item, [object]$Target) {
 function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
     $item = $Entry.Item
     $probe = $Entry.Probe
+    if ($null -eq $probe) {
+        # V3.29.29：探测下放。扫描阶段只做魔数/扩展名/APNG/完整性这类不花钱的判定，
+        # 真正处理这个文件的一方（并发模式下是某个 worker）才 vipsheader 一次，于是探测也跟着并行。
+        # 依赖探测的三道门禁在这里收口，顺序与文案与下放前的父进程逐字一致：
+        # 先"读头失败"，再"多帧多页"（动画 GIF 应该报多帧，而不是笼统的不支持），最后才是格式白名单。
+        $probe = Get-ImageProbe $item.File.FullName
+        $gateStatus = ""
+        $gateReason = ""
+        if (-not $probe.Ok) {
+            $gateStatus = "FAILED"
+            $gateReason = "无法读取图片头：$($probe.Error)"
+        } elseif ($probe.Pages -gt 1) {
+            $gateStatus = "SKIPPED_ANIMATED_OR_MULTIPAGE"
+            $gateReason = "多帧/多页（n-pages=$($probe.Pages)），首版整体跳过"
+        } elseif ($script:SupportedSourceFormats -notcontains [string]$Entry.ContainerFormat) {
+            $gateStatus = "SKIPPED_UNSUPPORTED_FORMAT"
+            $gateReason = "首版不支持 $($Entry.ContainerFormat) 输入（见方案 §4.1）"
+        }
+        if (-not [string]::IsNullOrEmpty($gateStatus)) {
+            $gateRow = New-ProbeGateRow -Item $item -Probe $probe -Status $gateStatus -Reason $gateReason -TargetFormat $Entry.TargetFormat
+            if ($gateStatus -eq "FAILED") {
+                Write-Log "失败 | $($item.RelativePath)：$gateReason" "ERROR" "file-failed" @{ source = $item.File.FullName; reason = $gateReason }
+            } else {
+                Write-Log ("跳过 {0}：{1}" -f $item.RelativePath, $gateReason) "WARN" "file-skipped" @{ source = $item.File.FullName; status = $gateStatus }
+            }
+            return $gateRow
+        }
+    }
     $target = Get-ImageOutputTarget $item
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $row = New-Row $item "FAILED" ""
@@ -2228,6 +2285,23 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
 # 设计约束：并发是"允许同时压几张"，不是"能压多快"。三层限流 + 进程级隔离，
 # 目的是让机器在跑批时仍然可用、且不会因为峰值内存被系统杀掉。
 # ---------------------------------------------------------------------------
+# 单 worker 峰值 ≈ 解码 + 变换 + 保存 ≈ 8 倍像素字节（经验系数，偏保守），加 96MB 进程开销。
+# V3.29.29：探测下放后 $Entries 里通常没有 Probe，峰值锚点改为"探最大的那个源文件"，
+# 公式只留这一份，两条路径共用，避免改一处漏一处。
+function Get-ImagePeakBytes([object]$Probe) {
+    if ($null -eq $Probe -or -not $Probe.Ok) { return 0L }
+    $pixels = [double]$Probe.Width * [double]$Probe.Height
+    if ($pixels -le 0) { return 0L }
+    $bands = if ($Probe.Bands -gt 0) { [int]$Probe.Bands } else { 4 }
+    $sampleBytes = switch ([string]$Probe.BandFormat) {
+        "ushort" { 2 } "short" { 2 }
+        "uint" { 4 } "int" { 4 } "float" { 4 }
+        "double" { 8 }
+        default { 1 }
+    }
+    return [long]($pixels * $bands * $sampleBytes * 8) + [long](96MB)
+}
+
 function Get-EffectiveWorkerCount([int]$Requested, [object[]]$Entries) {
     $cores = [Environment]::ProcessorCount
     $coreCap = [math]::Max(1, [math]::Min(8, $cores - 1))
@@ -2236,21 +2310,27 @@ function Get-EffectiveWorkerCount([int]$Requested, [object[]]$Entries) {
         Write-Log "并发数被 CPU 上限削减：请求 $Requested，实际 $count（逻辑核 $cores，硬上限 $coreCap）" "WARN" "workers-cpu-capped" @{ requested = $Requested; effective = $count; cores = $cores }
     }
 
-    # 单 worker 峰值 ≈ 解码 + 变换 + 保存 ≈ 8 倍像素字节（经验系数，偏保守），加 96MB 进程开销。
     $maxPeak = 0L
     foreach ($entry in $Entries) {
-        if ($null -eq $entry.Probe) { continue }
-        $pixels = [double]$entry.Probe.Width * [double]$entry.Probe.Height
-        if ($pixels -le 0) { continue }
-        $bands = if ($entry.Probe.Bands -gt 0) { [int]$entry.Probe.Bands } else { 4 }
-        $sampleBytes = switch ([string]$entry.Probe.BandFormat) {
-            "ushort" { 2 } "short" { 2 }
-            "uint" { 4 } "int" { 4 } "float" { 4 }
-            "double" { 8 }
-            default { 1 }
-        }
-        $peak = [long]($pixels * $bands * $sampleBytes * 8) + [long](96MB)
+        $peak = Get-ImagePeakBytes $entry.Probe
         if ($peak -gt $maxPeak) { $maxPeak = $peak }
+    }
+    if ($maxPeak -le 0 -and $Entries.Count -gt 0) {
+        # V3.29.29：探测已下放到处理环节，整批都还没有 Probe，上面这轮算不出峰值。
+        # 直接退回 512MB 定值会让"整批大图"被明显高估并发（一个 1 亿像素的 TIFF 峰值远超定值）。
+        # 折中：只探"源文件最大"的那一个当锚点——一次 vipsheader 换一个真实量级的上限。
+        # 文件最大不等于像素最多，但比定值接近得多；上界仍由"空闲内存 45%"兜住。
+        $anchor = $null
+        foreach ($entry in $Entries) {
+            if ($null -eq $entry.Item -or $null -eq $entry.Item.File) { continue }
+            if ($null -eq $anchor -or [long]$entry.Item.File.Length -gt [long]$anchor.Item.File.Length) { $anchor = $entry }
+        }
+        if ($null -ne $anchor) {
+            $maxPeak = Get-ImagePeakBytes (Get-ImageProbe $anchor.Item.File.FullName)
+            if ($maxPeak -gt 0) {
+                Write-Log ("单 worker 峰值按最大源文件探测：{0}（{1}）" -f $anchor.Item.RelativePath, (Format-ByteSize $maxPeak)) "INFO" "workers-peak-anchored" @{ anchor = $anchor.Item.File.FullName; peakBytes = $maxPeak }
+            }
+        }
     }
     if ($maxPeak -le 0) { $maxPeak = [long](512MB) }
 

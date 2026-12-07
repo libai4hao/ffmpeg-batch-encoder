@@ -1,6 +1,6 @@
 # 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.29.28（2026-12-08）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
+行号基准：**V3.29.29（2026-12-08）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
@@ -310,7 +310,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家；"不抽公共模块"这条在抽公共库之后只对编码/清单逻辑成立，纯函数与队列小工具已统一到 `lib\Fbe.Common.ps1`。
 
-**实现状态（Phase 2 / Phase 3 / Phase 4 / 受限并发 / Phase 5 部分均已交付）**：`Compress-Image.ps1`（按函数名定位，行数与函数数随补丁变化），覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发、与视频侧一致的防休眠都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 65 项断言并把 10.4 的触点、并发限流与 policy 参数透传变成可执行断言。`Test-Image-Regression.ps1`（12 组 / 36 项）、`Test-Image-Format-Safety.ps1`（25 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（11 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（16 项）、`Test-Image-Benchmark.ps1`（14 项）均于 2026-12-01 交付，首轮全绿，合计 148 项。Phase 4 已交付：`Benchmark-Image-Profile.ps1`（矩阵跑真实流水线 + PSNR/SSIM + 峰值内存采样，输出 CSV/JSON/Markdown），首轮结果在 `docs/IMAGE-QUALITY-BENCHMARK.md`。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
+**实现状态（Phase 2 / Phase 3 / Phase 4 / 受限并发 / Phase 5 部分均已交付）**：`Compress-Image.ps1`（按函数名定位，行数与函数数随补丁变化），覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发、与视频侧一致的防休眠都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 65 项断言并把 10.4 的触点、并发限流与 policy 参数透传变成可执行断言。`Test-Image-Regression.ps1`（13 组 / 41 项）、`Test-Image-Format-Safety.ps1`（25 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（11 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（16 项）、`Test-Image-Benchmark.ps1`（14 项）均于 2026-12-01 交付，首轮全绿，合计 163 项。Phase 4 已交付：`Benchmark-Image-Profile.ps1`（矩阵跑真实流水线 + PSNR/SSIM + 峰值内存采样，输出 CSV/JSON/Markdown），首轮结果在 `docs/IMAGE-QUALITY-BENCHMARK.md`。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
 
 ### 10.1 `Compress-Image.ps1` 分区
 
@@ -321,13 +321,13 @@ V3.10 的两类改动可以作为另外两个模板：
 | 路径与输入 | 已交付 | 多输入根规范化、枚举、相对路径、`-InputName` 标签（数量必须与 `-InputPath` 一致）；重叠输入根（如 `D:\a` 与 `D:\a\sub`）按完整路径去重，同一物理文件只处理一次，丢弃数写 `batch-input-duplicates-merged`（V3.29.27）；递归用 `Get-ChildItem -File` 不穿符号链接目录；扫描时排除 `_logs`、`*.partial.*`、`*.image-batch.json`、`*.optimized.*`；`-OutputMode external`（默认，行为不变）输出根与输入根互相嵌套时启动即拒绝，`source` 产物落各源文件父目录命名 `<base>.optimized.<target-ext>`、与 `-OutputPath` 互斥；V3.29.28 起 source 模式按**输入根**逐个抢命名互斥量（`Initialize-SourceRootMutexes`，重叠根在父根上撞车），抢不到整批 `SKIPPED_LOCKED`，不再「跳过一切锁」 |
 | 目标预检 | 已交付 | `Get-ImageOutputTarget` 一次算齐最终/临时路径；`Assert-NoOutputCollision` 编码前全批次查重（`OrdinalIgnoreCase`，`-Overwrite` 不豁免）；V3.29.27 起再加一道输出卷磁盘预检：需求 = max(512 MB, 源总量 × 60%)，不够整批 `batch-disk-space-insufficient` + exit 2，读不到可用空间降级为 `image-disk-space-unknown` 并继续 |
 | 进程执行 | 已交付 | `ProcessStartInfo.ArgumentList`、`-FileTimeoutSeconds`、超时 `Kill($true)`（V3.29.8 起捕获与强杀委托 `lib\Fbe.Common.ps1` 的 `Invoke-CapturedNative`：stderr 边跑边落盘、排空有上限）；禁止 `Invoke-Expression` / `cmd /c` 拼串 |
-| 探测 | 已交付 | 门禁顺序：魔数 → "明确不支持"清单（HEIC/ISOBMFF/JXL/PDF/PSD/SVG/TGA 与 RAW 扩展名，不送引擎；TIFF/BMP/AVIF 已改为支持输入）→ `vipsheader -a` 拿全字段（宽高/页数/orientation/band/interpretation/位深/ICC）→ `n-pages`/`acTL` →（`-RequireCompleteFile` 时）尾部结束标记 → 支持矩阵。容器格式由 `Get-MagicFormat` 判（含 PSD、SVG 文本嗅探、TGA 尾部签名），扩展名只做初筛 |
+| 探测 | 已交付 | 门禁顺序：魔数 → "明确不支持"清单（HEIC/ISOBMFF/JXL/PDF/PSD/SVG/TGA 与 RAW 扩展名，不送引擎；TIFF/BMP/AVIF 已改为支持输入）→ `acTL` →（`-RequireCompleteFile` 时）尾部结束标记 →（`-WhatIf`）`vipsheader -a` 拿全字段 → `n-pages` → 支持矩阵。**V3.29.29 起 `vipsheader` 只由真正处理该文件的一方执行**（并发模式是 worker、串行模式是主循环），父进程不再代劳，`n-pages` 与格式白名单两道门禁随之在 `Invoke-OneImage` 里收口；`-WhatIf` 例外，预览仍全探。容器格式由 `Get-MagicFormat` 判（含 PSD、SVG 文本嗅探、TGA 尾部签名），扩展名只做初筛 |
 | 策略 | 已交付 | photo/graphics × 目标格式 × 缩放 × 元数据 × 背景色；不默认缩放/转格式/去元数据；特殊输入拒绝而非降级 |
 | 编码 | 已交付 | 单进程多段：autorot →（flatten）→（thumbnail 缩放）→ 保存到 `.partial`；中间文件同目录、失败必清 |
 | 校验 | 已交付 | 结构层：回读容器魔数、位深（同格式时）、尺寸、页数、alpha；完整层：`vips --vips-fatal avg` 整幅解码（发布前，`-NoDecodeVerify` 可跳）；续跑复用另有结构复核与可选的 `-VerifyExistingDecode` |
 | 续跑 | 已交付 | `Get-ResumeDecision` 五态：untracked / stale / invalid / exists / 继续处理；判定依据 = 清单 schemaVersion → 策略签名 → 源长度 + mtime ticks（清单写 `source.lastWriteUtcTicks`；旧清单回退解析 ISO 串）+ SHA-256（`-ResumeFingerprint hash` 默认、`metadata` 为弱口径）→ 产物结构 |
 | 发布与记账 | 已交付 | 完整解码通过后发布 → 写清单（`.tmp` → `Move`）→ 文本日志 + JSONL 事件 + CSV 行 + summary；V3.29.28 起发布走 `lib\Fbe.Common.ps1` 的 `Publish-FileAtomically`：默认只创建不覆盖（目标已存在即失败），`-Overwrite` 明确放行时才原子 Replace；最后一刻出现的同名文件写 `file-publish-race-existing` 并按既有产物判定 |
-| 并发 | 已交付（默认串行） | 两层含义分开看：① **互斥**——输出根级命名互斥量防"两个实例互相踩"，抢不到整批 `SKIPPED_LOCKED`，`ReleaseMutex` 在批次主体的 `finally` 里执行（空输入、`-WhatIf`、预检抛错都会释放），并接管 `AbandonedMutexException`；② **并发**——`-MaxWorkers N` 起 worker 子进程处理切片，默认 1 即原串行语义。父进程持锁、只做扫描/分片/合并/出报表；子进程不扫目录、不探测、不抢互斥量、每进程单线程 vips、优先级 `BelowNormal`；source 模式没有集中输出根，改为按输入根逐个抢锁（V3.29.28）：Global 建不出来才降级 Local，建得出来却抢不到就是有人在跑；有效并发受 `min(8, 逻辑核-1)`、空闲内存 45%、候选张数三层约束，削减写 `workers-*` 事件 |
+| 并发 | 已交付（默认串行） | 两层含义分开看：① **互斥**——输出根级命名互斥量防"两个实例互相踩"，抢不到整批 `SKIPPED_LOCKED`，`ReleaseMutex` 在批次主体的 `finally` 里执行（空输入、`-WhatIf`、预检抛错都会释放），并接管 `AbandonedMutexException`；② **并发**——`-MaxWorkers N` 起 worker 子进程处理切片，默认 1 即原串行语义。父进程持锁、只做扫描/分片/合并/出报表；子进程不扫目录、不抢互斥量、每进程单线程 vips、优先级 `BelowNormal`；V3.29.29 起探测也下放，作业文件不再带 `probe`，各 worker 自己 `vipsheader`；source 模式没有集中输出根，改为按输入根逐个抢锁（V3.29.28）：Global 建不出来才降级 Local，建得出来却抢不到就是有人在跑；有效并发受 `min(8, 逻辑核-1)`、空闲内存 45%、候选张数三层约束，削减写 `workers-*` 事件；峰值锚点取自"源文件最大的那一张"（`workers-peak-anchored`） |
 
 ### 10.2 关键函数边界（实际函数名）
 
@@ -337,7 +337,7 @@ V3.10 的两类改动可以作为另外两个模板：
 - `Get-MagicFormat`：按文件头魔数判容器（JPEG/PNG/GIF/BMP/TIFF/WebP/JXL/ISO-BMFF(HEIC·AVIF)/PDF/PSD），外加 SVG 文本嗅探与 TGA 尾部 `TRUEVISION-XFILE` 签名；认不出来返回 `UNKNOWN`，由调用方区分"损坏"与"不支持"。
 - `Test-PngHasAnimationControl`：自己扫 PNG 的 `acTL` 块——libvips 对 APNG 完全不可见，这是唯一能拦住"静默丢帧"的手段。V3.29.27 起返回 `animated`/`static`/`unknown` 三态并 fail-closed：签名不符、块头读不满、`length` 越界、前 1 MB 内走不到 IDAT、任何异常都判 `unknown`（按动图跳过），只有确认无 `acTL` 才放行。
 - `Test-SourceFileComplete`：`-RequireCompleteFile` 的落地实现，只读文件尾部（最多 64 KB）判结束标记：JPEG `FF D9`、PNG `IEND` 连同固定 CRC `AE 42 60 82`（八个字节，避免 IDAT 里恰好出现 `IEND` 四字节）、WebP RIFF 声明长度与实际一致。尾部读不动按 fail-closed 判不完整（V3.15 之前是 fail-open）；GIF 的 `0x3B` 分支在 V3.15 删除（GIF 在格式白名单之前就被拦下，从来执行不到）。存在原因：截断的 JPEG 会被 libvips 容错解码（补灰）并通过完整解码验证。默认不调用，保持历史行为。
-- `Get-ImageProbe`：一次 `vipsheader -a` 解析全字段（宽高/页数/orientation/bands/interpretation/BandFormat/ICC），`-a` 对 blob 只写"N bytes of binary data"。
+- `Get-ImageProbe`：一次 `vipsheader -a` 解析全字段（宽高/页数/orientation/bands/interpretation/BandFormat/ICC），`-a` 对 blob 只写"N bytes of binary data"。V3.29.29 起调用点只有两处：`-WhatIf` 的预检，以及 `Invoke-OneImage` 进门时按需探；`Get-ImagePeakBytes` 把"峰值 = 像素×通道×样本字节×8 + 96 MB"收敛成一份公式。
 - `Get-AlphaFromHeader`：由 interpretation + bands 判 alpha（该版本无 `srgba`，4 band + srgb 即带 alpha）。
 - `Convert-EnumToken`：把 `((VipsBandFormat) VIPS_FORMAT_USHORT)` 归一成 `ushort`。
 - `Get-ImageTargetFormat` / `Get-OutputExtension`：源格式 + `-TargetFormat` → 实际输出格式与扩展名。`-TargetFormat Source` 时 TIFF/BMP 例外地映射到 PNG（不做 `tiffsave`/`bmpsave`）、AVIF 映射到 JPEG（有损源，落 PNG 会暴涨），其余格式原样返回（**不要把结果赋值给与参数同名的变量**，PowerShell 大小写不敏感，会覆盖参数）。
@@ -346,9 +346,9 @@ V3.10 的两类改动可以作为另外两个模板：
 - `Get-SaveArguments`：按格式产出保存器参数（`--keep all`、Q/compression/effort/lossless/exact）。
 - `Get-JpegPassthrough`：读 `image-profiles.json` 的 `jpeg.passthrough`（graphics 档用）。
 - Phase 2 新增件：`Get-FileSha256`、`Get-PolicyDescriptor` / `Get-PolicySignature`（对"会改变产物字节"的决策做规范串哈希）、`Get-ManifestPath` / `Read-ImageManifest` / `Write-ImageManifest`、`Test-OutputStructure`、`Test-ImageSourceUnchanged`、`Invoke-FullDecodeVerify`、`ConvertTo-CsvField` / `Add-CsvRow`、`Get-ResumeDecision`。
-- `New-Row` / `Remove-TempArtifacts` / `Invoke-OneImage`：行记录、临时文件清理、单文件流水线。
+- `New-Row` / `Remove-TempArtifacts` / `Invoke-OneImage`：行记录、临时文件清理、单文件流水线。V3.29.29 起 `Invoke-OneImage` 在 `Entry.Probe` 为空时先探一次再判"读头失败/多帧多页/格式白名单"，跳过行由 `New-ProbeGateRow` 生成（宽高/alpha/方向照样记账，串行与并发的 CSV 字段因此不会分叉）。
 - 并发新增件：`Get-EffectiveWorkerCount`（三层限流，返回真正生效的 worker 数，削减时写 `workers-cpu-capped`/`workers-memory-capped`）、`Invoke-ImageWorkerBatch`（写 `jobs-image-*.json` → 起 N 个 `pwsh -File` 子进程 → 收集 `worker-image-*-w<i>.json` → 按原顺序合并行，缺行补 `FAILED`）。内部参数 `-WorkerJobsFile`/`-WorkerIndex`/`-WorkerCount`/`-WorkerResultFile`/`-RunIdOverride`/`-WorkerParentPid` 只由父进程传，不供手工调用；`$script:WorkerMode` 与全局开关 `if (-not $script:WorkerMode)` 决定是否抢互斥量、是否写 CSV/summary。
-- `Write-Log`：文本日志 + JSONL 事件双写，事件名与视频侧同风格（`batch-start`/`file-success`/`file-skipped`/`file-skipped-exists`/`file-skipped-existing-state`/`file-skipped-locked`/`file-failed`/`file-skipped-not-smaller`/`file-output-larger-than-source`/`file-failed-alpha-background`/`batch-finish`；V3.29.27 追加 `batch-input-duplicates-merged`/`image-disk-space-ok`/`image-disk-space-unknown`/`batch-disk-space-insufficient`；V3.29.28 追加 `file-publish-race-existing`/`mutex-unavailable`）。
+- `Write-Log`：文本日志 + JSONL 事件双写，事件名与视频侧同风格（`batch-start`/`file-success`/`file-skipped`/`file-skipped-exists`/`file-skipped-existing-state`/`file-skipped-locked`/`file-failed`/`file-skipped-not-smaller`/`file-output-larger-than-source`/`file-failed-alpha-background`/`batch-finish`；V3.29.27 追加 `batch-input-duplicates-merged`/`image-disk-space-ok`/`image-disk-space-unknown`/`batch-disk-space-insufficient`；V3.29.28 追加 `file-publish-race-existing`/`mutex-unavailable`；V3.29.29 追加 `workers-peak-anchored`）。
 
 清单字段（`<产物>.image-batch.json`，`schemaVersion=1`）：`imagePolicyVersion`、`policySignature`、`profile`、`policy{...}`、`source{fullPath,length,lastWriteTimeUtc,lastWriteUtcTicks,sha256}`、顶层 `fingerprintMode`、`output{fileName,length,width,height,format,bandFormat,hasAlpha,pages}`、`verification{structureVerified,fullDecodeVerified,fullDecodeVerifiedAt,decodeVerifySkipped}`、`tool{vipsVersion,vipsPath}`、`runId`、`createdAt`。**改动这里要同时改 `Get-ResumeDecision` 与 `Read-ImageManifest`，否则旧清单会被当成 untracked。**
 
@@ -386,7 +386,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | 测试 | 边界 | 状态 |
 |---|---|---|
 | `Test-Image-Environment.ps1` | 版本与路径同目录、逐格式 loader/saver、`jpegsave` 丢 alpha、`flatten`、`keep=all/none/默认`、`copy` 的 keep 语法、`autorot` 1–8、`n-pages` 三态与 APNG、`--vips-fatal` 退出码、尾随垃圾不误杀、CMYK、16-bit、线程 vs 进程并发、峰值内存 | 已交付 |
-| `Test-Image-Regression.ps1` | 批量与报表、幂等续跑、源指纹（只改 mtime / 同长度篡改）、既有产物三态、graphics 直通、格式门禁（TIFF、伪装扩展名）、输出碰撞整批拒绝、空目录与 `-WhatIf`、透明转 JPEG、`-MaxLongEdge`、验证等级升级、串行 vs `-MaxWorkers 2` 逐字节一致 | 已交付（12 组 / 36 项，2026-12-04 在 pwsh 7.6.4 + libvips 8.18.8 上 36 PASS / 0 FAIL） |
+| `Test-Image-Regression.ps1` | 批量与报表、幂等续跑、源指纹（只改 mtime / 同长度篡改）、既有产物三态、graphics 直通、格式门禁（TIFF、伪装扩展名）、输出碰撞整批拒绝、空目录与 `-WhatIf`、透明转 JPEG、`-MaxLongEdge`、验证等级升级、串行 vs `-MaxWorkers 2` 逐字节一致、探测下放（作业文件 `probe` 全为 null、多帧 GIF 在 worker 里被判跳、串/并发状态与宽高一致、`-WhatIf` 仍由父进程探） | 已交付（13 组 / 41 项，2026-12-08 在 pwsh 7.6.4 + libvips 8.18.8 上 41 PASS / 0 FAIL；V3.29.29 追加「探测下放」5 项） |
 | `Test-Image-Metadata.ps1` | 灰度保持 1 band `b-w`、CMYK 保持 4 band（不自动转 sRGB）、alpha 保留且报表 `HasAlpha=True`、EXIF Orientation=6 被 autorot 摆正（宽高互换）并归一为 1、重编码后 IFD0 的 Make/Model/DateTime 原样保留 | 已交付（11 项，2026-12-01 全绿；ICC/XMP/16-bit 待真实素材） |
 | `Test-Image-Format-Safety.ps1` | GIF/APNG/动画 WebP 整体跳过、零字节判 FAILED 且无产物、截断文件结论与产物一致、尾部垃圾仍 `FULL_DECODE`、伪装扩展名判 `SKIPPED_FORMAT_MISMATCH`、`-RequireCompleteFile` 打开后截断源 `FAILED` 且无产物 | 已交付（25 项，2026-12-08 全绿；V3.29.27 追加 APNG 无法确认与磁盘预检） |
 | `Test-Image-Filename.ps1` | 中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录均 `SUCCESS` 且基名不变形、大写扩展名落小写、全角句点伪扩展名不算候选（exit 2）、怪文件名幂等续跑 | 已交付（10 项，2026-12-01 全绿） |

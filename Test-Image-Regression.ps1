@@ -191,6 +191,23 @@ function New-TiffSample {
     if (Test-Path -LiteralPath $windowsPath) { Remove-Item -LiteralPath $windowsPath -Force }
 }
 
+function New-AnimatedGif {
+    # 两帧上下拼接 + --page-height：一个真正多帧的 GIF（n-pages=2），
+    # 用来验证"多帧门禁随探测一起下放后，串行与并发给出同样的结论"。
+    param([string]$Path, [string]$WorkDir, [int]$Width = 320, [int]$Height = 240)
+    $first = ConvertTo-VipsPath (Join-Path $WorkDir "frame1.v")
+    $second = ConvertTo-VipsPath (Join-Path $WorkDir "frame2.v")
+    $tall = ConvertTo-VipsPath (Join-Path $WorkDir "tall.v")
+    Invoke-Vips @("gaussnoise", $first, "$Width", "$Height", "--mean", "100", "--sigma", "10") | Out-Null
+    Invoke-Vips @("gaussnoise", $second, "$Width", "$Height", "--mean", "160", "--sigma", "10") | Out-Null
+    Invoke-Vips @("join", $first, $second, $tall, "vertical") | Out-Null
+    Invoke-Vips @("gifsave", $tall, (ConvertTo-VipsPath $Path), "--page-height", "$Height") | Out-Null
+    foreach ($temp in @($first, $second, $tall)) {
+        $windowsPath = $temp -replace '/', '\'
+        if (Test-Path -LiteralPath $windowsPath) { Remove-Item -LiteralPath $windowsPath -Force }
+    }
+}
+
 # ---------------------------------------------------------------------------
 # 调用主脚本与读取结果
 # ---------------------------------------------------------------------------
@@ -596,6 +613,64 @@ try {
             $consoleLogs = @(Get-ChildItem -LiteralPath (Join-Path $outParallel "_logs") -Filter "worker-image-*.console.log" -ErrorAction SilentlyContinue)
             Add-Result "并发一致性" "worker 控制台日志落盘" "≥1 个 console.log" "$($consoleLogs.Count) 个" $(if ($consoleLogs.Count -ge 1) { "PASS" } else { "FAIL" })
         }
+    }
+
+    # =======================================================================
+    # 用例 13：探测下放（V3.29.29）
+    #   非 -WhatIf 批次里父进程不再串行 vipsheader：作业文件的 entry.probe 全为 null，
+    #   像素信息由真正处理该文件的一方探出来；于是"多帧/多页"这类依赖探测的判定随之下移，
+    #   串行与并发必须仍给出逐条相同的结果。-WhatIf 例外，预览仍旧由父进程探。
+    # =======================================================================
+    Test-Case "探测下放" {
+        $dir = New-CaseDir "probe-defer"
+        $src = Join-Path $dir "src"
+        $outSerial = Join-Path $dir "out"
+        $outParallel = Join-Path $dir "out2"
+        New-NoiseJpeg (Join-Path $src "k1.jpg") 1200 900
+        New-NoiseJpeg (Join-Path $src "k2.jpg") 1200 900
+        New-AnimatedGif -Path (Join-Path $src "anim.gif") -WorkDir $src
+
+        $serial = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outSerial, "-LogDirectory", (Join-Path $outSerial "_logs"), "-Profile", "photo", "-Quality", "70", "-VipsPath", $script:Vips, "-MaxWorkers", "1", "-ExitWithCode")
+        $parallel = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outParallel, "-LogDirectory", (Join-Path $outParallel "_logs"), "-Profile", "photo", "-Quality", "70", "-VipsPath", $script:Vips, "-MaxWorkers", "2", "-ExitWithCode")
+        Add-Result "探测下放" "串行与并发退出码" "0 / 0" "$($serial.ExitCode) / $($parallel.ExitCode)" $(if ($serial.ExitCode -eq 0 -and $parallel.ExitCode -eq 0) { "PASS" } else { "FAIL" })
+
+        # 作业文件是父进程交给 worker 的全部输入：probe 字段全为 null 才说明探测确实没在父进程发生。
+        $jobs = @(Get-ChildItem -LiteralPath (Join-Path $outParallel "_logs") -Filter "jobs-image-*.json" -ErrorAction SilentlyContinue)
+        $jobActual = "作业文件缺失"
+        $jobOk = $false
+        if ($jobs.Count -ge 1) {
+            $payload = [IO.File]::ReadAllText($jobs[0].FullName, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
+            $entries = @($payload.entries)
+            $nullCount = @($entries | Where-Object { $null -eq $_.probe }).Count
+            $jobActual = "$nullCount/$($entries.Count) 条 probe=null"
+            $jobOk = ($entries.Count -ge 3 -and $nullCount -eq $entries.Count)
+        }
+        Add-Result "探测下放" "作业文件不再下发 probe" "3/3 条 probe=null" $jobActual $(if ($jobOk) { "PASS" } else { "FAIL" })
+
+        # 多帧 GIF 的门禁现在跑在处理端：串行/并发必须给出同一结论，且宽高照样记账。
+        $rowsSerial = Get-ReportRows $outSerial
+        $rowsParallel = Get-ReportRows $outParallel
+        $gifSerial = $rowsSerial | Where-Object File -eq "anim.gif"
+        $gifParallel = $rowsParallel | Where-Object File -eq "anim.gif"
+        $gifStatus = if ($null -eq $gifParallel) { "缺行" } else { [string]$gifParallel.Status }
+        Add-Result "探测下放" "多帧 GIF 在处理端被判跳" "SKIPPED_ANIMATED_OR_MULTIPAGE" $gifStatus $(if ($gifStatus -eq "SKIPPED_ANIMATED_OR_MULTIPAGE") { "PASS" } else { "FAIL" })
+
+        $mismatch = @()
+        foreach ($name in @("anim.gif", "k1.jpg", "k2.jpg")) {
+            $a = $rowsSerial | Where-Object File -eq $name
+            $b = $rowsParallel | Where-Object File -eq $name
+            $sa = if ($null -eq $a) { "缺行" } else { "$($a.Status)|$($a.Reason)" }
+            $sb = if ($null -eq $b) { "缺行" } else { "$($b.Status)|$($b.Reason)" }
+            if ($sa -ne $sb) { $mismatch += ("{0}: [{1}] vs [{2}]" -f $name, $sa, $sb) }
+        }
+        $widthOk = ($null -ne $gifParallel -and [int]$gifParallel.SourceWidth -eq 320 -and [int]$gifParallel.SourceHeight -eq 240)
+        Add-Result "探测下放" "跳过行的结论与宽高一致" "3 条状态/原因相同且 320x240" $(if ($mismatch.Count -eq 0) { "状态一致；宽高=$($gifParallel.SourceWidth)x$($gifParallel.SourceHeight)" } else { $mismatch -join "; " }) $(if ($mismatch.Count -eq 0 -and $widthOk) { "PASS" } else { "FAIL" })
+
+        # -WhatIf 仍走父进程探测：预览清单里必须已经标出"多帧跳过"，而不是含糊的 PLANNED。
+        $outWhatIf = Join-Path $dir "out3"
+        $whatIf = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outWhatIf, "-LogDirectory", (Join-Path $outWhatIf "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-WhatIf")
+        $previewed = ($whatIf.Output -match 'anim\.gif\s+SKIPPED_ANIMATED_OR_MULTIPAGE')
+        Add-Result "探测下放" "-WhatIf 预览仍在父进程探" "anim.gif=SKIPPED_ANIMATED_OR_MULTIPAGE" $(if ($previewed) { "预览已标出" } else { "预览未见该状态" }) $(if ($previewed) { "PASS" } else { "FAIL" })
     }
 } finally {
     $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count
