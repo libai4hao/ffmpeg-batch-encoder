@@ -43,6 +43,11 @@ param(
     # sibling *.hevc.mp4 beside each input. The source mode uses sidecar manifests to avoid rescanning
     # generated outputs and always writes to a different filename from the original.
     [ValidateSet("external","source")][string]$OutputMode = "external",
+    # V3.29.14: keep *.ffmpeg-batch.json sidecars out of the source tree. When set, the manifest for
+    # each output is written to (and looked up from) this directory instead of <output>.ffmpeg-batch.json.
+    # The lookup key is the absolute output path, so a later run finds it again even though the file
+    # is no longer adjacent — resume keeps working. Empty (default) = historical behaviour.
+    [string]$ManifestDirectory = "",
     # In source-output mode, generated *.hevc.mp4 siblings are not treated as new sources on the
     # next run. Set this only when a genuine source file intentionally uses that suffix.
     [switch]$IncludeHevcNamedSources,
@@ -365,6 +370,24 @@ if ($script:ListMode) {
     }
 }
 $script:SourceOutputMode = ($OutputMode -eq "source")
+# V3.29.14: 清单集中存放（队列在"源文件旁"模式下用来避免 sidecar 落进素材目录）。
+# 只影响清单的读写路径，产物、临时文件与续跑键都不变。
+$script:ManifestRoot = ""
+if (-not [string]::IsNullOrWhiteSpace($ManifestDirectory)) {
+    $manifestDirFull = ""
+    $resolvedManifestDir = Resolve-Path -LiteralPath $ManifestDirectory -ErrorAction SilentlyContinue
+    if ($null -ne $resolvedManifestDir) { $manifestDirFull = Normalize-FullPath $resolvedManifestDir.Path }
+    if ([string]::IsNullOrWhiteSpace($manifestDirFull)) {
+        try {
+            [void][IO.Directory]::CreateDirectory($ManifestDirectory)
+            $manifestDirFull = Normalize-FullPath $ManifestDirectory
+        } catch {
+            throw "清单目录不可建：$ManifestDirectory | $($_.Exception.Message)"
+        }
+    }
+    $script:ManifestRoot = $manifestDirFull
+}
+
 if ($script:SourceOutputMode) {
     if (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
         throw "-OutputMode source 与 -OutputPath 不能同时指定；源目录模式会自动将输出放在每个源文件旁边。"
@@ -2149,6 +2172,12 @@ function Get-VideoFiles([string]$Path, [bool]$Recurse, [bool]$IsDirectory) {
             # "xxx.partial.mp4" is a normal source and must not disappear from the scan without a word.
             if ($item.Name -match '(?i)\.partial\.mp4(?:\.estimate\.mp4)?$') { $ownProducts.Add($item); continue }
             if (Test-Path -LiteralPath ($item.FullName + ".ffmpeg-batch.json")) { $ownProducts.Add($item); continue }
+            # V3.29.14：清单集中存放时，靠"产物旁边有没有 sidecar"认不出自己的产物了。
+            # 产物自己就是清单的命名键（清单名 = 产物路径哈希），直接按这个文件算回去。
+            if (-not [string]::IsNullOrWhiteSpace($script:ManifestRoot) -and
+                (Test-Path -LiteralPath (Get-ManifestFilePath $item.FullName))) {
+                $ownProducts.Add($item); continue
+            }
             if (-not $IncludeHevcNamedSources -and $item.Name -match '(?i)\.hevc\.mp4$') { $ownProducts.Add($item); continue }
         }
         $items.Add($item)
@@ -2176,6 +2205,16 @@ function Get-RelativeFilePath([System.IO.FileInfo]$File) {
 }
 
 
+function Get-ManifestFilePath([string]$Dest) {
+    # V3.29.14：清单落点的唯一出口。默认仍是 <产物>.ffmpeg-batch.json（历史行为）；
+    # 指定 -ManifestDirectory 时集中存放，文件名用"产物名 + 产物绝对路径哈希"，
+    # 这样同一产物在下一次运行（甚至换了 job 目录）仍能按路径算回同一个清单。
+    if ([string]::IsNullOrWhiteSpace($script:ManifestRoot)) { return ($Dest + ".ffmpeg-batch.json") }
+    $full = [IO.Path]::GetFullPath($Dest)
+    $hash = Get-StringSha256 ($full.ToLowerInvariant())
+    return (Join-Path $script:ManifestRoot ([IO.Path]::GetFileName($full) + "-" + $hash.Substring(0, 16) + ".ffmpeg-batch.json"))
+}
+
 function Get-OutputTarget([System.IO.FileInfo]$File) {
     # Single source of truth for "which file does this source produce". The batch-level collision
     # preflight and Invoke-One must derive the destination through this same function: if the two
@@ -2201,7 +2240,7 @@ function Get-OutputTarget([System.IO.FileInfo]$File) {
         OutputBase = $outputBase
         Dest = $dest
         Temp = (Join-Path $destDir ($outputBase + ".partial.mp4"))
-        Manifest = ($dest + ".ffmpeg-batch.json")
+        Manifest = (Get-ManifestFilePath $dest)
     }
 }
 

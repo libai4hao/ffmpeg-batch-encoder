@@ -137,6 +137,33 @@ public static class QueueTui
             var autoYes = yes;
             // 当前可见的段行（F11 复制用）：Refresh 时同步，保证"复制到的就是看到的"。
             string[] visibleLines = Array.Empty<string>();
+            // V3.29.14：每个段只播报一次"完成/跳过/失败"（按 输入+完成时刻 认身）。
+            // 队列连着跑时"最近完成"行会被下一个任务立刻顶掉，消息区这行才是能回看的记录。
+            var announcedFinishes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var announcedReady = false;
+
+            /// <summary>段结束只播报一次：键 = 输入路径 + 完成时刻（重试后同一段完成会是新键）。</summary>
+            void AnnounceFinishes(Batch? batchNow, Segment[] segmentsNow)
+            {
+                if (batchNow is null) return;
+                if (!announcedReady)
+                {
+                    // 启动/重载时已有的终态段不重复播报，只记账。
+                    foreach (var s in segmentsNow)
+                    {
+                        if (s.FinishedUtc is not null) announcedFinishes.Add(FinishKey(s));
+                    }
+                    announcedReady = true;
+                    return;
+                }
+                foreach (var s in segmentsNow)
+                {
+                    if (s.FinishedUtc is null) continue;
+                    if (s.State is SegmentState.Pending or SegmentState.Running) continue;
+                    if (!announcedFinishes.Add(FinishKey(s))) continue;
+                    PushMessage(BuildDoneMessage(s, batchNow, DateTime.UtcNow));
+                }
+            }
 
             void Refresh()
             {
@@ -146,6 +173,7 @@ public static class QueueTui
                 var segments = batch is null ? Array.Empty<Segment>() : batch.Segments.ToArray();
                 var locked = view.LockedMediaKind;
                 var paused = view.IsPaused;
+                AnnounceFinishes(batch, segments);
 
                 var lockText = locked == MediaKind.None ? "锁：无（Idle）" : $"锁：{MediaKinds.KindLabel(locked)}";
                 var stateText = batch is null
@@ -160,7 +188,9 @@ public static class QueueTui
                 var running = view.Running;
                 if (running is null)
                 {
-                    current.Text = "当前：无运行任务";
+                    // V3.29.14：空闲时不再只写"无运行任务"——把刚完成那个任务的状态、耗时、
+                    // 压缩率和本批累计节省摆在同一行，一眼能看到上一个文件的处理结果。
+                    current.Text = batch is null ? "当前：无运行任务" : BuildLastDoneLine(batch, DateTime.UtcNow);
                     bar.Fraction = 0f;
                 }
                 else
@@ -1165,6 +1195,74 @@ public static class QueueTui
                 }
             }
 
+            void EnqueuePaths(List<string> paths, string pendingText)
+            {
+                // 输入行提交与"从 Everything 拖进来"共用同一条入队路径：输出方式未定时先留着重试，
+                // 混合输入先弹确认卡——两条前置条件和手动输入完全一致。
+                if (paths.Count == 0) return;
+                if (NeedsOutputDecision())
+                {
+                    pendingAddText = pendingText;
+                    PushMessage("先定输出方式：选完会把刚拿到的路径直接加入。");
+                    OpenOutputPicker();
+                    return;
+                }
+                var outcome = service.Add(paths);
+                if (outcome.NeedsMixedConfirmation)
+                {
+                    pendingMixedPaths.Clear();
+                    pendingMixedPaths.AddRange(paths);
+                    OpenMixedConfirmCard(outcome);
+                    return;
+                }
+                Refresh();
+            }
+
+            /// <summary>
+            /// V3.29.14：终端把拖放/粘贴的路径原样交进来（Windows Terminal 与新版 conhost 走 bracketed paste）。
+            /// 只有"至少一个路径真实存在"才当拖入处理，否则返回 false 让输入框照常接住普通文本。
+            /// 当前模式只收自己那一类：视频批次里拖进来的图片/音频会被点名跳过，而不是混进批次。
+            /// </summary>
+            bool TryHandleDroppedText(string text)
+            {
+                var raw = MediaKinds.SplitInputLine(text);
+                if (raw.Count == 0) return false;
+
+                var defaults = service.ViewSnapshot().Defaults;
+                var preset = Modes.Find(defaults.Mode);
+                var modeKind = preset?.Kind ?? MediaKind.None;
+                var accepted = SelectDropPaths(raw, modeKind, out var nonMedia, out var otherKind, out var missing);
+                if (accepted.Count == 0 && missing == raw.Count) return false;
+
+                var modeText = preset?.Label ?? "未设置";
+                if (accepted.Count == 0)
+                {
+                    var why = new List<string>();
+                    if (otherKind > 0) why.Add($"{otherKind} 个不属于当前模式");
+                    if (nonMedia > 0) why.Add($"{nonMedia} 个不是可处理的媒体文件");
+                    if (missing > 0) why.Add($"{missing} 个路径不存在");
+                    PushMessage($"拖入 {raw.Count} 个路径，一个都没收（{string.Join("、", why)}；当前模式 {modeText}）。");
+                    Refresh();
+                    return true;
+                }
+
+                if (otherKind + nonMedia + missing > 0)
+                {
+                    var why = new List<string>();
+                    if (otherKind > 0) why.Add($"{otherKind} 个不属于当前模式");
+                    if (nonMedia > 0) why.Add($"{nonMedia} 个不是可处理的媒体文件");
+                    if (missing > 0) why.Add($"{missing} 个路径不存在");
+                    PushMessage($"拖入 {raw.Count} 个路径：收下 {accepted.Count} 个，跳过 {otherKind + nonMedia + missing} 个（{string.Join("、", why)}；当前模式 {modeText}）。");
+                }
+                else
+                {
+                    PushMessage($"拖入 {raw.Count} 个路径：收下 {accepted.Count} 个（当前模式 {modeText}）。");
+                }
+
+                EnqueuePaths(accepted, string.Join("\n", accepted));
+                return true;
+            }
+
             void SubmitText(string text, string purpose)
             {
                 if (purpose == "logdir")
@@ -1239,15 +1337,7 @@ public static class QueueTui
                 }
                 // FR-13 / R3'：混合输入不再整次拒绝，先问一句"要建成混合批次吗"。
                 // 确认前什么都不落盘，所以 Esc 相当于没发生过。
-                var outcome = service.Add(paths);
-                if (outcome.NeedsMixedConfirmation)
-                {
-                    pendingMixedPaths.Clear();
-                    pendingMixedPaths.AddRange(paths);
-                    OpenMixedConfirmCard(outcome);
-                    return;
-                }
-                Refresh();
+                EnqueuePaths(paths, text);
             }
             input.KeyDown += (_, key) =>
             {
@@ -1449,6 +1539,18 @@ public static class QueueTui
                 }
                 return true;
             });
+
+            // V3.29.14：把 Everything / 资源管理器拖进终端窗口的文件列表直接塞进队列。
+            // 终端走 bracketed paste 时交上来的是整段文本（引号、换行都在），不是逐键输入；
+            // 只有真能解析出现存路径才拦截，普通文本粘贴仍留给当前控件。
+            if (Application.Instance is { } app)
+            {
+                app.Paste += (_, e) =>
+                {
+                    if (pickerList.Visible) return;
+                    if (e.Text is { Length: > 0 } pasted && TryHandleDroppedText(pasted)) e.Handled = true;
+                };
+            }
 
             Refresh();
             Application.Run(win);
@@ -1980,6 +2082,95 @@ public static class QueueTui
         lines.Add("");
         lines.Add("Enter 返回待命 · F3 重试失败 · L 打开日志目录 · Ctrl+Y 复制本页");
         return lines.ToArray();
+    }
+
+    /// <summary>
+    /// V3.29.14：空闲时"当前"行的内容——最近结束的那个任务 + 本批累计节省。
+    /// 抽成纯函数给自检断言，不用真跑界面。没有结束过的段时退回"无运行任务"。
+    /// </summary>
+    internal static string BuildLastDoneLine(Batch batch, DateTime nowUtc)
+    {
+        var last = batch.Segments
+            .Where(s => s.FinishedUtc is not null)
+            .OrderByDescending(s => s.FinishedUtc)
+            .FirstOrDefault();
+        if (last is null) return "当前：无运行任务";
+        return $"最近完成：{last.DisplayName}  {BuildDoneDetails(last, batch, nowUtc)}";
+    }
+
+    /// <summary>
+    /// V3.29.14：段一结束就往消息区追加一行——队列连着跑时"当前"行马上被下一个任务顶掉，
+    /// 这一行才是能回看的完成记录：状态 · 耗时 · 压缩率 · 本批累计节省（跳过/失败带原因）。
+    /// </summary>
+    internal static string BuildDoneMessage(Segment segment, Batch batch, DateTime nowUtc) =>
+        $"{SegmentStateText(segment)}：{segment.DisplayName}  {BuildDoneDetails(segment, batch, nowUtc)}";
+
+    private static string FinishKey(Segment segment) =>
+        string.Join("\u0001", segment.Inputs) + "\u0001" + (segment.FinishedUtc?.Ticks.ToString() ?? "");
+
+    private static string BuildDoneDetails(Segment segment, Batch batch, DateTime nowUtc)
+    {
+        var parts = new List<string>();
+        if (segment.Elapsed(nowUtc) is { } elapsed) parts.Add(FormatSpan(elapsed));
+        if (segment.IsSkipped)
+        {
+            parts.Add(HumanizeSkipReason(segment));
+        }
+        else if (segment.RatioPercent is { } ratio)
+        {
+            parts.Add($"压缩率 {100 - ratio:0}%");
+        }
+        if (segment.State == SegmentState.Failed && !string.IsNullOrWhiteSpace(segment.FailureReason))
+        {
+            parts.Add(Shorten(segment.FailureReason, 40));
+        }
+        parts.Add($"本批总节省 {FormatBytes(batch.Summarize(nowUtc).SavedBytes)}");
+        return string.Join(" · ", parts);
+    }
+
+    /// <summary>BuildLastDoneLine 用的状态词：完成 / 跳过 / 失败 / 取消 / 中断。</summary>
+    private static string SegmentStateText(Segment segment)
+    {
+        if (segment.State == SegmentState.Completed) return segment.IsSkipped ? "跳过" : "完成";
+        return segment.State switch
+        {
+            SegmentState.Skipped => "跳过",
+            SegmentState.Failed => "失败",
+            SegmentState.Cancelled => "取消",
+            SegmentState.Interrupted => "中断",
+            _ => "等待"
+        };
+    }
+
+    /// <summary>
+    /// V3.29.14：拖入/粘贴的路径先过一遍当前模式。目录一律收（由引擎按自己的候选表递归），
+    /// 文件按扩展名判类型：不是当前模式的、不是媒体、本工具产物、路径不存在都分别计数，
+    /// 让界面能说清"为什么只收了这几个"。抽成纯函数给自检断言。
+    /// </summary>
+    internal static List<string> SelectDropPaths(IEnumerable<string> paths, MediaKind modeKind,
+        out int nonMedia, out int otherKind, out int missing)
+    {
+        nonMedia = 0; otherKind = 0; missing = 0;
+        var accepted = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in paths)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string full;
+            try { full = Path.GetFullPath(raw.Trim().Trim('"')); }
+            catch { missing++; continue; }
+            if (!seen.Add(full)) continue;
+
+            if (Directory.Exists(full)) { accepted.Add(full); continue; }
+            if (!File.Exists(full)) { missing++; continue; }
+            if (MediaKinds.IsToolOutput(full)) { nonMedia++; continue; }
+
+            var kind = MediaKinds.Classify(full);
+            if (kind == MediaKind.None) { nonMedia++; continue; }
+            if (modeKind is not (MediaKind.None or MediaKind.Mixed) && kind != modeKind) { otherKind++; continue; }
+            accepted.Add(full);
+        }
+        return accepted;
     }
 
     /// <summary>底部汇总：总耗时、成功/跳过/失败/取消/待处理与总数、总节省空间。</summary>

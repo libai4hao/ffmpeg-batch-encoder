@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.13
+Package version: 3.29.14
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.13): 按一份外部审阅（覆盖方案、PRD、三个引擎、队列 Core/TUI、预检、持久化、CI）收口四条：`-y` 带路径改成真正的无人值守（入队 → 预检 → 开跑 → 等终态，退出码 0/1/2/130，需要人决策的一律报错退出）；预检可取消（Esc 置取消位就杀引擎进程树、丢临时目录，关窗口也先取消并有界等待）；`-Plan` 的技术性失败降级成 `PlanUnavailable`，不再当启动阻断（PRD R10）；队列快照读取区分 JSON 损坏与 IO/权限失败，后者明确报错而不是当成空队列。另修：预检输出改成末尾 8 KB 摘要 + 8 MB 落盘日志、`preflight-*` 目录留 20 份/7 天，`as-added` 文案改成"按类型首次出现顺序（同类同卷可合并）"，文档的版本基线与"尚未实现"陈述同步。编码参数、输出结构、清单 `kitVersion` 与既有 CLI 行为不变；selftest 157 核心 / 179 含引擎，`Test-Video-MinGain` 37 项，文档一致性 34/34，全量 48 个测试脚本全绿。
+Consistency (V3.29.14): 补齐 V3.29.12 留下的两条测试缺口（队列改日志目录后的派发路径、低收益重试途中取消），并加三项队列体验：Everything/资源管理器拖入或粘贴的路径按当前模式过滤后直接入队（bracketed paste，解析不出路径的普通文本仍交给输入框）；空闲时"当前"行显示最近完成任务的状态、耗时、压缩率与本批累计节省；源文件旁模式新增 `-ManifestDirectory`，清单集中到 `<日志目录>\manifests` 且按产物绝对路径哈希命名，续跑仍能识别，素材目录只留产物。编码参数、产物命名、清单 `kitVersion` 与不传新参数时的 CLI 行为不变；selftest 161 核心 / 183 含引擎，`Test-Video-MinGain` 47 项，文档一致性 34/34。

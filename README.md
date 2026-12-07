@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.13
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.14
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -50,7 +50,7 @@
 - `Test-Docs-Consistency.ps1`：文档与代码的一致性契约——根目录与 `lib\` 下的每个 `.ps1` 是否都带 UTF-8 BOM、`Compress-Video.ps1` 的每个参数是否都进了 `CODE-MAP` §6 参数表（且表里没有幽灵参数）、状态枚举与 §5 状态表双向对齐、每个 `Test-*.ps1` 是否都出现在 README 与 `CODE-MAP`、VERSION/README 标题/CHANGELOG 三处版本号是否一致、`Write-Log` 的事件名是否都是 kebab-case、测试脚本的 `# TEST-COUNT` 与 README/`CODE-MAP` 写的"N 项"是否一致（防止计数漂移），以及 `queue/` 那头：`SelfTest.cs` 的项数声明 ↔ `queue/README.md` 与 `CODE-MAP` §11 的 `queue-selftest` 标记 ↔ 正文数字、`queue/src` 的每个 `.cs` 都在 `CODE-MAP`、根 README 指向 `queue/README.md`、`queue/README` 的适用基线是否等于 VERSION，以及 `docs/QUICKSTART.md` 那头（V3.29.6 起）：三入口文档里的自检项数是否等于 `SelfTest` 声明、`video-anime` 的定性是否与 README 一致、文档一致性自身的项数是否与实际断言数一致、`Publish-Queue.ps1` 是否存在且被 README 收录、发布脚本的自检项数是否来自 `SelfTest`（不许写死）、`CODE-MAP` 的项数是否与 README 一致（V3.29.7 起），34 项断言、秒级完成
 - `Test-Gpu-Counters.ps1`：GPU 采样器单测——计数器实例名解析（含下划线写法）、按引擎类型跨实例求和、未知引擎与 AMD 通用 `video` 引擎都保留、`-ProcessIds` 过滤、PID 不存在判为不可用、均值/P95/峰值、温度字段回退、HWiNFO 共享内存解析（头部给出的元素长度 392/460 与旧版 316/320、值区偏移自洽推导、℃ 单位、签名校验）与合成映射端到端，另跑一次 6 秒真实采样（无计数器或 `-SkipLive` 时跳过），111 项断言（其中 8 项来自真实采样）
 - `Test-Resume-Fingerprint.ps1`：续跑源指纹回归——同长度同 mtime 的内容改写被 `hash` 模式识破、`metadata` 模式退回弱指纹、旧清单没有 `sourceSha256` 判 `SKIPPED_STALE_EXISTING`（图片段需 libvips，缺库时退出码 2 而非失败）
-- `Test-Video-MinGain.ps1`：视频侧收益门槛端到端回归（真 FFmpeg、6 秒 720p 双源）——关闭时变大仍发布并告警、门槛 3 时零产物零清单且临时文件已清、事件与 summary 计数一致、真省 82% 仍发布、门槛关闭时预检不越权（只发 preflight-larger-output-estimate，不发 preflight-low-gain-risk、不跳过）、收益不足自动更激进重试（`-LowGainRetries`）链路与临时文件清理、重试救回来的产物同参数续跑必须判 `SKIPPED_EXISTS`（清单 `crf` 记请求值），37 项断言
+- `Test-Video-MinGain.ps1`：视频侧收益门槛端到端回归（真 FFmpeg、6 秒 720p 双源）——关闭时变大仍发布并告警、门槛 3 时零产物零清单且临时文件已清、事件与 summary 计数一致、真省 82% 仍发布、门槛关闭时预检不越权（只发 preflight-larger-output-estimate，不发 preflight-low-gain-risk、不跳过）、收益不足自动更激进重试（`-LowGainRetries`）链路与临时文件清理、重试救回来的产物同参数续跑必须判 `SKIPPED_EXISTS`（清单 `crf` 记请求值）/ 重试途中取消立即收口（退出码 90、`result.json=cancelled`、零残留），47 项断言
 - `Test-Video-Qp-Grace.ps1`：QP 迁移宽限端到端回归（真 FFmpeg + AMF）——旧默认 24/26 的产物在电影 22/24 下复用为 `SKIPPED_EXISTS` 且 mtime 不变、只记一条 `existing-qp-migration-grace`、手工改成 30/32 仍判 `SKIPPED_STALE_EXISTING`（宽限不做通用放宽）；auto 回退 x265 时自报 SKIP
 - `Test-Thermal-Guard.ps1`：温控守门回归——取值规则单测（两路传感器取最热、缺字段跳过、字符串数字、0 视为缺失）＋真实批次端到端（探针先报 95 ℃ 再报 45 ℃：`thermal-pause`→`thermal-resume`、两文件完成、退出码 0；探针不可读且 `-ThermalRequireSensor`：停机、零行、退出码 1），17 项断言
 - `Test-Thumbnail.ps1`：V3.24.0 封面回归（函数级 + 双流端到端）——取流入口（`Get-PrimaryVideoStream(s)` 跳过 `attached_pic`、`Get-CoverStream` 无封面返回 `$null`）、长边上限（16:9→640x360、9:16→360x640、4:3→640x480、小源不放大、变形像素按显示宽高比）、取帧位置夹取、`thumbnailParamHash` 源串（`none` 忽略全部、`source` 忽略百分比）、`Export-SourceCover`（PNG 重编成 mjpeg、超限缩放、合规 JPEG 直通、超 512 KB 直通图回退重编）、`New-ThumbnailImage`（横屏/竖屏）、`Test-ThumbnailImage`（截断图判失败、方图不比对画幅），再真跑一次引擎验证"恰 2 条视频流 / 封面 mjpeg+attached_pic / none 回到单流"，另有偏大封面（60~512 KB）与超硬上限端到端，53 项断言，合成样本自建自清
@@ -246,7 +246,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 cd ffmpeg-batch-encoder
 .\Invoke-Pipeline.ps1                      # 环境 → 构建 → 自检 → 文档契约 → 全量测试 → 发布到仓库同级 fbe-queue-dist\
 .\Invoke-Pipeline.ps1 -SkipPublish         # CI 形状：不在 runner 上装东西、不出压缩包
-.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 179 项校验
+.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 183 项校验
 .\Invoke-Pipeline.ps1 -TestFilter 'Test-Image-*.ps1' -SkipPublish   # 只跑图片侧测试
 ```
 

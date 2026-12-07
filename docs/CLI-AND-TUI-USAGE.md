@@ -66,7 +66,16 @@ pwsh -NoProfile -File .\Test-Image-Environment.ps1
 .\Compress-Video.ps1 -InputPath "D:\Videos\Movies" -OutputMode source -Profile movie -Recursive
 ```
 
-`film.mp4` → `film.hevc.mp4`，源文件不动；清单 `.ffmpeg-batch.json` 跟着源目录走，日志/CSV 默认落 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\video\<runId>`（V3.25.15 起不再在源目录建 `_logs`）。不要再传 `-OutputPath`。
+`film.mp4` → `film.hevc.mp4`，源文件不动；清单 `.ffmpeg-batch.json` 默认跟着源目录走，日志/CSV 默认落 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\video\<runId>`（V3.25.15 起不再在源目录建 `_logs`）。不要再传 `-OutputPath`。
+
+不想让清单散进素材目录时加 `-ManifestDirectory`（V3.29.14）：
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos\Movies" -OutputMode source -Profile movie -Recursive `
+  -ManifestDirectory "$env:LOCALAPPDATA\FFmpegBatchEncoder\logs\video\manifests"
+```
+
+清单文件名 = 产物名 + 产物绝对路径哈希，读、写、产物排除扫描都走同一落点，下一次运行仍能按路径找回并续跑；不传该参数时行为与以前一致。队列在"源文件旁"模式下自动传 `<日志目录>\manifests`，素材目录只留产物。`Repair-ResumeManifest.ps1` 仍只认产物旁的 sidecar，不扫描集中清单。
 
 ### 3.3 夜间顺序批次
 

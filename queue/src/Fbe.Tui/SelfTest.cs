@@ -158,10 +158,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 157;
+    public const int CoreCheckCount = 161;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 179;
+    public const int EngineCheckCount = 183;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1093,6 +1093,78 @@ public static class SelfTest
         var setFilter = ValueOf(setArgs, "-FilterThreads");
         Add("线程预算", "自定义线程数原样透传（不缩放、不改写）",
             setDecoder == "3" && setFilter == "2", $"decoder={setDecoder} filter={setFilter}");
+
+        // V3.29.14：F10 改日志目录之后，新派发要走新目录；显式传入的目录优先（一次派发内只读一次，
+        // 不会把同一个 job 的 -LogDirectory 与 queue-<jobId>.log 劈到两个目录）。
+        var originalLogDir = runner.LogDir;
+        var logA = Path.Combine(work, "logdir-a");
+        var logB = Path.Combine(work, "logdir-b");
+        runner.SetLogDirectory(logA);
+        var logArgsA = runner.BuildArguments(batch, group, "job-log-1", "p.json", "r.json", "c.flag");
+        runner.SetLogDirectory(logB);
+        var logArgsB = runner.BuildArguments(batch, group, "job-log-2", "p.json", "r.json", "c.flag");
+        var logArgsPinned = runner.BuildArguments(batch, group, "job-log-3", "p.json", "r.json", "c.flag", logA);
+        runner.SetLogDirectory(originalLogDir);
+        Add("日志目录", "改目录后新派发走新目录；显式传入的目录优先",
+            ValueOf(logArgsA, "-LogDirectory") == Path.Combine(logA, "jobs", "job-log-1") &&
+            ValueOf(logArgsB, "-LogDirectory") == Path.Combine(logB, "jobs", "job-log-2") &&
+            ValueOf(logArgsPinned, "-LogDirectory") == Path.Combine(logA, "jobs", "job-log-3"),
+            $"a={ValueOf(logArgsA, "-LogDirectory")} b={ValueOf(logArgsB, "-LogDirectory")} pinned={ValueOf(logArgsPinned, "-LogDirectory")}");
+
+        // V3.29.14：源文件旁模式把侧车清单集中到 <日志目录>\manifests，素材目录只留产物；
+        // 引擎按产物绝对路径算清单名，所以下一次运行仍能找回同一份清单续跑。
+        var sourceBatch = new Batch
+        {
+            MediaKind = MediaKind.Video,
+            Settings = new BatchSettings { OutputMode = "source" }
+        };
+        var sourceGroup = new RunGroup { Segments = new[] { new Segment { Inputs = { Path.Combine(work, "s.mp4") } } } };
+        var sourceArgs = runner.BuildArguments(sourceBatch, sourceGroup, "job-src-1", "p.json", "r.json", "c.flag", logA);
+        var manifestArg = ValueOf(sourceArgs, "-ManifestDirectory");
+        Add("清单落点", "源文件旁模式把清单集中到 <日志目录>\\manifests（与日志同根）",
+            manifestArg == Path.Combine(logA, "manifests"), $"manifestDir={manifestArg}");
+
+        // V3.29.14：拖入/粘贴的路径按当前模式过滤：视频批次只收视频（目录照收），
+        // 图片、非媒体、不存在的路径分别计数且不重复入队。
+        var dropDir = Path.Combine(work, "drop-core");
+        Directory.CreateDirectory(dropDir);
+        var dropVideo = Path.Combine(dropDir, "a.mp4");
+        var dropImage = Path.Combine(dropDir, "b.jpg");
+        var dropText = Path.Combine(dropDir, "c.txt");
+        File.WriteAllText(dropVideo, "v");
+        File.WriteAllText(dropImage, "i");
+        File.WriteAllText(dropText, "t");
+        var dropped = QueueTui.SelectDropPaths(
+            new[] { dropVideo, dropImage, dropText, dropVideo, Path.Combine(dropDir, "nope.mp4"), dropDir },
+            MediaKind.Video, out var dropNonMedia, out var dropOtherKind, out var dropMissing);
+        Add("拖入", "按当前模式过滤（视频批次收视频与目录，图片/非媒体/缺失分别计数，重复路径去重）",
+            dropped.Count == 2 && dropped.Contains(dropVideo) && dropped.Contains(dropDir)
+            && dropOtherKind == 1 && dropNonMedia == 1 && dropMissing == 1,
+            $"accepted={dropped.Count} other={dropOtherKind} nonMedia={dropNonMedia} missing={dropMissing}");
+
+        // V3.29.14：空闲行显示刚完成那个任务的状态、耗时、压缩率与本批累计节省。
+        var doneBatch = new Batch
+        {
+            MediaKind = MediaKind.Video,
+            Settings = new BatchSettings { OutputMode = "external", OutputRoot = outRoot, VideoProfile = "live" }
+        };
+        var startedUtc = DateTime.UtcNow.AddSeconds(-20);
+        doneBatch.Segments.Add(new Segment
+        {
+            Inputs = { Path.Combine(work, "done.mp4") },
+            State = SegmentState.Completed,
+            SourceBytes = 1000,
+            OutputBytes = 600,
+            StartedUtc = startedUtc,
+            FinishedUtc = startedUtc.AddSeconds(12),
+            FileStatus = "SUCCESS"
+        });
+        var lastDoneLine = QueueTui.BuildLastDoneLine(doneBatch, DateTime.UtcNow);
+        Add("完成显示", "空闲行给出最近完成任务的 状态/耗时/压缩率/本批总节省",
+            lastDoneLine.Contains("最近完成") && lastDoneLine.Contains("完成")
+            && lastDoneLine.Contains("12s") && lastDoneLine.Contains("压缩率 40%")
+            && lastDoneLine.Contains("总节省 400 B"),
+            lastDoneLine);
     }
 
     /// <summary>

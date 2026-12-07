@@ -157,8 +157,60 @@ try {
         Assert-That ($case7.Row.Status -eq "SKIPPED_NOT_SMALLER") "重试仍不达标时判 SKIPPED_NOT_SMALLER（实际 $($case7.Row.Status)）"
     }
 
+    # ---- 8. V3.29.14：重试途中被取消 ----
+    # 取消只会杀掉正在跑的 ffmpeg；以前这段会记成 low-gain-retry-failed，然后照旧跑一遍
+    # 按分钟计的完整解码校验，最后记成"跳过（收益不足）"。现在要求：立刻收口、标注 post-retry、
+    # 不留临时文件、不发布、result.json 记 cancelled。
+    $outDir8 = Join-Path $WorkDirectory "out-cancel-retry"
+    $queueDir8 = Join-Path $WorkDirectory "queue-cancel-retry"
+    New-Item -ItemType Directory -Force -Path $queueDir8 | Out-Null
+    $cancel8 = Join-Path $queueDir8 "job.cancel"
+    $result8 = Join-Path $queueDir8 "job.result.json"
+    $progress8 = Join-Path $queueDir8 "job.progress.jsonl"
+    $logDir8 = Join-Path $outDir8 "_logs"
+    $watcher8 = Start-Job -ScriptBlock {
+        param($LogDir, $CancelPath)
+        $deadline = (Get-Date).AddSeconds(120)
+        while ((Get-Date) -lt $deadline) {
+            $ev = Get-ChildItem -LiteralPath $LogDir -Filter "events-*.jsonl" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($ev -and (Select-String -LiteralPath $ev.FullName -Pattern '"event":"low-gain-retry"' -Quiet -ErrorAction SilentlyContinue)) {
+                Set-Content -LiteralPath $CancelPath -Value "1"
+                return "cancel-created"
+            }
+            Start-Sleep -Milliseconds 50
+        }
+        return "timeout"
+    } -ArgumentList $logDir8, $cancel8
+
+    $params8 = @{
+        InputPath = $rich; OutputPath = $outDir8; LogDirectory = $logDir8; Profile = "live"; Preset = "veryfast"
+        NoProgress = $true; Encoder = "x265"; EstimateSampleSeconds = 0; CRF = 16
+        MinGainPercent = $threshold7; LowGainRetries = 2
+        QueueJobId = "job-cancel"; QueueProgressPath = $progress8; QueueResultPath = $result8; CancelFilePath = $cancel8
+    }
+    & $compress @params8 2>&1 | Out-Null
+    $cancelExit8 = $LASTEXITCODE
+    $watch8 = (Receive-Job $watcher8 -Wait) -join ","
+    Remove-Job $watcher8 -Force
+    $events8 = @(Get-ChildItem -LiteralPath $logDir8 -Filter "events-*.jsonl" | ForEach-Object { Get-Content -LiteralPath $_.FullName })
+    $cancelEvents8 = @($events8 | Where-Object { $_ -match '"event":"queue-cancelled"' })
+    Assert-That ($watch8 -eq "cancel-created") "取消标志在重试编码期间置位（$watch8）"
+    Assert-That ($cancelEvents8.Count -eq 1) "重试中取消写出 queue-cancelled 事件（$($cancelEvents8.Count) 条）"
+    if ($cancelEvents8.Count -eq 1) {
+        $cancelPayload8 = $cancelEvents8[0] | ConvertFrom-Json
+        Assert-That ($cancelPayload8.phase -eq "post-retry") "取消事件标注 phase=post-retry（实际 $($cancelPayload8.phase)）"
+    }
+    Assert-That (@($events8 | Where-Object { $_ -match '"event":"file-skipped-low-gain"' }).Count -eq 0) "被取消不记成低收益跳过"
+    Assert-That (@($events8 | Where-Object { $_ -match '"event":"low-gain-retry-failed"' }).Count -eq 0) "被取消不记成重试失败"
+    Assert-That (@(Get-ChildItem -LiteralPath $outDir8 -Filter "*.retry*" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike "*_logs*" }).Count -eq 0) "取消后重试临时文件不残留"
+    Assert-That (@(Get-ChildItem -LiteralPath $outDir8 -Filter "*.partial*" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notlike "*_logs*" }).Count -eq 0) "取消后未发布的临时产物不残留"
+    Assert-That (@(Get-ChildItem -LiteralPath $outDir8 -Filter "*.hevc.mp4" -Recurse -File).Count -eq 0) "取消后没有发布产物"
+    Assert-That ($cancelExit8 -eq 90) "队列取消退出码为 90（实际 $cancelExit8）"
+    $result8Json = if (Test-Path -LiteralPath $result8) { Get-Content -LiteralPath $result8 -Raw | ConvertFrom-Json } else { $null }
+    Assert-That ($null -ne $result8Json -and $result8Json.status -eq "cancelled") "result.json 状态为 cancelled（实际 $($result8Json.status)）"
+
     $testSucceeded = $true
-    Write-Host "视频侧最小收益门槛回归通过：$assertions 项断言（关闭时发布并告警 / 开启时跳过且不发布不写清单 / 事件与 summary 计数一致 / 真变小仍发布 / 预检不越过关闭的门槛 / 不达标自动更激进重试）。"
+    Write-Host "视频侧最小收益门槛回归通过：$assertions 项断言（关闭时发布并告警 / 开启时跳过且不发布不写清单 / 事件与 summary 计数一致 / 真变小仍发布 / 预检不越过关闭的门槛 / 不达标自动更激进重试 / 重试中取消立即收口且不留产物）。"
 }
 finally {
     if ($testSucceeded -and -not $KeepWorkDirectory) {

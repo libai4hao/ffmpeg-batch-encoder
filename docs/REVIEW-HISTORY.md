@@ -1002,3 +1002,38 @@ Phase 2 实机矩阵（12 个场景）见 `docs/CODE-MAP.md` §10.7；契约测�
 - **没有把 `-y` 拆成"只入队"和"执行到完成"两个开关**：审阅建议明确区分。现在 `-y` = 执行到完成；"只入队"用 `add`（它本来就不启动）。再加一个 `--no-wait` 会让退出码语义变复杂，先不做。
 - **模式未设置时无人值守按引擎默认（live）走**，只打印"未设置（引擎按 live 默认）"，不报错——审阅没把"模式"列进需要人决策的清单，引擎本身也有默认档。
 - **预检失败不重试**：`-Plan` 失败多是环境问题（引擎/脚本/权限），重试只会把等待时间翻倍，降级继续更符合"不阻断"。
+
+## V3.29.14 复核（重复补丁的核对 + 两条缺失回归 + 队列体验）
+
+**来源**：另一份针对 v3.29.11 的外部静态审阅与补丁（`ffmpeg-batch-encoder-v3.29.12.patch`，11 个文件）。本机复核时仓库已在 V3.29.13。
+
+### 一、补丁核对
+
+| 条目 | 结论 |
+|---|---|
+| 补丁能否应用 | 在 `ea88063`（V3.29.11）上 `git apply --check` 干净通过 |
+| 是否还需要合入 | 不需要：V3.29.12 已用另一套等效实现修完四条（取消收口、续跑键、现量剩余空间、`service.LogDirectory`），补丁与 `8f8e8f3` 差 81 行，硬合会回退 |
+| 补丁独有的资产 | 队列日志目录切换的 `SelfTest` 断言——仓库此前没有，已移植（核心 157 → 161） |
+
+### 二、补的回归
+
+- `SelfTest`：改日志目录后新派发走新目录、显式传入优先；源文件旁模式 `-ManifestDirectory` 落在 `<日志目录>\manifests`；拖入路径按当前模式过滤；空闲行"最近完成"的内容。核心 157 → 161，含引擎 179 → 183。
+- `Test-Video-MinGain.ps1`：用例 8"重试途中取消"——在 `low-gain-retry` 事件出现时置取消标志，断言 `queue-cancelled/phase=post-retry`、退出码 90、`result.json=cancelled`、无 `low-gain-retry-failed`/`file-skipped-low-gain`、无 `*.retry*`/`*.partial*`、零发布。37 → 47 项。
+
+### 三、队列体验（V3.29.14）
+
+- TUI 订阅 `Paste`：Everything/资源管理器拖入或粘贴的路径整段入队，按当前模式过滤，目录照收，重复去重；解析不出路径的文本仍交给输入框。
+- 每个段结束往消息区追加一行"状态 · 耗时 · 压缩率 · 本批总节省"；空闲时"当前"行显示最近完成任务，不再只写"无运行任务"。
+- `Compress-Video.ps1` 新增 `-ManifestDirectory`；队列在源文件旁模式传 `<日志目录>\manifests`，清单按产物绝对路径哈希命名，续跑仍能识别，素材目录只留产物。
+
+### 四、验证（本机 pwsh 7.6.4 / dotnet 10.0.404 / FFmpeg 2026-11-11）
+
+- `dotnet build` 0 警告 0 错误；`fbe-queue selftest` 161/161，`--engines` 183/183。
+- `Test-Video-MinGain` 47/47（真 FFmpeg）；`Test-Docs-Consistency` 34/34；`Test-Video-Source-Output`、`Test-Media-Contract`、`Test-Resume-Fingerprint`、`Test-Manifest-Migration` 全部退出码 0。
+- 手工复现"重试中取消"：5.1 秒收口，无解码校验、无 `file-skipped-low-gain`。
+- `-ManifestDirectory` 端到端：产物旁无 JSON，清单进集中目录，同参数二跑 `SKIPPED_EXISTS`；`fbe-queue <路径> -y --here` 走队列同样落位。
+
+### 五、边界
+
+- 集中清单不在 `Repair-ResumeManifest.ps1` 的扫描范围（它只认产物旁的 sidecar）。
+- 终端若不发 bracketed paste（老 conhost），拖入仍表现为"粘贴进输入行 + 回车"，行为与以前一致。

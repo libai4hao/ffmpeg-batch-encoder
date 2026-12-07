@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.13（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.14（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -26,8 +26,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 157 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 179 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 161 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 183 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -134,12 +134,14 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 | 入口 | 用法 |
 |---|---|
 | TUI 内 | 按 `Enter` 或 `F2`，输入或粘贴路径，回车；可一次多行/多路径 |
-| 终端拖入 | 把文件或文件夹拖到 Windows Terminal 窗口，终端会粘贴路径，回车即入队 |
+| 终端拖入 | 把文件或文件夹从 Everything / 资源管理器拖到 Windows Terminal 窗口即入队，不用再按回车（V3.29.14） |
 | 命令行 | `fbe-queue add <路径...>` 或 `fbe-queue <模式> <路径...>`；已有实例时通过命名管道转交，不会启动第二个实例 |
 
 说明：终端拖入是"拖到终端 = 粘贴路径"，不是 OLE 拖放；多文件时终端会粘贴多个带引号路径，
-`MediaKinds.SplitInputLine` 负责解析。**要真正的资源管理器松手入队，需要 WPF 前端**
-（Queue.Core 可直接复用，见《WPF-vs-TUI 方案评估》）。
+`MediaKinds.SplitInputLine` 负责解析。V3.29.14 起 TUI 订阅 bracketed paste，整段路径直接进队列：
+只收当前模式那一类（视频批次里的图片/音频、非媒体、本工具产物、不存在的路径分别计数并在消息行点名），
+目录照收，重复路径去重；解析不出任何现存路径的普通文本粘贴仍交给输入框。**要真正的资源管理器松手入队，
+需要 WPF 前端**（Queue.Core 可直接复用，见《WPF-vs-TUI 方案评估》）。
 
 ## 3. TUI 按键
 
@@ -212,6 +214,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
   取消回退靠这个状态选路，不靠 `TerminateJobObject` 的返回值（作业为空时它同样返回 TRUE）。
 - **进度**：增量 tail progress JSONL，只更新内存，不每次重写快照。
 - **线程口径**：视频任务显式带 `-DecoderThreads` / `-FilterThreads`（`BatchSettings`，默认 -1 = 引擎取半数核），不再让引擎吃满全部核。
+- **清单落点（V3.29.14）**：`OutputMode=source`（源文件旁）时队列额外传 `-ManifestDirectory <日志目录>\manifests`，
+  `*.ffmpeg-batch.json` 不再散进素材目录；引擎按"产物绝对路径哈希"命名并查找，续跑判定与以前一致。集中清单不在
+  `Repair-ResumeManifest.ps1` 的扫描范围内（该脚本仍只认产物旁的 sidecar）。
 - **崩溃对账**：启动时 `Running` 段一律标 `Interrupted`（绝不静默标 Completed），`Pending` 保留。
 
 ### 列表行与汇总行（V3.25.14）
@@ -229,7 +234,8 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 列表下方第二行是批次汇总：`耗时 9s  成功 1 · 跳过 1 · 失败 1 · 取消 0 · 待处理 1 / 共 4  总节省 620 MB`。
 跳过单独计数，不并进成功；节省按"已完成且源/产物都读到长度"的段累加，整批变大时写"总体积增加 X"。
 口径来自 `Batch.Summarize`（纯函数）与 `Segment.RatioPercent` / `Elapsed`；产物长度用发布后的真实文件补，
-失败原因按 跳过原因 → 引擎日志尾 → 段消息 取值。
+失败原因按 跳过原因 → 引擎日志尾 → 段消息 取值。空闲时"当前"行不写"无运行任务"，而是最近结束那个任务的
+`状态 · 耗时 · 压缩率 · 本批总节省`（V3.29.14，`BuildLastDoneLine`），跳过/失败也带原因。
 ### 三种取消，边界要分清
 
 | 动作 | 入口 | 当前文件 | 临时产物 | 用户可见结果 |
@@ -285,9 +291,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=157 engines=179 -->
+<!-- queue-selftest: core=161 engines=183 -->
 
-`fbe-queue selftest`（157 项核心）与 `fbe-queue selftest --engines`（共 179 项）覆盖：
+`fbe-queue selftest`（161 项核心）与 `fbe-queue selftest --engines`（共 183 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、
