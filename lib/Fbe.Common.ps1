@@ -297,3 +297,76 @@ function Invoke-CapturedNative {
         $process.Dispose()
     }
 }
+
+function Publish-FileAtomically {
+    # 把已经验证过的临时产物发布到目标路径（V3.29.19：视频与音频共用这一份实现）。
+    #
+    # 目标不存在：直接移动（同目录临时文件 → 目标，同一卷，原子）。
+    # 目标存在且允许覆盖：优先 [IO.File]::Replace —— 任意时刻目标都是完整文件。
+    # 但 ReplaceFile 只在 NTFS/ReFS 上可用：exFAT/FAT32 移动硬盘、部分 SMB 共享会直接拒绝，
+    # 而输出到这类卷是预期用法。此时回退到"旧文件先改名备份 → 移动新文件"：
+    #   - 移动失败：删掉半截目标、把备份移回去（宁可留旧文件，也不让目录里什么都没有）；
+    #   - 回滚也失败：保留备份路径并通过事件说清楚，绝不静默丢文件。
+    # 事件回调（-OnEvent）拿到 (事件名, 级别, 一句话, 附加字段)，视频接 Write-Log、音频接 Write-Event。
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Source,
+        [Parameter(Mandatory)][string]$Destination,
+        [switch]$Overwrite,
+        [string]$BackupSuffix = '.fbe-bak-',
+        [scriptblock]$OnEvent,
+        # 测试缝：跳过 File.Replace 直接走回退路径（真实的 exFAT/SMB 环境没法在单测里造出来）。
+        # 引擎永远不传这个开关。
+        [switch]$ForceFallback
+    )
+    $emit = {
+        param([string]$Name, [string]$Level, [string]$Message, [hashtable]$Data)
+        if ($null -ne $OnEvent) { & $OnEvent $Name $Level $Message $Data }
+    }
+
+    if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) { throw "要发布的临时文件不存在：$Source" }
+    if (-not (Test-Path -LiteralPath $Destination)) {
+        [IO.File]::Move($Source, $Destination)
+        return [pscustomobject]@{ Fallback = $false; BackupPath = '' }
+    }
+    if (-not $Overwrite) { throw "目标文件已存在：$Destination" }
+
+    $replaceException = $null
+    if (-not $ForceFallback) {
+        try {
+            # 第三个参数必须是真正的 null：PowerShell 会把 $null 绑成空字符串，Replace 直接报 "path is empty"。
+            [IO.File]::Replace($Source, $Destination, [NullString]::Value)
+            return [pscustomobject]@{ Fallback = $false; BackupPath = '' }
+        } catch [System.PlatformNotSupportedException], [System.IO.IOException], [System.UnauthorizedAccessException] {
+            $replaceException = $_.Exception
+        }
+    } else {
+        $replaceException = [System.PlatformNotSupportedException]::new('ForceFallback：跳过 File.Replace（测试缝）')
+    }
+
+    & $emit 'publish-replace-fallback' 'WARN' `
+        ("原子替换不可用（{0}），改用带备份的覆盖式移动：{1}" -f $replaceException.GetType().Name, $Destination) `
+        @{ output = $Destination; error = $replaceException.Message }
+
+    $backup = $Destination + $BackupSuffix + (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
+    [IO.File]::Move($Destination, $backup)
+    try {
+        [IO.File]::Move($Source, $Destination)
+    } catch {
+        $moveException = $_.Exception
+        try { if (Test-Path -LiteralPath $Destination) { [IO.File]::Delete($Destination) } } catch { }
+        try {
+            [IO.File]::Move($backup, $Destination)
+            & $emit 'publish-rollback' 'ERROR' ("覆盖式发布失败，已回滚旧文件：{0}" -f $Destination) `
+                @{ output = $Destination; backup = $backup; error = $moveException.Message }
+        } catch {
+            & $emit 'publish-rollback-failed' 'ERROR' `
+                ("覆盖式发布失败且回滚失败，旧文件仍在 {0}" -f $backup) `
+                @{ output = $Destination; backup = $backup; error = $moveException.Message; rollbackError = $_.Exception.Message }
+        }
+        throw
+    }
+    try { [IO.File]::Delete($backup) }
+    catch { & $emit 'publish-backup-orphan' 'WARN' ("旧文件备份未能删除（不影响本次产物）：{0}" -f $backup) @{ backup = $backup } }
+    return [pscustomobject]@{ Fallback = $true; BackupPath = '' }
+}

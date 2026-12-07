@@ -126,16 +126,21 @@ public static class Program
                         Console.Error.WriteLine("--overwrite / --replace-untracked 只作用于这一次入队建的批次：还没给路径，本次没有任何东西会被覆盖。");
                         Console.Error.WriteLine("要长期覆盖，请在 TUI 里按 F10 设置冲突策略；这里只是提示，TUI 仍会照常启动。");
                     }
-                    if (parsed.InitialPaths.Count > 0
-                        && TrySendToRunningInstance(stateDir, parsed.InitialPaths.ToList(), parsed.Mode, parsed.Output,
-                            parsed.OutputMode, parsed.Flags.Contains("--force-unstable"), out var queued,
-                            parsed.Overwrite, parsed.ReplaceUntracked))
+                    if (parsed.InitialPaths.Count > 0)
                     {
-                        Console.WriteLine(queued);
-                        Console.WriteLine(parsed.Yes
-                            ? "已有队列实例在运行：文件已交给它；-y 只在本次新开的 TUI 里自动确认预检。"
-                            : "已有队列实例在运行：文件已交给它（在那边的窗口里按 F5 开始）。");
-                        return 0;
+                        // V3.29.19：与 add 用同一份请求体，参数不再挑着传（以前 chunk/order/audio-fallback 会丢）。
+                        var handoff = new QueueAddRequest(parsed.InitialPaths.ToArray(), parsed.Mode, parsed.Output,
+                            parsed.OutputMode, parsed.ChunkSize, parsed.Overwrite, parsed.Order, parsed.AudioFallback,
+                            parsed.Flags.Contains("--force-unstable"), parsed.ReplaceUntracked);
+                        if (TrySendToRunningInstance(stateDir, handoff) is { } remote)
+                        {
+                            Console.WriteLine(remote.Message);
+                            WriteRemoteDiagnostics(remote);
+                            Console.WriteLine(parsed.Yes
+                                ? "已有队列实例在运行：文件已交给它；-y 只在本次新开的 TUI 里自动确认预检。"
+                                : "已有队列实例在运行：文件已交给它（在那边的窗口里按 F5 开始）。");
+                            return ExitCodeFor(remote);
+                        }
                     }
                     return QueueTui.Run(stateDir, repoRoot, logDir, parsed.ChunkSize, parsed.Mode, parsed.Output, parsed.OutputMode,
                         parsed.Order, parsed.InitialPaths, parsed.Yes, parsed.AudioFallback,
@@ -283,9 +288,27 @@ public static class Program
                     if (i + 1 >= args.Length) return parsed.Fail("--work 需要目录参数");
                     parsed.WorkDir = args[++i];
                     break;
+                // V3.29.19：只有这几个"纯开关"允许落进 Flags（以前任何带 - 的词都收，
+                // `--overwite` 这种拼写错误会被静默吞掉，计划任务里就是"参数没生效但退出码 0"）。
+                case "--force-unstable":
+                case "--json":
+                case "--engines":
+                case "--keep":
+                case "--strict-skip":
+                    parsed.Flags.Add(token);
+                    break;
+                case "--":
+                    // 之后的词一律当路径：这是"路径本身以 - 开头"的唯一可靠写法。
+                    for (i++; i < args.Length; i++) parsed.Positional.Add(args[i]);
+                    break;
                 default:
-                    if (token.StartsWith('-')) parsed.Flags.Add(token);
-                    else parsed.Positional.Add(token);
+                    if (token.StartsWith('-') && token.Length > 1)
+                    {
+                        return parsed.Fail(
+                            $"未知选项：{token}；用 `fbe-queue help` 查看可用选项" +
+                            "（路径以 - 开头时先写 -- 再接路径）。");
+                    }
+                    parsed.Positional.Add(token);
                     break;
             }
         }
@@ -674,7 +697,10 @@ public static class Program
                                                   预检：分流几个、跳过几个、源大小、预计耗时；
                                                   退出码 0 可跑 / 1 有阻塞 / 2 用法错
               fbe-queue probe <目录...>           只测这些目录能不能写（门禁用的同一套探针）
-              fbe-queue selftest [--engines]      验收自检（--engines 用真实引擎跑端到端）
+              fbe-queue selftest [--engines] [--keep] [--strict-skip] [--work <目录>]
+                                                  验收自检（--engines 用真实引擎跑端到端；
+                                                  --keep 保留工作目录，--strict-skip 把 SKIP 当失败）
+              fbe-queue help                     打印本页（--help / -h 同义）
 
             模式（Id 与短名都能敲；TUI 里 F6 是列表选择，不再是盲循环）：
               video        （live / 实拍）    视频 · 实拍，收益门槛 5%
@@ -686,8 +712,8 @@ public static class Program
               mixed        （mix / 混合）     一批可混装三类，各走各的引擎
 
             输出方式（二选一，默认沿用上次）：
-              --out <目录>    指定输出根：产物 = 输出根 + 源相对路径（external）
-              --here          输出到源目录：同目录、产物另起名 <原名>.hevc.mp4（source）；
+              --out <目录>    指定输出根（别名 --output）：产物 = 输出根 + 源相对路径（external）
+              --here          输出到源目录（别名 --same-dir / --source）：同目录、产物另起名 <原名>.hevc.mp4（source）；
                               源文件只读，这个参数不会覆盖或替换任何源文件
               TUI 里 F10 打开同样的二选一；选"指定目录"时才需要填路径。
               注意「输出到源目录」≠「覆盖源文件」：前者只是产物落在同一个目录里。
@@ -704,8 +730,12 @@ public static class Program
               --replace-untracked  输出到源目录时，连"没有本工具清单的同名产物"也替换（默认跳过：
                                    那个文件可能是真正的同名源）。同样一次性，不写默认设置；
                                    替换走临时文件 + 原子替换，失败回滚
-              --replace-source     不存在：本工具从不替换源文件（给了会直接报用法错误并解释三个概念）
+              --replace-source / --replace-original
+                                   不存在：本工具从不替换源文件（给了会直接报用法错误并解释三个概念）
               --order <策略>       组间派发顺序：video-first（默认，视频→音频→图片）/ as-added
+              --audio-fallback <off|reencode>
+                                   复制音频流不可解时是否重编码音频再发布（默认 off，行为与以前一致）；
+                                   只写默认设置，对已入队的批次没有影响
               --chunk-size <N>     视频/音频一次派发最多合并 N 个文件（默认 1 = 每文件一个进程）；
                                    只对之后新建的批次生效，已入队的批次设置已锁定
               --force-unstable     稳定判定没过（仍在写入）的文件也收进队列；会在消息里单独点名
@@ -719,7 +749,8 @@ public static class Program
               F6 选模式  F10 选输出方式  F12 退出
               （英文输入下 a s p c C r x m o q 同样可用）
             """);
-        return error is null ? 0 : 1;
+        // 用法错统一 2（与 preflight、命名管道请求被拒同一口径），0 只留给 help。
+        return error is null ? 0 : 2;
     }
 
     /// <summary>
@@ -763,6 +794,66 @@ public static class Program
         var normalized = Path.GetFullPath(stateDir).ToLowerInvariant();
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized)))[..12].ToLowerInvariant();
         return "FbeQueue-" + hash;
+    }
+
+    /// <summary>
+    /// V3.29.19：CLI → 运行中 TUI 的入队请求。以前是匿名对象，只带了 paths/mode/output/outputMode/
+    /// forceUnstable（后来补了 overwrite/replaceUntracked），<c>--chunk-size</c> / <c>--order</c> /
+    /// <c>--audio-fallback</c> 会被静默丢弃——同一条命令"有没有 TUI 在跑"结果不同。
+    /// 请求体必须与 <see cref="ParsedArgs"/> 的每一项覆盖一一对应；加字段时两处一起改。
+    /// </summary>
+    public sealed record QueueAddRequest(
+        string[] Paths,
+        string? Mode,
+        string? Output,
+        string? OutputMode,
+        int? ChunkSize,
+        bool Overwrite,
+        string? Order,
+        string? AudioFallback,
+        bool ForceUnstable,
+        bool ReplaceUntracked);
+
+    /// <summary>
+    /// V3.29.19：服务端回执。以前只回一行自由文本，客户端"连上管道就返回 0"——
+    /// 连上不等于入队成功，脚本会把整批拒绝当成成功。退出码由 Accepted/Rejected 与 Error 决定。
+    /// </summary>
+    public sealed record QueueAddResponse(
+        bool Success,
+        string? Error,
+        int AcceptedCount,
+        int RejectedCount,
+        bool BatchCreated,
+        bool Appended,
+        bool NeedsMixedConfirmation,
+        string Message,
+        string[] Errors)
+    {
+        public static QueueAddResponse Fail(string error, string message = "") =>
+            new(false, error, 0, 0, false, false, false, message, Array.Empty<string>());
+    }
+
+    /// <summary>请求/回执共用的 JSON 设置：camelCase 与服务端解析一致，大小写不敏感免得握错。</summary>
+    internal static readonly JsonSerializerOptions PipeJson = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+
+    /// <summary>
+    /// 管道回执 → 退出码。口径与"本机直接入队"一致：
+    /// 请求本身失败（参数被拒、输出方式未定）2；已入队或有拒绝明细 0；全都拒绝 1。
+    /// </summary>
+    internal static int ExitCodeFor(QueueAddResponse response)
+    {
+        if (!response.Success) return 2;
+        return response.AcceptedCount > 0 || response.RejectedCount == 0 ? 0 : 1;
+    }
+
+    private static void WriteRemoteDiagnostics(QueueAddResponse response)
+    {
+        if (!string.IsNullOrWhiteSpace(response.Error)) Console.Error.WriteLine(response.Error);
+        foreach (var item in response.Errors) Console.Error.WriteLine("  " + item);
     }
 
     /// <summary>
@@ -1076,11 +1167,15 @@ public static class Program
             return 2;
         }
 
-        // 已有实例 → 走命名管道，保证单写入者；模式/输出方式/输出根一起带过去，由持有队列的实例写入默认设置
-        if (TrySendToRunningInstance(stateDir, inputs, mode, output, outputMode, forceUnstable, out var response, overwrite, replaceUntracked))
+        // 已有实例 → 走命名管道，保证单写入者；模式/输出方式/输出根/分块/顺序/音频兜底一起带过去。
+        // V3.29.19：回执是结构化的，退出码按"真的入队了几个"给，而不是"管道连上了"。
+        var request = new QueueAddRequest(inputs.ToArray(), mode, output, outputMode, chunkSize, overwrite,
+            order, audioFallback, forceUnstable, replaceUntracked);
+        if (TrySendToRunningInstance(stateDir, request) is { } remote)
         {
-            Console.WriteLine(response);
-            return 0;
+            Console.WriteLine(remote.Message);
+            WriteRemoteDiagnostics(remote);
+            return ExitCodeFor(remote);
         }
 
         // 管道没连上不等于"没有实例"：TUI 可能正忙（一次导入要等稳定判定），此时它的服务端
@@ -1145,40 +1240,51 @@ public static class Program
         }
     }
 
-    private static bool TrySendToRunningInstance(string stateDir, List<string> inputs, string? mode, string? output,
-        string? outputMode, bool forceUnstable, out string response, bool overwrite = false, bool replaceUntracked = false)
+    /// <summary>
+    /// 把一次入队请求交给已有实例。返回 null = 没有可连接的实例（调用方自己建队列）；
+    /// 返回回执 = 服务端已经处理过（无论成功失败），调用方按回执给退出码。
+    /// </summary>
+    internal static QueueAddResponse? TrySendToRunningInstance(string stateDir, QueueAddRequest request)
     {
-        response = "";
         var pipeName = PipeNameFor(stateDir);
-        try
+        // 整段交换放后台线程，主线程只等到一个总预算：另一端接了连接却不回（TUI 正在导入、
+        // 界面线程被占）时，同步 ReadLine 会把 CLI 永久挂住。超时即按"没有可用实例"处理，
+        // 调用方去抢实例锁，不会造成双写入者。
+        var exchange = Task.Run(() =>
         {
-            using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut);
-            client.Connect(1500);
-            var request = JsonSerializer.Serialize(new { paths = inputs, mode, output, outputMode, forceUnstable, overwrite, replaceUntracked });
-            var writer = new StreamWriter(client, new UTF8Encoding(false)) { AutoFlush = true };
-            writer.WriteLine(request);
-            var reader = new StreamReader(client, Encoding.UTF8);
-            response = reader.ReadLine() ?? "(空响应)";
-            return true;
-        }
-        catch (TimeoutException)
-        {
-            return false;
-        }
-        catch (IOException)
-        {
-            return false;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return false;
-        }
-        catch (Exception)
-        {
-            // 管道另一端的形态不受我们控制（半开连接、协议不匹配等）。任何失败都按
-            // "没有可用的运行实例"处理：调用方会去抢实例锁，不会造成双写入者。
-            return false;
-        }
+            try
+            {
+                using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                client.Connect(1500);
+                var writer = new StreamWriter(client, new UTF8Encoding(false)) { AutoFlush = true };
+                writer.WriteLine(JsonSerializer.Serialize(request, PipeJson));
+                var reader = new StreamReader(client, Encoding.UTF8);
+                var line = reader.ReadLine();
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    return QueueAddResponse.Fail("运行中的队列实例返回了空响应；本次可能未入队，请到 TUI 里确认。");
+                }
+                try
+                {
+                    return JsonSerializer.Deserialize<QueueAddResponse>(line, PipeJson)
+                           ?? QueueAddResponse.Fail("运行中的队列实例返回了空回执；本次可能未入队。");
+                }
+                catch (JsonException)
+                {
+                    // 另一端的版本还不认识结构化回执（或写坏了）。不回显原文，免得把协议细节甩给用户。
+                    return QueueAddResponse.Fail(
+                        "运行中的队列实例返回了无法识别的回执（可能与当前 CLI 版本不一致）；请重启该实例后重试。",
+                        line);
+                }
+            }
+            catch (Exception)
+            {
+                // 管道另一端的形态不受我们控制（半开连接、协议不匹配等）。任何失败都按
+                // "没有可用的运行实例"处理：调用方会去抢实例锁，不会造成双写入者。
+                return null;
+            }
+        });
+        return exchange.Wait(5000) ? exchange.Result : null;
     }
 
     /// <summary>

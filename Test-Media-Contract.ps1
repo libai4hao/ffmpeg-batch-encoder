@@ -428,17 +428,22 @@ $publishIndex = $videoText.IndexOf('$published = Publish-Output')
 $gateBeforePublish = $gateIndex -gt 0 -and $publishIndex -gt 0 -and $gateIndex -lt $publishIndex
 Add-Result "发布门槛" "门槛在发布之前判定" "门槛块出现在 Publish-Output 调用之前" $(if ($gateIndex -gt 0 -and $publishIndex -gt 0) { if ($gateBeforePublish) { "门槛在前（偏移 $gateIndex < $publishIndex）" } else { "门槛在后（偏移 $gateIndex > $publishIndex）" } } else { "未找到门槛块或发布调用" }) $(if ($gateBeforePublish) { "PASS" } else { "FAIL" })
 
-# 覆盖发布的回退路径（V3.25.14）：ReplaceFile 在 exFAT/FAT32/SMB 上不可用，回退到 Move-Item -Force。
-# 跨卷时那是"复制 + 删除"，磁盘写满或进程被杀会留下半截目标文件，所以必须先备份旧文件、失败能回滚。
-$fallbackAnchor = $videoText.IndexOf('publish-replace-fallback')
-$backupMakeIndex = $videoText.IndexOf('$backup = "$dest.fbe-bak-')
-$fallbackMoveIndex = $videoText.IndexOf('Move-Item -LiteralPath $temp -Destination $dest', [Math]::Max(0, $backupMakeIndex))
-$rollbackEvent = $videoText.Contains('publish-rollback"')
-$rollbackFailedEvent = $videoText.Contains('publish-rollback-failed"')
-$rollbackMove = $videoText.Contains('Move-Item -LiteralPath $backup -Destination $dest -Force')
-$publishTxnOk = $fallbackAnchor -gt 0 -and $backupMakeIndex -gt $fallbackAnchor -and $fallbackMoveIndex -gt $backupMakeIndex
-Add-Result "发布事务" "覆盖回退先备份旧文件再移动" 'publish-replace-fallback → .fbe-bak 备份 → Move-Item 新文件' $(if ($publishTxnOk) { "顺序正确（$backupMakeIndex → $fallbackMoveIndex）" } else { "回退路径缺备份或顺序不对" }) $(if ($publishTxnOk) { "PASS" } else { "FAIL" })
-$publishRollbackOk = $rollbackEvent -and $rollbackMove -and $rollbackFailedEvent
+# 覆盖发布的回退路径（V3.29.19 起统一）：ReplaceFile 在 exFAT/FAT32/SMB 上不可用，回退到"备份旧文件 → 移动新文件"，
+# 失败能回滚。实现只有一份（lib\Fbe.Common.ps1 的 Publish-FileAtomically），视频与音频都调用它——
+# 以前视频一份、音频只有裸 File.Replace，音频在移动硬盘/NAS 上的覆盖发布会直接失败。
+$helperText = Get-Content -LiteralPath (Join-Path $RepoRoot 'lib\Fbe.Common.ps1') -Raw
+$audioPublishText = Get-Content -LiteralPath (Join-Path $RepoRoot 'Compress-Audio.ps1') -Raw
+$publishCallVideo = $videoText.Contains('Publish-FileAtomically -Source $temp -Destination $dest -Overwrite:$Overwrite')
+$publishCallAudio = $audioPublishText.Contains('Publish-FileAtomically -Source $Partial -Destination $Dest')
+$fallbackAnchor = $helperText.IndexOf("'publish-replace-fallback'")
+$backupMakeIndex = $helperText.IndexOf('$backup = $Destination + $BackupSuffix')
+$fallbackMoveIndex = $helperText.IndexOf('[IO.File]::Move($Source, $Destination)', [Math]::Max(0, $backupMakeIndex))
+$publishTxnOk = $publishCallVideo -and $publishCallAudio -and $fallbackAnchor -gt 0 -and $backupMakeIndex -gt $fallbackAnchor -and $fallbackMoveIndex -gt $backupMakeIndex
+Add-Result "发布事务" "覆盖回退先备份旧文件再移动" '视频/音频都调 Publish-FileAtomically；回退顺序 publish-replace-fallback → .fbe-bak 备份 → 移动新文件' $(if ($publishTxnOk) { "顺序正确（$backupMakeIndex → $fallbackMoveIndex）" } else { "视频调用 $(if ($publishCallVideo) { "有" } else { "缺" })/音频调用 $(if ($publishCallAudio) { "有" } else { "缺" })/回退链 $(if ($fallbackAnchor -gt 0 -and $backupMakeIndex -gt $fallbackAnchor) { "有" } else { "缺" })" }) $(if ($publishTxnOk) { "PASS" } else { "FAIL" })
+$rollbackEvent = $helperText.Contains("'publish-rollback'")
+$rollbackFailedEvent = $helperText.Contains("'publish-rollback-failed'")
+$rollbackMove = $helperText.Contains('[IO.File]::Move($backup, $Destination)')
+$publishRollbackOk = $publishTxnOk -and $rollbackEvent -and $rollbackMove -and $rollbackFailedEvent
 Add-Result "发布事务" "覆盖失败回滚旧文件并留事件" 'publish-rollback / publish-rollback-failed 且把备份移回目标' $(if ($publishRollbackOk) { "回滚链路完整" } else { "回滚事件 $(if ($rollbackEvent) { "有" } else { "缺" })/回滚移动 $(if ($rollbackMove) { "有" } else { "缺" })/失败事件 $(if ($rollbackFailedEvent) { "有" } else { "缺" })" }) $(if ($publishRollbackOk) { "PASS" } else { "FAIL" })
 $videoLowGainStatus = $videoText -match '\$status = "SKIPPED_NOT_SMALLER"'
 $videoLowGainEvent = $videoText -match '"file-skipped-low-gain"'

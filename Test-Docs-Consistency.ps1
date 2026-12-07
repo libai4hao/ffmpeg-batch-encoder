@@ -289,6 +289,73 @@ if (-not $queueFilesPresent) {
 }
 
 # ----------------------------------------------
+# 8.1 面向用户的文档：版本声明、结构与选项三方一致
+# ----------------------------------------------
+# V3.29.19：docs/CLI-AND-TUI-USAGE.md 写着 V3.29.13 而仓库已经 3.29.18，queue/README 里还有一段
+# 从选项表误粘进去的音频兜底说明（把一行正文撑成两行、语义断裂），34 项文档契约全绿——因为
+# 它们只对账了 queue/README 的"适用基线"一处。下面三条把"任何面向用户的版本声明""结构完整性"
+# "参数表 ↔ 帮助 ↔ 解析器"都钉住。
+
+# 8.1.1 版本声明：适用版本 / 适用基线 / 行号基准（同一行内的版本）必须等于 VERSION.txt。
+$docVersionProblems = @()
+$docFiles = @()
+$docFiles += @(Get-ChildItem -LiteralPath $repo -Filter '*.md' -File)
+$docFiles += @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs') -Filter '*.md' -File)
+$docFiles += @(Get-ChildItem -LiteralPath (Join-Path $repo 'queue') -Filter '*.md' -File)
+foreach ($docFile in $docFiles) {
+    foreach ($line in @(Get-Content -LiteralPath $docFile.FullName -Encoding UTF8)) {
+        if ($line -notmatch '^(适用版本|适用基线|行号基准)[：:]') { continue }
+        $found = [regex]::Match($line, 'V?([0-9]+\.[0-9]+\.[0-9]+)')
+        if (-not $found.Success) { $docVersionProblems += "$($docFile.Name) 声明行没有版本号" ; continue }
+        if ($found.Groups[1].Value -ne $vVersion) {
+            $docVersionProblems += "$($docFile.Name)=V$($found.Groups[1].Value)"
+        }
+    }
+}
+Assert-That ($docVersionProblems.Count -eq 0) "文档 / 所有适用版本声明与 VERSION 一致" (
+    "VERSION=$vVersion；不一致：" + ($docVersionProblems -join "，"))
+
+# 8.1.2 结构完整性：选项表的说明被误粘进正文时，会出现"缩进后以 --选项 开头的行"
+# （正文里的选项一律写在句中的反引号里）。另外代码围栏必须成对闭合。
+$structureDocs = @('queue\README.md', 'docs\CLI-AND-TUI-USAGE.md', 'docs\QUICKSTART.md',
+    'docs\USAGE.md', 'docs\TROUBLESHOOTING.md')
+$structureProblems = @()
+foreach ($rel in $structureDocs) {
+    $docPath = Join-Path $repo $rel
+    if (-not (Test-Path -LiteralPath $docPath -PathType Leaf)) { continue }
+    $inFence = $false
+    $lineNo = 0
+    foreach ($line in @(Get-Content -LiteralPath $docPath -Encoding UTF8)) {
+        $lineNo++
+        if ($line -match '^\s*```') { $inFence = -not $inFence; continue }
+        if ($inFence) { continue }
+        if ($line -match '^\s+--[a-z][a-z-]*') { $structureProblems += "$rel`:$lineNo 选项行被缩进在正文里" }
+    }
+    if ($inFence) { $structureProblems += "$rel 代码围栏未闭合" }
+}
+Assert-That ($structureProblems.Count -eq 0) "文档 / 关键文档结构与代码围栏完整" (
+    "问题：" + ($structureProblems -join "；"))
+
+# 8.1.3 选项三方一致：queue/README 选项表里不许有解析器不认识的幽灵选项；
+# 解析器里的每个长选项都必须出现在 `fbe-queue help` 的用法文本里（--audio-fallback 就这么漏过一个版本）。
+$programPath = Join-Path $repo 'queue\src\Fbe.Tui\Program.cs'
+$programText = if (Test-Path -LiteralPath $programPath -PathType Leaf) { Get-Content -LiteralPath $programPath -Raw } else { "" }
+$parserOptions = @([regex]::Matches($programText, 'case "(--[a-z-]+)"') |
+    ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+$docTableOptions = @([regex]::Matches($queueReadme, '(?m)^\|\s*`--[^\r\n]*') |
+    ForEach-Object { [regex]::Matches($_.Value, '--[a-z-]+') } |
+    ForEach-Object { $_.Value } | Sort-Object -Unique)
+$ghostOptions = @($docTableOptions | Where-Object { $parserOptions -notcontains $_ })
+Assert-That ($parserOptions.Count -gt 10 -and $docTableOptions.Count -gt 8 -and $ghostOptions.Count -eq 0) `
+    "队列 / 选项表没有解析器不认识的选项" `
+    ("解析器 $($parserOptions.Count) 个，表里 $($docTableOptions.Count) 个；幽灵：" + ($ghostOptions -join ", "))
+
+$usageText = [regex]::Match($programText, '(?s)Console\.WriteLine\("""(.*?)"""\);').Groups[1].Value
+$helpMissing = @($parserOptions | Where-Object { $usageText -notmatch [regex]::Escape($_) })
+Assert-That ($usageText.Length -gt 500 -and $helpMissing.Count -eq 0) "队列 / 每个选项都出现在 fbe-queue help" (
+    "help 缺：" + ($helpMissing -join ", "))
+
+# ----------------------------------------------
 # 9. 三入口快速使用（QUICKSTART）与发布流程：文档 ↔ SelfTest / README / Publish-Queue
 # ----------------------------------------------
 # 这一页是最容易被抄错的地方：它不在任何契约里的时候，自检计数停在三轮之前、动漫定稿两个

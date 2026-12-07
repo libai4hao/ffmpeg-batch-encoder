@@ -2572,42 +2572,12 @@ function Publish-Output {
         if ($legacyManifest -ne $manifestPath -and (Test-Path -LiteralPath $legacyManifest)) {
             Remove-Item -LiteralPath $legacyManifest -Force
         }
-        if (Test-Path -LiteralPath $dest) {
-            if ($Overwrite) {
-                try {
-                    [IO.File]::Replace($temp, $dest, [NullString]::Value)
-                } catch [System.PlatformNotSupportedException], [System.IO.IOException], [System.UnauthorizedAccessException] {
-                    # ReplaceFile 只在 NTFS/ReFS 上可用：exFAT/FAT32 移动硬盘、部分 SMB 共享会直接拒绝，
-                    # 而 -OutputPath 指向这类卷是预期用法（磁盘空间检查对 UNC 也是显式放行的）。
-                    # 回退到"先备份旧文件、再移动"：Move-Item -Force 跨卷时是复制+删除，磁盘写满
-                    # 或进程被杀会留下半截目标文件。以前没有备份，这一步失败就是"旧文件没了、新文件也不完整"。
-                    Write-Log "原子替换不可用（$($_.Exception.GetType().Name)），改用带备份的覆盖式移动：$dest" "WARN" "publish-replace-fallback" @{ output = $dest; error = $_.Exception.Message }
-                    $backup = "$dest.fbe-bak-$(Get-Date -Format 'yyyyMMdd-HHmmss-fff')"
-                    Move-Item -LiteralPath $dest -Destination $backup -Force
-                    try {
-                        Move-Item -LiteralPath $temp -Destination $dest
-                    }
-                    catch {
-                        # 回滚：宁可留着旧文件，也不要让目标目录里"什么都没有"。
-                        try { if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force } } catch { Write-SwallowedException "publish-rollback-clean" $_.Exception.Message }
-                        try {
-                            Move-Item -LiteralPath $backup -Destination $dest -Force
-                            Write-Log "覆盖式发布失败，已回滚旧文件：$dest" "ERROR" "publish-rollback" @{ output = $dest; backup = $backup; error = $_.Exception.Message }
-                        }
-                        catch {
-                            Write-Log "覆盖式发布失败且回滚失败，旧文件仍在 $backup" "ERROR" "publish-rollback-failed" @{ output = $dest; backup = $backup; error = $_.Exception.Message }
-                        }
-                        throw
-                    }
-                    try { Remove-Item -LiteralPath $backup -Force }
-                    catch { Write-Log "旧文件备份未能删除（不影响本次产物）：$backup" "WARN" "publish-backup-orphan" @{ backup = $backup } }
-                }
-            }
-            else { throw "目标文件已存在：$dest" }
-        }
-        else {
-            Move-Item -LiteralPath $temp -Destination $dest
-        }
+        # V3.29.19：替换 / 回退 / 回滚统一走 lib\Fbe.Common.ps1 的 Publish-FileAtomically
+        # （音频引擎同一份实现；以前这里和音频各写一套，音频那套没有回退）。
+        Publish-FileAtomically -Source $temp -Destination $dest -Overwrite:$Overwrite -OnEvent {
+            param([string]$Name, [string]$Level, [string]$Message, [hashtable]$Data)
+            Write-Log $Message $Level $Name $Data
+        } | Out-Null
         $outMB = Get-SizeMB $dest
         $outBytes = (Get-Item -LiteralPath $dest).Length
     return [pscustomobject]@{ OutputBytes = [long]$outBytes; OutputMB = [double]$outMB }

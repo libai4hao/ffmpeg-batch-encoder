@@ -179,10 +179,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 170;
+    public const int CoreCheckCount = 176;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 189;
+    public const int EngineCheckCount = 195;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -630,6 +630,134 @@ public static class SelfTest
             && OutputSettings.IsExternal(cliSwitch.Defaults)
             && string.Equals(cliSwitch.Defaults.OutputRoot, Path.GetFullPath(memoRoot), StringComparison.OrdinalIgnoreCase),
             $"记忆写入={memoWritten} 切图片后={imageCleared} 切回视频={cliSwitch.Defaults.OutputMode}/{cliSwitch.Defaults.OutputRoot}");
+
+        // V3.29.19：未知选项必须报错。以前任何带 - 的词都落进 Flags，`--overwite` 拼错等于静默关闭覆盖。
+        var typoCli = Program.Parse(new[] { "add", videoDir, "--overwite" });
+        var dashPathCli = Program.Parse(new[] { "add", "--", "-dash-dir" });
+        var knownFlagCli = Program.Parse(new[] { "add", videoDir, "--force-unstable" });
+        Add("CLI", "未知选项直接报错，-- 之后的词一律当路径，已知开关不受影响",
+            typoCli.Error is not null && typoCli.Error.Contains("未知选项", StringComparison.Ordinal)
+            && dashPathCli.Error is null && dashPathCli.Paths.Count == 1
+            && dashPathCli.Paths[0] == "-dash-dir"
+            && knownFlagCli.Error is null && knownFlagCli.Flags.Contains("--force-unstable"),
+            $"拼错→{(typoCli.Error is null ? "被吞" : "报错")}；-- 后→{dashPathCli.Paths.Count} 路径；" +
+            $"已知开关→{knownFlagCli.Flags.Count} 个");
+
+        // V3.29.19：真实管道上一来一回。请求必须把每一项覆盖都带过去——以前 chunk/order/audio-fallback
+        // 在这里蒸发，而客户端只凭"连上了"就返回 0。
+        var ipcState = Path.Combine(state, "ipc");
+        Directory.CreateDirectory(ipcState);
+        var pipeName = Program.PipeNameFor(ipcState);
+        string? seenRequest = null;
+        var stub = new System.IO.Pipes.NamedPipeServerStream(pipeName, System.IO.Pipes.PipeDirection.InOut, 1,
+            System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous);
+        var stubTask = Task.Run(() =>
+        {
+            stub.WaitForConnection();
+            using var reader = new StreamReader(stub, Encoding.UTF8);
+            using var writer = new StreamWriter(stub, new UTF8Encoding(false)) { AutoFlush = true };
+            seenRequest = reader.ReadLine();
+            var reply = new Program.QueueAddResponse(true, null, 3, 1, true, false, false, "已入队 3 个",
+                new[] { @"D:\x.mp4：已在队列中（Pending/Running）" });
+            writer.WriteLine(JsonSerializer.Serialize(reply, Program.PipeJson));
+        });
+        Program.QueueAddResponse? remote;
+        try
+        {
+            var sent = new Program.QueueAddRequest(new[] { videoDir }, "video", null, "source", 7, true,
+                "as-added", "reencode", true, true);
+            remote = Program.TrySendToRunningInstance(ipcState, sent);
+            stubTask.Wait(5000);
+        }
+        finally
+        {
+            stub.Dispose();
+        }
+        var echoed = string.IsNullOrWhiteSpace(seenRequest)
+            ? null
+            : JsonSerializer.Deserialize<Program.QueueAddRequest>(seenRequest, Program.PipeJson);
+        Add("CLI 管道", "请求体透传全部分块/顺序/音频兜底字段，回执解析成结构化结果",
+            echoed is not null && echoed.ChunkSize == 7 && echoed.Order == "as-added"
+            && echoed.AudioFallback == "reencode" && echoed.Overwrite && echoed.ReplaceUntracked
+            && echoed.OutputMode == "source" && echoed.ForceUnstable
+            && remote is { Success: true, AcceptedCount: 3, RejectedCount: 1 }
+            && remote is not null && Program.ExitCodeFor(remote) == 0,
+            $"回显 chunk={echoed?.ChunkSize} order={echoed?.Order} audio={echoed?.AudioFallback}；" +
+            $"回执 accepted={remote?.AcceptedCount} rejected={remote?.RejectedCount}");
+
+        // 退出码口径：只有"请求被拒"才是 2；全都拒绝是 1；入队成功是 0。
+        var exitOk = Program.ExitCodeFor(new Program.QueueAddResponse(true, null, 2, 0, true, false, false, "", Array.Empty<string>()));
+        var exitRejected = Program.ExitCodeFor(new Program.QueueAddResponse(true, null, 0, 2, false, false, false, "", Array.Empty<string>()));
+        var exitFailed = Program.ExitCodeFor(Program.QueueAddResponse.Fail("参数被拒"));
+        Add("CLI 管道", "退出码：入队 0 / 全拒绝 1 / 请求失败 2",
+            exitOk == 0 && exitRejected == 1 && exitFailed == 2,
+            $"入队={exitOk} 全拒绝={exitRejected} 请求失败={exitFailed}");
+
+        // 另一端接了连接却不回（TUI 正在导入/界面线程被占）：必须当"没有可用实例"，
+        // 1.5 秒放弃、交回本机抢实例锁；既不能干等，也不能把这次当成已入队。
+        var busyState = Path.Combine(state, "ipc-busy");
+        Directory.CreateDirectory(busyState);
+        var busyPipe = new System.IO.Pipes.NamedPipeServerStream(Program.PipeNameFor(busyState),
+            System.IO.Pipes.PipeDirection.InOut, 1, System.IO.Pipes.PipeTransmissionMode.Byte,
+            System.IO.Pipes.PipeOptions.Asynchronous);
+        var busyTask = Task.Run(() =>
+        {
+            busyPipe.WaitForConnection();
+            Thread.Sleep(3000);
+        });
+        _ = busyTask;
+        var busyWatch = System.Diagnostics.Stopwatch.StartNew();
+        Program.QueueAddResponse? busyResult;
+        try
+        {
+            busyResult = Program.TrySendToRunningInstance(busyState,
+                new Program.QueueAddRequest(new[] { videoDir }, null, null, null, null, false, null, null, false, false));
+            busyWatch.Stop();
+        }
+        finally
+        {
+            try { busyPipe.Dispose(); } catch { }
+        }
+        Add("CLI 管道", "另一端忙（接了连接不回）→ 连接+读都有超时，超时后交回本机抢锁",
+            busyResult is null && busyWatch.ElapsedMilliseconds < 6000,
+            $"结果={(busyResult is null ? "无实例" : "回执")} 耗时={busyWatch.ElapsedMilliseconds}ms");
+
+        // 服务端：参数应用在入队之前，且失败即拒绝（不是记条日志继续用旧设置）。
+        var ipcAudioDir = Path.Combine(state, "ipc-audio");
+        Directory.CreateDirectory(ipcAudioDir);
+        WriteDummy(ipcAudioDir, "a1.wav");
+        var handlerState = Path.Combine(state, "ipc-handler");
+        using var handlerService = new QueueService(new QueueStore(handlerState), repoRoot, logs);
+        var goodJson = JsonSerializer.Serialize(new Program.QueueAddRequest(new[] { ipcAudioDir }, "audio", null,
+            "source", 4, false, "as-added", "reencode", false, false), Program.PipeJson);
+        var handled = QueueTui.HandleAddRequest(handlerService, goodJson, CancellationToken.None);
+        var handledDefaults = handlerService.Defaults;
+        Add("CLI 管道", "服务端先应用 chunk-size/order/audio-fallback 再入队",
+            handled.Success && handled.AcceptedCount == 1
+            && handledDefaults.ChunkSize == 4 && handledDefaults.OrderPolicy == "as-added"
+            && handledDefaults.AudioFallback == "reencode" && handledDefaults.Mode == "audio"
+            && string.Equals(handledDefaults.OutputMode, "source", StringComparison.OrdinalIgnoreCase),
+            $"success={handled.Success} accepted={handled.AcceptedCount} chunk={handledDefaults.ChunkSize} " +
+            $"order={handledDefaults.OrderPolicy} audio={handledDefaults.AudioFallback}");
+
+        var badModeJson = JsonSerializer.Serialize(new Program.QueueAddRequest(new[] { ipcAudioDir }, "no-such-mode",
+            null, "source", null, false, null, null, false, false), Program.PipeJson);
+        var badChunkJson = JsonSerializer.Serialize(new Program.QueueAddRequest(new[] { ipcAudioDir }, "audio",
+            null, "source", 0, false, null, null, false, false), Program.PipeJson);
+        var badMode = QueueTui.HandleAddRequest(handlerService, badModeJson, CancellationToken.None);
+        var badChunk = QueueTui.HandleAddRequest(handlerService, badChunkJson, CancellationToken.None);
+        var freshState = Path.Combine(state, "ipc-no-output");
+        using var freshService = new QueueService(new QueueStore(freshState), repoRoot, logs);
+        var noOutputJson = JsonSerializer.Serialize(new Program.QueueAddRequest(new[] { ipcAudioDir }, null, null,
+            null, null, false, null, null, false, false), Program.PipeJson);
+        var noOutput = QueueTui.HandleAddRequest(freshService, noOutputJson, CancellationToken.None);
+        Add("CLI 管道", "参数非法/输出方式未定 → 回执 Success=false 且不入队",
+            !badMode.Success && badMode.Error is not null && badMode.Error.Contains("未知模式", StringComparison.Ordinal)
+            && !badChunk.Success && badChunk.Error is not null && badChunk.Error.Contains("chunk-size", StringComparison.Ordinal)
+            && !noOutput.Success && noOutput.Error is not null && noOutput.Error.Contains("输出方式", StringComparison.Ordinal)
+            && freshService.CurrentBatch is null,
+            $"坏模式={badMode.Success}/{badMode.Error?.Length} 坏分块={badChunk.Success}/{badChunk.Error?.Length} " +
+            $"未定输出={noOutput.Success} 新队列批次={(freshService.CurrentBatch is null ? "无" : "有")}");
     }
 
     /// <summary>
@@ -3253,3 +3381,4 @@ public static class SelfTest
         }
     }
 }
+

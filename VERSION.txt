@@ -1,6 +1,6 @@
-﻿﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.18
+﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
+Package version: 3.29.19
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.18): 按用户口径把危险开关统一成一次性。`--overwrite` 与 `--replace-untracked` 都不再写默认设置（`ApplyOverrides` 不再接受 overwrite，改由 `OneShotOverrides` 生成"整份设置 + 这几面旗"的克隆交给 `Add`），三条入口（`add` / `-y` / 交互式 TUI 首建批，含命名管道转发）行为一致；要长期覆盖只能用 TUI 的 F10。带这两个参数起 TUI 但没给路径时给出提示而不是静默无效。help 与文档同步。自检计数 170 / 189 不变（重写了两条断言）。
+Consistency (V3.29.19): 修掉 V3.29.15 静态审阅留下的五条（全部在当前代码上复核成立）。CLI → 运行中 TUI 的命名管道改成显式请求/回执 DTO：`--chunk-size` / `--order` / `--audio-fallback` 不再在转发时丢失，参数应用失败整批拒绝，客户端按 `AcceptedCount`/`RejectedCount`/`Success` 给退出码（连上管道不再等于成功）。音频发布与视频共用 `lib\Fbe.Common.ps1` 的 `Publish-FileAtomically`（ReplaceFile 不可用时备份+回退+回滚），音频源指纹改为编码前取基准 SHA-256、发布前复核、sidecar 记基准值。CLI 未知选项直接报错；文档版本声明与结构纳入契约。自检计数 175 / 194。

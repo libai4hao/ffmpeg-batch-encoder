@@ -1179,3 +1179,46 @@ V3.29.16 交付后做了一轮"代码 ↔ 文档"一致性检验并列出剩余�
 - 一处刻意的软着陆：带 `--overwrite` / `--replace-untracked` 但**没给路径**地起 TUI，打一条"本次没有任何东西会被覆盖；要长期覆盖请按 F10"，然后照常启动。以前这种组合会写进默认设置、下一次悄悄生效；现在既不生效也不静默，只提示。
 - 自检：两条断言重写（`-y` 只还原位置/模式；`一次性覆盖` 断言 `OneShotOverrides` 同时给出 overwrite + replace-untracked 而默认设置一位不变），`--overwrite` 的解析并进现有命令行断言；计数仍 170 / 189。
 - 边界（实测确认，不是"仍未做"）：没有清单的同名文件即使"不是有效 HEVC"，`-ReplaceUntracked` 也照样能替换它——判断顺序是"先看有没有来源清单，再看内容是否有效"，所以无效+无清单排在无清单这一侧。只有"有清单但内容损坏"才必须用 `-Overwrite`。引擎那条 `SKIPPED_INVALID_EXISTING` 的提示词已改成分两句说清这两个出口。
+
+## V3.29.19 复核（V3.29.15 的另一份静态审阅：IPC、音频发布/指纹、CLI、文档）
+
+**来源**：外部静态审阅只读了 3.29.15 的压缩包（C# 队列核心、TUI、三个引擎、测试与文档），给 1 条 P1 + 2 条 P2 + 2 条 P3。审阅环境有 FFmpeg 但没有 pwsh/.NET，结论是静态的。本机在 3.29.18 上把每条都对回源码复核，**全部仍成立**（其中 `--overwrite` / `--replace-untracked` 已在 3.29.17/18 补过透传，但 `--chunk-size` / `--order` / `--audio-fallback` 一直在管道里蒸发）。
+
+### 一、逐条核对
+
+| 编号 | 审阅结论 | 复核结果 |
+|---|---|---|
+| P1 | CLI 转发到运行中 TUI 丢参数、回执是自由文本、退出码恒 0 | 成立。请求体只有 `paths/mode/output/outputMode/forceUnstable/overwrite/replaceUntracked`；`ApplyOverrides(..., null, ...)` 不给分块；服务端只回一行 `outcome.Message`；`add` 连上就 `return 0` |
+| P2 | 音频覆盖发布没有跨文件系统回退 | 成立。`Publish-AudioFile` 只有裸 `File.Replace` / `File.Move`；视频已有备份+回退+回滚 |
+| P2 | 音频源指纹弱于视频/图片 | 成立。复核只比长度+mtime；`sidecar.source.sha256` 在发布后用 `Get-FileHash` 现算 |
+| P3 | CLI 接受未知选项 | 成立。`default: if ($token.StartsWith('-')) $parsed.Flags.Add($token)` |
+| P3 | 文档版本与内容不同步、契约测试没覆盖 | 成立。CLI 文档写 V3.29.13；queue/README 导入过滤段里粘进了 `--audio-fallback` 的选项表说明；`Test-Docs-Consistency` 只对账了 queue/README 的适用基线 |
+
+### 二、修法与取舍
+
+- **P1**：新增 `Program.QueueAddRequest` / `QueueAddResponse`（`System.Text.Json`，camelCase、大小写不敏感），请求体与 `ParsedArgs` 的覆盖项一一对应。服务端把解析/校验/应用/入队收进 `QueueTui.HandleAddRequest`（自检可直接调用，不必起界面），先校验（未知模式、`--chunk-size` 1–500、`--order`/`--audio-fallback` 取值、`--out` 与 `--here` 互斥）再应用，应用失败或输出方式未定就整批拒绝；不再"记日志继续用旧设置"。客户端按回执给退出码（0 入队/1 全拒/2 请求失败），`-y` 与交互式 TUI 带路径的转发也走同一份请求体。
+- **P1 兼容**：非 JSON 请求仍按纯文本路径收下（老客户端/手工 echo 的退化路径）；回执解析失败（另一端版本不一致）按"请求失败"处理并提示重启实例，不回显原文。
+- **P2 发布**：抽 `Publish-FileAtomically` 到 `lib\Fbe.Common.ps1`，视频与音频共用：目标不存在直接移动；存在优先 `File.Replace`（第三个参数必须 `[NullString]::Value`，`$null` 会被绑成空串）；`PlatformNotSupported`/`IOException`/`UnauthorizedAccess` 时备份→移动，失败删半截目标并回滚，回滚失败保留备份并写 `publish-rollback-failed`。视频那段重复实现删掉，事件名保持不变。音频发布失败不再整批抛死：本文件记 `FAILED`、清 partial，继续下一个。
+- **P2 指纹**：编码前取 `length/mtime/SHA-256` 三项基准，发布前三项一起复核；sidecar 写基准值（`Write-AudioSidecar` 新增 `-SourceSha256/-SourceLength/-SourceLastWriteUtcTicks`）。哈希是同步算的：音频文件量级远小于视频，视频那套后台哈希的复杂度不值当；基准必须在编码开始前取得，这一点比"省几秒"重要。
+- **P3 解析**：只允许 5 个纯开关落进 `Flags`，其余 `-` 开头一律报错并提示 `fbe-queue help`；新增 `--` 分隔符（路径本身以 `-` 开头）。help 补齐 `--audio-fallback`、`selftest` 的 `--keep/--strict-skip/--work`、`--output/--same-dir/--source/--replace-original` 别名。
+- **P3 文档**：CLI 文档版本追到 V3.29.19，CODE-MAP 行号基准同步；queue/README 删掉误粘的选项说明、补"已有 TUI 在跑时 add 的请求体与退出码"一段；文档契约 34→38 项（版本声明、缩进选项行/代码围栏、幽灵选项、help 覆盖）。
+
+### 三、自检与回归
+
+- 自检新增 6 项：未知选项报错、真实命名管道一来一回（stub 服务端回显请求体并回协议回执）、回执→退出码口径、另一端接了连接不回时 5 秒内放弃并交回本机抢锁（同步 ReadLine 曾把 CLI 永久挂住，这条是补测出来的）、服务端先应用后入队、非法参数/输出方式未定即拒绝且不建批。核心 170→176，含引擎 189→195。
+- `Test-Publish-Atomically.ps1`（新增，7 项）：直接移动、未授权拒绝、原子替换、`-ForceFallback` 回退、移动失败回滚、备份前提失败不动旧文件、源缺失拒绝。
+- `Test-Audio-Encode.ps1`（15→19 项）：`-Overwrite` 覆盖发布（产物哈希变化、sidecar 换新源、无 `.fbe-bak-` 残留）；编码期间用"同字节数、同 mtime"的另一段音频覆盖源 → `FAILED`（"编码期间源文件已变化"）且零产物。第一版用 `archive` 预设时被 framemd5 先拦住（无损验证会拿当前源比对），改用 `portable-aac` 才真正走到发布前的哈希复核。
+- `Test-Video-Source-Output.ps1` 全过（发布路径换成公共实现后行为不变）。
+
+### 四、验证（本机 pwsh 7.6.4 / dotnet 10.0.404 / FFmpeg 2026-11-11）
+
+- `dotnet build` 0 警告 0 错误；`selftest --strict-skip` 176 PASS / 0 FAIL。
+- `Test-Publish-Atomically` 7/7；`Test-Audio-Encode` 19/19；`Test-Video-Source-Output` 通过；`Test-Docs-Consistency` 38/38。
+- 手工：3 秒 WAV `archive` 首发 + `-Overwrite` 换内容重发，产物哈希变化、sidecar 等于新源哈希、无备份残留。
+
+### 五、仍未做
+
+- **公共能力只抽了"原子发布"这一项**。源文件指纹、sidecar 原子写入、临时文件注册、取消检查点仍是三份实现；抽的时候得先证明"行为一致"，图片的验证策略与视频/音频差别不小，不适合为了减行数硬合并。
+- **音频 `-Overwrite` 仍会覆盖"没有 sidecar"的同名产物**（视频自 3.29.16 起不区分 `-Overwrite` 一律跳过）。这是行为差异，不是缺陷，但混批时用户容易以为两侧一致；要统一得先定"无主产物在音频侧算不算可覆盖"。
+- **CI 仍没有 PR 阶段**。自托管 Windows Runner 不该执行不可信 PR 代码，这个取舍保留；要补就用托管 Runner 跑构建/核心自检/文档契约/静态检查，真实引擎与发布仍留在合并后。
+- 混合批次的清单目录规则仍未定义（源目录模式下集中清单目前只对纯视频批次生效）。

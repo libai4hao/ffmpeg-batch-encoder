@@ -2230,79 +2230,10 @@ public static class QueueTui
                 var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(line))
                 {
-                    var paths = new List<string>();
-                    string? mode = null;
-                    string? output = null;
-                    string? outputMode = null;
-                    var forceUnstable = false;
-                    var overwrite = false;
-                    var replaceUntracked = false;
-                    try
-                    {
-                        using var doc = JsonDocument.Parse(line);
-                        if (doc.RootElement.TryGetProperty("paths", out var arr) && arr.ValueKind == JsonValueKind.Array)
-                        {
-                            foreach (var item in arr.EnumerateArray())
-                            {
-                                var value = item.GetString();
-                                if (!string.IsNullOrWhiteSpace(value)) paths.Add(value);
-                            }
-                        }
-                        // 命令行带 --mode / --output 时由持有队列的实例写默认设置：单写入者约定不能破。
-                        if (doc.RootElement.TryGetProperty("mode", out var modeElement) && modeElement.ValueKind == JsonValueKind.String)
-                        {
-                            mode = modeElement.GetString();
-                        }
-                        if (doc.RootElement.TryGetProperty("output", out var outputElement) && outputElement.ValueKind == JsonValueKind.String)
-                        {
-                            output = outputElement.GetString();
-                        }
-                        if (doc.RootElement.TryGetProperty("outputMode", out var outputModeElement) && outputModeElement.ValueKind == JsonValueKind.String)
-                        {
-                            outputMode = outputModeElement.GetString();
-                        }
-                        // --force-unstable：命令行明确要求"还在写入的文件也收"，跟着请求一起带过来。
-                        if (doc.RootElement.TryGetProperty("forceUnstable", out var forceElement)
-                            && (forceElement.ValueKind == JsonValueKind.True || forceElement.ValueKind == JsonValueKind.False))
-                        {
-                            forceUnstable = forceElement.GetBoolean();
-                        }
-                        // V3.29.18：--overwrite 与 V3.29.17 的 --replace-untracked 都是一次性授权，
-                        // 服务端按"整份设置 + 这几面旗"建批，
-                        // 不写默认设置（默认设置由本实例独占写入，CLI 不许绕过去改）。
-                        if (doc.RootElement.TryGetProperty("overwrite", out var overwriteElement)
-                            && (overwriteElement.ValueKind == JsonValueKind.True || overwriteElement.ValueKind == JsonValueKind.False))
-                        {
-                            overwrite = overwriteElement.GetBoolean();
-                        }
-                        if (doc.RootElement.TryGetProperty("replaceUntracked", out var replaceElement)
-                            && (replaceElement.ValueKind == JsonValueKind.True || replaceElement.ValueKind == JsonValueKind.False))
-                        {
-                            replaceUntracked = replaceElement.GetBoolean();
-                        }
-                    }
-                    catch
-                    {
-                        // 非 JSON 请求按纯文本路径处理
-                        paths.AddRange(MediaKinds.SplitInputLine(line));
-                    }
-
-                    if (mode is not null || output is not null || outputMode is not null)
-                    {
-                        try
-                        {
-                            Program.ApplyOverrides(service, mode, output, null, outputMode);
-                        }
-                        catch (Exception ex)
-                        {
-                            log($"应用 --mode/--out/--here 失败：{ex.Message}");
-                        }
-                    }
-
-                    // 传 ct：界面关闭时这次扫描必须能被取消，否则关闭序列要白等一次完整的大目录扫描。
-                    var outcome = service.Add(paths, settings: Program.OneShotOverrides(service, overwrite, replaceUntracked),
-                        forceUnstable: forceUnstable, cancellationToken: ct);
-                    await writer.WriteLineAsync(outcome.Message.Replace("\n", " | ")).ConfigureAwait(false);
+                    // V3.29.19：解析/应用/入队都在 HandleAddRequest 里（自检能直接调用），
+                    // 这里只负责把结构化回执写回去。以前回一行自由文本，CLI 无从判断成功与否。
+                    var response = HandleAddRequest(service, line, ct);
+                    await writer.WriteLineAsync(JsonSerializer.Serialize(response, Program.PipeJson)).ConfigureAwait(false);
                 }
 
                 server.Disconnect();
@@ -2317,5 +2248,104 @@ public static class QueueTui
                 try { await Task.Delay(500, ct).ConfigureAwait(false); } catch { break; }
             }
         }
+    }
+
+    /// <summary>
+    /// 处理一条入队请求。单独抽出来是为了让自检能直接调用（不用起界面、不用真连管道）。
+    /// V3.29.19 的契约：
+    ///   1. 请求里的每一项覆盖（模式/输出方式/输出根/分块/顺序/音频兜底）都必须应用——以前只应用前三项；
+    ///   2. 参数校验或应用失败时整批拒绝（Success=false），不能记一条日志后拿旧设置继续入队；
+    ///   3. 回执带 Accepted/Rejected 与逐条拒绝原因，退出码由调用方按它算。
+    /// 非 JSON 请求仍按纯文本路径收下（老客户端/手工 echo 的兼容路径）。
+    /// </summary>
+    internal static Program.QueueAddResponse HandleAddRequest(QueueService service, string line, CancellationToken cancellationToken)
+    {
+        Program.QueueAddRequest request;
+        try
+        {
+            request = JsonSerializer.Deserialize<Program.QueueAddRequest>(line, Program.PipeJson)
+                      ?? throw new JsonException("空请求");
+        }
+        catch (JsonException)
+        {
+            request = new Program.QueueAddRequest(MediaKinds.SplitInputLine(line).ToArray(), null, null, null,
+                null, false, null, null, false, false);
+        }
+
+        var paths = (request.Paths ?? Array.Empty<string>()).Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+        if (paths.Count == 0)
+        {
+            return Program.QueueAddResponse.Fail("入队请求里没有路径。");
+        }
+
+        // 先校验再应用：拼错的模式/顺序/兜底值静默忽略，比直接报错难查得多。
+        if (request.Mode is not null && Modes.Find(request.Mode) is null)
+        {
+            return Program.QueueAddResponse.Fail($"未知模式：{request.Mode}；可选 {Modes.Ids}。");
+        }
+        if (request.ChunkSize is < 1 or > 500)
+        {
+            return Program.QueueAddResponse.Fail($"--chunk-size 必须是 1~500 的整数（收到 {request.ChunkSize}）。");
+        }
+        if (request.Order is not null && request.Order is not ("video-first" or "as-added"))
+        {
+            return Program.QueueAddResponse.Fail($"未知顺序策略：{request.Order}；可选 video-first / as-added。");
+        }
+        if (request.AudioFallback is not null && request.AudioFallback is not ("off" or "reencode"))
+        {
+            return Program.QueueAddResponse.Fail($"未知音频兜底取值：{request.AudioFallback}；可选 off / reencode。");
+        }
+        if (!string.IsNullOrWhiteSpace(request.Output)
+            && string.Equals(request.OutputMode, "source", StringComparison.OrdinalIgnoreCase))
+        {
+            return Program.QueueAddResponse.Fail("--out 与 --here 只能选一个：要么指定输出根，要么输出到源目录（产物另起名）。");
+        }
+
+        try
+        {
+            Program.ApplyOverrides(service, request.Mode, request.Output, request.ChunkSize, request.OutputMode,
+                request.Order, request.AudioFallback);
+        }
+        catch (Exception ex)
+        {
+            return Program.QueueAddResponse.Fail($"应用本次参数失败，整批未入队：{ex.Message}");
+        }
+
+        // 与 CLI 本机入队同口径：还没选输出方式时不把文件塞进一个派发不出去的批次。
+        if (OutputSettings.NeedsDecision(service.ViewSnapshot().Defaults))
+        {
+            return Program.QueueAddResponse.Fail(
+                "还没选输出方式：加 --out <目录>（镜像到指定目录）或 --here（输出到源目录、产物另起名）后重试。");
+        }
+
+        AddOutcome outcome;
+        try
+        {
+            // 传 ct：界面关闭时这次扫描必须能被取消，否则关闭序列要白等一次完整的大目录扫描。
+            outcome = service.Add(paths, settings: Program.OneShotOverrides(service, request.Overwrite, request.ReplaceUntracked),
+                forceUnstable: request.ForceUnstable, cancellationToken: cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return Program.QueueAddResponse.Fail($"入队失败：{ex.Message}");
+        }
+
+        var errors = outcome.Import.Rejected
+            .Select(r => $"{r.Path}：{r.Message}")
+            .ToArray();
+        return new Program.QueueAddResponse(
+            Success: true,
+            Error: null,
+            AcceptedCount: outcome.AcceptedCount,
+            RejectedCount: outcome.Import.Rejected.Count,
+            BatchCreated: outcome.BatchCreated,
+            Appended: outcome.Appended,
+            NeedsMixedConfirmation: outcome.NeedsMixedConfirmation,
+            Message: outcome.Message,
+            Errors: errors);
     }
 }

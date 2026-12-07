@@ -74,6 +74,31 @@ function Invoke-Engine {
     return @{ ExitCode = $p.ExitCode; Stdout = $stdout; Stderr = $stderr }
 }
 
+function Start-Engine {
+    # 与 Invoke-Engine 同一套参数，但不等退出：Run J 要在编码期间改写源文件。
+    param([string]$InputPath, [string]$OutputPath, [string]$Preset, [string]$OutputMode, [string]$LogDir,
+          [double]$AudioMinGainPercent = -1, [switch]$Overwrite)
+    $arguments = [System.Collections.Generic.List[string]]::new()
+    $arguments.Add('-NoLogo'); $arguments.Add('-NoProfile'); $arguments.Add('-NonInteractive')
+    $arguments.Add('-ExecutionPolicy'); $arguments.Add('Bypass')
+    $arguments.Add('-File'); $arguments.Add($script:engine)
+    $arguments.Add('-InputPath'); $arguments.Add($InputPath)
+    if ($OutputPath) { $arguments.Add('-OutputPath'); $arguments.Add($OutputPath) }
+    if ($Preset) { $arguments.Add('-Preset'); $arguments.Add($Preset) }
+    if ($OutputMode) { $arguments.Add('-OutputMode'); $arguments.Add($OutputMode) }
+    if ($LogDir) { $arguments.Add('-LogDir'); $arguments.Add($LogDir) }
+    if ($AudioMinGainPercent -ge 0) { $arguments.Add('-AudioMinGainPercent'); $arguments.Add("$AudioMinGainPercent") }
+    if ($Overwrite) { $arguments.Add('-Overwrite') }
+    $arguments.Add('-ExitWithCode')
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $script:pwsh
+    foreach ($a in $arguments) { $psi.ArgumentList.Add($a) }
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    return [System.Diagnostics.Process]::Start($psi)
+}
+
 function Get-ReportRows {
     param([string]$LogRoot)
     $latest = Get-ChildItem -LiteralPath $LogRoot -Filter 'report-audio-*.csv' -File |
@@ -237,6 +262,30 @@ Test-Case 'Run A3：删 sidecar 重跑 → 不覆盖无主产物' {
         -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
 }
 
+Test-Case 'Run A4：-Overwrite 覆盖发布，产物与 sidecar 一起更新' {
+    # V3.29.19：覆盖发布走 lib\Fbe.Common.ps1 的 Publish-FileAtomically（Replace / 备份回退 / 回滚）。
+    # 源换成 660Hz：时长与采样格式不变 → 同字节数，产物内容必须真的变。
+    $shaBefore = Get-FileSha256 $destA
+    $bytesBefore = (Get-Item -LiteralPath $destA).Length
+    & $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i 'sine=frequency=660:duration=2:sample_rate=44100' -c:a pcm_s16le $sineWav 2>$null
+    if ($LASTEXITCODE -ne 0) { throw '生成 660Hz sine.wav 失败' }
+    $srcSha = Get-FileSha256 $sineWav
+    $r = Invoke-Engine -InputPath $inA -OutputPath $outA -Preset 'archive' -LogDir $logA -Overwrite
+    $row = $null
+    if ($r.ExitCode -eq 0) { $row = Get-RowByFile (Get-ReportRows -LogRoot $logA) 'sine.wav' }
+    $shaAfter = Get-FileSha256 $destA
+    $sc = $null
+    if (Test-Path -LiteralPath $sidecarA) { $sc = Get-Content -LiteralPath $sidecarA -Raw | ConvertFrom-Json }
+    $backups = @(Get-ChildItem -LiteralPath $outA -Recurse -Filter '*.fbe-bak-*' -File -ErrorAction SilentlyContinue)
+    $ok = $r.ExitCode -eq 0 -and $row -and $row.Status -eq 'COMPLETED' -and $shaAfter -ne $shaBefore `
+        -and $sc -and $sc.source.sha256 -eq $srcSha -and $backups.Count -eq 0
+    Add-Result -Area 'Run A4' -Check '覆盖发布：产物内容变了、sidecar 记新源、无备份残留' `
+        -Expected 'COMPLETED 且产物哈希变化、sidecar=源哈希、0 备份' `
+        -Actual ("$(if ($row) { $row.Status } else { 'exit=' + $r.ExitCode }) changed=$($shaAfter -ne $shaBefore) " +
+                 "sidecar匹配=$($sc -and $sc.source.sha256 -eq $srcSha) bak=$($backups.Count)") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
 # ---- Run B：source 模式输出到源文件旁 ----
 Test-Case 'Run B：source 模式 <base>.archive.flac 落源目录' {
     $r = Invoke-Engine -InputPath (Join-Path $inB 'sine.wav') -OutputMode 'source' -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logB')
@@ -371,6 +420,65 @@ Test-Case 'Run I：双 FLAC 轨 MKA 真编码 → FAILED 原因含「多音频�
     Add-Result -Area 'Run I' -Check '多音轨 FAILED：exit=1、Reason 含多音频轨、0 partial' -Expected 'FAILED 且 0 partial' `
         -Actual ("exit=$($r.ExitCode) $(if ($row) { $row.Status + ' / ' + $row.Reason } else { '无行' }) partial=$($partials.Count)") `
         -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
+# ---- Run J：编码期间源被"同长度同时间戳"改写 → 拒绝发布（V3.29.19 源指纹）----
+# 只比大小与 mtime 时这种改写完全隐形：产物来自旧内容，sidecar 却会为"当前源"背书。
+# 做法：长样片编码期间盯住 partial，用同参数的另一个 WAV 覆盖源文件并把 mtime 改回原值。
+$inJ = Join-Path $WorkDirectory 'inJ'
+New-Item -ItemType Directory -Path $inJ -Force | Out-Null
+$srcJ = Join-Path $inJ 'long.wav'
+& $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i 'sine=frequency=440:duration=240:sample_rate=44100' -c:a pcm_s16le $srcJ 2>$null
+if ($LASTEXITCODE -ne 0) { throw '生成 long.wav 失败' }
+$replacementJ = Join-Path $WorkDirectory 'long-replacement.wav'
+& $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i 'sine=frequency=330:duration=240:sample_rate=44100' -c:a pcm_s16le $replacementJ 2>$null
+if ($LASTEXITCODE -ne 0) { throw '生成 long-replacement.wav 失败' }
+$srcSizeJ = (Get-Item -LiteralPath $srcJ).Length
+$replacementSizeJ = (Get-Item -LiteralPath $replacementJ).Length
+Test-Case 'Run J：编码期间源被同长度改写 → FAILED 且零产物' {
+    $out = Join-Path $WorkDirectory 'outJ'; $log = Join-Path $WorkDirectory 'logJ'
+    $originalMtime = (Get-Item -LiteralPath $srcJ).LastWriteTimeUtc
+    $shaBefore = Get-FileSha256 $srcJ
+    $p = Start-Engine -InputPath $inJ -OutputPath $out -Preset 'portable-aac' -LogDir $log
+    $rewritten = $false
+    $sawPartial = $false
+    $deadline = [DateTime]::UtcNow.AddSeconds(180)
+    while (-not $p.HasExited -and [DateTime]::UtcNow -lt $deadline -and -not $rewritten) {
+        if (-not $sawPartial) {
+            $sawPartial = [bool](Get-ChildItem -LiteralPath $out -Recurse -Filter '*.partial.*' -File -ErrorAction SilentlyContinue |
+                Select-Object -First 1)
+        }
+        if ($sawPartial) {
+            try {
+                # ffmpeg 还握着源文件时 Copy-Item 会失败（共享冲突）——重试到它读完为止；
+                # 验证阶段（全解码）仍在进行，而发布前的复核还没开始。
+                Copy-Item -LiteralPath $replacementJ -Destination $srcJ -Force
+                (Get-Item -LiteralPath $srcJ).LastWriteTimeUtc = $originalMtime
+                $rewritten = $true
+            } catch { Start-Sleep -Milliseconds 30 }
+        }
+        Start-Sleep -Milliseconds 20
+    }
+    $p.WaitForExit()
+    $text = $p.StandardOutput.ReadToEnd() + $p.StandardError.ReadToEnd()
+    $code = $p.ExitCode
+    $row = Get-RowByFile (Get-ReportRows -LogRoot $log) 'long.wav'
+    $dest = Join-Path $out 'long.portable.m4a'
+    $partials = @(Get-ChildItem -LiteralPath $out -Recurse -File -ErrorAction SilentlyContinue | Where-Object Name -match '\.partial\.')
+    $sizeAfter = (Get-Item -LiteralPath $srcJ).Length
+    $mtimeAfter = (Get-Item -LiteralPath $srcJ).LastWriteTimeUtc
+    $shaAfter = Get-FileSha256 $srcJ
+    $ok = $rewritten -and $srcSizeJ -eq $replacementSizeJ -and $sizeAfter -eq $srcSizeJ `
+        -and $mtimeAfter -eq $originalMtime -and $shaAfter -ne $shaBefore `
+        -and $code -eq 1 -and $row -and $row.Status -eq 'FAILED' -and $row.Reason -match '编码期间源文件已变化' `
+        -and -not (Test-Path -LiteralPath $dest) -and $partials.Count -eq 0
+    Add-Result -Area 'Run J' -Check '同长度同 mtime 改写被识破：FAILED、无产物、无 partial' `
+        -Expected 'FAILED 且 Reason 含「编码期间源文件已变化」、0 产物' `
+        -Actual ("改写=$rewritten 同长=$($srcSizeJ -eq $replacementSizeJ)/$sizeAfter mtime还原=$($mtimeAfter -eq $originalMtime) " +
+                 "hash变化=$($shaAfter -ne $shaBefore) exit=$code $(if ($row) { $row.Status + ' / ' + $row.Reason } else { '无行' }) " +
+                 "产物=$(Test-Path -LiteralPath $dest) partial=$($partials.Count)") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+    if (-not $ok -and $text) { Write-Host ($text.Substring(0, [math]::Min(600, $text.Length))) }
 }
 
 # ---- 汇总 ----

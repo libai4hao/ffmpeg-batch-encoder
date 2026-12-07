@@ -1,4 +1,40 @@
-# Changelog
+﻿# Changelog
+
+## V3.29.19 — 修掉 V3.29.15 静态审阅的五条：IPC 协议、音频发布/指纹、CLI 参数、文档契约（2026-12-07）
+
+5 条发现全部在当前代码上复核成立（其中 `--overwrite` / `--replace-untracked` 已在 3.29.17/18 补过透传，但 `--chunk-size` / `--order` / `--audio-fallback` 一直在管道里蒸发）。这版只修接口边界，不动编码参数、不动队列状态机。
+
+**P1：CLI → 运行中 TUI 的命名管道改成显式请求/回执。**
+
+- 新增 `Program.QueueAddRequest` / `QueueAddResponse` 两个记录，替换匿名对象与"回一行自由文本"。请求体带全 `paths/mode/output/outputMode/chunkSize/overwrite/order/audioFallback/forceUnstable/replaceUntracked`——同一条 `add` 命令，有没有 TUI 在跑结果一致。
+- 服务端 `QueueTui.HandleAddRequest` 先校验再应用：未知模式、非法 `--chunk-size`/`--order`/`--audio-fallback`、`--out` 与 `--here` 同给、输出方式未定——任一命中都整批拒绝（`Success=false`），不再"记一条日志后拿旧设置继续入队"。
+- 回执带 `AcceptedCount`/`RejectedCount`/`BatchCreated`/`Appended`/`Errors`。CLI 退出码按回执给：`0` 有入队（或有拒绝明细）、`1` 全部被拒、`2` 请求本身失败——"连上管道"不再等于成功。
+- 自检新增 6 项：未知选项报错、真实命名管道一来一回（回显请求体 + 解析回执）、回执→退出码口径、另一端忙时 5 秒内放弃（不能永久挂住）、服务端先应用后入队、非法参数/输出方式未定即拒绝且不建批。
+
+**P2：音频发布与视频共用 `Publish-FileAtomically`（`lib\Fbe.Common.ps1`）。**
+
+- 目标不存在：同目录移动；目标存在：优先 `File.Replace`（任意时刻目标完整）；`PlatformNotSupported`/`IOException`/`UnauthorizedAccess`：备份旧文件 → 移动新文件，失败则删半截目标并回滚备份，回滚也失败就保留备份路径并写 `publish-rollback-failed`。
+- 视频的 `Publish-Output` 换成同一份实现（`publish-replace-fallback` / `publish-rollback` / `publish-backup-orphan` 事件名不变），删掉那段重复实现。音频以前只有裸 `File.Replace`——exFAT/FAT32 移动硬盘与部分 SMB 共享上的覆盖发布会直接失败。
+- 新增 `Test-Publish-Atomically.ps1`（7 项）：直接、拒绝、原子替换、`-ForceFallback` 回退、移动失败回滚、备份前提失败不动旧文件、源缺失拒绝。真实的 exFAT/SMB 造不出来，回退用显式测试缝触发。
+
+**P2：音频源指纹补到与视频/图片同强度。**
+
+- 编码开始前取基准长度/mtime/**SHA-256**；发布前三者一起复核（以前只比前两项，"同字节数、同 mtime"的改写完全隐形）。
+- sidecar 的 `source.sha256/length/lastWriteUtcTicks` 记**编码前基准**，不再在发布后重算——否则源在编码期间被改写时，产物来自旧内容而 sidecar 为新内容背书，下次续跑会把不一致的产物判成 `SKIPPED_EXISTS`。
+- `Test-Audio-Encode.ps1` 新增两项：`-Overwrite` 覆盖发布（产物内容更新、sidecar 换新源、无备份残留）；编码期间把源换成同字节数、同 mtime 的另一段音频 → `FAILED`（"编码期间源文件已变化"）且零产物。19 项全绿。
+
+**P3：CLI 未知选项直接报错。**
+
+- 只有 `--force-unstable` / `--json` / `--engines` / `--keep` / `--strict-skip` 这几个纯开关允许落进 `Flags`，其余以 `-` 开头的词一律报"未知选项"并提示 `fbe-queue help`；新增 `--` 分隔符，路径本身以 `-` 开头时先写 `--`。
+- `help` 补齐 `--audio-fallback`、`--keep`/`--strict-skip`/`--work`、`--output`/`--same-dir`/`--source`/`--replace-original` 别名——以前 `--audio-fallback` 能解析但帮助里查不到。
+
+**P3：文档同步与文档契约。**
+
+- `docs/CLI-AND-TUI-USAGE.md` 的适用版本从 V3.29.13 追到 V3.29.19；`CODE-MAP` 行号基准同步。
+- `queue/README.md` 导入过滤段落里误粘进去的音频兜底选项说明已删（那段把一行正文撑成两行、语义断裂）；补一段"已有 TUI 在跑时 add 的请求体与退出码"。
+- `Test-Docs-Consistency.ps1` 34→38 项：任何 `.md` 的"适用版本/适用基线/行号基准"必须等于 VERSION；关键文档不许出现"选项说明被缩进粘进正文"的行、代码围栏必须成对；`queue/README` 选项表不许有解析器不认识的幽灵选项；解析器每个长选项都必须出现在 `fbe-queue help`。
+
+自检计数 170/189 → 176/195；测试脚本 48 → 49 个。
 
 ## V3.29.18 — 危险开关统一成一次性：`--overwrite` 不再粘住（2026-12-07）
 

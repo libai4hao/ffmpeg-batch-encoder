@@ -267,25 +267,47 @@ function Assert-AudioNoOutputCollision {
 }
 
 # 发布前复核源文件未变（PRD §5.4 #7：只替换本工具产出、且基于当前源）：编码期间源被改写则丢弃 partial。
+# V3.29.19：与视频/图片引擎对齐，除了大小与 mtime 还要比内容 SHA-256——"同长度、同时间戳"的改写
+# （备份还原、同步工具回写、脚本原地覆盖后恢复 mtime）只靠前两项抓不到。
 function Test-AudioSourceUnchanged {
-    param([System.IO.FileInfo]$File, [long]$Length, [datetime]$WriteTimeUtc)
+    param([System.IO.FileInfo]$File, [long]$Length, [datetime]$WriteTimeUtc, [string]$Sha256 = '')
     $now = Get-Item -LiteralPath $File.FullName -Force
-    return ($now.Length -eq $Length -and $now.LastWriteTimeUtc.Ticks -eq $WriteTimeUtc.Ticks)
+    if ($now.Length -ne $Length -or $now.LastWriteTimeUtc.Ticks -ne $WriteTimeUtc.Ticks) { return $false }
+    if (-not [string]::IsNullOrEmpty($Sha256)) {
+        if ((Get-AudioFileSha256 -Path $File.FullName) -ne $Sha256) { return $false }
+    }
+    return $true
 }
 
-# 原子发布：目标已存在（-Overwrite 重编码）用 File.Replace 保持"任意时刻目标都是完整文件"；目标不存在直接 Move。
+function Get-AudioFileSha256 {
+    param([string]$Path)
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+}
+
+# 发布：目标已存在（-Overwrite 重编码）时原子替换，不支持 ReplaceFile 的卷（exFAT/FAT32、部分 SMB）
+# 回退到"备份旧文件 → 移动新文件"，失败回滚。实现与视频引擎共用 lib\Fbe.Common.ps1 里的同一条路径
+# （V3.29.19 前音频只有裸 File.Replace，外接盘/NAS 上的覆盖会直接失败）。
 function Publish-AudioFile {
     param([string]$Partial, [string]$Dest)
-    if (Test-Path -LiteralPath $Dest) {
-        [System.IO.File]::Replace($Partial, $Dest, $null)
-    } else {
-        [System.IO.File]::Move($Partial, $Dest)
-    }
+    Publish-FileAtomically -Source $Partial -Destination $Dest -Overwrite:$true -OnEvent {
+        param([string]$Name, [string]$Level, [string]$Message, [hashtable]$Data)
+        $extra = @{ level = $Level.ToLowerInvariant(); message = $Message }
+        foreach ($key in $Data.Keys) { $extra[$key] = $Data[$key] }
+        Write-Event -Event $Name -File ([IO.Path]::GetFileName($Dest)) -Extra $extra
+    } | Out-Null
 }
 
 # ---- sidecar（对齐图片引擎 .image-batch.json 先例）----
+# V3.29.19：source.sha256 写"编码开始前取到的基准哈希"，不再在发布后重算。
+# 发布后重算等于把"当前源"记成"本次产物对应的源"——源在编码期间被同长度改写时，
+# 产物来自旧内容而 sidecar 却为新内容背书，下次续跑会把不一致的产物判成 SKIPPED_EXISTS。
 function Write-AudioSidecar {
-    param([string]$SidecarPath, [System.IO.FileInfo]$File, [string]$Dest, [long]$DestBytes, [object]$Probe, [string]$ValidationLevel)
+    param([string]$SidecarPath, [System.IO.FileInfo]$File, [string]$Dest, [long]$DestBytes, [object]$Probe,
+          [string]$ValidationLevel, [string]$SourceSha256 = '', [long]$SourceLength = 0,
+          [long]$SourceLastWriteUtcTicks = 0)
+    $sourceLength = if ($SourceLength -gt 0) { $SourceLength } else { $File.Length }
+    $sourceTicks = if ($SourceLastWriteUtcTicks -gt 0) { $SourceLastWriteUtcTicks } else { $File.LastWriteTimeUtc.Ticks }
+    $sourceSha = if ([string]::IsNullOrEmpty($SourceSha256)) { Get-AudioFileSha256 -Path $File.FullName } else { $SourceSha256 }
     $record = [ordered]@{
         schemaVersion = 1
         outputMode = $OutputMode
@@ -294,9 +316,9 @@ function Write-AudioSidecar {
         createdAtUtc = (Get-Date).ToUniversalTime().ToString('o')
         source = [ordered]@{
             fullPath = $File.FullName
-            length = $File.Length
-            lastWriteUtcTicks = $File.LastWriteTimeUtc.Ticks
-            sha256 = (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash
+            length = $sourceLength
+            lastWriteUtcTicks = $sourceTicks
+            sha256 = $sourceSha
         }
         output = [ordered]@{ fileName = [IO.Path]::GetFileName($Dest); length = $DestBytes }
         codec = [string]$Probe.Codec
@@ -704,6 +726,8 @@ foreach ($file in $candidates) {
                 # ffmpeg 不会自建输出目录：镜像子目录必须先建好再编码
                 New-Item -ItemType Directory -Path $target.DestDir -Force | Out-Null
                 $srcStamp = Get-Item -LiteralPath $file.FullName -Force   # 发布前复核源未变的基准（PRD §5.4 #7）
+                # V3.29.19：内容基准必须在编码开始前取（发布后再算等于用"当前源"给"旧内容的产物"背书）。
+                $srcSha = Get-AudioFileSha256 -Path $file.FullName
                 Write-QueueProgress -Stage 'encode' -Percent (($idx - 0.75) / $total * 100) -Extra @{ sourceBytes = $file.Length; source = $file.FullName; index = $idx; total = $total }
                 $enc = Invoke-AudioEncode -File $file -Target $target -Probe $probe -PlanName $plan.Plan
                 if ($enc.Cancelled) {
@@ -745,21 +769,34 @@ foreach ($file in $candidates) {
                             $plan = @{ Status = 'SKIPPED_LOW_GAIN'; Plan = ''; Reason = "收益 {0}% 低于门槛 {1}%，不发布" -f $gain, $AudioMinGainPercent }
                             $extra.OutputBytes = $enc.Bytes; $extra.GainPercent = $gain; $extra.LargerThanSource = "$larger"
                         }
-                        elseif (-not (Test-AudioSourceUnchanged -File $file -Length $srcStamp.Length -WriteTimeUtc $srcStamp.LastWriteTimeUtc)) {
-                            # 编码期间源被改写：partial 对应的是旧源，不能发布（PRD §5.4 #7）
+                        elseif (-not (Test-AudioSourceUnchanged -File $file -Length $srcStamp.Length -WriteTimeUtc $srcStamp.LastWriteTimeUtc -Sha256 $srcSha)) {
+                            # 编码期间源被改写（含"同长度同时间戳"的改写）：partial 对应的是旧源，不能发布（PRD §5.4 #7）
                             Remove-Item -LiteralPath $target.Partial -Force
                             $plan = @{ Status = 'FAILED'; Plan = ''; Reason = '编码期间源文件已变化，不发布' }
                             $failed++
                         }
                         else {
                             Write-QueueProgress -Stage 'publish' -Percent (($idx - 0.25) / $total * 100) -Extra @{ sourceBytes = $file.Length; outputBytes = $enc.Bytes; source = $file.FullName; index = $idx; total = $total }
-                            Publish-AudioFile -Partial $target.Partial -Dest $target.Dest
-                            $destBytes = (Get-Item -LiteralPath $target.Dest).Length
-                            Write-AudioSidecar -SidecarPath $target.Sidecar -File $file -Dest $target.Dest -DestBytes $destBytes -Probe $probe -ValidationLevel 'FULL_DECODE'
-                            $plan = @{ Status = 'COMPLETED'; Plan = $plan.Plan; Reason = '已发布' }
-                            $extra.OutputBytes = $destBytes; $extra.GainPercent = $gain; $extra.LargerThanSource = "$larger"
-                            $extra.ValidationLevel = 'FULL_DECODE'
-                            $script:LastOutputPath = $target.Dest
+                            $publishError = ''
+                            try {
+                                Publish-AudioFile -Partial $target.Partial -Dest $target.Dest
+                            } catch {
+                                # 替换失败且回滚失败会抛到这里：本文件记 FAILED，带上备份路径的原始信息，整批继续。
+                                $publishError = $_.Exception.Message
+                            }
+                            if ($publishError) {
+                                Remove-Item -LiteralPath $target.Partial -Force -ErrorAction SilentlyContinue
+                                $plan = @{ Status = 'FAILED'; Plan = ''; Reason = "发布失败：$publishError" }
+                                $failed++
+                            } else {
+                                $destBytes = (Get-Item -LiteralPath $target.Dest).Length
+                                # sidecar 记编码前的基准（长度/mtime/哈希），不记发布后重算的当前值。
+                                Write-AudioSidecar -SidecarPath $target.Sidecar -File $file -Dest $target.Dest -DestBytes $destBytes -Probe $probe -ValidationLevel 'FULL_DECODE' -SourceSha256 $srcSha -SourceLength $srcStamp.Length -SourceLastWriteUtcTicks $srcStamp.LastWriteTimeUtc.Ticks
+                                $plan = @{ Status = 'COMPLETED'; Plan = $plan.Plan; Reason = '已发布' }
+                                $extra.OutputBytes = $destBytes; $extra.GainPercent = $gain; $extra.LargerThanSource = "$larger"
+                                $extra.ValidationLevel = 'FULL_DECODE'
+                                $script:LastOutputPath = $target.Dest
+                            }
                         }
                     }
                 }

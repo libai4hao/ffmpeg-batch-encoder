@@ -1,6 +1,6 @@
 ﻿# fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.18（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.19（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -26,8 +26,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 170 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 189 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 176 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 195 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -64,6 +64,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 **覆盖类开关一律一次性（V3.29.16 / V3.29.18）**：`--overwrite` 与 `--replace-untracked` 都只作用于这次命令建的批次、都不写默认设置，`-y` 收尾还会把模式/输出位置原样还回去。
 计划任务里跑过一次 `--overwrite` 不会让之后不带它的运行继续覆盖；要长期覆盖，只能在 TUI 里按 F10 设冲突策略（界面上看得见、随时能改回）。`--here` 指"输出到源目录、产物另起文件名"，不是"覆盖源文件"；带这两个开关起交互式 TUI 时，它们只作用于这次命令建的第一个批次（建成即作废），没带路径时会明确提示"本次没有任何东西会被覆盖"。
 `--mode` 单独给出（同一条命令里没带 `--out` / `--here`）时会把输出方式清成"未选"，要求重新确认落点（V3.25.16，和 TUI 的 F6 同一口径）；`fbe-queue add` 沿用上次设置则不受影响。
+**已有 TUI 在跑时（V3.29.19）**：`add` 走命名管道交给那个实例，请求体带本次命令的**全部**参数（模式/输出方式/输出根/分块/顺序/音频兜底/`--overwrite`/`--replace-untracked`/`--force-unstable`），所以"有没有 TUI 在跑"不再改变同一条命令的效果。服务端先应用参数再入队；参数不合法或应用失败时整批拒绝（回执 `Success=false`）。退出码按回执给：`0` 已入队（或有拒绝明细但收下了文件）、`1` 全部被拒、`2` 请求本身失败（参数被拒、输出方式未定、实例正忙）。以前是"连上管道就返回 0"，脚本会把整批拒绝当成成功。
+`add` 的退出码（两种情况同一口径）：`0` 已入队、`1` 全部被拒或没有可入队的新文件、`2` 用法错（未知选项、`--out`/`--here` 同给、参数取值非法、输出方式未定）。
 **混合模式（V3.26.0）**：`--mode mixed`（别名 `mix` / `混合`）允许一个批次同时装视频、图片、音频；
 没选它时，空队列拖进混合目录不再整次拒绝：先弹一张确认卡（`Enter` 建成 / `Esc` 不建，V3.28.9 的 R3'），确认后建的仍是普通混合批次。选它之后追加任意类型都收，状态行显示「混合（视频 2 / 图片 5 / 音频 1）」，
 派发时按段的类型各走各的引擎（`-ChunkSize` 只在同类型内合并）。规则、数据模型与已知限制见
@@ -213,8 +215,7 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 - **事件日志**：`queue-events.jsonl` 追加（add / segment-start / segment-finish / cancel-* / retry / reconcile）。
 - **导入过滤**：跳过 reparse point、隐藏/系统、`.` 开头目录、`_logs`、`_ffmpeg-reports`、输出根子树，
   以及本工具产物（`*.hevc.mp4`、`*.optimized.*`、`*.archive.flac`、`*.portable.m4a`、`*.compact.opus`、
-  `*.partial.*`）与 sidecar；最近写入的文件做稳定判定（2 秒窗口内按 `StableSamples`=3 次采样，任一次大小/mtime 变化就拒绝；`--audio-fallback off|reencode   P-001：复制音频流不可解时是否重编码音频再发布（默认 off，行为与以前一致）
-              --force-unstable` 可强行收下，单独记 `UnstableAccepted`）。
+  `*.partial.*`）与 sidecar；最近写入的文件做稳定判定（2 秒窗口内按 `StableSamples`=3 次采样，任一次大小/mtime 变化就拒绝；`--force-unstable` 可强行收下，单独记 `UnstableAccepted`）。
 - **去重**：规范化完整路径 + 大小写不敏感，仅与当前批次 Pending/Running 段比较。
 - **引擎调用**：`pwsh -NoProfile -NonInteractive -File <引擎> … -ExitWithCode -QueueJobId … -QueueProgressPath …
   -QueueResultPath … -CancelFilePath …`；参数用 `ArgumentList` 传递，不拼 shell。
@@ -306,12 +307,12 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=170 engines=189 -->
+<!-- queue-selftest: core=176 engines=195 -->
 
-`fbe-queue selftest`（170 项核心）与 `fbe-queue selftest --engines`（共 189 项）覆盖：
+`fbe-queue selftest`（176 项核心）与 `fbe-queue selftest --engines`（共 195 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
-命令行三步化（第一个词是模式即 add、同名词文件夹在场时模式优先、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、
+命令行三步化（第一个词是模式即 add、同名词文件夹在场时模式优先、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external、未知选项直接报错、`--` 之后的词当路径）、命名管道（请求体透传 `--chunk-size` / `--order` / `--audio-fallback` / 两个一次性开关、回执按 Accepted/Rejected 算退出码、参数非法时服务端整批拒绝）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、
 分块派发（默认 `ChunkSize=1`、单文件分组仍走 `-InputPath`、多文件分组改用
 `-InputListPath` 且列表落在 jobs 目录/无 BOM）、音频/视频/图片真实引擎端到端、运行中追加、
 运行中拒绝其它类型、取消当前段（exit 90 / Cancelled）、取消后无 partial 残留、
