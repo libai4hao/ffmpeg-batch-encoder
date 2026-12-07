@@ -1,4 +1,4 @@
-# 排障手册：一个文件"为什么没出产物"
+﻿# 排障手册：一个文件"为什么没出产物"
 
 这份文档只讲一件事：**拿到"某个文件没产出/被跳过/失败了"的报告，按固定顺序把原因定位到具体一行日志**。
 日志在哪、每个状态码是什么意思、预检与门槛的关系、以及 2026-12-06 那次 4K60 源被判跳过的完整复盘，都在这里。
@@ -66,14 +66,14 @@ Select-String -Path '<队列日志根>\jobs\<jobId>\events-*.jsonl' -Pattern 'fi
 
 ## 5. 判定树：进了批次，但终态不对
 
-- **`SKIPPED_EXISTS` / `SKIPPED_UNTRACKED_EXISTING` / `SKIPPED_STALE_EXISTING`**：输出位置已有产物（有/无/不匹配 sidecar）。不是故障，是续跑保护；`SKIPPED_STALE_EXISTING` / `SKIPPED_INVALID_EXISTING` 要重压加 `-Overwrite`（队列 `--overwrite`），`SKIPPED_UNTRACKED_EXISTING` 在源文件旁模式下加 `-Overwrite` 也不覆盖（可能是同名源文件），只能先删掉那一个产物。
+- **`SKIPPED_EXISTS` / `SKIPPED_UNTRACKED_EXISTING` / `SKIPPED_STALE_EXISTING`**：输出位置已有产物（有/无/不匹配 sidecar）。不是故障，是续跑保护；`SKIPPED_STALE_EXISTING` / `SKIPPED_INVALID_EXISTING` 要重压加 `-Overwrite`（队列 `--overwrite`），`SKIPPED_UNTRACKED_EXISTING` 在输出到源目录时加 `-Overwrite` 也不覆盖（可能是同名源文件）：要么先删掉那一个产物，要么显式加 `-ReplaceUntracked`（源文件仍只读）。
 - **`SKIPPED_NOT_SMALLER`**：压完不划算，主动不发布。原因列形如 `GAIN_BELOW_THRESHOLD: source=… output=… gain=…% threshold=…% retries=N`。
   `gain` 为负就是"压完反而更大"；`retries=N` 表示已经自动更激进重试过 N 次仍不达标（V3.29.11）。
 - **`SKIPPED_ESTIMATED_LOW_GAIN`**：只在你显式加了 `-SkipIfEstimatedGainBelowThreshold` 时才会出现——按采样预估就放弃，连编码都没开始。
 - **`SKIPPED_HDR` / 隔行 / `SKIPPED_UNSUPPORTED` 一类**：能力或策略性跳过，原因里会写明是哪一条。换 `-Encoder x265` 或接受跳过。
 - **`FAILED` 且原因含"输出磁盘可用空间不足"**：引擎要求输出盘剩余空间 ≥ 源文件大小（源要大文件时这条很容易踩到，尤其中间产物也是 GB 级）。
 - **`FAILED` 且原因含"解码校验"**：产物能编出来但解不干净。看 FFmpeg 层日志定位是视频流还是音频流；音频流问题可试 `-AudioFallback reencode`。
-- **成功行给了 `输出=` 但你在别处找**：`-OutputMode source` 产物写在源文件旁的 `<base>.hevc.mp4`；`external` 是"输出根 + 源相对路径"，镜像根在列表模式下由 `-MirrorRoot` 固定。
+- **成功行给了 `输出=` 但你在别处找**：`-OutputMode source` 产物写在源目录的 `<base>.hevc.mp4`（源文件不动，"输出到源目录"不等于"覆盖源文件"）；`external` 是"输出根 + 源相对路径"，镜像根在列表模式下由 `-MirrorRoot` 固定。
 
 ## 6. 关键区分：预估不达标 ≠ 跳过
 

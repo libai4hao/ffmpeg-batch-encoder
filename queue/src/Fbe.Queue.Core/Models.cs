@@ -244,6 +244,14 @@ public sealed class BatchSettings
     public string VideoCoverPolicy { get; set; } = "keep";
 
     /// <summary>
+    /// 覆盖"没有本工具来源清单的同名产物"（V3.29.17）。只在源文件旁模式（source）下有意义：
+    /// 默认 false = 引擎的三态保护，无清单产物一律 SKIPPED_UNTRACKED_EXISTING（它可能是同名的真源）；
+    /// true = 显式授权替换那一个文件（原子替换失败会回滚），源文件本身永远只读。
+    /// 与 <see cref="ConflictPolicy"/> 正交：overwrite 只覆盖"有清单"的产物。建批时冻结。
+    /// </summary>
+    public bool VideoReplaceUntracked { get; set; }
+
+    /// <summary>
     /// 收益不足时自动更激进重试的次数（V3.29.11）：AMF cqp 的 QP +4 / x265 的 CRF +3。
     /// 2 = 引擎默认（与不传等价，所以默认不派发）；0 = 关闭，回到"编完不达标直接丢弃"。
     /// </summary>

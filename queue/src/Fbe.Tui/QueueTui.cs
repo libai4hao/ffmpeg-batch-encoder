@@ -1,4 +1,4 @@
-using System.IO.Pipes;
+﻿using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
 using Fbe.Queue.Core;
@@ -226,7 +226,7 @@ public static class QueueTui
 
                     var s = batch.Settings;
                     var output = string.Equals(s.OutputMode, "source", StringComparison.OrdinalIgnoreCase)
-                        ? "源文件旁"
+                        ? "源目录（产物另起名）"
                         : (string.IsNullOrWhiteSpace(s.OutputRoot) ? "(未设置输出根)" : s.OutputRoot);
                     batchInfo.Text =
                         $"批次：{batch.KindSummary()} / {ProfileText(batch)} / 输出 {output} / 已追加 {batch.AppendedCount}\n" +
@@ -380,7 +380,7 @@ public static class QueueTui
             {
                 var items = new[]
                 {
-                    "1. 源文件旁（同目录、换文件名，绝不覆盖源）",
+                    "1. 输出到源目录（同目录、产物另起名；源文件只读，不覆盖也不替换）",
                     "2. 指定目录…（产物镜像到输出根）",
                     "3. 取消"
                 };
@@ -393,7 +393,7 @@ public static class QueueTui
             // 值都落在 Defaults（之后新建的批次），未开跑的当前批次由 UpdateDefaults 一并同步。
             static string ConflictText(string policy) =>
                 string.Equals(policy, "overwrite", StringComparison.OrdinalIgnoreCase)
-                    ? "覆盖已有产物（-Overwrite，失败有备份回滚）"
+                    ? "覆盖已有产物（-Overwrite：只动本工具的产物，失败有备份回滚；源文件不动）"
                     : "跳过已有产物（默认，一个字节都不动）";
 
             static string OrderText(string policy) =>
@@ -552,7 +552,7 @@ public static class QueueTui
                     if (index == 0)
                     {
                         service.UpdateDefaults(d => OutputSettings.UseSource(d));
-                        PushMessage("输出方式 → 源文件旁（同目录、换文件名，不覆盖源）");
+                        PushMessage("输出方式 → 输出到源目录（产物另起名，源文件只读）");
                         ClosePicker();
                         FinishOutputSetup();
                         return;
@@ -750,7 +750,7 @@ public static class QueueTui
                 if (pickerPurpose == "preflight" && (key.AsRune.Value is 'o' or 'O'))
                 {
                     ClosePicker();
-                    PushMessage("改输出位置：选「源文件旁」或「指定目录」，选完自动重新预检。");
+                    PushMessage("改输出位置：选「输出到源目录」或「指定目录」，选完自动重新预检。");
                     outputContext = "preflight";
                     OpenOutputPicker();
                     return true;
@@ -800,7 +800,7 @@ public static class QueueTui
                 var preset = Modes.Find(settings.Mode);
                 var modeText = preset is null ? settings.Mode : $"{preset.Label}{(preset.Temporary ? "（参数临时）" : "")}";
                 var outputText = string.Equals(settings.OutputMode, "source", StringComparison.OrdinalIgnoreCase)
-                    ? "源文件旁"
+                    ? "源目录（产物另起名）"
                     : (string.IsNullOrWhiteSpace(settings.OutputRoot) ? "(未设置输出根)" : settings.OutputRoot);
 
                 var lines = new List<string>
@@ -1091,7 +1091,7 @@ public static class QueueTui
 
                 if (NeedsOutputDecision())
                 {
-                    PushMessage("还没说产物放哪：先选「源文件旁」或「指定目录」，选完自动回到添加状态。");
+                    PushMessage("还没说产物放哪：先选「输出到源目录」或「指定目录」，选完自动回到添加状态。");
                     OpenOutputPicker();
                     return;
                 }
@@ -1529,7 +1529,7 @@ public static class QueueTui
                     }
                     else if (NeedsOutputDecision())
                     {
-                        PushMessage("还没说产物放哪（换过模式或第一次用）：选「源文件旁」或「指定目录」。");
+                        PushMessage("还没说产物放哪（换过模式或第一次用）：选「输出到源目录」或「指定目录」。");
                         OpenOutputPicker();
                     }
                     else
@@ -2217,6 +2217,7 @@ public static class QueueTui
                     string? output = null;
                     string? outputMode = null;
                     var forceUnstable = false;
+                    var replaceUntracked = false;
                     try
                     {
                         using var doc = JsonDocument.Parse(line);
@@ -2247,6 +2248,13 @@ public static class QueueTui
                         {
                             forceUnstable = forceElement.GetBoolean();
                         }
+                        // V3.29.17：--replace-untracked 是一次性授权，服务端按"整份设置 + 这一位"建批，
+                        // 不写默认设置（默认设置由本实例独占写入，CLI 不许绕过去改）。
+                        if (doc.RootElement.TryGetProperty("replaceUntracked", out var replaceElement)
+                            && (replaceElement.ValueKind == JsonValueKind.True || replaceElement.ValueKind == JsonValueKind.False))
+                        {
+                            replaceUntracked = replaceElement.GetBoolean();
+                        }
                     }
                     catch
                     {
@@ -2267,7 +2275,8 @@ public static class QueueTui
                     }
 
                     // 传 ct：界面关闭时这次扫描必须能被取消，否则关闭序列要白等一次完整的大目录扫描。
-                    var outcome = service.Add(paths, forceUnstable: forceUnstable, cancellationToken: ct);
+                    var outcome = service.Add(paths, settings: Program.OneShotReplaceUntracked(service, replaceUntracked),
+                        forceUnstable: forceUnstable, cancellationToken: ct);
                     await writer.WriteLineAsync(outcome.Message.Replace("\n", " | ")).ConfigureAwait(false);
                 }
 

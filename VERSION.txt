@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.16
+Package version: 3.29.17
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.16): 复核 V3.29.15 后修 5 处。① 清单集中存放不再让源文件旁模式的整批重跑被拒——"目标已存在但没清单"降为逐文件跳过（给不给 `-Overwrite` 都跳过），读清单回退产物旁 sidecar，`Repair-ResumeManifest.ps1` 也认集中清单。② `-y` 的 `--overwrite` / 模式 / 输出根不再写进持久默认值，收尾原样还原。③ 首词是模式名且后面还有参数时模式优先，同名文件夹不再抢走模式。④ 多行粘贴先按行拆、整行是现存路径就整行收下。⑤ 集中清单的产物名超过 150 字符时截断。`selftest` 新增 `--strict-skip`（SKIP 算失败，流水线默认带）。自检加 3 项，核心 164 → 167 / 含引擎 186 → 189。
+Consistency (V3.29.17): 按用户确认的 5 条口径修 3 处。① 命令与文案把「输出到源目录」与「覆盖源文件」分开：`OutputModeText` 与 TUI/F10/预检/队列消息统一改叫「输出到源目录（产物另起名）」，`--here` 与 `--overwrite` 的 help 各自写明只管产物、源文件只读；新增 `--replace-source`/`--replace-original` 的**明确拒绝**（以前会落进未知参数被静默吞掉，用户以为在替换原片）。② 新增显式覆盖无清单产物的开关：引擎 `-ReplaceUntracked`、队列 `--replace-untracked`（一次性，不写默认设置），只在视频 + 源目录输出下派发，替换仍走临时文件 + 原子替换（失败回滚），替换后写回来源清单；事件 `file-replace-untracked`。③ 清单集中目录仍默认随日志目录（代码未改，只补文档口径）。自检加 3 项，核心 167 → 170 / 含引擎 189 不变。

@@ -1,4 +1,4 @@
-# CLI 与 TUI 使用文档
+﻿# CLI 与 TUI 使用文档
 
 适用版本：V3.29.13（2026-12-07）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
 
@@ -60,13 +60,15 @@ pwsh -NoProfile -File .\Test-Image-Environment.ps1
 - 分辨率默认保留源尺寸；要统一 1080p 用 `-MaxHeight 1080`（只缩不放），手机竖拍混排用 `-MaxShortEdge 1080`。
 - 收益门槛默认 5%：产物不变小就不发布，源保留；要允许变大用 `-MinGainPercent 0`。
 
-### 3.2 视频：输出到源文件旁
+### 3.2 视频：输出到源目录
 
 ```powershell
 .\Compress-Video.ps1 -InputPath "D:\Videos\Movies" -OutputMode source -Profile movie -Recursive
 ```
 
-`film.mp4` → `film.hevc.mp4`，源文件不动；清单 `.ffmpeg-batch.json` 默认跟着源目录走，日志/CSV 默认落 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\video\<runId>`（V3.25.15 起不再在源目录建 `_logs`）。不要再传 `-OutputPath`。
+`film.mp4` → `film.hevc.mp4`，源文件不动；清单 `.ffmpeg-batch.json` 默认跟着产物走，日志/CSV 默认落 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\video\<runId>`（V3.25.15 起不再在源目录建 `_logs`）。不要再传 `-OutputPath`。
+
+> "输出到源目录"只说明产物落在哪，**不是"覆盖源文件"**。源文件在任何参数下都只读：`-here` 只是把产物放进同一个目录，`-Overwrite` 只覆盖"本工具自己做出来的产物"，`-ReplaceUntracked`（见下）也只替换没有清单的产物。
 
 不想让清单散进素材目录时加 `-ManifestDirectory`（V3.29.14）：
 
@@ -75,13 +77,20 @@ pwsh -NoProfile -File .\Test-Image-Environment.ps1
   -ManifestDirectory "$env:LOCALAPPDATA\FFmpegBatchEncoder\logs\video\manifests"
 ```
 
-清单文件名 = 产物名 + 产物绝对路径哈希，读、写、产物排除扫描都走同一落点，下一次运行仍能按路径找回并续跑；不传该参数时行为与以前一致。队列在"源文件旁"模式下、且批次是视频时自动传 `<日志目录>\manifests`，素材目录只留产物（音频/图片脚本没有这个参数，传了会启动失败）。
+清单文件名 = 产物名 + 产物绝对路径哈希，读、写、产物排除扫描都走同一落点，下一次运行仍能按路径找回并续跑；不传该参数时行为与以前一致。队列在"输出到源目录"模式下、且批次是视频时自动传 `<日志目录>\manifests`，素材目录只留产物（音频/图片脚本没有这个参数，传了会启动失败）。
 
 V3.29.16 起的三条口径：
 
-- **`manifests\` 不能随手清**：它是续跑的依据。清了不会重压已有产物——没有清单的同名产物一律逐文件跳过（`SKIPPED_UNTRACKED_EXISTING`，给不给 `-Overwrite` 都一样，因为那个文件可能是真正的 `X.hevc.mp4` 源），只有删掉那一个产物再跑才会重编。
+- **`manifests\` 不能随手清**：它是续跑的依据。清了不会重压已有产物——没有清单的同名产物一律逐文件跳过（`SKIPPED_UNTRACKED_EXISTING`，给不给 `-Overwrite` 都一样，因为那个文件可能是真正的 `X.hevc.mp4` 源），只有删掉那一个产物再跑、或显式加 `-ReplaceUntracked` 才会重编。
 - **清单目录换过/素材搬到另一台机器**：不再整批拒绝。集中目录找不到清单时会回退看产物旁的 sidecar；两边都没有就按上一条逐文件跳过，同一批其它文件照常编。
 - `Repair-ResumeManifest.ps1` 现在也认集中清单：产物名拼不回来时按"源目录 + 产物绝对路径哈希"定位，哈希对不上就报 `SKIP_OUTPUT_NOT_FOUND`，不靠文件名猜。
+
+**V3.29.17 的显式放行与命名区分：**
+
+- `-ReplaceUntracked` 是"我确认那个同名产物不是源、可以丢掉"的唯一开关：只在 `-OutputMode source` 下生效，替换走临时文件 + `File.Replace`（失败回退到带备份的覆盖移动并回滚），替换后写回来源清单，事件 `file-replace-untracked`（WARN）。外部输出下给了它只会得到一条 `Write-Warning`，行为不变。
+- 队列侧对应 `--replace-untracked`：**一次性**，不写默认设置，只在"视频 + 输出到源目录"的批次上派发；交互式 TUI 不接受这个参数（只配 `-y` / `add`）。
+- `--replace-source` / `--replace-original` 不存在：本工具从不替换源文件，给了会直接报用法错并解释三个概念——「输出到源目录」/「覆盖已有产物」/「覆盖无清单产物」。
+
 
 ### 3.3 夜间顺序批次
 
@@ -132,7 +141,7 @@ notepad .\night-batch.json
 .\Compress-Audio.ps1 -InputPath "D:\Audio" -OutputPath "D:\AudioPortable" -Preset portable-aac
 .\Compress-Audio.ps1 -InputPath "D:\Audio" -OutputPath "D:\AudioCompact" -Preset compact-opus
 
-# 输出到源文件旁；只看计划
+# 输出到源目录；只看计划
 .\Compress-Audio.ps1 -InputPath "D:\Audio" -OutputMode source -Preset archive
 .\Compress-Audio.ps1 -InputPath "D:\Audio" -OutputPath "D:\AudioArchive" -Preset archive -WhatIf
 ```
@@ -204,7 +213,7 @@ notepad .\night-batch.json
 - 队列前端：`queue/` 下的 `fbe-queue`（.NET 10 + Terminal.Gui）已实现 MVP，用法见 `queue/README.md`，
   最快上手见 `docs/QUICKSTART.md`。入口按「干什么 → 输出在哪」两步组织：
   命令行 `fbe-queue movie D:\in --out D:\Encoded` / `fbe-queue video D:\in --here`（第一个词就是模式，`--out` 与 `--here` 二选一）；
-  TUI 里 F6 是模式列表、F10 是输出方式（源文件旁 / 指定目录）。**换模式会清空输出方式并要求重选一次**（V3.25.16：
+  TUI 里 F6 是模式列表、F10 是输出方式（输出到源目录 / 指定目录）。**换模式会清空输出方式并要求重选一次**（V3.25.16：
   防止上一类的输出根混进新类型的产物），选完直接落在添加状态，粘贴路径回车即可入队。
   命令行在"未选输出方式"时直接报错退出 2，并提示补 `--out` 或 `--here`。
   **无人值守（V3.29.13）**：带路径再给 `-y`（`fbe-queue D:\in -y --out D:\Encoded`）就不开 TUI 了——

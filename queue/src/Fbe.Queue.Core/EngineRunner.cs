@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -211,7 +211,7 @@ public sealed class EngineRunner
         {
             if (OutputSettings.IsUnset(settings))
             {
-                throw new InvalidOperationException("输出方式未设置：先选「源文件旁」或「指定目录」再派发（TUI 按 F10）。");
+                throw new InvalidOperationException("输出方式未设置：先选「输出到源目录」或「指定目录」再派发（TUI 按 F10）。");
             }
             if (string.IsNullOrWhiteSpace(settings.OutputRoot))
             {
@@ -332,6 +332,15 @@ public sealed class EngineRunner
         if (string.Equals(settings.ConflictPolicy, "overwrite", StringComparison.OrdinalIgnoreCase))
         {
             args.Add("-Overwrite");
+        }
+
+        // V3.29.17：显式覆盖"没有来源清单的同名产物"。只有视频 + 源文件旁 + 开关打开才派发：
+        // 这个参数在视频引擎里只对源文件旁模式生效，且默认关闭时命令行逐字不变。
+        if (batch.Settings.VideoReplaceUntracked
+            && batch.MediaKind == MediaKind.Video
+            && string.Equals(batch.Settings.OutputMode, "source", StringComparison.OrdinalIgnoreCase))
+        {
+            args.Add("-ReplaceUntracked");
         }
 
         args.Add("-ExitWithCode");

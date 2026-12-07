@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 
@@ -168,7 +168,7 @@ public sealed class PreflightService
         if (OutputSettings.NeedsDecision(settings))
         {
             report.Blocking.Add(OutputSettings.IsUnset(settings)
-                ? "输出方式未设置：先选「源文件旁」或「指定目录」再预检。"
+                ? "输出方式未设置：先选「输出到源目录」或「指定目录」再预检。"
                 : "输出模式是「指定目录」，但输出根为空。");
         }
         else if (OutputSettings.IsExternal(settings))

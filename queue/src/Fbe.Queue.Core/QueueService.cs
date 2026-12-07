@@ -382,7 +382,7 @@ public sealed class QueueService : IDisposable
         {
             return new AddOutcome
             {
-                Message = "还没选输出方式：先定「源文件旁」或「指定目录」（TUI 按 F10；命令行用 --out <目录> 或 --here），再添加文件。"
+                Message = "还没选输出方式：先定「输出到源目录」或「指定目录」（TUI 按 F10；命令行用 --out <目录> 或 --here），再添加文件。"
             };
         }
 
@@ -822,7 +822,7 @@ public sealed class QueueService : IDisposable
             var batch = _snapshot.CurrentBatch;
             if (batch is not null && OutputSettings.IsUnset(batch.Settings))
             {
-                Raise("还没选输出方式：先定「源文件旁」或「指定目录」（TUI 按 F10；命令行 --out <目录> 或 --here），再按开始。");
+                Raise("还没选输出方式：先定「输出到源目录」或「指定目录」（TUI 按 F10；命令行 --out <目录> 或 --here），再按开始。");
                 return;
             }
             if (batch is not null)
@@ -835,7 +835,7 @@ public sealed class QueueService : IDisposable
                     // 界面上只剩一句"result.json 缺失"（V3.25.11 / V3.25.12）。
                     var hint = string.Equals(batch.Settings.OutputMode, "external", StringComparison.OrdinalIgnoreCase)
                         ? "换一个可写目录（F10 或 --out <目录>）再试。"
-                        : "源文件旁模式要求源目录可写；F10 改选指定目录（--out <目录>）再试。";
+                        : "输出到源目录模式要求源目录可写；F10 改选指定目录（--out <目录>）再试。";
                     var lines = unwritable.Select(u => u.Error.Length > 0 ? $"{u.Dir}（{u.Error}）" : u.Dir);
                     var processBlocked = unwritable.Any(u => u.Error.Contains("UnauthorizedAccessException", StringComparison.Ordinal));
                     Raise($"输出目录不可写，未开始：{string.Join("；", lines)}。{hint}"

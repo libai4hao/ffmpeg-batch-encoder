@@ -1,4 +1,4 @@
-# 审查记录（合并版）
+﻿# 审查记录（合并版）
 
 本文合并自原仓库根目录的 `CODE-REVIEW.md`、`REVIEW-V3.8.6.md`、`CONSISTENCY-AUDIT.md`，并补入 V3.9.0、V3.10.0 与 V3.10.1 三轮，按时间线排列。三份原文件已删除，需要逐字对照旧版时用 git 历史（例如 `git log --all -- CODE-REVIEW.md`）。正文里出现的「CODE-REVIEW」「CONSISTENCY-AUDIT」等旧名，指的就是本文对应章节。
 
@@ -1116,3 +1116,54 @@ Phase 2 实机矩阵（12 个场景）见 `docs/CODE-MAP.md` §10.7；契约测�
 - `add` 的 `--overwrite` 仍会写进默认设置（那是"命令行定下的会话设置"口径）；只有 `-y` 改成一次性。要统一得先定"`add` 到底算不算会话设置"。
 - 老 conhost 无 bracketed paste 的退化路径仍未真机验证。
 - "覆盖源文件"与 `OutputMode=source` 的命名口径仍未定，文档已补一句"`--here` 不是替换原片"兜住误读。
+
+## V3.29.17 口径落地（用户确认的 3 条 + 复核/打包）
+
+V3.29.16 交付后做了一轮"代码 ↔ 文档"一致性检验并列出剩余待办与未定项，用户逐条拍了口径。这一轮的输入不是静态审阅报告，而是五条判断：
+
+1. 命令与文案要能区分「输出到源目录」和「覆盖源文件」；
+2. `add` 的 `--overwrite` 口径要写清（它到底动什么）；
+3. 要新增"显式覆盖无清单产物"的开关；
+4. 清单集中目录维持默认随日志目录；
+5. 上面处理完再做一轮复核，跑通测试与打包验证，最后更新安装目录。
+
+### 一、W1：命名区分（不动语义，只拆概念）
+
+- 问题在措辞而不是代码：`--here` 的 help 写"写在源文件旁（不覆盖）"、F10 面板写"源文件旁"、`--overwrite` 只写"覆盖"。把「产物落在源目录」和「覆盖源文件」放在同一句话里，用户很容易读成后者，而这套工具里源文件**永远只读**（自检还有"批次前后源 SHA-256 不变"的断言）。
+- 修法：输出方式统一叫「输出到源目录（产物另起名）」，落点是 `OutputModeText`（TUI 状态栏、`status` 回显共用）、F10 两项、预检与队列的"还没选输出方式"提示。`--here` 与 `--overwrite` 的 help 各自写明作用对象是产物。
+- 新增 `--replace-source` / `--replace-original` 的**明确拒绝**。这两个名字以前会落进 `Parse` 的 default 分支变成 `Flags` 里的一条，静默无效——用户以为在替换原片，实际什么都没发生。现在直接报用法错，并把三个概念一次讲清（输出到源目录 / 覆盖已有产物 / 覆盖无清单产物）。
+- 取舍：没有把 `--overwrite` 改名或加"替换原片"的能力。引擎有"源永远只读"不变量与源哈希断言，真替换会同时破掉碰撞预检、续跑指纹与自检断言；用户要的是"能区分"，不是"能替换"。
+
+### 二、W2：`-ReplaceUntracked` / `--replace-untracked`
+
+- 引擎侧：`-ReplaceUntracked`（`Compress-Video.ps1` 参数表）。V3.29.16 把"无清单同名产物"降成逐文件跳过，但只留了"删掉那一个文件"一条出路；这个开关是第二条，也是唯一能让工具自己动手的入口。
+- 实现要点：`Invoke-One` 里把"目标存在且无清单"抽成 `$untrackedExisting`，`$replaceUntrackedHere = $untrackedExisting -and $ReplaceUntracked`，再用 `$overwriteThisFile = $Overwrite -or $replaceUntrackedHere` 同时喂给四态判定与 `Publish-Output`。发布仍走原有路径（临时文件 → `File.Replace` → 失败回退到带备份的覆盖移动并回滚），所以"替换"不会退化成"先删后写"。
+- 替换后照常写回来源清单：下次运行就是普通的 `SKIPPED_EXISTS`，不会又掉回"无清单"。事件 `file-replace-untracked`（WARN，带 source/output/index/total）。
+- 外部输出下给这个参数不静默：`Write-Warning` 说明"只在源目录输出下有意义"，然后按未指定处理（外部输出本来就没有"无清单产物"这回事）。这里用 `Write-Warning` 而不是 `Write-Log`，是因为该判断发生在日志系统初始化之前（`Write-Log` 定义在脚本更后面，提前调用会 `CommandNotFoundException`）。
+- 队列侧：`BatchSettings.VideoReplaceUntracked`（默认 false，缺失字段的旧快照反序列化即 false）；`EngineRunner.BuildArguments` 只在"视频 + `OutputMode=source` + 开关打开"时追加 `-ReplaceUntracked`，其它组合命令行逐字不变。
+- `--replace-untracked` 是**一次性**开关：`Program.OneShotReplaceUntracked` 返回"默认设置的克隆 + 这一位"，只交给 `QueueService.Add` 建这一批，不写默认设置。理由与 V3.29.16 给 `-y --overwrite` 的理由一致——这种授权一旦粘进 `queue-v1.json`，之后每次运行都会悄悄替换来路不明的同名文件，而没有任何地方会把它清零。
+- 交互式 TUI 拒绝这个参数（`fbe-queue --replace-untracked` 不带 `-y`、也不是 `add` 时报用法错）。TUI 里没有"这一次"的入口，收下后不生效比直接拒绝更糟。
+- 管道路径：`add` 在已有实例运行时把 `replaceUntracked` 一起发过去，服务端同样用克隆设置建批（单写入者约定不破，默认设置由持有实例独占写入）。
+
+### 三、W3：清单集中目录维持随日志目录
+
+代码未改（`EngineRunner` 依旧传 `<日志目录>\manifests`，`Retention` 也依旧不碰它），只把"在哪、为什么不能清、清了会怎样"补进 queue/README、CLI 文档与 README。用户口径是"维持默认"，所以没有加 `--manifest-dir` 之类的入口：多一个能改的地方，就多一处"续跑凭什么找得到清单"的疑问。
+
+### 四、自检与回归
+
+- 自检新增 3 项（都在核心段，不需要真跑引擎）：`--replace-source` 明确拒绝且 `--replace-untracked` 不落进 `Flags`；`OneShotReplaceUntracked` 只产出批次设置、默认设置一位不变；`-ReplaceUntracked` 只在"视频 · 源目录输出 · 开关打开"三个条件同时成立时派发。核心 167 → 170，含引擎 189 不变。
+- `Test-Video-Source-Output.ps1` 在原有"无清单目标不被 `-Overwrite` 覆盖"用例后面接着跑一次 `-ReplaceUntracked`：断言 `SUCCESS`、产物哈希真的变了、来源清单被写回、源文件 SHA-256 不变、退出码 0。
+- 文档同步：VERSION/README 标题/CHANGELOG 升 V3.29.17；CODE-MAP §6 参数表补 `-ReplaceUntracked`（docs 契约要求每个 `param` 都进表）、§4.4 事件表补 `file-replace-untracked`、§3 步 3 与状态表补一句；queue/README 选项表加两行（`--replace-untracked`、`--replace-source` 拒绝）、`queue-selftest` 标记与"核心 N 项"改 170；QUICKSTART/USAGE/TROUBLESHOOTING/CLI 文档的"源文件旁"改成"输出到源目录"，并统一注明"不等于覆盖源文件"。
+
+### 五、验证（本机 pwsh 7.6.4 / dotnet 10.0.404 / FFmpeg 2026-11-11）
+
+- `dotnet build queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release --no-incremental`：0 警告 0 错误。
+- `selftest --strict-skip`：170 PASS / 0 FAIL / 0 SKIP。
+- 全量门禁（`Invoke-Pipeline.ps1`）与打包验证见本轮收尾记录；`Test-Video-Source-Output` 已含 `-ReplaceUntracked` 分支并实跑通过。
+
+### 六、仍未做（沿用上一轮的账，本轮未碰）
+
+- `add` 的 `--overwrite` 仍写默认设置（"命令行定下的会话设置"口径），只有 `-y` 是一次性；`--replace-untracked` 则一律一次性。三种写法的差异现在只在文档里说明，没有统一成一条规则。
+- `PreflightService` 与图片/音频引擎尚未逐行重读，不能按"全仓已核"理解。
+- 清单没有批量认领工具：清过 `manifests\` 之后只能逐文件删产物或显式 `-ReplaceUntracked`。
+- MAX_PATH 前提、TUI 拖入的自动化用例、`ISSUES.md` 的 P-002（本机 HEVC 缩略图，环境问题）都仍未收口。

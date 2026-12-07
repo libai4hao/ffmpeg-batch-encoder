@@ -17,13 +17,13 @@
 
 ```powershell
 fbe-queue movie "D:\Videos\2026" --out "D:\Encoded\2026"   # 视频·电影 → 镜像到输出根
-fbe-queue video "D:\Videos\2026" --here                    # 视频·实拍 → 写在源文件旁（换文件名，不覆盖源）
+fbe-queue video "D:\Videos\2026" --here                    # 视频·实拍 → 输出到源目录（产物另起名，源文件不动）
 fbe-queue image "D:\Photos\2026" --out "D:\Photos-Out"     # 图片·照片
 fbe-queue audio "D:\Music\In"    --out "D:\Music\Out"      # 音频·归档
 ```
 
 - 第一个位置参数就是模式，不必写 `add --mode …`；模式名见下面的表，Id 和短名都认（`movie` 等于 `video-movie`，`电影` 也行）。
-- 输出方式二选一：`--out <目录>` 镜像到输出根；`--here` 写在源文件旁。两个都不给就沿用上次的设置；但**单独给了模式**（没带 `--out` / `--here`）时输出方式会被清空，要求重新确认（V3.25.16）。
+- 输出方式二选一：`--out <目录>` 镜像到输出根；`--here` 输出到源目录（产物另起名，源文件不动）。两个都不给就沿用上次的设置；但**单独给了模式**（没带 `--out` / `--here`）时输出方式会被清空，要求重新确认（V3.25.16）。
 - 已有 TUI 在跑时，这条命令通过命名管道交给同一个实例，不会起第二个写入者。
 
 ## 2. TUI：`fbe-queue`
@@ -36,10 +36,10 @@ fbe-queue audio "D:\Music\In"    --out "D:\Music\Out"      # 音频·归档
 
 只想从源码直接跑（开发时）：`dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release`，然后 `.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe`。发布脚本会写 `fbe-repo.txt` 指回仓库，并在安装目录里的 exe 上跑一遍 167 项自检；细节见根 `README.md` 的「构建与发布」。
 
-启动后按三步走：**F6 选模式**（列表，↑↓ + Enter）→ **F10 设置页**（第一项就是输出位置：源文件旁 / 指定目录）→ 直接落在**添加状态**，粘贴路径回车入队 → **F5 预检**（卡上 Enter 开跑）。第一次启动时如果还没选过模式，会直接把模式列表摆出来；**输出位置按类型各记一份**（V3.28.6）：换回用过的类型直接沿用上次的根，只有该类型第一次用、或混合输入各类型记的根不一致时才问一次。
+启动后按三步走：**F6 选模式**（列表，↑↓ + Enter）→ **F10 设置页**（第一项就是输出位置：输出到源目录 / 指定目录）→ 直接落在**添加状态**，粘贴路径回车入队 → **F5 预检**（卡上 Enter 开跑）。第一次启动时如果还没选过模式，会直接把模式列表摆出来；**输出位置按类型各记一份**（V3.28.6）：换回用过的类型直接沿用上次的根，只有该类型第一次用、或混合输入各类型记的根不一致时才问一次。
 
 加文件只是排队，**不会自己开跑**。`F5` 不再是"按了就跑"（V3.28.4）：先对当前待处理段跑一次引擎 `-Plan`，把结论摆成一张卡——模式、输出位置、视频/图片/音频计数、GPU/CPU/跳过、源体积与预计耗时（含口径）、最多三条警告与阻塞项。**卡上 `Enter` 才真的派发，`Esc` 先改设置**；有阻塞项时 `Enter` 不会开跑，再按一次 `F5` 也绕不过去。预检之后又追加了文件，下次 `F5` 会重跑一遍。`F5` 前还会先验目标目录
-（源文件旁就是源目录）能不能建子目录——不能就不派发，直接把路径和改法打出来（换 `--out <可写目录>`）；
+（输出到源目录）能不能建子目录——不能就不派发，直接把路径和改法打出来（换 `--out <可写目录>`）；
 这样不会出现"8 个段各失败一次、界面上只写 result.json 缺失"的情况。
 
 装在哪也有讲究：把 `fbe-queue.exe` 放在**仓库外**（本机是 `D:\Tools\fbe\`，靠旁边的 `fbe-repo.txt` 指回仓库）。
@@ -104,7 +104,7 @@ AMF QP 只在 GPU（AMF 走 CQP）路径上生效；x265 的质量由 profile �
 
 - `-Profile`：视频 `live` / `movie` / `mmd`；图片 `photo` / `graphics`。
 - 干跑：视频 `-Plan`，图片 / 音频 `-WhatIf`。
-- 产物默认镜像到 `-OutputPath`（external）；想让产物落在源文件旁（不同文件名，也不覆盖源）用 `-OutputMode source`。
+- 产物默认镜像到 `-OutputPath`（external）；想让产物落在源目录（不同文件名，也不覆盖源）用 `-OutputMode source`。
 - 退出码：`0` 正常、`1` 有 FAILED、`2` 没找到输入、`90` 队列取消。跨进程取值加 `-ExitWithCode`。
 
 ## 4. 脚本常用的几个开关
@@ -151,7 +151,7 @@ AMF QP 只在 GPU（AMF 走 CQP）路径上生效；x265 的质量由 profile �
 
 ```powershell
 .\Test-Docs-Consistency.ps1                                    # 34 项：文档/代码/版本/计数/发布流程一致性
-& 'D:\Tools\fbe\fbe-queue.exe' selftest             # 167 项核心
+& 'D:\Tools\fbe\fbe-queue.exe' selftest             # 170 项核心
 & 'D:\Tools\fbe\fbe-queue.exe' selftest --engines   # 189 项，含三引擎真实端到端
 ```
 

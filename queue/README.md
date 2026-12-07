@@ -1,6 +1,6 @@
-# fbe-queue：媒体队列 TUI 前端（MVP）
+﻿# fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.16（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.17（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -21,12 +21,12 @@ queue/
 ```powershell
 dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe movie D:\Videos\2026 --out D:\Encoded   # 视频·电影 → 输出根
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe video D:\Videos\2026 --here              # 视频·实拍 → 源文件旁
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe video D:\Videos\2026 --here              # 视频·实拍 → 输出到源目录（产物另起名）
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe                                         # 启动 TUI
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 167 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 170 项核心
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 189 项）
 ```
 
@@ -44,11 +44,13 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--mode` | 模式预设：`video` / `video-movie` / `video-anime` / `video-mmd` / `image` / `audio` / `mixed`，也认 `movie` / `电影` / `anime` / `动漫` / `mmd` / `photo` / `archive` / `mix` / `混合` 等短名 | 未设置（沿用字段默认） |
 | `--json` | 只对 `preflight` 生效：输出机读报告（计数、逐文件字段、警告、阻塞） | 关 |
 | `--out` / `--output` | 输出根目录（external：产物 = 输出根 + 源相对路径） | 空 |
-| `--here` / `--same-dir` | 输出方式改 `source`：产物写在源文件旁（同目录、换文件名，不覆盖源），不需要输出根 | external |
+| `--here` / `--same-dir` | 输出方式改 `source`：**输出到源目录**——同目录、产物另起名 `<原名>.hevc.mp4`，源文件只读（这个参数不覆盖、也不替换源文件），不需要输出根 | external |
 | `--chunk-size` | 视频/音频一次派发最多合并 N 个文件（1~500） | 1（每文件一个进程） |
 | `--audio-fallback` | P-001：`off` / `reencode`，复制音频流不可解时是否重编码音频再发布（默认与以前一致） | `off` |
 | `--force-unstable` | 稳定判定没过（仍在写入）的文件也收进队列，记进 `UnstableAccepted` 并单独提示 | 关 |
-| `--overwrite` | 已有同名产物时带 `-Overwrite` 重压（引擎 ReplaceFile，失败有备份回滚）；不给则交给引擎三态保护 | 跳过 |
+| `--overwrite` | 已有同名产物时带 `-Overwrite` 重压（引擎 ReplaceFile，失败有备份回滚）；只覆盖"本工具自己做出来的产物"，源文件不动；不给则交给引擎三态保护 | 跳过 |
+| `--replace-untracked` | **一次性**（不写默认设置）：源目录输出下，连"没有本工具清单的同名产物"也替换（引擎 `-ReplaceUntracked`，临时文件 + 原子替换，失败回滚，替换后写回清单）。默认跳过，因为那个文件可能是真正的同名源 | 关 |
+| `--replace-source` / `--replace-original` | 不存在：本工具从不替换源文件，给了会直接报用法错误并解释三个概念（输出到源目录 / 覆盖产物 / 覆盖无清单产物） | — |
 | `--order` | 组间派发顺序：`video-first`（视频 → 音频 → 图片）或 `as-added` | `video-first` |
 
 **第一个位置参数可以直接是模式名**：`fbe-queue movie D:\in --out D:\Encoded` 等价于
@@ -60,7 +62,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 
 `--mode` / `--out` / `--here` / `--chunk-size` 都写进**默认设置**，只对之后新建的批次生效；已入队的批次设置在建批时冻结。
 **`-y` 无人值守的覆盖是一次性的（V3.29.16）**：命令跑完（含取消、预检阻断、异常）会把默认设置原样还回去，
-计划任务里跑过一次 `--overwrite` 不会让之后不带它的交互式 TUI 继续覆盖。`--here` 指"产物写在源文件旁、另起文件名"，不是"替换原片"。
+计划任务里跑过一次 `--overwrite` 不会让之后不带它的交互式 TUI 继续覆盖。`--here` 指"输出到源目录、产物另起文件名"，不是"覆盖源文件"；`--replace-untracked` 同样是一次性的（V3.29.17），且交互式 TUI 里不接受这个参数（只配 `-y` 或 `add`）。
 `--mode` 单独给出（同一条命令里没带 `--out` / `--here`）时会把输出方式清成"未选"，要求重新确认落点（V3.25.16，和 TUI 的 F6 同一口径）；`fbe-queue add` 沿用上次设置则不受影响。
 **混合模式（V3.26.0）**：`--mode mixed`（别名 `mix` / `混合`）允许一个批次同时装视频、图片、音频；
 没选它时，空队列拖进混合目录不再整次拒绝：先弹一张确认卡（`Enter` 建成 / `Esc` 不建，V3.28.9 的 R3'），确认后建的仍是普通混合批次。选它之后追加任意类型都收，状态行显示「混合（视频 2 / 图片 5 / 音频 1）」，
@@ -85,7 +87,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 图片与音频引擎的 `-WhatIf` 仍是 `Write-Host` 文本、没有机器可读结果，预检只覆盖视频。
 
 **冲突与顺序（V3.28.3）**：`BatchSettings.ConflictPolicy` 默认 `skip`——不给 `-Overwrite`，已有产物走引擎自己的三态保护
-（`SKIPPED_EXISTS` 复用 / `SKIPPED_STALE_EXISTING` / `SKIPPED_UNTRACKED_EXISTING`），一个字节都不动；显式 `overwrite` 才传 `-Overwrite`。例外是源文件旁模式下的 `SKIPPED_UNTRACKED_EXISTING`：那个同名文件可能是真正的 `X.hevc.mp4` 源，给了 `-Overwrite` 也跳过（V3.29.16），要重压只能先删掉那一个产物。
+（`SKIPPED_EXISTS` 复用 / `SKIPPED_STALE_EXISTING` / `SKIPPED_UNTRACKED_EXISTING`），一个字节都不动；显式 `overwrite` 才传 `-Overwrite`。例外是源文件旁模式下的 `SKIPPED_UNTRACKED_EXISTING`：那个同名文件可能是真正的 `X.hevc.mp4` 源，给了 `-Overwrite` 也跳过（V3.29.16）。两条出路：删掉那一个产物后重跑，或用 `--replace-untracked`（V3.29.17，`BatchSettings.VideoReplaceUntracked`，一次性）让引擎带 `-ReplaceUntracked` 替换它（临时文件 + 原子替换，失败回滚，替换后写回清单）。
 没有"加序号"：续跑靠清单认同一个产物，加序号会让每次重跑都生成新文件。
 `BatchSettings.OrderPolicy` 默认 `video-first`：只改"谁先当队首"，视频最慢所以排前面，组内规则（同类型同卷、不要求连续）不变；
 `as-added` 保持首次出现顺序。两项都在建批时冻结，`--overwrite` / `--order` 只写默认设置。
@@ -226,7 +228,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
   续跑判定与以前一致。音频/图片脚本没有这个参数，传过去会 "A parameter cannot be found" 整批起不来，所以只对视频传。
   `manifests\` 是续跑依据，**不要清理**；清理了或换了日志目录也不会重压——没有清单的同名产物逐文件跳过
   （`SKIPPED_UNTRACKED_EXISTING`，给不给 `-Overwrite` 都一样，那个文件可能是真正的 `X.hevc.mp4` 源），
-  只影响那一个文件，同批其它文件照常编。读清单时集中目录找不到会回退产物旁的 sidecar。
+  只影响那一个文件，同批其它文件照常编；确认不是源就用 `--replace-untracked`（V3.29.17）显式放行。
+  集中目录**默认随日志目录**（`<--log-dir>\manifests`，不是 per-job），改日志目录等于换清单落点。
+  读清单时集中目录找不到会回退产物旁的 sidecar。
   `Repair-ResumeManifest.ps1` 也认集中清单（按"源目录 + 路径哈希"定位，哈希不符报 `SKIP_OUTPUT_NOT_FOUND`）。
 - **崩溃对账**：启动时 `Running` 段一律标 `Interrupted`（绝不静默标 Completed），`Pending` 保留。
 
@@ -302,9 +306,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=167 engines=189 -->
+<!-- queue-selftest: core=170 engines=189 -->
 
-`fbe-queue selftest`（167 项核心）与 `fbe-queue selftest --engines`（共 189 项）覆盖：
+`fbe-queue selftest`（170 项核心）与 `fbe-queue selftest --engines`（共 189 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、同名词文件夹在场时模式优先、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

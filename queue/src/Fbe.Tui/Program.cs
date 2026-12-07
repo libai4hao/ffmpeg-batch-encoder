@@ -1,4 +1,4 @@
-using System.IO.Pipes;
+﻿using System.IO.Pipes;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -88,7 +88,8 @@ public static class Program
                 case "add":
                     return AddCommand(stateDir, repoRoot, logDir, parsed.Paths, parsed.ChunkSize,
                         parsed.Mode, parsed.Output, parsed.OutputMode, parsed.Flags.Contains("--overwrite"), parsed.Order,
-                        forceUnstable: parsed.Flags.Contains("--force-unstable"), audioFallback: parsed.AudioFallback);
+                        forceUnstable: parsed.Flags.Contains("--force-unstable"), audioFallback: parsed.AudioFallback,
+                        replaceUntracked: parsed.ReplaceUntracked);
 
                 case "status":
                     return StatusCommand(stateDir);
@@ -118,9 +119,16 @@ public static class Program
 
                     // `fbe-queue "D:\in"`（FR-11）：第一个词是路径 → 入队 + 弹预检卡，而不是"未知命令"。
                     // 已经有实例在跑时交给它（单写入者约定），否则自己开 TUI 并把路径带进去。
+                    // V3.29.17：--replace-untracked 不写默认设置（见 OneShotReplaceUntracked），
+                    // 交互式 TUI 没有"这一次"的入口，所以明确拒绝而不是静默忽略这条授权。
+                    if (parsed.ReplaceUntracked && !parsed.Yes)
+                    {
+                        Console.Error.WriteLine("--replace-untracked 只作用于一次执行：请配 -y（无人值守）或 add 使用；交互式 TUI 里没有这个开关。");
+                        return 2;
+                    }
                     if (parsed.InitialPaths.Count > 0
                         && TrySendToRunningInstance(stateDir, parsed.InitialPaths.ToList(), parsed.Mode, parsed.Output,
-                            parsed.OutputMode, parsed.Flags.Contains("--force-unstable"), out var queued))
+                            parsed.OutputMode, parsed.Flags.Contains("--force-unstable"), out var queued, parsed.ReplaceUntracked))
                     {
                         Console.WriteLine(queued);
                         Console.WriteLine(parsed.Yes
@@ -156,7 +164,7 @@ public static class Program
     /// 命令行解析（单独抽出来是为了自检能直接跑：不用起进程、不用建队列）。
     /// 设计目标是"三步就够"：
     ///   1. 干什么      —— 第一个词直接是模式名（video / movie / mmd / image / audio / mixed 及其别名）
-    ///   2. 输出在哪    —— --out 目录，或 --here（产物写在源文件旁）
+    ///   2. 输出在哪    —— --out 目录，或 --here（输出到源目录，产物另起名）
     ///   3. 入队        —— fbe-queue movie "D:\in" --out "D:\Encoded"
     /// 第一个词是已存在的文件/目录时当路径处理，不会被误判成模式。
     /// </summary>
@@ -214,6 +222,19 @@ public static class Program
                 case "--source":
                     parsed.OutputMode = "source";
                     break;
+                case "--replace-untracked":
+                    // V3.29.17：替换"没有本工具清单的同名产物"。与 --overwrite 是两件事：
+                    // --overwrite 只覆盖有清单的产物；这个开关才允许动"来路不明"的同名文件。
+                    parsed.ReplaceUntracked = true;
+                    break;
+                case "--replace-source":
+                case "--replace-original":
+                    // 明确拒绝，而不是落到默认分支当未知参数吞掉：用户以为在替换原片，其实没有。
+                    return parsed.Fail(
+                        "--replace-source / --replace-original 不存在：本工具从不替换源文件。" +
+                        "--here 是\"输出到源目录\"（产物另起名 <原名>.hevc.mp4，源文件只读）；" +
+                        "--overwrite 只覆盖已有产物；--replace-untracked 也只替换没有清单的产物。" +
+                        "真要替换原片，请自己处理源文件（本工具不提供这个动作）。");
                 case "--yes":
                 case "-y":
                     // 预检通过就直接开跑（有阻塞时仍然只弹卡，不绕过）。见 QueueTui 里的 autoYes。
@@ -268,7 +289,7 @@ public static class Program
 
         if (parsed.Output is not null && parsed.OutputMode == "source")
         {
-            return parsed.Fail("--out 与 --here 只能选一个：要么指定输出根，要么写在源文件旁");
+            return parsed.Fail("--out 与 --here 只能选一个：要么指定输出根，要么输出到源目录（产物另起名）");
         }
 
         if (parsed.Positional.Count == 0)
@@ -349,6 +370,12 @@ public static class Program
         public bool Yes { get; set; }
         /// <summary>P-001：off（默认）/ reencode。只写默认设置，建批时冻结。</summary>
         public string? AudioFallback { get; set; }
+
+        /// <summary>
+        /// V3.29.17：--replace-untracked。源文件旁模式下允许替换"没有本工具清单的同名产物"。
+        /// 一次性开关：不写默认设置，只影响这次 add / -y 建的批次。
+        /// </summary>
+        public bool ReplaceUntracked { get; set; }
         public List<string> Positional { get; } = new();
         public List<string> Paths { get; } = new();
         public List<string> Flags { get; } = new();
@@ -620,7 +647,7 @@ public static class Program
 
             三步就够：干什么（模式）→ 输出在哪（输出方式）→ 入队
               fbe-queue movie "D:\in" --out "D:\Encoded"    视频·电影，产物镜像到输出根
-              fbe-queue video "D:\in" --here                视频·实拍，产物写在源文件旁（不覆盖）
+              fbe-queue video "D:\in" --here                视频·实拍，输出到源目录（产物另起名，源文件不动）
               fbe-queue image "D:\pics" --out "D:\Out"      图片·照片
               fbe-queue "D:\in"                             第一个词是路径也行：入队 → 预检卡 → Enter 开跑
               fbe-queue "D:\in" -y                          无人值守：入队 → 预检 → 开跑 → 等跑完再退出（不弹界面）
@@ -648,8 +675,10 @@ public static class Program
 
             输出方式（二选一，默认沿用上次）：
               --out <目录>    指定输出根：产物 = 输出根 + 源相对路径（external）
-              --here          写在源文件旁：同目录、换文件名，绝不覆盖源（source）
+              --here          输出到源目录：同目录、产物另起名 <原名>.hevc.mp4（source）；
+                              源文件只读，这个参数不会覆盖或替换任何源文件
               TUI 里 F10 打开同样的二选一；选"指定目录"时才需要填路径。
+              注意「输出到源目录」≠「覆盖源文件」：前者只是产物落在同一个目录里。
 
             其它选项：
               --state-dir <目录>   队列状态目录（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\queue）
@@ -657,7 +686,12 @@ public static class Program
                                    TUI 里按 F10 也能改，改完会记住，下次启动沿用
               --repo <目录>        引擎脚本所在仓库根目录（默认自动向上查找）
               --mode <模式名>      显式指定模式（与第一个位置参数等价）
-              --overwrite          已有同名产物时重压并覆盖（默认跳过，交给引擎的三态保护）
+              --overwrite          已有同名产物时重压并覆盖（默认跳过，交给引擎的三态保护）；
+                                   只覆盖"本工具自己做出来的产物"，源文件永远不动
+              --replace-untracked  源文件旁模式下，连"没有本工具清单的同名产物"也替换（默认跳过：
+                                   那个文件可能是真正的同名源）。一次性开关，不写默认设置，
+                                   只影响这次 add / -y 建的批次；替换走临时文件 + 原子替换，失败回滚
+              --replace-source     不存在：本工具从不替换源文件（给了会直接报用法错误并解释三个概念）
               --order <策略>       组间派发顺序：video-first（默认，视频→音频→图片）/ as-added
               --chunk-size <N>     视频/音频一次派发最多合并 N 个文件（默认 1 = 每文件一个进程）；
                                    只对之后新建的批次生效，已入队的批次设置已锁定
@@ -764,11 +798,26 @@ public static class Program
         }
     }
 
+    /// <summary>
+    /// V3.29.17：--replace-untracked 是一次性的，不写默认设置。默认设置里一旦粘住这一位，
+    /// 之后每一次"没有清单的同名产物"都会被换掉，而那种文件本来可能是用户真正的源。
+    /// 返回整份默认设置的克隆（只改这一位）给 <see cref="QueueService.Add"/> 用；null = 不改变。
+    /// </summary>
+    public static BatchSettings? OneShotReplaceUntracked(QueueService service, bool replaceUntracked)
+    {
+        if (!replaceUntracked) return null;
+        var settings = service.ViewSnapshot().Defaults.Clone();
+        settings.VideoReplaceUntracked = true;
+        return settings;
+    }
+
     /// <summary>输出方式的一句话（TUI 状态栏、CLI 回显、status 共用）。</summary>
     public static string OutputModeText(BatchSettings settings)
     {
         if (OutputSettings.IsUnset(settings)) return "未选择（F10，或 --out <目录> / --here）";
-        if (OutputSettings.IsSource(settings)) return "源文件旁";
+        // V3.29.17：叫"输出到源目录"而不是"源文件旁"——后者容易被读成"要覆盖源文件"。
+        // 这一项只说明产物落在哪，源文件在任何参数下都只读。
+        if (OutputSettings.IsSource(settings)) return "源目录（产物另起名）";
         return string.IsNullOrWhiteSpace(settings.OutputRoot) ? "指定目录（未设置）" : $"指定目录 {settings.OutputRoot}";
     }
 
@@ -862,7 +911,9 @@ public static class Program
             Console.WriteLine($"模式 {modeText} · 输出 {OutputModeText(defaults)}");
 
             // -y 已经表示"按默认答案走"，所以混合输入不再拦：等价于在 TUI 的确认卡上按 Enter。
-            var outcome = service.Add(inputs, forceUnstable: parsed.Flags.Contains("--force-unstable"), allowMixedKinds: true);
+            // V3.29.17：--replace-untracked 走"一次性设置"，与上面那份快照互不干扰（它压根不写默认设置）。
+            var outcome = service.Add(inputs, settings: OneShotReplaceUntracked(service, parsed.ReplaceUntracked),
+                forceUnstable: parsed.Flags.Contains("--force-unstable"), allowMixedKinds: true);
             if (outcome.AcceptedCount == 0)
             {
                 Console.Error.WriteLine(outcome.Message);
@@ -999,7 +1050,7 @@ public static class Program
 
     private static int AddCommand(string stateDir, string repoRoot, string logDir, List<string> paths,
         int? chunkSize, string? mode, string? output, string? outputMode, bool overwrite, string? order,
-        bool forceUnstable = false, string? audioFallback = null)
+        bool forceUnstable = false, string? audioFallback = null, bool replaceUntracked = false)
     {
         var inputs = new List<string>();
         foreach (var p in paths) inputs.AddRange(MediaKinds.SplitInputLine(p));
@@ -1010,7 +1061,7 @@ public static class Program
         }
 
         // 已有实例 → 走命名管道，保证单写入者；模式/输出方式/输出根一起带过去，由持有队列的实例写入默认设置
-        if (TrySendToRunningInstance(stateDir, inputs, mode, output, outputMode, forceUnstable, out var response))
+        if (TrySendToRunningInstance(stateDir, inputs, mode, output, outputMode, forceUnstable, out var response, replaceUntracked))
         {
             Console.WriteLine(response);
             return 0;
@@ -1053,13 +1104,17 @@ public static class Program
             var defaults = service.ViewSnapshot().Defaults;
             if (OutputSettings.NeedsDecision(defaults))
             {
-                Console.Error.WriteLine("还没选输出方式：加 --out <目录>（镜像到指定目录）或 --here（写在源文件旁）后重试。");
+                Console.Error.WriteLine("还没选输出方式：加 --out <目录>（镜像到指定目录）或 --here（输出到源目录、产物另起名）后重试。");
                 return 2;
             }
-            var outcome = service.Add(inputs, forceUnstable: forceUnstable);
+            var outcome = service.Add(inputs, settings: OneShotReplaceUntracked(service, replaceUntracked), forceUnstable: forceUnstable);
             Console.WriteLine(outcome.Message);
             Console.WriteLine($"模式：{Modes.Describe(defaults.Mode)}");
             Console.WriteLine($"输出方式：{OutputModeText(defaults)}");
+            if (replaceUntracked)
+            {
+                Console.WriteLine("覆盖无清单产物：仅本批开启（源文件旁模式下，没有清单的同名产物会被替换；源文件不动）");
+            }
             Console.WriteLine($"队列状态目录：{store.StateDir}");
             return outcome.AcceptedCount > 0 || outcome.Import.Rejected.Count == 0 ? 0 : 1;
         }
@@ -1071,7 +1126,7 @@ public static class Program
     }
 
     private static bool TrySendToRunningInstance(string stateDir, List<string> inputs, string? mode, string? output,
-        string? outputMode, bool forceUnstable, out string response)
+        string? outputMode, bool forceUnstable, out string response, bool replaceUntracked = false)
     {
         response = "";
         var pipeName = PipeNameFor(stateDir);
@@ -1079,7 +1134,7 @@ public static class Program
         {
             using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut);
             client.Connect(1500);
-            var request = JsonSerializer.Serialize(new { paths = inputs, mode, output, outputMode, forceUnstable });
+            var request = JsonSerializer.Serialize(new { paths = inputs, mode, output, outputMode, forceUnstable, replaceUntracked });
             var writer = new StreamWriter(client, new UTF8Encoding(false)) { AutoFlush = true };
             writer.WriteLine(request);
             var reader = new StreamReader(client, Encoding.UTF8);

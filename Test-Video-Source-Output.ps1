@@ -82,6 +82,24 @@ try {
     if ([int]$collisionSummary.exitCode -ne 1) { throw "无清单的同名目标应计入需处理（exitCode=1），实际 $($collisionSummary.exitCode)" }
     if ((Get-FileHash -LiteralPath $collisionTarget -Algorithm SHA256).Hash -ne $collisionHash) { throw "源目录模式覆盖了没有清单的既有文件" }
 
+    # V3.29.17: -ReplaceUntracked is the explicit way past that skip — and the only one. It replaces the
+    # untracked sibling through the normal temp-file + atomic replace path, writes a fresh provenance
+    # manifest so the next run sees a tracked output, and never touches the source itself.
+    $replaceSummary = & $compress -InputPath $collisionDir -LogDirectory (Join-Path $collisionDir '_logs') -OutputMode source -Encoder x265 -CRF 34 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 0 -ReplaceUntracked -NoProgress |
+        Where-Object { $null -ne $_ -and $_.PSObject.Properties["kind"] -and $_.kind -eq "batch-summary" } | Select-Object -Last 1
+    $replaceRows = @(Import-Csv -LiteralPath $replaceSummary.report)
+    $bbbRow = @($replaceRows | Where-Object { $_.Source -like "*bbb.mp4" })
+    if ($bbbRow.Count -ne 1 -or $bbbRow[0].Status -ne "SUCCESS") {
+        throw "-ReplaceUntracked 没有替换无清单产物：$($bbbRow[0].Status)"
+    }
+    if ((Get-FileHash -LiteralPath $collisionTarget -Algorithm SHA256).Hash -eq $collisionHash) { throw "-ReplaceUntracked 报成功但产物没变" }
+    if (-not (Test-Path -LiteralPath ($collisionTarget + ".ffmpeg-batch.json") -PathType Leaf)) {
+        throw "-ReplaceUntracked 替换后没有写回来源清单（下次会又变成无清单产物）"
+    }
+    $bbbSourceHash = (Get-FileHash -LiteralPath (Join-Path $collisionDir "bbb.mp4") -Algorithm SHA256).Hash
+    if ($bbbSourceHash -ne (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash) { throw "-ReplaceUntracked 动了源文件" }
+    if ([int]$replaceSummary.exitCode -ne 0) { throw "-ReplaceUntracked 全部成功后退出码应为 0，实际 $($replaceSummary.exitCode)" }
+
     # V3.29.16: a centralized manifest must be found by the next run (nothing is written beside the
     # product), and a lost / rotated manifest directory must degrade to a per-file skip instead of
     # "the whole batch is refused" — that was the failure mode when manifests moved under the log root.
@@ -114,7 +132,7 @@ try {
     if ((Get-FileHash -LiteralPath $centralProduct -Algorithm SHA256).Hash -ne $centralHash) { throw "换了清单目录后产物被重写" }
 
     $testOk = $true
-    Write-Host "源目录输出与处理前估时回归通过：输出不覆盖源文件、sidecar 存在、ETA 写入 CSV/JSONL、重复扫描不把产物作为输入；集中清单可续跑、清单目录丢失时逐文件跳过。"
+    Write-Host "源目录输出与处理前估时回归通过：输出不覆盖源文件、sidecar 存在、ETA 写入 CSV/JSONL、重复扫描不把产物作为输入；集中清单可续跑、清单目录丢失时逐文件跳过；-ReplaceUntracked 才替换无清单产物（源只读、替换后写回清单）。"
     Write-Host "输出：$output"
     Write-Host "报告：$($summary.report)"
 }

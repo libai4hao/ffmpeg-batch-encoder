@@ -1,4 +1,4 @@
-# 使用文档
+﻿# 使用文档
 
 完整设计、估时逻辑、输出安全边界、已知限制与回归矩阵见 [V3.17.0 完整改造方案](./V3.17-OPTIMIZATION-PLAN.md)。
 
@@ -37,7 +37,7 @@ V3.21.0 起把 libvips 的 `bin` 目录写进了用户 PATH（原 PATH 已备份
 # 2. 正式跑：默认 auto（SDR 8-bit 走 AMF，10-bit 走 x265），编码前输出 ETA
 .\Compress-Video.ps1 -InputPath "D:\Videos\2026" -OutputPath "D:\Encoded\2026" -Profile live -Recursive
 
-# 3. 可选：直接把 HEVC 产物放在每个源文件旁边（原文件不会覆盖）
+# 3. 可选：输出到源目录，产物放在每个源文件旁边（源文件不会覆盖，产物另起名）
 .\Compress-Video.ps1 -InputPath "D:\Videos\2026" -OutputMode source -Profile live -Recursive
 ```
 
@@ -98,7 +98,7 @@ notepad .\night-batch.json          # 改 outputRoot 与 jobs 里的 input/profi
 .\Run-NightBatch.ps1 -OutputMode source -Encoder auto -MinGainPercent 5 -EstimateSampleSeconds 8
 ```
 
-此模式忽略配置文件中的 `outputRoot`，并要求删除 `jobs[]` 中每项的 `output` 字段；输出直接写到每个源文件旁，文件名为 `*.hevc.mp4`，不会覆盖源文件。
+此模式忽略配置文件中的 `outputRoot`，并要求删除 `jobs[]` 中每项的 `output` 字段；输出直接写到源目录，文件名为 `*.hevc.mp4`，不会覆盖源文件。
 
 ## 三、图片：按内容选档
 
@@ -201,7 +201,7 @@ Get-Content "$env:LOCALAPPDATA\FFmpegBatchEncoder\logs\video\*\events-*.jsonl" |
 | `ABORTED` | 被 Ctrl+C 中断，本次不算失败；`.partial` 已清理 | 重跑即可 |
 | `PLANNED` | 干跑/`-WhatIf` 的预览，没动文件 | 不用 |
 | `SKIPPED_EXISTS` | 清单、源指纹、策略、产物全都对得上，复用 | 不用 |
-| `SKIPPED_UNTRACKED_EXISTING` | 目标文件存在但没有清单 | 要（除非确定是自己手动放的）。源文件旁模式下 `-Overwrite` 也不覆盖，只能删掉这一个产物后重跑 |
+| `SKIPPED_UNTRACKED_EXISTING` | 目标文件存在但没有清单 | 要（除非确定是自己手动放的）。源目录输出下 `-Overwrite` 也不覆盖（可能是同名真源）；两条出路：删掉这一个产物后重跑，或显式 `-ReplaceUntracked` 让本工具替换它 |
 | `SKIPPED_STALE_EXISTING` | 源变了，或 profile/质量/格式/工具版本变了 | 要（`-Overwrite` 重压） |
 | `SKIPPED_INVALID_EXISTING` | 既有产物结构或解码校验不过 | 要 |
 | `SKIPPED_LOCKED` | 另一个实例正占着同一个输出根 | 等它跑完 |

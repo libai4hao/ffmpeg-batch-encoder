@@ -30,6 +30,11 @@ param(
     # reencode = 宁可重编码音频也要发布，代价是音轨不再流复制（AAC 二次编码，有损）。
     [ValidateSet("off","reencode")][string]$AudioFallback = "off",
     [switch]$Overwrite,
+    # V3.29.17：-Overwrite 只覆盖"有本工具来源清单"的产物；没有清单的同名文件一律跳过（它可能是
+    # 真正的同名源，比如 movie.mp4 旁边的 movie.hevc.mp4）。这个开关是"我确认那个同名产物不是源、
+    # 可以丢掉"的显式许可，只在 -OutputMode source 下生效、只影响给到它的那些文件。
+    # 替换照旧走"临时文件 + 原子替换（失败回滚）"，源文件本身在任何参数下都只读。
+    [switch]$ReplaceUntracked,
     [switch]$KeepFailedTemp,
     # Minimum measured size gain before publishing. 5% is the safe archive default: do not replace
     # the source with an output that is larger or saves only a negligible amount. 0 disables the gate.
@@ -394,6 +399,12 @@ if ($script:SourceOutputMode) {
     }
     $script:OutputRoot = $script:InputRoot
 } else {
+    if ($ReplaceUntracked) {
+        # 不静默忽略（日志系统此刻还没初始化，用 Write-Warning）：外部输出模式下"目标已存在"
+        # 一律由 -Overwrite 决定是否覆盖产物，不存在"无清单产物"这回事。
+        Write-Warning "-ReplaceUntracked 只在 -OutputMode source 下有意义，本次按未指定处理。"
+    }
+
     if ([string]::IsNullOrWhiteSpace($OutputPath)) {
         $inputRootDrive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($script:InputRoot))
         if ($script:InputRoot.Equals($inputRootDrive.TrimEnd('\','/'), [StringComparison]::OrdinalIgnoreCase) -or $script:InputRoot.Equals($inputRootDrive, [StringComparison]::OrdinalIgnoreCase)) {
@@ -3232,15 +3243,23 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         # V3.29.16：没有清单的同名产物不再让整批终止（见 Assert-NoOutputCollision），也绝不因为
         # -Overwrite 就覆盖它：那个文件可能是用户真正的 HEVC 源（movie.mp4 旁边的 movie.hevc.mp4），
         # 整批重压时被顺手换掉就是不可逆的数据丢失。逐文件跳过，出路是"只删这一个文件后重跑"。
-        if ($script:SourceOutputMode -and (Test-Path -LiteralPath $dest) -and $Overwrite -and
-            -not (Test-Path -LiteralPath (Get-ExistingManifestPath $dest $manifestPath))) {
+        # V3.29.17：-ReplaceUntracked 是这条路唯一的显式放行——它替用户承担"这个文件不是源"的判断，
+        # 只对当前文件生效（同批其它文件照旧跳过），发布仍走临时文件 + 原子替换，失败会回滚。
+        $untrackedExisting = $script:SourceOutputMode -and (Test-Path -LiteralPath $dest) -and
+            -not (Test-Path -LiteralPath (Get-ExistingManifestPath $dest $manifestPath))
+        $replaceUntrackedHere = $untrackedExisting -and [bool]$ReplaceUntracked
+        if ($untrackedExisting -and -not $replaceUntrackedHere -and $Overwrite) {
             $status = "SKIPPED_UNTRACKED_EXISTING"
             $skipReason = "EXISTING_OUTPUT_HAS_NO_PROVENANCE_SIDECAR"
-            Write-Log "目标文件缺少本工程来源清单，即使给了 -Overwrite 也不覆盖（可能是同名源文件）；确认要重压时只删除这一个输出文件后重跑：$dest" "WARN" "file-skip-untracked-overwrite" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
+            Write-Log "目标文件缺少本工程来源清单，即使给了 -Overwrite 也不覆盖（可能是同名源文件）；确认要重压时只删除这一个输出文件后重跑，或显式加 -ReplaceUntracked：$dest" "WARN" "file-skip-untracked-overwrite" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
             return
         }
+        if ($replaceUntrackedHere) {
+            Write-Log "按 -ReplaceUntracked 替换没有来源清单的同名产物（源文件不动）：$dest" "WARN" "file-replace-untracked" @{ source=$File.FullName; output=$dest; status="REPLACING_UNTRACKED"; index=$Index; total=$Total }
+        }
+        $overwriteThisFile = [bool]$Overwrite -or $replaceUntrackedHere
 
-        if ((Test-Path -LiteralPath $dest) -and -not $Overwrite) {
+        if ((Test-Path -LiteralPath $dest) -and -not $overwriteThisFile) {
             $existing = Test-ExistingOutput -File $File -Dest $dest -ManifestPath $manifestPath -SourceBytes ([long]$sourceBytes) -CurrentEncoderParamHash ([string]$currentEncoderParamHash) -CurrentThumbnailParamHash ([string]$currentThumbnailParamHash) -ThumbnailMode ([string]$effectiveThumbnail) -ResumeFingerprint $ResumeFingerprint -Index $Index -Total $Total
             if ($null -ne $existing.Status) { $status = $existing.Status }
             if ($null -ne $existing.SkipReason) { $skipReason = $existing.SkipReason }
@@ -3926,7 +3945,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         # publish and completed share the file-boundary percentage: the reader's last encode tick is
         # already (Index-1)+99.9%, so any value below Index would make the queue's progress bar go backwards.
         if ($script:QueueActive) { Write-QueueProgress -Stage "publish" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes; source=$File.FullName; index=$Index; total=$Total } }
-        $published = Publish-Output -File $File -Temp $temp -Dest $dest -ManifestPath $manifestPath -Overwrite ([bool]$Overwrite) -SourceBytes ([long]$sourceBytes) -SourceLastWriteUtcTicks ([long]$sourceLastWriteUtcTicks) -SourceSha256 $sourceSha256
+        $published = Publish-Output -File $File -Temp $temp -Dest $dest -ManifestPath $manifestPath -Overwrite ([bool]$overwriteThisFile) -SourceBytes ([long]$sourceBytes) -SourceLastWriteUtcTicks ([long]$sourceLastWriteUtcTicks) -SourceSha256 $sourceSha256
         $outBytes = $published.OutputBytes
         $outMB = $published.OutputMB
         if ($script:QueueActive) { Write-QueueProgress -Stage "completed" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes; outputBytes=[long]$outBytes; source=$File.FullName; index=$Index; total=$Total; thumbnail=$(if ($thumbStatus -eq "created") { @{ source=[string]$thumbSource; width=[int]$thumbWidth; height=[int]$thumbHeight; bytes=[long]$thumbBytes } } else { $null }) } }

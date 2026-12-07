@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Fbe.Queue.Core;
@@ -179,7 +179,7 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 167;
+    public const int CoreCheckCount = 170;
 
     /// <summary>含真实引擎端到端的项数。</summary>
     public const int EngineCheckCount = 189;
@@ -868,6 +868,19 @@ public static class SelfTest
         Add("命令行解析", "模式在前不带 -y 仍是 add（只建批不开跑）",
             modeAdd.Command == "add" && modeAdd.Paths.Count == 1 && modeAdd.InitialPaths.Count == 0,
             $"command={modeAdd.Command} paths={modeAdd.Paths.Count} initial={modeAdd.InitialPaths.Count}");
+
+        // V3.29.17：三种"看起来都在动文件"的动作必须分得开——
+        //   --here      输出到源目录（产物另起名，源只读）
+        //   --overwrite 只覆盖有本工具清单的产物
+        //   --replace-untracked 才允许替换""没有清单的同名产物""
+        // 而 --replace-source（替换原片）根本不存在：必须明确拒绝，不能当未知参数吞掉后静默不生效。
+        var replaceSource = Program.Parse(new[] { "video", @"D:\in\a.mp4", "--replace-source", "-y" });
+        var replaceUntrackedParsed = Program.Parse(new[] { "video", @"D:\in\a.mp4", "--replace-untracked", "-y" });
+        Add("命令行解析", "--replace-source 明确拒绝；--replace-untracked 解析成单独的一次性授权",
+            replaceSource.Error is not null && replaceSource.Error.Contains("从不替换源文件", StringComparison.Ordinal)
+            && replaceUntrackedParsed.Error is null && replaceUntrackedParsed.ReplaceUntracked
+            && !replaceUntrackedParsed.Flags.Contains("--replace-untracked"),
+            $"replace-source 报错={replaceSource.Error is not null}；replace-untracked={replaceUntrackedParsed.ReplaceUntracked}");
     }
 
     // ---------------- 分块派发（V3.25.0：-InputListPath） ----------------
@@ -1238,6 +1251,30 @@ public static class SelfTest
         Add("清单落点", "音频/图片源文件旁模式不传 -ManifestDirectory（脚本没声明该参数）",
             !audioSourceArgs.Contains("-ManifestDirectory"),
             audioSourceArgs.Contains("-ManifestDirectory") ? "仍然传了，音频/图片引擎会启动失败" : "未传");
+
+        // V3.29.17：-ReplaceUntracked 是"替换没有清单的同名产物"的唯一放行。三个条件缺一不可：
+        // 视频引擎（参数只有它声明）、源目录输出（外部输出没有""无清单产物""这回事）、开关打开。
+        // 默认关闭时命令行必须逐字不变——否则老批次的指纹/行为都会被这次改动带偏。
+        var replaceBatch = new Batch
+        {
+            MediaKind = MediaKind.Video,
+            Settings = new BatchSettings { OutputMode = "source", VideoReplaceUntracked = true }
+        };
+        var replaceArgs = runner.BuildArguments(replaceBatch, sourceGroup, "job-rep-1", "p.json", "r.json", "c.flag", logA);
+        var keepBatch = new Batch { MediaKind = MediaKind.Video, Settings = new BatchSettings { OutputMode = "source" } };
+        var keepArgs = runner.BuildArguments(keepBatch, sourceGroup, "job-rep-2", "p.json", "r.json", "c.flag", logA);
+        var extBatch = new Batch
+        {
+            MediaKind = MediaKind.Video,
+            Settings = new BatchSettings { OutputMode = "external", OutputRoot = Path.Combine(work, "rep-out"), VideoReplaceUntracked = true }
+        };
+        var extArgs = runner.BuildArguments(extBatch, sourceGroup, "job-rep-3", "p.json", "r.json", "c.flag", logA);
+        Add("覆盖无清单", "-ReplaceUntracked 只在 视频 · 源目录输出 · 开关打开 时派发",
+            replaceArgs.Contains("-ReplaceUntracked")
+            && !keepArgs.Contains("-ReplaceUntracked")
+            && !extArgs.Contains("-ReplaceUntracked"),
+            $"开关开={replaceArgs.Contains("-ReplaceUntracked")} 开关关={keepArgs.Contains("-ReplaceUntracked")} " +
+            $"外部输出={extArgs.Contains("-ReplaceUntracked")}");
 
         // V3.29.14：拖入/粘贴的路径按当前模式过滤：视频批次只收视频（目录照收），
         // 图片、非媒体、不存在的路径分别计数且不重复入队。
@@ -2782,6 +2819,19 @@ public static class SelfTest
             && restored.Mode == beforeOverrides.Mode,
             $"覆盖后 conflict={afterOverrides.ConflictPolicy}/output={afterOverrides.OutputMode}；" +
             $"还原后 conflict={restored.ConflictPolicy}/output={restored.OutputMode}/mode={restored.Mode}");
+
+        // V3.29.17：--replace-untracked 是""我确认那些同名产物不是源""的一次性许可，不是会话设置。
+        // 它只进本次批次的设置（Add 的 settings 参数），默认设置一位都不能变——否则之后每次运行都会
+        // 悄悄替换来路不明的同名文件。
+        var defaultsBeforeReplace = oneShotService.ViewSnapshot().Defaults.Clone();
+        var oneShotSettings = Program.OneShotReplaceUntracked(oneShotService, true);
+        var defaultsAfterReplace = oneShotService.ViewSnapshot().Defaults;
+        Add("覆盖无清单", "--replace-untracked 只进本次批次设置，不写默认设置",
+            oneShotSettings is { VideoReplaceUntracked: true }
+            && defaultsAfterReplace.VideoReplaceUntracked == defaultsBeforeReplace.VideoReplaceUntracked
+            && defaultsBeforeReplace.VideoReplaceUntracked == false
+            && Program.OneShotReplaceUntracked(oneShotService, false) is null,
+            $"本次={oneShotSettings?.VideoReplaceUntracked}；默认 {defaultsBeforeReplace.VideoReplaceUntracked} → {defaultsAfterReplace.VideoReplaceUntracked}");
     }
 
     // ---------------- 真实引擎端到端 ----------------
