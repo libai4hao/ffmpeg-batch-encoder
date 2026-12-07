@@ -2801,18 +2801,19 @@ public static class SelfTest
             && ordered[1].PlannedEncoder is null && ordered[2].PlannedEncoder == "x265",
             $"顺序={string.Join(",", ordered.Select(s => s.PlannedEncoder ?? "null"))}");
 
-        // V3.29.16：无人值守的 -y 覆盖以前走 UpdateDefaults，会把 --overwrite / 模式 / 输出根留在
-        // 持久默认值里——计划任务跑过一次，之后不带该参数的交互式 TUI 也会继续覆盖。收尾必须还原。
+        // V3.29.16：无人值守的 -y 覆盖以前走 UpdateDefaults，会把模式 / 输出根留在持久默认值里——
+        // 计划任务跑过一次，之后不带该参数的交互式 TUI 也会继续往同一个根写。收尾必须还原。
+        // V3.29.18：覆盖类开关已不再进默认设置（见下面那条），这里只剩下位置/模式要还原。
         var oneShotStore = new QueueStore(Path.Combine(state, "oneshot"));
         using var oneShotService = new QueueService(oneShotStore, repoRoot, logs);
         var beforeOverrides = oneShotService.ViewSnapshot().Defaults.Clone();
         var snapshotToRestore = oneShotService.ViewSnapshot().Defaults.Clone();
-        Program.ApplyOverrides(oneShotService, "video", null, null, "source", overwrite: true);
+        Program.ApplyOverrides(oneShotService, "video", null, null, "source");
         var afterOverrides = oneShotService.ViewSnapshot().Defaults;
-        var overridden = afterOverrides.ConflictPolicy == "overwrite" && afterOverrides.OutputMode == "source";
+        var overridden = afterOverrides.OutputMode == "source";
         oneShotService.RestoreDefaults(snapshotToRestore);
         var restored = oneShotService.ViewSnapshot().Defaults;
-        Add("无人值守", "-y 的覆盖只作用于本次，收尾把默认设置还回去",
+        Add("无人值守", "-y 的模式/输出只作用于本次，收尾把默认设置还回去",
             overridden
             && restored.ConflictPolicy == beforeOverrides.ConflictPolicy
             && restored.OutputMode == beforeOverrides.OutputMode
@@ -2820,18 +2821,21 @@ public static class SelfTest
             $"覆盖后 conflict={afterOverrides.ConflictPolicy}/output={afterOverrides.OutputMode}；" +
             $"还原后 conflict={restored.ConflictPolicy}/output={restored.OutputMode}/mode={restored.Mode}");
 
-        // V3.29.17：--replace-untracked 是""我确认那些同名产物不是源""的一次性许可，不是会话设置。
-        // 它只进本次批次的设置（Add 的 settings 参数），默认设置一位都不能变——否则之后每次运行都会
-        // 悄悄替换来路不明的同名文件。
+        // V3.29.18：统一口径——危险开关（--overwrite 覆盖已有产物、--replace-untracked 覆盖无清单产物）
+        // 一律一次性：只进本次批次的设置，默认设置一位都不能变。以前 --overwrite 会写默认设置，
+        // 跑过一次就粘住，之后每次运行都悄悄覆盖别人的产物；要长期覆盖只能显式到 F10 设。
         var defaultsBeforeReplace = oneShotService.ViewSnapshot().Defaults.Clone();
-        var oneShotSettings = Program.OneShotReplaceUntracked(oneShotService, true);
+        var oneShotSettings = Program.OneShotOverrides(oneShotService, overwrite: true, replaceUntracked: true);
         var defaultsAfterReplace = oneShotService.ViewSnapshot().Defaults;
-        Add("覆盖无清单", "--replace-untracked 只进本次批次设置，不写默认设置",
-            oneShotSettings is { VideoReplaceUntracked: true }
+        Add("一次性覆盖", "危险开关（--overwrite / --replace-untracked）只进本次批次设置，不写默认设置",
+            oneShotSettings is { ConflictPolicy: "overwrite", VideoReplaceUntracked: true }
+            && defaultsAfterReplace.ConflictPolicy == defaultsBeforeReplace.ConflictPolicy
             && defaultsAfterReplace.VideoReplaceUntracked == defaultsBeforeReplace.VideoReplaceUntracked
-            && defaultsBeforeReplace.VideoReplaceUntracked == false
-            && Program.OneShotReplaceUntracked(oneShotService, false) is null,
-            $"本次={oneShotSettings?.VideoReplaceUntracked}；默认 {defaultsBeforeReplace.VideoReplaceUntracked} → {defaultsAfterReplace.VideoReplaceUntracked}");
+            && defaultsBeforeReplace.ConflictPolicy == "skip"
+            && Program.OneShotOverrides(oneShotService, overwrite: false, replaceUntracked: false) is null,
+            $"本次 conflict={oneShotSettings?.ConflictPolicy}/replace={oneShotSettings?.VideoReplaceUntracked}；" +
+            $"默认 conflict={defaultsBeforeReplace.ConflictPolicy}→{defaultsAfterReplace.ConflictPolicy} " +
+            $"replace={defaultsBeforeReplace.VideoReplaceUntracked}→{defaultsAfterReplace.VideoReplaceUntracked}");
     }
 
     // ---------------- 真实引擎端到端 ----------------

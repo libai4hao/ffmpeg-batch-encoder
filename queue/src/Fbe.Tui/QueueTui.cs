@@ -23,9 +23,16 @@ namespace Fbe.Tui;
 /// </summary>
 public static class QueueTui
 {
+    /// <summary>
+    /// V3.29.18：命令行带来的"一次性危险开关"。它们不写默认设置，只作用于这次命令建的批次
+    /// （`--overwrite` 覆盖有清单的产物、`--replace-untracked` 覆盖无清单产物）。
+    /// </summary>
+    public readonly record struct OneShotFlags(bool Overwrite, bool ReplaceUntracked);
+
     public static int Run(string stateDir, string repoRoot, string logDir, int? chunkSize = null,
-        string? mode = null, string? output = null, string? outputMode = null, bool overwrite = false, string? order = null,
-        IReadOnlyList<string>? initialPaths = null, bool yes = false, string? audioFallback = null)
+        string? mode = null, string? output = null, string? outputMode = null, string? order = null,
+        IReadOnlyList<string>? initialPaths = null, bool yes = false, string? audioFallback = null,
+        OneShotFlags oneShot = default)
     {
         var instanceKey = Program.PipeNameFor(stateDir);
         Mutex mutex;
@@ -49,7 +56,16 @@ public static class QueueTui
         var store = new QueueStore(stateDir);
         using var service = CreateService(store, repoRoot, logDir);
         // 模式/输出根/分块大小只影响之后新建的批次（设置在入队时锁定），改默认值不会动正在跑的批次。
-        Program.ApplyOverrides(service, mode, output, chunkSize, outputMode, overwrite, order, audioFallback);
+        Program.ApplyOverrides(service, mode, output, chunkSize, outputMode, order, audioFallback);
+
+        // V3.29.18：覆盖类开关是"这一次"的——先备着，交给这次命令建的第一个批次，建成后作废。
+        // 不写默认设置：交互式 TUI 里要长期覆盖，按 F10 设冲突策略。
+        var pendingOneShot = oneShot.Overwrite || oneShot.ReplaceUntracked;
+        BatchSettings? TakeOneShot()
+        {
+            if (!pendingOneShot) return null;
+            return Program.OneShotOverrides(service, oneShot.Overwrite, oneShot.ReplaceUntracked);
+        }
 
         var messages = new List<string>();
         void PushMessage(string m)
@@ -516,7 +532,8 @@ public static class QueueTui
                         return;
                     }
                     // 确认之后重建一次（allowMixedKinds）：这次才真的建混合批次，然后照常进预检卡。
-                    var confirmed = service.Add(paths, allowMixedKinds: true);
+                    var confirmed = service.Add(paths, settings: TakeOneShot(), allowMixedKinds: true);
+                if (confirmed.BatchCreated) pendingOneShot = false;
                     PushMessage(confirmed.Message);
                     if (confirmed.AcceptedCount > 0) StartIfReady();
                     else Refresh();
@@ -1207,7 +1224,8 @@ public static class QueueTui
                     OpenOutputPicker();
                     return;
                 }
-                var outcome = service.Add(paths);
+                var outcome = service.Add(paths, settings: TakeOneShot());
+                if (outcome.BatchCreated) pendingOneShot = false;
                 if (outcome.NeedsMixedConfirmation)
                 {
                     pendingMixedPaths.Clear();
@@ -2217,6 +2235,7 @@ public static class QueueTui
                     string? output = null;
                     string? outputMode = null;
                     var forceUnstable = false;
+                    var overwrite = false;
                     var replaceUntracked = false;
                     try
                     {
@@ -2248,8 +2267,14 @@ public static class QueueTui
                         {
                             forceUnstable = forceElement.GetBoolean();
                         }
-                        // V3.29.17：--replace-untracked 是一次性授权，服务端按"整份设置 + 这一位"建批，
+                        // V3.29.18：--overwrite 与 V3.29.17 的 --replace-untracked 都是一次性授权，
+                        // 服务端按"整份设置 + 这几面旗"建批，
                         // 不写默认设置（默认设置由本实例独占写入，CLI 不许绕过去改）。
+                        if (doc.RootElement.TryGetProperty("overwrite", out var overwriteElement)
+                            && (overwriteElement.ValueKind == JsonValueKind.True || overwriteElement.ValueKind == JsonValueKind.False))
+                        {
+                            overwrite = overwriteElement.GetBoolean();
+                        }
                         if (doc.RootElement.TryGetProperty("replaceUntracked", out var replaceElement)
                             && (replaceElement.ValueKind == JsonValueKind.True || replaceElement.ValueKind == JsonValueKind.False))
                         {
@@ -2275,7 +2300,7 @@ public static class QueueTui
                     }
 
                     // 传 ct：界面关闭时这次扫描必须能被取消，否则关闭序列要白等一次完整的大目录扫描。
-                    var outcome = service.Add(paths, settings: Program.OneShotReplaceUntracked(service, replaceUntracked),
+                    var outcome = service.Add(paths, settings: Program.OneShotOverrides(service, overwrite, replaceUntracked),
                         forceUnstable: forceUnstable, cancellationToken: ct);
                     await writer.WriteLineAsync(outcome.Message.Replace("\n", " | ")).ConfigureAwait(false);
                 }

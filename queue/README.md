@@ -1,6 +1,6 @@
 ﻿# fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.17（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.18（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 的《推荐方案-TUI-单类型批次》（单类型锁、拖放只入队、不移动源文件）。
 
@@ -48,7 +48,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--chunk-size` | 视频/音频一次派发最多合并 N 个文件（1~500） | 1（每文件一个进程） |
 | `--audio-fallback` | P-001：`off` / `reencode`，复制音频流不可解时是否重编码音频再发布（默认与以前一致） | `off` |
 | `--force-unstable` | 稳定判定没过（仍在写入）的文件也收进队列，记进 `UnstableAccepted` 并单独提示 | 关 |
-| `--overwrite` | 已有同名产物时带 `-Overwrite` 重压（引擎 ReplaceFile，失败有备份回滚）；只覆盖"本工具自己做出来的产物"，源文件不动；不给则交给引擎三态保护 | 跳过 |
+| `--overwrite` | 已有同名产物时带 `-Overwrite` 重压（引擎 ReplaceFile，失败有备份回滚）；只覆盖"本工具自己做出来的产物"，源文件不动；不给则交给引擎三态保护。**一次性**（V3.29.18，不写默认设置，长期覆盖按 F10） | 跳过 |
 | `--replace-untracked` | **一次性**（不写默认设置）：源目录输出下，连"没有本工具清单的同名产物"也替换（引擎 `-ReplaceUntracked`，临时文件 + 原子替换，失败回滚，替换后写回清单）。默认跳过，因为那个文件可能是真正的同名源 | 关 |
 | `--replace-source` / `--replace-original` | 不存在：本工具从不替换源文件，给了会直接报用法错误并解释三个概念（输出到源目录 / 覆盖产物 / 覆盖无清单产物） | — |
 | `--order` | 组间派发顺序：`video-first`（视频 → 音频 → 图片）或 `as-added` | `video-first` |
@@ -61,8 +61,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 入队（计划任务里就是跑错东西）；确实要入队这种同名文件夹时写 `.\anime`。`--out` 与 `--here` 互斥，同时给会被拒。
 
 `--mode` / `--out` / `--here` / `--chunk-size` 都写进**默认设置**，只对之后新建的批次生效；已入队的批次设置在建批时冻结。
-**`-y` 无人值守的覆盖是一次性的（V3.29.16）**：命令跑完（含取消、预检阻断、异常）会把默认设置原样还回去，
-计划任务里跑过一次 `--overwrite` 不会让之后不带它的交互式 TUI 继续覆盖。`--here` 指"输出到源目录、产物另起文件名"，不是"覆盖源文件"；`--replace-untracked` 同样是一次性的（V3.29.17），且交互式 TUI 里不接受这个参数（只配 `-y` 或 `add`）。
+**覆盖类开关一律一次性（V3.29.16 / V3.29.18）**：`--overwrite` 与 `--replace-untracked` 都只作用于这次命令建的批次、都不写默认设置，`-y` 收尾还会把模式/输出位置原样还回去。
+计划任务里跑过一次 `--overwrite` 不会让之后不带它的运行继续覆盖；要长期覆盖，只能在 TUI 里按 F10 设冲突策略（界面上看得见、随时能改回）。`--here` 指"输出到源目录、产物另起文件名"，不是"覆盖源文件"；带这两个开关起交互式 TUI 时，它们只作用于这次命令建的第一个批次（建成即作废），没带路径时会明确提示"本次没有任何东西会被覆盖"。
 `--mode` 单独给出（同一条命令里没带 `--out` / `--here`）时会把输出方式清成"未选"，要求重新确认落点（V3.25.16，和 TUI 的 F6 同一口径）；`fbe-queue add` 沿用上次设置则不受影响。
 **混合模式（V3.26.0）**：`--mode mixed`（别名 `mix` / `混合`）允许一个批次同时装视频、图片、音频；
 没选它时，空队列拖进混合目录不再整次拒绝：先弹一张确认卡（`Enter` 建成 / `Esc` 不建，V3.28.9 的 R3'），确认后建的仍是普通混合批次。选它之后追加任意类型都收，状态行显示「混合（视频 2 / 图片 5 / 音频 1）」，
@@ -90,7 +90,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 （`SKIPPED_EXISTS` 复用 / `SKIPPED_STALE_EXISTING` / `SKIPPED_UNTRACKED_EXISTING`），一个字节都不动；显式 `overwrite` 才传 `-Overwrite`。例外是源文件旁模式下的 `SKIPPED_UNTRACKED_EXISTING`：那个同名文件可能是真正的 `X.hevc.mp4` 源，给了 `-Overwrite` 也跳过（V3.29.16）。两条出路：删掉那一个产物后重跑，或用 `--replace-untracked`（V3.29.17，`BatchSettings.VideoReplaceUntracked`，一次性）让引擎带 `-ReplaceUntracked` 替换它（临时文件 + 原子替换，失败回滚，替换后写回清单）。
 没有"加序号"：续跑靠清单认同一个产物，加序号会让每次重跑都生成新文件。
 `BatchSettings.OrderPolicy` 默认 `video-first`：只改"谁先当队首"，视频最慢所以排前面，组内规则（同类型同卷、不要求连续）不变；
-`as-added` 保持首次出现顺序。两项都在建批时冻结，`--overwrite` / `--order` 只写默认设置。
+`as-added` 保持首次出现顺序。两项都在建批时冻结；`--order` 写默认设置，`--overwrite` 不写（一次性，V3.29.18）。
 
 **TUI 预检卡（V3.28.4）**：`F5` 先预检再问——没有当前批次的有效报告就后台跑一次 `PreflightService`，
 结果摆成一张卡（模式 / 输出 / 各类计数 / GPU·CPU·跳过 / 源体积 / 估时 + 口径 / 警告 / 阻塞），

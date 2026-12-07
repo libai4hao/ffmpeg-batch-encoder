@@ -87,7 +87,7 @@ public static class Program
             {
                 case "add":
                     return AddCommand(stateDir, repoRoot, logDir, parsed.Paths, parsed.ChunkSize,
-                        parsed.Mode, parsed.Output, parsed.OutputMode, parsed.Flags.Contains("--overwrite"), parsed.Order,
+                        parsed.Mode, parsed.Output, parsed.OutputMode, parsed.Overwrite, parsed.Order,
                         forceUnstable: parsed.Flags.Contains("--force-unstable"), audioFallback: parsed.AudioFallback,
                         replaceUntracked: parsed.ReplaceUntracked);
 
@@ -119,16 +119,17 @@ public static class Program
 
                     // `fbe-queue "D:\in"`（FR-11）：第一个词是路径 → 入队 + 弹预检卡，而不是"未知命令"。
                     // 已经有实例在跑时交给它（单写入者约定），否则自己开 TUI 并把路径带进去。
-                    // V3.29.17：--replace-untracked 不写默认设置（见 OneShotReplaceUntracked），
-                    // 交互式 TUI 没有"这一次"的入口，所以明确拒绝而不是静默忽略这条授权。
-                    if (parsed.ReplaceUntracked && !parsed.Yes)
+                    // V3.29.18：--overwrite / --replace-untracked 都是"这一次"的（不写默认设置），
+                    // 所以带着路径起 TUI 时把它们做成一次性设置交给首次入队，而不是拒绝或静默忽略。
+                    if ((parsed.Overwrite || parsed.ReplaceUntracked) && parsed.InitialPaths.Count == 0)
                     {
-                        Console.Error.WriteLine("--replace-untracked 只作用于一次执行：请配 -y（无人值守）或 add 使用；交互式 TUI 里没有这个开关。");
-                        return 2;
+                        Console.Error.WriteLine("--overwrite / --replace-untracked 只作用于这一次入队建的批次：还没给路径，本次没有任何东西会被覆盖。");
+                        Console.Error.WriteLine("要长期覆盖，请在 TUI 里按 F10 设置冲突策略；这里只是提示，TUI 仍会照常启动。");
                     }
                     if (parsed.InitialPaths.Count > 0
                         && TrySendToRunningInstance(stateDir, parsed.InitialPaths.ToList(), parsed.Mode, parsed.Output,
-                            parsed.OutputMode, parsed.Flags.Contains("--force-unstable"), out var queued, parsed.ReplaceUntracked))
+                            parsed.OutputMode, parsed.Flags.Contains("--force-unstable"), out var queued,
+                            parsed.Overwrite, parsed.ReplaceUntracked))
                     {
                         Console.WriteLine(queued);
                         Console.WriteLine(parsed.Yes
@@ -137,7 +138,8 @@ public static class Program
                         return 0;
                     }
                     return QueueTui.Run(stateDir, repoRoot, logDir, parsed.ChunkSize, parsed.Mode, parsed.Output, parsed.OutputMode,
-                        parsed.Flags.Contains("--overwrite"), parsed.Order, parsed.InitialPaths, parsed.Yes, parsed.AudioFallback);
+                        parsed.Order, parsed.InitialPaths, parsed.Yes, parsed.AudioFallback,
+                        new QueueTui.OneShotFlags(parsed.Overwrite, parsed.ReplaceUntracked));
                 }
 
                 default:
@@ -221,6 +223,10 @@ public static class Program
                 case "--same-dir":
                 case "--source":
                     parsed.OutputMode = "source";
+                    break;
+                case "--overwrite":
+                    // V3.29.18：一次性开关（见 OneShotOverrides）。以前它写默认设置，跑过一次就粘住。
+                    parsed.Overwrite = true;
                     break;
                 case "--replace-untracked":
                     // V3.29.17：替换"没有本工具清单的同名产物"。与 --overwrite 是两件事：
@@ -376,6 +382,12 @@ public static class Program
         /// 一次性开关：不写默认设置，只影响这次 add / -y 建的批次。
         /// </summary>
         public bool ReplaceUntracked { get; set; }
+
+        /// <summary>
+        /// V3.29.18：--overwrite。同样是一次性开关：只进这次入队建的批次，不写默认设置
+        /// （长期覆盖请在 TUI 里按 F10 设置冲突策略）。
+        /// </summary>
+        public bool Overwrite { get; set; }
         public List<string> Positional { get; } = new();
         public List<string> Paths { get; } = new();
         public List<string> Flags { get; } = new();
@@ -687,10 +699,11 @@ public static class Program
               --repo <目录>        引擎脚本所在仓库根目录（默认自动向上查找）
               --mode <模式名>      显式指定模式（与第一个位置参数等价）
               --overwrite          已有同名产物时重压并覆盖（默认跳过，交给引擎的三态保护）；
-                                   只覆盖"本工具自己做出来的产物"，源文件永远不动
+                                   只覆盖"本工具自己做出来的产物"，源文件永远不动。
+                                   一次性：只作用于这次建的批次，不写默认设置（长期覆盖按 F10）
               --replace-untracked  输出到源目录时，连"没有本工具清单的同名产物"也替换（默认跳过：
-                                   那个文件可能是真正的同名源）。一次性开关，不写默认设置，
-                                   只影响这次 add / -y 建的批次；替换走临时文件 + 原子替换，失败回滚
+                                   那个文件可能是真正的同名源）。同样一次性，不写默认设置；
+                                   替换走临时文件 + 原子替换，失败回滚
               --replace-source     不存在：本工具从不替换源文件（给了会直接报用法错误并解释三个概念）
               --order <策略>       组间派发顺序：video-first（默认，视频→音频→图片）/ as-added
               --chunk-size <N>     视频/音频一次派发最多合并 N 个文件（默认 1 = 每文件一个进程）；
@@ -698,7 +711,8 @@ public static class Program
               --force-unstable     稳定判定没过（仍在写入）的文件也收进队列；会在消息里单独点名
               -y / --yes           无人值守执行：有路径时不开 TUI，入队 → 预检 → 开跑 → 等全部段终态；
                                    退出码 0 全成功/跳过，1 有失败，2 用法/配置/阻断（未开跑），130 被 Ctrl+C 取消
-              除 --replace-untracked（一次性，只作用于这次建的批次）外，以上覆盖项都只写"默认设置"，对已在跑的批次没有影响。
+              除 --overwrite / --replace-untracked（一次性，只作用于这次建的批次）外，以上覆盖项都只写"默认设置"，
+              对已在跑的批次没有影响。要长期覆盖，用 TUI 的 F10 设冲突策略。
 
             TUI 按键（功能键为主，中文输入法会吞掉单字母）：
               Enter/F2 添加  F5 开始  F7 暂停/继续  F8 取消当前  F9 取消整批  F3 重试  F4 清理
@@ -752,34 +766,33 @@ public static class Program
     }
 
     /// <summary>
-    /// 把命令行覆盖项写进默认设置（模式 / 输出方式 / 输出根 / 分块大小）。只在建批时被克隆走，
-    /// 所以对已在跑的批次没有影响——这一点在 usage 和文档里都写明。
+    /// 把命令行覆盖项写进默认设置（模式 / 输出方式 / 输出根 / 分块大小 / 顺序 / 音频兜底）。
+    /// 只在建批时被克隆走，所以对已在跑的批次没有影响——这一点在 usage 和文档里都写明。
     /// --out 与 --here 互斥（Parse 已拦），这里按"给了根就是 external、给了 source 就是源旁"落。
     /// 交互式入口（TUI / add）走这里：命令行定下的设置要留给这个会话后续建批用。
+    /// **不含** `--overwrite` / `--replace-untracked`：V3.29.18 起危险开关一律一次性（见 OneShotOverrides）。
     /// </summary>
     public static void ApplyOverrides(QueueService service, string? mode, string? output, int? chunkSize,
-        string? outputMode = null, bool overwrite = false, string? order = null, string? audioFallback = null)
+        string? outputMode = null, string? order = null, string? audioFallback = null)
     {
-        if (mode is null && output is null && chunkSize is null && string.IsNullOrWhiteSpace(outputMode) && !overwrite && order is null && string.IsNullOrWhiteSpace(audioFallback)) return;
-        service.UpdateDefaults(d => ApplyOverridesTo(d, mode, output, chunkSize, outputMode, overwrite, order, audioFallback));
+        if (mode is null && output is null && chunkSize is null && string.IsNullOrWhiteSpace(outputMode) && order is null && string.IsNullOrWhiteSpace(audioFallback)) return;
+        service.UpdateDefaults(d => ApplyOverridesTo(d, mode, output, chunkSize, outputMode, order, audioFallback));
     }
 
     /// <summary>
     /// 覆盖项落到某一份设置上。交互入口把它包进 <see cref="QueueService.UpdateDefaults"/>，
     /// 无人值守则在收尾时用快照把默认设置原样还回去（V3.29.16）。
+    /// 危险开关（覆盖类）不在这里：它们只经 <see cref="OneShotOverrides"/> 进本次批次。
     /// </summary>
     public static void ApplyOverridesTo(BatchSettings d, string? mode, string? output, int? chunkSize,
-        string? outputMode = null, bool overwrite = false, string? order = null, string? audioFallback = null)
+        string? outputMode = null, string? order = null, string? audioFallback = null)
     {
         var modeChangesTarget = mode is not null && Modes.Find(mode) is not null
                                 && string.IsNullOrWhiteSpace(output)
                                 && !string.Equals(outputMode, "source", StringComparison.OrdinalIgnoreCase);
         if (chunkSize is > 0) d.ChunkSize = chunkSize.Value;
-        // P-001：只写默认设置（建批时冻结），与 --overwrite / --order 同一口径。
+        // P-001：只写默认设置（建批时冻结），与 --order 同一口径。
         if (!string.IsNullOrWhiteSpace(audioFallback)) d.AudioFallback = audioFallback.ToLowerInvariant();
-        // --overwrite 只写"默认设置"，对已入队批次无效：冲突策略在建批时冻结，
-        // 与模式/输出方式同一口径。
-        if (overwrite) d.ConflictPolicy = "overwrite";
         if (!string.IsNullOrWhiteSpace(order)) d.OrderPolicy = order;
         // 命令行换模式与 TUI 的 F6 同一口径：走 ApplyForModeSwitch，也就是"套预设 + 回填该类型记过的输出位置"
         // （V3.28.6 起同类型沿用记忆；没记过才回到未选）。以前这里的注释还写着"换模式一律清空输出根"，
@@ -799,15 +812,17 @@ public static class Program
     }
 
     /// <summary>
-    /// V3.29.17：--replace-untracked 是一次性的，不写默认设置。默认设置里一旦粘住这一位，
-    /// 之后每一次"没有清单的同名产物"都会被换掉，而那种文件本来可能是用户真正的源。
-    /// 返回整份默认设置的克隆（只改这一位）给 <see cref="QueueService.Add"/> 用；null = 不改变。
+    /// V3.29.17/18：危险开关（`--overwrite` 覆盖已有产物、`--replace-untracked` 覆盖无清单产物）
+    /// 都只作用于**这一次建的批次**，绝不写默认设置。默认设置里一旦粘住，之后每次运行都会
+    /// 悄悄覆盖别人/自己的产物，而没有任何地方会把它清零；要长期这么跑，用 TUI 的 F10 显式设置。
+    /// 返回整份默认设置的克隆（只改这几面旗），交给 <see cref="QueueService.Add"/>；null = 不改变。
     /// </summary>
-    public static BatchSettings? OneShotReplaceUntracked(QueueService service, bool replaceUntracked)
+    public static BatchSettings? OneShotOverrides(QueueService service, bool overwrite, bool replaceUntracked)
     {
-        if (!replaceUntracked) return null;
+        if (!overwrite && !replaceUntracked) return null;
         var settings = service.ViewSnapshot().Defaults.Clone();
-        settings.VideoReplaceUntracked = true;
+        if (overwrite) settings.ConflictPolicy = "overwrite";
+        if (replaceUntracked) settings.VideoReplaceUntracked = true;
         return settings;
     }
 
@@ -881,9 +896,10 @@ public static class Program
         Console.CancelKeyPress += onCancel;
 
         QueueService? service = null;
-        // V3.29.16：-y 的覆盖是"这一次"的。以前它直接写默认设置，计划任务里跑过一次 --overwrite，
-        // 之后不带该参数的运行和交互式 TUI 都会继续覆盖已验收的产物——没有任何地方会把它清零。
-        // 这里先留一份快照，收尾（含取消、异常、预检阻断）时原样还回去。
+        // V3.29.16：无人值守的模式/输出方式/输出根不留在持久默认值里——计划任务跑过一次 `--out`，
+        // 之后不带该参数的交互式 TUI 也会继续往那个根写。这里先留一份快照，收尾（含取消、异常、
+        // 预检阻断）时原样还回去。
+        // V3.29.18：覆盖类开关（--overwrite / --replace-untracked）根本不走默认设置，见 OneShotOverrides。
         BatchSettings? defaultsBeforeOverrides = null;
         try
         {
@@ -892,7 +908,7 @@ public static class Program
             service.StartWorker();
             defaultsBeforeOverrides = service.ViewSnapshot().Defaults.Clone();
             ApplyOverrides(service, parsed.Mode, parsed.Output, parsed.ChunkSize, parsed.OutputMode,
-                parsed.Flags.Contains("--overwrite"), parsed.Order, parsed.AudioFallback);
+                parsed.Order, parsed.AudioFallback);
 
             var defaults = service.ViewSnapshot().Defaults;
             if (OutputSettings.NeedsDecision(defaults))
@@ -911,8 +927,8 @@ public static class Program
             Console.WriteLine($"模式 {modeText} · 输出 {OutputModeText(defaults)}");
 
             // -y 已经表示"按默认答案走"，所以混合输入不再拦：等价于在 TUI 的确认卡上按 Enter。
-            // V3.29.17：--replace-untracked 走"一次性设置"，与上面那份快照互不干扰（它压根不写默认设置）。
-            var outcome = service.Add(inputs, settings: OneShotReplaceUntracked(service, parsed.ReplaceUntracked),
+            // V3.29.18：覆盖类开关走"一次性设置"，与上面那份快照互不干扰（它们压根不写默认设置）。
+            var outcome = service.Add(inputs, settings: OneShotOverrides(service, parsed.Overwrite, parsed.ReplaceUntracked),
                 forceUnstable: parsed.Flags.Contains("--force-unstable"), allowMixedKinds: true);
             if (outcome.AcceptedCount == 0)
             {
@@ -1061,7 +1077,7 @@ public static class Program
         }
 
         // 已有实例 → 走命名管道，保证单写入者；模式/输出方式/输出根一起带过去，由持有队列的实例写入默认设置
-        if (TrySendToRunningInstance(stateDir, inputs, mode, output, outputMode, forceUnstable, out var response, replaceUntracked))
+        if (TrySendToRunningInstance(stateDir, inputs, mode, output, outputMode, forceUnstable, out var response, overwrite, replaceUntracked))
         {
             Console.WriteLine(response);
             return 0;
@@ -1098,7 +1114,7 @@ public static class Program
         {
             var store = new QueueStore(stateDir);
             using var service = new QueueService(store, repoRoot, logDir);
-            ApplyOverrides(service, mode, output, chunkSize, outputMode, overwrite, order, audioFallback);
+            ApplyOverrides(service, mode, output, chunkSize, outputMode, order, audioFallback);
             // 换过模式（或从没设过）时输出方式是"未选"：命令行也要一次说清楚，别等派发才报错。
             // CLI 也是"读队列的一方"：统一走 ViewSnapshot，不直接拿内部可变的 Defaults 引用。
             var defaults = service.ViewSnapshot().Defaults;
@@ -1107,13 +1123,17 @@ public static class Program
                 Console.Error.WriteLine("还没选输出方式：加 --out <目录>（镜像到指定目录）或 --here（输出到源目录、产物另起名）后重试。");
                 return 2;
             }
-            var outcome = service.Add(inputs, settings: OneShotReplaceUntracked(service, replaceUntracked), forceUnstable: forceUnstable);
+            var outcome = service.Add(inputs, settings: OneShotOverrides(service, overwrite, replaceUntracked), forceUnstable: forceUnstable);
             Console.WriteLine(outcome.Message);
             Console.WriteLine($"模式：{Modes.Describe(defaults.Mode)}");
             Console.WriteLine($"输出方式：{OutputModeText(defaults)}");
-            if (replaceUntracked)
+            if (overwrite || replaceUntracked)
             {
-                Console.WriteLine("覆盖无清单产物：仅本批开启（源文件旁模式下，没有清单的同名产物会被替换；源文件不动）");
+                Console.WriteLine("覆盖：仅本批开启（" +
+                    (overwrite ? "有清单的产物会被重压覆盖" : "") +
+                    (overwrite && replaceUntracked ? "；" : "") +
+                    (replaceUntracked ? "没有清单的同名产物也会被替换" : "") +
+                    "；源文件不动、默认设置不变；要长期覆盖请用 TUI 的 F10）");
             }
             Console.WriteLine($"队列状态目录：{store.StateDir}");
             return outcome.AcceptedCount > 0 || outcome.Import.Rejected.Count == 0 ? 0 : 1;
@@ -1126,7 +1146,7 @@ public static class Program
     }
 
     private static bool TrySendToRunningInstance(string stateDir, List<string> inputs, string? mode, string? output,
-        string? outputMode, bool forceUnstable, out string response, bool replaceUntracked = false)
+        string? outputMode, bool forceUnstable, out string response, bool overwrite = false, bool replaceUntracked = false)
     {
         response = "";
         var pipeName = PipeNameFor(stateDir);
@@ -1134,7 +1154,7 @@ public static class Program
         {
             using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut);
             client.Connect(1500);
-            var request = JsonSerializer.Serialize(new { paths = inputs, mode, output, outputMode, forceUnstable, replaceUntracked });
+            var request = JsonSerializer.Serialize(new { paths = inputs, mode, output, outputMode, forceUnstable, overwrite, replaceUntracked });
             var writer = new StreamWriter(client, new UTF8Encoding(false)) { AutoFlush = true };
             writer.WriteLine(request);
             var reader = new StreamReader(client, Encoding.UTF8);
