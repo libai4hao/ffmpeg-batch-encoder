@@ -1,6 +1,6 @@
 # 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.29.27（2026-12-08）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
+行号基准：**V3.29.28（2026-12-08）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
@@ -318,7 +318,7 @@ V3.10 的两类改动可以作为另外两个模板：
 |---|---|---|
 | 参数与环境 | 已交付 | `param`、`#Requires -Version 7.0`、StrictMode、`Resolve-VipsTools` 解析 vips/vipsheader（必须同目录、版本一致）；依赖缺失立即失败，不自动下载 |
 | 配置 | 已交付 | 读同目录 `image-profiles.json`；profile 或格式键缺失直接失败，不静默忽略。**这是图片侧唯一运行时真值**（与视频 `profiles.json` 的"文档副本"性质相反） |
-| 路径与输入 | 已交付 | 多输入根规范化、枚举、相对路径、`-InputName` 标签（数量必须与 `-InputPath` 一致）；重叠输入根（如 `D:\a` 与 `D:\a\sub`）按完整路径去重，同一物理文件只处理一次，丢弃数写 `batch-input-duplicates-merged`（V3.29.27）；递归用 `Get-ChildItem -File` 不穿符号链接目录；扫描时排除 `_logs`、`*.partial.*`、`*.image-batch.json`、`*.optimized.*`；`-OutputMode external`（默认，行为不变）输出根与输入根互相嵌套时启动即拒绝，`source` 产物落各源文件父目录命名 `<base>.optimized.<target-ext>`、与 `-OutputPath` 互斥、跳过输出根位置检查与输出根互斥量 |
+| 路径与输入 | 已交付 | 多输入根规范化、枚举、相对路径、`-InputName` 标签（数量必须与 `-InputPath` 一致）；重叠输入根（如 `D:\a` 与 `D:\a\sub`）按完整路径去重，同一物理文件只处理一次，丢弃数写 `batch-input-duplicates-merged`（V3.29.27）；递归用 `Get-ChildItem -File` 不穿符号链接目录；扫描时排除 `_logs`、`*.partial.*`、`*.image-batch.json`、`*.optimized.*`；`-OutputMode external`（默认，行为不变）输出根与输入根互相嵌套时启动即拒绝，`source` 产物落各源文件父目录命名 `<base>.optimized.<target-ext>`、与 `-OutputPath` 互斥；V3.29.28 起 source 模式按**输入根**逐个抢命名互斥量（`Initialize-SourceRootMutexes`，重叠根在父根上撞车），抢不到整批 `SKIPPED_LOCKED`，不再「跳过一切锁」 |
 | 目标预检 | 已交付 | `Get-ImageOutputTarget` 一次算齐最终/临时路径；`Assert-NoOutputCollision` 编码前全批次查重（`OrdinalIgnoreCase`，`-Overwrite` 不豁免）；V3.29.27 起再加一道输出卷磁盘预检：需求 = max(512 MB, 源总量 × 60%)，不够整批 `batch-disk-space-insufficient` + exit 2，读不到可用空间降级为 `image-disk-space-unknown` 并继续 |
 | 进程执行 | 已交付 | `ProcessStartInfo.ArgumentList`、`-FileTimeoutSeconds`、超时 `Kill($true)`（V3.29.8 起捕获与强杀委托 `lib\Fbe.Common.ps1` 的 `Invoke-CapturedNative`：stderr 边跑边落盘、排空有上限）；禁止 `Invoke-Expression` / `cmd /c` 拼串 |
 | 探测 | 已交付 | 门禁顺序：魔数 → "明确不支持"清单（HEIC/ISOBMFF/JXL/PDF/PSD/SVG/TGA 与 RAW 扩展名，不送引擎；TIFF/BMP/AVIF 已改为支持输入）→ `vipsheader -a` 拿全字段（宽高/页数/orientation/band/interpretation/位深/ICC）→ `n-pages`/`acTL` →（`-RequireCompleteFile` 时）尾部结束标记 → 支持矩阵。容器格式由 `Get-MagicFormat` 判（含 PSD、SVG 文本嗅探、TGA 尾部签名），扩展名只做初筛 |
@@ -326,8 +326,8 @@ V3.10 的两类改动可以作为另外两个模板：
 | 编码 | 已交付 | 单进程多段：autorot →（flatten）→（thumbnail 缩放）→ 保存到 `.partial`；中间文件同目录、失败必清 |
 | 校验 | 已交付 | 结构层：回读容器魔数、位深（同格式时）、尺寸、页数、alpha；完整层：`vips --vips-fatal avg` 整幅解码（发布前，`-NoDecodeVerify` 可跳）；续跑复用另有结构复核与可选的 `-VerifyExistingDecode` |
 | 续跑 | 已交付 | `Get-ResumeDecision` 五态：untracked / stale / invalid / exists / 继续处理；判定依据 = 清单 schemaVersion → 策略签名 → 源长度 + mtime ticks（清单写 `source.lastWriteUtcTicks`；旧清单回退解析 ISO 串）+ SHA-256（`-ResumeFingerprint hash` 默认、`metadata` 为弱口径）→ 产物结构 |
-| 发布与记账 | 已交付 | 完整解码通过后 `Move` 发布 → 写清单（`.tmp` → `Move`）→ 文本日志 + JSONL 事件 + CSV 行 + summary |
-| 并发 | 已交付（默认串行） | 两层含义分开看：① **互斥**——输出根级命名互斥量防"两个实例互相踩"，抢不到整批 `SKIPPED_LOCKED`，`ReleaseMutex` 在批次主体的 `finally` 里执行（空输入、`-WhatIf`、预检抛错都会释放），并接管 `AbandonedMutexException`；② **并发**——`-MaxWorkers N` 起 worker 子进程处理切片，默认 1 即原串行语义。父进程持锁、只做扫描/分片/合并/出报表；子进程不扫目录、不探测、不抢互斥量、每进程单线程 vips、优先级 `BelowNormal`；有效并发受 `min(8, 逻辑核-1)`、空闲内存 45%、候选张数三层约束，削减写 `workers-*` 事件 |
+| 发布与记账 | 已交付 | 完整解码通过后发布 → 写清单（`.tmp` → `Move`）→ 文本日志 + JSONL 事件 + CSV 行 + summary；V3.29.28 起发布走 `lib\Fbe.Common.ps1` 的 `Publish-FileAtomically`：默认只创建不覆盖（目标已存在即失败），`-Overwrite` 明确放行时才原子 Replace；最后一刻出现的同名文件写 `file-publish-race-existing` 并按既有产物判定 |
+| 并发 | 已交付（默认串行） | 两层含义分开看：① **互斥**——输出根级命名互斥量防"两个实例互相踩"，抢不到整批 `SKIPPED_LOCKED`，`ReleaseMutex` 在批次主体的 `finally` 里执行（空输入、`-WhatIf`、预检抛错都会释放），并接管 `AbandonedMutexException`；② **并发**——`-MaxWorkers N` 起 worker 子进程处理切片，默认 1 即原串行语义。父进程持锁、只做扫描/分片/合并/出报表；子进程不扫目录、不探测、不抢互斥量、每进程单线程 vips、优先级 `BelowNormal`；source 模式没有集中输出根，改为按输入根逐个抢锁（V3.29.28）：Global 建不出来才降级 Local，建得出来却抢不到就是有人在跑；有效并发受 `min(8, 逻辑核-1)`、空闲内存 45%、候选张数三层约束，削减写 `workers-*` 事件 |
 
 ### 10.2 关键函数边界（实际函数名）
 
@@ -348,7 +348,7 @@ V3.10 的两类改动可以作为另外两个模板：
 - Phase 2 新增件：`Get-FileSha256`、`Get-PolicyDescriptor` / `Get-PolicySignature`（对"会改变产物字节"的决策做规范串哈希）、`Get-ManifestPath` / `Read-ImageManifest` / `Write-ImageManifest`、`Test-OutputStructure`、`Test-ImageSourceUnchanged`、`Invoke-FullDecodeVerify`、`ConvertTo-CsvField` / `Add-CsvRow`、`Get-ResumeDecision`。
 - `New-Row` / `Remove-TempArtifacts` / `Invoke-OneImage`：行记录、临时文件清理、单文件流水线。
 - 并发新增件：`Get-EffectiveWorkerCount`（三层限流，返回真正生效的 worker 数，削减时写 `workers-cpu-capped`/`workers-memory-capped`）、`Invoke-ImageWorkerBatch`（写 `jobs-image-*.json` → 起 N 个 `pwsh -File` 子进程 → 收集 `worker-image-*-w<i>.json` → 按原顺序合并行，缺行补 `FAILED`）。内部参数 `-WorkerJobsFile`/`-WorkerIndex`/`-WorkerCount`/`-WorkerResultFile`/`-RunIdOverride`/`-WorkerParentPid` 只由父进程传，不供手工调用；`$script:WorkerMode` 与全局开关 `if (-not $script:WorkerMode)` 决定是否抢互斥量、是否写 CSV/summary。
-- `Write-Log`：文本日志 + JSONL 事件双写，事件名与视频侧同风格（`batch-start`/`file-success`/`file-skipped`/`file-skipped-exists`/`file-skipped-existing-state`/`file-skipped-locked`/`file-failed`/`file-skipped-not-smaller`/`file-output-larger-than-source`/`file-failed-alpha-background`/`batch-finish`；V3.29.27 追加 `batch-input-duplicates-merged`/`image-disk-space-ok`/`image-disk-space-unknown`/`batch-disk-space-insufficient`）。
+- `Write-Log`：文本日志 + JSONL 事件双写，事件名与视频侧同风格（`batch-start`/`file-success`/`file-skipped`/`file-skipped-exists`/`file-skipped-existing-state`/`file-skipped-locked`/`file-failed`/`file-skipped-not-smaller`/`file-output-larger-than-source`/`file-failed-alpha-background`/`batch-finish`；V3.29.27 追加 `batch-input-duplicates-merged`/`image-disk-space-ok`/`image-disk-space-unknown`/`batch-disk-space-insufficient`；V3.29.28 追加 `file-publish-race-existing`/`mutex-unavailable`）。
 
 清单字段（`<产物>.image-batch.json`，`schemaVersion=1`）：`imagePolicyVersion`、`policySignature`、`profile`、`policy{...}`、`source{fullPath,length,lastWriteTimeUtc,lastWriteUtcTicks,sha256}`、顶层 `fingerprintMode`、`output{fileName,length,width,height,format,bandFormat,hasAlpha,pages}`、`verification{structureVerified,fullDecodeVerified,fullDecodeVerifiedAt,decodeVerifySkipped}`、`tool{vipsVersion,vipsPath}`、`runId`、`createdAt`。**改动这里要同时改 `Get-ResumeDecision` 与 `Read-ImageManifest`，否则旧清单会被当成 untracked。**
 
@@ -390,7 +390,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | `Test-Image-Metadata.ps1` | 灰度保持 1 band `b-w`、CMYK 保持 4 band（不自动转 sRGB）、alpha 保留且报表 `HasAlpha=True`、EXIF Orientation=6 被 autorot 摆正（宽高互换）并归一为 1、重编码后 IFD0 的 Make/Model/DateTime 原样保留 | 已交付（11 项，2026-12-01 全绿；ICC/XMP/16-bit 待真实素材） |
 | `Test-Image-Format-Safety.ps1` | GIF/APNG/动画 WebP 整体跳过、零字节判 FAILED 且无产物、截断文件结论与产物一致、尾部垃圾仍 `FULL_DECODE`、伪装扩展名判 `SKIPPED_FORMAT_MISMATCH`、`-RequireCompleteFile` 打开后截断源 `FAILED` 且无产物 | 已交付（25 项，2026-12-08 全绿；V3.29.27 追加 APNG 无法确认与磁盘预检） |
 | `Test-Image-Filename.ps1` | 中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录均 `SUCCESS` 且基名不变形、大写扩展名落小写、全角句点伪扩展名不算候选（exit 2）、怪文件名幂等续跑 | 已交付（10 项，2026-12-01 全绿） |
-| `Test-Image-Source-Output.ps1` | `-OutputMode` 参数定义（ValidateSet + 默认 external）、external 回归（镜像结构 + `<base>.<ext>` 不变）、source 产物落源文件父目录 `<base>.optimized.<ext>`、sidecar `outputMode=source`、重跑 `.optimized.*` 排除且 `SKIPPED_EXISTS` 字节不变、source+`-OutputPath` 同传拒绝、`photo.jpg`/`photo.jpeg` 同映射冲突编码前终止、显式 `.optimized.` 输入拒绝；V3.29.20 追加集中清单（`-ManifestDirectory` 1 份/旁路 0 份）与无主产物规则（`-Overwrite` 跳过、`-ReplaceUntracked` 替换） | 已交付（24 项，2026-12-08 全绿；V3.29.27 追加重叠输入去重） |
+| `Test-Image-Source-Output.ps1` | `-OutputMode` 参数定义（ValidateSet + 默认 external）、external 回归（镜像结构 + `<base>.<ext>` 不变）、source 产物落源文件父目录 `<base>.optimized.<ext>`、sidecar `outputMode=source`、重跑 `.optimized.*` 排除且 `SKIPPED_EXISTS` 字节不变、source+`-OutputPath` 同传拒绝、`photo.jpg`/`photo.jpeg` 同映射冲突编码前终止、显式 `.optimized.` 输入拒绝；V3.29.20 追加集中清单（`-ManifestDirectory` 1 份/旁路 0 份）与无主产物规则（`-Overwrite` 跳过、`-ReplaceUntracked` 替换） | 已交付（27 项，2026-12-08 全绿；V3.29.27 追加重叠输入去重，V3.29.28 追加 source 模式输入根锁 3 项） |
 | `Test-Image-Timeout.ps1` | 用 csc 现编 vips/vipsheader 桩（非 `--version` 调用睡 10 分钟）：每文件超时、批次不中断、无产物、无 `.partial`、无孤儿进程、总耗时按 `-FileTimeoutSeconds` | 已交付（8 项，2026-12-01 全绿） |
 | `Test-Image-Tiff.ps1` | 单页 TIFF（8 位 RGB / 灰度 / alpha / CMYK / 16 位）默认落 PNG 且位深·通道·interpretation 符合预期、不回写 `.tif`、多页 `SKIPPED_ANIMATED_OR_MULTIPAGE` 且不出首页、显式 `-TargetFormat JPEG` 受 alpha 底色规则约束、`.TIFF` 大小写与 TIFF 扩展名伪装 JPEG | 已交付（21 项，2026-12-01 全绿） |
 | `Test-Image-Bmp.ps1` | 手写 1/8/24/32 位 BITMAPINFOHEADER：默认落 PNG 且统一 8 位 srgb、正负 `biHeight` 两种行序产出 SHA-256 相同、32 位 alpha 保留（4 band + `HasAlpha` + alpha 均值 159.5）、1 位调色板展开为 RGB、显式 `-TargetFormat JPEG` 受 alpha 底色规则约束、`.BMP` 大小写与 BMP 扩展名伪装 JPEG | 已交付（17 项，2026-12-01 全绿） |

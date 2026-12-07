@@ -532,6 +532,8 @@ $script:Mutex = $null
 $script:MutexAcquired = $false
 $script:MutexAbandoned = $false
 $script:MutexName = ""
+# source 模式没有"一个输出根"可锁：改为按输入根各拿一把锁（V3.29.28），存在这里统一释放。
+$script:ExtraMutexes = [System.Collections.Generic.List[object]]::new()
 if (-not $script:WorkerMode -and $OutputMode -ne "source") {
     $mutexSuffix = (Get-StringSha256 $script:OutputRoot).Substring(0, 32)
     foreach ($scope in @("Global", "Local")) {
@@ -556,9 +558,9 @@ if (-not $script:WorkerMode -and $OutputMode -ne "source") {
     }
 } else {
     # 父进程整批期间持锁，子进程不再抢；抢了必然失败，会把整批误判成 SKIPPED_LOCKED。
-    # source 模式没有集中输出根可锁（视频引擎 source 模式同样不做输出根级锁），也视为已获得；
-    # 同一源树的并发写由编码前碰撞预检 + partial 原子发布兜底。
-    $script:MutexAcquired = $true
+    # source 模式这里先按"未持有"处理，等输入根确定之后再按根逐个加锁（Initialize-SourceRootMutexes）；
+    # 只有一个集中输出根的场景（external）在启动期就锁好了。
+    $script:MutexAcquired = $script:WorkerMode -or ($OutputMode -ne "source")
 }
 
 # 策略签名：与"会不会改变产物字节"的决策绑定，用于续跑判定。
@@ -723,7 +725,68 @@ function Release-OutputMutex {
         try { $script:Mutex.Dispose() } catch {}
         $script:Mutex = $null
     }
+    # source 模式的按输入根锁：只释放确实拿到的那些（没拿到时 WaitOne 失败、不持有）。
+    foreach ($entry in $script:ExtraMutexes) {
+        try { [void]$entry.Mutex.ReleaseMutex() } catch {}
+        try { $entry.Mutex.Dispose() } catch {}
+    }
+    $script:ExtraMutexes.Clear()
     $script:MutexAcquired = $false
+}
+
+function Get-SourceRootMutexSuffix([string]$Path) {
+    # 路径先规范化（大小写 + 尾分隔符），否则 D:\a 与 D:\a\ 会得到两把不同的锁，
+    # 两个实例就能同时进同一个源树。哈希沿用输出根互斥量的同一套（Get-StringSha256，SHA-256 取前 32 位）。
+    $normalized = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    return (Get-StringSha256 $normalized.ToLowerInvariant()).Substring(0, 32)
+}
+
+function Initialize-SourceRootMutexes {
+    # V3.29.28：source 模式以前完全不抢锁，两个实例跑同一源树会互相覆盖产物与清单。
+    # 现在按"每个输入根一把锁"：重叠根（D:\a 与 D:\a\sub）必然在 D:\a 这把锁上撞车，
+    # 正是要拦的情况。降级规则与输出根互斥量一致，但要注意方向：
+    #   - 创建 Global 对象本身失败（无权限/命名空间不可用）→ 退到 Local；
+    #   - Global 创建成功但 WaitOne 拿不到 → 确实有别的实例，直接判占用，**不许**退到 Local 蒙混。
+    # 返回 $true 表示全部拿到；拿不到时把撞车的源根写进 $script:MutexName 便于日志。
+    foreach ($spec in $script:InputSpecs) {
+        $suffix = Get-SourceRootMutexSuffix $spec.Path
+        $owned = $null
+        $blocked = $false
+        foreach ($scope in @("Global", "Local")) {
+            $candidate = "{0}\ffmpeg-batch-encoder-image-src-{1}" -f $scope, $suffix
+            $mutex = $null
+            try {
+                $mutex = New-Object Threading.Mutex($false, $candidate)
+            } catch {
+                # 只有"创建/打开不了"才降级；有了对象就拿到的结论说话。
+                continue
+            }
+            $got = $false
+            try {
+                if ($mutex.WaitOne(0)) { $got = $true }
+            } catch [System.Threading.AbandonedMutexException] {
+                # 上一个实例被强杀：所有权已经交给我们（与输出根互斥量同一处理）。
+                $got = $true
+                Write-Log "源根互斥量处于 abandoned 状态，已接管继续：$($spec.Path)" "WARN" "mutex-abandoned-adopted" @{ mutex = $candidate; sourceRoot = $spec.Path }
+            }
+            if ($got) {
+                $owned = [pscustomobject]@{ Mutex = $mutex; Name = $candidate }
+                break
+            }
+            try { $mutex.Dispose() } catch {}
+            $blocked = $true
+            break
+        }
+        if ($null -eq $owned) {
+            $script:MutexName = "source-root:$($spec.Path)"
+            if (-not $blocked) {
+                Write-Log "拿不到源根互斥量对象（Global 与 Local 都建不出来），按占用处理：$($spec.Path)" "WARN" "mutex-unavailable" @{ sourceRoot = $spec.Path }
+            }
+            return $false
+        }
+        $script:ExtraMutexes.Add($owned)
+    }
+    return $true
 }
 
 # ---------------------------------------------------------------------------
@@ -1396,6 +1459,12 @@ foreach ($entry in $planned) {
 }
 if ($planned.Count -gt 0) { Assert-NoOutputCollision -Items @($planned | ForEach-Object { $_.Item }) }
 
+# source 模式的锁：没有集中输出根可锁，就按输入根逐个加锁（V3.29.28）。
+# 放在碰撞预检之后、-WhatIf 之前：-WhatIf 也照样走一次"被别人占着就报 LOCKED"的语义。
+if (-not $script:WorkerMode -and $OutputMode -eq "source" -and $planned.Count -gt 0) {
+    $script:MutexAcquired = Initialize-SourceRootMutexes
+}
+
 if ($WhatIf) {
     Write-Host ""
     Write-Host "=== 预检清单（-WhatIf：不产出图片、不改已有产物；_logs 里的运行日志照写）==="
@@ -2034,6 +2103,9 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
         # 不清的话换过 -ManifestDirectory 之后，续跑可能读到"上一版产物"的指纹，把不合格的旧件
         # 误判成合格归档（复审 P3-7）。
         $publishedManifest = Get-ManifestPath $dest
+        # 是否允许覆盖已存在的产物：与续跑门禁同一口径。**必须在删清单之前算**——
+        # 清单一删，Test-Path 只会回答"没有清单"，把"有清单可覆盖"误判成"无主产物"。
+        $allowReplace = $Overwrite -and -not ($OutputMode -eq "source" -and -not (Test-Path -LiteralPath $publishedManifest) -and -not $ReplaceUntracked)
         if (Test-Path -LiteralPath $publishedManifest) {
             Remove-Item -LiteralPath $publishedManifest -Force
         }
@@ -2041,7 +2113,24 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
         if ($legacyImageManifest -ne $publishedManifest -and (Test-Path -LiteralPath $legacyImageManifest)) {
             Remove-Item -LiteralPath $legacyImageManifest -Force
         }
-        Move-Item -LiteralPath $target.Partial -Destination $dest -Force
+        # V3.29.28：发布改走 lib\Fbe.Common.ps1 的原子发布。以前是"Test-Path 判不存在 → Move -Force"，
+        # 两步之间目标被别的实例/别的程序创建出来就会被静默覆盖，而"不覆盖无主产物"是 source 模式
+        # 唯一的保命条款。现在默认只创建不覆盖（File.Move 在目标存在时直接失败），只有续跑门禁
+        # 明确放行（-Overwrite 且不是无主产物）才走 Replace；目标在最后一刻出现时按竞态给结论、不覆盖。
+        $publishEvent = { param($name, $level, $message, $data) Write-Log $message $level $name $data }
+        try {
+            $null = Publish-FileAtomically -Source $target.Partial -Destination $dest -Overwrite:$allowReplace -OnEvent $publishEvent
+        } catch {
+            $raceError = $_.Exception.Message
+            if (-not (Test-Path -LiteralPath $dest)) { throw }
+            Remove-TempArtifacts $item $target
+            $raceDecision = Get-ResumeDecision $dest $item.File.FullName $policySignature
+            $raceStatus = if ($null -ne $raceDecision) { [string]$raceDecision.Status } else { "SKIPPED_UNTRACKED_EXISTING" }
+            $row.Status = $raceStatus
+            $row.Reason = "发布瞬间目标已存在（另一个实例或程序刚创建），未覆盖；按既有产物判定：$raceError"
+            Write-Log "发布竞态：$($item.RelativePath) 目标已存在，未覆盖（$raceStatus）" "WARN" "file-publish-race-existing" @{ source = $item.File.FullName; dest = $dest; status = $raceStatus }
+            return $row
+        }
         foreach ($stage in $stages) {
             if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }
         }
@@ -2400,10 +2489,11 @@ if ($MaxWorkers -gt 1 -and -not $script:WorkerMode) {
 $index = 0
 $totalPlanned = $planned.Count
 if (-not $script:MutexAcquired) {
-    # 另一个实例占着同一个输出根：整批记 SKIPPED_LOCKED，不猜也不并发写。
-    Write-Host "输出根被另一个实例占用，本批不处理任何文件。" -ForegroundColor Yellow
+    # 另一个实例占着同一个输出根（source 模式则是同一个输入根）：整批记 SKIPPED_LOCKED，不猜也不并发写。
+    $lockScope = if ($OutputMode -eq "source") { "源目录" } else { "输出根" }
+    Write-Host "$lockScope 被另一个实例占用，本批不处理任何文件。" -ForegroundColor Yellow
     foreach ($entry in $work) {
-        $row = New-Row $entry.Item "SKIPPED_LOCKED" "输出根被另一个实例占用（命名互斥量未获取到），本批未处理"
+        $row = New-Row $entry.Item "SKIPPED_LOCKED" "$lockScope 被另一个实例占用（命名互斥量未获取到），本批未处理"
         if ($null -ne $entry.Probe) {
             $row.SourceWidth = $entry.Probe.Width
             $row.SourceHeight = $entry.Probe.Height

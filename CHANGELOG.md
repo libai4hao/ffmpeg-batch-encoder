@@ -1,5 +1,21 @@
 # Changelog
 
+## V3.29.28 — 图片并发面后半：source 模式输入根锁、发布 TOCTOU（2026-12-08）
+
+复审第 ① 条的两个口子都在 source 模式：没有集中输出根，于是既不抢锁，发布也不设防。
+
+### 修正
+- `Compress-Image.ps1` 新增 `Initialize-SourceRootMutexes` / `Get-SourceRootMutexSuffix`：source 模式按**每个输入根**各抢一把命名互斥量（`Global` → `Local` 只在"对象建不出来"时降级；建得出来却抢不到就是有人在跑，整批 `SKIPPED_LOCKED`，不许降级蒙混）。重叠根（`D:\a` 与 `D:\a\sub`）在父根那把锁上撞车。锁在 `Release-OutputMutex` 里统一释放，与输出根互斥量共用 `finally`。LOCKED 文案按模式区分（"输出根"/"源目录"）。
+- 发布改走 `lib\Fbe.Common.ps1` 的 `Publish-FileAtomically`：默认只创建不覆盖（`File.Move` 目标存在即失败，天然原子），`-Overwrite` 且非无主产物时才原子 Replace；目标在"判完不存在"之后被创建出来时按竞态收口——丢弃 partial、按既有产物重新判定、写 `file-publish-race-existing`，绝不覆盖。
+- `$allowReplace` 的计算挪到删清单之前：清单刚被删掉时 `Test-Path` 只会说"没有清单"，会把"有清单可覆盖"误判成"无主产物"（这一版改发布时才暴露出来的顺序依赖）。
+
+### 测试
+- `Test-Image-Source-Output.ps1` 24 → 27 项：新增「source 模式输入根锁」用例——测试进程先占住同名互斥量（Global，失败则 Local），断言整批 `SKIPPED_LOCKED`、源目录零产物；释放后再跑同一批必须 `SUCCESS` 且产出 1 个产物，证明拦下来的是锁而不是别的副作用。
+- 回归：`Test-Image-Regression` 36、`Test-Image-Format-Safety` 25、`Test-Image-Metadata` 11、`Test-Image-Tiff` 21、`Test-Image-Bmp` 17、`Test-Image-Heif-Avif` 16、`Test-Image-Filename` 10、`Test-Image-Timeout` 8、`Test-Image-Environment`、`Test-Publish-Atomically` 9、`Test-Queue-Machine-Interface` 38 全绿。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 187/187、`selftest --engines` 209/209；`Test-Docs-Consistency` 43/43；改动的 `.ps1` 在 pwsh 7.6 下解析 0 错误、BOM 保留。
+
+
 ## V3.29.27 — 图片并发面前半：重叠输入去重、输出卷预检、APNG fail-closed（2026-12-08）
 
 复审清单里图片并发面的前三条（后半是输出根互斥与探测下放 worker，另开一版）。三条都指向同一类问题：**失败发生在不该发生的地方，而且失败理由与真实原因无关**。

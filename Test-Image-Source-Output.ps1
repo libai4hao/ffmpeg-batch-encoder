@@ -445,6 +445,64 @@ exit `$LASTEXITCODE
         Add-Result "重叠输入去重" "留一条 batch-input-duplicates-merged 事件" "事件存在" $(if ($merged) { "存在" } else { "缺失" }) $(if ($merged) { "PASS" } else { "FAIL" })
         Add-Result "重叠输入去重" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
     }
+
+    # =======================================================================
+    # source 模式输入根锁（V3.29.28）：source 模式没有集中输出根，按输入根逐个抢锁；
+    # 这里由测试进程先占住同名互斥量，模拟"另一个实例正在跑同一源树"。
+    # =======================================================================
+    Test-Case "source 模式输入根锁" {
+        $case = Join-Path $WorkRoot "srclock"
+        $src = Join-Path $case "src"
+        [void][IO.Directory]::CreateDirectory($src)
+        New-RgbJpeg (Join-Path $src "lock.jpg") 400 300
+
+        # 与引擎同名规则：GetFullPath → 去尾分隔符 → 小写 → SHA-256（大写十六进制）取前 32 位。
+        $normalized = ([IO.Path]::GetFullPath($src)).TrimEnd('\', '/').ToLowerInvariant()
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $hex = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($normalized)))).Replace("-", "")
+        } finally {
+            $sha.Dispose()
+        }
+        $suffix = $hex.Substring(0, 32)
+
+        $held = $null
+        $heldName = ""
+        foreach ($scope in @("Global", "Local")) {
+            $name = "{0}\ffmpeg-batch-encoder-image-src-{1}" -f $scope, $suffix
+            $candidate = $null
+            try { $candidate = [Threading.Mutex]::new($false, $name) } catch { continue }
+            if ($candidate.WaitOne(0)) { $held = $candidate; $heldName = $name; break }
+            $candidate.Dispose()
+        }
+        if ($null -eq $held) {
+            Add-Result "source 模式输入根锁" "测试侧能占住同名互斥量" "拿到 Global 或 Local 之一" "都没拿到" "SKIP"
+        } else {
+            try {
+                $outA = Join-Path $case "outA"
+                [void][IO.Directory]::CreateDirectory($outA)
+                $runA = Invoke-Compress @("-InputPath", $src, "-OutputMode", "source", "-LogDirectory", (Join-Path $outA "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+                $rowsA = Get-ReportRows $outA
+                $rowA = $rowsA | Where-Object File -eq "lock.jpg"
+                $statusA = if ($rowA) { [string]$rowA.Status } else { "(无记录)" }
+                Add-Result "source 模式输入根锁" "源根被占用时整批判 SKIPPED_LOCKED" "SKIPPED_LOCKED （$heldName）" $statusA $(if ($statusA -eq "SKIPPED_LOCKED") { "PASS" } else { "FAIL" })
+                $producedA = @(Get-ChildItem -LiteralPath $src -File -Filter "*.optimized.*" -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike "*.image-batch.json" })
+                Add-Result "source 模式输入根锁" "被占用时不产出任何产物" "0 个" "$($producedA.Count) 个" $(if ($producedA.Count -eq 0) { "PASS" } else { "FAIL" })
+            } finally {
+                try { [void]$held.ReleaseMutex() } catch {}
+                try { $held.Dispose() } catch {}
+            }
+
+            # 锁放掉之后同一批必须能正常跑通：证明上面拦下来的是锁，而不是别的副作用。
+            $outB = Join-Path $case "outB"
+            [void][IO.Directory]::CreateDirectory($outB)
+            $runB = Invoke-Compress @("-InputPath", $src, "-OutputMode", "source", "-LogDirectory", (Join-Path $outB "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+            $rowB = (Get-ReportRows $outB) | Where-Object File -eq "lock.jpg"
+            $statusB = if ($rowB) { [string]$rowB.Status } else { "(无记录)" }
+            $producedB = @(Get-ChildItem -LiteralPath $src -File -Filter "*.optimized.*" -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike "*.image-batch.json" })
+            Add-Result "source 模式输入根锁" "释放后同一批能正常产出" "SUCCESS 且有 1 个产物" "$statusB / $($producedB.Count) 个 / exit=$($runB.ExitCode)" $(if ($statusB -eq "SUCCESS" -and $producedB.Count -eq 1) { "PASS" } else { "FAIL" })
+        }
+    }
 } finally {
     $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count
     $fail = @($script:Results | Where-Object Verdict -eq "FAIL").Count
