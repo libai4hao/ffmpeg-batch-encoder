@@ -73,6 +73,7 @@ public static class SelfTest
             CoreImportChecks(videoDir, imageDir, audioDir, outputDir);
             CoreTypeLockChecks(state, repoRoot, logs, videoDir, imageDir, audioDir, mixedDir);
             CoreReconcileChecks(state, repoRoot, logs, videoDir);
+            CoreSchemaChecks(state);
             CorePathParsingChecks(work);
             CoreKeyChecks();
             CoreMetricsChecks();
@@ -182,10 +183,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 179;
+    public const int CoreCheckCount = 181;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 201;
+    public const int EngineCheckCount = 203;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1720,6 +1721,56 @@ public static class SelfTest
         Add("分块派发", "多文件分组改用 -InputListPath（列表落在队列 jobs 目录、UTF-8 无 BOM）",
             listIdx >= 0 && lines.Length == 2 && noBom && inJobsDir && !groupArgs.Contains("-InputPath"),
             $"列表 {lines.Length} 行 / BOM={!noBom} / 在 jobs 目录={inJobsDir}");
+    }
+
+    // ---------------- 快照版本（V3.29.23） ----------------
+
+    /// <summary>
+    /// 快照的 SchemaVersion 必须被读：更高的拒绝加载（不降级、不清空），更低的迁移后加载并留 .bak。
+    /// 以前版本号只写不读，换代时旧程序会把新快照当"空队列"直接覆盖。
+    /// </summary>
+    private static void CoreSchemaChecks(string state)
+    {
+        var tooNewDir = Path.Combine(state, "schema-too-new");
+        var tooNewStore = new QueueStore(tooNewDir);
+        var futureVersion = QueueStore.CurrentSchemaVersion + 1;
+        var tooNewJson = "{\"SchemaVersion\": " + futureVersion + ", \"QueueId\": \"from-future\"}";
+        File.WriteAllText(tooNewStore.SnapshotPath, tooNewJson);
+        Exception? tooNewError = null;
+        QueueSnapshot? tooNewLoaded = null;
+        try { tooNewLoaded = tooNewStore.Load(); } catch (Exception ex) { tooNewError = ex; }
+        var quarantined = Directory.GetFiles(tooNewDir, "*.corrupt-*").Length;
+        Add("快照版本", "SchemaVersion 高于当前：拒绝加载、不当空队列、不隔离原文件",
+            tooNewError is QueueSchemaTooNewException e
+            && e.FileVersion == futureVersion
+            && e.SupportedVersion == QueueStore.CurrentSchemaVersion
+            && e.Message.Contains($"schemaVersion={futureVersion}")
+            && tooNewLoaded is null
+            && quarantined == 0
+            && File.Exists(tooNewStore.SnapshotPath)
+            && File.ReadAllText(tooNewStore.SnapshotPath) == tooNewJson,
+            $"异常={tooNewError?.GetType().Name ?? "(无)"} 载入={tooNewLoaded?.QueueId ?? "(空)"} 隔离={quarantined}");
+
+        var oldStore = new QueueStore(Path.Combine(state, "schema-old"));
+        File.WriteAllText(oldStore.SnapshotPath, "{\"SchemaVersion\": 0, \"QueueId\": \"legacy-queue\"}");
+        QueueSnapshot? migrated = null;
+        Exception? migrateError = null;
+        try { migrated = oldStore.Load(); } catch (Exception ex) { migrateError = ex; }
+        QueueSnapshot? onDisk = null;
+        try
+        {
+            onDisk = JsonSerializer.Deserialize<QueueSnapshot>(
+                File.ReadAllText(oldStore.SnapshotPath), QueueStore.JsonOptions);
+        }
+        catch { /* 下面按 null 判失败 */ }
+        Add("快照版本", "SchemaVersion 低于当前：迁移后加载，旧文件留 .bak，数据不丢",
+            migrateError is null
+            && migrated?.SchemaVersion == QueueStore.CurrentSchemaVersion
+            && migrated.QueueId == "legacy-queue"
+            && onDisk?.SchemaVersion == QueueStore.CurrentSchemaVersion
+            && onDisk.QueueId == "legacy-queue"
+            && File.Exists(oldStore.BackupPath),
+            $"异常={migrateError?.GetType().Name ?? "(无)"} 内存={migrated?.SchemaVersion} 磁盘={onDisk?.SchemaVersion} 队列={migrated?.QueueId} bak={File.Exists(oldStore.BackupPath)}");
     }
 
     // ---------------- 取消回退（P1-02） ----------------

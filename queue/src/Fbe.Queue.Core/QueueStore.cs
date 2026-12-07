@@ -13,6 +13,12 @@ public sealed class QueueStore
 {
     private readonly object _gate = new();
 
+    /// <summary>
+    /// 本程序支持的快照版本（V3.29.23）。读到的版本更高时拒绝加载（<see cref="QueueSchemaTooNewException"/>），
+    /// 更低时先迁移再加载；不用 "1" 字面量，<see cref="QueueSnapshot.SchemaVersion"/> 的默认值也取这里。
+    /// </summary>
+    public const int CurrentSchemaVersion = 1;
+
     public string StateDir { get; }
     public string SnapshotPath => Path.Combine(StateDir, "queue-v1.json");
     public string BackupPath => SnapshotPath + ".bak";
@@ -57,7 +63,20 @@ public sealed class QueueStore
                 {
                     var json = File.ReadAllText(candidate, Encoding.UTF8);
                     var snapshot = JsonSerializer.Deserialize<QueueSnapshot>(json, JsonOptions);
-                    if (snapshot is not null) return snapshot;
+                    if (snapshot is not null)
+                    {
+                        // V3.29.23：版本高于当前就拒绝，不退 .bak、不当空队列——那会把真实队列
+                        // 降级成"什么都没了"。低版本先迁移再返回（迁移前的文件由 Save 的 Replace 留成 .bak）。
+                        if (snapshot.SchemaVersion > CurrentSchemaVersion)
+                        {
+                            throw new QueueSchemaTooNewException(snapshot.SchemaVersion, CurrentSchemaVersion, candidate);
+                        }
+                        if (snapshot.SchemaVersion < CurrentSchemaVersion)
+                        {
+                            MigrateLocked(snapshot, candidate);
+                        }
+                        return snapshot;
+                    }
 
                     // 反序列化成功但内容为 null：按损坏处理，退到 .bak
                     QuarantineLocked(candidate, "快照内容为 null");
@@ -73,6 +92,18 @@ public sealed class QueueStore
 
             return new QueueSnapshot();
         }
+    }
+
+    /// <summary>
+    /// 低版本快照的迁移入口（V3.29.23）：把版本号补到当前并落盘，迁移前的文件由
+    /// <see cref="Save"/> 的 File.Replace 自动留成 .bak。以后加版本时在这里按 from 逐级补字段，只加不减。
+    /// </summary>
+    private void MigrateLocked(QueueSnapshot snapshot, string candidate)
+    {
+        var from = snapshot.SchemaVersion;
+        snapshot.SchemaVersion = CurrentSchemaVersion;
+        Save(snapshot);
+        AppendEventLocked("snapshot-migrated", new { path = candidate, from, to = CurrentSchemaVersion });
     }
 
     /// <summary>把读不动的快照改名留证并记一条事件；改名失败也不能盖住原始异常。</summary>
@@ -149,5 +180,25 @@ public sealed class QueueStore
                 // 事件日志写失败不影响队列主流程（与引擎 progress 写失败降级同理）
             }
         }
+    }
+}
+
+/// <summary>
+/// 快照由更高版本的队列写入（V3.29.23）：加载方必须先升级，不能把它当空队列或损坏文件处理。
+/// </summary>
+public sealed class QueueSchemaTooNewException : Exception
+{
+    public int FileVersion { get; }
+    public int SupportedVersion { get; }
+    public string SnapshotPath { get; }
+
+    public QueueSchemaTooNewException(int fileVersion, int supportedVersion, string snapshotPath)
+        : base($"队列快照的 schemaVersion={fileVersion} 高于本程序支持的 {supportedVersion}（{snapshotPath}）。" +
+               "这是更高版本的队列写的状态，本程序不降级加载。请换用对应版本的程序；" +
+               "或先备份、再移走该文件，从空队列开始（历史批次将不可见）。")
+    {
+        FileVersion = fileVersion;
+        SupportedVersion = supportedVersion;
+        SnapshotPath = snapshotPath;
     }
 }

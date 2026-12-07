@@ -66,9 +66,11 @@
 
 这条直接决定 Everything / Send To 入口能不能用：外部工具会连续、并发地调用 `add`。
 
-### P2-3　快照 `SchemaVersion` 只写不读
+### P2-3　快照 `SchemaVersion` 只写不读（3.29.23 已修）
 
 `Models.cs:632` 定义 `SchemaVersion = 1`，`QueueStore.Load` 不检查（`QueueStore.cs:49-59`）。旧 exe 读到新快照会按旧模型反序列化，下次 `Save` 丢掉新字段。
+
+**修法（V3.29.23 已落地）**：`QueueStore.CurrentSchemaVersion` 作单一来源；`Load` 读到更高版本抛 `QueueSchemaTooNewException`（不隔离原文件、不退 `.bak`、不返回空快照），`Program.Main` 在进 TUI 前就拦下并退出 2；低版本走 `MigrateLocked` 补版本号并落盘，旧文件由 `File.Replace` 留成 `.bak`。
 
 ### P3-4　队列 progress / result 没有版本字段
 
@@ -189,7 +191,7 @@
 
 ### 4.7 状态与恢复
 
-- `QueueStore.Load` 读 `SchemaVersion`：高于当前 → 拒绝加载并说明所需版本，不进入"空快照"；低于当前 → 迁移后加载，迁移前留 `.bak`。现有 `Flush(flushToDisk:true)` + `File.Replace` + `.bak` 保留（`QueueStore.cs:93-106`）。
+- `QueueStore.Load` 读 `SchemaVersion`（V3.29.23 已落地）：高于当前 → 抛 `QueueSchemaTooNewException` 并给所需版本，不进入"空快照"、不隔离原文件；低于当前 → `MigrateLocked` 补版本后保存，迁移前的内容由 `File.Replace` 留成 `.bak`。现有 `Flush(flushToDisk:true)` + `File.Replace` + `.bak` 保留（`QueueStore.cs`）。
 - 事件 JSONL 保持现状（轮转、写失败不影响主流程），不加 `seq`/`eventId`。
 
 ### 4.8 发布
@@ -202,7 +204,7 @@
 
 | 阶段 | 内容 | 版本 | 出口条件 |
 |---|---|---|---|
-| **R1 正确性** | ① 音频清单回退（P1-1，3.29.21 已完成）② 清单主目录固化（P1-2，3.29.22 已完成；历史目录链随 R3）③ `SchemaVersion` 加载校验 ④ 反射克隆自检 | 3.29.x 补丁 | §6-A；不改编码参数与产物命名 |
+| **R1 正确性** | ① 音频清单回退（P1-1，3.29.21 已完成）② 清单主目录固化（P1-2，3.29.22 已完成；历史目录链随 R3）③ `SchemaVersion` 加载校验（P2-3，3.29.23 已完成）④ 反射克隆自检 | 3.29.x 补丁 | §6-A；不改编码参数与产物命名 |
 | **R2 入口** | IPC v1 信封 + 服务端并发/ACL/超时；`--list/--stdin`；`fbe-queue-add.cmd`；Intake 拆分 | 3.30.0 | §6-B |
 | **R3 契约** | `schemaVersion`/`engine` + 读取层 + 版本偏差检查 | 3.30.x | §6-C |
 | **R4 发布** | `-Bundle` | 3.30.x | 干净机器解压后 `selftest --engines` 通过 |
@@ -222,7 +224,7 @@
 6. 迁移不删除：旧清单文件的存在性与哈希不变（引擎只清"该产物旁"那一份）。
 7. `SchemaVersion` 高于当前：拒绝加载，快照未被改动。
 
-> 3.29.22 已覆盖：1（音频 Run M/N 的等价形态）、2（自检断言改日志目录后 `-ManifestDirectory` 不变）、5 的守卫代码（失败分支需实机用只读目录验证）。3/4/6/7 待 R1 余下项与 R3。
+> 3.29.22 已覆盖：1（音频 Run M/N 的等价形态）、2（自检断言改日志目录后 `-ManifestDirectory` 不变）、5 的守卫代码（失败分支需实机验证）。3.29.23 已覆盖 7（`CoreSchemaChecks`：过高拒绝且原文件不动、过低迁移且留 `.bak`）。3/4/6 待 R1 余下项与 R3。
 
 **B. IPC（R2）**
 1. `add --overwrite --replace-untracked --order as-added --chunk-size 4 --audio-fallback reencode` 每项都生效（与直接路径逐项对齐）。

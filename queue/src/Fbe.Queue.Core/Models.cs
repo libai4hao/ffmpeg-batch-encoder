@@ -629,7 +629,7 @@ public readonly record struct BatchSummary(
 
 public sealed class QueueSnapshot
 {
-    public int SchemaVersion { get; set; } = 1;
+    public int SchemaVersion { get; set; } = QueueStore.CurrentSchemaVersion;
     public string QueueId { get; set; } = Guid.NewGuid().ToString("N");
 
     /// <summary>类型锁：当前批次仍有非终态段时等于批次类型，否则为 None。</summary>

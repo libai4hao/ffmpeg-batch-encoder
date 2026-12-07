@@ -1,5 +1,16 @@
 # Changelog
 
+## V3.29.23 — 快照 SchemaVersion 参与加载判定（2026-12-07）
+
+`QueueSnapshot.SchemaVersion` 一直只写不读。旧版 exe 碰上新版队列写的快照时，会按旧模型反序列化（未知字段丢掉），下一次 `Save` 把新字段永久写没——队列看起来"空了"或历史批次缺字段，且没有任何提示。
+
+- `QueueStore.CurrentSchemaVersion` 作单一来源，`QueueSnapshot.SchemaVersion` 默认值改为引用它。
+- `Load` 读到更高版本：抛 `QueueSchemaTooNewException`，消息带文件版本与所需版本；**不**隔离原文件、**不**退 `.bak`、**不**返回空快照。`Program.Main` 在解析完状态目录后立刻验一次，进 TUI / 入队之前就退出 2。
+- 读到低版本：`MigrateLocked` 补版本号并保存，迁移前内容由 `File.Replace` 自动留成 `.bak`，同时记 `snapshot-migrated` 事件。以后升版在这一个函数里逐级补字段。
+- `SelfTest` 新增两条"快照版本"断言：过高拒绝且原文件字节不变、无 `.corrupt-*`；过低迁移后内存与磁盘版本都是当前值、`QueueId` 保留、`.bak` 存在。179/201 → 181/203。
+
+**验证**：`dotnet build` 0 警告 0 错误；`selftest --strict-skip` 181/181；`selftest --engines --strict-skip` 203/203；`Test-Docs-Consistency.ps1` 40/40；手工用 schemaVersion=9 的快照跑 `fbe-queue status` → 退出 2、原文件保留。
+
 ## V3.29.22 — 清单主目录与日志目录解耦（2026-12-07）
 
 以前集中清单按"派发那一刻的日志目录\manifests"现算。F10 改一次日志目录，清单就跟着搬家：旧位置的清单留在原地、新 job 找不到，整批产物判 `SKIPPED_UNTRACKED_EXISTING`，续跑等于丢了。

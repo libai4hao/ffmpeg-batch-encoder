@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.22
+Package version: 3.29.23
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.22): 清单主目录与日志目录解耦。① `QueueSnapshot` 新增 `ManifestDirectory`，启动时由 `ManifestPaths.Resolve` 解析一次并写回：快照里记的 → `<日志>\manifests` 已有清单（升级种子）→ `%LOCALAPPDATA%\FFmpegBatchEncoder\manifests`。② `EngineRunner` 源目录模式的 `-ManifestDirectory` 改传固定主目录，派发前先建目录、建不出来整批不派发并把原因写进 ErrorTail。③ 改日志目录（F10）不再搬清单，续跑不再因此判无主；历史中央目录读取链仍留到 R3。④ 自检 176/195 → 179/201（新增解析优先级与"改日志目录后清单目录不变"，并修正上一版陈旧的含引擎计数），音频测试 23 项，图片源目录测试 21 项。
+Consistency (V3.29.23): 快照 SchemaVersion 真正参与加载判定。① `QueueStore.CurrentSchemaVersion` 作单一来源，`QueueSnapshot.SchemaVersion` 默认值取它。② 读到更高版本抛 `QueueSchemaTooNewException`：不隔离原文件、不退 .bak、不返回空快照；`Program.Main` 在进 TUI / 入队前就拦下并退出 2，消息给出所需版本与处置办法。③ 读到低版本走 `MigrateLocked`：补版本号、落盘，迁移前内容由 `File.Replace` 留成 .bak，并记 `snapshot-migrated` 事件。④ 自检 179/201 → 181/203（新增两条快照版本断言），音频测试 23 项，图片源目录测试 21 项。

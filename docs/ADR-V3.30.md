@@ -34,8 +34,8 @@
 - **复审条件：** 出现"先看分类再决定"的交互式前端。
 
 ## ADR-005：保留 JSON 快照 + JSONL 事件，强制校验 SchemaVersion
-- **状态：** Accepted（校验部分 Proposed）
-- **决定：** 不引入 SQLite。`QueueStore.Load` 读取 `SchemaVersion`：高于当前拒绝加载并说明所需版本；低于当前迁移后加载并保留 `.bak`。
+- **状态：** Accepted（校验部分 3.29.23 已落地：`QueueStore.CurrentSchemaVersion` + `Load` 拒绝过高、迁移过低）
+- **决定：** 不引入 SQLite。`QueueStore.Load` 读取 `SchemaVersion`：高于当前抛 `QueueSchemaTooNewException`、说明所需版本并在进 TUI 前退出 2；低于当前 `MigrateLocked` 迁移后加载，迁移前文件留 `.bak`。
 - **原因：** 单用户、单机、单 Worker 规模足够；现在缺的是版本护栏（`QueueStore.cs:49-59` 完全不看版本），不是数据库。
 - **后果：** 旧 exe 不会用旧模型读新快照再在保存时丢字段。
 

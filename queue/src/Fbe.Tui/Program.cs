@@ -58,6 +58,32 @@ public static class Program
         var stateFellBack = false;
         var logFellBack = false;
         stateDir ??= ResolveDefaultDir("queue", out stateNote, out stateFellBack);
+
+        // V3.29.23：先验一次快照版本，再谈日志目录偏好与 TUI。版本高于本程序就立刻退出，
+        // 而不是等 Terminal.Gui 接管终端之后再抛——那时错误信息会糊在备用屏上。
+        try
+        {
+            _ = new QueueStore(stateDir).Load();
+        }
+        catch (QueueSchemaTooNewException ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            Console.Error.WriteLine($"当前状态目录：{stateDir}");
+            return 2;
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            // QueueStore 的构造会建 jobs\：目录被策略挡住时与后面命令内的处理保持同一口径。
+            Console.Error.WriteLine($"没有访问权限：{ex.Message}");
+            Console.Error.WriteLine($"当前状态目录：{stateDir}");
+            return 2;
+        }
+        catch (IOException ex)
+        {
+            Console.Error.WriteLine($"磁盘访问失败：{ex.Message}");
+            return 2;
+        }
+
         if (logDir is null && stateDir is not null)
         {
             // V3.29.11：在 TUI 设置页里改过的日志目录记在状态快照里；命令行没给 --log-dir 时沿用它。
@@ -71,9 +97,10 @@ public static class Program
                     logNote = persisted;
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not QueueSchemaTooNewException)
             {
                 // 快照读不出来（损坏、被占用）就按默认位置走，不为一条偏好把队列拦在门外。
+                // 但"版本高于本程序"必须冒到 Main 的 catch：那种状态不能继续用，更不能被这里吞掉。
             }
         }
         logDir ??= ResolveDefaultDir("logs", out logNote, out logFellBack);
@@ -181,6 +208,13 @@ public static class Program
                 default:
                     return Usage($"未知命令：{command}");
             }
+        }
+        catch (QueueSchemaTooNewException ex)
+        {
+            // V3.29.23：更高版本的队列写的状态。降低版本读会把队列静默清空，所以直接拒绝并给出处置办法。
+            Console.Error.WriteLine(ex.Message);
+            Console.Error.WriteLine($"当前状态目录：{stateDir}");
+            return 2;
         }
         catch (UnauthorizedAccessException ex)
         {
