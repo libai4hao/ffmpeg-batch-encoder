@@ -398,7 +398,8 @@ public sealed class EngineRunner
         /// <summary>
         /// 取消请求时间。UI 线程（RequestCancel）、引擎线程（宽限计时）、关闭流程会并发读写，
         /// 而 <c>Nullable&lt;DateTime&gt;</c> 是 16 字节结构，无同步读写可能读到撕裂值、让宽限计时错乱。
-        /// V3.29.25 起改 ticks + Interlocked：读是原子快照，写保留第一次。
+        /// V3.29.25 起改 ticks + Interlocked 读取；V3.29.26 起去掉 setter——唯一写法是
+        /// <see cref="MarkCancelRequested"/>，"后写覆盖先写"会把宽限起点往后推。
         /// </summary>
         public DateTime? CancelRequestedUtc
         {
@@ -407,7 +408,6 @@ public sealed class EngineRunner
                 var ticks = Interlocked.Read(ref _cancelRequestedTicks);
                 return ticks == 0 ? null : new DateTime(ticks, DateTimeKind.Utc);
             }
-            set => Interlocked.Exchange(ref _cancelRequestedTicks, value?.Ticks ?? 0);
         }
 
         /// <summary>只在还没记过时写入（等价 <c>??=</c>）：并发下保留最早一次取消时间。</summary>
@@ -653,7 +653,7 @@ public sealed class EngineRunner
 
         // 取消可能在进程启动前就已写入取消文件（QueueService 直接写文件）：
         // 这里补记取消时间，宽限超时后仍能终止进程树。
-        if (File.Exists(cancelPath)) job.CancelRequestedUtc = DateTime.UtcNow;
+        if (File.Exists(cancelPath)) job.MarkCancelRequested(DateTime.UtcNow);
 
         // 绑定结果要留下来：取消回退靠它选路。之前只写一行警告，等于把事实丢了。
         job.JobAssigned = jobObject.Assign(process.Handle);
@@ -686,9 +686,10 @@ public sealed class EngineRunner
         {
             while (true)
             {
-                if (ct.IsCancellationRequested && job.CancelRequestedUtc is null)
+                // ct 取消：只有第一次记到取消时间时才写取消文件（MarkCancelRequested 返回 false
+                // 说明 UI 那边已经记过、文件也写了，不重复写）。
+                if (ct.IsCancellationRequested && job.MarkCancelRequested(DateTime.UtcNow))
                 {
-                    job.CancelRequestedUtc = DateTime.UtcNow;
                     try { File.WriteAllText(cancelPath, "cancel"); } catch { /* 忽略 */ }
                 }
 

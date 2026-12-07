@@ -53,3 +53,42 @@ jobs:
           }
           if ($failed.Count -gt 0) { $failed | ForEach-Object { Write-Error $_ }; exit 1 }
           "所有 .ps1 语法解析通过"
+  engines:
+    # 引擎侧回归（V3.29.26）：把三个引擎的真实端到端搬进 PR 阶段，而不只是在 main 的全量流水线上跑。
+    # 托管 Runner 没有 AMF，硬件相关项自己会 SKIP，所以不加 --strict-skip；门禁只看 FAIL 数。
+    # 第一轮先以观察模式跑（continue-on-error），确认在托管 Runner 上稳定绿之后删掉这一行转成真门禁。
+    runs-on: windows-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 安装 .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: 安装 FFmpeg 与 libvips
+        shell: pwsh
+        run: |
+          choco install ffmpeg vips -y --no-progress
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+          (Get-Command ffmpeg -ErrorAction SilentlyContinue).Source
+          (Get-Command vips -ErrorAction SilentlyContinue).Source
+
+      - name: 构建队列
+        shell: pwsh
+        run: dotnet build queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
+
+      - name: 引擎自检（真实 FFmpeg / libvips 端到端）
+        shell: pwsh
+        run: |
+          $exe = 'queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe'
+          $out = & $exe selftest --engines 2>&1
+          $out | Select-Object -Last 25
+          $line = @($out | Select-String -Pattern '自检结果：PASS (\d+) / FAIL (\d+) / SKIP (\d+)')
+          if ($line.Count -eq 0) { Write-Error '没有拿到自检结果行'; exit 1 }
+          $fail = [int][regex]::Match($line[-1].Line, 'FAIL (\d+)').Groups[1].Value
+          if ($fail -ne 0) { Write-Error "引擎自检有 $fail 项失败"; exit 1 }
+          "引擎自检通过：0 FAIL"

@@ -203,10 +203,11 @@ public sealed class QueueStore
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
                 {
-                    // V3.29.25：ReplaceFile 在目标被占用（杀软/索引器/另一个查看器）或文件系统不支持时
-                    // 会抛 IOException。以前整个 Save 直接失败、.tmp 留在磁盘上，下一次写入又覆盖它——
-                    // 调用方只看到"保存失败"，队列进度其实还停在上一版。这里退回"先动旧文件再改名"，
-                    // 语义上仍然把旧快照留成 .bak，并把失败降级为一次可重试的移动。
+                    // V3.29.25：ReplaceFile 在文件系统不支持（网络盘、ReFS 某些配置）时会失败，
+                    // 回退成"旧文件改 .bak + 临时文件改名"，语义上仍然是旧快照留在 .bak。
+                    // 注意这条回退治不了"目标被占用"（杀软/索引器/另一个查看器）：同一把锁会拦住
+                    // Move，兜底也失败——那种情况仍是保存失败，只是 .tmp 会被清掉，旧快照留在 .bak，
+                    // 下次 Load 会从 .bak 读回（丢的只是这一次保存的增量，不是整个队列）。
                     try
                     {
                         File.Move(SnapshotPath, BackupPath, overwrite: true);

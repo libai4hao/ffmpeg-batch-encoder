@@ -50,6 +50,21 @@ public sealed class QueueService : IDisposable
         Reconcile();
         MigrateMirrorRoot();
         lock (_gate) ApplyRetentionLocked();
+
+        // V3.29.26：modes.json 改成逐条拒收后，坏条目不再让整份模式表失效；但"模式列表少了一项"
+        // 在界面上只是个更短的列表。把被跳过的条目写进事件流，排查时才有落点。
+        if (!string.IsNullOrWhiteSpace(Modes.LoadWarning))
+        {
+            try
+            {
+                _store.AppendEvent("modes-entries-skipped", new
+                {
+                    warning = Modes.LoadWarning,
+                    source = Modes.SourceLabel
+                });
+            }
+            catch { /* 事件写失败不影响启动 */ }
+        }
     }
 
     /// <summary>

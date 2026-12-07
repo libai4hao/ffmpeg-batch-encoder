@@ -183,10 +183,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 186;
+    public const int CoreCheckCount = 187;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 208;
+    public const int EngineCheckCount = 209;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -423,7 +423,7 @@ public static class SelfTest
         var noAudioGain = Modes.ParseForTest(
             """{ "schema": 1, "modes": [ { "id": "audio", "kind": "audio", "audioPreset": "archive" } ] }""",
             out var noAudioGainProblem);
-        Add("模式", "漏写 videoMinGainPercent / audioMinGainPercent 整份拒收（不再静默当 0%）",
+        Add("模式", "漏写 videoMinGainPercent / audioMinGainPercent 的条目被拒收（不再静默当 0%）",
             noGain.Count == 0 && noGainProblem.Contains("videoMinGainPercent")
             && noAudioGain.Count == 0 && noAudioGainProblem.Contains("audioMinGainPercent"),
             $"video: count={noGain.Count} {noGainProblem} | audio: count={noAudioGain.Count} {noAudioGainProblem}");
@@ -438,6 +438,15 @@ public static class SelfTest
             badKindNumber.Count == 0 && badKindNumberProblem.Contains("kind")
             && badKindNone.Count == 0 && badKindNoneProblem.Contains("kind"),
             $"999: {badKindNumberProblem} | None: {badKindNoneProblem}");
+
+        // V3.29.26：坏条目只丢自己，好条目照常生效（以前一条坏就整份退回内置默认）。
+        var partial = Modes.ParseForTest(
+            """{ "schema": 1, "modes": [ { "id": "video", "kind": "video", "videoProfile": "live", "videoMinGainPercent": 5 }, { "id": "broken", "kind": "video", "videoProfile": "live" } ] }""",
+            out var partialProblem);
+        Add("模式", "坏条目逐条拒收、好条目保留（并说明跳过了谁）",
+            partial.Count == 1 && partial[0].Id == "video"
+            && partialProblem.Contains("broken") && partialProblem.Contains("videoMinGainPercent"),
+            $"count={partial.Count} ids={string.Join(",", partial.Select(m => m.Id))} {partialProblem}");
 
         var stateMode = Path.Combine(state, "mode");
         var storeMode = new QueueStore(stateMode);

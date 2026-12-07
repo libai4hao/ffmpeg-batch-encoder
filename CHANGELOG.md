@@ -1,5 +1,23 @@
 # Changelog
 
+## V3.29.26 — 自我复核的四条修正（2026-12-08）
+
+V3.29.25 落地后把那份 diff 当外部提交重新审了一遍，发现四处"改对了方向但没收干净"的地方。
+
+### 修正
+- `RunningJob.CancelRequestedUtc` 去掉 setter（`EngineRunner.cs`）。上一版只把类型换成 ticks + Interlocked，写点却有三处：`RequestCancel` 用 `MarkCancelRequested`，而"启动时取消文件已存在"和"循环里 ct 取消"仍是赋值。`Interlocked.Exchange` 的赋值语义是覆盖，并发下会把宽限起点往后推、延迟强杀。现在三处统一，setter 删除，"后写覆盖先写"写不出来。
+- `Invoke-Pipeline.ps1` 的 `Invoke-Child` 读流加界。上一版只给 `WaitForExit` 超时，读流仍是裸 `GetResult()`；进程不可终止时 `Kill` 之后管道不关闭，读流会把超时重新变成永久挂起。改成 `[Task]::WaitAll(10s)`，按 `RanToCompletion` 取结果，未读完时在日志头注明"输出可能不完整"。
+- `Modes` 改成逐条拒收 + 告警。坏条目只丢自己，`Modes.LoadWarning` 汇总"谁、为什么"，`QueueService` 构造时写 `modes-entries-skipped` 事件；一条都收不下才退回 `Modes.BuiltIn`。`docs/CODE-MAP` §11、`queue/README` 同步说明。
+- `docs/CODE-MAP.md` 版本归属：`movie = @{ I = 22; P = 24 }` 实际由 V3.29.24（`3d74d4e`）引入，文档错写成 V3.29.25。
+- `QueueStore.Save` 回退分支注释改成实话：能治"文件系统不支持 Replace"，治不了"目标被占用"（同一把锁会拦住后面的 `Move`）。被占用时仍是保存失败，`.tmp` 已清、旧快照留在 `.bak`、下次 `Load` 从 `.bak` 读回。
+- `.github/workflows/pr.yml` 新增 `engines` 作业：`choco install ffmpeg` 后跑 `selftest --engines`（不要求零 SKIP，硬件相关项按 SKIP 处理），PR 阶段就能挡住引擎侧回归。
+
+### 自检
+- 新增一条"坏条目逐条拒收、好条目保留（并说明跳过了谁）"，186/208 → 187/209；`queue/README`、`CODE-MAP`、`QUICKSTART`、根 `README` 计数同步。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 187/187、`selftest --engines --strict-skip` 209/209；`Test-Docs-Consistency` 43/43；`Test-Queue-Machine-Interface`、`Test-Publish-Atomically`、`Test-RepairManifest-Roundtrip`、`Test-Audio-Encode`、`Test-Regression`、`Test-Media-Contract` 全通过；改动的 `.ps1` 在 pwsh 7.6 与 5.1 下解析 0 错误、BOM 保留。
+
+
 ## V3.29.25 — 复审 Should fix 第二批（2026-12-08）
 
 同一轮只读复审里除 8 条 Must fix 之外的剩余项，按"并发正确性 → 数据校验 → 引擎 → 门禁"分四组落地。

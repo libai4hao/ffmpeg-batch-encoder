@@ -152,12 +152,18 @@ function Invoke-Child([string]$FilePath, [string[]]$Arguments, [string]$LogPath,
         try { $proc.Kill($true) } catch { /* 已经退出就无所谓 */ }
         [void]$proc.WaitForExit(10000)
     }
-    $out = $outTask.GetAwaiter().GetResult()
-    $err = $errTask.GetAwaiter().GetResult()
+    # 读流也必须是有界的：进程进入不可终止状态（坏盘、僵死驱动、休眠的 USB 盘）时，
+    # Kill 之后管道可能一直不关闭，裸 GetResult() 会把刚加的超时又变回永久挂起。
+    [void][Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask, $errTask), 10000)
+    $drained = $outTask.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion -and
+               $errTask.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion
+    $out = if ($outTask.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion) { $outTask.Result } else { "" }
+    $err = if ($errTask.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion) { $errTask.Result } else { "" }
     $code = if ($finished) { $proc.ExitCode } else { -1 }
     $proc.Dispose()
     $text = $out + "`n" + $err
-    if (-not $finished) { $text = "（超时：{0} 分钟未结束，已强杀）`n{1}" -f $TimeoutMinutes, $text }
+    if (-not $finished) { $text = "（超时：{0} 分钟未结束，已强杀；输出可能不完整）`n{1}" -f $TimeoutMinutes, $text }
+    elseif (-not $drained) { $text = "（进程已退出但输出流 10 秒内未读完，日志可能不完整）`n{0}" -f $text }
     Set-Content -LiteralPath $LogPath -Value $text -Encoding UTF8
     return [pscustomobject]@{ ExitCode = $code; Text = $text; TimedOut = (-not $finished) }
 }

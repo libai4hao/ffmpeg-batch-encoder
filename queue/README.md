@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.25（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.26（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 定下的 TUI 单类型批次口径（单类型锁、拖放只入队、不移动源文件）。
 
@@ -26,8 +26,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 186 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 208 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 187 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 209 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -77,9 +77,12 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 
 **模式是数据（V3.28.0）**：模式表在 `queue/modes.json`，一个模式 = `id/label/kind/aliases` + 各类型 profile、
 收益门槛、`encoder`（`auto` / `x265`）与 `amfQpI/amfQpP`。改 JSON 就能调模式，不用改 C#、不用重编译。
-加载顺序是「可执行文件旁边 → 上溯 6 层 → 环境变量 `FBE_MODES_PATH`」；都找不到、或文件内容不合法时
-回退 `Modes.BuiltIn`（代码里同一份默认值），队列照常启动，`Modes.LoadError` 记下拒收原因。
-`amf-hevc` 会被整份拒收：强制 AMF 让 10-bit 源整片 `SKIPPED_AMF_10BIT`，而电影/动漫素材里 10-bit 很常见。
+加载顺序是「可执行文件旁边 → 上溯 6 层 → 环境变量 `FBE_MODES_PATH`」；都找不到、或一条都收不下时
+回退 `Modes.BuiltIn`（代码里同一份默认值），队列照常启动，`Modes.LoadError` 记下原因。
+V3.29.26 起改成**逐条拒收**：坏条目只丢自己（`Modes.LoadWarning` 记「谁、为什么」，同时写一条
+`modes-entries-skipped` 事件），其余模式照常生效——以前一个漏字段会让整份自定义模式表退回内置默认，
+界面上只看到模式列表变短、看不出原因。
+`amf-hevc` 仍按条目拒收：强制 AMF 让 10-bit 源整片 `SKIPPED_AMF_10BIT`，而电影/动漫素材里 10-bit 很常见。
 `video-movie` 携带 AMF QP 22/24，实拍/MMD/混合仍是 24/26；x265 路径的质量仍由 profile 的 CRF 决定。
 队列只在模式声明非 `auto` 编码器时传 `-Encoder`、在 QP 成对时传 `-AmfQpI/-AmfQpP`，
 所以 V3.27.0 及更早批次的命令行逐字不变。
@@ -313,9 +316,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=186 engines=208 -->
+<!-- queue-selftest: core=187 engines=209 -->
 
-`fbe-queue selftest`（186 项核心）与 `fbe-queue selftest --engines`（共 208 项）覆盖：
+`fbe-queue selftest`（187 项核心）与 `fbe-queue selftest --engines`（共 209 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、同名词文件夹在场时模式优先、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external、未知选项直接报错、`--` 之后的词当路径）、命名管道（请求体透传 `--chunk-size` / `--order` / `--audio-fallback` / 两个一次性开关、回执按 Accepted/Rejected 算退出码、参数非法时服务端整批拒绝）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

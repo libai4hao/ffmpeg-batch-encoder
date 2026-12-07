@@ -182,6 +182,12 @@ public static class Modes
     /// <summary>文件存在但内容不合法时的原因；为空表示没有出错（含"没找到文件"）。</summary>
     public static string LoadError { get; private set; } = "";
 
+    /// <summary>
+    /// 逐条拒收时被跳过的条目（"谁、为什么"）；为空表示文件里每一条都收下了。
+    /// 与 <see cref="LoadError"/> 的区别：这里有值说明模式表仍在使用，只是少了几个条目。
+    /// </summary>
+    public static string LoadWarning { get; private set; } = "";
+
     private static readonly IReadOnlyList<ModePreset> Loaded = Load();
 
     /// <summary>当前生效的模式表。加载失败时等于 <see cref="BuiltIn"/>。</summary>
@@ -195,13 +201,15 @@ public static class Modes
             try
             {
                 var doc = JsonSerializer.Deserialize<ModesDocument>(File.ReadAllText(path), JsonOptions);
-                var modes = Materialize(doc, out var problem);
+                var modes = Materialize(doc, out var skipped);
                 if (modes.Count == 0)
                 {
-                    LoadError = $"{path}：{problem}";
+                    LoadError = $"{path}：没有可用的模式条目（{skipped}）";
                     return BuiltIn;
                 }
                 SourceLabel = path;
+                // V3.29.26：部分条目被跳过时仍然用这份文件，只把"少了谁"记下来（见 LoadWarning）。
+                LoadWarning = skipped.Length == 0 ? "" : $"{path}：{skipped}";
                 return modes;
             }
             catch (Exception ex)
@@ -213,7 +221,12 @@ public static class Modes
         return BuiltIn;
     }
 
-    /// <summary>DTO → 模式对象。逐条校验，任何一条不合法就整份拒收（半份模式表比坏值更难排查）。</summary>
+    /// <summary>
+    /// DTO → 模式对象。V3.29.26 起逐条校验、逐条拒收：坏条目记进 <paramref name="problem"/>（谁、为什么），
+    /// 其余条目照常生效；只有一条都没收下才算整份失败（<see cref="LoadError"/>）。
+    /// 以前任一坏条目就让整份模式表退回内置默认——用户自定义的 6 个模式会因 1 个漏字段全丢，
+    /// 界面上只看到"模式列表变短了"，看不出原因。
+    /// </summary>
     private static List<ModePreset> Materialize(ModesDocument? doc, out string problem)
     {
         problem = "";
@@ -223,36 +236,47 @@ public static class Modes
             problem = "modes 为空";
             return result;
         }
+        var skipped = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var dto in doc.Modes)
+        for (var index = 0; index < doc.Modes.Count; index++)
         {
-            if (string.IsNullOrWhiteSpace(dto.Id)) { problem = "有条目缺 id"; return new List<ModePreset>(); }
-            if (!seen.Add(dto.Id)) { problem = $"id 重复：{dto.Id}"; return new List<ModePreset>(); }
-            if (!Enum.TryParse<MediaKind>(dto.Kind, true, out var kind)) { problem = $"{dto.Id} 的 kind 不认识：{dto.Kind}"; return new List<ModePreset>(); }
-            // V3.29.25：TryParse 对数字字符串也返回 true（"999" → 未定义值），且 "None" 本身是合法枚举。
-            // 这两种都会让下游 switch 落到 default、把未知类型当混合模式用，必须在这里拒收。
-            if (!Enum.IsDefined(kind) || kind == MediaKind.None) { problem = $"{dto.Id} 的 kind 不是有效的媒体类型：{dto.Kind}"; return new List<ModePreset>(); }
-            var wantsVideo = kind is MediaKind.Video or MediaKind.Mixed;
-            var wantsAudio = kind is MediaKind.Audio or MediaKind.Mixed;
-            // V3.29.24 起的字段本意是"漏写要认出来"，但这两个以前是非空 int/double：漏写静默变 0，
-            // 而 0% 收益门槛 = 几乎不跳过、整批重编码（V3.29.25 改可空 + 必填校验）。
-            if (wantsVideo && dto.VideoMinGainPercent is null) { problem = $"{dto.Id} 缺少 videoMinGainPercent"; return new List<ModePreset>(); }
-            if (wantsAudio && dto.AudioMinGainPercent is null) { problem = $"{dto.Id} 缺少 audioMinGainPercent"; return new List<ModePreset>(); }
-            if (dto.VideoMinGainPercent is int gainV && (gainV < 0 || gainV > 100)) { problem = $"{dto.Id} 的 videoMinGainPercent 超出 0..100：{gainV}"; return new List<ModePreset>(); }
-            if (dto.AudioMinGainPercent is double gainA && (gainA < 0 || gainA > 100)) { problem = $"{dto.Id} 的 audioMinGainPercent 超出 0..100：{gainA}"; return new List<ModePreset>(); }
+            var dto = doc.Modes[index];
+            var name = string.IsNullOrWhiteSpace(dto.Id) ? $"第 {index + 1} 条" : dto.Id;
+            var reason = "";
+            var kind = MediaKind.None;
+            if (string.IsNullOrWhiteSpace(dto.Id)) reason = "缺 id";
+            else if (!seen.Add(dto.Id)) reason = "id 重复";
+            else if (!Enum.TryParse<MediaKind>(dto.Kind, true, out kind)) reason = $"kind 不认识：{dto.Kind}";
+            // TryParse 对数字字符串也返回 true（"999" → 未定义值），且 "None" 本身是合法枚举。
+            // 这两种都会让下游 switch 落到 default、把未知类型当混合模式用。
+            else if (!Enum.IsDefined(kind) || kind == MediaKind.None) reason = $"kind 不是有效的媒体类型：{dto.Kind}";
+            else
+            {
+                var wantsVideo = kind is MediaKind.Video or MediaKind.Mixed;
+                var wantsAudio = kind is MediaKind.Audio or MediaKind.Mixed;
+                // 收益门槛是"漏写要认出来"的字段：漏写静默变 0 = 几乎不跳过、整批重编码。
+                if (wantsVideo && dto.VideoMinGainPercent is null) reason = "缺少 videoMinGainPercent";
+                else if (wantsAudio && dto.AudioMinGainPercent is null) reason = "缺少 audioMinGainPercent";
+                else if (dto.VideoMinGainPercent is int gainV && (gainV < 0 || gainV > 100)) reason = $"videoMinGainPercent 超出 0..100：{gainV}";
+                else if (dto.AudioMinGainPercent is double gainA && (gainA < 0 || gainA > 100)) reason = $"audioMinGainPercent 超出 0..100：{gainA}";
+            }
             var encoder = string.IsNullOrWhiteSpace(dto.Encoder) ? "auto" : dto.Encoder.Trim();
-            if (!string.Equals(encoder, "auto", StringComparison.OrdinalIgnoreCase)
+            if (reason.Length == 0
+                && !string.Equals(encoder, "auto", StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(encoder, "x265", StringComparison.OrdinalIgnoreCase))
             {
-                // amf-hevc 会让 10-bit 源整片跳过，这不是"选项不好"而是"数据写错"，直接拒收。
-                problem = $"{dto.Id} 的 encoder 只能是 auto 或 x265：{dto.Encoder}";
-                return new List<ModePreset>();
+                // amf-hevc 会让 10-bit 源整片跳过，这不是"选项不好"而是"数据写错"。
+                reason = $"encoder 只能是 auto 或 x265：{dto.Encoder}";
             }
-            if ((dto.AmfQpI is null) != (dto.AmfQpP is null)) { problem = $"{dto.Id} 的 amfQpI/amfQpP 必须成对出现"; return new List<ModePreset>(); }
-            foreach (var qp in new[] { dto.AmfQpI, dto.AmfQpP })
+            if (reason.Length == 0 && (dto.AmfQpI is null) != (dto.AmfQpP is null)) reason = "amfQpI/amfQpP 必须成对出现";
+            if (reason.Length == 0)
             {
-                if (qp is int v && (v < 0 || v > 51)) { problem = $"{dto.Id} 的 AMF QP 超出 0..51：{v}"; return new List<ModePreset>(); }
+                foreach (var qp in new[] { dto.AmfQpI, dto.AmfQpP })
+                {
+                    if (qp is int v && (v < 0 || v > 51)) { reason = $"AMF QP 超出 0..51：{v}"; break; }
+                }
             }
+            if (reason.Length > 0) { skipped.Add($"{name}（{reason}）"); continue; }
             result.Add(new ModePreset
             {
                 Id = dto.Id,
@@ -271,17 +295,20 @@ public static class Modes
                 Temporary = dto.Temporary
             });
         }
+        if (skipped.Count > 0) problem = "跳过 " + skipped.Count + " 条：" + string.Join("；", skipped);
         return result;
     }
 
     /// <summary>
     /// 自检用测试缝（V3.29.25）：对一段 modes.json 文本跑同一套 DTO → 语义校验，
-    /// 不读磁盘、不影响线上 <see cref="All"/>。用来钉住"漏写必填项/非法 kind 必须整份拒收"。
+    /// 不读磁盘、不影响线上 <see cref="All"/>。<paramref name="problem"/> 是"被跳过的条目"汇总：
+    /// 全坏时等于整份失败，部分坏时只是提示（V3.29.26 起逐条拒收）。
     /// </summary>
     internal static List<ModePreset> ParseForTest(string json, out string problem)
     {
         var doc = JsonSerializer.Deserialize<ModesDocument>(json, JsonOptions);
-        return Materialize(doc, out problem);
+        var modes = Materialize(doc, out problem);
+        return modes;
     }
 
     /// <summary>
