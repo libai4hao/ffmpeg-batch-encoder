@@ -3,6 +3,7 @@
 - 日期：2026-12-07（修订版；上一版基线 V3.29.15）
 - 核对对象：工作区 `main` @ `d423e9f`，包版本 3.29.20（`VERSION.txt`）
 - 取代：`FBE-V3.30-Architecture-Pack` 中与代码不符的部分（见 §2）；WPF 前端与 OLE 拖放接收端作废（§1）
+- 版本漂移：本文核对于 3.29.20；之后到 3.29.26 的改动见 `CHANGELOG.md`（V3.29.21–V3.29.26），本文未逐条复核，引用前先对一下当前代码
 - 方法与限制：静态阅读（`queue/src` 全部核心文件、三个引擎的清单与队列接口段、`Publish-Queue.ps1`、`Repair-ResumeManifest.ps1`、README/CHANGELOG）+ 实跑 `Test-Docs-Consistency.ps1`（PASS 38 / FAIL 0）。**未构建、未跑 `selftest` 与引擎自检**；"已验证"指读到了对应代码行。
 
 ## 1. 方向与边界
