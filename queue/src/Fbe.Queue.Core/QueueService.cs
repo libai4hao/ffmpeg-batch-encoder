@@ -1043,7 +1043,10 @@ public sealed class QueueService : IDisposable
             _store.Save(_snapshot);
         }
 
-        var running = _runningGroup;
+        // V3.29.25：读 _runningGroup 也进锁。写点在 _gate 内（worker 收尾置空），锁外读引用
+        // 与置空竞态时可能拿到"刚要清掉"的组、取消文件写到已结束的段上。
+        RunGroup? running;
+        lock (_gate) { running = _runningGroup; }
         if (running is not null && running.Segments.Count > 0)
         {
             WriteCancelFile(running.Segments[0]);
@@ -1755,7 +1758,9 @@ public sealed class QueueService : IDisposable
         _shutdownDone = true;
 
         // 先请求协作取消，再等 worker：反过来的话 worker 只会在超时之后才被要求取消。
-        var running = _runningGroup;
+        // 读引用进锁（同 CancelBatch），避免与 worker 收尾的置空竞态。
+        RunGroup? running;
+        lock (_gate) { running = _runningGroup; }
         if (running is not null && running.Segments.Count > 0)
         {
             WriteCancelFile(running.Segments[0]);

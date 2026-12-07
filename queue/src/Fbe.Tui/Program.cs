@@ -63,7 +63,9 @@ public static class Program
         // 而不是等 Terminal.Gui 接管终端之后再抛——那时错误信息会糊在备用屏上。
         try
         {
-            _ = new QueueStore(stateDir).Load();
+            // stateDir 上面已经 ??= 兜过默认值，这里用 ! 告诉编译器"确实非空"，
+            // 而不是让 CS8604 挂在构建输出里（V3.29.25 起流水线用 -warnaserror）。
+            _ = new QueueStore(stateDir!).Load();
         }
         catch (QueueSchemaTooNewException ex)
         {

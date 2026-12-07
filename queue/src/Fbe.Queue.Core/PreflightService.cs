@@ -297,7 +297,6 @@ public sealed class PreflightService
         var consoleLog = Path.Combine(jobDir, "pwsh-console.log");
 
         PrunePreflightDirs();
-        Directory.CreateDirectory(jobDir);
 
         List<string> args;
         try
@@ -313,8 +312,28 @@ public sealed class PreflightService
         // -Plan 只做计划不落产物；与 -QueueResultPath 同用已在 V3.28.1 实测通过。
         args.Add("-Plan");
 
-        var exitCode = RunProcess(_runner.PwshPath, args, jobDir, consoleLog, options.PlanTimeoutSeconds,
-            cancellationToken, out var tail);
+        var exitCode = 0;
+        string tail = "";
+        try
+        {
+            Directory.CreateDirectory(jobDir);
+            exitCode = RunProcess(_runner.PwshPath, args, jobDir, consoleLog, options.PlanTimeoutSeconds,
+                cancellationToken, out tail);
+        }
+        catch (OperationCanceledException)
+        {
+            // 取消要原样冒上去，调用方靠它区分"没结论"和"预检坏了"。
+            DiscardJobDir(jobDir);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // V3.29.25：预检的契约是"失败只降级、不阻断"。建目录失败（权限/盘满）或进程起不来
+            // （pwsh 被删、句柄不足）以前会直接把异常抛给 UI，整条预检链路跟着断。这里统一降级成
+            // Unavailable，让调用方照常展示"预检不可用"。
+            DiscardJobDir(jobDir);
+            return new PlanChunk { Unavailable = $"视频预检不可用（{ex.GetType().Name}）：{ex.Message}" };
+        }
 
         // 取消：这次没结论，也不算失败。临时目录丢掉，异常交给调用方收尾。
         if (exitCode == PreflightCancelledExit)

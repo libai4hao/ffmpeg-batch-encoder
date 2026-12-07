@@ -2,7 +2,7 @@
 
 本文是这套工具的**设计说明**：为什么这样切分、每条策略守什么底线、下一步往哪走。使用方式、参数、示例见根目录 `README.md`；分辨率数字见 `Resolution-Guide.md`；代码结构见 `docs/CODE-MAP.md`。
 
-当前代码版本 V3.29.24（2026-12-08），配套 FFmpeg 2026-11-11 与 libvips 8.18.8 实测；本文只写架构约束与取舍，逐版变化见 `CHANGELOG.md`，V3.30 的方向与取舍见 `docs/ARCHITECTURE-V3.30.md` 与 `docs/ADR-V3.30.md`。**图片压缩子系统已交付到 Phase 5 的 TIFF/BMP/AVIF 输入 + 基准脚本 + 受限并发**：`Compress-Image.ps1` 支持静态图批量压缩、清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers` 默认 1（串行）可按需并发；`Benchmark-Image-Profile.ps1` 用真实流水线跑质量/体积/内存矩阵；实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`，本文 §10 只写架构约束。
+当前代码版本 V3.29.25（2026-12-08），配套 FFmpeg 2026-11-11 与 libvips 8.18.8 实测；本文只写架构约束与取舍，逐版变化见 `CHANGELOG.md`，V3.30 的方向与取舍见 `docs/ARCHITECTURE-V3.30.md` 与 `docs/ADR-V3.30.md`。**图片压缩子系统已交付到 Phase 5 的 TIFF/BMP/AVIF 输入 + 基准脚本 + 受限并发**：`Compress-Image.ps1` 支持静态图批量压缩、清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers` 默认 1（串行）可按需并发；`Benchmark-Image-Profile.ps1` 用真实流水线跑质量/体积/内存矩阵；实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`，本文 §10 只写架构约束。
 
 ## 1. 目标与边界
 

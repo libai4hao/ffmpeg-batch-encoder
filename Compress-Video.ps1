@@ -351,7 +351,7 @@ if ($script:ListMode) {
         if (-not $listSeen.Add($full)) { continue }
         if (-not (Test-VideoFileName ([IO.Path]::GetFileName($full)))) { $listSkipped.Add("$full（非视频扩展名）"); continue }
         if ($listOutputPrefix -and $full.StartsWith($listOutputPrefix, [StringComparison]::OrdinalIgnoreCase)) { $listSkipped.Add("$full（位于输出目录内）"); continue }
-        if ([IO.Path]::GetFileName($full) -match '(?i)\.partial\.mp4(?:\.estimate\.mp4)?$') { $listSkipped.Add("$full（中断残留的临时文件）"); continue }
+        if ([IO.Path]::GetFileName($full) -match '(?i)\.partial(?:\.retry\d+)?\.mp4(?:\.estimate\.mp4)?$') { $listSkipped.Add("$full（中断残留的临时文件）"); continue }
         $listItems.Add((Get-Item -LiteralPath $full))
     }
     if ($listItems.Count -eq 0) { throw "输入列表里没有可处理的视频文件：$InputListPath" }
@@ -2198,7 +2198,7 @@ function Get-VideoFiles([string]$Path, [bool]$Recurse, [bool]$IsDirectory) {
             # Products and leftovers of this kit only ever sit beside the sources in source-output mode.
             # The filter is scoped to that mode: in external mode a user file that happens to be named
             # "xxx.partial.mp4" is a normal source and must not disappear from the scan without a word.
-            if ($item.Name -match '(?i)\.partial\.mp4(?:\.estimate\.mp4)?$') { $ownProducts.Add($item); continue }
+            if ($item.Name -match '(?i)\.partial(?:\.retry\d+)?\.mp4(?:\.estimate\.mp4)?$') { $ownProducts.Add($item); continue }
             if (Test-Path -LiteralPath ($item.FullName + ".ffmpeg-batch.json")) { $ownProducts.Add($item); continue }
             # V3.29.14：清单集中存放时，靠"产物旁边有没有 sidecar"认不出自己的产物了。
             # 产物自己就是清单的命名键（清单名 = 产物路径哈希），直接按这个文件算回去。
@@ -3842,6 +3842,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             # 重试产物必须保留原扩展名：ffmpeg 靠扩展名认输出容器，xxx.mp4.retry1 会直接
             # "Unable to find a suitable output format"（实测退出码 -22）。
             $retryTemp = [IO.Path]::Combine([IO.Path]::GetDirectoryName($temp), ([IO.Path]::GetFileNameWithoutExtension($temp) + ".retry$attemptNo" + [IO.Path]::GetExtension($temp)))
+            # V3.29.25：重试产物也登记——它同样可能因强杀/掉电留在磁盘上，只有登记过的路径
+            # 才会被队列的强杀清理回收（清理只认 <jobId>.temps.txt，不做通配）。
+            Register-QueueTemp -Path $retryTemp
             try { if (Test-Path -LiteralPath $retryTemp) { Remove-Item -LiteralPath $retryTemp -Force } } catch { Write-SwallowedException "delete-stale-retry-temp" $_.Exception.Message }
             # 参数就地抬高：后续的清单指纹、CSV 行、ffmpeg 参数日志都读这几个变量，必须记成实际用的值。
             $AmfQpI = $nextQpI; $AmfQpP = $nextQpP; $CRF = $nextCrf
@@ -4402,6 +4405,9 @@ try {
         # Low-gain skips are protective, not failures: the source is untouched and nothing is wrong.
         # They are counted separately so "why did 40 files not shrink?" has an answer in the summary.
         lowGainSkipCount = @($script:Rows | Where-Object { $_.Status -in @("SKIPPED_NOT_SMALLER","SKIPPED_ESTIMATED_LOW_GAIN") }).Count
+        # V3.29.25：显式 -Encoder amf-hevc 遇 10-bit 源会整片 SKIPPED_AMF_10BIT（保护性跳过，不是失败），
+        # 以前这个数只散在 WARN 里，整批 10-bit 一张片没出时汇总上看不出来。单列出来。
+        amf10BitSkipCount = @($script:Rows | Where-Object { $_.Status -eq "SKIPPED_AMF_10BIT" }).Count
         minGainPercent = $MinGainPercent
         resolutionBreakdown = $resolutionSummary
         sourceTotalMB = [math]::Round($sourceBytesAll / 1MB,2)
@@ -4415,6 +4421,9 @@ try {
     }
     $summary | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:SummaryFile -Encoding UTF8
     $script:SummaryWritten = $true
+    if ($summary.amf10BitSkipCount -gt 0) {
+        Write-Log ("本批有 {0} 个 10-bit 源在 AMF 下保护性跳过（未产出）：显式 -Encoder amf-hevc 不处理 10-bit，改用默认 auto / x265 才会走 Main10" -f $summary.amf10BitSkipCount) "WARN" "batch-amf-10bit-skips" @{ count = $summary.amf10BitSkipCount }
+    }
     $verifiedSavingsBytes = Get-VerifiedSavings -SourceBytes $verifiedSourceBytes -OutputBytes $verifiedOutputBytes
     Write-Log ("本批净值：源 {0} → 已验证产物 {1}，减少 {2}（{3:N2}%）| 耗时 {4} | 平均 {5:N2} 倍速" -f (Format-ByteSize $verifiedSourceBytes),(Format-ByteSize $verifiedOutputBytes),(Format-ByteSize $verifiedSavingsBytes),$verifiedReductionPercent,(Format-Clock $batchElapsed.TotalSeconds),$(if ($batchElapsed.TotalSeconds -gt 0) { [double](Get-SafeSum -Items $verifiedRows -Property "DurationSeconds") / $batchElapsed.TotalSeconds } else { 0 })) "INFO" "batch-net" @{ verifiedSourceBytes=$verifiedSourceBytes; verifiedOutputBytes=$verifiedOutputBytes; savedBytes=$verifiedSavingsBytes; verifiedReductionPercent=$verifiedReductionPercent; elapsedSeconds=[math]::Round($batchElapsed.TotalSeconds,1) } -Key -Tone ok
     Write-Log "批次结束 | 发现=$($files.Count) 成功=$success 失败=$failed 跳过=$skipped | 新编码输出=$(Format-ByteSize $outputBytesAll) | 已验证输出=$(Format-ByteSize $verifiedOutputBytes) | 已验证压缩率=$verifiedReductionPercent% | 完整解码验证=$($fullDecodeVerifiedRows.Count)/$($verifiedRows.Count)（仅结构 $($structureOnlyRows.Count)，等级未知 $($unknownValidationRows.Count)） | 报告=$script:CsvFile" "INFO" "batch-finish" @{ filesFound=$files.Count; success=$success; failed=$failed; skipped=$skipped; encodedOutputBytes=$outputBytesAll; verifiedOutputBytes=$verifiedOutputBytes; verifiedSourceBytes=$verifiedSourceBytes; verifiedFileCount=$verifiedRows.Count; fullDecodeVerifiedFileCount=$fullDecodeVerifiedRows.Count; structureOnlyFileCount=$structureOnlyRows.Count; unknownValidationFileCount=$unknownValidationRows.Count; summary=$script:SummaryFile; report=$script:CsvFile } -Key -Tone batch

@@ -229,6 +229,17 @@ public static class Modes
             if (string.IsNullOrWhiteSpace(dto.Id)) { problem = "有条目缺 id"; return new List<ModePreset>(); }
             if (!seen.Add(dto.Id)) { problem = $"id 重复：{dto.Id}"; return new List<ModePreset>(); }
             if (!Enum.TryParse<MediaKind>(dto.Kind, true, out var kind)) { problem = $"{dto.Id} 的 kind 不认识：{dto.Kind}"; return new List<ModePreset>(); }
+            // V3.29.25：TryParse 对数字字符串也返回 true（"999" → 未定义值），且 "None" 本身是合法枚举。
+            // 这两种都会让下游 switch 落到 default、把未知类型当混合模式用，必须在这里拒收。
+            if (!Enum.IsDefined(kind) || kind == MediaKind.None) { problem = $"{dto.Id} 的 kind 不是有效的媒体类型：{dto.Kind}"; return new List<ModePreset>(); }
+            var wantsVideo = kind is MediaKind.Video or MediaKind.Mixed;
+            var wantsAudio = kind is MediaKind.Audio or MediaKind.Mixed;
+            // V3.29.24 起的字段本意是"漏写要认出来"，但这两个以前是非空 int/double：漏写静默变 0，
+            // 而 0% 收益门槛 = 几乎不跳过、整批重编码（V3.29.25 改可空 + 必填校验）。
+            if (wantsVideo && dto.VideoMinGainPercent is null) { problem = $"{dto.Id} 缺少 videoMinGainPercent"; return new List<ModePreset>(); }
+            if (wantsAudio && dto.AudioMinGainPercent is null) { problem = $"{dto.Id} 缺少 audioMinGainPercent"; return new List<ModePreset>(); }
+            if (dto.VideoMinGainPercent is int gainV && (gainV < 0 || gainV > 100)) { problem = $"{dto.Id} 的 videoMinGainPercent 超出 0..100：{gainV}"; return new List<ModePreset>(); }
+            if (dto.AudioMinGainPercent is double gainA && (gainA < 0 || gainA > 100)) { problem = $"{dto.Id} 的 audioMinGainPercent 超出 0..100：{gainA}"; return new List<ModePreset>(); }
             var encoder = string.IsNullOrWhiteSpace(dto.Encoder) ? "auto" : dto.Encoder.Trim();
             if (!string.Equals(encoder, "auto", StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(encoder, "x265", StringComparison.OrdinalIgnoreCase))
@@ -249,11 +260,11 @@ public static class Modes
                 Kind = kind,
                 Aliases = dto.Aliases ?? Array.Empty<string>(),
                 VideoProfile = dto.VideoProfile ?? "",
-                VideoMinGainPercent = dto.VideoMinGainPercent,
+                VideoMinGainPercent = dto.VideoMinGainPercent ?? 0,
                 ImageProfile = dto.ImageProfile ?? "",
                 ImageTargetFormat = string.IsNullOrWhiteSpace(dto.ImageTargetFormat) ? "" : dto.ImageTargetFormat,
                 AudioPreset = dto.AudioPreset ?? "",
-                AudioMinGainPercent = dto.AudioMinGainPercent,
+                AudioMinGainPercent = dto.AudioMinGainPercent ?? 0,
                 Encoder = encoder,
                 AmfQpI = dto.AmfQpI,
                 AmfQpP = dto.AmfQpP,
@@ -261,6 +272,16 @@ public static class Modes
             });
         }
         return result;
+    }
+
+    /// <summary>
+    /// 自检用测试缝（V3.29.25）：对一段 modes.json 文本跑同一套 DTO → 语义校验，
+    /// 不读磁盘、不影响线上 <see cref="All"/>。用来钉住"漏写必填项/非法 kind 必须整份拒收"。
+    /// </summary>
+    internal static List<ModePreset> ParseForTest(string json, out string problem)
+    {
+        var doc = JsonSerializer.Deserialize<ModesDocument>(json, JsonOptions);
+        return Materialize(doc, out problem);
     }
 
     /// <summary>
@@ -365,13 +386,13 @@ public static class Modes
         [JsonPropertyName("aliases")] public string[]? Aliases { get; set; }
         [JsonPropertyName("encoder")] public string? Encoder { get; set; }
         [JsonPropertyName("videoProfile")] public string? VideoProfile { get; set; }
-        [JsonPropertyName("videoMinGainPercent")] public int VideoMinGainPercent { get; set; }
+        [JsonPropertyName("videoMinGainPercent")] public int? VideoMinGainPercent { get; set; }
         [JsonPropertyName("amfQpI")] public int? AmfQpI { get; set; }
         [JsonPropertyName("amfQpP")] public int? AmfQpP { get; set; }
         [JsonPropertyName("imageProfile")] public string? ImageProfile { get; set; }
         [JsonPropertyName("imageTargetFormat")] public string? ImageTargetFormat { get; set; }
         [JsonPropertyName("audioPreset")] public string? AudioPreset { get; set; }
-        [JsonPropertyName("audioMinGainPercent")] public double AudioMinGainPercent { get; set; }
+        [JsonPropertyName("audioMinGainPercent")] public double? AudioMinGainPercent { get; set; }
         [JsonPropertyName("temporary")] public bool Temporary { get; set; }
     }
 }

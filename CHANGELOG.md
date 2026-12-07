@@ -1,5 +1,47 @@
 # Changelog
 
+## V3.29.25 — 复审 Should fix 第二批（2026-12-08）
+
+同一轮只读复审里除 8 条 Must fix 之外的剩余项，按"并发正确性 → 数据校验 → 引擎 → 门禁"分四组落地。
+
+### C# 并发（A 组）
+- `EngineRunner.ForceKill`：`KillAttempted` 的"检查再置位"改 `Interlocked.CompareExchange`。UI 手动强杀与 worker 宽限超时会同时进来，以前两个线程都能通过检查，重复 `TerminateJobObject`/`Kill` 同一棵树。
+- `RunningJob.CancelRequestedUtc`：`DateTime?` 是 16 字节结构，跨线程读写可能读到撕裂值。改 `long` ticks + `Interlocked`，并补 `MarkCancelRequested`（等价 `??=`，并发下保留最早一次）。
+- 作业对象工厂移进 `try`：`new Process{}` 之后才调工厂，工厂抛异常时 Process 句柄无人释放。
+- 强杀后清理临时产物：`Thread.Sleep(20)×100` 改 `await Task.Delay`。它跑在派发线程的 `finally` 里，原来最多把下一批拖住 2 秒。
+- `QueueService.CancelBatch` / `Shutdown`：读 `_runningGroup` 进 `_gate`（写点在锁内），消除与 worker 收尾置空的竞态。
+- `CleanupRegisteredTemps` 相应改为 `CleanupRegisteredTempsAsync`，自检调用点走 `GetAwaiter().GetResult()`。
+
+### 数据层（B 组）
+- `modes.json` 的 `videoMinGainPercent` / `audioMinGainPercent` 改可空 + 按 `kind` 必填校验：漏写不再静默变 0（0% 门槛 = 几乎不跳过、整批重编码），并校验 0..100。
+- `kind` 解析后加 `Enum.IsDefined(kind) && kind != MediaKind.None`：`Enum.TryParse` 会把 `"999"` 收成未定义值、`"None"` 本身是合法枚举。
+- `QueueStore.Save`：`File.Replace` 遇 `IOException`/`UnauthorizedAccessException`/`PlatformNotSupportedException` 时回退"旧文件 → `.bak` + 临时文件 → 目标"，兜底失败则删 `.tmp` 再抛（以前整次 Save 失败且 `.tmp` 残留）。
+- `PreflightService`：建目录与 `RunProcess` 进 `try`，技术性失败降级为 `Unavailable`（契约是"预检失败只降级不阻断"），取消仍原样冒上去。
+
+### 视频引擎（D 组）
+- 低收益重试的 `<base>.partial.retryN.mp4`：`Register-QueueTemp` 登记 + 两处源扫描排除正则补 `(?:\.retry\d+)?`。以前只登记主临时文件，强杀/掉电后重试残留会被下次当新源重压。
+- `SKIPPED_AMF_10BIT` 进 summary（`amf10BitSkipCount`）并单独留 WARN：显式 `-Encoder amf-hevc` 遇 10-bit 源整片跳过，以前汇总上完全看不出来。
+
+### 音频引擎（F 组）
+- `portable-aac` 补 `-map 0:v -c:v copy -disposition:v:0 attached_pic`：M4A 用 covr 携带封面，以前静默丢掉。`compact-opus` 不映射并在注释里写明原因（Ogg 容器不接收独立视频流）。
+- 无损白名单补 `tak`/`als`/`shn`：这三个以前被判"有损源"，`archive` 预设直接 `SKIPPED_ALREADY_LOSSY`。
+
+### 脚本与门禁（G/H 组）
+- `Search-Logs -ExportCsv`：`Source`/`Message`/`Details` 等列以 `= + - @` 开头时加前导单引号（Excel 公式注入）。
+- `Invoke-Pipeline.Invoke-Child`：加 30 分钟有界等待，超时强杀并返回 `-1`（原来 Build/SelfTest/Docs/Publish 任一卡死就永久挂起）。
+- 测试判定补"零断言 + 非零退出 = FAIL"：堵"脚本静默 `exit 1` 但没打 `[FAIL]`"被记成 OK 的假绿；有 `[PASS]` 行的脚本仍按文本判定，避免误伤"最后一次原生调用退出码"。
+- `Repair-ResumeManifest`：临时文件改唯一名 + `File.Move(overwrite)`，并发修复不再互相覆盖同一份 `<清单>.partial`。
+- 主流水线 Build 开 `-warnaserror`，同时消掉 `Program.cs` 的 CS8604（`stateDir!`）。
+- `Test-Docs-Consistency` 新增 3 条"设计对齐"断言：`queue/modes.json` 电影 QP 是 22/24、引擎内存在 `movie = @{ I = 22; P = 24 }` 映射、三份文档都写了 22/24。40 项 → 43 项。
+
+### 自检
+- 新增三条模式数据断言（合法对照组、漏写门槛必填项、`kind=999`/`None`），`SelfTest` 声明 183/205 → 186/208，`queue/README`、`CODE-MAP`、`QUICKSTART`、根 `README` 的计数同步。
+
+**仍未做**：review 里的图片并发面（source 模式 TOCTOU、重叠输入 FullName 去重）、`Compress-AudioForUpload` 整段重构（per-file try + 原子发布 + 超时 + 多音轨告警）、`Compress-Video` 编码路径统一走 `ArgumentList`、AMF 续跑按 `actualEncoder` 决定比较项、`Search-Logs` 内存口径、`pr.yml` 纳入引擎测试。这些改动面更大，留待下一轮单独做。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`fbe-queue selftest` 186/186、`selftest --engines --strict-skip` 208/208；`Test-Docs-Consistency` 43/43；`Test-Publish-Atomically` 9/9；`Test-Regression` 全通过；`Test-Audio-Encode` 23/23、`Test-Audio-Routing` 15/15；`Test-Image-Source-Output` 21/21；`Test-Media-Contract` 64/65（1 条既有 WARN）；`Test-Queue-Machine-Interface` 38/38；`Test-RepairManifest-Roundtrip` 7/7；改动的 `.ps1` 在 pwsh 7.6 与 5.1 下语法解析 0 错误。
+
+
 ## V3.29.24 — 复审 8 条 Must fix 落地（2026-12-08）
 
 一轮只读全仓复审（设计 + 实现 + 五轴 code review）挑出的 8 条 Must fix，逐条修掉。改动集中在跨线程/跨进程边界、反序列化合法性、以及"文档说做了、实际只在一个入口做"的漂移。

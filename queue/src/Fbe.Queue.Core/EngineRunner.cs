@@ -392,10 +392,37 @@ public sealed class EngineRunner
         /// <summary>AssignProcessToJobObject 是否成功。取消回退必须靠它选路，不能靠 Terminate 的返回值。</summary>
         public bool JobAssigned { get; set; }
 
-        public DateTime? CancelRequestedUtc { get; set; }
+        private long _cancelRequestedTicks;
+        private int _killAttempted;
 
-        /// <summary>强杀只做一次。以前超时分支每 200ms 重进，日志和 API 调用都会无限重复。</summary>
-        public bool KillAttempted { get; set; }
+        /// <summary>
+        /// 取消请求时间。UI 线程（RequestCancel）、引擎线程（宽限计时）、关闭流程会并发读写，
+        /// 而 <c>Nullable&lt;DateTime&gt;</c> 是 16 字节结构，无同步读写可能读到撕裂值、让宽限计时错乱。
+        /// V3.29.25 起改 ticks + Interlocked：读是原子快照，写保留第一次。
+        /// </summary>
+        public DateTime? CancelRequestedUtc
+        {
+            get
+            {
+                var ticks = Interlocked.Read(ref _cancelRequestedTicks);
+                return ticks == 0 ? null : new DateTime(ticks, DateTimeKind.Utc);
+            }
+            set => Interlocked.Exchange(ref _cancelRequestedTicks, value?.Ticks ?? 0);
+        }
+
+        /// <summary>只在还没记过时写入（等价 <c>??=</c>）：并发下保留最早一次取消时间。</summary>
+        public bool MarkCancelRequested(DateTime utc) =>
+            Interlocked.CompareExchange(ref _cancelRequestedTicks, utc.Ticks, 0) == 0;
+
+        /// <summary>强杀是否已经发起过（日志/结果里读快照用）。</summary>
+        public bool KillAttempted => Volatile.Read(ref _killAttempted) != 0;
+
+        /// <summary>
+        /// 抢占"这次强杀由我发起"。UI 手动强杀与 worker 宽限超时会同时进来，只有第一个返回 true；
+        /// 以前是 <c>if (KillAttempted) return; KillAttempted = true;</c>，两个线程都能通过检查，
+        /// 于是重复 TerminateJobObject / Kill 同一棵树（V3.29.25）。
+        /// </summary>
+        public bool TryMarkKillAttempted() => Interlocked.CompareExchange(ref _killAttempted, 1, 0) == 0;
 
         /// <summary>强杀走通的路（job / tree / job+tree / none）。</summary>
         public string? KillPath { get; set; }
@@ -410,7 +437,7 @@ public sealed class EngineRunner
     public bool RequestCancel(RunGroup group)
     {
         if (!_running.TryGetValue(group.Id, out var job)) return false;
-        job.CancelRequestedUtc ??= DateTime.UtcNow;
+        job.MarkCancelRequested(DateTime.UtcNow);
         try
         {
             // 引擎在文件边界检查取消文件，退出码 90
@@ -442,8 +469,7 @@ public sealed class EngineRunner
     /// </summary>
     private static void ForceKill(RunningJob job, string reason)
     {
-        if (job.KillAttempted) return;
-        job.KillAttempted = true;
+        if (!job.TryMarkKillAttempted()) return;
 
         var killedByJob = false;
         if (job.JobAssigned)
@@ -572,7 +598,26 @@ public sealed class EngineRunner
         foreach (var arg in args) psi.ArgumentList.Add(arg);
 
         var process = new Process { StartInfo = psi };
-        var jobObject = _jobFactory();
+        // V3.29.25：作业对象工厂也必须在 try 里。以前先 new Process 再调工厂，工厂抛异常时
+        // Process 句柄和作业对象都没人释放（外层只兜 process.Start() 的异常）。
+        IJobObject jobObject;
+        try
+        {
+            jobObject = _jobFactory();
+        }
+        catch (Exception ex)
+        {
+            process.Dispose();
+            LogLine(logPath, $"[queue] 无法创建作业对象：{ex.GetType().Name}: {ex.Message}");
+            return new EngineOutcome
+            {
+                ExitCode = -1,
+                Status = "failed",
+                ResultMissing = true,
+                LogPath = logPath,
+                ErrorTail = $"无法创建作业对象：{ex.Message}"
+            };
+        }
 
         bool started;
         try
@@ -722,7 +767,7 @@ public sealed class EngineRunner
             // 引擎被强杀时它的 finally 不会执行，.partial 会留在磁盘上。
             // 只删引擎登记过的路径（<jobId>.temps.txt），不按 *.partial.* 通配扫描：
             // 用户自己的 xxx.partial.mp4 是合法源文件，通配清理会误删。
-            if (job.KillAttempted) CleanupRegisteredTemps(jobId, resultPath, logPath);
+            if (job.KillAttempted) await CleanupRegisteredTempsAsync(jobId, resultPath, logPath).ConfigureAwait(false);
 
             process.Dispose();
         }
@@ -789,7 +834,7 @@ public sealed class EngineRunner
     /// 强杀之后清理引擎登记过的临时产物。清单由引擎自己写在 result.json 同目录的 &lt;jobId&gt;.temps.txt，
     /// 一行一个绝对路径。只删文件名里带 ".partial" 的路径——清单万一被写坏也不会波及真实产物。
     /// </summary>
-    internal static void CleanupRegisteredTemps(string jobId, string resultPath, string logPath)
+    internal static async Task CleanupRegisteredTempsAsync(string jobId, string resultPath, string logPath)
     {
         try
         {
@@ -816,7 +861,12 @@ public sealed class EngineRunner
                     // Windows 语义：还有别的句柄（刚被杀掉的 ffmpeg、杀软扫描、索引器）时，
                     // Delete 会返回成功但文件进入"删除挂起"，要等最后一个句柄关闭才真消失。
                     // 这里短暂等一下再判，删不掉就如实算"未删"，不把没做到的事记成做到。
-                    for (var i = 0; i < 100 && File.Exists(path); i++) System.Threading.Thread.Sleep(20);
+                    // V3.29.25：改 await Task.Delay——以前 Thread.Sleep(20)×100 同步阻塞最多 2 秒，
+                    // 而这个方法跑在派发线程的 finally 里，会把整条队列的下一批一起拖住。
+                    for (var i = 0; i < 100 && File.Exists(path); i++)
+                    {
+                        await Task.Delay(20).ConfigureAwait(false);
+                    }
                     if (File.Exists(path))
                     {
                         skipped++;

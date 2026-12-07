@@ -508,7 +508,28 @@ foreach ($file in $referenceFiles) {
 }
 Assert-That ($deadRefs.Count -eq 0) "文档引用 / 《…》点名的文档都在 docs 下" ("找不到：" + (($deadRefs | Select-Object -Unique) -join "；"))
 
-# 9.5 自计数：README 写的"N 项断言"必须等于本脚本实际断言数（含这一条自己）。
+# 9.5 电影 QP：modes.json ↔ 引擎映射 ↔ 文档三处同值（V3.29.25）。
+# 复审的头号担忧就是这条漂移——文档说 22/24、队列按 22/24 传，而引擎直调仍跑 24/26，
+# 且没有任何断言覆盖。三处必须一起动，才算"设计↔实现对齐"。
+$modesJsonPath = Join-Path $repo "queue\modes.json"
+$movieQp = ""
+if (Test-Path -LiteralPath $modesJsonPath -PathType Leaf) {
+    $modesDoc = Get-Content -LiteralPath $modesJsonPath -Raw | ConvertFrom-Json
+    $movieMode = @($modesDoc.modes | Where-Object { $_.id -eq "video-movie" }) | Select-Object -First 1
+    if ($null -ne $movieMode) { $movieQp = "{0}/{1}" -f $movieMode.amfQpI, $movieMode.amfQpP }
+}
+Assert-That ($movieQp -eq "22/24") "设计对齐 / queue/modes.json 电影 QP 是 22/24" ("实际 $movieQp")
+$engineQpMap = $videoText -match '(?s)movie\s*=\s*@\{\s*I\s*=\s*22;\s*P\s*=\s*24\s*\}'
+Assert-That $engineQpMap "设计对齐 / 引擎内有 movie=22/24 的 profile→QP 映射（直调也生效）" "Compress-Video.ps1 里找不到该映射"
+$qpDocHits = @(
+    @{ Label = "queue/README"; Body = $queueReadme },
+    @{ Label = "docs/QUICKSTART.md"; Body = $quickstart },
+    @{ Label = "docs/CODE-MAP.md"; Body = $map }
+) | Where-Object { $_.Body -match "22/24" }
+Assert-That ($qpDocHits.Count -eq 3) "设计对齐 / 三份文档都写了电影 QP 22/24" (
+    "命中 " + $qpDocHits.Count + " 份：" + (($qpDocHits | ForEach-Object { $_.Label }) -join "、"))
+
+# 9.6 自计数：README 写的"N 项断言"必须等于本脚本实际断言数（含这一条自己）。
 # 没有它，9.1-9.4 只保证"几处互相一致"，而它们可以一起落后于实际断言数。
 $declaredTotal = if ($readmeDocCount.Success) { [int]$readmeDocCount.Groups[1].Value } else { -1 }
 $actualTotal = $passed + $failures.Count + 1

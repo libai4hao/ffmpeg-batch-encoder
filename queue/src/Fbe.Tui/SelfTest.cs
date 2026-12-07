@@ -183,10 +183,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 183;
+    public const int CoreCheckCount = 186;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 205;
+    public const int EngineCheckCount = 208;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -407,6 +407,37 @@ public static class SelfTest
             && Modes.Find("archive")?.Id == "audio" && Modes.Find("实拍")?.Id == "video",
             $"movie→{Modes.Find("movie")?.Id} 电影→{Modes.Find("电影")?.Id} " +
             $"photo→{Modes.Find("photo")?.Id} archive→{Modes.Find("archive")?.Id}");
+
+        // V3.29.25：modes.json 的"漏写/写错必须整份拒收"。以前 videoMinGainPercent 是非空 int，
+        // 漏写静默变 0（= 几乎不跳过、整批重编码）；kind 用 Enum.TryParse 也会把 "999" 收成未定义值。
+        var okMode = Modes.ParseForTest(
+            """{ "schema": 1, "modes": [ { "id": "video", "kind": "video", "videoProfile": "live", "videoMinGainPercent": 5 } ] }""",
+            out var okProblem);
+        Add("模式", "合法的最小模式条目能解析（对照组）",
+            okMode.Count == 1 && okProblem.Length == 0,
+            $"count={okMode.Count} problem={okProblem}");
+
+        var noGain = Modes.ParseForTest(
+            """{ "schema": 1, "modes": [ { "id": "video", "kind": "video", "videoProfile": "live" } ] }""",
+            out var noGainProblem);
+        var noAudioGain = Modes.ParseForTest(
+            """{ "schema": 1, "modes": [ { "id": "audio", "kind": "audio", "audioPreset": "archive" } ] }""",
+            out var noAudioGainProblem);
+        Add("模式", "漏写 videoMinGainPercent / audioMinGainPercent 整份拒收（不再静默当 0%）",
+            noGain.Count == 0 && noGainProblem.Contains("videoMinGainPercent")
+            && noAudioGain.Count == 0 && noAudioGainProblem.Contains("audioMinGainPercent"),
+            $"video: count={noGain.Count} {noGainProblem} | audio: count={noAudioGain.Count} {noAudioGainProblem}");
+
+        var badKindNumber = Modes.ParseForTest(
+            """{ "schema": 1, "modes": [ { "id": "x", "kind": "999", "videoMinGainPercent": 5 } ] }""",
+            out var badKindNumberProblem);
+        var badKindNone = Modes.ParseForTest(
+            """{ "schema": 1, "modes": [ { "id": "x", "kind": "None", "videoMinGainPercent": 5 } ] }""",
+            out var badKindNoneProblem);
+        Add("模式", "kind 为数字字符串或 None 时拒收（TryParse 会把它们收成未定义值）",
+            badKindNumber.Count == 0 && badKindNumberProblem.Contains("kind")
+            && badKindNone.Count == 0 && badKindNoneProblem.Contains("kind"),
+            $"999: {badKindNumberProblem} | None: {badKindNoneProblem}");
 
         var stateMode = Path.Combine(state, "mode");
         var storeMode = new QueueStore(stateMode);
@@ -1926,7 +1957,7 @@ public static class SelfTest
         File.WriteAllLines(Path.Combine(registryRoot, "job-temps.temps.txt"),
             new[] { ownedPartial, realOutput, missingPartial });
         var tempLog = Path.Combine(logs, "cancel-temps.log");
-        EngineRunner.CleanupRegisteredTemps("job-temps", resultPath, tempLog);
+        EngineRunner.CleanupRegisteredTempsAsync("job-temps", resultPath, tempLog).GetAwaiter().GetResult();
 
         // 删掉的判定给一点宽限：Windows 上删除可能因外部句柄"挂起"，等一会儿才真消失
         var partialGone = !File.Exists(ownedPartial);

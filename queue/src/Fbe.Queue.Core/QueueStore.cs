@@ -196,8 +196,29 @@ public sealed class QueueStore
 
             if (File.Exists(SnapshotPath))
             {
-                // Replace = 原子替换并把旧文件留成 .bak
-                File.Replace(tmp, SnapshotPath, BackupPath, ignoreMetadataErrors: true);
+                try
+                {
+                    // Replace = 原子替换并把旧文件留成 .bak
+                    File.Replace(tmp, SnapshotPath, BackupPath, ignoreMetadataErrors: true);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+                {
+                    // V3.29.25：ReplaceFile 在目标被占用（杀软/索引器/另一个查看器）或文件系统不支持时
+                    // 会抛 IOException。以前整个 Save 直接失败、.tmp 留在磁盘上，下一次写入又覆盖它——
+                    // 调用方只看到"保存失败"，队列进度其实还停在上一版。这里退回"先动旧文件再改名"，
+                    // 语义上仍然把旧快照留成 .bak，并把失败降级为一次可重试的移动。
+                    try
+                    {
+                        File.Move(SnapshotPath, BackupPath, overwrite: true);
+                        File.Move(tmp, SnapshotPath);
+                    }
+                    catch
+                    {
+                        // 兜底也失败：清掉 .tmp，别把半成品留给下一次 Load（它会被当损坏快照隔离）
+                        try { File.Delete(tmp); } catch { /* 尽力而为 */ }
+                        throw;
+                    }
+                }
             }
             else
             {

@@ -141,9 +141,17 @@ function Write-ManifestFile([string]$ManifestPath, [object]$Record, [int]$Depth)
     $json = [regex]::Replace($json, "(?<!\r)\n", "`r`n")
     if (-not $json.EndsWith("`r`n")) { $json += "`r`n" }
     # 先写临时文件再原子替换：与两个主脚本一致，避免中途崩溃留下半截清单。
-    $tempPath = "$ManifestPath.partial"
+    # V3.29.25：临时名带随机后缀。以前固定叫 "<清单>.partial"，两个修复同时跑（批处理 + 手工）
+    # 会互相覆盖对方的临时文件，再各自 Move -Force，结果是一份"内容来自 A、时间戳来自 B"的清单。
+    $tempPath = "$ManifestPath." + [guid]::NewGuid().ToString('N').Substring(0, 8) + ".partial"
     [IO.File]::WriteAllText($tempPath, $json, (New-Object Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $tempPath -Destination $ManifestPath -Force
+    try {
+        [IO.File]::Move($tempPath, $ManifestPath, $true)
+    }
+    catch {
+        try { [IO.File]::Delete($tempPath) } catch { /* 清理失败不掩盖原始异常 */ }
+        throw
+    }
 }
 
 function New-Row([string]$KindName, [string]$ManifestPath) {

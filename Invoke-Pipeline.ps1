@@ -131,7 +131,7 @@ function Get-DeclaredCount([string]$Name) {
     return [int]$m.Groups[1].Value
 }
 
-function Invoke-Child([string]$FilePath, [string[]]$Arguments, [string]$LogPath) {
+function Invoke-Child([string]$FilePath, [string[]]$Arguments, [string]$LogPath, [int]$TimeoutMinutes = 30) {
     # 统一走子进程并把输出落盘：失败时能回看全文，也避免原生 stderr 在 $ErrorActionPreference='Stop' 下变成终止性异常。
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $FilePath
@@ -145,14 +145,21 @@ function Invoke-Child([string]$FilePath, [string[]]$Arguments, [string]$LogPath)
     [void]$proc.Start()
     $outTask = $proc.StandardOutput.ReadToEndAsync()
     $errTask = $proc.StandardError.ReadToEndAsync()
-    [void]$proc.WaitForExit()
+    # V3.29.25：以前是无超时 WaitForExit()，Build/SelfTest/Docs/Publish 任一阶段卡住（编译死锁、
+    # 发布被占用）就让整个流水线永久挂起，CI 只能靠外部取消。这里给每个子进程一个有界等待。
+    $finished = $proc.WaitForExit($TimeoutMinutes * 60 * 1000)
+    if (-not $finished) {
+        try { $proc.Kill($true) } catch { /* 已经退出就无所谓 */ }
+        [void]$proc.WaitForExit(10000)
+    }
     $out = $outTask.GetAwaiter().GetResult()
     $err = $errTask.GetAwaiter().GetResult()
-    $code = $proc.ExitCode
+    $code = if ($finished) { $proc.ExitCode } else { -1 }
     $proc.Dispose()
     $text = $out + "`n" + $err
+    if (-not $finished) { $text = "（超时：{0} 分钟未结束，已强杀）`n{1}" -f $TimeoutMinutes, $text }
     Set-Content -LiteralPath $LogPath -Value $text -Encoding UTF8
-    return [pscustomobject]@{ ExitCode = $code; Text = $text }
+    return [pscustomobject]@{ ExitCode = $code; Text = $text; TimedOut = (-not $finished) }
 }
 
 $stageBodies = @{
@@ -180,7 +187,9 @@ $stageBodies = @{
     Build = {
         Write-Step '构建：dotnet build（Release）'
         $log = Join-Path $LogRoot 'build.log'
-        $run = Invoke-Child 'dotnet' @('build', $queueProject, '-c', 'Release', '--nologo') $log
+        # V3.29.25：主流水线的构建阶段也开 -warnaserror（以前只有轻量 pr.yml 开），
+        # 否则 main 可以在带警告的情况下变绿，而警告里就有 CS8604 这类"可能为 null"的真问题。
+        $run = Invoke-Child 'dotnet' @('build', $queueProject, '-c', 'Release', '--nologo', '-warnaserror') $log
         if ($run.ExitCode -ne 0) { throw "构建失败（exit $($run.ExitCode)），日志 $log" }
         $warn = [regex]::Match($run.Text, '(\d+)\s+(?:Warning\(s\)|个警告)')
         $err = [regex]::Match($run.Text, '(\d+)\s+(?:Error\(s\)|个错误)')
@@ -260,6 +269,7 @@ $stageBodies = @{
             $passCount = ([regex]::Matches($all, '(?im)^\s*\[?PASS\]?\b')).Count
             $failCount = ([regex]::Matches($all, '(?im)^\s*\[?FAIL\]?\b')).Count
 
+            $exitCode = if ($finished) { $proc.ExitCode } else { -1 }
             if ($finished) {
                 # 判定不看退出码：多数测试脚本不调用 exit，退出码是内部最后一次原生调用的
                 # （Test-Thermal-Guard 断言全绿也返回 64）。
@@ -267,6 +277,11 @@ $stageBodies = @{
                 $saysNotPassed = $all -match '测试未通过|断言失败|回归失败|检验失败'
                 if ($failCount -gt 0 -or $hasThrow -or $saysNotPassed) { $status = 'FAIL' }
                 elseif ($text.Trim().Length -eq 0) { $status = 'EMPTY' }
+                elseif ($exitCode -ne 0 -and $passCount -eq 0) {
+                    # V3.29.25：一条断言都没跑却以非零退出（脚本静默 exit 1 / 起不来）= 假绿。
+                    # 有 [PASS] 行的脚本仍按上面的文本判定，避免把"最后一次原生调用退出码"当失败。
+                    $status = 'FAIL'
+                }
             }
 
             $seconds = [math]::Round($watch.Elapsed.TotalSeconds, 1)

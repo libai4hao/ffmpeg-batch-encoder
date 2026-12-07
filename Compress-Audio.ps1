@@ -213,7 +213,9 @@ function Get-AudioProbe {
 }
 
 # ---- 路由（纯函数，技术方案 §9.2）----
-$script:LosslessCodecs = @('alac','ape','truehd','mlp','wavpack','wmalossless','tta')
+# V3.29.25：补 tak/als/shn——ffmpeg 的无损编码里这三种很常见（tak 尤其），漏在名单外时
+# archive 预设会把它们判成"有损源"直接 SKIPPED_ALREADY_LOSSY，等于整批不归档还不报错。
+$script:LosslessCodecs = @('alac','ape','truehd','mlp','wavpack','wmalossless','tta','tak','als','shn')
 function Get-AudioPlan {
     param([object]$Probe, [string]$PresetName, [string]$Extension)
     $codec = [string]$Probe.Codec
@@ -404,9 +406,17 @@ function Invoke-AudioEncode {
         }
         'aac' {
             $encArgs.Add('-map'); $encArgs.Add('0:a'); $encArgs.Add('-map_metadata'); $encArgs.Add('0')
+            # V3.29.25：M4A/MP4 用 covr 携带封面，补 attached_pic 映射。以前只转音频流，
+            # portable-aac 出来的 M4A 静默丢封面（与文件头"封面尽力保留"的承诺不符）。
+            if ($Probe.HasAttachedPic) {
+                $encArgs.Add('-map'); $encArgs.Add('0:v'); $encArgs.Add('-c:v'); $encArgs.Add('copy')
+                $encArgs.Add('-disposition:v:0'); $encArgs.Add('attached_pic')
+            }
             $encArgs.Add('-c:a'); $encArgs.Add('aac'); $encArgs.Add('-b:a'); $encArgs.Add('192k')
         }
         'opus' {
+            # Ogg 容器不接收独立视频流（attached_pic 走 METADATA_BLOCK_PICTURE，ffmpeg 的 ogg 封装
+            # 不支持从视频流搬运），所以这里刻意不映射封面——与 aac 的差异是容器能力，不是漏写。
             $encArgs.Add('-map'); $encArgs.Add('0:a'); $encArgs.Add('-map_metadata'); $encArgs.Add('0')
             $encArgs.Add('-c:a'); $encArgs.Add('libopus'); $encArgs.Add('-b:a'); $encArgs.Add('96k')
         }

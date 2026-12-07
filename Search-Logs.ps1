@@ -343,6 +343,19 @@ if ($sorted.Count -eq 0) {
 if ($ExportCsv) {
     $exportParent = Split-Path -Parent $ExportCsv
     if ($exportParent -and -not (Test-Path -LiteralPath $exportParent)) { [void][IO.Directory]::CreateDirectory($exportParent) }
-    $sorted | Export-Csv -LiteralPath $ExportCsv -NoTypeInformation -Encoding utf8BOM
+    # V3.29.25：日志里的 Source/Message/Details 是路径与 ffmpeg 原文，可能以 = + - @ 开头；
+    # Export-Csv 会原样写出，Excel 打开时把这类单元格当公式执行（CSV 注入）。导出前加前导单引号，
+    # 在 Excel 里显示成文本、在别的工具里只多一个引号。
+    $exportRows = $sorted | ForEach-Object {
+        $row = $_ | Select-Object *
+        foreach ($field in @("RecordType","Event","Level","Status","Profile","Source","Message","Details")) {
+            $value = $row.$field
+            if ($value -is [string] -and $value.Length -gt 0 -and "=+-@".Contains([char]$value[0])) {
+                $row.$field = "'" + $value
+            }
+        }
+        $row
+    }
+    $exportRows | Export-Csv -LiteralPath $ExportCsv -NoTypeInformation -Encoding utf8BOM
     Write-Host "已导出：$ExportCsv"
 }
