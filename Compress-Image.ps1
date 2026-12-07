@@ -1256,7 +1256,7 @@ $items = @($items | Where-Object {
 # 重叠输入去重（V3.29.27）：同时给 D:\a 与 D:\a\sub 时，同一物理文件会被枚举两次；
 # worker 按源 FullName 认领，序号却按条目顺序分配，后一条会覆盖前一条的序号，
 # 最后被补成"worker 未回传 FAILED"。按完整路径去重，保留首次出现（含它的根标签与相对路径）。
-$uniqueItems = New-Object System.Collections.Generic.List[object]
+$uniqueItems = [System.Collections.Generic.List[object]]::new()
 $seenItemPaths = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $duplicateItemCount = 0
 foreach ($item in $items) {
@@ -1265,7 +1265,8 @@ foreach ($item in $items) {
 if ($duplicateItemCount -gt 0) {
     Write-Log ("重叠输入合并：{0} 条重复条目被丢弃（按完整路径去重，保留首次出现），候选 {1} 个" -f $duplicateItemCount, $uniqueItems.Count) "WARN" "batch-input-duplicates-merged" @{ dropped = $duplicateItemCount; remaining = $uniqueItems.Count }
 }
-# 注意：不要写 @($uniqueItems)——本机 pwsh 对 @(List[object]) 会抛 "Argument types do not match"。
+# 用 ::new() 造 List：`New-Object System.Collections.Generic.List[object]` 造出来的实例喂给 @() 时，
+# 本机 pwsh 7.6 会抛 "Argument types do not match"（元素是裸字符串时稳定复现）；ToArray() 两种造法都安全。
 $items = $uniqueItems.ToArray()
 
 if ($items.Count -eq 0) {
