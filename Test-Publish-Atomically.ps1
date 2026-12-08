@@ -150,6 +150,56 @@ try {
     Check '源文件缺失：拒绝发布且目标不动' `
         ($threw -and $message -like '*临时文件不存在*' -and (Read-Text $dst) -eq 'OLD-7') `
         "threw=$threw msg=$message"
+
+    # ---- 10. 跨卷发布（V3.29.48，FAT32 U 盘实测后补的用例）----
+    # 真实场景是 U 盘/移动硬盘（exFAT/FAT32）或 SMB。要点：Move(src,dst,true) 跨卷时是"复制 + 删源"，
+    # 返回成功不代表原子，中途掉电会留下半截目标；实现改成先复制到目标卷的 .fbe-stage-* 再改名。
+    # 本机有第二个可用卷时真跑，没有就 SKIP（托管 Runner 常见单卷）。
+    $tempRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
+    $otherRoot = $null
+    foreach ($drive in [IO.DriveInfo]::GetDrives()) {
+        if (-not $drive.IsReady) { continue }
+        if ($drive.DriveType -ne [IO.DriveType]::Fixed -and $drive.DriveType -ne [IO.DriveType]::Removable) { continue }
+        if ([string]::Equals($drive.RootDirectory.FullName, $tempRoot, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ($drive.AvailableFreeSpace -lt 64MB) { continue }
+        $otherRoot = $drive.RootDirectory.FullName
+        break
+    }
+    if ($null -eq $otherRoot) {
+        Write-Host ("SKIP 跨卷发布：本机只有 {0} 一个可用卷" -f $tempRoot)
+    } else {
+        $crossDir = Join-Path $otherRoot ('fbe-publish-cross-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        try {
+            New-Item -ItemType Directory -Path $crossDir -Force | Out-Null
+
+            # 10a. 覆盖已有文件
+            $src = Join-Path $root 'case10.partial.mp4'
+            $dst = Join-Path $crossDir 'case10.mp4'
+            New-Text $src 'NEW-10'
+            New-Text $dst 'OLD-10'
+            $r = Publish-FileAtomically -Source $src -Destination $dst -Overwrite
+            $stage = @(Get-ChildItem -LiteralPath $crossDir -Filter '.fbe-stage-*' -File -Force -ErrorAction SilentlyContinue)
+            $bak = @(Get-ChildItem -LiteralPath $crossDir -Filter '*.fbe-bak-*' -File -Force -ErrorAction SilentlyContinue)
+            Check '跨卷覆盖：先复制到目标卷的临时名再改名，内容正确且不留 stage/备份' `
+                ((Read-Text $dst) -eq 'NEW-10' -and $r.Fallback -and -not (Test-Path -LiteralPath $src) -and
+                 $stage.Count -eq 0 -and $bak.Count -eq 0) `
+                "root=$otherRoot dest=$(Read-Text $dst) fallback=$($r.Fallback) stage=$($stage.Count) bak=$($bak.Count)"
+
+            # 10b. 目标不存在：同样不能出现半截目标
+            $src2 = Join-Path $root 'case10b.partial.mp4'
+            $dst2 = Join-Path $crossDir 'case10b.mp4'
+            New-Text $src2 'FRESH-10'
+            $r2 = Publish-FileAtomically -Source $src2 -Destination $dst2
+            $stage2 = @(Get-ChildItem -LiteralPath $crossDir -Filter '.fbe-stage-*' -File -Force -ErrorAction SilentlyContinue)
+            Check '跨卷新建：目标出现即完整（stage 后改名），源被清理、无残留' `
+                ((Read-Text $dst2) -eq 'FRESH-10' -and $r2.Fallback -and -not (Test-Path -LiteralPath $src2) -and
+                 $stage2.Count -eq 0) `
+                "root=$otherRoot dest=$(Read-Text $dst2) fallback=$($r2.Fallback) stage=$($stage2.Count)"
+        }
+        finally {
+            Remove-Item -LiteralPath $crossDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

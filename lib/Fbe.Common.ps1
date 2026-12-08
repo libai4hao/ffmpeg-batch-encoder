@@ -415,9 +415,29 @@ function Publish-FileAtomically {
         }
     }
 
+    # V3.29.48：两端是否同卷，两条路径都要用——同卷 Move 是一次改名；跨卷 Move 是"复制 + 删源"，
+    # 中途掉电会留下半截目标，而调用方以为已经原子发布完成（FAT32 U 盘实测确认了这一点）。
+    $sourceRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Source))
+    $destRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Destination))
+    $sameVolume = [string]::Equals($sourceRoot, $destRoot, [StringComparison]::OrdinalIgnoreCase)
+
     if (-not (Test-Path -LiteralPath $Destination)) {
-        [IO.File]::Move($Source, $Destination)
-        return [pscustomobject]@{ Fallback = $false; BackupPath = '' }
+        if ($sameVolume) {
+            [IO.File]::Move($Source, $Destination)
+        } else {
+            # 新文件也先落到目标卷的临时名再改名：目标一旦出现就是完整的，不会暴露半截文件。
+            $stageNew = Join-Path ([IO.Path]::GetDirectoryName($Destination)) `
+                ('.fbe-stage-' + [guid]::NewGuid().ToString('N') + [IO.Path]::GetExtension($Destination))
+            try {
+                [IO.File]::Copy($Source, $stageNew, $true)
+                [IO.File]::Move($stageNew, $Destination)
+            } catch {
+                if ([IO.File]::Exists($stageNew)) { try { [IO.File]::Delete($stageNew) } catch { } }
+                throw
+            }
+            try { [IO.File]::Delete($Source) } catch { }
+        }
+        return [pscustomobject]@{ Fallback = (-not $sameVolume); BackupPath = '' }
     }
     if (-not $Overwrite) { throw "目标文件已存在：$Destination" }
 
@@ -440,12 +460,39 @@ function Publish-FileAtomically {
 
     # V3.29.24：先试"覆盖式移动"——同卷（含 exFAT/FAT32 移动硬盘与多数 SMB 共享）上它就是一次
     # 改名，目标不会出现"不存在"的窗口，以前的备份舞步只在跨卷时才真正必要。
-    try {
-        [IO.File]::Move($Source, $Destination, $true)
+    # V3.29.48（FAT32 U 盘实测）：Move(src,dst,true) 返回成功不代表它是同卷改名——两端不同卷时
+    # Win32 内部是"复制 + 删源"，中途掉电会留下半截目标，而调用方以为已经原子发布完成。
+    # 所以先明确判断两端根路径：跨卷就先把源复制到目标目录里的临时名（此时同卷），再改名；
+    # 复制失败则删临时文件、按失败继续走备份舞步（源还在，最坏也是维持旧文件）。
+    $stagedPath = ''
+    $published = $false
+    if ($sameVolume) {
+        try {
+            [IO.File]::Move($Source, $Destination, $true)
+            $published = $true
+        } catch {
+            $overwriteException = $_.Exception
+        }
+    } else {
+        try {
+            $stagedPath = Join-Path ([IO.Path]::GetDirectoryName($Destination)) `
+                ('.fbe-stage-' + [guid]::NewGuid().ToString('N') + [IO.Path]::GetExtension($Destination))
+            [IO.File]::Copy($Source, $stagedPath, $true)
+            [IO.File]::Move($stagedPath, $Destination, $true)
+            $published = $true
+        } catch {
+            $overwriteException = $_.Exception
+            if (-not [string]::IsNullOrEmpty($stagedPath) -and [IO.File]::Exists($stagedPath)) {
+                try { [IO.File]::Delete($stagedPath) } catch { }
+            }
+        }
+    }
+    if ($published) {
+        if (-not $sameVolume) {
+            # 源已经落到目标卷，删源只是清理；删不掉不算失败，调用方随后还会清自己的临时文件。
+            try { [IO.File]::Delete($Source) } catch { }
+        }
         return [pscustomobject]@{ Fallback = $true; BackupPath = '' }
-    } catch {
-        # 跨卷移动不支持覆盖，落到下面的备份舞步（这条路两端都有兜底）。
-        $overwriteException = $_.Exception
     }
     & $emit 'publish-backup-dance' 'WARN' `
         ("覆盖式移动不可用（{0}），改用带备份的移动：{1}" -f $overwriteException.GetType().Name, $Destination) `

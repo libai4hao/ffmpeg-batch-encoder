@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.47
+Package version: 3.29.48
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.47): 这一版只改一行 CI 配置，但它悬了三批。`pr.yml` 的 engines 作业自 V3.29.26 起就带着 `continue-on-error: true`，注释写着"先观察一轮再转硬门禁"。问题在于这个作业只在 `pull_request` 触发，而本仓库没有 PR 流程——观察期一次都不会发生，于是"临时放宽"事实上变成了永久豁免，恰恰是复审 H-155 点的那种"PR 绿 ≠ 引擎通过"。用户拍板转硬，这版就删掉那一行，并把理由写进 workflow 注释（连同"choco 抽风导致红先看日志再重跑，不要恢复 continue-on-error"这条操作约定）——CI 配置最怕的就是半年后有人看不懂为什么删/为什么加。托管 Runner 没有 AMF，硬件相关项自己 SKIP，门禁只认 FAIL 数，这一点保持原样。用 PyYAML 复核过 workflow 结构：`jobs` 仍是 verify/engines 两个，engines 已无 `continue-on-error` 键。复审 H-155 至此关账，"高风险零覆盖"只剩真实 FAT/SMB 跨卷回退一条，已记为待办，等有 U 盘或网络共享时做。验证：`Test-Docs-Consistency` 43/43，`selftest` 190/190、`--engines` 212/212，YAML 解析通过。
+Consistency (V3.29.48): 复审“高风险零覆盖”最后一条（跨卷/可移动卷发布回退）用一只 FAT32 U 盘做了真机验证，并查出真缺陷：`Publish-FileAtomically` 的跨卷回退原来直接 `[IO.File]::Move($src,$dst,$true)`，而 Win32 在两端不同卷时把它实现成“复制 + 删源”——调用成功、内容也对，但目标在半路只是写了一半的文件，掉电就留下半截产物，调用方却以为已经原子发布完成。这版先算两端卷根（`GetPathRoot`），同卷仍是一次改名；跨卷改成先复制到目标目录的 `.fbe-stage-<guid><ext>`、再改名（覆盖时 `Move($stage,$dst,$true)`），成功后再删源，失败删 stage 回落到原有备份舞步；目标不存在的那条路径同样先 stage 再改名，目标一旦出现就是完整的。`Test-Publish-Atomically.ps1` 9 → 11 项（跨卷覆盖、跨卷新建；按 `[IO.DriveInfo]` 自动找第二个可用卷，单卷机器打印 SKIP 而不是假装通过），本机 `C: → D:` 两组 PASS；U 盘上同卷覆盖、跨卷覆盖、跨卷新建三情形手测 `Fallback=True`、内容正确、无 `.fbe-stage-*` / `.fbe-bak-*` 残留；`Compress-Video.ps1` 向 `F:` 连压两遍（第二遍 `-Overwrite` 换 QP）产物 432526 → 238141 字节、`ffmpeg -f null` 解码零错。顺手修掉状态白名单的常驻 WARN：带 `# legacy` 注释的历史状态（`SKIPPED_HDR_OR_10BIT`）不再算陈旧条目。验证：`Test-Docs-Consistency` 43/43，`selftest` 190/190、`--engines` 212/212，`Test-Media-Contract` 67/67（0 WARN），`Test-Publish-Atomically` 11/11，`Test-Audio-Encode` 25/25，`Test-Upload-Fit` 36/36。

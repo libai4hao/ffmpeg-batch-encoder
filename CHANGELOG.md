@@ -1,5 +1,16 @@
 # Changelog
 
+## V3.29.48 — 跨卷发布不再把“复制 + 删源”当原子（2026-12-08）
+
+在 FAT32 U 盘（`F:`，可移动卷，105.2 GB 可用）上把复审“零覆盖”最后一条做掉了，并查出一个真缺陷：`Publish-FileAtomically` 的跨卷回退原来直接 `[IO.File]::Move($src,$dst,$true)`，而 Win32 在两端不同卷时把它实现成“复制 + 删源”——调用成功、内容也对，但目标在半路只是一个写了一半的文件，掉电就留下半截产物，调用方却以为原子发布已经完成。跨卷且“目标不存在”的 `Move` 同理。
+
+- **`lib/Fbe.Common.ps1`**：`Publish-FileAtomically` 先把两端卷根算出来（`GetPathRoot` + `OrdinalIgnoreCase`）。同卷保持一次改名；跨卷改成“复制到目标目录的 `.fbe-stage-<guid><ext>` → 改名（覆盖时 `Move($stage,$dst,$true)`）→ 成功再删源”，复制或改名失败就删 stage、继续走原有备份舞步（源还在，最坏是维持旧文件）。目标不存在的那条路径同样先 stage 再改名，目标一旦出现就是完整的。跨卷时返回的 `Fallback` 恒为 `$true`，与“Replace 不可用”的语义对齐。
+- **`Test-Publish-Atomically.ps1`（9 → 11 项）**：新增“跨卷覆盖”和“跨卷新建”两组断言——内容正确、源已删、无 `.fbe-stage-*`、无 `.fbe-bak-*`。目标卷用 `[IO.DriveInfo]` 自动探测（跳过系统临时目录所在卷、要求 ≥64MB 可用），单卷机器打印 SKIP 而不是假装通过。本机命中 `D:`，两组 PASS。
+- **`Test-Media-Contract.ps1`**：状态白名单的“陈旧条目”判定改为读 `Search-Logs.ps1` 里带 `# legacy` 注释的条目并豁免。`SKIPPED_HDR_OR_10BIT` 是给旧日志留的检索词，脚本早已不再产出，之前这条永远挂 WARN，真的陈旧条目反而被噪声盖住。现 67 项全 PASS、0 WARN，计数不变。
+- **真机验证**：改前三情形复现了缺陷；改后同卷覆盖 `File.Replace` 直接成功（`Fallback=False`）、跨卷覆盖与跨卷新建均 `Fallback=True`、内容正确、源已清、stage/备份残留为 0，事件只有一条 `publish-replace-fallback|WARN`。端到端再用 `Compress-Video.ps1` 往 `F:\fbe-e2e-out` 连压两遍（第二遍 `-Overwrite` 换 QP），产物 432526 → 238141 字节、`ffmpeg -f null` 解码零错、目录里只剩产物与 sidecar——注意引擎的 `.partial` 本来就在目标目录，所以端到端走的是同卷路径，跨卷分支由单测覆盖。
+- **文档**：`docs/REVIEW-HISTORY.md` 新增第九节，零覆盖清单清零；`README.md`、`docs/CODE-MAP.md` 的 `Test-Publish-Atomically` 描述与发布行同步为跨卷 stage 语义。
+- **回归**：`selftest` 190/190、`--engines` 212/212、`Test-Docs-Consistency` 43/43、`Test-Media-Contract` 67/67、`Test-Publish-Atomically` 11/11、`Test-Audio-Encode` 25/25、`Test-Upload-Fit` 36/36，`dotnet build -warnaserror` 零警告零错误。
+
 ## V3.29.47 — pr.yml engines 作业转为硬门禁（2026-12-08）
 
 ### CI

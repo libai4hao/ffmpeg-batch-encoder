@@ -1,6 +1,6 @@
 # 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.29.47（2026-12-08）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
+行号基准：**V3.29.48（2026-12-08）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
@@ -255,7 +255,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `Test-Stability-Bounds.ps1`（V3.15） | 视频空目录不留悬空休眠请求、正常批次 `keep-awake-on/off` 成对；图片空目录后同根批次不 `SKIPPED_LOCKED`、强杀后接管 abandoned 互斥量并记 `mutex-abandoned-adopted`；`-RequireCompleteFile` 放行有效 JPEG/PNG/WebP、拦下截断 JPEG/PNG；两脚本静态无无界 `WaitForExit()` | 改互斥量/休眠/进程等待/完整性门禁 |
 | `Test-Manifest-Migration.ps1`（V3.15.1） | 旧清单补写：`-WhatIf` 不落盘、补写后 hash 续跑真复用（产物 mtime 不变）、二次运行幂等、源变大 / mtime 变化 / 哈希不符全部拒绝且清单逐字节未变、图片侧同流程 | 改补写工具或清单指纹字段 |
 | `Test-ConvertTo-UtcTicks.ps1`（V3.15.1） | 图片续跑时间戳解析单测（AST 抽取 `ConvertTo-UtcTicks`）：`null`→-1、ISO 串、DateTime、整数 ticks、空白串 | 改 `ConvertTo-UtcTicks` |
-| `Test-Publish-Atomically.ps1`（V3.29.19） | `Publish-FileAtomically` 单测（视频/音频共用，直接点源 `lib\Fbe.Common.ps1`）：目标不存在直接移动、未授权覆盖拒绝、NTFS 原子替换、`-ForceFallback` 走备份回退、源被独占导致移动失败时回滚旧文件、目标被独占导致备份失败时旧文件原地不动、源缺失拒绝，7 项断言、不调 FFmpeg | 改发布/回退/回滚策略，或新增需要原子发布的引擎 |
+| `Test-Publish-Atomically.ps1`（V3.29.19，V3.29.48 起 11 项） | `Publish-FileAtomically` 单测（视频/音频共用，直接点源 `lib\Fbe.Common.ps1`）：目标不存在直接移动、未授权覆盖拒绝、NTFS 原子替换、`-ForceFallback` 走备份回退、源被独占导致移动失败时回滚旧文件、目标被独占导致备份失败时旧文件原地不动、源缺失拒绝、跨卷覆盖与跨卷新建（`.fbe-stage-*` 先复制后改名；单卷机器 SKIP），不调 FFmpeg | 改发布/回退/回滚策略，或新增需要原子发布的引擎 |
 | `Test-Video-Source-Output.ps1`（V3.17.0） | 源目录输出、源 SHA-256 不变、sidecar、ETA CSV/JSONL、重跑识别、参数冲突、未登记同名目标防覆盖 | 改输出模式或估时 |
 | `Test-Interlace-Policy.ps1`（V3.17.1） | tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED` 且零产物、逐行源不加滤镜、unknown 场序按逐行、13 项断言 | 改 `-InterlacePolicy`/滤镜链 |
 | `Test-Interlace-Detection.ps1`（V3.19.0） | 场序判定与取样单测（AST 抽取 `Get-InterlaceVerdict`/`Get-InterlaceProbeOffsets`）：清一色 TFF→`tt`、BFF→`bb`、接近→`tb`、19% 逐行 vs 21% 隔行、<20 帧 insufficient、三点位置递增不越界、1 秒片窗口夹到 0、退化输入空；再合成隔行/逐行样片跑真实 `idet` 验证计数可解析、方向正确、读不到源安静返回 `$null`，24 项断言 | 改 `-InterlaceProbeSeconds`/场序判定/`Get-InterlaceReading` |
@@ -328,7 +328,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | 编码 | 已交付 | 单进程多段：autorot →（flatten）→（thumbnail 缩放）→ 保存到 `.partial`；中间文件同目录、失败必清 |
 | 校验 | 已交付 | 结构层：回读容器魔数、位深（同格式时）、尺寸、页数、alpha；完整层：`vips --vips-fatal avg` 整幅解码（发布前，`-NoDecodeVerify` 可跳）；续跑复用另有结构复核与可选的 `-VerifyExistingDecode` |
 | 续跑 | 已交付 | `Get-ResumeDecision` 五态：untracked / stale / invalid / exists / 继续处理；判定依据 = 清单 schemaVersion → 策略签名 → 源长度 + mtime ticks（清单写 `source.lastWriteUtcTicks`；旧清单回退解析 ISO 串）+ SHA-256（`-ResumeFingerprint hash` 默认、`metadata` 为弱口径）→ 产物结构 |
-| 发布与记账 | 已交付 | 完整解码通过后发布 → 写清单（`.tmp` → `Move`）→ 文本日志 + JSONL 事件 + CSV 行 + summary；V3.29.28 起发布走 `lib\Fbe.Common.ps1` 的 `Publish-FileAtomically`：默认只创建不覆盖（目标已存在即失败），`-Overwrite` 明确放行时才原子 Replace；最后一刻出现的同名文件写 `file-publish-race-existing` 并按既有产物判定 |
+| 发布与记账 | 已交付 | 完整解码通过后发布 → 写清单（`.tmp` → `Move`）→ 文本日志 + JSONL 事件 + CSV 行 + summary；V3.29.28 起发布走 `lib\Fbe.Common.ps1` 的 `Publish-FileAtomically`：默认只创建不覆盖（目标已存在即失败），`-Overwrite` 明确放行时才原子 Replace；V3.29.48 起先判两端卷根，跨卷（U 盘/移动硬盘/SMB）改成复制到目标目录的 `.fbe-stage-*` 再改名，不再把 `Move(src,dst,$true)` 的“复制 + 删源”当原子；最后一刻出现的同名文件写 `file-publish-race-existing` 并按既有产物判定 |
 | 并发 | 已交付（默认串行） | 两层含义分开看：① **互斥**——输出根级命名互斥量防"两个实例互相踩"，抢不到整批 `SKIPPED_LOCKED`，`ReleaseMutex` 在批次主体的 `finally` 里执行（空输入、`-WhatIf`、预检抛错都会释放），并接管 `AbandonedMutexException`；② **并发**——`-MaxWorkers N` 起 worker 子进程处理切片，默认 1 即原串行语义。父进程持锁、只做扫描/分片/合并/出报表；子进程不扫目录、不抢互斥量、每进程单线程 vips、优先级 `BelowNormal`；V3.29.29 起探测也下放，作业文件不再带 `probe`，各 worker 自己 `vipsheader`；source 模式没有集中输出根，改为按输入根逐个抢锁（V3.29.28）：Global 建不出来才降级 Local，建得出来却抢不到就是有人在跑；有效并发受 `min(8, 逻辑核-1)`、空闲内存 45%、候选张数三层约束，削减写 `workers-*` 事件；峰值锚点取自"源文件最大的那一张"（`workers-peak-anchored`） |
 
 ### 10.2 关键函数边界（实际函数名）

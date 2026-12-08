@@ -230,7 +230,21 @@ Add-Result "状态白名单" "图片状态 ⊆ Search-Logs 白名单" "0 个未�
 
 $staleEntries = @()
 foreach ($entry in ($videoDiff.Extra + $imageDiff.Extra)) { if ($staleEntries -notcontains $entry) { $staleEntries += $entry } }
-Add-Result "状态白名单" "白名单无陈旧条目" "每个登记的状态都有脚本产出（历史状态除外）" $(if ($staleEntries.Count -eq 0) { "无陈旧条目" } else { "无脚本产出的条目：$($staleEntries -join '、')" }) $(if ($staleEntries.Count -eq 0) { "PASS" } else { "WARN" })
+# V3.29.48：白名单里带 `# legacy` 注释的是"只为旧日志还能搜到"而保留的历史状态（脚本已不再产出），
+# 不参与陈旧判定——否则白名单永远挂着一条 WARN，真的陈旧条目反而被噪声淹没。
+$legacyStatuses = @()
+foreach ($m in (Select-String -LiteralPath $searchScript -Pattern '"([A-Z0-9_]+)"\s*#.*legacy' -AllMatches)) {
+    foreach ($hit in $m.Matches) { $legacyStatuses += $hit.Groups[1].Value }
+}
+$staleEntries = @($staleEntries | Where-Object { $legacyStatuses -notcontains $_ })
+$staleDetail = if ($staleEntries.Count -gt 0) {
+    "无脚本产出的条目：$($staleEntries -join '、')"
+} elseif ($legacyStatuses.Count -gt 0) {
+    "无陈旧条目（历史状态 $($legacyStatuses -join '、') 已按注释豁免）"
+} else {
+    "无陈旧条目"
+}
+Add-Result "状态白名单" "白名单无陈旧条目" "每个登记的状态都有脚本产出（带 legacy 注释的历史状态除外）" $staleDetail $(if ($staleEntries.Count -eq 0) { "PASS" } else { "WARN" })
 
 # ----------------------------------------------
 # 5. "需处理"状态与退出码语义必须两条流水线一致
