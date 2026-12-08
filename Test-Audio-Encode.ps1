@@ -49,7 +49,7 @@ $WorkDirectory = (Resolve-Path -LiteralPath $WorkDirectory).Path
 function Invoke-Engine {
     param([string]$InputPath, [string]$OutputPath, [string]$Preset, [string]$OutputMode,
           [string]$LogDir, [double]$AudioMinGainPercent = -1, [switch]$Overwrite,
-          [switch]$ReplaceUntracked, [string]$ManifestDirectory)
+          [switch]$ReplaceUntracked, [string]$ManifestDirectory, [string]$ResumeFingerprint)
     $args = [System.Collections.Generic.List[string]]::new()
     $args.Add('-NoLogo'); $args.Add('-NoProfile'); $args.Add('-NonInteractive')
     $args.Add('-ExecutionPolicy'); $args.Add('Bypass')
@@ -63,6 +63,7 @@ function Invoke-Engine {
     if ($Overwrite) { $args.Add('-Overwrite') }
     if ($ReplaceUntracked) { $args.Add('-ReplaceUntracked') }
     if ($ManifestDirectory) { $args.Add('-ManifestDirectory'); $args.Add($ManifestDirectory) }
+    if ($ResumeFingerprint) { $args.Add('-ResumeFingerprint'); $args.Add($ResumeFingerprint) }
     $args.Add('-ExitWithCode')
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $script:pwsh
@@ -577,6 +578,38 @@ Test-Case 'Run N：-ManifestDirectory + -Overwrite 发布后旁车旧清单被�
     Add-Result -Area 'Run N' -Check '集中发布：1 份集中清单、旁车旧清单已清' `
         -Expected '集中=1 旁车=0' `
         -Actual ("首发旁车=$legacyBefore 集中=$($centralN.Count) 旁车=$(Test-Path -LiteralPath $legacyN) exit=$($r2.ExitCode)") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
+# ---- Run O：续跑口径 metadata（V3.29.34）----
+# hash 模式每次续跑都把源整文件读一遍算 SHA-256，几十 GB 的归档库等于每次都做一遍全盘读；
+# metadata 只比长度 + mtime。代价是抓不到"同长度同 mtime 的内容改写"，这条要明确可见：
+# metadata 产出的 sidecar 不写哈希，切回 hash 时必须判 stale 重编码，而不是拿错口径复用。
+Test-Case 'Run O：-ResumeFingerprint metadata 续跑与切回 hash' {
+    $inO = Join-Path $WorkDirectory 'inO'
+    $outO = Join-Path $WorkDirectory 'outO'
+    New-Item -ItemType Directory -Path $inO -Force | Out-Null
+    Copy-Item -LiteralPath $sineWav -Destination (Join-Path $inO 'tone.wav') -Force
+    $destO = Join-Path $outO 'tone.archive.flac'
+    $sidecarO = "$destO.audio-batch.json"
+    $r1 = Invoke-Engine -InputPath $inO -OutputPath $outO -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logO1') -ResumeFingerprint 'metadata'
+    $sc = $null
+    if (Test-Path -LiteralPath $sidecarO) { $sc = Get-Content -LiteralPath $sidecarO -Raw | ConvertFrom-Json }
+    $modeOk = $sc -and [string]$sc.fingerprintMode -eq 'metadata' -and [string]::IsNullOrEmpty([string]$sc.source.sha256)
+    $mtimeO = if (Test-Path -LiteralPath $destO) { (Get-Item -LiteralPath $destO).LastWriteTimeUtc } else { [datetime]::MinValue }
+    $r2 = Invoke-Engine -InputPath $inO -OutputPath $outO -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logO2') -ResumeFingerprint 'metadata'
+    $row2 = $null
+    if ($r2.ExitCode -eq 0) { $row2 = Get-RowByFile (Get-ReportRows -LogRoot (Join-Path $WorkDirectory 'logO2')) 'tone.wav' }
+    $reusedOk = $row2 -and $row2.Status -eq 'SKIPPED_EXISTS' -and (Get-Item -LiteralPath $destO).LastWriteTimeUtc -eq $mtimeO
+    $r3 = Invoke-Engine -InputPath $inO -OutputPath $outO -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logO3')
+    $row3 = $null
+    if ($r3.ExitCode -ne 0) { $row3 = Get-RowByFile (Get-ReportRows -LogRoot (Join-Path $WorkDirectory 'logO3')) 'tone.wav' }
+    $staleOk = $row3 -and $row3.Status -eq 'SKIPPED_STALE_EXISTING'
+    $ok = $r1.ExitCode -eq 0 -and $modeOk -and $reusedOk -and $staleOk
+    Add-Result -Area 'Run O' -Check 'metadata 续跑复用、sidecar 不记哈希、切回 hash 判 stale' `
+        -Expected 'COMPLETED + fingerprintMode=metadata/无哈希 + SKIPPED_EXISTS 字节不变 + SKIPPED_STALE_EXISTING' `
+        -Actual ("mode=$($(if ($sc) { $sc.fingerprintMode } else { '无sidecar' })) sha空=$($sc -and [string]::IsNullOrEmpty([string]$sc.source.sha256)) " +
+                 "复用=$(if ($row2) { $row2.Status } else { 'exit=' + $r2.ExitCode }) stale=$(if ($row3) { $row3.Status } else { 'exit=' + $r3.ExitCode })") `
         -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
 }
 

@@ -48,7 +48,8 @@ param(
     # -1 = 自动（按媒体时长推导，见 Resolve-StageTimeout），0 = 不限时，>0 = 固定秒数。
     [ValidateRange(-1,86400)][int]$VerifyTimeoutSeconds = -1,
     [ValidateRange(-1,86400)][int]$EncodeTimeoutSeconds = -1,
-    [ValidateRange(0,86400)][int]$ProbeTimeoutSeconds = 120
+    [ValidateRange(0,86400)][int]$ProbeTimeoutSeconds = 120,
+    [ValidateSet("metadata","hash")][string]$ResumeFingerprint = "hash"   # 续跑判定口径（与视频引擎同名同义）：hash = 比内容 SHA-256；metadata = 只比长度+mtime
 )
 
 Set-StrictMode -Version Latest
@@ -351,14 +352,19 @@ function Publish-AudioFile {
 function Write-AudioSidecar {
     param([string]$SidecarPath, [System.IO.FileInfo]$File, [string]$Dest, [long]$DestBytes, [object]$Probe,
           [string]$ValidationLevel, [string]$SourceSha256 = '', [long]$SourceLength = 0,
-          [long]$SourceLastWriteUtcTicks = 0)
+          [long]$SourceLastWriteUtcTicks = 0, [string]$FingerprintMode = 'hash')
     $sourceLength = if ($SourceLength -gt 0) { $SourceLength } else { $File.Length }
     $sourceTicks = if ($SourceLastWriteUtcTicks -gt 0) { $SourceLastWriteUtcTicks } else { $File.LastWriteTimeUtc.Ticks }
-    $sourceSha = if ([string]::IsNullOrEmpty($SourceSha256)) { Get-AudioFileSha256 -Path $File.FullName } else { $SourceSha256 }
+    # metadata 口径下不留哈希：一是没必要为此把整文件读一遍，二是留个空串比留"猜出来的值"诚实——
+    # 后续切回 hash 模式时，Test-SidecarMatches 会因为缺哈希判 stale 并重编码，而不是拿错的口径复用。
+    $sourceSha = if ($FingerprintMode -eq 'metadata') { '' }
+                 elseif ([string]::IsNullOrEmpty($SourceSha256)) { Get-AudioFileSha256 -Path $File.FullName }
+                 else { $SourceSha256 }
     $record = [ordered]@{
         schemaVersion = 1
         outputMode = $OutputMode
         preset = $Preset
+        fingerprintMode = $FingerprintMode
         runId = $script:RunId
         createdAtUtc = (Get-Date).ToUniversalTime().ToString('o')
         source = [ordered]@{
@@ -380,11 +386,20 @@ function Write-AudioSidecar {
 }
 
 function Test-SidecarMatches {
-    param([string]$SidecarPath, [System.IO.FileInfo]$File, [long]$DestBytes)
+    param([string]$SidecarPath, [System.IO.FileInfo]$File, [long]$DestBytes, [string]$FingerprintMode = 'hash')
     # sidecar 不可读按不匹配处理（调用方归入 STALE，-Overwrite 才重编码）
     try { $sc = Get-Content -LiteralPath $SidecarPath -Raw | ConvertFrom-Json } catch { return $false }
     if ([string]$sc.preset -ne $Preset -or [string]$sc.outputMode -ne $OutputMode) { return $false }
-    if ([string]$sc.source.sha256 -ne (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash) { return $false }
+    # V3.29.34（复审）：续跑口径与视频引擎同名同义。hash 模式整文件算 SHA-256，几十 GB 的归档库
+    # 每次续跑都要从头读一遍；metadata 模式只比长度 + mtime，代价接近零，代价是抓不到
+    # "同长度、同 mtime 的内容改写"——那正是视频侧 -ResumeFingerprint metadata 的公开取舍。
+    if ([long]$sc.source.length -ne [long]$File.Length) { return $false }
+    if ([long]$sc.source.lastWriteUtcTicks -ne [long]$File.LastWriteTimeUtc.Ticks) { return $false }
+    if ($FingerprintMode -eq 'metadata') { return ([long]$sc.output.length -eq $DestBytes) }
+    $recorded = [string]$sc.source.sha256
+    # hash 模式下清单没记哈希（metadata 口径产出的 sidecar）等于无法证明是本源产物，与视频侧同样判 stale。
+    if ([string]::IsNullOrEmpty($recorded)) { return $false }
+    if ($recorded -ne (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash) { return $false }
     return ([long]$sc.output.length -eq $DestBytes)
 }
 
@@ -785,7 +800,7 @@ foreach ($file in $candidates) {
                         $plan = @{ Status = 'SKIPPED_UNTRACKED_EXISTING'; Plan = ''; Reason = '目标已存在但无 sidecar，不覆盖；确认是产物后用 -ReplaceUntracked 显式替换' }
                         $needsAttention++
                     }
-                    elseif (Test-SidecarMatches -SidecarPath $existingSidecar -File $file -DestBytes $destBytes) {
+                    elseif (Test-SidecarMatches -SidecarPath $existingSidecar -File $file -DestBytes $destBytes -FingerprintMode $ResumeFingerprint) {
                         $plan = @{ Status = 'SKIPPED_EXISTS'; Plan = ''; Reason = 'sidecar 匹配，复用既有产物' }
                     }
                     else {
@@ -803,7 +818,9 @@ foreach ($file in $candidates) {
                     New-Item -ItemType Directory -Path $target.DestDir -Force | Out-Null
                     $srcStamp = Get-Item -LiteralPath $file.FullName -Force   # 发布前复核源未变的基准（PRD §5.4 #7）
                     # V3.29.19：内容基准必须在编码开始前取（发布后再算等于用"当前源"给"旧内容的产物"背书）。
-                    $srcSha = Get-AudioFileSha256 -Path $file.FullName
+                    # V3.29.34：metadata 口径不读全文——编码前的基准哈希留空，发布前复核退到长度 + mtime
+                    # （Test-FileFingerprint 对空哈希就是这个语义），sidecar 也不写哈希。
+                    $srcSha = if ($ResumeFingerprint -eq 'hash') { Get-AudioFileSha256 -Path $file.FullName } else { '' }
                     Write-QueueProgress -Stage 'encode' -Percent (($idx - 0.75) / $total * 100) -Extra @{ sourceBytes = $file.Length; source = $file.FullName; index = $idx; total = $total }
                     $enc = Invoke-AudioEncode -File $file -Target $target -Probe $probe -PlanName $plan.Plan
                     if ($enc.Cancelled) {
@@ -873,7 +890,7 @@ foreach ($file in $candidates) {
                                         Remove-Item -LiteralPath $legacySidecar -Force
                                     }
                                     # sidecar 记编码前的基准（长度/mtime/哈希），不记发布后重算的当前值。
-                                    Write-AudioSidecar -SidecarPath $target.Sidecar -File $file -Dest $target.Dest -DestBytes $destBytes -Probe $probe -ValidationLevel 'FULL_DECODE' -SourceSha256 $srcSha -SourceLength $srcStamp.Length -SourceLastWriteUtcTicks $srcStamp.LastWriteTimeUtc.Ticks
+                                    Write-AudioSidecar -SidecarPath $target.Sidecar -File $file -Dest $target.Dest -DestBytes $destBytes -Probe $probe -ValidationLevel 'FULL_DECODE' -SourceSha256 $srcSha -SourceLength $srcStamp.Length -SourceLastWriteUtcTicks $srcStamp.LastWriteTimeUtc.Ticks -FingerprintMode $ResumeFingerprint
                                     $plan = @{ Status = 'COMPLETED'; Plan = $plan.Plan; Reason = '已发布' }
                                     $extra.OutputBytes = $destBytes; $extra.GainPercent = $gain; $extra.LargerThanSource = "$larger"
                                     $extra.ValidationLevel = 'FULL_DECODE'

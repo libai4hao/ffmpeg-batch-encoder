@@ -1,5 +1,20 @@
 # Changelog
 
+## V3.29.34 — 音频归档引擎补 -ResumeFingerprint：续跑可选只比长度+mtime（2026-12-08）
+
+复审音频侧「续跑每次整文件重算 SHA-256」那条。
+
+### 新增
+- **`Compress-Audio.ps1 -ResumeFingerprint hash|metadata`**（默认 `hash`，与视频引擎同名同义）：`metadata` 只比长度 + mtime，几十 GB 归档库续跑不再全盘读；代价是抓不到"同长度、同 mtime 的内容改写"。
+- `Test-SidecarMatches` 先比长度/mtime 再按口径决定是否算哈希；`hash` 口径下遇到 `metadata` 产出的清单（无 `source.sha256`）判不匹配，与视频侧 `MANIFEST_HAS_NO_SOURCE_SHA256` 同义。
+- 编码前基准哈希在 `metadata` 口径下不再计算，`Test-AudioSourceUnchanged` 退到长度 + mtime；sidecar 新增 `fingerprintMode`，`metadata` 产物不写哈希。
+
+### 测试
+- `Test-Audio-Encode.ps1` 23 → 24 项：新增「`metadata` 首跑 COMPLETED + `fingerprintMode=metadata` + 无哈希 → 二次跑 `SKIPPED_EXISTS` 且 mtime 不变 → 默认 hash 跑判 `SKIPPED_STALE_EXISTING`」。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 187/187、`selftest --engines` 209/209；`Test-Docs-Consistency` 43/43；`Test-Audio-Encode` 24/24；`Test-Audio-Routing` 15/15；`Test-Media-Contract` 基线不变。
+
+
 ## V3.29.33 — 补封面在 exFAT/SMB 上不再必然失败，静默异常开口，修好一直红着的 Test-Thumbnail（2026-12-08）
 
 ### 修正
