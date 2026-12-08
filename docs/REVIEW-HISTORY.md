@@ -1283,3 +1283,82 @@ V3.29.16 交付后做了一轮"代码 ↔ 文档"一致性检验并列出剩余�
 - 音频读回退已在 V3.29.21 落地（`Get-ExistingAudioManifestPath` + 发布后清旁车，Run M/N 两条回归），不再列为待办。
 - 清单主目录固化已在 V3.29.22 落地（`QueueSnapshot.ManifestDirectory` + `ManifestPaths.Resolve` + 派发前可写守卫；自检 179 项，新增解析优先级与"改日志目录不变"三条断言）。
 - `SchemaVersion` 加载校验已在 V3.29.23 落地（过高拒绝加载并退出 2、过低迁移后加载并留 `.bak`；自检 181 项，新增两条快照版本断言）。
+
+## V3.29.41 复审清账（D–H 段，V3.29.24–V3.29.40）
+
+外部静态审计的 D/E/F/G/H 五段共 41 条，前几批已陆续落地。本轮做一次性对账，把"清单看着还有一大堆"和"下一轮又从头查一遍"两件事一起收掉。下表是最终状态，落点列给的是可复核的位置，不写规划。
+
+### 一、D 段（视频编码路径）
+
+| 编号 | 主题 | 状态 | 落点 |
+|---|---|---|---|
+| D-111 | AMF 下 `-CRF`/`-Profile` 对产物零影响 | 已落地 | profile→QP 映射（`Compress-Video.ps1:270-280`，V3.29.40 让夜批不再盖掉它）+ CQP 下显式 `-CRF` 记 `amf-crf-ignored` WARN（V3.29.41） |
+| D-112 | 续跑无条件比对 profile/crf/preset | 已落地 | V3.29.32：按 `actualEncoder` 分流 + `existing-amf-knob-reuse` 事件（`:2900-2950`） |
+| D-113 | 重试临时文件未登记、会被当新源 | 已落地 | 正则 `\.partial(?:\.retry\d+)?\.mp4(?:\\.estimate\\.mp4)?$` + `Register-QueueTemp` |
+| D-114 | 显式 AMF + 10-bit 整片跳过无汇总 | 已落地 | 批次汇总单列 `SKIPPED_AMF_10BIT` |
+| D-115 | 编码主路径手拼引号、与探测双轨 | 已落地 | V3.29.31 改走 `ArgumentList` |
+| D-116 | finally 里裸 `catch {}` | 已落地 | V3.29.33 改 `Write-SwallowedException` |
+
+### 二、E 段（图片）
+
+| 编号 | 主题 | 状态 | 落点 |
+|---|---|---|---|
+| E-120 | `-WhatIf` 仍创建输出目录 | 已落地 | V3.29.24：`Compress-Image.ps1:462` 包 `if (-not $WhatIf)` |
+| E-121 | 换 `-ManifestDirectory` 后旧 sidecar 残留 | 已落地 | V3.29.24：发布前清两份旧清单（`:2158-2172`） |
+| E-122 | source 模式跳过输出根互斥、`Test-Path`→`Move` TOCTOU | 仍开放 | 只在"手动 + 队列同时压同一输出根"时触发；要求是跨进程互斥，代价大于收益，暂记 |
+| E-123 | 重叠输入同一物理文件被枚举两次 | 已落地 | V3.29.27：扫描期按 FullName 去重（`:1319-1329`） |
+| E-124 | 无输出卷磁盘剩余预检 | 已落地 | V3.29.27 |
+| E-125 | PNG 动图探测 `catch { return $false }` | 已落地 | V3.29.27：三态 fail-closed（`:1005-1038`） |
+| E-126 | 探测在父进程串行，`-MaxWorkers` 不加速 | 仍开放 | 纯性能项；下沉到 worker 要连错误回流一起改，单独一批做 |
+| E-127 | 跳过行构造重复 4 处、资源系数 magic number | 仍开放 | 纯可读性；等这几行下次因功能改动必须动时顺手收 |
+
+### 三、F 段（音频与封面）
+
+| 编号 | 主题 | 状态 | 落点 |
+|---|---|---|---|
+| F-131 | 音频主循环无 per-file try | 已落地 | V3.29.24：`Compress-Audio.ps1:754-761` |
+| F-132 | 上传脚本发布无 exFAT/SMB 回退 | 已落地 | V3.29.30：复用 `Publish-FileAtomically` |
+| F-133 | M4A/Opus 丢 attached_pic | 已落地 | `Compress-Audio.ps1:405-412` 补 `-map 0:v? -c:v copy -disposition:v:0 attached_pic` |
+| F-134 | 无损白名单缺 tak/als/shn | 已落地 | `:216-223` |
+| F-135 | "已达标跳过"用含折扣的 `$MaxBytes` | 已落地 | 改判 `$script:HardMaxBytes`（`Compress-AudioForUpload.ps1:122-125,489-490`） |
+| F-136 | 多音轨源静默丢轨 | 已落地 | `:484-486` 出 WARN |
+| F-137 | `-TimeoutSeconds` 默认 0 = 无上限 | 已落地 | 默认 120 |
+| F-138 | `Add-VideoThumbnail` 原地 `File.Replace` 无回退 | 已落地 | V3.29.33：发布回退 |
+| F-139 | 续跑判定对源整文件重算 SHA-256 | 已落地 | V3.29.34：`-ResumeFingerprint` 走 metadata 口径 |
+
+### 四、G 段（共享库与支撑脚本）
+
+| 编号 | 主题 | 状态 | 落点 |
+|---|---|---|---|
+| G-143 | 回退路径下目标短暂不存在 | 已落地 | V3.29.24：`lib/Fbe.Common.ps1:391-448` 先收孤儿备份 + 覆盖式移动优先 + 备份舞步兜底 |
+| G-144 | CSV 导出公式注入 | 已落地 | V3.29.25 补 8 列；V3.29.37 扩到整行遍历（`Search-Logs.ps1:372-386`） |
+| G-145 | `Invoke-Child` 无超时 | 已落地 | V3.29.25 |
+| G-146 | 测试判定只看文本、静默 `exit 1` 记 OK | 已落地 | 判定补 `exitCode` 分支 |
+| G-147 | 温控提前结束 `exit 1`；Movies 不传 QP | 已落地 | V3.29.40：`exit 75` + QP 只显式才转发（Movies 改由 profile 映射拿到 22/24） |
+| G-148 | Repair 固定临时名 + 非原子 `Move -Force` | 已落地 | V3.29.25 唯一临时名；V3.29.36 补孤儿 `.partial` 清理（1 小时前才动） |
+| G-149 | 检索先全量入内存 | 已落地 | V3.29.35 倒序早停；V3.29.39 三处改 `[IO.File]::ReadLines` 流式 |
+| G-150 | 库头"唯一一份"与编码主路径不符 | 已落地 | V3.29.41：`lib/Fbe.Common.ps1` 头部写明边界（编码主路径自建 `ProcessStartInfo`，转义由 `Test-NativeArgQuoting` 与逐字断言盯） |
+
+### 五、H 段（测试 / CI / 文档）
+
+| 编号 | 主题 | 状态 | 落点 |
+|---|---|---|---|
+| H-154 | 主流水线 Build 无 `-warnaserror` | 已落地 | V3.29.25：`Invoke-Pipeline.ps1:198` |
+| H-155 | `pr.yml` 不跑任何 `Test-*.ps1` 与引擎自检 | 部分 | 已加 engines 作业但带 `continue-on-error: true`；转硬门禁要等一个明确的触发口径，等用户拍板，本轮不动 CI |
+| H-156 | 文档契约不含 `queue/modes.json` 的 QP | 已落地 | `Test-Docs-Consistency.ps1` 已断言"电影 QP 是 22/24" |
+| H-157 | CODE-MAP "向导"表述、V3.30 文档版本漂移 | 已落地 | 改成"两步引导（不是独立的向导类）"；ARCHITECTURE/ADR 加版本漂移声明 |
+
+### 六、仍开放（不打算"顺手"做的）
+
+- **E-122 输出根互斥**：需要跨进程互斥文件，属于行为变更；只在双实例同压同一输出根时才有害。
+- **E-126 探测并行**：纯性能，涉及 worker 错误回流，单独一批。
+- **E-127 跳过行去重**：纯可读性。
+- **H-155 `pr.yml` engines 硬门禁**：等口径，定了再改。
+- **零覆盖 5 条**（管道服务端半开/无读超时、AMF QP 是否真改变产物、schema 嵌套 null/越界枚举、真实 FAT/SMB 跨卷回退、音频 per-file 真实异常隔离）：都需要"真环境 + 慢用例"才有意义，属独立测试建设批次，不在每批一版的节奏里塞。
+
+### 七、验证
+
+- `Test-Docs-Consistency.ps1` PASS 43 / FAIL 0。
+- `Test-Media-Contract.ps1` 67 项：新增"cqp 下显式 `-CRF` 要说出来"，并用 `git show HEAD:Compress-Video.ps1` 回测旧文件判 False（非空断言）。
+- 真机双向手测：`-CRF 22` + `profile live` 产出 `amf-crf-ignored` 一条（`crf`/`amfQpI`/`amfQpP` 齐全）；不传 `-CRF` 零条。
+

@@ -278,6 +278,10 @@ if (-not $PSBoundParameters.ContainsKey('AmfQpI') -or -not $PSBoundParameters.Co
         if (-not $PSBoundParameters.ContainsKey('AmfQpP')) { $AmfQpP = [int]$profileQp.P }
     }
 }
+# V3.29.41：记下「-CRF 是不是调用方显式给的」。AMF cqp 分支完全不读 CRF，只在参数默认时静默
+# 还不算问题；显式传了却毫无效果，是"编完发现画质没变"最典型的误判来源。
+$script:CrfExplicit = $PSBoundParameters.ContainsKey('CRF')
+$script:AmfCrfIgnoredLogged = $false
 if ($CRF -le 0) { $CRF = [int]$script:Profiles[$Profile].CRF }
 if ($MaxShortEdge -gt 0 -and $MaxHeight -gt 0) {
     throw "MaxShortEdge 与 MaxHeight 不能同时指定：前者按短边限制（横屏与竖屏像素预算一致），后者按高度限制（保留旧行为）。请只保留一个。"
@@ -2481,6 +2485,12 @@ function New-FfmpegArgs {
                 $amfArgs += @("-rc","qvbr","-qvbr_quality_level",[string]$amfQualityLevel)
             } else {
                 $amfArgs += @("-rc","cqp","-qp_i",[string]$AmfQpI,"-qp_p",[string]$AmfQpP)
+                # V3.29.41：cqp 只认 QP（profile→QP 映射与 -AmfQpI/-AmfQpP），CRF/Preset 不进码流。
+                # 显式传了 -CRF 就明说一句，别让人对着"CRF 22 却没变化"猜。整批只记一次。
+                if ($script:CrfExplicit -and -not $script:AmfCrfIgnoredLogged) {
+                    $script:AmfCrfIgnoredLogged = $true
+                    Write-Log ("AMF cqp 不读 -CRF（当前 CRF={0}）：画质由 profile 映射与 -AmfQpI/-AmfQpP 决定；要按 CRF 走请用 -AmfRateControl qvbr 或 -Encoder x265" -f $CRF) "WARN" "amf-crf-ignored" @{ crf = $CRF; profile = $Profile; amfQpI = $AmfQpI; amfQpP = $AmfQpP; amfRateControl = $AmfRateControl } -Key
+                }
             }
             if ($AmfVbaq) { $amfArgs += @("-vbaq","1") }
             if ($AmfPreAnalysis) { $amfArgs += @("-preanalysis","1") }

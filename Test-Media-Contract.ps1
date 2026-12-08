@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-# TEST-COUNT: 66
+# TEST-COUNT: 67
 
 <#
 .SYNOPSIS
@@ -406,6 +406,27 @@ if (Test-Path -LiteralPath $nightScript) {
     Add-Result "温控" "夜间批次不盖 profile QP，温控用独立退出码" "显式 QP 才转发 + exit 75" "$(if ($nightQpGuarded) { 'QP 受控' } else { 'QP 无条件转发' })/$(if ($nightThermalExit) { '75' } else { '非 75' })" $(if ($nightQpGuarded -and $nightThermalExit) { "PASS" } else { "FAIL" })
 } else {
     Add-Result "温控" "夜间批次透传新参数" "Run-NightBatch.ps1 存在" "缺失" "SKIP"
+}
+
+# V3.29.41：AMF cqp 不读 -CRF，这件事必须自己说出来，否则用户只会看到"CRF 调了画质没变"。
+# 判据四条，缺一条就等于又静默了：
+# ① 显式性先在脚本作用域记成 $script:CrfExplicit——AMF 分支位于嵌套函数里，那里的
+#    $PSBoundParameters 是内层函数的，永远不含 CRF，写在那里开关恒为假；
+# ② 提示落在 "-rc","cqp" 之后（写进 qvbr 分支等于把真在用 CRF 的场景报成无效）；
+# ③ 整批只记一次（$script:AmfCrfIgnoredLogged 守卫），否则逐文件一条把日志冲掉；
+# ④ 事件名稳定为 amf-crf-ignored，日志检索与 CSV 导出才有抓手。
+if ($videoText) {
+    $crfFlagAt = $videoText.IndexOf('$script:CrfExplicit = $PSBoundParameters.ContainsKey(''CRF'')')
+    $cqpAt = $videoText.IndexOf('-qp_i",[string]$AmfQpI')
+    $warnAt = $videoText.IndexOf('amf-crf-ignored')
+    $flagIdx = $videoText.IndexOf('$script:AmfCrfIgnoredLogged = $false')
+    $guardIdx = $videoText.IndexOf('$script:AmfCrfIgnoredLogged = $true')
+    $crfWarnOk = ($crfFlagAt -ge 0) -and ($cqpAt -ge 0) -and ($warnAt -gt $cqpAt) -and
+        ($flagIdx -ge 0) -and ($flagIdx -lt $cqpAt) -and ($guardIdx -gt $cqpAt) -and
+        ($videoText -match 'ContainsKey\(''CRF''\)') -and ($videoText -match '\$script:CrfExplicit -and -not \$script:AmfCrfIgnoredLogged')
+    Add-Result "AMF" "cqp 下显式 -CRF 要说出来" "脚本作用域记显式性 + cqp 分支只记一次" "$(if ($crfWarnOk) { '有提示' } else { '静默无效' })" $(if ($crfWarnOk) { "PASS" } else { "FAIL" })
+} else {
+    Add-Result "AMF" "cqp 下显式 -CRF 要说出来" "Compress-Video.ps1 存在" "缺失" "SKIP"
 }
 
 # ----------------------------------------------

@@ -6,6 +6,10 @@
 # 点源才会顺着调用方的作用域找到这些变量。
 #
 # 这里的实现是唯一一份，引擎里不再留副本；AST 抽取型测试也从这里取函数。
+# 边界（V3.29.41 写清，别把这句话当"全仓只有一处起了子进程"）：视频编码主路径
+# （Compress-Video.ps1 的 ffmpeg 调用）自己构造 ProcessStartInfo 并用 ArgumentList 传参，
+# 不走这里的 Invoke-CapturedNative——它要边跑边读进度、留超时与看门狗，塞进捕获封装反而绕。
+# 那条路径的转义正确性由 Test-NativeArgQuoting 与"参数逐字相等"的结构断言盯着。
 # 改任何函数都要重跑 Test-Engine-PathLogic、Test-Hdr-And-Hardware、Test-Thumbnail、
 # Test-Queue-Machine-Interface 与 Test-Regression。
 

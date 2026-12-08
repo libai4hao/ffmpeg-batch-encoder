@@ -1,5 +1,21 @@
 # Changelog
 
+## V3.29.41 — AMF cqp 不再对 -CRF 装聋，库头边界写清，D–H 段复审清账（2026-12-08）
+
+### 修正
+- **cqp 下显式 `-CRF` 要说话**（`Compress-Video.ps1`）：CQP 只认 QP，`-CRF`/`-Preset` 不进 AMF 码流。以前显式传 `-CRF 22` 走 AMF 时毫无变化也无提示，是"画质调了没反应"最典型的误判来源。现在在脚本作用域先记 `$script:CrfExplicit`（AMF 分支在嵌套函数里，那层的 `$PSBoundParameters` 永远不含 CRF），CQP 分支整批记一条 `amf-crf-ignored` WARN，附 `crf`/`profile`/`amfQpI`/`amfQpP`，并指出 `-AmfRateControl qvbr` 与 `-Encoder x265` 两条出路。
+- **`lib/Fbe.Common.ps1` 头部补边界**：原文"这里的实现是唯一一份"容易被读成"全仓只有一处起子进程"。实际视频编码主路径自建 `ProcessStartInfo` + `ArgumentList`（要边跑边读进度、超时与看门狗），不走 `Invoke-CapturedNative`。现在把这条例外写进库头，并指明该路径的转义由 `Test-NativeArgQuoting` 与逐字参数断言盯。
+
+### 文档
+- `docs/REVIEW-HISTORY.md` 追加"V3.29.41 复审清账（D–H 段）"：41 条逐条给状态与落点，另列 5 条明确不"顺手"做的（E-122/E-126/E-127/H-155 与零覆盖 5 条），说明理由。
+- `README.md` AMF 段落补"cqp 只认 QP、`-CRF` 不生效但有 WARN、profile→QP 映射"的口径。
+
+### 测试
+- `Test-Media-Contract.ps1` 66 → 67 项：新增"cqp 下显式 `-CRF` 要说出来"，四条判据（脚本作用域记显式性、提示落在 CQP 分支之后、整批只记一次、事件名稳定）。已用 `git show HEAD:Compress-Video.ps1` 回测旧文件判 False。
+- 真机双向手测：`-CRF 22` + `-Profile live` → 事件 `amf-crf-ignored` 一条；同命令去掉 `-CRF` → 零条。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 188/188、`selftest --engines` 210/210；`Test-Docs-Consistency` 43/43；`Test-Media-Contract` 66 PASS / 1 WARN / 0 FAIL（共 67 项）；真实编码手测两轮（带/不带 `-CRF`）。
+
 ## V3.29.40 — 夜间批次不再盖掉 profile 的 QP，温控提前结束改用退出码 75（2026-12-08）
 
 ### 修正
