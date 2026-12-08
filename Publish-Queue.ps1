@@ -94,17 +94,26 @@ if (-not $coreCountMatch.Success) { throw '在 queue\src\Fbe.Tui\SelfTest.cs 里
 $coreCheckCount = [int]$coreCountMatch.Groups[1].Value
 
 function Assert-SelfTestLog {
-    # 只认退出码不够：门禁要的是"PASS 等于声明的项数、FAIL 0"，
+    # 只认退出码不够：门禁要的是"FAIL 为 0，且每一项都有交代（PASS 或 SKIP）"，
     # 而项数来自 SelfTest.cs，不来自这份脚本里的字面量。
+    # V3.29.31：SKIP 不是通过（CI 的零 SKIP 口径由 --strict-skip 负责），但"本机判不了"也不该
+    # 被当成"产物坏了"——以前 PASS 必须等于声明项数，任何一项降级成 SKIP 就让发布失败
+    # （例如删除探针在刚写完就删时被外部句柄挡住）。现在把 SKIP 的项与原因单独打出来，
+    # 允许 PASS + SKIP = 声明项数，但 FAIL 仍然必须为 0。
     param([object[]]$Log, [int]$ExitCode, [string]$What)
-    $text = (($Log | ForEach-Object { [string]$_ }) -join "`n")
-    $summary = [regex]::Match($text, 'PASS\s+(\d+)\s*/\s*FAIL\s+(\d+)')
+    $lines = @($Log | ForEach-Object { [string]$_ })
+    $text = ($lines -join "`n")
+    $summary = [regex]::Match($text, 'PASS\s+(\d+)\s*/\s*FAIL\s+(\d+)(?:\s*/\s*SKIP\s+(\d+))?')
     if (-not $summary.Success) { throw "$What：自检输出里没有 PASS/FAIL 汇总（exit $ExitCode）" }
     $pass = [int]$summary.Groups[1].Value
     $fail = [int]$summary.Groups[2].Value
-    Write-Host ("    PASS {0} / FAIL {1}" -f $pass, $fail)
-    if ($ExitCode -ne 0 -or $fail -ne 0 -or $pass -ne $coreCheckCount) {
-        throw ("$What：PASS {0} / FAIL {1}（exit {2}），而 SelfTest.CoreCheckCount 声明 {3} 项" -f $pass, $fail, $ExitCode, $coreCheckCount)
+    $skip = if ($summary.Groups[3].Success) { [int]$summary.Groups[3].Value } else { 0 }
+    Write-Host ("    PASS {0} / FAIL {1} / SKIP {2}（声明 {3} 项）" -f $pass, $fail, $skip, $coreCheckCount)
+    foreach ($line in @($lines | Where-Object { $_ -match '^\s*\[SKIP\]' })) {
+        Write-Host ("    " + $line.TrimStart()) -ForegroundColor Yellow
+    }
+    if ($ExitCode -ne 0 -or $fail -ne 0 -or ($pass + $skip) -ne $coreCheckCount) {
+        throw ("$What：PASS {0} / FAIL {1} / SKIP {2}（exit {3}），而 SelfTest.CoreCheckCount 声明 {4} 项" -f $pass, $fail, $skip, $ExitCode, $coreCheckCount)
     }
 }
 

@@ -1,0 +1,105 @@
+name: release
+
+# 打包发布：CI 里唯一"出产物"的入口（V3.29.31 起）。
+#
+# 与 pipeline.yml 的分工：
+#   pipeline.yml  自托管 Windows runner，push main / 手动触发 → 只验证
+#                 （Invoke-Pipeline.ps1 -SkipPublish），不装安装目录、不出压缩包；
+#   release.yml   托管 windows-latest，push main / tag v* / 手动触发 → 真出包：
+#                 zip + Actions artifact，tag 上再发一条 GitHub Release。
+#
+# 为什么用托管 Runner：打包只要 .NET SDK 10 与 pwsh，Publish-Queue 的两次自检都不碰
+# FFmpeg / libvips，不必占着自托管机器；临时虚拟机也把"在维护者机器上执行仓库代码"的面
+# 收窄到只剩官方 action。
+# 产物形状与本地手工发布一致：Publish-Queue.ps1 -SelfContained -Zip -Force。
+# zip 直接从 staging 目录压缩，不含本机专属的 fbe-repo.txt（换机器用 FBE_REPO 或 --repo 指回仓库）。
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+# 同一 ref 不并发：两个 run 同时往同一个 Release 传附件会互相覆盖。
+# 不用 cancel-in-progress：打到一半被掐，Release 会留下半套产物。
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # 发 Release 需要写；其余权限一律不给
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 安装 .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      # Publish-Queue 自己的是普通 Release 构建；这里保留仓库一贯的"0 警告"门禁，
+      # 避免该 job 成为绕过警告的唯一入口。
+      - name: 构建队列（0 警告 0 错误）
+        shell: pwsh
+        run: dotnet build queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release --nologo -warnaserror
+
+      - name: 打包（自包含 + zip；含文档契约与发布前后两次自检）
+        shell: pwsh
+        run: |
+          # 装到 RUNNER_TEMP：仓库内的安装目录会污染 checkout，也不是文档推荐的装法。
+          pwsh -NoProfile -NonInteractive -File .\Publish-Queue.ps1 `
+            -Destination "$env:RUNNER_TEMP\fbe-queue-dist" -SelfContained -Zip -Force
+
+      - name: 读版本号
+        id: version
+        shell: pwsh
+        run: |
+          $text = Get-Content -LiteralPath .\VERSION.txt -Raw
+          $m = [regex]::Match($text, '(?m)^Package version:\s*([0-9]+\.[0-9]+\.[0-9]+)')
+          if (-not $m.Success) { throw 'VERSION.txt 里找不到 Package version' }
+          "version=$($m.Groups[1].Value)" >> $env:GITHUB_OUTPUT
+
+      - name: 产物清单（名字 / 体积 / SHA-256）
+        shell: pwsh
+        run: |
+          $zip = @(Get-ChildItem "$env:RUNNER_TEMP\fbe-queue-*.zip")
+          if ($zip.Count -ne 1) { throw "期望恰好一个 zip，实际 $($zip.Count) 个" }
+          foreach ($z in $zip) {
+            $hash = (Get-FileHash -LiteralPath $z.FullName -Algorithm SHA256).Hash
+            "zip：{0}  {1:N1} MB  sha256={2}" -f $z.Name, ($z.Length / 1MB), $hash
+          }
+
+      - name: 上传产物（每次 main 推送都留一份）
+        uses: actions/upload-artifact@v4
+        with:
+          name: fbe-queue-${{ steps.version.outputs.version }}-win-x64
+          path: ${{ runner.temp }}\fbe-queue-*.zip
+          if-no-files-found: error
+
+      - name: 发 Release（仅 tag v*）
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          # tag 必须与 VERSION.txt 同号：v3.29.30 只能发 3.29.30，资产名与 tag 不许对不上。
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            throw "tag $env:GITHUB_REF_NAME 与 VERSION.txt 的 $version 不一致"
+          }
+          $zip = @(Get-ChildItem "$env:RUNNER_TEMP\fbe-queue-*.zip")
+          if ($zip.Count -ne 1) { throw "期望恰好一个 zip，实际 $($zip.Count) 个" }
+
+          # 重跑幂等：同名 Release 已存在就只覆盖附件，不重复建。
+          gh release view $env:GITHUB_REF_NAME *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:GITHUB_REF_NAME $zip[0].FullName --clobber
+          } else {
+            gh release create $env:GITHUB_REF_NAME $zip[0].FullName `
+              --title "fbe-queue $version win-x64" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'gh release 失败' }
