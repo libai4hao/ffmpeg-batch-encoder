@@ -1,5 +1,18 @@
 # Changelog
 
+## V3.29.33 — 补封面在 exFAT/SMB 上不再必然失败，静默异常开口，修好一直红着的 Test-Thumbnail（2026-12-08）
+
+### 修正
+- **`Add-VideoThumbnail.ps1` 的发布出口**（复审 D-115 遗留）：换视频本体与换 sidecar 两处原直连 `[IO.File]::Replace`，该 API 在 exFAT/FAT32 与部分 SMB 上抛 ERROR_NOT_SUPPORTED，导致移动硬盘上的素材永远补不上封面。新增 `Publish-LocalFile`：目标不存在直接移动；Replace 不可用时"原件改名让位（用调用方给的备份名）→ 新文件就位 → 删让位件"，失败回滚；与 `Publish-FileAtomically` / `Publish-UploadFile` 同一套语义（5.1 脚本无法点源 lib，故留最小实现，三处要一起改）。
+- **补分辨率归类失败不再静默**（复审 D-116）：`finally` 里裸 `} catch {}` 改 `Write-SwallowedException "late-geometry-probe"`，CSV `ResolutionClass` 缺失时能在日志里定位。
+
+### 测试
+- **`Test-Thumbnail.ps1` 自 V3.29.8 起一直失败**（不是本版引入）：捕获/强杀收进 lib 后 `Export-SourceCover`、`Get-Probe` 依赖 `Invoke-CapturedNative`，而测试的 AST 装载清单没跟上，每次运行都在"不是 cmdlet"上退出。补进 `Invoke-CapturedNative`、`Stop-NativeProcessTree`、`Register-QueueTemp`，并置 `$script:QueueActive = $false`；现在 58 项全绿。
+- 新增 5 项发布出口断言：两处发布都走 `Publish-LocalFile`（结构）、目标不存在直接移动、覆盖时原件落到备份名、不给备份名不留 `.publish-bak-`、源缺失抛错且目标不动。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 187/187、`selftest --engines` 209/209；`Test-Docs-Consistency` 43/43；`Test-Thumbnail` 58/58；`Test-Media-Contract` 基线不变。
+
+
 ## V3.29.32 — 续跑按实际编码器决定比较项：AMF 库不再被 -Preset/-CRF 整批重压（2026-12-08）
 
 复审 D 段第 112 条（Must fix）。

@@ -4148,7 +4148,11 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                         if ($fps -le 0) { $fps = Convert-Fraction ([string](Get-ObjectField $lateVideo[0] "r_frame_rate")) }
                     }
                 }
-            } catch {}
+            } catch {
+                # 补分辨率归类失败只影响报表一列，但不能静默：CSV 里 ResolutionClass 空着时，
+                # 运维至少能在日志里看到是哪一步没探出来（复审 D-116）。
+                Write-SwallowedException "late-geometry-probe" $_.Exception.Message
+            }
         }
         # -CRF is x265's CRF / AMF QVBR quality-level compatibility input. AMF CQP uses the
         # independent -AmfQpI/-AmfQpP controls; keep the CRF column for compatibility but report

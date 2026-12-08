@@ -457,6 +457,41 @@ function Get-ThumbnailParamSignatureLocal([string]$Mode, [int]$Percent, [int]$Ma
     return ($parts -join "|")
 }
 
+function Publish-LocalFile([string]$Source, [string]$Target, [string]$BackupForReplace) {
+    # 换掉目标文件的统一出口。`File.Replace` 只在 NTFS/ReFS 上可用：exFAT/FAT32 移动硬盘与
+    # 部分 SMB 共享会直接抛 ERROR_NOT_SUPPORTED，而"给移动硬盘上的片子补封面"正是本脚本的
+    # 常见用法——以前那条路径必然失败（发布点抛错 → REPACK_FAILED）。
+    # 退路：把原件改名让位（就用调用方给的备份名，回滚/保留备份都靠它）→ 新文件就位 → 删让位件；
+    # 新文件搬不进去就把原件搬回来。语义与 lib\Fbe.Common.ps1 的 Publish-FileAtomically、
+    # Compress-AudioForUpload.ps1 的 Publish-UploadFile 同源；本脚本声明 5.1 兼容，
+    # 不能点源 7.0 的 lib，所以这里留一份最小实现（三处要一起改）。
+    if (-not (Test-Path -LiteralPath $Target -PathType Leaf)) {
+        [IO.File]::Move($Source, $Target)
+        return
+    }
+    try {
+        [IO.File]::Replace($Source, $Target, $(if ([string]::IsNullOrEmpty($BackupForReplace)) { [NullString]::Value } else { $BackupForReplace }))
+        return
+    } catch [System.PlatformNotSupportedException] {
+    } catch [System.IO.IOException] {
+        # exFAT/SMB 上的 "request is not supported" 也是 IOException；不能只看异常类型，
+        # 真正能判定的只有"Replace 没成功、文件还在原地"这个事实。
+    }
+    $parked = if ([string]::IsNullOrEmpty($BackupForReplace)) {
+        $Target + ".publish-bak-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+    } else {
+        $BackupForReplace
+    }
+    [IO.File]::Move($Target, $parked)
+    try {
+        [IO.File]::Move($Source, $Target)
+    } catch {
+        try { [IO.File]::Move($parked, $Target) } catch {}
+        throw
+    }
+    if ($parked -ne $BackupForReplace) { Remove-Item -LiteralPath $parked -Force -ErrorAction SilentlyContinue }
+}
+
 function Restore-FromBackup([string]$Target, [string]$Backup) {
     # 发布后失败（清单没写成、时间戳没恢复）的唯一善后方式：把原件换回来。换不回来时保留备份
     # 并在结果里说明，绝不能悄悄删掉它——那是用户唯一的一份。
@@ -505,9 +540,8 @@ function Update-SidecarOutputBytes {
     }
     $temp = $sidecarPath + ".tmp"
     $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $temp -Encoding UTF8
-    # [NullString]::Value 才是真 null：PowerShell 会把裸 $null 传给 string 参数变成空串，
-    # File.Replace 会因此报 "The path is empty"。
-    [IO.File]::Replace($temp, $sidecarPath, [NullString]::Value)
+    # 走统一出口：exFAT/SMB 上没有 File.Replace，直连会让"封面已加、清单没改"变成永远的回滚。
+    Publish-LocalFile -Source $temp -Target $sidecarPath -BackupForReplace $null
     return "UPDATED"
 }
 
@@ -596,7 +630,9 @@ function Invoke-BackfillOne([System.IO.FileInfo]$File) {
         }
         if (Test-Path -LiteralPath $backup -PathType Leaf) { throw "临时备份已存在，拒绝覆盖：$backup" }
         $thumbnailParamHash = Get-StringSha256 (Get-ThumbnailParamSignatureLocal "frame" $Percent $MaxEdge $Quality)
-        [IO.File]::Replace($tempMp4, $File.FullName, $backup)
+        # 走统一出口：NTFS 上等价于 File.Replace（原件落到 $backup，回滚与 -KeepBackup 都靠它），
+        # exFAT/SMB 上退到改名让位，封面不再"永远加不上"。
+        Publish-LocalFile -Source $tempMp4 -Target $File.FullName -BackupForReplace $backup
         # published 紧跟 Replace：从这里开始任何失败都意味着"文件已经是新的"，终态必须区分，
         # 否则下次续跑会把一个半成品当成"没动过"。
         $published = $true

@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 53
+# TEST-COUNT: 58
 # Compress-Video.ps1 的 V3.24.0 封面回归：本文件先覆盖函数级用例（Commit 1 口径）。
 # 端到端用例（真的编码一条带封面流的产物）在 Commit 2 接入后追加，理由见
 # docs/V3.24.0-THUMBNAIL-COVER-PLAN.md §8。
@@ -51,6 +51,8 @@ function Get-FunctionText([string]$Path, [string]$Name) {
 # 日志函数换成空实现：本文件只验证封面逻辑，不写批处理日志、不碰 JSONL。
 function Write-Log { param([string]$Message, [string]$Level = "INFO", [string]$Event = "log", [hashtable]$Data = $null, [switch]$Key, [string]$Tone = "") }
 function Write-SwallowedException { param([string]$Context, [string]$Message) }
+# lib 的 Register-QueueTemp 会读这两个脚本级变量；本测试不起队列，登记即空操作。
+$script:QueueActive = $false
 
 $script:FFmpeg = (Get-Command ffmpeg).Source
 $script:FFprobe = (Get-Command ffprobe).Source
@@ -66,6 +68,10 @@ Assert-That ($videoText -match '(?m)^\$script:ThumbnailTargetBytes\s*=\s*60\s*\*
 foreach ($name in @(
         'Get-ObjectField', 'Get-ResolutionClass', 'Get-DisplayGeometry', 'Wait-ProcessExitBounded',
         'Invoke-LoggedNative', 'Get-Probe',
+        # V3.29.8 把捕获/强杀收进 lib 之后，Export-SourceCover 与 Get-Probe 都改用 Invoke-CapturedNative，
+        # 而本脚本只按函数名逐个装载，没带上这两个实现——于是从 V3.29.8 起这个测试一直在
+        # "Invoke-CapturedNative 不是 cmdlet" 上失败（V3.29.33 修）。
+        'Invoke-CapturedNative', 'Stop-NativeProcessTree', 'Register-QueueTemp',
         'Get-EvenEdge', 'Get-ThumbnailTargetSize', 'Get-CoverSeekSeconds', 'Test-CoverHdrSource',
         'Get-ThumbnailParamSignature', 'Get-PrimaryVideoStreams', 'Get-PrimaryVideoStream', 'Get-CoverStream',
         'Export-SourceCover', 'New-ThumbnailImage', 'Test-ThumbnailImage')) {
@@ -281,6 +287,36 @@ try {
         $bigCovers = @($bigStreams | Where-Object { [int](Get-ObjectField (Get-ObjectField $_ 'disposition') 'attached_pic' 0) -eq 1 })
         Assert-That ($bigCovers.Count -eq 1) '偏大封面 / 封面没有丢' "covers=$($bigCovers.Count)"
     }
+
+    # ---------------------------------------------------------------- 11. 发布出口（复审 D-115 遗留）
+    # `File.Replace` 只在 NTFS/ReFS 上可用，exFAT/FAT32 移动硬盘与部分 SMB 共享直接抛
+    # ERROR_NOT_SUPPORTED——"给移动硬盘上的片子补封面"正是本脚本的常见用法，以前必然失败。
+    # 现在两个发布点都走 Publish-LocalFile；这里钉它的四种终态（真文件、真移动，不 mock）。
+    $thumbScript = Join-Path $repo 'Add-VideoThumbnail.ps1'
+    $thumbText = Get-Content -LiteralPath $thumbScript -Raw
+    Assert-That (([regex]::Matches($thumbText, '\[IO\.File\]::Replace\(').Count -eq 2) -and ([regex]::Matches($thumbText, 'Publish-LocalFile -Source').Count -eq 2)) `
+        '发布出口 / 两处发布都走 Publish-LocalFile' ("Replace 调用 {0} 处（应只剩 Publish-LocalFile 与 Restore-FromBackup 内部各一处）、Publish-LocalFile 调用 {1} 处" -f ([regex]::Matches($thumbText, '\[IO\.File\]::Replace\(').Count), ([regex]::Matches($thumbText, 'Publish-LocalFile -Source').Count))
+    . ([scriptblock]::Create((Get-FunctionText $thumbScript 'Publish-LocalFile')))
+    $pubDir = Join-Path $work 'publish'
+    New-Item -ItemType Directory -Path $pubDir | Out-Null
+    $pubNew = Join-Path $pubDir 'new.bin'
+    [IO.File]::WriteAllText($pubNew, 'NEW')
+    $pubTarget = Join-Path $pubDir 'target.bin'
+    Publish-LocalFile -Source $pubNew -Target $pubTarget -BackupForReplace $null
+    Assert-That ((-not (Test-Path -LiteralPath $pubNew)) -and ([IO.File]::ReadAllText($pubTarget) -eq 'NEW')) '发布出口 / 目标不存在时直接移动' ("new存在=$(Test-Path -LiteralPath $pubNew) 内容=$(if (Test-Path -LiteralPath $pubTarget) { [IO.File]::ReadAllText($pubTarget) } else { '缺失' })")
+    $pubBackup = Join-Path $pubDir 'target.bak'
+    [IO.File]::WriteAllText($pubNew, 'NEWER')
+    Publish-LocalFile -Source $pubNew -Target $pubTarget -BackupForReplace $pubBackup
+    Assert-That (([IO.File]::ReadAllText($pubTarget) -eq 'NEWER') -and ([IO.File]::ReadAllText($pubBackup) -eq 'NEW')) '发布出口 / 覆盖时原件落到备份名（回滚与 -KeepBackup 都靠它）' ("target=$(if (Test-Path -LiteralPath $pubTarget) { [IO.File]::ReadAllText($pubTarget) } else { '缺失' }) backup=$(if (Test-Path -LiteralPath $pubBackup) { [IO.File]::ReadAllText($pubBackup) } else { '缺失' })")
+    $pubNull = Join-Path $pubDir 'nullbak.bin'
+    [IO.File]::WriteAllText($pubNull, 'NULLBAK-TMP')
+    [IO.File]::WriteAllText($pubNew, 'NULLBAK')
+    Publish-LocalFile -Source $pubNew -Target $pubNull -BackupForReplace $null
+    Assert-That (([IO.File]::ReadAllText($pubNull) -eq 'NULLBAK') -and (@(Get-ChildItem -LiteralPath $pubDir -Filter '*.publish-bak-*').Count -eq 0)) '发布出口 / 不传备份名时不残留 .publish-bak-' ("publish-bak 残留 $(@(Get-ChildItem -LiteralPath $pubDir -Filter '*.publish-bak-*').Count) 个")
+    $pubMissing = Join-Path $pubDir 'missing.bin'
+    $pubThrew = $false
+    try { Publish-LocalFile -Source $pubMissing -Target $pubTarget -BackupForReplace $null } catch { $pubThrew = $true }
+    Assert-That ($pubThrew -and [IO.File]::ReadAllText($pubTarget) -eq 'NEWER') '发布出口 / 源缺失时抛错且目标不动' ("threw=$pubThrew target=$(if (Test-Path -LiteralPath $pubTarget) { [IO.File]::ReadAllText($pubTarget) } else { '缺失' })")
 
     # 可直通的 JPEG 也可能超过 512 KB 硬上限：必须改走重编，而不是三档都复制同一张
     $hugeCover = Join-Path $work 'huge-cover.jpg'
