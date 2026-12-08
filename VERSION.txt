@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.31
+Package version: 3.29.32
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.31): 复审 D 段第 115 条——`Compress-Video.ps1` 的编码主路径用 `$psi.Arguments` 拼命令行（手写 `Quote-WindowsArgument`），而探测/校验走 `ArgumentList`，两条转义路径并存，且那个引号函数全仓无测试；算法当下是对的，但任何一次微调都是命令行注入面。现在编码主路径改成 `foreach ($argument in $Arguments) { $psi.ArgumentList.Add([string]$argument) }`，与 `Invoke-CapturedNative` 同一条 .NET 转义路径，函数里写明取舍；`Quote-WindowsArgument` 随之成为死代码并删除（全仓只有它的定义与那一处调用）。另外两处仍然手写拼串的实现保留——`Add-VideoThumbnail.ps1` 与 `Compress-AudioForUpload.ps1` 都声明 `#Requires -Version 5.1`，5.1 没有 `ArgumentList`，这是硬约束而不是疏忽；它们的风险靠新增的 `Test-NativeArgQuoting.ps1` 兜住：不比对"生成的字符串长得像什么"，而是用被测函数拼出 `Arguments` 后真起一个 `pwsh` 子进程，把子进程收到的 argv 逐项读回来与原值比对（空格、`dir with space\file name.mp4`、结尾反斜杠、内嵌引号、`& | < > ^ %`、`-flag=value with space`、空串、中文路径）。同时加两条结构断言，防止视频侧退回拼串、或引号函数被重新引入。
+Consistency (V3.29.32): 复审 D 段第 112 条的后半段——续跑等值比较**无条件**比对 `profile`/`crf`/`preset`/`x265Pools`/`x265FrameThreads`，而这几项对 AMF CQP 的码流毫无影响：在已归档的 AMF 库上把 `-Preset` 或 `-CRF` 动一下，整批判 `SKIPPED_STALE_EXISTING` 重压一遍，新产物与旧件逐字节无差别，纯烧算力（一小时素材在 slow 档上是三小时）。现在按清单里的 `actualEncoder` 决定比哪些键：只有 x265 产物才比这五项，AMF 产物交给 `encoderParamHash`（quality / rc / qp_i / qp_p / vbaq / pa，qvbr 时 CRF 作为 level 也在里面）加几何与结构校验。忽略不是静默：命中时记一条 `existing-amf-knob-reuse`（每批一次，INFO/decision），写明当次 profile/crf/preset 与清单的差异和 `-Overwrite` 出口。前半段（迁移宽限条件只在队列传 22/24 时可达）在 V3.29.24 已由"引擎内 profile→QP 映射"解决，这次不再动。测试：`Test-Video-Qp-Grace.ps1` 4 → 5 例，新增"AMF 产物改 `-Preset slow -CRF 32` 仍 `SKIPPED_EXISTS`、mtime 不变、`existing-amf-knob-reuse` 恰好 1 条"；同一轮手测确认 x265 侧语义没被放宽——改 `-Preset`、改 `-CRF` 仍判 `SKIPPED_STALE_EXISTING`。

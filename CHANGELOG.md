@@ -1,5 +1,21 @@
 # Changelog
 
+## V3.29.32 — 续跑按实际编码器决定比较项：AMF 库不再被 -Preset/-CRF 整批重压（2026-12-08）
+
+复审 D 段第 112 条（Must fix）。
+
+### 修正
+- **比较键按 `actualEncoder` 分流**：`profile` / `crf` / `preset` / `x265Pools` / `x265FrameThreads` 只对 x265 产物比对；AMF 产物改由 `encoderParamHash`（quality / rc / qp_i / qp_p / vbaq / pa，qvbr 时 CRF 作为 level）+ 几何 + 结构校验判定。以前无条件比对，动一下 `-Preset` 就把整个 AMF 库判 `SKIPPED_STALE_EXISTING` 重压，产出与旧件没有差别。
+- **忽略要能被看见**：命中时记 `existing-amf-knob-reuse`（INFO / decision，每批一次），写明清单与本次的 profile/crf/preset 差异，以及"要按这些设置重压请用 `-Overwrite`"。
+- 空白录音带（无产物）不受影响：判定仍在 `$outputStructureMatches` 之后的同一出口。
+
+### 测试
+- `Test-Video-Qp-Grace.ps1` 4 → 5 例：新增「AMF 产物改 `-Preset slow -CRF 32` 仍复用为 `SKIPPED_EXISTS`、mtime 不变、`existing-amf-knob-reuse` 恰好 1 条」，真 FFmpeg + AMF 端到端。
+- 手测 x265 侧未被放宽：改 `-Preset`、改 `-CRF` 仍判 `SKIPPED_STALE_EXISTING` + `SOURCE_OR_ENCODING_SETTINGS_CHANGED`。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 187 项、`selftest --engines` 209 项；`Test-Docs-Consistency` 43/43；`Test-Video-Qp-Grace` 5/5 全绿。
+
+
 ## V3.29.31 — 视频编码主路径统一 ArgumentList，手写引号函数删除并给 5.1 侧补端到端测试（2026-12-08）
 
 复审 D 段第 115 条：`Compress-Video.ps1` 的编码主路径拼字符串，探测/校验走 `ArgumentList`，双轨且引号函数无测试。

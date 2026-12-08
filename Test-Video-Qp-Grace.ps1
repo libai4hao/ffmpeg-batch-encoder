@@ -51,7 +51,7 @@ try {
     & $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i "testsrc2=size=640x360:rate=25:duration=8" -c:v libx264 -preset veryfast -crf 12 -pix_fmt yuv420p $source
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $source)) { throw "无法生成源样片" }
 
-    # [1/4] 显式旧默认 24/26：模拟 V3.29.23 及以前"电影档实际跑 24/26"的历史产物。
+    # [1/5] 显式旧默认 24/26：模拟 V3.29.23 及以前"电影档实际跑 24/26"的历史产物。
     $s1 = Invoke-Encode @{ AmfQpI = 24; AmfQpP = 26 }
     $row1 = Get-Row $s1
     if ($row1.Status -ne "SUCCESS") { throw "首次编码未成功：$($row1.Status) / $($row1.Error)" }
@@ -71,7 +71,7 @@ try {
     $mtime = (Get-Item -LiteralPath $dest).LastWriteTimeUtc
     Write-Host "PASS     旧默认     显式 24/26 编码成功，清单记录 24/26，实际编码器=$actualEncoder" -ForegroundColor Green
 
-    # [2/4] 电影档引擎默认（V3.29.24 起 movie=22/24，调用方不传 QP）：旧产物必须复用，
+    # [2/5] 电影档引擎默认（V3.29.24 起 movie=22/24，调用方不传 QP）：旧产物必须复用，
     # 且只记一次宽限事件——这正是"直调 -Profile movie 不再跑 24/26、但存量不被整库重压"的契约。
     $s2 = Invoke-Encode @{}
     $row2 = Get-Row $s2
@@ -82,7 +82,7 @@ try {
     if ($grace.Count -ne 1) { throw "宽限事件数量不对：$($grace.Count)" }
     Write-Host "PASS     迁移宽限   旧 QP 产物复用为 SKIPPED_EXISTS，mtime 未变，宽限事件 1 条" -ForegroundColor Green
 
-    # [3/4] 手工改成别的 QP（30/32）：宽限不得命中，必须回到 STALE。
+    # [3/5] 手工改成别的 QP（30/32）：宽限不得命中，必须回到 STALE。
     $s3 = Invoke-Encode @{ AmfQpI = 30; AmfQpP = 32 }
     $row3 = Get-Row $s3
     if ($row3.Status -ne "SKIPPED_STALE_EXISTING") { throw "非迁移目标的 QP 被误放行：$($row3.Status)" }
@@ -90,7 +90,7 @@ try {
     if ((Get-Item -LiteralPath $dest).LastWriteTimeUtc -ne $mtime) { throw "判 STALE 时仍改动了产物" }
     Write-Host "PASS     宽限边界   30/32 判 SKIPPED_STALE_EXISTING，不误放行" -ForegroundColor Green
 
-    # [4/4] 电影档引擎默认必须真的改变产物：-Overwrite 以 profile movie（不传 QP）重压，
+    # [4/5] 电影档引擎默认必须真的改变产物：-Overwrite 以 profile movie（不传 QP）重压，
     # 清单应记 22/24。复审指出"没有任何测试比对产物 QP"，这条补上那个缺口。
     $s4 = Invoke-Encode @{ Overwrite = $true }
     $row4 = Get-Row $s4
@@ -101,8 +101,21 @@ try {
     }
     Write-Host "PASS     电影默认   不传 QP 的 movie 产物清单记录 22/24" -ForegroundColor Green
 
+    # [5/5] 复审 D-112：AMF 库上改 -Preset/-CRF 不该整批重压。这两者对 AMF CQP 码流无影响，
+    # 以前却无条件进续跑等值比较，改一次就 SKIPPED_STALE_EXISTING 重压一遍、产出逐字节无差别。
+    # 现在只比该编码器真正吃得下的键：必须复用（mtime 不变），并留一条 existing-amf-knob-reuse。
+    $mtime5 = (Get-Item -LiteralPath $dest).LastWriteTimeUtc
+    $s5 = Invoke-Encode @{ Preset = "slow"; CRF = 32 }
+    $row5 = Get-Row $s5
+    if ($row5.Status -ne "SKIPPED_EXISTS") { throw "AMF 产物因 -Preset/-CRF 被重压：$($row5.Status) / $($row5.SkipReason)" }
+    if ((Get-Item -LiteralPath $dest).LastWriteTimeUtc -ne $mtime5) { throw "改 -Preset/-CRF 后 AMF 产物被重写（mtime 变了）" }
+    $events5 = @(Get-Content -LiteralPath $s5.events | ForEach-Object { $_ | ConvertFrom-Json })
+    $knob = @($events5 | Where-Object { $_.event -eq "existing-amf-knob-reuse" })
+    if ($knob.Count -ne 1) { throw "AMF 键忽略事件数量不对：$($knob.Count)" }
+    Write-Host "PASS     AMF 键忽略 改 -Preset/-CRF 仍复用为 SKIPPED_EXISTS，mtime 未变，说明事件 1 条" -ForegroundColor Green
+
     $testOk = $true
-    Write-Host "QP 迁移宽限回归通过：旧默认产物复用、新 QP 不重压、非迁移目标仍判 stale、movie 默认落到 22/24。" -ForegroundColor Green
+    Write-Host "QP 迁移宽限回归通过：旧默认产物复用、新 QP 不重压、非迁移目标仍判 stale、movie 默认落到 22/24、AMF 无关键不触发重压。" -ForegroundColor Green
     Write-Host "现场：$WorkDirectory"
 }
 finally {

@@ -514,6 +514,7 @@ $script:EncoderPolicyReuseLogged = $false
 # V3.28.0：模式开始携带 AMF QP（电影 22/24）。历史产物是按旧默认 24/26 压的，指纹因此不同；
 # 这条宽限只放行"就是旧默认值"这一种差异，且每批只提示一次。
 $script:QpMigrationGraceLogged = $false
+$script:AmfKnobReuseLogged = $false
 # Set once the normal summary is on disk; the batch loop's finally uses it to decide whether an
 # interrupted run still needs an aborted summary.
 $script:SummaryWritten = $false
@@ -2902,20 +2903,33 @@ function Test-ExistingOutput {
                     $legacyEncoderName = if ($Encoder -eq "auto" -and $manifestActualEncoder -in @("x265", "amf-hevc")) { $manifestActualEncoder } else { [string]$Encoder }
                     $legacyQpParamHash = Get-StringSha256 (Get-EncoderParamSignature $legacyEncoderName $X265Pools $X265FrameThreads $CRF $Profile $AmfRateControl ([bool]$AmfVbaq) ([bool]$AmfPreAnalysis) $AmfQuality 24 26)
                 }
+                # 续跑只比较"会改变产物"的键（V3.29.32，复审 D-112）。清单记着这份产物实际由哪个编码器产出：
+                # 只有 x265 认 profile/crf/preset/pools/frame-threads；AMF CQP 的码流里没有这些键
+                # （quality/rc/qp_i/qp_p/vbaq/pa 已经进了 encoderParamHash，qvbr 时 CRF 作为 level 也在里面）。
+                # 以前无条件比对，在已归档的 AMF 库上改一下 -Preset 或 -CRF 就整批 SKIPPED_STALE_EXISTING
+                # 重压一遍，而新产物与旧件逐字节无差别——纯烧算力。
+                $comparisonEncoder = if ($manifestActualEncoder -in @("x265", "amf-hevc")) { $manifestActualEncoder } else { [string]$Encoder }
+                $comparesX265Knobs = ($comparisonEncoder -ne "amf-hevc")
+                $manifestX265KnobsDiffer =
+                    ([string](Get-ObjectField $existingManifest "profile" "") -ne [string]$Profile) -or
+                    ([int](Get-ObjectField $existingManifest "crf" -1) -ne [int]$CRF) -or
+                    ([string](Get-ObjectField $existingManifest "preset" "") -ne [string]$Preset) -or
+                    ([int](Get-ObjectField $existingManifest "x265Pools" -1) -ne [int]$X265Pools) -or
+                    ([int](Get-ObjectField $existingManifest "x265FrameThreads" -1) -ne [int]$X265FrameThreads)
                 $manifestMatches =
                     $outputStructureMatches -and
                     ([string](Get-ObjectField $existingManifest "kitVersion" "") -eq $script:ManifestSchemaVersion) -and
                     ([IO.Path]::GetFileName([string](Get-ObjectField $existingManifest "source" "")) -eq [string]$File.Name) -and
                     ([long](Get-ObjectField $existingManifest "sourceBytes" -1) -eq [long]$sourceCurrentBytes) -and
                     ([long](Get-ObjectField $existingManifest "sourceLastWriteUtcTicks" -1) -eq [long]$sourceTicks) -and
-                    ([string](Get-ObjectField $existingManifest "profile" "") -eq [string]$Profile) -and
+                    ((-not $comparesX265Knobs) -or ([string](Get-ObjectField $existingManifest "profile" "") -eq [string]$Profile)) -and
                     $encoderPolicyMatches -and
-                    ([int](Get-ObjectField $existingManifest "crf" -1) -eq [int]$CRF) -and
-                    ([string](Get-ObjectField $existingManifest "preset" "") -eq [string]$Preset) -and
+                    ((-not $comparesX265Knobs) -or ([int](Get-ObjectField $existingManifest "crf" -1) -eq [int]$CRF)) -and
+                    ((-not $comparesX265Knobs) -or ([string](Get-ObjectField $existingManifest "preset" "") -eq [string]$Preset)) -and
                     ([int](Get-ObjectField $existingManifest "maxHeight" -1) -eq [int]$MaxHeight) -and
                     ([int](Get-ObjectField $existingManifest "maxShortEdge" 0) -eq [int]$MaxShortEdge) -and
-                    ([int](Get-ObjectField $existingManifest "x265Pools" -1) -eq [int]$X265Pools) -and
-                    ([int](Get-ObjectField $existingManifest "x265FrameThreads" -1) -eq [int]$X265FrameThreads) -and
+                    ((-not $comparesX265Knobs) -or ([int](Get-ObjectField $existingManifest "x265Pools" -1) -eq [int]$X265Pools)) -and
+                    ((-not $comparesX265Knobs) -or ([int](Get-ObjectField $existingManifest "x265FrameThreads" -1) -eq [int]$X265FrameThreads)) -and
                     ($manifestParamHash -eq "" -or $manifestParamHash -eq $expectedManifestParamHash -or ($legacyQpParamHash -ne "" -and $manifestParamHash -eq $legacyQpParamHash)) -and
                     ($manifestAudioPolicy -eq "" -or $manifestAudioPolicy -eq [string]$script:AudioPolicyVersion) -and
                     ([long](Get-ObjectField $existingManifest "outputBytes" -1) -eq [long]$expectedBytes)
@@ -2927,6 +2941,11 @@ function Test-ExistingOutput {
                 if ($manifestMatches -and $manifestRequestedEncoder -ne [string]$Encoder -and -not $script:EncoderPolicyReuseLogged) {
                     Write-Log "续跑复用跨编码器产物（清单请求=$manifestRequestedEncoder 实际=$manifestActualEncoder，本次 -Encoder=$Encoder）；-Encoder auto 不会把已归档的 x265 产物改成 GPU 重压，需要时请对该目录使用 -Overwrite（本条仅记录一次）：$dest" "WARN" "encoder-policy-reuse" @{ source=$File.FullName; output=$dest; manifestEncoder=$manifestRequestedEncoder; manifestActualEncoder=$manifestActualEncoder; requestedEncoder=[string]$Encoder } -Key -Tone warn
                     $script:EncoderPolicyReuseLogged = $true
+                }
+                # 忽略这些键要能被看见：否则"改了 -Preset/-CRF 却没重压"只能靠猜。
+                if ($manifestMatches -and (-not $comparesX265Knobs) -and $manifestX265KnobsDiffer -and -not $script:AmfKnobReuseLogged) {
+                    Write-Log "续跑复用 AMF 产物：清单实际编码器为 $comparisonEncoder，profile/crf/preset/x265 线程设置不参与 AMF CQP 码流，故按参数指纹判定为有效（要按这些设置重压请对该目录使用 -Overwrite；本条仅记录一次）：$dest" "INFO" "existing-amf-knob-reuse" @{ source=$File.FullName; output=$dest; comparisonEncoder=$comparisonEncoder; manifestProfile=[string](Get-ObjectField $existingManifest "profile" ""); requestedProfile=[string]$Profile; manifestCrf=[int](Get-ObjectField $existingManifest "crf" -1); requestedCrf=[int]$CRF; manifestPreset=[string](Get-ObjectField $existingManifest "preset" ""); requestedPreset=[string]$Preset } -Key -Tone decision
+                    $script:AmfKnobReuseLogged = $true
                 }
                 # 宽限命中要能被看见：否则"电影 QP 改了但产物没变"这件事只能靠猜。
                 if ($manifestMatches -and $legacyQpParamHash -ne "" -and $manifestParamHash -eq $legacyQpParamHash -and -not $script:QpMigrationGraceLogged) {
