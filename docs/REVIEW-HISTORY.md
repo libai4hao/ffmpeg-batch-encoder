@@ -1344,7 +1344,7 @@ V3.29.16 交付后做了一轮"代码 ↔ 文档"一致性检验并列出剩余�
 | 编号 | 主题 | 状态 | 落点 |
 |---|---|---|---|
 | H-154 | 主流水线 Build 无 `-warnaserror` | 已落地 | V3.29.25：`Invoke-Pipeline.ps1:198` |
-| H-155 | `pr.yml` 不跑任何 `Test-*.ps1` 与引擎自检 | 已落地 | V3.29.26 加 engines 作业（真实 FFmpeg/libvips 端到端）；V3.29.47 按用户拍板删掉 `continue-on-error`，转硬门禁。原因写在 workflow 注释里：该作业只在 `pull_request` 触发，而本仓库没有 PR 流程，"观察一轮"永远不会发生 |
+| H-155 | `pr.yml` 不跑任何 `Test-*.ps1` 与引擎自检 | 已落地 + 真机跑通 | V3.29.26 加 engines 作业（真实 FFmpeg/libvips 端到端）；V3.29.47 按用户拍板删掉 `continue-on-error`，转硬门禁（该作业只在 `pull_request` 触发、本仓库没有 PR 流程，"观察一轮"永远不会发生）；V3.29.49 手动 dispatch 第一次真实运行就红了——`choco install ffmpeg vips` 里的 `vips` 包在社区源不存在，从 V3.29.26 起就没成功过，只是被 `continue-on-error` 盖着。改取 `build-win64-mxe` 官方 x64 构建后复跑（run 48029228362）verify/engines 双绿，`selftest --engines` 212/212 |
 | H-156 | 文档契约不含 `queue/modes.json` 的 QP | 已落地 | `Test-Docs-Consistency.ps1` 已断言"电影 QP 是 22/24" |
 | H-157 | CODE-MAP "向导"表述、V3.30 文档版本漂移 | 已落地 | 改成"两步引导（不是独立的向导类）"；ARCHITECTURE/ADR 加版本漂移声明 |
 

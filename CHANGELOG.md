@@ -1,5 +1,14 @@
 # Changelog
 
+## V3.29.49 — pr.yml engines 首次真实运行：vips 包根本不存在（2026-12-08）
+
+V3.29.47 删掉 `continue-on-error` 之后，第一件事不是等 PR，而是手动 dispatch 一次（`workflow_dispatch` 本来就在触发器里）。第一次运行（run 48028672349）就红了，红在环境而不是代码：verify 绿，engines 挂在 `choco install ffmpeg vips` 这步——社区源里没有名为 `vips` 的包，而这行从 V3.29.26 加进 workflow 起就没成功过，一直被 `continue-on-error` 盖着。**这就是"PR 绿 ≠ 引擎通过"的具体样子：门禁看起来在，实际每一步都在失败，只是没人看结论。**
+
+- **`.github/workflows/pr.yml`**：FFmpeg 继续 `choco install ffmpeg`（实测 v9.1.0，装得干净）；libvips 改成取 `libvips/build-win64-mxe` 最新 release 的 `vips-dev-x64-all-*.zip`，解压到 `$env:RUNNER_TEMP\vips`，找到 `vips.exe` 所在目录写进 `GITHUB_PATH`，后续步骤直接可用；装完打印 `ffmpeg`/`vips` 的落点和 `vips --version`，环境问题不用翻日志猜。
+- **复跑（run 48029228362）**：verify success、engines success。engines 实测 `libvips v8.19.0`（`vips-8.19.0`）、`selftest --engines` **PASS 212 / FAIL 0 / SKIP 0**，脚本打印"引擎自检通过：0 FAIL"。
+- **`docs/REVIEW-HISTORY.md`**：H-155 从"配置已改"升级为"在真实托管 Runner 上跑通"，并记下这次失败的原因与修法，避免以后有人看到 `choco install ... vips` 又加回去。
+- **回归**：`Test-Docs-Consistency` 43/43；`selftest` 190/190、`selftest --engines` 212/212；PyYAML 复核 `jobs` 仍为 verify/engines，engines 步骤名完整。
+
 ## V3.29.48 — 跨卷发布不再把“复制 + 删源”当原子（2026-12-08）
 
 在 FAT32 U 盘（`F:`，可移动卷，105.2 GB 可用）上把复审“零覆盖”最后一条做掉了，并查出一个真缺陷：`Publish-FileAtomically` 的跨卷回退原来直接 `[IO.File]::Move($src,$dst,$true)`，而 Win32 在两端不同卷时把它实现成“复制 + 删源”——调用成功、内容也对，但目标在半路只是一个写了一半的文件，掉电就留下半截产物，调用方却以为原子发布已经完成。跨卷且“目标不存在”的 `Move` 同理。
