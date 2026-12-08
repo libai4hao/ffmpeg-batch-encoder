@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.36
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.37
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -22,7 +22,7 @@
 - `Test-Benchmark-Stall.ps1`：构建只输出一行进度后挂起的 ffmpeg 桩，回归检查 Benchmark 的阈值校验、超时终止、`benchmark-stalled` 事件、半成品与进程清理
 - `Test-Profile-Consistency.ps1`：静态比对主脚本、`Benchmark-Profile.ps1` 与 `profiles.json` 三处的 profile 集合、CRF、x265 参数、描述与 `-Profile` 白名单，约 1 秒、不需要 FFmpeg
 - `Test-NativeArgQuoting.ps1`：命令行引号回归（V3.29.31）——视频引擎的编码主路径已统一到 `ArgumentList`、手写 `Quote-WindowsArgument` 已删除（结构断言），另外两处仍必须手写拼串的 5.1 脚本（`Add-VideoThumbnail.ps1`、`Compress-AudioForUpload.ps1` 的 `ConvertTo-NativeArg`）用**真子进程**回读 argv：空格、`dir with space\file name.mp4`、结尾反斜杠、内嵌引号 `has"quote`、`& | < > ^ %`、`-flag=value with space`、空串、中文路径逐个比对，6 项断言、秒级完成
-- `Test-Search-Logs.ps1`：日志检索的截断与计数回归（V3.29.35）——500 条合成事件下 `-Last 5` 只出最新 5 条且降序、计数行仍是“匹配 500 / 总收集 500”、缺省 `-Last` 100 条、`-Last 0` 全量、关键词过滤后截断仍只出 3 条、`-ExportCsv` 跟随 `-Last`（表头 + 7 行），6 项断言、秒级完成
+- `Test-Search-Logs.ps1`：日志检索的截断与计数回归（V3.29.35）——500 条合成事件下 `-Last 5` 只出最新 5 条且降序、计数行仍是“匹配 500 / 总收集 500”、缺省 `-Last` 100 条、`-Last 0` 全量、关键词过滤后截断仍只出 3 条、`-ExportCsv` 跟随 `-Last`（表头 + 7 行）、导出时公式注入中和覆盖整行所有字符串属性（`message` 的 `=` 与 `resolutionClass` 的 `+` 都加前导单引号），8 项断言、秒级完成
 - `Run-NightBatch.ps1`：按实拍、电影、MMD 顺序运行整夜批次
 - `START-NIGHT-BATCH.example.ps1`：夜间批次启动脚本模板
 - `Search-Logs.ps1`：按文件名、关键词、级别、状态、预设、时间范围检索日志和 CSV
@@ -822,7 +822,7 @@ D:\Encoded\Movies\
 
 不传 `-Root` 时默认扫描 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs`（V3.25.15 起的引擎默认日志根）；传了 `-Root` 就按你给的根递归扫描，例如 `D:\Encoded` 同时包含根级 `_logs`、`Live\_logs`、`Movies\_logs` 和 `MMD\_logs` 时不会漏掉任何一类。支持的过滤参数：
 
-- `-Keyword`、`-Source`、`-Level INFO/WARN/ERROR/DEBUG`、`-Profile`、`-Since`/`-Until`、`-Last`（0 表示不限）、`-FailuresOnly`、`-IncludeFFmpegLogs`、`-ExportCsv`
+- `-Keyword`、`-Source`、`-Level INFO/WARN/ERROR/DEBUG`、`-Profile`、`-Since`/`-Until`、`-Last`（0 表示不限）、`-FailuresOnly`、`-IncludeFFmpegLogs`、`-ExportCsv`（UTF-8 BOM；整行任何字符串单元格以 `= + - @ \t \r` 开头都会加前导单引号，免得 Excel 把日志原文当公式执行，V3.29.37）
 - `-MediaType all/video/image`：按文件名里的 `-image-` 标记分流两条流水线（`events-image-*`、`report-image-*`、`batch-image-*` 归图片，其余归视频）；逐文件诊断日志按后缀判定（`*.vips.log` 归图片、`*.ffmpeg.log` 归视频），所以 `-MediaType image -IncludeFFmpegLogs` 能查到 vips 报错。选具体类型时 `-Status` 与 `-Profile` 的可选值也收窄到那一条流水线
 - `-Profile`：视频 `live/movie/mmd`，图片 `photo/graphics`（`-MediaType all` 时四值都可用）
 - `-ResolutionClass`：SD_BELOW_720P / HD_720P_CLASS / FHD_1080P_CLASS / QHD_1440P_CLASS / UHD_4K_PLUS_CLASS；Report 读取 CSV 的 `ResolutionClass` 列，Event 读取 JSONL 的 `resolutionClass`，旧日志没有该字段时匹配不到（图片侧没有分辨率分档，这一项对图片记录恒不命中）

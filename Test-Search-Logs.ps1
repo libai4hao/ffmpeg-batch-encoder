@@ -35,6 +35,12 @@ $run = {
     return (& $pwshExe @all 2>&1 | ForEach-Object { [string]$_ })
 }
 
+$runAt = {
+    param([string]$Root, [string[]]$Extra)
+    $all = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Root', $Root) + $Extra
+    return (& $pwshExe @all 2>&1 | ForEach-Object { [string]$_ })
+}
+
 try {
     # 500 条事件：probe-1（最旧）… probe-500（最新）；每 5 条里有一条带 "needle"
     $events = Join-Path $WorkDirectory 'events-video-regression.jsonl'
@@ -75,6 +81,19 @@ try {
     [void](& $run @('-Last', '7', '-ExportCsv', $csv))
     $csvLines = if (Test-Path -LiteralPath $csv) { @([IO.File]::ReadAllLines($csv)) } else { @() }
     Assert-That ($csvLines.Count -eq 8) '导出 / -Last 7 → 表头 + 7 行' ("lines={0}" -f $csvLines.Count)
+
+    # 6/7) CSV 公式注入：中和范围是"整行所有字符串属性"，不是点名的那 8 列。
+    # 这里故意让 message 以 = 开头（旧实现已覆盖），resolutionClass 以 + 开头（旧实现漏掉的那类列）。
+    $injDir = Join-Path $WorkDirectory 'inject-root'
+    New-Item -ItemType Directory -Force -Path $injDir | Out-Null
+    $injEvents = Join-Path $injDir 'events-video-inject.jsonl'
+    $injLine = '{"timestamp":"2026-12-08T00:00:01.0000000Z","event":"inject","level":"INFO","message":"=cmd| calc!A0","profile":"-1","resolutionClass":"+42"}'
+    [IO.File]::WriteAllText($injEvents, $injLine + "`n", [Text.UTF8Encoding]::new($false))
+    $injCsv = Join-Path $WorkDirectory 'inject.csv'
+    [void](& $runAt $injDir @('-Last', '0', '-ExportCsv', $injCsv))
+    $injText = if (Test-Path -LiteralPath $injCsv) { [IO.File]::ReadAllText($injCsv) } else { '' }
+    Assert-That ($injText.Contains("'=cmd| calc")) '导出 / message 以 = 开头被中和' ("含前导单引号={0}" -f $injText.Contains("'=cmd| calc"))
+    Assert-That ($injText.Contains("'+42")) '导出 / resolutionClass 以 + 开头被中和（旧实现漏掉的列）' ("含前导单引号={0}" -f $injText.Contains("'+42"))
 
     $total = $passed + $failures.Count
     if ($failures.Count -gt 0) {

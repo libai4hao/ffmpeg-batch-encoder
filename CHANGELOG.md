@@ -1,5 +1,16 @@
 # Changelog
 
+## V3.29.37 — 日志导出 CSV 的公式注入中和改为覆盖整行所有字符串属性（2026-12-08）
+
+### 修正
+- **`Search-Logs.ps1 -ExportCsv`**：不再点名 `RecordType/Event/Level/Status/Profile/Source/Message/Details` 这 8 列，改为遍历整行 `PSObject.Properties`，字符串属性以 `= + - @ \t \r` 开头就加前导单引号。原实现漏掉 `ResolutionClass` / `LogFile` / `MediaType`，且新增列永远不会被覆盖；`\t`、`\r` 也是这次补进前导字符集的。
+
+### 测试
+- `Test-Search-Logs.ps1` 6 → 8 项：新检索根下一条事件（`message`=`=cmd| calc!A0`、`resolutionClass`=`+42`、`profile`=`-1`）导出后，CSV 里必须是 `'=cmd| calc` 与 `'+42`；后者在旧实现下必红。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 187/187、`selftest --engines` 209/209；`Test-Docs-Consistency` 43/43；`Test-Search-Logs` 8/8；`Test-Media-Contract` 基线不变。
+
+
 ## V3.29.36 — 预检降级不再吞 OOM、降级留栈；顺手修掉一直在红的 CS8601（2026-12-08）
 
 ### 修正

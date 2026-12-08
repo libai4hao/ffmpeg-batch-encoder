@@ -372,12 +372,16 @@ if ($ExportCsv) {
     # V3.29.25：日志里的 Source/Message/Details 是路径与 ffmpeg 原文，可能以 = + - @ 开头；
     # Export-Csv 会原样写出，Excel 打开时把这类单元格当公式执行（CSV 注入）。导出前加前导单引号，
     # 在 Excel 里显示成文本、在别的工具里只多一个引号。
+    # V3.29.37：不再点名那 8 列——只中和点名的列，等于给其余列（ResolutionClass / LogFile /
+    # MediaType，以及文本日志行里的其它键）留口子，而"以后新增一列"根本不会有人想起回来改这里。
+    # 改成遍历该行所有字符串属性；前导字符除 = + - @ 外补 \t 与 \r，这两个 Excel 同样当公式起手。
+    $formulaLead = "=+-@`t`r"
     $exportRows = $sorted | ForEach-Object {
         $row = $_ | Select-Object *
-        foreach ($field in @("RecordType","Event","Level","Status","Profile","Source","Message","Details")) {
-            $value = $row.$field
-            if ($value -is [string] -and $value.Length -gt 0 -and "=+-@".Contains([char]$value[0])) {
-                $row.$field = "'" + $value
+        foreach ($property in $row.PSObject.Properties) {
+            $value = $property.Value
+            if ($value -is [string] -and $value.Length -gt 0 -and $formulaLead.Contains([char]$value[0])) {
+                $row.($property.Name) = "'" + $value
             }
         }
         $row
