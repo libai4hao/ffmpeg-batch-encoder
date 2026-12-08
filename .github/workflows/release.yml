@@ -41,6 +41,16 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      # 托管 Runner 镜像现在同时装着更高的 SDK（实测 11.0.100），没有 global.json 时
+      # `dotnet --version` 会选最高那个，而 Publish-Queue 明确要求 SDK 10。
+      # 在 CI 工作区写一份临时 global.json 把它钉住（不入库，不影响本地）。
+      - name: 锁定 .NET SDK 10
+        shell: pwsh
+        run: |
+          $json = '{ "sdk": { "version": "10.0.100", "rollForward": "latestFeature" } }'
+          Set-Content -LiteralPath .\global.json -Value $json -Encoding utf8NoBOM
+          "dotnet --version → " + (& dotnet --version)
+
       # 这里不再重复一次 -warnaserror 构建：Publish-Queue 自己就会跑 Release 构建，
       # 而"0 警告"门禁由 pr.yml / pipeline.yml 负责（release 只关心能不能打出可用的包）。
       - name: 打包（自包含 + zip；含文档契约与发布前后两次自检）
