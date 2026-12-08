@@ -263,6 +263,8 @@ cd ffmpeg-batch-encoder
 
 默认 fail-fast（第一个失败阶段就停、退出码非 0），`-KeepGoing` 跑完所有阶段再汇总。CI 侧是 `.github/workflows/pipeline.yml`：push 到 `main` 与手动触发时，在**自托管 Windows runner** 上跑 `Invoke-Pipeline.ps1 -SkipPublish` 并上传日志。不用 GitHub 托管 runner 是因为测试依赖本机 vips / ffmpeg / .NET SDK 10；自托管机器也只接 `push` 与 `workflow_dispatch`，不接 `pull_request`（fork 的 PR 等于在你的机器上执行外部代码）。
 
+**出包走另一条流水线**：`.github/workflows/release.yml`，托管 `windows-latest`。push 到 `main` / tag `v*` / 手动触发时跑 `Publish-Queue.ps1 -SelfContained -Zip -Force`，把 `fbe-queue-<版本>-win-x64.zip` 作为 Actions artifact 留存；tag 上再发一条 GitHub Release（同名 Release 已存在就只覆盖附件，重跑幂等）。tag 名必须等于 `v<VERSION.txt>`，对不上直接失败。打包只依赖 .NET SDK 10，不碰 vips / ffmpeg，所以不必占自托管机器。
+
 ### 构建与发布队列前端（`Publish-Queue.ps1`，V3.29.6）
 
 `queue/` 是独立的 .NET 10 前端，发布成"一个目录 + 一个指回仓库的指针"就能用。手工步骤容易漏（忘了 `modes.json`、忘了 `fbe-repo.txt`、拿旧 exe 冒烟），所以固定成一个入口：

@@ -13,7 +13,13 @@
 - 新增 `Test-NativeArgQuoting.ps1`（6 项）：① 结构断言——`Compress-Video.ps1` 里没有 `$psi.Arguments =`、有 `ArgumentList.Add`，且 `Quote-WindowsArgument` 的定义与调用都消失；② 两份 `ConvertTo-NativeArg`（AST 抽取函数文本后装载）各自拼出 `Arguments` 起一个真 `pwsh` 子进程，把 argv 按 UTF-8 落盘回读，与 11 个刁钻参数逐个等值——空格、`C:\dir with space\file name.mp4`、`trailing\`、`C:\path with space\`、`has"quote`、`a\"b`、`meta& | < > ^ %`、`-flag=value with space`、空串、中文路径；③ 简单参数不加引号、含空格才加。
 - 回归：`Test-Regression.ps1` 等视频侧脚本按基线重跑；真实批次手测一条"输入目录与输出目录都带空格"的样片，退出码 0、产物与 sidecar 正常。
 
-**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 187/187、`selftest --engines` 209/209；`Test-Docs-Consistency` 43/43；`Test-NativeArgQuoting` 6/6；改动的 `.ps1` 在 pwsh 7.6 下解析 0 错误、BOM 与 CRLF 保留。
+### CI
+- **新增 `.github/workflows/release.yml`**：托管 `windows-latest` 上跑 `Publish-Queue.ps1 -Destination "$env:RUNNER_TEMP\fbe-queue-dist" -SelfContained -Zip -Force`。push 到 `main` 把 zip 作为 Actions artifact 留存；tag `v*` 再发 GitHub Release（同名 Release 已存在走 `gh release upload --clobber`，重跑幂等）；tag 名必须等于 `v<VERSION.txt>`，对不上直接失败。`pipeline.yml` 仍是"只验证不发布"，两条流水线的分工写在 workflow 顶部。
+- **托管 Runner 的 SDK 版本钉死**：镜像已预装 11.0.100，没有 `global.json` 时 `dotnet --version` 选最高版，而 `Publish-Queue` 明确要求 SDK 10。job 里写一份临时 `global.json`（`10.0.100` + `latestFeature`），不入库、不影响本地。
+- **release 不重复 `-warnaserror` 构建**：`Modes.cs#282/283` 在 SDK 10 下报 `Possible null reference assignment`，该门禁归 `pr.yml` / `pipeline.yml`（两处都已经是 `-warnaserror`），release 只关心能不能打出可用的包；这两条警告本身另案处理。
+- **`Publish-Queue.ps1` 的自检门禁改为 `FAIL=0 且 PASS+SKIP=声明项数`**：原来要求 `PASS` 等于声明项数，任何一项降级成 SKIP 都会让打包失败——实测本机"取消回退"那条因删除探针在刚写完就删时被外部句柄挡住而降级，PASS 186 / SKIP 1 就发不出去。现在 SKIP 不算通过，但也不当成"产物坏了"，并把 SKIP 的项与原因单独打印；`FAIL` 为非 0 或项数对不上仍然失败。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 187/187、`selftest --engines` 209/209；`Test-Docs-Consistency` 43/43；`Test-NativeArgQuoting` 6/6；改动的 `.ps1` 在 pwsh 7.6 下解析 0 错误、BOM 与 CRLF 保留。CI 侧首次真实运行（run 47992777683）PASS 187 / FAIL 0 / SKIP 0，产出 `fbe-queue-3.29.30-win-x64.zip`（37.2 MB，sha256 `6017CF47…BD99289D`）并上传 artifact。
 
 
 ## V3.29.30 — 上传音源压缩脚本整改：逐文件兜底、原子发布、真实上限、多音轨告警、默认超时（2026-12-08）
