@@ -2326,7 +2326,9 @@ public static class QueueTui
     /// 读一行，带长度上限与单行超时（V3.29.24）。StreamReader.ReadLineAsync 既没有行长上限，
     /// 也只认会话级 CT；这里改成按块读并自己找换行。
     /// </summary>
-    private static async Task<string?> ReadBoundedLineAsync(StreamReader reader, int maxChars, TimeSpan timeout, CancellationToken ct)
+    // internal 而不是 private：自检要直接喂一个"连上但不发"的管道来验证超时与行长上限，
+    // 起一整个 TUI 只为测这两条不值得。
+    internal static async Task<string?> ReadBoundedLineAsync(StreamReader reader, int maxChars, TimeSpan timeout, CancellationToken ct)
     {
         var builder = new StringBuilder();
         var buffer = new char[4096];

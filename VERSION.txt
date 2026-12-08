@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.44
+Package version: 3.29.45
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.44): 复审"高风险零覆盖"里最扎眼的一条，是 AMF QP —— 它决定成片质量与体积，可所有测试都只到两个地方：清单里记了 22/24、源码里有 `-qp_i`。这两样全都不能证明码流真的变了。V3.29.40 那个夜批 QP 事故就是这个盲区的现实版本：参数一路传下去、banner 印得清清楚楚、产物却始终 24/26。所以这一版在 `Test-Video-Qp-Grace.ps1` 补了第 6 步：同一段 8 秒 testsrc2，先按 22/24 压一遍，再按 40/42 用 `-Overwrite` 压一遍，断言高 QP 产物体积必须落到前者的 75% 以下——QP 是量化步长，差 18 档还压不出体积差，只能是参数根本没进编码器。实测 1111176 → 224412 字节（20%），清单 QP 也如实从 22/24 变成 40/42；行状态 SUCCESS 意味着这一步还夹带了引擎的完整解码验证。脚本原有的"auto 回退 x265 就整体 SKIP"仍在最前面，没有 AMD 的机器不会误报。另外两处不碰：三项零覆盖里只剩服务端管道半开与真实 FAT/SMB 回退，H-155 仍在等你定 `pr.yml` engines 的口径。验证：build 0 警告 0 错误、`selftest` 188/188、`--engines` 210/210、`Test-Docs-Consistency` 43/43、`Test-Video-Qp-Grace` 6/6。
+Consistency (V3.29.45): 复审"零覆盖"只剩最后几条时，管道那条看着最像已经做完——V3.29.24 就给服务端加了 10 秒读超时和 32K 单行上限，代码在那儿摆着，谁看都觉得"这不测过吗"。实际上自检只测了客户端：对端忙时放弃、超时后交回本机抢锁。服务端自己那半边一次都没被测过，而它出问题时的表现极其隐蔽——一个连上不发的客户端把唯一一个管道实例占住，之后所有入队都变成"没有可用实例"，用户只看到"队列没反应"。所以这版把 `ReadBoundedLineAsync` 从 private 改成 internal（只为自检能直接调，不为别的），新增两条：喂一个只连不写的连接，200ms 内必须抛 `TimeoutException`；再喂 200 个字符不带换行，超过 32 字符上限必须抛 `InvalidDataException`。两条都已实测通过（217ms 断开、超限即拒），核心自检 188 → 190，含引擎 210 → 212，四处计数标记一并同步（`SelfTest.CoreCheckCount`/`EngineCheckCount`、`queue/README`、`CODE-MAP` 的 `queue-selftest` 标记与正文、`QUICKSTART`）。到这里复审的"高风险零覆盖"只剩一条真正要硬件：真实 FAT/SMB 跨卷回退；另一条悬着的仍是 H-155（`pr.yml` engines 口径），等你定。

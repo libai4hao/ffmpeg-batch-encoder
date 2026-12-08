@@ -1,5 +1,18 @@
 # Changelog
 
+## V3.29.45 — 管道服务端读超时与行长上限补自检（2026-12-08）
+
+### 测试
+- **`SelfTest` 新增两条服务端用例（核心 188 → 190，含引擎 210 → 212）**：一是"只连不写"的半开连接必须在 200ms 内抛 `TimeoutException`（实测 217ms 断开）；二是 200 个字符不带换行必须在上限 32 字符处抛 `InvalidDataException`。此前服务端的 `PipeReadTimeout`/`PipeMaxRequestChars` 有代码、无用例——自检只覆盖客户端"对端忙时放弃"。半开连接的真实后果是占住唯一管道实例，之后所有入队都表现为"没有可用实例"，用户只看到队列没反应。
+- `QueueTui.ReadBoundedLineAsync` 由 `private` 改 `internal`，注释写明只为自检可直接调用（不为产品行为服务）。
+- 计数同步：`SelfTest.CoreCheckCount=190`、`EngineCheckCount=212`，`queue/README.md`（命令注释、`queue-selftest` 标记、正文）、`docs/CODE-MAP.md`（标记与 QueueService 行）、`docs/QUICKSTART.md`（三处）、根 `README.md`（Pipeline 示例）全部对齐。
+
+### 文档
+- `docs/REVIEW-HISTORY.md` 零覆盖清单：管道服务端一条改为已补，只剩真实 FAT/SMB 跨卷回退。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 190/190；`selftest --engines` 212/212；`Test-Docs-Consistency` 43/43。
+
+
 ## V3.29.44 — QP 产物级比对：AMF 参数真的进码流（2026-12-08）
 
 ### 测试

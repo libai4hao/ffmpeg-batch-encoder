@@ -183,10 +183,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 188;
+    public const int CoreCheckCount = 190;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 210;
+    public const int EngineCheckCount = 212;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -775,6 +775,64 @@ public static class SelfTest
         Add("CLI 管道", "另一端忙（接了连接不回）→ 连接+读都有超时，超时后交回本机抢锁",
             busyResult is null && busyWatch.ElapsedMilliseconds < 6000,
             $"结果={(busyResult is null ? "无实例" : "回执")} 耗时={busyWatch.ElapsedMilliseconds}ms");
+
+        // V3.29.45：补客户端侧的对立面——服务端"连上但不发"必须自己超时断开。
+        // 以前 SelfTest 只测客户端（对端忙时放弃），服务端的 PipeReadTimeout 没有任何用例；
+        // 而半开连接会把唯一一个管道实例占住，之后所有入队都表现为"没有可用实例"，
+        // 用户看到的只是"队列没反应"。这里直接喂一个只连不写的连接，验证 200ms 内抛 TimeoutException。
+        var halfOpenName = "fbe-selftest-halfopen-" + Guid.NewGuid().ToString("N");
+        using (var halfServer = new System.IO.Pipes.NamedPipeServerStream(halfOpenName,
+            System.IO.Pipes.PipeDirection.InOut, 1, System.IO.Pipes.PipeTransmissionMode.Byte,
+            System.IO.Pipes.PipeOptions.Asynchronous))
+        using (var halfClient = new System.IO.Pipes.NamedPipeClientStream(".", halfOpenName,
+            System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous))
+        {
+            var accept = halfServer.WaitForConnectionAsync();
+            halfClient.Connect(2000);
+            accept.GetAwaiter().GetResult();
+            using var halfReader = new StreamReader(halfServer, Encoding.UTF8);
+            var halfTimedOut = false;
+            var halfWatch = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                _ = QueueTui.ReadBoundedLineAsync(halfReader, 256, TimeSpan.FromMilliseconds(200), CancellationToken.None)
+                    .GetAwaiter().GetResult();
+            }
+            catch (TimeoutException) { halfTimedOut = true; }
+            halfWatch.Stop();
+            Add("CLI 管道", "服务端：连上不发请求 → 200ms 读超时断开，不占住管道实例",
+                halfTimedOut && halfWatch.ElapsedMilliseconds < 5000,
+                $"超时={halfTimedOut} 耗时={halfWatch.ElapsedMilliseconds}ms");
+        }
+
+        // 另一半：单行长度上限。粘贴一个超长路径列表不该把内存读爆，超限按坏请求断开。
+        var overLongName = "fbe-selftest-overlong-" + Guid.NewGuid().ToString("N");
+        using (var longServer = new System.IO.Pipes.NamedPipeServerStream(overLongName,
+            System.IO.Pipes.PipeDirection.InOut, 1, System.IO.Pipes.PipeTransmissionMode.Byte,
+            System.IO.Pipes.PipeOptions.Asynchronous))
+        using (var longClient = new System.IO.Pipes.NamedPipeClientStream(".", overLongName,
+            System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous))
+        {
+            var accept = longServer.WaitForConnectionAsync();
+            longClient.Connect(2000);
+            accept.GetAwaiter().GetResult();
+            var writeTask = Task.Run(() =>
+            {
+                using var w = new StreamWriter(longClient, new UTF8Encoding(false)) { AutoFlush = true };
+                w.Write(new string('x', 200));
+            });
+            using var longReader = new StreamReader(longServer, Encoding.UTF8);
+            var overLongRejected = false;
+            try
+            {
+                _ = QueueTui.ReadBoundedLineAsync(longReader, 32, TimeSpan.FromSeconds(5), CancellationToken.None)
+                    .GetAwaiter().GetResult();
+            }
+            catch (InvalidDataException) { overLongRejected = true; }
+            try { writeTask.Wait(2000); } catch { /* 对端已断开，写入失败属预期 */ }
+            Add("CLI 管道", "服务端：单行超过上限 → 按坏请求断开（InvalidDataException）",
+                overLongRejected, $"拒绝={overLongRejected}");
+        }
 
         // 服务端：参数应用在入队之前，且失败即拒绝（不是记条日志继续用旧设置）。
         var ipcAudioDir = Path.Combine(state, "ipc-audio");
