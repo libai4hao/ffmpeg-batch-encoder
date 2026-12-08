@@ -207,6 +207,14 @@ $script:DefinitelyUnsupportedFormats = @("HEIC","ISOBMFF","JXL","PDF","PSD","SVG
 # RAW 家族与 TIFF 共魔数，靠扩展名提前挡掉，避免 dcraw 的加载器差异进入判定。
 $script:UnsupportedRawExtensions = @(".dng",".cr2",".cr3",".nef",".arw",".raf",".orf",".rw2",".pef",".srw")
 
+# 资源估算系数（复审 E-127：4 个魔法数字以前散在三个函数体里，调一个得全文搜）。
+# 全是"偏保守的经验值"，集中在此，改的时候只改这里：
+$script:PeakBytesPerSampleFactor = 8      # 单 worker 峰值 ≈ 像素 × 通道 × 样本字节 × 本系数
+$script:PeakProcessOverheadBytes = 96MB   # 外加一档进程自身开销（运行时 + vips 结构）
+$script:PeakFloorBytes = 512MB            # 算不出峰值时的兜底，也是输出卷预检的最低要求
+$script:DiskHeadroomRatio = 0.45          # 并发只允许吃掉空闲内存的这个比例
+$script:OutputBytesRatio = 0.6            # 输出卷预检按源的 60% 估产物大小
+
 
 function Format-ByteSize([double]$Bytes) {
     if ($Bytes -lt 0) { return "-$((Format-ByteSize ([math]::Abs($Bytes))))" }
@@ -1045,8 +1053,8 @@ function Convert-EnumToken([string]$Value) {
 function Get-RequiredOutputBytes([long]$SourceBytes) {
     # 输出卷预检口径（V3.29.27）：图片产物按"源的 60%"估——优化型编码正常不会比原图大，
     # 个别变大的是收益门槛与 -Overwrite 各自的事；再留 512 MB 给日志/清单/CSV/临时文件。
-    $scaled = [long][math]::Ceiling([double]$SourceBytes * 0.6)
-    return [long][math]::Max(512MB, $scaled)
+    $scaled = [long][math]::Ceiling([double]$SourceBytes * $script:OutputBytesRatio)
+    return [long][math]::Max($script:PeakFloorBytes, $scaled)
 }
 
 function Get-OutputFreeBytes([string]$Path) {
@@ -2299,7 +2307,7 @@ function Get-ImagePeakBytes([object]$Probe) {
         "double" { 8 }
         default { 1 }
     }
-    return [long]($pixels * $bands * $sampleBytes * 8) + [long](96MB)
+    return [long]($pixels * $bands * $sampleBytes * $script:PeakBytesPerSampleFactor) + [long]$script:PeakProcessOverheadBytes
 }
 
 function Get-EffectiveWorkerCount([int]$Requested, [object[]]$Entries) {
@@ -2332,7 +2340,7 @@ function Get-EffectiveWorkerCount([int]$Requested, [object[]]$Entries) {
             }
         }
     }
-    if ($maxPeak -le 0) { $maxPeak = [long](512MB) }
+    if ($maxPeak -le 0) { $maxPeak = [long]$script:PeakFloorBytes }
 
     $freeBytes = 0L
     try {
@@ -2343,7 +2351,7 @@ function Get-EffectiveWorkerCount([int]$Requested, [object[]]$Entries) {
     }
     if ($freeBytes -gt 0) {
         # 只允许用掉 45% 空闲内存：留出系统、杀毒扫描和其它程序的余量。
-        $allowed = [int][math]::Floor(([double]$freeBytes * 0.45) / [double]$maxPeak)
+        $allowed = [int][math]::Floor(([double]$freeBytes * $script:DiskHeadroomRatio) / [double]$maxPeak)
         if ($allowed -lt 1) { $allowed = 1 }
         if ($allowed -lt $count) {
             Write-Log ("并发数被内存上限削减：{0} -> {1}（单 worker 峰值约 {2}，空闲 {3}）" -f $count, $allowed, (Format-ByteSize $maxPeak), (Format-ByteSize $freeBytes)) "WARN" "workers-memory-capped" @{ requested = $count; effective = $allowed; peakBytes = $maxPeak; freeBytes = $freeBytes }

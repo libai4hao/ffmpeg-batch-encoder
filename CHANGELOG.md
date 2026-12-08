@@ -1,5 +1,16 @@
 # Changelog
 
+## V3.29.43 — 图片资源系数收成具名常量，E 段三条复审项对账归档（2026-12-08）
+
+### 可维护性
+- **`Compress-Image.ps1` 资源估算系数集中**：`8`（单 worker 峰值 ≈ 像素 × 通道 × 样本字节 × 该系数）、`96MB`（进程开销）、`512MB`（算不出峰值时的兜底，也是输出卷预检下限）、`0.45`（只允许吃掉空闲内存的比例）、`0.6`（输出卷按源体积估算产物的比例）原本散在 `Get-RequiredOutputBytes` / `Get-ImagePeakBytes` / `Get-EffectiveWorkerCount` 三处，现在提成 `$script:PeakBytesPerSampleFactor` 等 5 个具名常量并就地注释，行为逐字不变（改的只是取值来源）。
+
+### 文档
+- **`docs/REVIEW-HISTORY.md` 第八节"第二轮对账"**：E-122（输出根命名互斥量 + source 模式按根加锁 + `SKIPPED_LOCKED`）、E-126（V3.29.29 探测下放，worker 自己 `vipsheader`，并发即并行探测）、E-127（`New-Row` 收口行构造 + 本轮常量）三条其实早已落地，逐条给了行号/函数名证据；"仍开放"改成只剩 H-155 与三条真环境零覆盖。上一版刚写过"清单过期比没清单更坏"，这一版就是照这句话执行的。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 188/188、`selftest --engines` 210/210；`Test-Docs-Consistency` 43/43；`Test-Image-Format-Safety` 25/25、`Test-Image-Source-Output` 27/27。
+
+
 ## V3.29.42 — 音频 per-file 隔离补真用例，零覆盖清单改正（2026-12-08）
 
 ### 测试
