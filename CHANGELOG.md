@@ -1,5 +1,17 @@
 # Changelog
 
+## V3.29.39 — 日志检索改流式读取；EngineRunner 的日志引号函数改名并说明用途（2026-12-08）
+
+### 修正
+- **`Search-Logs.ps1` 三处整读改流式**：`Get-Content`（整份读成数组）→ `[IO.File]::ReadLines`（惰性枚举，`foreach` 一次一行）。V3.29.35 把累加器改成有界后，入口又把内存按文件大小还回去了；打不开时当空内容，不中断整次检索。
+- **`EngineRunner.Quote` → `QuoteForLog`**：补注释说明它只用于 `[queue] 参数：…` 日志的近似渲染，不是命令行转义（带引号或末尾反斜杠的参数与真实 argv 不等价）；改名防止被拿去拼命令行。
+
+### 测试
+- `Test-Search-Logs.ps1` 8 → 10 项：旧版文本日志（无配对 JSONL 的 `batch-video-*.log`）流式读取后 `-Keyword` 仍命中、中文不乱码。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 188/188、`selftest --engines` 210/210；`Test-Docs-Consistency` 43/43；`Test-Search-Logs` 10/10；`Test-Media-Contract` 基线不变。
+
+
 ## V3.29.38 — 模式表「一条都收不下」的回退口径写进文档、补事件落点（2026-12-08）
 
 ### 修正

@@ -199,34 +199,38 @@ foreach ($eventFile in $eventFiles) {
     $logLastWriteTime = $eventFile.LastWriteTime
     $eventMedia = Get-LogMediaType $logPath
     if (-not (Test-MediaTypeMatch $eventMedia)) { continue }
-    foreach ($line in Get-Content -LiteralPath $logPath -ErrorAction SilentlyContinue) {
-        if ([string]::IsNullOrWhiteSpace($line)) { continue }
-        try {
-            $e = $line | ConvertFrom-Json
-            $detailMap = [ordered]@{}
-            foreach ($property in $e.PSObject.Properties) {
-                if ($property.Name -notin @("timestamp","runId","level","event","message","profile","encoder","crf","preset")) {
-                    $detailMap[$property.Name] = $property.Value
+    $logLines = $null
+    try { $logLines = [IO.File]::ReadLines($logPath) } catch { $logLines = $null }
+    if ($null -ne $logLines) {
+        foreach ($line in $logLines) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            try {
+                $e = $line | ConvertFrom-Json
+                $detailMap = [ordered]@{}
+                foreach ($property in $e.PSObject.Properties) {
+                    if ($property.Name -notin @("timestamp","runId","level","event","message","profile","encoder","crf","preset")) {
+                        $detailMap[$property.Name] = $property.Value
+                    }
                 }
+                $detailText = if ($detailMap.Count -gt 0) { $detailMap | ConvertTo-Json -Compress -Depth 6 } else { "" }
+                Add-Record ([pscustomobject]@{
+                    Timestamp = Convert-SearchTimestamp (Get-Field $e "timestamp") $logLastWriteTime
+                    RecordType = "Event"
+                    Event = [string](Get-Field $e "event")
+                    Level = [string](Get-Field $e "level")
+                    Status = [string](Get-Field $e "status")
+                    Profile = [string](Get-Field $e "profile")
+                    ResolutionClass = [string](Get-Field $e "resolutionClass")
+                    Source = [string](Get-Field $e "source" (Get-Field $e "input"))
+                    Message = [string](Get-Field $e "message")
+                    Details = $detailText
+                    LogFile = $logPath
+                    MediaType = $eventMedia
+                })
+            } catch {
+                # A partially written JSONL tail after a power loss should not break all searches.
+                Add-Record ([pscustomobject]@{ Timestamp=$logLastWriteTime; RecordType="MalformedEvent"; Event="malformed-json"; Level="WARN"; Status=""; Profile=""; ResolutionClass=""; Source=""; Message="无法解析 JSONL 事件行"; Details=$line; LogFile=$logPath; MediaType=$eventMedia })
             }
-            $detailText = if ($detailMap.Count -gt 0) { $detailMap | ConvertTo-Json -Compress -Depth 6 } else { "" }
-            Add-Record ([pscustomobject]@{
-                Timestamp = Convert-SearchTimestamp (Get-Field $e "timestamp") $logLastWriteTime
-                RecordType = "Event"
-                Event = [string](Get-Field $e "event")
-                Level = [string](Get-Field $e "level")
-                Status = [string](Get-Field $e "status")
-                Profile = [string](Get-Field $e "profile")
-                ResolutionClass = [string](Get-Field $e "resolutionClass")
-                Source = [string](Get-Field $e "source" (Get-Field $e "input"))
-                Message = [string](Get-Field $e "message")
-                Details = $detailText
-                LogFile = $logPath
-                MediaType = $eventMedia
-            })
-        } catch {
-            # A partially written JSONL tail after a power loss should not break all searches.
-            Add-Record ([pscustomobject]@{ Timestamp=$logLastWriteTime; RecordType="MalformedEvent"; Event="malformed-json"; Level="WARN"; Status=""; Profile=""; ResolutionClass=""; Source=""; Message="无法解析 JSONL 事件行"; Details=$line; LogFile=$logPath; MediaType=$eventMedia })
         }
     }
 }
@@ -292,22 +296,26 @@ foreach ($legacyLog in $legacyLogs) {
         $pairedEvents = Join-Path $legacyLog.DirectoryName ("benchmark-events-{0}.jsonl" -f $runSuffix)
     } else { $pairedEvents = "" }
     if ($pairedEvents -and (Test-Path -LiteralPath $pairedEvents)) { continue }
-    foreach ($line in Get-Content -LiteralPath $logPath -ErrorAction SilentlyContinue) {
-        if ($line -match '^(?<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?) \[(?<level>INFO|WARN|ERROR|DEBUG)\] (?<message>.*)$') {
-            Add-Record ([pscustomobject]@{
-                Timestamp = Convert-SearchTimestamp $Matches.time $logLastWriteTime
-                RecordType = "TextLog"
-                Event = "text-log-line"
-                Level = $Matches.level
-                Status = ""
-                Profile = ""
-                ResolutionClass = ""
-                Source = ""
-                Message = $Matches.message
-                Details = ""
-                LogFile = $logPath
-                MediaType = $logMedia
-            })
+    $logLines = $null
+    try { $logLines = [IO.File]::ReadLines($logPath) } catch { $logLines = $null }
+    if ($null -ne $logLines) {
+        foreach ($line in $logLines) {
+            if ($line -match '^(?<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?) \[(?<level>INFO|WARN|ERROR|DEBUG)\] (?<message>.*)$') {
+                Add-Record ([pscustomobject]@{
+                    Timestamp = Convert-SearchTimestamp $Matches.time $logLastWriteTime
+                    RecordType = "TextLog"
+                    Event = "text-log-line"
+                    Level = $Matches.level
+                    Status = ""
+                    Profile = ""
+                    ResolutionClass = ""
+                    Source = ""
+                    Message = $Matches.message
+                    Details = ""
+                    LogFile = $logPath
+                    MediaType = $logMedia
+                })
+            }
         }
     }
 }
@@ -324,22 +332,26 @@ if ($IncludeFFmpegLogs) {
         $logMedia = Get-LogMediaType $logPath
         if (-not (Test-MediaTypeMatch $logMedia)) { return }
         $isFfmpeg = $_.Extension -eq ".log" -and $_.Name -like "*.ffmpeg.log"
-        foreach ($line in Get-Content -LiteralPath $logPath -ErrorAction SilentlyContinue) {
-            if ($line -match '(?i)error|warning|failed|invalid|unsupported') {
-                Add-Record ([pscustomobject]@{
-                    Timestamp = $logLastWriteTime
-                    RecordType = if ($isFfmpeg) { "FFmpegDiagnostic" } else { "VipsDiagnostic" }
-                    Event = if ($isFfmpeg) { "ffmpeg-diagnostic" } else { "vips-diagnostic" }
-                    Level = if ($line -match '(?i)error|failed|invalid|unsupported') { "ERROR" } else { "WARN" }
-                    Status = ""
-                    Profile = ""
-                    ResolutionClass = ""
-                    Source = ""
-                    Message = $line.Trim()
-                    Details = ""
-                    LogFile = $logPath
-                    MediaType = $logMedia
-                })
+        $logLines = $null
+        try { $logLines = [IO.File]::ReadLines($logPath) } catch { $logLines = $null }
+        if ($null -ne $logLines) {
+            foreach ($line in $logLines) {
+                if ($line -match '(?i)error|warning|failed|invalid|unsupported') {
+                    Add-Record ([pscustomobject]@{
+                        Timestamp = $logLastWriteTime
+                        RecordType = if ($isFfmpeg) { "FFmpegDiagnostic" } else { "VipsDiagnostic" }
+                        Event = if ($isFfmpeg) { "ffmpeg-diagnostic" } else { "vips-diagnostic" }
+                        Level = if ($line -match '(?i)error|failed|invalid|unsupported') { "ERROR" } else { "WARN" }
+                        Status = ""
+                        Profile = ""
+                        ResolutionClass = ""
+                        Source = ""
+                        Message = $line.Trim()
+                        Details = ""
+                        LogFile = $logPath
+                        MediaType = $logMedia
+                    })
+                }
             }
         }
     }

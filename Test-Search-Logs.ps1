@@ -95,6 +95,22 @@ try {
     Assert-That ($injText.Contains("'=cmd| calc")) '导出 / message 以 = 开头被中和' ("含前导单引号={0}" -f $injText.Contains("'=cmd| calc"))
     Assert-That ($injText.Contains("'+42")) '导出 / resolutionClass 以 + 开头被中和（旧实现漏掉的列）' ("含前导单引号={0}" -f $injText.Contains("'+42"))
 
+    # 8/9) 旧版文本日志（没有配对 JSONL 的批次）走流式读取后照样能检索，中文不乱码。
+    # 这一条盯的是 V3.29.39 把三处 Get-Content 换成 [IO.File]::ReadLines 之后语义没变：
+    # 读不动时当空、逐行正则匹配、Message 原样保留。
+    $txtDir = Join-Path $WorkDirectory 'text-root'
+    New-Item -ItemType Directory -Force -Path $txtDir | Out-Null
+    $txtLog = Join-Path $txtDir 'batch-video-20261208.log'
+    $txtLines = @(
+        '2026-12-08 00:10:00 [INFO] 开始批次',
+        '2026-12-08 00:10:05 [INFO] 编码进度 中文测试 needle-text',
+        '2026-12-08 00:10:09 [ERROR] 失败了'
+    )
+    [IO.File]::WriteAllLines($txtLog, [string[]]$txtLines, [Text.UTF8Encoding]::new($false))
+    $txtOut = & $runAt $txtDir @('-Keyword', 'needle-text')
+    Assert-That (@($txtOut | Where-Object { $_ -match 'needle-text' }).Count -eq 1) '文本日志 / 流式读取后仍能命中关键字' ($txtOut -join ' | ')
+    Assert-That (@($txtOut | Where-Object { $_ -match '中文测试' }).Count -eq 1) '文本日志 / UTF-8 中文不乱码' ($txtOut -join ' | ')
+
     $total = $passed + $failures.Count
     if ($failures.Count -gt 0) {
         Write-Host ""

@@ -664,7 +664,7 @@ public sealed class EngineRunner
         }
 
         LogLine(logPath, $"[queue] 启动 {batch.KindOf(group.Segments[0])} job={jobId}");
-        LogLine(logPath, "[queue] 参数：" + string.Join(" ", args.Select(Quote)));
+        LogLine(logPath, "[queue] 参数：" + string.Join(" ", args.Select(QuoteForLog)));
 
         var outTask = DrainAsync(process.StandardOutput, logPath);
         var errTask = DrainAsync(process.StandardError, logPath);
@@ -902,7 +902,13 @@ public sealed class EngineRunner
         catch { return "?"; }
     }
 
-    private static string Quote(string arg) => arg.Contains(' ') ? "\"" + arg + "\"" : arg;
+    /// <summary>
+    /// 只给日志看的近似引号（V3.29.39 从 Quote 改名）：含空格就加一对双引号，不含原样返回。
+    /// 它不是真正的命令行转义——参数里带引号、或末尾是反斜杠时，渲染出来的串与真实 argv 不等价
+    /// （真转义由 <see cref="System.Diagnostics.ProcessStartInfo.ArgumentList"/> 负责）。名字里带
+    /// ForLog 就是为了别让人拿它去拼命令行，那等于把 V3.29.31 在 PowerShell 侧修掉的引号 bug 原样搬回 C#。
+    /// </summary>
+    private static string QuoteForLog(string arg) => arg.Contains(' ') ? "\"" + arg + "\"" : arg;
 
     private static async Task DrainAsync(StreamReader reader, string logPath)
     {
