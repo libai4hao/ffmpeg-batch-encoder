@@ -58,7 +58,7 @@ jobs:
     # 托管 Runner 没有 AMF，硬件相关项自己会 SKIP，所以不加 --strict-skip；门禁只看 FAIL 数。
     # V3.29.47 起转硬门禁（用户拍板）：原来那行 continue-on-error 已删。理由很直接——这个作业只在
     # pull_request 触发，而本仓库没有 PR 流程，"先观察一轮再转硬"在现实节奏里永远不会发生；
-    # 观察期跑不出数据，等于这条门禁从来没生效过。若某次因为 choco 装 FFmpeg/vips 抽风而红，
+    # 观察期跑不出数据，等于这条门禁从来没生效过。若某次因为装 FFmpeg/libvips 抽风而红，
     # 先看日志确认是环境问题再重跑，不要恢复 continue-on-error。
     runs-on: windows-latest
     timeout-minutes: 60
@@ -73,11 +73,30 @@ jobs:
 
       - name: 安装 FFmpeg 与 libvips
         shell: pwsh
+        # V3.29.49：旧写法 `choco install ffmpeg vips` 里 vips 这个包在社区源根本不存在，这一步必然
+        # exit 1——之前的 continue-on-error 把它盖了三批，转硬门禁后第一次真实运行才暴露。
+        # FFmpeg 继续用 choco；libvips 改用官方 Windows 构建（build-win64-mxe 的 x64-all），
+        # 解压后把 bin 写进 GITHUB_PATH，不再依赖社区源里有没有人维护这个包。
         run: |
-          choco install ffmpeg vips -y --no-progress
+          choco install ffmpeg -y --no-progress
           $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
-          (Get-Command ffmpeg -ErrorAction SilentlyContinue).Source
-          (Get-Command vips -ErrorAction SilentlyContinue).Source
+
+          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/libvips/build-win64-mxe/releases/latest' `
+            -Headers @{ 'User-Agent' = 'fbe-ci' }
+          $asset = $release.assets | Where-Object { $_.name -match '^vips-dev-x64-all-.*\.zip$' } | Select-Object -First 1
+          if (-not $asset) { throw "没找到 libvips 的 x64 构建（release $($release.tag_name)）" }
+          $zip = Join-Path $env:RUNNER_TEMP 'vips.zip'
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip
+          $unpacked = Join-Path $env:RUNNER_TEMP 'vips'
+          Expand-Archive -LiteralPath $zip -DestinationPath $unpacked -Force
+          $bin = (Get-ChildItem -LiteralPath $unpacked -Filter 'vips.exe' -Recurse | Select-Object -First 1).DirectoryName
+          if (-not $bin) { throw '解压后没找到 vips.exe' }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:Path = "$bin;$env:Path"
+          "libvips $($release.tag_name)：$bin"
+          (Get-Command ffmpeg).Source
+          (Get-Command vips).Source
+          vips --version
 
       - name: 构建队列
         shell: pwsh
