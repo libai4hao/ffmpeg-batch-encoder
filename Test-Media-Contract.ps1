@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-# TEST-COUNT: 65
+# TEST-COUNT: 66
 
 <#
 .SYNOPSIS
@@ -395,6 +395,15 @@ if (Test-Path -LiteralPath $nightScript) {
     $nightPassAmf = $nightText -match 'AmfRateControl = \$AmfRateControl'
     $nightPassThreads = ($nightText -match 'DecoderThreads = \$DecoderThreads') -and ($nightText -match 'FilterThreads = \$FilterThreads')
     Add-Result "温控" "夜间批次透传新参数" "ThermalMaxC / AmfRateControl / 线程三组都下发" "$(if ($nightPassThermal) { "温度 有" } else { "温度 缺" })/$(if ($nightPassAmf) { "AMF 有" } else { "AMF 缺" })/$(if ($nightPassThreads) { "线程 有" } else { "线程 缺" })" $(if ($nightPassThermal -and $nightPassAmf -and $nightPassThreads) { "PASS" } else { "FAIL" })
+
+    # V3.29.40：夜间批次不能无条件转发 QP。脚本自己的默认是 24/26，而引擎的 profile→QP 映射只在
+    # "没收到 -AmfQpI/-AmfQpP"时生效——无条件转发等于把电影档的 22/24 整个盖掉，而且产物看上去
+    # 一切正常。判据：哈希表里没有整行 "AmfQpI = $AmfQpI"，且存在 ContainsKey 守卫。
+    # 同一条顺带钉住温控提前结束的独立退出码 75（以前与真失败共用 1，自动化分不清）。
+    $nightQpUnconditional = $nightText -match '(?m)^\s{8}AmfQpI\s*=\s*\$AmfQpI\s*$'
+    $nightQpGuarded = ($nightText -match 'ContainsKey\("AmfQpI"\)') -and -not $nightQpUnconditional
+    $nightThermalExit = $nightText -match 'exit 75'
+    Add-Result "温控" "夜间批次不盖 profile QP，温控用独立退出码" "显式 QP 才转发 + exit 75" "$(if ($nightQpGuarded) { 'QP 受控' } else { 'QP 无条件转发' })/$(if ($nightThermalExit) { '75' } else { '非 75' })" $(if ($nightQpGuarded -and $nightThermalExit) { "PASS" } else { "FAIL" })
 } else {
     Add-Result "温控" "夜间批次透传新参数" "Run-NightBatch.ps1 存在" "缺失" "SKIP"
 }

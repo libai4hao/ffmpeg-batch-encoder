@@ -122,7 +122,10 @@ foreach ($job in $jobs) {
         throw "任务 $($job.Name) 显式设置了 output，不能与 -OutputMode source 同时使用；请删除该 output 配置。"
     }
     $out = if ($OutputMode -eq "source") { "" } elseif (-not [string]::IsNullOrWhiteSpace([string]$job.Output)) { [string]$job.Output } else { Join-Path $OutputRoot $job.Name }
-    Write-Host "`n===== $($job.Name) / $($job.Profile) | Encoder=$Encoder$(if ($Encoder -ne "x265") { "($AmfRateControl/$AmfQuality QP $AmfQpI/$AmfQpP)" }) | CRF=$(if ($CRF -gt 0) { $CRF } else { 'profile-default' }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { $DecoderThreads } else { '默认' }) | 温控=$(if ($ThermalMaxC -gt 0) { "$ThermalMaxC℃" } else { '关闭' }) ====="
+    # banner 只在该批次真的收到显式 QP 时才印数字；否则印"按 profile 映射"，
+    # 免得把 24/26 这个默认值当成电影档的实际参数（V3.29.40）。
+    $qpText = if ($PSBoundParameters.ContainsKey("AmfQpI") -or $PSBoundParameters.ContainsKey("AmfQpP")) { "QP $AmfQpI/$AmfQpP" } else { "QP=按 profile 映射" }
+    Write-Host "`n===== $($job.Name) / $($job.Profile) | Encoder=$Encoder$(if ($Encoder -ne "x265") { "($AmfRateControl/$AmfQuality $qpText)" }) | CRF=$(if ($CRF -gt 0) { $CRF } else { 'profile-default' }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { $DecoderThreads } else { '默认' }) | 温控=$(if ($ThermalMaxC -gt 0) { "$ThermalMaxC℃" } else { '关闭' }) ====="
     $params = @{
         InputPath = $job.Input
         Profile = $job.Profile
@@ -141,8 +144,6 @@ foreach ($job in $jobs) {
         FilterThreads = $FilterThreads
         AmfRateControl = $AmfRateControl
         AmfQuality = $AmfQuality
-        AmfQpI = $AmfQpI
-        AmfQpP = $AmfQpP
         InterlacePolicy = $InterlacePolicy
         EstimateSampleSeconds = $EstimateSampleSeconds
         AmfVbaq = [bool]$AmfVbaq
@@ -154,6 +155,11 @@ foreach ($job in $jobs) {
         ThermalJsonField = $ThermalJsonField
         ThermalRequireSensor = [bool]$ThermalRequireSensor
     }
+    # V3.29.40：QP 只在调用方显式传了的时候才转发。以前无条件把脚本自己的默认 24/26 传下去，
+    # 而引擎的 profile→QP 映射只在"没收到 -AmfQpI/-AmfQpP"时生效——于是夜间批次的电影任务
+    # 一直在跑 24/26，文档写的却是"电影=22/24"，而且从输出上看不出任何异常。
+    if ($PSBoundParameters.ContainsKey("AmfQpI")) { $params.AmfQpI = $AmfQpI }
+    if ($PSBoundParameters.ContainsKey("AmfQpP")) { $params.AmfQpP = $AmfQpP }
     if (-not [string]::IsNullOrWhiteSpace($ThermalProbeCommand)) {
         $params.ThermalProbeCommand = $ThermalProbeCommand
         if ($ThermalProbeArguments.Count -gt 0) { $params.ThermalProbeArguments = $ThermalProbeArguments }
@@ -199,7 +205,9 @@ foreach ($job in $jobs) {
 }
 if ($thermalStops -gt 0) {
     Write-Warning "有 $thermalStops 个批次因温度保护提前结束，剩余任务未开始。这不是数据错误：已完成文件均已落盘并写好清单，机器冷却后直接重跑同一命令即可续跑。"
-    exit 1
+    # V3.29.40：温控提前结束给独立退出码 75（EX_TEMPFAIL），不再与真失败共用 1——
+    # 计划任务/CI 才分得清"该等冷却后续跑"和"有文件压坏了要人看"。
+    exit 75
 }
 if ($failedBatches -gt 0 -or $missingInputs -gt 0) {
     # V3.25.15：引擎默认把日志写进 %LOCALAPPDATA%\FFmpegBatchEncoder\logs\video\<runId>，不再落输出目录。

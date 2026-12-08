@@ -1,6 +1,6 @@
 # CLI 与 TUI 使用文档
 
-适用版本：V3.29.39（2026-12-08）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
+适用版本：V3.29.40（2026-12-08）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
 
 ## 0. 先说结论：引擎脚本没有交互，队列前端是独立的 TUI
 
@@ -38,7 +38,7 @@ pwsh -NoProfile -File .\Test-Image-Environment.ps1
 |---|---|
 | 参数风格 | PowerShell 原生：`-InputPath`、`-Profile movie`、`-Recursive` |
 | 干跑 | 视频 `-Plan`，图片/音频 `-WhatIf`：只判定、不编码、不写产物 |
-| 退出码 | `0` 正常；`1` 有 FAILED 或需处理产物；`2` 没找到输入；`90` 队列取消（仅队列模式） |
+| 退出码 | `0` 正常；`1` 有 FAILED 或需处理产物；`2` 没找到输入；`90` 队列取消（仅队列模式）；`Run-NightBatch.ps1` 另有 `75` = 温控提前结束（可续跑，见下） |
 | 取退出码 | 默认只写 `$global:FFmpegBatchExitCode` / `$global:ImageBatchExitCode`；跨进程要加 `-ExitWithCode` |
 | 关进度条 | 计划任务、重定向日志时加 `-NoProgress`（结构化日志仍每 30 秒记一次） |
 | 中断 | Ctrl+C 会把当前文件记 `ABORTED`、清 `.partial`，重跑走 `SKIPPED_EXISTS` |

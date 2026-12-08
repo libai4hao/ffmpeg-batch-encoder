@@ -1,6 +1,6 @@
 # 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.29.39（2026-12-08）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
+行号基准：**V3.29.40（2026-12-08）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
@@ -11,7 +11,7 @@
 ```
 Compress-Video.ps1        主脚本：一个文件 = 一条视频流水线（路由、估时、编码、校验、发布）
 lib/Fbe.Common.ps1        三个引擎共用的纯函数、队列小工具与原生进程执行器（`Normalize-FullPath`/`Get-CommonAncestorDir`/`Get-ObjectField`/`Format-Clock`/`Get-StringSha256`/`Resolve-StageTimeout`/`Test-QueueCancelled`/`Register-QueueTemp`/`Stop-NativeProcessTree`/`Wait-ProcessExitBounded`/`Invoke-CapturedNative`）；引擎在 `Set-StrictMode` 之后点源它，实现只此一份。`Invoke-CapturedNative`（V3.29.8）是三个引擎唯一的原生进程入口：stderr 边跑边落盘（临时文件打不开则退回内存捕获并标 `ErrorCapture=memory`）、排空有上限（两流并行等同一预算）、stdout 用 `OutputComplete` 交回完整性、超时/取消只有一处强杀实现用点源而不是模块，是因为后两个函数要读引擎自己的 `$script:QueueActive`/`$QueueResultPath`/`$CancelFilePath`
-Run-NightBatch.ps1        批次编排：读 night-batch.json（或三个 -XxxInput 参数）串行调用主脚本，透传线程/AMF/温控参数
+Run-NightBatch.ps1        批次编排：读 night-batch.json（或三个 -XxxInput 参数）串行调用主脚本，透传线程/AMF/温控参数；V3.29.40 起 QP 只在调用方显式传时才下发（否则按各任务 profile 走引擎映射），温控提前结束用退出码 75
 Benchmark-Profile.ps1     编码器基准：切片 → 多组参数压 → 比速度/体积，不改归档产物
 Measure-Gpu-Counters.ps1  旁路 GPU 采样（V3.22.1）：按间隔读 GPU Engine / Adapter Memory 计数器，输出逐行 CSV + 汇总 JSON，-ProcessName 只看编码进程；温度/功耗优先读 HWiNFO 共享内存（\Global\HWiNFO_SENS_SM2），其次 -ThermalProbeCommand，再回退 LHM；不参与编码
 Invoke-Benchmark-Sweep.ps1 基准矩阵：pools × frame-threads（× AMF 档位）按轮次交错调 Benchmark-Profile 子进程，中位数/离散度/相对基线的速度与体积差 + 可选 VMAF
@@ -312,7 +312,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 完整规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`。本节只定模块边界与落点：函数名可以调，**安全不变量不能调**。基准事实（V3.10.1）：不扩 `Compress-Video.ps1`、日志外形与视频一致但文件名分家；"不抽公共模块"这条在抽公共库之后只对编码/清单逻辑成立，纯函数与队列小工具已统一到 `lib\Fbe.Common.ps1`。
 
-**实现状态（Phase 2 / Phase 3 / Phase 4 / 受限并发 / Phase 5 部分均已交付）**：`Compress-Image.ps1`（按函数名定位，行数与函数数随补丁变化），覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发、与视频侧一致的防休眠都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 65 项断言并把 10.4 的触点、并发限流与 policy 参数透传变成可执行断言。`Test-Image-Regression.ps1`（13 组 / 41 项）、`Test-Image-Format-Safety.ps1`（25 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（11 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（16 项）、`Test-Image-Benchmark.ps1`（14 项）均于 2026-12-01 交付，首轮全绿，合计 163 项。Phase 4 已交付：`Benchmark-Image-Profile.ps1`（矩阵跑真实流水线 + PSNR/SSIM + 峰值内存采样，输出 CSV/JSON/Markdown），首轮结果在 `docs/IMAGE-QUALITY-BENCHMARK.md`。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
+**实现状态（Phase 2 / Phase 3 / Phase 4 / 受限并发 / Phase 5 部分均已交付）**：`Compress-Image.ps1`（按函数名定位，行数与函数数随补丁变化），覆盖 10.1 全部条目——清单、五态续跑、源指纹、完整解码验证、CSV/summary、输出根命名互斥量、`-MaxWorkers` 进程级并发、与视频侧一致的防休眠都在。`Search-Logs.ps1` 已经有 `-MediaType`，`Test-Media-Contract.ps1` 已交付 66 项断言并把 10.4 的触点、并发限流与 policy 参数透传变成可执行断言。`Test-Image-Regression.ps1`（13 组 / 41 项）、`Test-Image-Format-Safety.ps1`（25 项）、`Test-Image-Filename.ps1`（10 项）、`Test-Image-Metadata.ps1`（11 项）、`Test-Image-Timeout.ps1`（8 项）、`Test-Image-Tiff.ps1`（21 项）、`Test-Image-Bmp.ps1`（17 项）、`Test-Image-Heif-Avif.ps1`（16 项）、`Test-Image-Benchmark.ps1`（14 项）均于 2026-12-01 交付，首轮全绿，合计 163 项。Phase 4 已交付：`Benchmark-Image-Profile.ps1`（矩阵跑真实流水线 + PSNR/SSIM + 峰值内存采样，输出 CSV/JSON/Markdown），首轮结果在 `docs/IMAGE-QUALITY-BENCHMARK.md`。Phase 5 已开工：TIFF/BMP/AVIF 作为输入格式落地（`SupportedSourceFormats` 含三者；`Source` 时 TIFF/BMP → PNG、AVIF → JPEG），HEIC 因构建缺 `libde265` 无解而保持拒绝。仍未做的是 `Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）。
 
 ### 10.1 `Compress-Image.ps1` 分区
 
@@ -401,7 +401,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | `Test-Resume-Fingerprint.ps1` | 视频与图片两侧的续跑指纹口径（同长同 mtime 篡改、`metadata` 弱口径、旧清单兼容） | 已交付（16 项，2026-12-05 全绿） |
 | `Test-Stability-Bounds.ps1` | 空输入不悬空、强杀接管互斥量、完整性门禁 fail-closed、静态无界等待检查（跨两条流水线） | 已交付（12 项，2026-12-03 全绿） |
 | `Test-Manifest-Migration.ps1` | 旧清单指纹补写工具的安全边界（只补同源条目、拒绝时零改动、补写后真复用） | 已交付（28 项，2026-12-05 全绿） |
-| `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流 + policy 参数随作业下发（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（65 项，当前 64 PASS / 1 WARN，2026-12-05） |
+| `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流 + policy 参数随作业下发（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（66 项，当前 65 PASS / 1 WARN，2026-12-08） |
 | `Test-Audio-Routing.ps1` | 音频引擎探测与预设路由：参数块 AST（`-OutputMode`/`-Preset` ValidateSet 与默认值）、WAV→`PLANNED`/flac、有损 MP3→`SKIPPED_ALREADY_LOSSY`、裸 FLAC→`SKIPPED_ALREADY_OPTIMAL`、损坏文件→`SKIPPED_UNSUPPORTED` 且 Reason 带原因、attached_pic 封面 MP3 不算视频流、MKA 双 FLAC 轨→`PLANNED` 且 `AudioTracks=2`、本工具产物（`.archive.flac` 等）不进候选、`portable-aac`/`compact-opus`/`preserve` 路由、external 缺 `-OutputPath` 与 source+`-OutputPath` 同传均拒绝 | 已交付（15 项，2026-12-05 全绿） |
 | `Test-Audio-Encode.ps1` | 音频引擎编码/验证/发布：external archive 镜像产物 + CSV 行 `COMPLETED`/`OutputBytes`/`GainPercent`、sidecar 字段齐全、测试侧独立 framemd5 一致、CSV/JSONL/summary 三件套；重跑 `SKIPPED_EXISTS`、删 sidecar `SKIPPED_UNTRACKED_EXISTING` 不覆盖 exit=1；`-Overwrite` 覆盖发布（产物内容更新、sidecar 换新源、无备份残留）；source 模式；`-AudioMinGainPercent 99` 与白噪声变大→`SKIPPED_LOW_GAIN`/`LargerThanSource=True` 零产物；1MHz WAV 失败→`FAILED` 只清本 RunId partial；`portable-aac` 发布；MKA 封面保留 attached_pic；编码期间同字节数同 mtime 改写源→`FAILED` 零产物（V3.29.19 源指纹）；V3.29.20 追加无主产物 `-Overwrite` 跳过/`-ReplaceUntracked` 替换、`-ManifestDirectory` 集中清单；V3.29.21 追加升级形态读回退（旧旁车 + 空集中目录 → `SKIPPED_EXISTS`）与集中发布后清理旁车旧清单；V3.29.34 追加 `-ResumeFingerprint metadata` 续跑复用（sidecar `fingerprintMode=metadata`、无哈希）与切回 `hash` 判 stale | 已交付（24 项，2026-12-08 全绿） |
 | `Test-Queue-Machine-Interface.ps1` | 三引擎队列机器接口：`-QueueJobId`/`-QueueProgressPath`/`-QueueResultPath`/`-CancelFilePath` 四参数——progress JSONL（stage/percent/fps/speed/etaSeconds/encoder/sourceBytes/outputBytes/timestampUtc/jobId）字段齐全且 percent 单调不减、result JSON（exitCode/status/output/skipReason/manifestPath/validationLevel/jobId/runId）`completed`/`exitCode=0`、`QueueJobId` 为空时路径参数全部失效（CLI 行为不变）、编码中途 cancel → `exit=90` + `cancelled` + 0 个 `.partial.` + 源不变、progress/result 目录写入失败只记 WARN 事件不影响真实退出码；V3.25.0 追加 `-InputListPath` 列表模式（注释/空行/重复条目忽略、`files[]` 两条逐文件结果）与 `-InputPath`/`-InputListPath` 互斥（同时给或都不给都报错退出）；V3.25.1 追加 Run 10 `-MirrorRoot`（同批含子目录时 `out\a1.archive.flac` + `out\sub\a1.archive.flac`、单独跑子目录文件仍落 `out\sub\a1.archive.flac`、不给根时退回自动根、根不是祖先报错、目录模式传根报错） | 已交付（38 项，2026-12-05 全绿） |

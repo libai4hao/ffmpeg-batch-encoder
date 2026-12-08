@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.39
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.40
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -41,7 +41,7 @@
 - `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`：图片压缩子系统实施规格——方案已定稿、Phase 0/1/2 已落地（`Compress-Image.ps1` 清单、续跑、报表）
 - `docs/IMAGE-FORMAT-POLICY.md`：libvips 8.18.8 能力矩阵与保存契约实测记录（丢 alpha、APNG 不可见、`--vips-fatal` 退出码等）
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
-- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛，以及批次净值超过 2 GiB 不溢出），65 项、秒级完成、不调用 ffmpeg/libvips
+- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛，以及批次净值超过 2 GiB 不溢出），66 项、秒级完成、不调用 ffmpeg/libvips
 - `Test-Video-Source-Output.ps1`：源目录输出与编码前 ETA 端到端回归（原文件 SHA-256 不变、sidecar、二次扫描排除、CSV/JSONL 估时）
 - `Test-Interlace-Policy.ps1`：隔行策略回归（tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED`、逐行源不加滤镜、unknown 场序按逐行处理），13 项断言
 - `Test-Interlace-Detection.ps1`：unknown 场序的 `idet` 探测单测——判据边界（19% 逐行 / 21% 隔行、<20 帧证据不足、TFF/BFF 悬殊定 `tt`/`bb`、接近定 `tb`）、三点取样位置递增且不越界、1 秒片窗口夹到 0、退化输入返回空，另有合成隔行/逐行样片跑真实 `idet` 验证计数可解析、方向正确、读不到源安静返回 `$null`，24 项断言
@@ -479,11 +479,13 @@ cd ffmpeg-batch-encoder
 规则与取舍：
 
 - 检查点在**文件之间**，不在编码中。40 分钟一个 4K 文件中途被杀是纯浪费；在文件边界停下，续跑从该文件继续。
-- 超过 `-ThermalMaxC` 就暂停采样（`-ThermalPollSeconds`，默认 15 秒），读数回落到 `-ThermalResumeC`（默认 MaxC-8，留回差）以下才继续；等满 `-ThermalMaxWaitMinutes`（默认 30）仍不回落则停止本批次：摘要写 `thermalHalted: true`、退出码 1、`Run-NightBatch` 不再启动后续任务。
+- 超过 `-ThermalMaxC` 就暂停采样（`-ThermalPollSeconds`，默认 15 秒），读数回落到 `-ThermalResumeC`（默认 MaxC-8，留回差）以下才继续；等满 `-ThermalMaxWaitMinutes`（默认 30）仍不回落则停止本批次：摘要写 `thermalHalted: true`、退出码 1（引擎层）、`Run-NightBatch` 不再启动后续任务并以 75 收尾。
 - 传感器两路：`-ThermalProbeCommand` 指定的外部命令（stdout 输出一个 JSON 对象，字段名由 `-ThermalJsonField` 指定，默认 `hotspot_c,cpu_c`——**可以写多个，取最热的那个**，缺的字段跳过而不是当 0 ℃；这样同一份 `/data.json` 里的 CPU 与热点不会只守住一个），以及 LibreHardwareMonitor 的 `http://127.0.0.1:8085/data.json`（优先取 GPU Hot Spot，其次 GPU Core / CPU Tctl）。
 - x265 是纯 CPU 负载，真正该盯的是 `cpu_c`；`hotspot_c` 是 AMF/GPU 编码时才吃紧的那一路。默认两个都读、取最大值，避免"GPU 空着 → 视为凉快 → 停止保护"这种最坏的失效方式。
 - 两路都读不到时默认**只告警一次并继续**（多数机器没装传感器）；`-ThermalRequireSensor` 改成直接停机。夜批用前者会把"传感器没开"变成"整夜没压"，所以硬保护场景一定要开这个开关。
 - 事件：`thermal-pause` / `thermal-resume` / `thermal-sensor-missing` / `thermal-sensor-missing-halt` / `batch-thermal-halted`，`Search-Logs.ps1` 可直接按事件名检索。
+- **`Run-NightBatch.ps1` 的退出码**（V3.29.40）：`0` 全部跑完；`1` 有批次失败或有输入目录缺失；`75` 温控提前结束、后面的任务没开始——冷却后重跑同一条命令即可续跑，自动化可以据此区分"该等"和"该查"。
+- **QP 只在你显式传了的时候才下发**（V3.29.40）：不传 `-AmfQpI/-AmfQpP` 时，各任务按自身 profile 走引擎的映射（电影 22/24、实拍与 MMD 24/26）；以前脚本会把默认 24/26 一路传下去，把电影档映射整个盖掉。
 
 ### 基准矩阵
 

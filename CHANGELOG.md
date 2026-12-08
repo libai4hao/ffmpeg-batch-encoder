@@ -1,5 +1,17 @@
 # Changelog
 
+## V3.29.40 — 夜间批次不再盖掉 profile 的 QP，温控提前结束改用退出码 75（2026-12-08）
+
+### 修正
+- **QP 只显式传才下发**（`Run-NightBatch.ps1`）：以前无条件把脚本默认 `AmfQpI/AmfQpP` 塞进 `$params`，而引擎的 profile→QP 映射只在"没收到 QP"时生效——夜间批次的电影任务一直在跑 24/26，与文档写的 22/24 不符，banner 还印着 24/26 看上去很正常。现在不传就按各任务 profile 的映射走，banner 印"QP=按 profile 映射"。
+- **温控提前结束用 75**：以前与真失败共用 `exit 1`，计划任务分不清"冷却后续跑"和"有文件要人看"。`75`（EX_TEMPFAIL）已同步 README、CLI 退出码表、CODE-MAP。
+
+### 测试
+- `Test-Media-Contract.ps1` 65 → 66 项：新增"夜间批次不盖 profile QP，温控用独立退出码"——哈希表里不许有整行 `AmfQpI = $AmfQpI`、必须有 `ContainsKey("AmfQpI")` 守卫、必须有 `exit 75`。用 `git show HEAD:` 的旧文件回测过，旧代码判红。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 188/188、`selftest --engines` 210/210；`Test-Docs-Consistency` 43/43；`Test-Media-Contract` 65 PASS / 1 WARN / 0 FAIL（共 66 项）；空目录手测一次夜批：banner 正确、退出码 0。
+
+
 ## V3.29.39 — 日志检索改流式读取；EngineRunner 的日志引号函数改名并说明用途（2026-12-08）
 
 ### 修正
