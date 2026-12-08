@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.37
+Package version: 3.29.38
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.37): 复审里"Search-Logs 导出只中和 8 列"那条，是 V3.29.25 自己留的尾巴。当时只给 `RecordType/Event/Level/Status/Profile/Source/Message/Details` 这 8 个字段加前导单引号防 CSV 公式注入，可记录里的字符串列远不止 8 个——`ResolutionClass`、`LogFile`、`MediaType`，以及文本日志行里那些直接从行里抠出来的键，全都在中和范围之外；更要紧的是"以后新增一列"根本不会有人想起回来改这个名单。现在改成遍历该行的 `PSObject.Properties`，凡是字符串、非空、首字符命中 `= + - @ \t \r` 的一律加单引号（`\t` 与 `\r` 是这次补的：Excel 同样把它们当公式起手），列名完全不参与判断，新增列自动被覆盖。`Test-Search-Logs.ps1` 6 → 8 项：另起一个检索根写一条"`message` 以 `=` 开头、`resolutionClass` 以 `+` 开头、`profile` 为 `-1`"的事件，导出后断言 CSV 里是 `'=cmd| calc` 与 `'+42`——第二个断言正是旧实现的漏点，用旧代码跑必红。
+Consistency (V3.29.38): 复审里「Modes 逐条拒收之后，一条都收不下的回退口径没写细」那条。代码行为本身是对的——`Materialize` 全部拒收时 `modes.Count == 0`，`Load` 据此把 `LoadError` 写成「没有可用的模式条目（谁、为什么）」并返回 `BuiltIn`——但这条只在 `Load` 的代码里隐含，文档只说「都找不到、或一条都收不下时回退内置默认」，没说清代价：用户自定义的 QP、收益门槛、自定义模式会被内置 7 项整体顶掉，而界面上模式列表照常显示 7 项，看不出少了什么。这一版补三件事：① `Load` 的文档注释把四种结局（文件缺失 / 读不动或 JSON 坏 / 一条都收不下 / 只坏部分）逐条列明，`LoadError` 的两处赋值都补上「已回退内置默认」字样；② `QueueService` 构造时若 `LoadError` 非空，写一条 `modes-file-rejected` 事件（带 error / source / fallback=builtin），让整份回退在事件流里有个落点——以前它只在静态字段里留字，没有任何出口；③ `queue/README` 的模式段补一张四行对照表（哪种情况用哪张表、看哪个字段、有没有事件）。`SelfTest` 加一条断言：两条坏条目（一条漏 `videoMinGainPercent`、一条 `kind` 为 `"999"`）同时进来时 `ParseForTest` 返回 0 条、且原因里两个 id 与两类原因都在——这正是 `Load` 判「整份失败」的判据；核心自检 187 → 188。

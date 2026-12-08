@@ -65,6 +65,22 @@ public sealed class QueueService : IDisposable
             }
             catch { /* 事件写失败不影响启动 */ }
         }
+
+        // V3.29.38：整份回退（文件坏 / 一条都收不下）以前只在 Modes.LoadError 里留字，事件流与界面都看不见——
+        // 用户自定义的 QP、收益门槛全被内置默认顶掉，模式列表照常显示 7 项，没人会发现少了什么。
+        if (!string.IsNullOrWhiteSpace(Modes.LoadError))
+        {
+            try
+            {
+                _store.AppendEvent("modes-file-rejected", new
+                {
+                    error = Modes.LoadError,
+                    source = Modes.SourceLabel,
+                    fallback = "builtin"
+                });
+            }
+            catch { /* 事件写失败不影响启动 */ }
+        }
     }
 
     /// <summary>

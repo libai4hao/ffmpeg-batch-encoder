@@ -193,6 +193,15 @@ public static class Modes
     /// <summary>当前生效的模式表。加载失败时等于 <see cref="BuiltIn"/>。</summary>
     public static IReadOnlyList<ModePreset> All => Loaded;
 
+    /// <summary>
+    /// 加载口径（V3.29.38 把"一条都收不下"这条写清，以前只在代码里隐含）：
+    /// 1) 文件不存在 → <see cref="BuiltIn"/>，<see cref="LoadError"/> 为空（这是正常的直调装法）；
+    /// 2) 文件在但读不动 / JSON 坏 → <see cref="BuiltIn"/>，LoadError 记路径与异常；
+    /// 3) JSON 能读但一条都收不下（逐条校验全拒）→ <see cref="BuiltIn"/>，LoadError 记路径与每条的拒绝原因；
+    /// 4) 只坏了部分 → 用文件里其余条目，<see cref="LoadWarning"/> 记「谁、为什么」，不回退。
+    /// 两条回退（2/3）都会在 QueueService 构造时写一条 modes-file-rejected 事件：界面上模式列表变回
+    /// 内置 7 项、用户自定义的 QP 与收益门槛全被顶掉，光看界面分辨不出来。
+    /// </summary>
     private static IReadOnlyList<ModePreset> Load()
     {
         foreach (var path in CandidatePaths())
@@ -204,7 +213,7 @@ public static class Modes
                 var modes = Materialize(doc, out var skipped);
                 if (modes.Count == 0)
                 {
-                    LoadError = $"{path}：没有可用的模式条目（{skipped}）";
+                    LoadError = $"{path}：没有可用的模式条目，已回退内置默认（{skipped}）";
                     return BuiltIn;
                 }
                 SourceLabel = path;
@@ -214,7 +223,7 @@ public static class Modes
             }
             catch (Exception ex)
             {
-                LoadError = $"{path}：{ex.GetType().Name} {ex.Message}";
+                LoadError = $"{path}：{ex.GetType().Name} {ex.Message}（已回退内置默认）";
                 return BuiltIn;
             }
         }

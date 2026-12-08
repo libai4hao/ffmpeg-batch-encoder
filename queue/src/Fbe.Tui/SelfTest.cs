@@ -183,10 +183,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 187;
+    public const int CoreCheckCount = 188;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 209;
+    public const int EngineCheckCount = 210;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -447,6 +447,16 @@ public static class SelfTest
             partial.Count == 1 && partial[0].Id == "video"
             && partialProblem.Contains("broken") && partialProblem.Contains("videoMinGainPercent"),
             $"count={partial.Count} ids={string.Join(",", partial.Select(m => m.Id))} {partialProblem}");
+
+        // V3.29.38：一条都收不下 = 整份失败。判据是"解析结果为空 + 原因里逐条点名"，
+        // Modes.Load 据此写 LoadError 并回退 BuiltIn；只报一句"modes 为空"会让人以为文件是空的。
+        var allBad = Modes.ParseForTest(
+            """{ "schema": 1, "modes": [ { "id": "broken-a", "kind": "video", "videoProfile": "live" }, { "id": "broken-b", "kind": "999", "videoMinGainPercent": 5 } ] }""",
+            out var allBadProblem);
+        Add("模式", "一条都收不下时逐条点名（整份回退内置默认的判据）",
+            allBad.Count == 0 && allBadProblem.Contains("broken-a") && allBadProblem.Contains("broken-b")
+            && allBadProblem.Contains("videoMinGainPercent") && allBadProblem.Contains("kind"),
+            $"count={allBad.Count} {allBadProblem}");
 
         var stateMode = Path.Combine(state, "mode");
         var storeMode = new QueueStore(stateMode);

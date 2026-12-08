@@ -1,5 +1,18 @@
 # Changelog
 
+## V3.29.38 — 模式表「一条都收不下」的回退口径写进文档、补事件落点（2026-12-08）
+
+### 修正
+- **`Modes.Load` 的四种结局写进文档注释**：文件缺失（`LoadError` 空，正常装法）、读不动/JSON 坏、一条都收不下、只坏部分（`LoadWarning` + `modes-entries-skipped`）；`LoadError` 两处赋值补「已回退内置默认」。
+- **新增 `modes-file-rejected` 事件**（`QueueService` 构造时 `LoadError` 非空即写）：整份回退以前只在静态字段里留字，事件流与界面都看不见——用户自定义的 QP 与收益门槛被内置 7 项顶掉，界面却照常显示 7 项。
+- `queue/README` 模式段补四行对照表：哪种情况用哪张表、看哪个诊断字段、有没有事件。
+
+### 测试
+- `SelfTest` 加一条：两条坏条目（漏 `videoMinGainPercent` / `kind` 为 `"999"`）同时进来时返回 0 条且原因逐条点名——这是 `Load` 判「整份失败」的判据。核心自检 187 → 188。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 188/188、`selftest --engines` 210/210；`Test-Docs-Consistency` 43/43；`Test-Media-Contract` 基线不变。
+
+
 ## V3.29.37 — 日志导出 CSV 的公式注入中和改为覆盖整行所有字符串属性（2026-12-08）
 
 ### 修正
