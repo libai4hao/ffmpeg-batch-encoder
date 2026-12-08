@@ -56,10 +56,12 @@ jobs:
   engines:
     # 引擎侧回归（V3.29.26）：把三个引擎的真实端到端搬进 PR 阶段，而不只是在 main 的全量流水线上跑。
     # 托管 Runner 没有 AMF，硬件相关项自己会 SKIP，所以不加 --strict-skip；门禁只看 FAIL 数。
-    # 第一轮先以观察模式跑（continue-on-error），确认在托管 Runner 上稳定绿之后删掉这一行转成真门禁。
+    # V3.29.47 起转硬门禁（用户拍板）：原来那行 continue-on-error 已删。理由很直接——这个作业只在
+    # pull_request 触发，而本仓库没有 PR 流程，"先观察一轮再转硬"在现实节奏里永远不会发生；
+    # 观察期跑不出数据，等于这条门禁从来没生效过。若某次因为 choco 装 FFmpeg/vips 抽风而红，
+    # 先看日志确认是环境问题再重跑，不要恢复 continue-on-error。
     runs-on: windows-latest
     timeout-minutes: 60
-    continue-on-error: true
     steps:
       - name: Checkout
         uses: actions/checkout@v4

@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.46
+Package version: 3.29.47
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.46): 这是一次回归修复，源头是 V3.29.41 那两条 AMF 提示开关。当时把 `$script:CrfExplicit` / `$script:AmfCrfIgnoredLogged` 的赋值放在脚本体里（参数绑定之后），看起来没问题——正常跑脚本时它们确实先于函数调用执行。可 `Test-Hdr-And-Hardware` 这类测试是拿 AST 把函数单独抽出来定义的，脚本体一行都不跑，于是 StrictMode 下第一次读到"未设置"的 script 变量就抛异常，整批 HDR 断言当场红。这也解释了为什么单跑 `Test-Media-Contract` 与真机手测都通过：它们都不走"只抽函数"的路径。修法是不再直接引用那两个 script 变量，改用 `Get-Variable -Scope Script -ErrorAction SilentlyContinue` 读、`Set-Variable` 写，开关在两种运行形态下语义一致（脚本体没跑就按"未显式传 CRF、未记过"处理）。`Test-Media-Contract` 的静态判据同步改成"读开关 + 用开关 + 置位"，仍然钉住"提示必须落在 cqp 分支之后"。这次的教训写在这里：改函数体时，凡是要读脚本体里赋的值，先问一句"这个函数会不会被单独抽出来跑"。验证：build 0 警告 0 错误、`selftest` 190/190、`--engines` 212/212、`Test-Docs-Consistency` 43/43、`Test-Hdr-And-Hardware` 31 项通过、`Test-Media-Contract` 67 项、真机 `-CRF 22` 仍只出 1 条 `amf-crf-ignored`。
+Consistency (V3.29.47): 这一版只改一行 CI 配置，但它悬了三批。`pr.yml` 的 engines 作业自 V3.29.26 起就带着 `continue-on-error: true`，注释写着"先观察一轮再转硬门禁"。问题在于这个作业只在 `pull_request` 触发，而本仓库没有 PR 流程——观察期一次都不会发生，于是"临时放宽"事实上变成了永久豁免，恰恰是复审 H-155 点的那种"PR 绿 ≠ 引擎通过"。用户拍板转硬，这版就删掉那一行，并把理由写进 workflow 注释（连同"choco 抽风导致红先看日志再重跑，不要恢复 continue-on-error"这条操作约定）——CI 配置最怕的就是半年后有人看不懂为什么删/为什么加。托管 Runner 没有 AMF，硬件相关项自己 SKIP，门禁只认 FAIL 数，这一点保持原样。用 PyYAML 复核过 workflow 结构：`jobs` 仍是 verify/engines 两个，engines 已无 `continue-on-error` 键。复审 H-155 至此关账，"高风险零覆盖"只剩真实 FAT/SMB 跨卷回退一条，已记为待办，等有 U 盘或网络共享时做。验证：`Test-Docs-Consistency` 43/43，`selftest` 190/190、`--engines` 212/212，YAML 解析通过。

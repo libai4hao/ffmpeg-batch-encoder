@@ -1,5 +1,17 @@
 # Changelog
 
+## V3.29.47 — pr.yml engines 作业转为硬门禁（2026-12-08）
+
+### CI
+- **删掉 `continue-on-error: true`**（用户拍板）：该作业只在 `pull_request` 触发，而本仓库没有 PR 流程，"先观察一轮"永远不会发生，观察期跑不出数据——等于这条门禁从未生效。理由与"若因 choco 装 FFmpeg/vips 抽风变红，先看日志再重跑，不要恢复 continue-on-error"都写进了 workflow 注释。托管 Runner 无 AMF，硬件项自行 SKIP，门禁只认 FAIL 数，行为保持。
+- 用 PyYAML 复核结构：`jobs` 仍为 verify/engines，engines 已无 `continue-on-error` 键。
+
+### 文档
+- `docs/REVIEW-HISTORY.md`：H-155 由"部分"改为"已落地"并从"仍开放"移除；第八节结论同步为零覆盖只剩真实 FAT/SMB 跨卷回退（已记为待办）。
+
+**验证**：`Test-Docs-Consistency` 43/43；`selftest` 190/190、`selftest --engines` 212/212；`pr.yml` YAML 解析通过。
+
+
 ## V3.29.46 — 修 V3.29.41 的 StrictMode 回归：AMF 开关不再依赖脚本体赋值（2026-12-08）
 
 ### 修正
