@@ -1,5 +1,19 @@
 # Changelog
 
+## V3.29.36 — 预检降级不再吞 OOM、降级留栈；顺手修掉一直在红的 CS8601（2026-12-08）
+
+### 修正
+- **`PreflightService` 降级条件收紧**：`catch (Exception)` → `catch (Exception ex) when (IsRecoverablePlanFailure(ex))`。只有可恢复故障（目录建不出来、pwsh 起不来）才降级成 `PlanUnavailable`；`OutOfMemoryException` / `AccessViolationException` 原样上抛——进程已经不可信时，把它伪装成“预检不可用”再整批按错误参数跑下去是最坏的结果。
+- **降级路径补栈**：新增 `TracePlanFailure(jobId, ex)`，把 UTC 时间戳 + `ex.ToString()`（含栈）追加到 `<日志根>/preflight-errors.log`，best-effort。写 jobDir 不行——紧接着的 `DiscardJobDir` 会把那个目录删掉。
+- **`Modes.cs` 的 `CS8601`**：`Id` / `Label` 用 `dto.Id!`（上面已按“缺 id”拦过），不用 `?? ""`，免得把校验被绕过变成一条静默的空 id 模式。这条一直是真红灯，此前每批第一次 build 报的“2 个错误”被误判成文件占用抖动——增量构建没重编 `Fbe.Queue.Core`，重跑才会显示 0/0；本版用 `--no-incremental` 复验确认。
+- **`Repair-ResumeManifest.ps1` 收尾孤儿临时文件**：新增 `Remove-StaleManifestTemps`，按清单目录扫一次，只删 1 小时前、文件名严格匹配 `.(ffmpeg|image|audio)-batch.json.<8 位十六进制>.partial` 的残留；1 小时内的活文件不动（并发修复安全）。
+
+### 测试
+- `Test-RepairManifest-Roundtrip.ps1` 7 → 9 项：3 小时前的孤儿 `.partial` 被清走、刚写入的 `.partial` 原样保留。
+
+**验证**：`dotnet build -warnaserror --no-incremental` 0 警告 0 错误；`selftest` 187/187、`selftest --engines` 209/209；`Test-Docs-Consistency` 43/43；`Test-RepairManifest-Roundtrip` 9/9；`Test-Media-Contract` 基线不变。
+
+
 ## V3.29.35 — 日志检索改在入库时过滤，命中结果有界（不再先全量入内存）（2026-12-08）
 
 ### 修正

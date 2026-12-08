@@ -135,6 +135,25 @@ function Read-ManifestJson([string]$ManifestPath) {
     return ($raw | ConvertFrom-Json)
 }
 
+$script:SweptTempDirs = @{}
+
+function Remove-StaleManifestTemps([string]$ManifestPath) {
+    # V3.29.36：随机临时名（V3.29.25 为并发安全引入）在进程被杀 / 掉电时会留成孤儿
+    # "<清单>.<8 位十六进制>.partial"，每崩一次多一个，没人收。这里按目录扫一遍，只删 1 小时前的：
+    # 正在写的临时文件是秒级，1 小时足够宽松，绝不会误删另一个并发修复的活文件。
+    $dir = [IO.Path]::GetDirectoryName($ManifestPath)
+    if ([string]::IsNullOrEmpty($dir)) { $dir = "." }
+    if ($script:SweptTempDirs.ContainsKey($dir)) { return }
+    $script:SweptTempDirs[$dir] = $true
+    $cutoff = [datetime]::UtcNow.AddHours(-1)
+    try {
+        Get-ChildItem -LiteralPath $dir -File -Filter "*.partial" -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTimeUtc -lt $cutoff -and $_.Name -match '\.(ffmpeg-batch|image-batch|audio-batch)\.json\.[0-9a-f]{8}\.partial$' } |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    }
+    catch { /* 清不动不影响修复本身 */ }
+}
+
 function Write-ManifestFile([string]$ManifestPath, [object]$Record, [int]$Depth) {
     # 与主脚本写清单的口径保持一致：无 BOM、CRLF、缩进由 ConvertTo-Json 决定。
     $json = ($Record | ConvertTo-Json -Depth $Depth)
@@ -423,6 +442,9 @@ if ($targets.Count -eq 0) {
 
 $results = New-Object System.Collections.Generic.List[object]
 foreach ($manifestPath in $targets) {
+    # V3.29.36：先收走这个目录里上几次崩溃留下的孤儿临时文件（同一目录本进程只扫一次）。
+    # 放在扫描循环里而不是写入路径上：这次没有清单需要补写时，孤儿也得被清掉。
+    Remove-StaleManifestTemps -ManifestPath $manifestPath
     try {
         if ($manifestPath.EndsWith($videoSuffix, [StringComparison]::OrdinalIgnoreCase)) {
             $results.Add((Repair-VideoManifest $manifestPath))

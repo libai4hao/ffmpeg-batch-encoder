@@ -279,8 +279,10 @@ public static class Modes
             if (reason.Length > 0) { skipped.Add($"{name}（{reason}）"); continue; }
             result.Add(new ModePreset
             {
-                Id = dto.Id,
-                Label = string.IsNullOrWhiteSpace(dto.Label) ? dto.Id : dto.Label,
+                // id 在上面按 "缺 id" 拦过了，编译器的可空分析看不到这层校验。
+                // 用 ! 而不是 ?? ""：后者会让"校验被绕过"变成一条静默的空 id 模式。
+                Id = dto.Id!,
+                Label = string.IsNullOrWhiteSpace(dto.Label) ? dto.Id! : dto.Label,
                 Kind = kind,
                 Aliases = dto.Aliases ?? Array.Empty<string>(),
                 VideoProfile = dto.VideoProfile ?? "",

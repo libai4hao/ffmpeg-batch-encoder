@@ -264,6 +264,35 @@ public sealed class PreflightService
         }
     }
 
+    /// <summary>
+    /// 只有"这台机器上真会遇到、且换个时机重试也一样的"运行时故障才降级成预检不可用：
+    /// 目录建不出来（权限/盘满）、进程起不来（pwsh 被删、句柄耗尽）。
+    /// <see cref="OutOfMemoryException"/> 与 <see cref="AccessViolationException"/> 不属于此类——
+    /// 它们说明进程本身已经不可信，静默降级只会把"内存耗尽"伪装成 UI 上一行小字，然后整批
+    /// 按错误参数继续跑。这两类原样抛给上层，让调用方看见真正的故障。
+    /// </summary>
+    private static bool IsRecoverablePlanFailure(Exception ex) =>
+        ex is not OutOfMemoryException && ex is not AccessViolationException;
+
+    /// <summary>
+    /// 降级路径也要留证据：UI 上只有"预检不可用（XxxException）：消息"一行，日志里没有栈的话，
+    /// 事后分不清是 pwsh 路径配错、磁盘满还是别的。写到 &lt;日志根&gt;\preflight-errors.log，
+    /// 一条预检一行；写不进去就算了（这条路径本身就是"写东西失败"），不能盖过原始故障。
+    /// </summary>
+    private void TracePlanFailure(string jobId, Exception ex)
+    {
+        try
+        {
+            Directory.CreateDirectory(_logDir);
+            var line = $"[{DateTimeOffset.UtcNow:o}] {jobId} {ex}{Environment.NewLine}{Environment.NewLine}";
+            File.AppendAllText(Path.Combine(_logDir, "preflight-errors.log"), line, new UTF8Encoding(false));
+        }
+        catch
+        {
+            // best-effort：日志写不了不影响降级本身
+        }
+    }
+
     private sealed class PlanChunk
     {
         public List<PreflightFile> Files { get; init; } = new();
@@ -326,11 +355,14 @@ public sealed class PreflightService
             DiscardJobDir(jobDir);
             throw;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (IsRecoverablePlanFailure(ex))
         {
             // V3.29.25：预检的契约是"失败只降级、不阻断"。建目录失败（权限/盘满）或进程起不来
             // （pwsh 被删、句柄不足）以前会直接把异常抛给 UI，整条预检链路跟着断。这里统一降级成
             // Unavailable，让调用方照常展示"预检不可用"。
+            // V3.29.36：降级不等于失明——先把栈落到日志，再收摊（DiscardJobDir 会把 jobDir 删掉，
+            // 所以证据写在 _logDir 下的固定文件里）。
+            TracePlanFailure(jobId, ex);
             DiscardJobDir(jobDir);
             return new PlanChunk { Unavailable = $"视频预检不可用（{ex.GetType().Name}）：{ex.Message}" };
         }

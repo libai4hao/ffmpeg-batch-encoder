@@ -130,7 +130,32 @@ try {
     $manifest3b = Join-Path $manDir3b "clip.hevc.mp4-0000000000000000.ffmpeg-batch.json"
     [IO.File]::WriteAllText($manifest3b, ($m3b | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
     $r3b = Invoke-Repair $manDir3b
-    Check "用例3b 哈希不符判 SKIP_OUTPUT_NOT_FOUND" ($r3b.Text -match '\[SKIP_OUTPUT_NOT_FOUND\]') ("exit=" + $r3b.ExitCode)
+    Check "用例3b 哈希不符判 SKIP_OUTPUT_NOT_FOUND" ($r3b.Text -match '\[SKIP_OUTPUT_NOT_FOUND\]') ("exit=" + $r3b.ExitCode)    # ---------- 用例 4：崩溃残留的孤儿临时文件在下一次修复时被收走，活文件不动 ----------
+    $d4 = Join-Path $WorkDirectory "case-temp-sweep"
+    New-Item -ItemType Directory -Force -Path $d4 | Out-Null
+    $src4 = Join-Path $d4 "source.bin"
+    [IO.File]::WriteAllBytes($src4, (New-Object byte[] 1024))
+    $out4 = Join-Path $d4 "out.bin"
+    [IO.File]::WriteAllBytes($out4, (New-Object byte[] 2048))
+    $manifest4 = Join-Path $d4 "out.bin.image-batch.json"
+    $m4 = [ordered]@{
+        kitVersion              = "3.8"
+        source                  = $src4
+        sourceBytes             = 1024
+        sourceLastWriteUtcTicks = (Get-Item -LiteralPath $src4).LastWriteTimeUtc.Ticks
+        sourceSha256            = ""
+        outputBytes             = 2048
+    }
+    [IO.File]::WriteAllText($manifest4, ($m4 | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
+    $staleTemp = "$manifest4.deadbeef.partial"
+    [IO.File]::WriteAllText($staleTemp, "{}", (New-Object Text.UTF8Encoding($false)))
+    (Get-Item -LiteralPath $staleTemp).LastWriteTimeUtc = [datetime]::UtcNow.AddHours(-3)
+    $freshTemp = "$manifest4.cafebabe.partial"
+    [IO.File]::WriteAllText($freshTemp, "{}", (New-Object Text.UTF8Encoding($false)))
+    $r4 = Invoke-Repair $d4
+    Check "用例4 孤儿 .partial 被清理" (-not (Test-Path -LiteralPath $staleTemp)) ("exit=" + $r4.ExitCode)
+    Check "用例4 一小时内的 .partial 不动" (Test-Path -LiteralPath $freshTemp) ("exit=" + $r4.ExitCode)
+
 } finally {
     if ($failures.Count -gt 0) {
         Write-Host ""
