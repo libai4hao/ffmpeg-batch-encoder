@@ -107,7 +107,49 @@ function Test-MediaTypeMatch([string]$Value) {
     return ($Value -eq $MediaType)
 }
 
+function Test-RecordMatch([object]$r) {
+    $searchBlob = [string]::Join(" ", @($r.Message,$r.Details,$r.Source,$r.LogFile))
+    if (-not (Test-MediaTypeMatch $r.MediaType)) { return $false }
+    if ($Keyword -and -not (Test-LiteralContains $searchBlob $Keyword)) { return $false }
+    $sourceBlob = [string]::Join(" ", @($r.Source,$r.Message))
+    if ($Source -and -not (Test-LiteralContains $sourceBlob $Source)) { return $false }
+    if ($Level -and $r.Level -ne $Level.ToUpperInvariant()) { return $false }
+    if ($Status -and $r.Status -ne $Status.ToUpperInvariant()) { return $false }
+    if ($Profile -and $r.Profile -ne $Profile.ToLowerInvariant()) { return $false }
+    if ($ResolutionClass -and $r.ResolutionClass -ne $ResolutionClass.ToUpperInvariant()) { return $false }
+    if ($RecordType -and $r.RecordType -ne $RecordType) { return $false }
+    if ($FailuresOnly -and $r.Level -ne "ERROR" -and $script:NeedsActionStatuses -notcontains $r.Status) { return $false }
+    # 记录的时间戳统一是 UTC；把边界也换成 UTC 再比，避免 UTC+8 下整体偏 8 小时。
+    if ($hasSince -and $r.Timestamp -lt $Since.ToUniversalTime()) { return $false }
+    if ($hasUntil -and $r.Timestamp -gt $Until.ToUniversalTime()) { return $false }
+    return $true
+    return $true
+}
+
+# V3.29.35（复审）：旧实现把每条解析出来的记录都堆进 $records，最后才 -Last 截断。
+# 默认 -Last 100，但大日志目录下“先全量入内存”跟日志总量成正比：几十万条事件就是几十万个对象常驻。
+# 现在过滤在入库时做，命中结果只保留“时间戳最新的 -Last 条”（缓冲到 4×Last 再排一次序截断），
+# 内存与日志总量脱钩；-Last 0（不限）才按需全留。
+$hasSince = $PSBoundParameters.ContainsKey("Since")
+$hasUntil = $PSBoundParameters.ContainsKey("Until")
+$script:ScannedRecords = 0
+$script:MatchedRecords = 0
 $records = New-Object System.Collections.Generic.List[object]
+$script:TopRecords = New-Object System.Collections.Generic.List[object]
+
+function Add-Record([object]$Record) {
+    $script:ScannedRecords++
+    if (-not (Test-RecordMatch $Record)) { return }
+    $script:MatchedRecords++
+    if ($Last -le 0) { $records.Add($Record); return }
+    $script:TopRecords.Add($Record)
+    if ($script:TopRecords.Count -ge ($Last * 4)) {
+        $keep = @($script:TopRecords | Sort-Object Timestamp -Descending | Select-Object -First $Last)
+        $script:TopRecords.Clear()
+        foreach ($item in $keep) { $script:TopRecords.Add($item) }
+    }
+}
+
 
 function Convert-SearchTimestamp($Text, [datetime]$Fallback) {
     # 事件与报告里的时间戳是 ISO 8601（UTC），文本日志是本地墙上时间。PowerShell 7.5 起
@@ -168,7 +210,7 @@ foreach ($eventFile in $eventFiles) {
                 }
             }
             $detailText = if ($detailMap.Count -gt 0) { $detailMap | ConvertTo-Json -Compress -Depth 6 } else { "" }
-            $records.Add([pscustomobject]@{
+            Add-Record ([pscustomobject]@{
                 Timestamp = Convert-SearchTimestamp (Get-Field $e "timestamp") $logLastWriteTime
                 RecordType = "Event"
                 Event = [string](Get-Field $e "event")
@@ -184,7 +226,7 @@ foreach ($eventFile in $eventFiles) {
             })
         } catch {
             # A partially written JSONL tail after a power loss should not break all searches.
-            $records.Add([pscustomobject]@{ Timestamp=$logLastWriteTime; RecordType="MalformedEvent"; Event="malformed-json"; Level="WARN"; Status=""; Profile=""; ResolutionClass=""; Source=""; Message="无法解析 JSONL 事件行"; Details=$line; LogFile=$logPath; MediaType=$eventMedia })
+            Add-Record ([pscustomobject]@{ Timestamp=$logLastWriteTime; RecordType="MalformedEvent"; Event="malformed-json"; Level="WARN"; Status=""; Profile=""; ResolutionClass=""; Source=""; Message="无法解析 JSONL 事件行"; Details=$line; LogFile=$logPath; MediaType=$eventMedia })
         }
     }
 }
@@ -211,7 +253,7 @@ foreach ($eventFile in $eventFiles) {
             $rowReason = [string](Get-Field $r "Error")
             if (-not $rowReason) { $rowReason = [string](Get-Field $r "Reason") }
             $msg = if ($rowReason) { $rowReason } elseif ($isImageReport) { "压缩记录：$rowStatus" } else { "压制记录：$rowStatus" }
-            $records.Add([pscustomobject]@{
+            Add-Record ([pscustomobject]@{
                 Timestamp = Convert-SearchTimestamp (Get-Field $r "CompletedAt") $reportLastWriteTime
                 RecordType = "Report"
                 Event = "report-row"
@@ -252,7 +294,7 @@ foreach ($legacyLog in $legacyLogs) {
     if ($pairedEvents -and (Test-Path -LiteralPath $pairedEvents)) { continue }
     foreach ($line in Get-Content -LiteralPath $logPath -ErrorAction SilentlyContinue) {
         if ($line -match '^(?<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?) \[(?<level>INFO|WARN|ERROR|DEBUG)\] (?<message>.*)$') {
-            $records.Add([pscustomobject]@{
+            Add-Record ([pscustomobject]@{
                 Timestamp = Convert-SearchTimestamp $Matches.time $logLastWriteTime
                 RecordType = "TextLog"
                 Event = "text-log-line"
@@ -284,7 +326,7 @@ if ($IncludeFFmpegLogs) {
         $isFfmpeg = $_.Extension -eq ".log" -and $_.Name -like "*.ffmpeg.log"
         foreach ($line in Get-Content -LiteralPath $logPath -ErrorAction SilentlyContinue) {
             if ($line -match '(?i)error|warning|failed|invalid|unsupported') {
-                $records.Add([pscustomobject]@{
+                Add-Record ([pscustomobject]@{
                     Timestamp = $logLastWriteTime
                     RecordType = if ($isFfmpeg) { "FFmpegDiagnostic" } else { "VipsDiagnostic" }
                     Event = if ($isFfmpeg) { "ffmpeg-diagnostic" } else { "vips-diagnostic" }
@@ -303,32 +345,16 @@ if ($IncludeFFmpegLogs) {
     }
 }
 
-$hasSince = $PSBoundParameters.ContainsKey("Since")
-$hasUntil = $PSBoundParameters.ContainsKey("Until")
-$filtered = @($records | Where-Object {
-    $r = $_
-    $searchBlob = [string]::Join(" ", @($r.Message,$r.Details,$r.Source,$r.LogFile))
-    if (-not (Test-MediaTypeMatch $r.MediaType)) { return $false }
-    if ($Keyword -and -not (Test-LiteralContains $searchBlob $Keyword)) { return $false }
-    $sourceBlob = [string]::Join(" ", @($r.Source,$r.Message))
-    if ($Source -and -not (Test-LiteralContains $sourceBlob $Source)) { return $false }
-    if ($Level -and $r.Level -ne $Level.ToUpperInvariant()) { return $false }
-    if ($Status -and $r.Status -ne $Status.ToUpperInvariant()) { return $false }
-    if ($Profile -and $r.Profile -ne $Profile.ToLowerInvariant()) { return $false }
-    if ($ResolutionClass -and $r.ResolutionClass -ne $ResolutionClass.ToUpperInvariant()) { return $false }
-    if ($RecordType -and $r.RecordType -ne $RecordType) { return $false }
-    if ($FailuresOnly -and $r.Level -ne "ERROR" -and $script:NeedsActionStatuses -notcontains $r.Status) { return $false }
-    # 记录的时间戳统一是 UTC；把边界也换成 UTC 再比，避免 UTC+8 下整体偏 8 小时。
-    if ($hasSince -and $r.Timestamp -lt $Since.ToUniversalTime()) { return $false }
-    if ($hasUntil -and $r.Timestamp -gt $Until.ToUniversalTime()) { return $false }
-    return $true
-})
 
-$sorted = @($filtered | Sort-Object Timestamp -Descending)
-if ($Last -gt 0) { $sorted = @($sorted | Select-Object -First $Last) }
+if ($Last -gt 0) {
+    # -Last 模式下真正留下的只有有界缓冲；再排一次保证返回的是最新的 -Last 条。
+    $sorted = @($script:TopRecords | Sort-Object Timestamp -Descending | Select-Object -First $Last)
+} else {
+    $sorted = @($records | Sort-Object Timestamp -Descending)
+}
 
 Write-Host "检索目录：$resolvedRoot"
-Write-Host ("媒体类型：{0}    匹配记录：{1} / 总收集记录：{2}" -f $MediaType,$filtered.Count,$records.Count)
+Write-Host ("媒体类型：{0}    匹配记录：{1} / 总收集记录：{2}" -f $MediaType,$script:MatchedRecords,$script:ScannedRecords)
 if ($sorted.Count -eq 0) {
     Write-Host "没有符合条件的记录。"
 } else {

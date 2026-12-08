@@ -1,5 +1,17 @@
 # Changelog
 
+## V3.29.35 — 日志检索改在入库时过滤，命中结果有界（不再先全量入内存）（2026-12-08）
+
+### 修正
+- **`Search-Logs.ps1` 累加器重构**：五个记录产生点统一走 `Add-Record`，过滤条件搬进 `Test-RecordMatch`（判定逻辑与 UTC 换算原样保留），命中项进有界缓冲（涨到 `4×Last` 排一次序截掉尾巴）；`-Last 0` 才全留。内存占用不再跟日志总量成正比。
+- 输出不变：`匹配记录` = 命中计数、`总收集记录` = 扫描计数，两者都不因截断变化。
+
+### 测试
+- 新增 `Test-Search-Logs.ps1`（6 项）：`-Last 5` 取最新 5 条且降序、计数 500/500、缺省 100 条、`-Last 0` 全量、`-Keyword` 后截断只出 3 条、`-ExportCsv` 跟随 `-Last`（表头 + 7 行）。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 187/187、`selftest --engines` 209/209；`Test-Docs-Consistency` 43/43；`Test-Search-Logs` 6/6；`Test-Media-Contract` 基线不变。
+
+
 ## V3.29.34 — 音频归档引擎补 -ResumeFingerprint：续跑可选只比长度+mtime（2026-12-08）
 
 复审音频侧「续跑每次整文件重算 SHA-256」那条。
