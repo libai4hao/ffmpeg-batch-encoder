@@ -1,5 +1,17 @@
 # Changelog
 
+## V3.29.46 — 修 V3.29.41 的 StrictMode 回归：AMF 开关不再依赖脚本体赋值（2026-12-08）
+
+### 修正
+- **`Test-Hdr-And-Hardware` 被 V3.29.41 打红**：该测试用 AST 把 `New-FfmpegArgs` 单独抽出来定义，脚本体一行不跑，于是 `$script:CrfExplicit` 从未赋值，StrictMode 下直接引用即抛"变量未设置"。现在 cqp 分支改用 `Get-Variable -Name … -Scope Script -ErrorAction SilentlyContinue` 读、`Set-Variable` 写；脚本体没跑时按"未显式传 CRF、未记过"处理，语义与整体运行一致。单跑 `Test-Media-Contract` 与真机手测都发现不了，只有全量 Tests 清扫会撞上。
+- **`Test-Media-Contract` 第 67 项判据同步**：由"直接引用 `$script:xxx`"改为"读开关 + 用开关 + 置位"，仍要求提示出现在 `-rc cqp` 之后。
+
+### 经验
+- 改函数体时，凡是要读脚本体里赋的值，先确认这个函数会不会被测试单独抽出来跑（本仓库有 AST 抽取型测试）。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 190/190；`selftest --engines` 212/212；`Test-Docs-Consistency` 43/43；`Test-Hdr-And-Hardware` 31 项通过；`Test-Media-Contract` 67 项（66 PASS / 1 WARN）；真机 `-CRF 22` 仍只出 1 条 `amf-crf-ignored`。
+
+
 ## V3.29.45 — 管道服务端读超时与行长上限补自检（2026-12-08）
 
 ### 测试

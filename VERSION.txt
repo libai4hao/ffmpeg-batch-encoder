@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.45
+Package version: 3.29.46
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.45): 复审"零覆盖"只剩最后几条时，管道那条看着最像已经做完——V3.29.24 就给服务端加了 10 秒读超时和 32K 单行上限，代码在那儿摆着，谁看都觉得"这不测过吗"。实际上自检只测了客户端：对端忙时放弃、超时后交回本机抢锁。服务端自己那半边一次都没被测过，而它出问题时的表现极其隐蔽——一个连上不发的客户端把唯一一个管道实例占住，之后所有入队都变成"没有可用实例"，用户只看到"队列没反应"。所以这版把 `ReadBoundedLineAsync` 从 private 改成 internal（只为自检能直接调，不为别的），新增两条：喂一个只连不写的连接，200ms 内必须抛 `TimeoutException`；再喂 200 个字符不带换行，超过 32 字符上限必须抛 `InvalidDataException`。两条都已实测通过（217ms 断开、超限即拒），核心自检 188 → 190，含引擎 210 → 212，四处计数标记一并同步（`SelfTest.CoreCheckCount`/`EngineCheckCount`、`queue/README`、`CODE-MAP` 的 `queue-selftest` 标记与正文、`QUICKSTART`）。到这里复审的"高风险零覆盖"只剩一条真正要硬件：真实 FAT/SMB 跨卷回退；另一条悬着的仍是 H-155（`pr.yml` engines 口径），等你定。
+Consistency (V3.29.46): 这是一次回归修复，源头是 V3.29.41 那两条 AMF 提示开关。当时把 `$script:CrfExplicit` / `$script:AmfCrfIgnoredLogged` 的赋值放在脚本体里（参数绑定之后），看起来没问题——正常跑脚本时它们确实先于函数调用执行。可 `Test-Hdr-And-Hardware` 这类测试是拿 AST 把函数单独抽出来定义的，脚本体一行都不跑，于是 StrictMode 下第一次读到"未设置"的 script 变量就抛异常，整批 HDR 断言当场红。这也解释了为什么单跑 `Test-Media-Contract` 与真机手测都通过：它们都不走"只抽函数"的路径。修法是不再直接引用那两个 script 变量，改用 `Get-Variable -Scope Script -ErrorAction SilentlyContinue` 读、`Set-Variable` 写，开关在两种运行形态下语义一致（脚本体没跑就按"未显式传 CRF、未记过"处理）。`Test-Media-Contract` 的静态判据同步改成"读开关 + 用开关 + 置位"，仍然钉住"提示必须落在 cqp 分支之后"。这次的教训写在这里：改函数体时，凡是要读脚本体里赋的值，先问一句"这个函数会不会被单独抽出来跑"。验证：build 0 警告 0 错误、`selftest` 190/190、`--engines` 212/212、`Test-Docs-Consistency` 43/43、`Test-Hdr-And-Hardware` 31 项通过、`Test-Media-Contract` 67 项、真机 `-CRF 22` 仍只出 1 条 `amf-crf-ignored`。

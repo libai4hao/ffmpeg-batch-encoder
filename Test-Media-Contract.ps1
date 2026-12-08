@@ -420,10 +420,13 @@ if ($videoText) {
     $cqpAt = $videoText.IndexOf('-qp_i",[string]$AmfQpI')
     $warnAt = $videoText.IndexOf('amf-crf-ignored')
     $flagIdx = $videoText.IndexOf('$script:AmfCrfIgnoredLogged = $false')
-    $guardIdx = $videoText.IndexOf('$script:AmfCrfIgnoredLogged = $true')
+    # V3.29.46：开关读取改成 Get-Variable 自包含（脚本体不跑时直接读 script 变量会抛"未设置"），
+    # 判据相应改成"读开关 + 用开关 + 置位"，不再依赖 $script:xxx 直接引用。
+    $readIdx = $videoText.IndexOf("Get-Variable -Name CrfExplicit -Scope Script")
+    $setIdx = $videoText.IndexOf("Set-Variable -Name AmfCrfIgnoredLogged")
     $crfWarnOk = ($crfFlagAt -ge 0) -and ($cqpAt -ge 0) -and ($warnAt -gt $cqpAt) -and
-        ($flagIdx -ge 0) -and ($flagIdx -lt $cqpAt) -and ($guardIdx -gt $cqpAt) -and
-        ($videoText -match 'ContainsKey\(''CRF''\)') -and ($videoText -match '\$script:CrfExplicit -and -not \$script:AmfCrfIgnoredLogged')
+        ($flagIdx -ge 0) -and ($flagIdx -lt $cqpAt) -and ($readIdx -gt $cqpAt) -and ($setIdx -gt $cqpAt) -and
+        ($videoText -match 'ContainsKey\(''CRF''\)') -and ($videoText -match '\$crfExplicitNow -and -not \$crfAlreadyLogged')
     Add-Result "AMF" "cqp 下显式 -CRF 要说出来" "脚本作用域记显式性 + cqp 分支只记一次" "$(if ($crfWarnOk) { '有提示' } else { '静默无效' })" $(if ($crfWarnOk) { "PASS" } else { "FAIL" })
 } else {
     Add-Result "AMF" "cqp 下显式 -CRF 要说出来" "Compress-Video.ps1 存在" "缺失" "SKIP"

@@ -2487,8 +2487,17 @@ function New-FfmpegArgs {
                 $amfArgs += @("-rc","cqp","-qp_i",[string]$AmfQpI,"-qp_p",[string]$AmfQpP)
                 # V3.29.41：cqp 只认 QP（profile→QP 映射与 -AmfQpI/-AmfQpP），CRF/Preset 不进码流。
                 # 显式传了 -CRF 就明说一句，别让人对着"CRF 22 却没变化"猜。整批只记一次。
-                if ($script:CrfExplicit -and -not $script:AmfCrfIgnoredLogged) {
-                    $script:AmfCrfIgnoredLogged = $true
+                # V3.29.46：两个开关都用 Get-Variable 读，不直接写 $script:xxx —— 本文件会被
+                # Test-Hdr-And-Hardware 这类测试用 AST 抽取单独定义函数，脚本体一行都不会跑，
+                # 那时赋值从未发生，StrictMode 下直接读就是"变量未设置"异常（实测把该测试打红）。
+                $crfExplicitNow = $false
+                $crfAlreadyLogged = $false
+                $crfFlagVar = Get-Variable -Name CrfExplicit -Scope Script -ErrorAction SilentlyContinue
+                if ($null -ne $crfFlagVar) { $crfExplicitNow = [bool]$crfFlagVar.Value }
+                $crfLoggedVar = Get-Variable -Name AmfCrfIgnoredLogged -Scope Script -ErrorAction SilentlyContinue
+                if ($null -ne $crfLoggedVar) { $crfAlreadyLogged = [bool]$crfLoggedVar.Value }
+                if ($crfExplicitNow -and -not $crfAlreadyLogged) {
+                    Set-Variable -Name AmfCrfIgnoredLogged -Value $true -Scope Script
                     Write-Log ("AMF cqp 不读 -CRF（当前 CRF={0}）：画质由 profile 映射与 -AmfQpI/-AmfQpP 决定；要按 CRF 走请用 -AmfRateControl qvbr 或 -Encoder x265" -f $CRF) "WARN" "amf-crf-ignored" @{ crf = $CRF; profile = $Profile; amfQpI = $AmfQpI; amfQpP = $AmfQpP; amfRateControl = $AmfRateControl } -Key
                 }
             }
