@@ -1,5 +1,23 @@
 # Changelog
 
+## V3.29.30 — 上传音源压缩脚本整改：逐文件兜底、原子发布、真实上限、多音轨告警、默认超时（2026-12-08）
+
+复审 F 段 `Compress-AudioForUpload.ps1` 的四条落在同一段主循环里，一起改。
+
+### 修正
+- **逐文件 try/catch**（F-132）：`New-Item` / `Remove-Item` / `Get-Item` / 发布任一处抛异常都不再冒出循环——该文件记 `FAILED`（`处理异常：…`）、临时目录清掉、继续下一个，CSV 报表照常落盘。
+- **发布改走 `Publish-UploadFile`**（F-132）：不再直连 `[IO.File]::Replace/Move`。目标不存在直接移动；允许覆盖时先试 `File.Replace`，在 exFAT/FAT32/SMB 上失败则退到"旧文件改名备份 → 新文件就位 → 删备份"，失败回滚；开工前先把上次崩溃遗留的 `.upload-bak-*` 备份移回目标。发布中途失败会记 `发布第 i/n 片失败（前 k 片已落盘）`，不静默吞掉半批产物。
+- **跳过判定用真实上限**（F-135）：0.97 折扣只用于规划码率；源体积 ≤ `-MaxSizeMB` 即 `SKIPPED_WITHIN_LIMIT`，落在 0.97×~1.0× 之间的文件不再被无谓重压。
+- **多音轨告警**（F-136）：源有多条音轨时打印 `WARN 多音轨：…`，并在该行 `Reason` 里写明"只压首条（0:a:0），其余音轨不进产物"。
+- **`-TimeoutSeconds` 默认 120**（F-137）：仍保留显式 `0` = 不限时；坏盘/掉线 SMB 不再能把整批挂死。
+
+### 测试
+- `Test-Upload-Fit.ps1` 31 → 36 项：新增「`-TimeoutSeconds` 默认 120」「per-file 兜底 + `Publish-UploadFile` 在位（结构断言）」「源体积落在 0.97×~1.0× 之间不重压且零产物」「双音轨 `.mka` 告警且照常 `COMPLETED`」「`-Force` 覆盖走原子发布、无 `.upload-bak-` 与 `.upload-*.tmp` 残留」。
+- 其余回归未受影响：`Test-Audio-Routing`、`Test-Audio-Encode`、`Test-Image-*` 与队列自检均按上一版基线全绿。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 186 PASS / 1 SKIP、`selftest --engines` 208 PASS / 1 SKIP（SKIP 仍是本机 `File.Delete` 被虚拟化，与本次改动无关）；`Test-Docs-Consistency` 43/43；`Test-Upload-Fit` 36/36、`Test-Audio-Routing` 15/15；改动的 `.ps1` 在 pwsh 7.6 下解析 0 错误、BOM 与 CRLF 保留。
+
+
 ## V3.29.29 — 图片并发面收尾：探测下放到 worker（2026-12-08）
 
 复审第 ⑤ 条：`vipsheader -a` 以前全在父进程串行跑，`-MaxWorkers` 只加速编码，探测这段等待不受并发影响。

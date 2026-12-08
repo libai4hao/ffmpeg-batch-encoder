@@ -2,7 +2,7 @@
 
 面向"某处只收 ≤ N MB 的文件"的场景（网盘、IM 附件、文档上传、第三方接口）。给一个上限，剩下的交给算术：能塞进一个文件就只降码率不切片，塞不进才按时间等分。
 
-对应脚本：`Compress-AudioForUpload.ps1`（`#Requires -Version 5.1`，5.1 与 7 均实跑通过）。回归：`Test-Upload-Fit.ps1`（31 项断言）。
+对应脚本：`Compress-AudioForUpload.ps1`（`#Requires -Version 5.1`，5.1 与 7 均实跑通过）。回归：`Test-Upload-Fit.ps1`（36 项断言）。
 
 ## 1. 它和另外两个工具的分工
 
@@ -101,7 +101,7 @@
 | `-ExitWithCode` | 关 | 有 FAILED 时退出码 1 |
 | `-LogDir` | `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\upload`（V3.25.15 起；显式给出则原样使用） | 报表目录 |
 | `-FFmpegPath` / `-FFprobePath` | PATH | 显式指定可执行文件 |
-| `-TimeoutSeconds` | 0 | 单次调用超时，0 = 不超时 |
+| `-TimeoutSeconds` | 120 | 单次 ffmpeg/ffprobe 超时（V3.29.30 起默认 120；显式给 0 才不超时） |
 
 ## 7. 状态与退出码
 
@@ -130,7 +130,7 @@
 ## 9. 已知限制
 
 - **MP3 档位粒度粗**：40k 与 48k 之间没有档，反推码率会被向下对齐一档，实际产物可能比上限小 5%~15%。要更贴边就换 Opus，本脚本不做。
-- **多音轨只取第一条**（`-map 0:a:0`）：MP3 是单音轨容器，双声道会议录音请用 `-Channels 2`。
+- **多音轨只取第一条**（`-map 0:a:0`）：MP3 是单音轨容器，双声道会议录音请用 `-Channels 2`。V3.29.30 起不再静默——控制台打印 `WARN 多音轨：源有 N 条音轨，只压首条 0:a:0`，该行 `Reason` 也带上同样的说明。
 - **切片是帧边界下刀**：各片时长会有几十毫秒误差，累加与源一致（`Test-Upload-Fit.ps1` 允许 2 s 余量）；片间不重置时间戳以外的元信息，播放器按文件名顺序播放即可。
 - **`-WhatIf` 也会全解码**：因为规划需要真实解码时长。目录很大时计划模式不比真跑快多少，这是有意的取舍。
 - **不做视频**：只处理音频流；视频文件走 `Compress-Video.ps1`。

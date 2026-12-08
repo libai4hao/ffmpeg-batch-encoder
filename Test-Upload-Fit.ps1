@@ -47,6 +47,15 @@ $declaredRates = [regex]::Match($text, '(?m)^\$script:ValidMp3Kbps\s*=\s*@\(([^)
 $declaredValues = @($declaredRates.Groups[1].Value -split ',' | ForEach-Object { [int]$_.Trim() })
 Assert-That (($declaredValues -join ',') -eq ($script:ValidMp3Kbps -join ',')) '码率档位 / 与脚本一致' ("测试内置档位与脚本声明不同：" + ($declaredValues -join ','))
 
+# ---------------------------------------------------------------- 0. 结构与默认值（V3.29.30）
+# 复审 F-132/F-137 的两条整改都必须留在脚本里：一次 ffprobe/ffmpeg 没有默认超时，
+# 坏盘或掉线的 SMB 会把整批永久挂住；单文件异常也必须变成 FAILED 行而不是带走整批。
+$defaultTimeout = [regex]::Match($text, '(?m)^\s*\[int\]\$TimeoutSeconds\s*=\s*(\d+)').Groups[1].Value
+Assert-That ($defaultTimeout -eq '120') '参数 / -TimeoutSeconds 默认 120' ("默认 $defaultTimeout")
+$hasPublishFn = ($text -match '(?m)^function Publish-UploadFile\s*\{')
+$hasPerFileCatch = ($text -match '处理异常：') -and ($text -notmatch '\[IO\.File\]::Move\(\$produced')
+Assert-That ($hasPublishFn -and $hasPerFileCatch) '结构 / per-file 兜底 + 原子发布在位' ("Publish-UploadFile=$hasPublishFn per-fileCatch=$hasPerFileCatch")
+
 # ---------------------------------------------------------------- 1. 码率对齐
 Assert-That ((Get-NearestMp3Kbps 64) -eq 64) '码率 / 正好合法档不乱动' "64 → $(Get-NearestMp3Kbps 64)"
 Assert-That ((Get-NearestMp3Kbps 50) -eq 48) '码率 / 中间值向下对齐' "50 → $(Get-NearestMp3Kbps 50)"
@@ -118,6 +127,16 @@ try {
     Assert-That ($run.ExitCode -eq 0 -and $run.Output -match 'SKIPPED_WITHIN_LIMIT') '端到端 / 未超上限不产出' ("exit=$($run.ExitCode)")
     Assert-That (@(Get-ChildItem -LiteralPath $outSmall -Filter '*.mp3' -File -ErrorAction SilentlyContinue).Count -eq 0) '端到端 / 未超上限零产物' '产生了不该有的产物'
 
+    # 4.1b 0.97 折扣只用于规划，不用于"要不要重压"（V3.29.30，复审 F-135）：
+    # 源体积落在 0.97×上限与 1.0×上限之间时必须判 SKIPPED_WITHIN_LIMIT，不能白掉一次质量。
+    $srcLen = (Get-Item -LiteralPath $src).Length
+    $boundaryMB = [math]::Ceiling(($srcLen / 1MB) * 10000) / 10000
+    $boundaryArg = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.####}', $boundaryMB)
+    $outBoundary = Join-Path $work '边界上限'
+    $run = Invoke-Target @('-InputPath', $src, '-OutputPath', $outBoundary, '-MaxSizeMB', $boundaryArg, '-LogDir', (Join-Path $outBoundary '_logs'), '-ExitWithCode')
+    $boundaryOut = @(Get-ChildItem -LiteralPath $outBoundary -Filter '*.mp3' -File -ErrorAction SilentlyContinue)
+    Assert-That ($run.ExitCode -eq 0 -and $run.Output -match 'SKIPPED_WITHIN_LIMIT' -and $boundaryOut.Count -eq 0) '端到端 / 0.97×与 1.0×之间不重压' ("上限 $boundaryArg MB，产物 $($boundaryOut.Count) 个")
+
     # 4.2 计划模式：零产物
     $outPlan = Join-Path $work '计划'
     $run = Invoke-Target @('-InputPath', $src, '-OutputPath', $outPlan, '-MaxSizeMB', '0.3', '-LogDir', (Join-Path $outPlan '_logs'), '-WhatIf')
@@ -140,9 +159,27 @@ try {
     # 切片在帧边界下刀，各片实测时长累加允许几百毫秒误差
     Assert-That ([math]::Abs($sumSeconds - 90) -le 2) '端到端 / 各片时长累加≈90s' ("累加 $([math]::Round($sumSeconds, 2))s")
 
+    # 4.3b 多音轨必须告警（V3.29.30，复审 F-136）：-map 0:a:0 只压首条，其余音轨不进产物。
+    $multi = Join-Path $srcDir '双轨.mka'
+    & ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i 'sine=frequency=300:duration=90' `
+        -f lavfi -i 'sine=frequency=600:duration=90' -map 0:a -map 1:a `
+        -c:a libmp3lame -b:a 320k -ac 2 $multi
+    $outMulti = Join-Path $work '多音轨'
+    $run = Invoke-Target @('-InputPath', $multi, '-OutputPath', $outMulti, '-MaxSizeMB', '0.3', '-LogDir', (Join-Path $outMulti '_logs'), '-ExitWithCode')
+    Assert-That ($run.ExitCode -eq 0 -and $run.Output -match '条音轨' -and $run.Output -match 'COMPLETED') '端到端 / 多音轨告警且照常产出' ("exit=$($run.ExitCode)")
+
     # 4.4 幂等：重跑不重编码
     $run = Invoke-Target @('-InputPath', $src, '-OutputPath', $outSplit, '-MaxSizeMB', '0.3', '-LogDir', (Join-Path $outSplit '_logs'), '-ExitWithCode')
     Assert-That ($run.Output -match 'SKIPPED_EXISTS' -and $run.Output -notmatch 'COMPLETED') '端到端 / 重跑判 SKIPPED_EXISTS' '重跑又编了一遍'
+
+    # 4.4b -Force 覆盖走原子发布（V3.29.30，复审 F-132）：覆盖后不留备份、不留临时目录。
+    $beforeForce = @(Get-ChildItem -LiteralPath $outSplit -Filter '*.mp3' -File | Sort-Object Name | ForEach-Object { $_.LastWriteTimeUtc.Ticks })
+    $run = Invoke-Target @('-InputPath', $src, '-OutputPath', $outSplit, '-MaxSizeMB', '0.3', '-LogDir', (Join-Path $outSplit '_logs'), '-Force', '-ExitWithCode')
+    $afterForce = @(Get-ChildItem -LiteralPath $outSplit -Filter '*.mp3' -File | Sort-Object Name | ForEach-Object { $_.LastWriteTimeUtc.Ticks })
+    $bakLeft = @(Get-ChildItem -LiteralPath $outSplit -Recurse -Force -Filter '*upload-bak-*' -ErrorAction SilentlyContinue)
+    $tmpLeft = @(Get-ChildItem -LiteralPath $outSplit -Recurse -Force -Directory -Filter '.upload-*.tmp' -ErrorAction SilentlyContinue)
+    $rewritten = (($beforeForce -join ',') -ne ($afterForce -join ','))
+    Assert-That ($run.ExitCode -eq 0 -and $run.Output -match 'COMPLETED' -and $rewritten -and $bakLeft.Count -eq 0 -and $tmpLeft.Count -eq 0) '端到端 / -Force 原子覆盖且无残留' ("exit=$($run.ExitCode) 备份 $($bakLeft.Count) 临时 $($tmpLeft.Count)")
 
     # 4.5 产物不被当成输入（递归扫描目录、默认输出到 <输入根>\压缩）
     $outNested = Join-Path $srcDir '压缩'

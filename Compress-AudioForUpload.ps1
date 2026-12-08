@@ -64,7 +64,8 @@
     报表目录，留空 = %LOCALAPPDATA%\FFmpegBatchEncoder\logs\upload，每次运行写一个 upload-<时间戳>.csv。
 
 .PARAMETER TimeoutSeconds
-    单次 ffmpeg/ffprobe 调用的超时，默认 0（不超时）。
+    单次 ffmpeg/ffprobe 调用的超时（秒），默认 120；显式给 0 才表示不超时。
+    以前默认 0：坏盘、休眠后没醒的移动硬盘、掉线的 SMB 会让一次 ffprobe/ffmpeg 永久挂住整批。
 
 .EXAMPLE
     # 把一整个录音目录压到单文件 250MB 以下（最常用）
@@ -79,7 +80,9 @@
     .\Compress-AudioForUpload.ps1 -InputPath 'D:\Audio\Recordings' -MaxSizeMB 100 -OutputPath 'D:\Audio\Uploads'
 
 .NOTES
-    版本 3.23.2。PowerShell 5.1 与 7 均支持（5.1 没有 ProcessStartInfo.ArgumentList，命令行自行拼引用）。
+    版本 3.29.30。PowerShell 5.1 与 7 均支持（5.1 没有 ProcessStartInfo.ArgumentList，命令行自行拼引用；
+    因此也不能点源 lib\Fbe.Common.ps1——那一份顶部是 #Requires -Version 7.0，发布逻辑在本文件里
+    另有一份语义相同的最小实现 Publish-UploadFile，改语义时两处都要动）。
     设计说明与实测数据见 Upload-Size-Guide.md；回归见 Test-Upload-Fit.ps1。
 #>
 [CmdletBinding()]
@@ -101,7 +104,7 @@ param(
     [string]$LogDir = "",
     [string]$FFmpegPath = "",
     [string]$FFprobePath = "",
-    [int]$TimeoutSeconds = 0
+    [int]$TimeoutSeconds = 120
 )
 
 Set-StrictMode -Version Latest
@@ -117,6 +120,9 @@ if ($SampleRate -lt 8000) { throw "-SampleRate 低于 8000 没有意义。" }
 
 $script:RunId = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $script:MaxBytes = [long][math]::Floor($MaxSizeMB * 1MB * $SizeSafetyRatio)
+# V3.29.30：0.97 折扣只用于"按体积反推码率"（给容器开销留余量）。判"本来就没超上限、根本不必重压"
+# 必须用真实上限，否则介于 0.97×与 1.0×之间的文件会被白白重压一遍、白掉质量（复审 F-135）。
+$script:HardMaxBytes = [long][math]::Floor($MaxSizeMB * 1MB)
 
 # MP3 的合法 CBR 档位：libmp3lame 只认这些，中间值会被悄悄夹到最近一档，
 # 与其让编码器替我们决定，不如规划阶段就对齐，报表里写的就是真实码率。
@@ -256,6 +262,64 @@ function Invoke-Native {
     }
     $process.Dispose()
     return $result
+}
+
+function Publish-UploadFile {
+    # V3.29.30（复审 F-132）：发布不再直连 [IO.File]::Replace/Move。Replace 只在 NTFS/ReFS 上可用，
+    # exFAT/FAT32 移动硬盘与部分 SMB 共享会直接拒绝，而"压到移动硬盘再上传"正是本工具的常见用法；
+    # 直连 Move 在目标不存在时还会把"期间被别的进程创建"变成未捕获异常、整批中止。
+    #
+    # 语义与 lib\Fbe.Common.ps1 的 Publish-FileAtomically 同一套（目标不存在→移动；允许覆盖→Replace；
+    # Replace 不可用→旧文件改名备份+新文件就位+删备份，任一步失败把旧文件放回；开工前先收上次遗留的备份）。
+    # 之所以不点源那一份：本脚本声明 5.1 兼容，而 lib\Fbe.Common.ps1 顶部是 #Requires -Version 7.0。
+    # 改发布语义时两处都要动。
+    param([string]$Source, [string]$Destination, [switch]$Overwrite)
+
+    if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) { throw "要发布的产物不存在：$Source" }
+    $backupSuffix = '.upload-bak-'
+
+    # 上次发布死在"旧文件已改名、新文件未就位"之间（掉电、强杀）：目标不见了而备份还在，
+    # 对用户就是"文件凭空消失"。先把最新的备份移回目标，再按正常流程发布。
+    if (-not (Test-Path -LiteralPath $Destination)) {
+        $dir = [IO.Path]::GetDirectoryName($Destination)
+        if (-not [string]::IsNullOrEmpty($dir) -and (Test-Path -LiteralPath $dir -PathType Container)) {
+            $pattern = [IO.Path]::GetFileName($Destination) + $backupSuffix + '*'
+            $newest = $null
+            $newestTime = [DateTime]::MinValue
+            foreach ($candidate in [IO.Directory]::GetFiles($dir, $pattern)) {
+                $stamp = [IO.File]::GetLastWriteTimeUtc($candidate)
+                if ($stamp -gt $newestTime) { $newestTime = $stamp; $newest = $candidate }
+            }
+            if ($null -ne $newest) { [IO.File]::Move($newest, $Destination) }
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $Destination)) {
+        [IO.File]::Move($Source, $Destination)
+        return
+    }
+    if (-not $Overwrite) { throw "目标已存在且未指定 -Force：$Destination" }
+
+    $replaced = $false
+    try {
+        [void][IO.File]::Replace($Source, $Destination, $null)
+        $replaced = $true
+    } catch {
+        # exFAT/SMB 等不支持 Replace 的卷：落到下面的备份换位。
+        $replaced = $false
+    }
+    if ($replaced) { return }
+
+    $backup = $Destination + $backupSuffix + $script:RunId
+    [IO.File]::Move($Destination, $backup)
+    try {
+        [IO.File]::Move($Source, $Destination)
+    } catch {
+        # 宁可留旧文件，也不让目录里什么都没有。
+        try { [IO.File]::Move($backup, $Destination) } catch { }
+        throw
+    }
+    try { [IO.File]::Delete($backup) } catch { }
 }
 
 function Resolve-ToolPath {
@@ -402,145 +466,183 @@ foreach ($file in $candidates) {
     $idx++
     Write-Host ("[{0}/{1}] {2}" -f $idx, $candidates.Count, $file.Name)
 
-    $info = Get-AudioInfo -File $file.FullName
-    if (-not $info.Ok) {
-        Write-Host ("  FAILED  {0}" -f $info.Reason)
-        Add-Row -File $file -Status 'FAILED' -Reason $info.Reason -Codec '' -DurationSeconds 0 -Kbps 0 -Parts 0 -OutputBytes 0 -OutputPathValue ''
-        $failed++
-        continue
-    }
-
-    if ($file.Length -le $script:MaxBytes) {
-        $ratio = [math]::Round($file.Length / 1MB, 2)
-        Write-Host ("  SKIPPED_WITHIN_LIMIT  已是 {0} MB，未超 {1} MB" -f $ratio, $MaxSizeMB)
-        Add-Row -File $file -Status 'SKIPPED_WITHIN_LIMIT' -Reason ("原始 {0} MB 未超上限" -f $ratio) -Codec $info.Codec -DurationSeconds $info.ContainerSeconds -Kbps 0 -Parts 0 -OutputBytes 0 -OutputPathValue ''
-        continue
-    }
-
-    $decoded = Get-DecodedSeconds -File $file.FullName
-    if ($null -eq $decoded -or $decoded -le 0) {
-        Write-Host "  FAILED  解码不出时长（文件可能整体损坏）"
-        Add-Row -File $file -Status 'FAILED' -Reason '全解码取不到时长' -Codec $info.Codec -DurationSeconds 0 -Kbps 0 -Parts 0 -OutputBytes 0 -OutputPathValue ''
-        $failed++
-        continue
-    }
-
-    $plan = Get-UploadPlan -DurationSeconds $decoded -MaxBytes $script:MaxBytes `
-        -CeilingKbps $BitrateKbps -FloorKbps $MinBitrateKbps -SplitMode $SplitMode
-
-    if (-not $plan.Feasible) {
-        Write-Host ("  FAILED  {0}" -f $plan.Reason)
-        Add-Row -File $file -Status 'FAILED' -Reason $plan.Reason -Codec $info.Codec -DurationSeconds $decoded -Kbps $plan.Kbps -Parts 0 -OutputBytes 0 -OutputPathValue ''
-        $failed++
-        continue
-    }
-
-    $base = [IO.Path]::GetFileNameWithoutExtension($file.Name)
-    $suffix = ("upload{0}k" -f $plan.Kbps)
-    $destDir = $OutputPath
-    if ($plan.Mode -eq 'split') {
-        $destPaths = @()
-        for ($i = 1; $i -le $plan.Parts; $i++) {
-            $destPaths += (Join-Path $destDir ("{0}.{1}.p{2}.mp3" -f $base, $suffix, $i.ToString('00')))
-        }
-    }
-    else {
-        $destPaths = @(Join-Path $destDir ("{0}.{1}.mp3" -f $base, $suffix))
-    }
-
-    $existing = @($destPaths | Where-Object { Test-Path -LiteralPath $_ })
-    if ($existing.Count -gt 0 -and -not $Force) {
-        Write-Host ("  SKIPPED_EXISTS  {0}" -f (Split-Path -Leaf $existing[0]))
-        Add-Row -File $file -Status 'SKIPPED_EXISTS' -Reason '产物已存在（-Force 重编码）' -Codec $info.Codec -DurationSeconds $decoded -Kbps $plan.Kbps -Parts $plan.Parts -OutputBytes 0 -OutputPathValue ($existing[0])
-        continue
-    }
-
-    $durations = [string]::Format([Globalization.CultureInfo]::InvariantCulture, "{0:0.#} 分钟", ($decoded / 60))
-    if ($plan.Mode -eq 'split') {
-        Write-Host ("  PLANNED  {0}k × {1} 片，每片 {2:0.#} 分钟（原 {3}）" -f $plan.Kbps, $plan.Parts, ($plan.SegmentSeconds / 60), $durations)
-    }
-    else {
-        Write-Host ("  PLANNED  {0}k 单声道（原 {1}）；{2}" -f $plan.Kbps, $durations, $plan.Reason)
-    }
-
-    if ($WhatIf) {
-        Add-Row -File $file -Status 'PLANNED' -Reason $plan.Reason -Codec $info.Codec -DurationSeconds $decoded -Kbps $plan.Kbps -Parts $plan.Parts -OutputBytes 0 -OutputPathValue ($destPaths[0])
-        continue
-    }
-
-    if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
-    $tempDir = Join-Path $destDir (".upload-{0}.tmp" -f $script:RunId)
-    if (-not (Test-Path -LiteralPath $tempDir)) { New-Item -ItemType Directory -Path $tempDir -Force | Out-Null }
-
-    $srcStamp = Get-Item -LiteralPath $file.FullName -Force
-    $tempTarget = if ($plan.Mode -eq 'split') { Join-Path $tempDir 'part%03d.mp3' } else { Join-Path $tempDir 'single.mp3' }
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    $enc = Invoke-EncodeAudio -Source $file.FullName -Dest $tempTarget -Kbps $plan.Kbps `
-        -PartsCount $plan.Parts -SegmentSeconds $plan.SegmentSeconds
-    $sw.Stop()
-
-    $produced = @(Get-ChildItem -LiteralPath $tempDir -File -Filter '*.mp3' | Sort-Object Name)
-    $encOk = ($enc.ExitCode -eq 0) -and ($produced.Count -eq $plan.Parts)
-    if (-not $encOk) {
-        $first = @($enc.StdErr -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
-        $reason = ("ffmpeg 退出码 {0}，产物 {1}/{2} 片{3}" -f $enc.ExitCode, $produced.Count, $plan.Parts,
-            $(if ($first.Count -gt 0) { "：" + $first[0] } else { "" }))
-        Write-Host ("  FAILED  {0}" -f $reason)
-        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
-        Add-Row -File $file -Status 'FAILED' -Reason $reason -Codec $info.Codec -DurationSeconds $decoded -Kbps $plan.Kbps -Parts $plan.Parts -OutputBytes 0 -OutputPathValue ''
-        $failed++
-        continue
-    }
-
-    # 校验：解码时长对得上才算成功。切片模式下各片累加后再比，容差按片数放宽。
-    $verifyNote = ''
-    if (-not $NoVerify) {
-        $outSeconds = 0.0
-        foreach ($part in $produced) {
-            $sec = Get-DecodedSeconds -File $part.FullName
-            if ($null -eq $sec) { $outSeconds = -1; break }
-            $outSeconds += $sec
-        }
-        $tolerance = $VerifyToleranceSeconds + [math]::Max(0, ($produced.Count - 1)) * 0.5
-        if ($outSeconds -lt 0) {
-            $verifyNote = '产物无法完整解码'
-        }
-        elseif ([math]::Abs($outSeconds - $decoded) -gt $tolerance) {
-            $verifyNote = ("时长不符：源 {0:0.##}s，产物 {1:0.##}s，容差 {2:0.##}s" -f $decoded, $outSeconds, $tolerance)
-        }
-        if ($verifyNote) {
-            Write-Host ("  FAILED  {0}" -f $verifyNote)
-            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
-            Add-Row -File $file -Status 'FAILED' -Reason $verifyNote -Codec $info.Codec -DurationSeconds $decoded -Kbps $plan.Kbps -Parts $plan.Parts -OutputBytes 0 -OutputPathValue ''
+    # V3.29.30（复审 F-132）：单文件的任何异常都必须变成一条 FAILED 行然后继续。
+    # 以前 New-Item / Remove-Item / Get-Item / 发布任一抛错都会冒出循环，后面文件不处理、CSV 也不写。
+    $tempDir = $null
+    try {
+        $info = Get-AudioInfo -File $file.FullName
+        if (-not $info.Ok) {
+            Write-Host ("  FAILED  {0}" -f $info.Reason)
+            Add-Row -File $file -Status 'FAILED' -Reason $info.Reason -Codec '' -DurationSeconds 0 -Kbps 0 -Parts 0 -OutputBytes 0 -OutputPathValue ''
             $failed++
             continue
         }
-    }
 
-    $now = Get-Item -LiteralPath $file.FullName -Force
-    if ($now.Length -ne $srcStamp.Length -or $now.LastWriteTimeUtc.Ticks -ne $srcStamp.LastWriteTimeUtc.Ticks) {
-        Write-Host "  FAILED  编码期间源文件已变化，不发布"
+        # V3.29.30（复审 F-136）：-map 0:a:0 只取首条音轨，多音轨源会静默丢掉其余音轨。
+        # 本工具面向"上传用的单文件"，不替用户挑音轨，但必须说出来。
+        $trackNote = ''
+        if ($info.AudioTracks -gt 1) {
+            $trackNote = ("；源有 {0} 条音轨，只压首条（0:a:0），其余音轨不进产物" -f $info.AudioTracks)
+            Write-Host ("  WARN  多音轨：源有 {0} 条音轨，只压首条 0:a:0" -f $info.AudioTracks)
+        }
+
+        # 跳过判定用真实上限（-MaxSizeMB），不是打了 0.97 折扣的规划上限（V3.29.30，复审 F-135）。
+        if ($file.Length -le $script:HardMaxBytes) {
+            $ratio = [math]::Round($file.Length / 1MB, 2)
+            Write-Host ("  SKIPPED_WITHIN_LIMIT  已是 {0} MB，未超 {1} MB" -f $ratio, $MaxSizeMB)
+            Add-Row -File $file -Status 'SKIPPED_WITHIN_LIMIT' -Reason (("原始 {0} MB 未超上限 {1} MB" -f $ratio, $MaxSizeMB) + $trackNote) -Codec $info.Codec -DurationSeconds $info.ContainerSeconds -Kbps 0 -Parts 0 -OutputBytes 0 -OutputPathValue ''
+            continue
+        }
+
+        $decoded = Get-DecodedSeconds -File $file.FullName
+        if ($null -eq $decoded -or $decoded -le 0) {
+            Write-Host "  FAILED  解码不出时长（文件可能整体损坏）"
+            Add-Row -File $file -Status 'FAILED' -Reason ('全解码取不到时长' + $trackNote) -Codec $info.Codec -DurationSeconds 0 -Kbps 0 -Parts 0 -OutputBytes 0 -OutputPathValue ''
+            $failed++
+            continue
+        }
+
+        $plan = Get-UploadPlan -DurationSeconds $decoded -MaxBytes $script:MaxBytes `
+            -CeilingKbps $BitrateKbps -FloorKbps $MinBitrateKbps -SplitMode $SplitMode
+
+        if (-not $plan.Feasible) {
+            Write-Host ("  FAILED  {0}" -f $plan.Reason)
+            Add-Row -File $file -Status 'FAILED' -Reason ($plan.Reason + $trackNote) -Codec $info.Codec -DurationSeconds $decoded -Kbps $plan.Kbps -Parts 0 -OutputBytes 0 -OutputPathValue ''
+            $failed++
+            continue
+        }
+
+        $base = [IO.Path]::GetFileNameWithoutExtension($file.Name)
+        $suffix = ("upload{0}k" -f $plan.Kbps)
+        $destDir = $OutputPath
+        if ($plan.Mode -eq 'split') {
+            $destPaths = @()
+            for ($i = 1; $i -le $plan.Parts; $i++) {
+                $destPaths += (Join-Path $destDir ("{0}.{1}.p{2}.mp3" -f $base, $suffix, $i.ToString('00')))
+            }
+        }
+        else {
+            $destPaths = @(Join-Path $destDir ("{0}.{1}.mp3" -f $base, $suffix))
+        }
+
+        $existing = @($destPaths | Where-Object { Test-Path -LiteralPath $_ })
+        if ($existing.Count -gt 0 -and -not $Force) {
+            Write-Host ("  SKIPPED_EXISTS  {0}" -f (Split-Path -Leaf $existing[0]))
+            Add-Row -File $file -Status 'SKIPPED_EXISTS' -Reason ('产物已存在（-Force 重编码）' + $trackNote) -Codec $info.Codec -DurationSeconds $decoded -Kbps $plan.Kbps -Parts $plan.Parts -OutputBytes 0 -OutputPathValue ($existing[0])
+            continue
+        }
+
+        $durations = [string]::Format([Globalization.CultureInfo]::InvariantCulture, "{0:0.#} 分钟", ($decoded / 60))
+        if ($plan.Mode -eq 'split') {
+            Write-Host ("  PLANNED  {0}k × {1} 片，每片 {2:0.#} 分钟（原 {3}）" -f $plan.Kbps, $plan.Parts, ($plan.SegmentSeconds / 60), $durations)
+        }
+        else {
+            Write-Host ("  PLANNED  {0}k 单声道（原 {1}）；{2}" -f $plan.Kbps, $durations, $plan.Reason)
+        }
+
+        if ($WhatIf) {
+            Add-Row -File $file -Status 'PLANNED' -Reason ($plan.Reason + $trackNote) -Codec $info.Codec -DurationSeconds $decoded -Kbps $plan.Kbps -Parts $plan.Parts -OutputBytes 0 -OutputPathValue ($destPaths[0])
+            continue
+        }
+
+        if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
+        $tempDir = Join-Path $destDir (".upload-{0}.tmp" -f $script:RunId)
+        if (-not (Test-Path -LiteralPath $tempDir)) { New-Item -ItemType Directory -Path $tempDir -Force | Out-Null }
+
+        $srcStamp = Get-Item -LiteralPath $file.FullName -Force
+        $tempTarget = if ($plan.Mode -eq 'split') { Join-Path $tempDir 'part%03d.mp3' } else { Join-Path $tempDir 'single.mp3' }
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $enc = Invoke-EncodeAudio -Source $file.FullName -Dest $tempTarget -Kbps $plan.Kbps `
+            -PartsCount $plan.Parts -SegmentSeconds $plan.SegmentSeconds
+        $sw.Stop()
+
+        $produced = @(Get-ChildItem -LiteralPath $tempDir -File -Filter '*.mp3' | Sort-Object Name)
+        $encOk = ($enc.ExitCode -eq 0) -and ($produced.Count -eq $plan.Parts)
+        if (-not $encOk) {
+            $first = @($enc.StdErr -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+            $reason = ("ffmpeg 退出码 {0}，产物 {1}/{2} 片{3}" -f $enc.ExitCode, $produced.Count, $plan.Parts,
+                $(if ($first.Count -gt 0) { "：" + $first[0] } else { "" }))
+            Write-Host ("  FAILED  {0}" -f $reason)
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+            Add-Row -File $file -Status 'FAILED' -Reason ($reason + $trackNote) -Codec $info.Codec -DurationSeconds $decoded -Kbps $plan.Kbps -Parts $plan.Parts -OutputBytes 0 -OutputPathValue ''
+            $failed++
+            continue
+        }
+
+        # 校验：解码时长对得上才算成功。切片模式下各片累加后再比，容差按片数放宽。
+        $verifyNote = ''
+        if (-not $NoVerify) {
+            $outSeconds = 0.0
+            foreach ($part in $produced) {
+                $sec = Get-DecodedSeconds -File $part.FullName
+                if ($null -eq $sec) { $outSeconds = -1; break }
+                $outSeconds += $sec
+            }
+            $tolerance = $VerifyToleranceSeconds + [math]::Max(0, ($produced.Count - 1)) * 0.5
+            if ($outSeconds -lt 0) {
+                $verifyNote = '产物无法完整解码'
+            }
+            elseif ([math]::Abs($outSeconds - $decoded) -gt $tolerance) {
+                $verifyNote = ("时长不符：源 {0:0.##}s，产物 {1:0.##}s，容差 {2:0.##}s" -f $decoded, $outSeconds, $tolerance)
+            }
+            if ($verifyNote) {
+                Write-Host ("  FAILED  {0}" -f $verifyNote)
+                Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+                Add-Row -File $file -Status 'FAILED' -Reason ($verifyNote + $trackNote) -Codec $info.Codec -DurationSeconds $decoded -Kbps $plan.Kbps -Parts $plan.Parts -OutputBytes 0 -OutputPathValue ''
+                $failed++
+                continue
+            }
+        }
+
+        $now = Get-Item -LiteralPath $file.FullName -Force
+        if ($now.Length -ne $srcStamp.Length -or $now.LastWriteTimeUtc.Ticks -ne $srcStamp.LastWriteTimeUtc.Ticks) {
+            Write-Host "  FAILED  编码期间源文件已变化，不发布"
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+            Add-Row -File $file -Status 'FAILED' -Reason ('编码期间源文件已变化' + $trackNote) -Codec $info.Codec -DurationSeconds $decoded -Kbps $plan.Kbps -Parts $plan.Parts -OutputBytes 0 -OutputPathValue ''
+            $failed++
+            continue
+        }
+
+        # 发布：走 Publish-UploadFile（Replace → 备份换位 → 回滚），exFAT/SMB 上也能落盘。
+        $totalOut = 0L
+        $publishError = ''
+        for ($i = 0; $i -lt $produced.Count; $i++) {
+            $dest = $destPaths[$i]
+            try {
+                Publish-UploadFile -Source $produced[$i].FullName -Destination $dest -Overwrite:$Force
+            }
+            catch {
+                $publishError = ("发布第 {0}/{1} 片失败（前 {2} 片已落盘）：{3}" -f ($i + 1), $produced.Count, $i, $_.Exception.Message)
+                break
+            }
+            $totalOut += (Get-Item -LiteralPath $dest).Length
+        }
+        if ($publishError) {
+            Write-Host ("  FAILED  {0}" -f $publishError)
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+            Add-Row -File $file -Status 'FAILED' -Reason ($publishError + $trackNote) -Codec $info.Codec -DurationSeconds $decoded -Kbps $plan.Kbps -Parts $plan.Parts -OutputBytes 0 -OutputPathValue ''
+            $failed++
+            continue
+        }
         Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
-        Add-Row -File $file -Status 'FAILED' -Reason '编码期间源文件已变化' -Codec $info.Codec -DurationSeconds $decoded -Kbps $plan.Kbps -Parts $plan.Parts -OutputBytes 0 -OutputPathValue ''
+
+        $secs = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+        Write-Host ("  COMPLETED  {0} MB → {1} MB（-{2}%），{3}s" -f `
+            [math]::Round($file.Length / 1MB, 2), [math]::Round($totalOut / 1MB, 2),
+            [math]::Round((1 - $totalOut / $file.Length) * 100, 1), $secs)
+        $completed++
+        Add-Row -File $file -Status 'COMPLETED' -Reason ($plan.Reason + $trackNote) -Codec $info.Codec -DurationSeconds $decoded -Kbps $plan.Kbps -Parts $plan.Parts -OutputBytes $totalOut -OutputPathValue ($destPaths[0])
+    }
+    catch {
+        # 兜底：把这条记成 FAILED（含临时目录清理），继续下一个文件。CSV 由后面的报表段统一写。
+        $reason = ("处理异常：{0}" -f $_.Exception.Message)
+        if ($null -ne $tempDir -and (Test-Path -LiteralPath $tempDir)) {
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Write-Host ("  FAILED  {0}" -f $reason)
+        Add-Row -File $file -Status 'FAILED' -Reason $reason -Codec '' -DurationSeconds 0 -Kbps 0 -Parts 0 -OutputBytes 0 -OutputPathValue ''
         $failed++
-        continue
     }
-
-    $totalOut = 0L
-    for ($i = 0; $i -lt $produced.Count; $i++) {
-        $dest = $destPaths[$i]
-        if (Test-Path -LiteralPath $dest) { [void][IO.File]::Replace($produced[$i].FullName, $dest, $null) }
-        else { [void][IO.File]::Move($produced[$i].FullName, $dest) }
-        $totalOut += (Get-Item -LiteralPath $dest).Length
-    }
-    Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
-
-    $secs = [math]::Round($sw.Elapsed.TotalSeconds, 1)
-    Write-Host ("  COMPLETED  {0} MB → {1} MB（-{2}%），{3}s" -f `
-        [math]::Round($file.Length / 1MB, 2), [math]::Round($totalOut / 1MB, 2),
-        [math]::Round((1 - $totalOut / $file.Length) * 100, 1), $secs)
-    $completed++
-    Add-Row -File $file -Status 'COMPLETED' -Reason $plan.Reason -Codec $info.Codec -DurationSeconds $decoded -Kbps $plan.Kbps -Parts $plan.Parts -OutputBytes $totalOut -OutputPathValue ($destPaths[0])
 }
 
 # ---------------------------------------------------------------- 报表

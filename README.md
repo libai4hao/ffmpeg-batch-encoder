@@ -1,4 +1,4 @@
-# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.29
+# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.30
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -30,9 +30,9 @@
 - `Compress-Image.ps1`：图片批量压缩（需自备 libvips，与视频侧互不影响）——照相机/截图两档、JPEG/PNG/WebP 三格式、自动摆正、缩放、alpha 摆平、清单与五态续跑、完整解码验证、跳过而不是硬压
 - `image-profiles.json`：图片两档 × 三格式参数，**这是图片侧的唯一运行时真值**（脚本每次启动直接读它，改 JSON 立即生效）
 - `Compress-Audio.ps1`：音频批量压缩（V3.23.0）——FFprobe 探测 + 四预设路由（`archive` 无损归档 FLAC / `preserve` 只探测不产出 / `portable-aac` / `compact-opus`），有损源绝不二次有损，`-OutputMode external|source`；编码（FLAC `-compression_level 8` / AAC 192k / Opus 96k）、framemd5 无损验证、收益门槛 `-AudioMinGainPercent`（仅 archive）、`<base>.archive.flac` 等命名 + partial 原子发布 + sidecar；`-WhatIf` 计划模式、`-Overwrite` 重编码无主产物
-- `Compress-AudioForUpload.ps1`：上传体积压缩（V3.23.2）——给 `-MaxSizeMB` 一个字节天花板，用**解码时长**反推码率（容器时长会被中插 ID3 撑大，实测虚高 21.9 s），能塞进一个文件就只降码率不切片，压到 `-MinBitrateKbps` 仍放不下才按时间等分切 `<base>.upload<码率>k.pNN.mp3`；源已达标判 `SKIPPED_WITHIN_LIMIT`、产物目录自动排除在扫描外、每片校验解码时长、partial 原子发布 + CSV 报表；`#Requires -Version 5.1`，5.1 与 7 均实跑通过
+- `Compress-AudioForUpload.ps1`：上传体积压缩（V3.23.2）——给 `-MaxSizeMB` 一个字节天花板，用**解码时长**反推码率（容器时长会被中插 ID3 撑大，实测虚高 21.9 s），能塞进一个文件就只降码率不切片，压到 `-MinBitrateKbps` 仍放不下才按时间等分切 `<base>.upload<码率>k.pNN.mp3`；源已达标判 `SKIPPED_WITHIN_LIMIT`（V3.29.30 起按真实 `-MaxSizeMB` 判，0.97 折扣只用于反推码率，落在 0.97×~1.0× 之间的文件不再白压一遍）、产物目录自动排除在扫描外、每片校验解码时长、逐文件 try/catch（单文件异常记 FAILED 不带走整批）、发布走 `Publish-UploadFile`（Replace → 备份换位 → 回滚，exFAT/SMB 上也能落盘）、多音轨源在控制台与报表里明说只压首条、`-TimeoutSeconds` 默认 120；`#Requires -Version 5.1`，5.1 与 7 均实跑通过
 - `Upload-Size-Guide.md`：上传体积压缩指南——与 `Compress-Audio.ps1`／`01_归一化.ps1` 的分工、码率反推公式、为什么必须用解码时长、实测数据（三条真实录音 2047 MB → 409 MB）、参数与状态表、排查表、已知限制
-- `Test-Upload-Fit.ps1`：上传压缩回归——17 项纯函数断言（合法码率对齐、按上限反推、切片片数与片长、`-SplitMode never`、退化输入）＋ 14 项端到端断言（合成 320k 样片、未超限零产物、`-WhatIf` 零产物、切片每片不超上限且时长累加一致、幂等重跑、产物目录不进候选、CSV 列），31 项、约 20 秒
+- `Test-Upload-Fit.ps1`：上传压缩回归——17 项纯函数断言（合法码率对齐、按上限反推、切片片数与片长、`-SplitMode never`、退化输入）＋ 14 项端到端断言（合成 320k 样片、未超限零产物、`-WhatIf` 零产物、切片每片不超上限且时长累加一致、幂等重跑、产物目录不进候选、CSV 列）＋ V3.29.30 新增 5 项（`-TimeoutSeconds` 默认 120、per-file 兜底与 `Publish-UploadFile` 在位、0.97×~1.0× 之间不重压、多音轨告警且照常产出、`-Force` 原子覆盖无残留），36 项、约 25 秒
 - `docs/PROJECT-PLAN.md`：项目方案——目标与边界、归档策略、质量门槛、里程碑与路线图
 - `docs/V3.17-OPTIMIZATION-PLAN.md`：V3.17.0 完整改造说明——日志诊断、GPU 优先路由、短样本 ETA、源目录输出、收益门槛、隔行处理、测试矩阵与已知限制
 - `docs/CODE-MAP.md`：代码地图——分区表、单文件流水线、数据结构、状态枚举、参数落点、测试地图与改动触点；§10 是图片流水线代码地图
