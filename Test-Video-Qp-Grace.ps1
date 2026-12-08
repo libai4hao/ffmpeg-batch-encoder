@@ -51,7 +51,7 @@ try {
     & $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i "testsrc2=size=640x360:rate=25:duration=8" -c:v libx264 -preset veryfast -crf 12 -pix_fmt yuv420p $source
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $source)) { throw "无法生成源样片" }
 
-    # [1/5] 显式旧默认 24/26：模拟 V3.29.23 及以前"电影档实际跑 24/26"的历史产物。
+    # [1/6] 显式旧默认 24/26：模拟 V3.29.23 及以前"电影档实际跑 24/26"的历史产物。
     $s1 = Invoke-Encode @{ AmfQpI = 24; AmfQpP = 26 }
     $row1 = Get-Row $s1
     if ($row1.Status -ne "SUCCESS") { throw "首次编码未成功：$($row1.Status) / $($row1.Error)" }
@@ -71,7 +71,7 @@ try {
     $mtime = (Get-Item -LiteralPath $dest).LastWriteTimeUtc
     Write-Host "PASS     旧默认     显式 24/26 编码成功，清单记录 24/26，实际编码器=$actualEncoder" -ForegroundColor Green
 
-    # [2/5] 电影档引擎默认（V3.29.24 起 movie=22/24，调用方不传 QP）：旧产物必须复用，
+    # [2/6] 电影档引擎默认（V3.29.24 起 movie=22/24，调用方不传 QP）：旧产物必须复用，
     # 且只记一次宽限事件——这正是"直调 -Profile movie 不再跑 24/26、但存量不被整库重压"的契约。
     $s2 = Invoke-Encode @{}
     $row2 = Get-Row $s2
@@ -82,7 +82,7 @@ try {
     if ($grace.Count -ne 1) { throw "宽限事件数量不对：$($grace.Count)" }
     Write-Host "PASS     迁移宽限   旧 QP 产物复用为 SKIPPED_EXISTS，mtime 未变，宽限事件 1 条" -ForegroundColor Green
 
-    # [3/5] 手工改成别的 QP（30/32）：宽限不得命中，必须回到 STALE。
+    # [3/6] 手工改成别的 QP（30/32）：宽限不得命中，必须回到 STALE。
     $s3 = Invoke-Encode @{ AmfQpI = 30; AmfQpP = 32 }
     $row3 = Get-Row $s3
     if ($row3.Status -ne "SKIPPED_STALE_EXISTING") { throw "非迁移目标的 QP 被误放行：$($row3.Status)" }
@@ -90,7 +90,7 @@ try {
     if ((Get-Item -LiteralPath $dest).LastWriteTimeUtc -ne $mtime) { throw "判 STALE 时仍改动了产物" }
     Write-Host "PASS     宽限边界   30/32 判 SKIPPED_STALE_EXISTING，不误放行" -ForegroundColor Green
 
-    # [4/5] 电影档引擎默认必须真的改变产物：-Overwrite 以 profile movie（不传 QP）重压，
+    # [4/6] 电影档引擎默认必须真的改变产物：-Overwrite 以 profile movie（不传 QP）重压，
     # 清单应记 22/24。复审指出"没有任何测试比对产物 QP"，这条补上那个缺口。
     $s4 = Invoke-Encode @{ Overwrite = $true }
     $row4 = Get-Row $s4
@@ -101,7 +101,7 @@ try {
     }
     Write-Host "PASS     电影默认   不传 QP 的 movie 产物清单记录 22/24" -ForegroundColor Green
 
-    # [5/5] 复审 D-112：AMF 库上改 -Preset/-CRF 不该整批重压。这两者对 AMF CQP 码流无影响，
+    # [5/6] 复审 D-112：AMF 库上改 -Preset/-CRF 不该整批重压。这两者对 AMF CQP 码流无影响，
     # 以前却无条件进续跑等值比较，改一次就 SKIPPED_STALE_EXISTING 重压一遍、产出逐字节无差别。
     # 现在只比该编码器真正吃得下的键：必须复用（mtime 不变），并留一条 existing-amf-knob-reuse。
     $mtime5 = (Get-Item -LiteralPath $dest).LastWriteTimeUtc
@@ -114,8 +114,26 @@ try {
     if ($knob.Count -ne 1) { throw "AMF 键忽略事件数量不对：$($knob.Count)" }
     Write-Host "PASS     AMF 键忽略 改 -Preset/-CRF 仍复用为 SKIPPED_EXISTS，mtime 未变，说明事件 1 条" -ForegroundColor Green
 
+    # [6/6] 复审"零覆盖"第 2 条：QP 到底有没有改变产物，以前只到清单字段与源码正则。
+    # 这里真压一遍高 QP（40/42）并与刚产出的 22/24 比字节：QP 是量化步长，差 18 档还压不出
+    # 体积差就说明参数根本没进编码器（这正是复审怀疑的那类"清单写了、码流没动"）。
+    $sizeMid = [long](Get-Item -LiteralPath $dest).Length
+    $s6 = Invoke-Encode @{ AmfQpI = 40; AmfQpP = 42; Overwrite = $true }
+    $row6 = Get-Row $s6
+    if ($row6.Status -ne "SUCCESS") { throw "高 QP 重压未成功：$($row6.Status) / $($row6.Error)" }
+    $manifest6 = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    if ([int]$manifest6.amfQpI -ne 40 -or [int]$manifest6.amfQpP -ne 42) {
+        throw "高 QP 产物清单没有记录 40/42：$($manifest6.amfQpI)/$($manifest6.amfQpP)"
+    }
+    $sizeHigh = [long](Get-Item -LiteralPath $dest).Length
+    # 门槛取 0.75：QP 22→40 步长翻了三倍多，实测体积通常掉到一半以下，留足余量给内容差异。
+    if ($sizeHigh -ge [long]($sizeMid * 0.75)) {
+        throw ("QP 从 22/24 调到 40/42 后体积几乎没变：{0} → {1} 字节（比 {2:P0}），参数可能没进码流" -f $sizeMid, $sizeHigh, ([double]$sizeHigh / [double]$sizeMid))
+    }
+    Write-Host ("PASS     QP 产物级 22/24={0} 40/42={1}（{2:P0}），参数真的进了码流" -f $sizeMid, $sizeHigh, ([double]$sizeHigh / [double]$sizeMid)) -ForegroundColor Green
+
     $testOk = $true
-    Write-Host "QP 迁移宽限回归通过：旧默认产物复用、新 QP 不重压、非迁移目标仍判 stale、movie 默认落到 22/24、AMF 无关键不触发重压。" -ForegroundColor Green
+    Write-Host "QP 迁移宽限回归通过：旧默认产物复用、新 QP 不重压、非迁移目标仍判 stale、movie 默认落到 22/24、AMF 无关键不触发重压、QP 真的改变产物。" -ForegroundColor Green
     Write-Host "现场：$WorkDirectory"
 }
 finally {

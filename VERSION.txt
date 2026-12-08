@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.43
+Package version: 3.29.44
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.43): 上一版刚说过"清单过期比没清单更坏"，这一版就自证了一遍——"仍开放"里还留着 E-122/E-126/E-127，按它开工前先核，发现三条全都在 V3.29.27–V3.29.29 就做完了：输出根命名互斥量（含 abandoned 自动接管，source 模式按输入根逐个加锁）、探测下放（worker 自己 vipsheader，并发即并行探测）、跳过行构造收口成 `New-Row`。所以这批拆成两半：先把唯一真残留的"魔法数字"收干净——`8`（每样本峰值倍率）、`96MB`（进程开销）、`512MB`（兜底/预检下限）、`0.45`（可用空闲内存比例）、`0.6`（输出体积估算比例）从三个函数体里提成 `$script:` 具名常量，就地注释各自管什么，行为不变；再把对账写进 `docs/REVIEW-HISTORY.md` 第八节，一条一条给证据（行号或函数名），并且明说"以后翻复审清单，先假设它过期，再逐条核"。这不是洁癖：这三条如果继续挂在"仍开放"里，下一批很可能照着它重做一遍互斥量——那才是最贵的浪费。真开放现在只剩 H-155（等你定 `pr.yml` engines 的口径）与三条要真环境的零覆盖（服务端管道半开、AMF QP 产物级比对、真实 FAT/SMB 回退）。验证：build 0 警告 0 错误、`selftest` 188/188、`--engines` 210/210、`Test-Docs-Consistency` 43/43、`Test-Image-Format-Safety` 25/25、`Test-Image-Source-Output` 27/27。
+Consistency (V3.29.44): 复审"高风险零覆盖"里最扎眼的一条，是 AMF QP —— 它决定成片质量与体积，可所有测试都只到两个地方：清单里记了 22/24、源码里有 `-qp_i`。这两样全都不能证明码流真的变了。V3.29.40 那个夜批 QP 事故就是这个盲区的现实版本：参数一路传下去、banner 印得清清楚楚、产物却始终 24/26。所以这一版在 `Test-Video-Qp-Grace.ps1` 补了第 6 步：同一段 8 秒 testsrc2，先按 22/24 压一遍，再按 40/42 用 `-Overwrite` 压一遍，断言高 QP 产物体积必须落到前者的 75% 以下——QP 是量化步长，差 18 档还压不出体积差，只能是参数根本没进编码器。实测 1111176 → 224412 字节（20%），清单 QP 也如实从 22/24 变成 40/42；行状态 SUCCESS 意味着这一步还夹带了引擎的完整解码验证。脚本原有的"auto 回退 x265 就整体 SKIP"仍在最前面，没有 AMD 的机器不会误报。另外两处不碰：三项零覆盖里只剩服务端管道半开与真实 FAT/SMB 回退，H-155 仍在等你定 `pr.yml` engines 的口径。验证：build 0 警告 0 错误、`selftest` 188/188、`--engines` 210/210、`Test-Docs-Consistency` 43/43、`Test-Video-Qp-Grace` 6/6。

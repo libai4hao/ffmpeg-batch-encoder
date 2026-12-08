@@ -1,5 +1,17 @@
 # Changelog
 
+## V3.29.44 — QP 产物级比对：AMF 参数真的进码流（2026-12-08）
+
+### 测试
+- **`Test-Video-Qp-Grace.ps1` 5 → 6 步，补上复审"零覆盖"第 2 条**：同一 8 秒 testsrc2 源片，先按 QP 22/24 压一遍并记体积，再按 40/42 `-Overwrite` 压一遍；断言清单 QP 落到 40/42、且产物体积 < 22/24 的 75%。实测 1111176 → 224412 字节（20%）。以前只有"清单字段写了 22/24"和"源码里有 `-qp_i`"两处证据，都无法排除"参数没进编码器"——V3.29.40 的夜批 QP 事故正是这个盲区的现实版本。行状态 `SUCCESS` 同时意味着经过了引擎的完整解码验证；无 AMD 的机器在原脚本的 auto→x265 判定处整体 SKIP，不会误报。
+
+### 文档
+- `docs/REVIEW-HISTORY.md` 零覆盖清单再减一条（AMF QP 产物级比对 → 已补），只剩服务端管道半开与真实 FAT/SMB 回退。
+- `README.md` / `docs/CODE-MAP.md` 的 QP 宽限条目补第 6 步判据与实测数字。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 188/188、`selftest --engines` 210/210；`Test-Docs-Consistency` 43/43；`Test-Video-Qp-Grace` 6/6。
+
+
 ## V3.29.43 — 图片资源系数收成具名常量，E 段三条复审项对账归档（2026-12-08）
 
 ### 可维护性
