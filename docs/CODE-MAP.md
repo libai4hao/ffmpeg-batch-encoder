@@ -1,6 +1,6 @@
 # 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.29.30（2026-12-08）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
+行号基准：**V3.29.31（2026-12-08）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
@@ -270,6 +270,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `Test-Thumbnail.ps1`（V3.24.0） | 封面回归（函数级 AST 抽取 17 个函数 + 双流端到端）：`Get-PrimaryVideoStream(s)` 跳过 `attached_pic`、`Get-CoverStream` 无封面返回 `$null`、长边上限（16:9→640x360 / 9:16→360x640 / 4:3→640x480 / 小源不放大 / 变形像素按显示宽高比 / 偶数边）、取帧位置夹取、`thumbnailParamHash` 源串（`none` 忽略全部、`source` 忽略百分比）、`Export-SourceCover`（PNG 重编成 mjpeg、超限缩放、合规 JPEG 直通不再编码）、`New-ThumbnailImage`（横屏/竖屏）、`Test-ThumbnailImage`（截断图判失败、方图不比对画幅、frame 模式仍比对画幅）、`Export-SourceCover` 的 512 KB 硬上限回退（超限直通图删除后重编、不再三档复制同一张）、旧产物缺封面只汇总一条 WARN，53 项断言（含真跑引擎的双流端到端与偏大封面 60~512 KB 用例）、合成样本自建自清 | 改取流入口、封面几何、规范化、指纹或校验 |
 | `Test-RepairManifest-Roundtrip.ps1`（V3.15.1） | 补写工具的日期保真与产物大小缺失边界：`.0000000Z` 字段不被改写、`SKIP_OUTPUT_SIZE_UNKNOWN` 时清单字节不变 | 改 `Repair-ResumeManifest.ps1` |
 | `Test-Profile-Consistency.ps1`（V3.10.1） | AST 静态提取 `$script:Profiles`（主脚本）与 `$profiles`（Benchmark），与 `profiles.json` 比对集合/CRF/x265 参数/描述，并校验两处 `-Profile` ValidateSet；无需 FFmpeg，约 1 秒 | 改任一 profile 定义 |
+| `Test-NativeArgQuoting.ps1`（V3.29.31） | 命令行引号回归：`Compress-Video.ps1` 不再有 `$psi.Arguments` 拼串、`Quote-WindowsArgument` 定义/调用已删（结构断言）；`Add-VideoThumbnail.ps1` 与 `Compress-AudioForUpload.ps1` 的 `ConvertTo-NativeArg`（AST 抽取后装载）各起一个真 `pwsh` 子进程回读 argv，11 个刁钻参数逐个等值（空格、结尾反斜杠、内嵌引号、shell 元字符、空串、中文路径），另断言简单参数不加引号、含空格才加，6 项断言、无需 FFmpeg | 改任一处引号函数或进程启动方式 |
 | `Test-Gpu-Counters.ps1`（V3.22.1） | `Measure-Gpu-Counters.ps1` 的纯函数（AST 抽取）：实例名解析（`engtype_3d`/`video_decode`/`video_encode`/`copy`/下划线写法/非引擎行）、跨实例求和、未知引擎保留原名、AMD 通用 `video` 引擎不被折叠成 Other、`-ProcessIds` 过滤与"PID 不存在即不可用"、均值/P95/最近秩/峰值、温度字段回退、HWiNFO 共享内存解析（头部给出的元素长度 392/460 与旧版 316/320、值区偏移自洽推导、℃ 单位、签名与截断校验、GPU Fan 不得冒充 GPU 温度）与一条自建 `Local\` 映射的端到端用例；再跑一次 6 秒真实采样验证 CSV 表头、`ProcessMatched`、summary 计数与显存段，111 项断言（其中 8 项跑真实采样，无 GPU Engine 计数器或 `-SkipLive` 时跳过） | 改 `Measure-Gpu-Counters.ps1` 的解析/聚合/统计/温探 |
 
 | `Test-Log-Directory.ps1`（V3.25.15） | 日志落点：三个引擎不传参数时落 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\<video|image|audio>\<runId>`、输出目录不再有 `_logs`、显式 `-LogDirectory` 原样生效、日志目录建不出来时降级 `%TEMP%` 并给出提示，20 项断言 | 改日志落点、`-LogDirectory` 或降级分支 |

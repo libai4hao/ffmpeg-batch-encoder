@@ -868,30 +868,6 @@ function Save-Report {
 }
 
 
-function Quote-WindowsArgument([string]$Argument) {
-    if ($null -eq $Argument) { return '""' }
-    if ($Argument.Length -gt 0 -and $Argument -notmatch '[\s"]') { return $Argument }
-    $builder = New-Object System.Text.StringBuilder
-    [void]$builder.Append('"')
-    $slashes = 0
-    foreach ($character in $Argument.ToCharArray()) {
-        if ($character -eq [char]92) {
-            $slashes++
-        } elseif ($character -eq [char]34) {
-            if ($slashes -gt 0) { [void]$builder.Append(('\' * (2 * $slashes))) }
-            [void]$builder.Append('\"')
-            $slashes = 0
-        } else {
-            if ($slashes -gt 0) { [void]$builder.Append(('\' * $slashes)); $slashes = 0 }
-            [void]$builder.Append($character)
-        }
-    }
-    if ($slashes -gt 0) { [void]$builder.Append(('\' * (2 * $slashes))) }
-    [void]$builder.Append('"')
-    return $builder.ToString()
-}
-
-
 function Invoke-FfmpegWithProgress {
     param(
         [string[]]$Arguments,
@@ -905,8 +881,11 @@ function Invoke-FfmpegWithProgress {
     )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $script:FFmpeg
-    $quoted = foreach ($argument in $Arguments) { Quote-WindowsArgument ([string]$argument) }
-    $psi.Arguments = [string]::Join(' ', [string[]]$quoted)
+    # V3.29.31（复审 D-115）：编码主路径改走 ArgumentList，与探测/校验（lib\Fbe.Common.ps1 的
+    # Invoke-CapturedNative）同一条转义路径。以前这里手写 Quote-WindowsArgument 拼 $psi.Arguments，
+    # 与另一条路径并存：这个函数一旦漂移，直接就是命令行注入面，而且它全仓无测试。
+    # ArgumentList 由 .NET 按 CreateProcess 的规则转义，路径里的引号、结尾反斜杠、& | > 都不用自己处理。
+    foreach ($argument in $Arguments) { $psi.ArgumentList.Add([string]$argument) }
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true

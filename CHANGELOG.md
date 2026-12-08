@@ -1,5 +1,21 @@
 # Changelog
 
+## V3.29.31 — 视频编码主路径统一 ArgumentList，手写引号函数删除并给 5.1 侧补端到端测试（2026-12-08）
+
+复审 D 段第 115 条：`Compress-Video.ps1` 的编码主路径拼字符串，探测/校验走 `ArgumentList`，双轨且引号函数无测试。
+
+### 修正
+- **编码主路径改走 `ArgumentList`**（D-115）：`Invoke-FfmpegWithProgress` 不再拼 `$psi.Arguments`，逐项 `$psi.ArgumentList.Add(...)`，与探测/校验（`lib\Fbe.Common.ps1` 的 `Invoke-CapturedNative`）同一条 .NET 转义路径；路径里的引号、结尾反斜杠、`& | >` 都不再由本仓库代码负责转义。
+- **删除 `Quote-WindowsArgument`**：全仓只有它自己的定义与那一处调用，改完后成为死代码；留着就是"下次有人顺手拿它拼串"的入口。注释里保留为什么改、改成什么的说明。
+- **5.1 侧的两份实现保留**：`Add-VideoThumbnail.ps1`、`Compress-AudioForUpload.ps1` 都声明 `#Requires -Version 5.1`，5.1 没有 `ArgumentList`，拼串是硬约束——原来"无测试"才是真问题，这轮补上。
+
+### 测试
+- 新增 `Test-NativeArgQuoting.ps1`（6 项）：① 结构断言——`Compress-Video.ps1` 里没有 `$psi.Arguments =`、有 `ArgumentList.Add`，且 `Quote-WindowsArgument` 的定义与调用都消失；② 两份 `ConvertTo-NativeArg`（AST 抽取函数文本后装载）各自拼出 `Arguments` 起一个真 `pwsh` 子进程，把 argv 按 UTF-8 落盘回读，与 11 个刁钻参数逐个等值——空格、`C:\dir with space\file name.mp4`、`trailing\`、`C:\path with space\`、`has"quote`、`a\"b`、`meta& | < > ^ %`、`-flag=value with space`、空串、中文路径；③ 简单参数不加引号、含空格才加。
+- 回归：`Test-Regression.ps1` 等视频侧脚本按基线重跑；真实批次手测一条"输入目录与输出目录都带空格"的样片，退出码 0、产物与 sidecar 正常。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 187/187、`selftest --engines` 209/209；`Test-Docs-Consistency` 43/43；`Test-NativeArgQuoting` 6/6；改动的 `.ps1` 在 pwsh 7.6 下解析 0 错误、BOM 与 CRLF 保留。
+
+
 ## V3.29.30 — 上传音源压缩脚本整改：逐文件兜底、原子发布、真实上限、多音轨告警、默认超时（2026-12-08）
 
 复审 F 段 `Compress-AudioForUpload.ps1` 的四条落在同一段主循环里，一起改。
