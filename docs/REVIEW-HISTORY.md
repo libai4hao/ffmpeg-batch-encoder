@@ -1354,11 +1354,12 @@ V3.29.16 交付后做了一轮"代码 ↔ 文档"一致性检验并列出剩余�
 - **E-126 探测并行**：纯性能，涉及 worker 错误回流，单独一批。
 - **E-127 跳过行去重**：纯可读性。
 - **H-155 `pr.yml` engines 硬门禁**：等口径，定了再改。
-- **零覆盖 5 条**（管道服务端半开/无读超时、AMF QP 是否真改变产物、schema 嵌套 null/越界枚举、真实 FAT/SMB 跨卷回退、音频 per-file 真实异常隔离）：都需要"真环境 + 慢用例"才有意义，属独立测试建设批次，不在每批一版的节奏里塞。
+- **零覆盖 5 条，其中两条已经消掉**（V3.29.42 复核时发现清单本身过期了，这里改正）：schema 嵌套 null/越界枚举早在 V3.29.24 就进了 `SelfTest.CoreSchemaChecks`——显式 `"History": null` 归一化成空集合、`"State": 99` 按损坏隔离；音频 per-file 隔离本轮补上 `Test-Audio-Encode` Run P（必失败文件排最前，后两个照常 `COMPLETED`、报表 3 行、产物 2 个）。剩下三条仍要真环境：管道**服务端**半开/无读超时（客户端"另一端忙"早有超时断言，服务端侧没有）、AMF QP 是否真改变产物（现有只到清单哈希与源码正则）、真实 FAT/SMB 跨卷回退（只靠 `-ForceFallback` 测试缝）。
 
 ### 七、验证
 
 - `Test-Docs-Consistency.ps1` PASS 43 / FAIL 0。
 - `Test-Media-Contract.ps1` 67 项：新增"cqp 下显式 `-CRF` 要说出来"，并用 `git show HEAD:Compress-Video.ps1` 回测旧文件判 False（非空断言）。
 - 真机双向手测：`-CRF 22` + `profile live` 产出 `amf-crf-ignored` 一条（`crf`/`amfQpI`/`amfQpP` 齐全）；不传 `-CRF` 零条。
+- V3.29.42 追加：`Test-Audio-Encode` Run P（批量首文件必失败 → 其余照常、报表 3 行），24 → 25 项全绿。
 

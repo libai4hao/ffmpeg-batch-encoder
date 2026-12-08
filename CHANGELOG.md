@@ -1,5 +1,17 @@
 # Changelog
 
+## V3.29.42 — 音频 per-file 隔离补真用例，零覆盖清单改正（2026-12-08）
+
+### 测试
+- **`Test-Audio-Encode` 24 → 25 项，新增 Run P**：批量里放一个必失败的文件（1MHz WAV），按名称排在最前，后面两个正常源。判据 `exit=1` + 报表 3 行 + 两个 `COMPLETED`（`OutputBytes>0`）+ 产物 2 个。没有 per-file 隔离时后两个文件轮不到、报表不落盘，三处同时报红，不是空断言。第一次落成 `Run K` 踩了重名——旧 `Run K` 正好也用 `$inK`，把它的输入目录抢了，旧用例立刻判红；改名 `Run P`、变量换 `inP/outP/logP` 后 25/25 全绿。
+
+### 文档
+- `docs/REVIEW-HISTORY.md` 改正"零覆盖 5 条"：其中 schema 嵌套 null/越界枚举（V3.29.24 已在 `SelfTest.CoreSchemaChecks`）与音频 per-file 隔离（本轮 Run P）已消，只剩管道**服务端**半开/无读超时、AMF QP 产物级比对、真实 FAT/SMB 跨卷回退三条。清单过期会让人以为"这批还要另开一摊"，比没清单更坏。
+- `README.md` / `docs/CODE-MAP.md` 的音频测试条目同步 25 项与 Run P 判据。
+
+**验证**：`dotnet build -warnaserror` 0 警告 0 错误；`selftest` 188/188、`selftest --engines` 210/210；`Test-Docs-Consistency` 43/43；`Test-Audio-Encode` 25/25；`Test-Media-Contract` 67 项不变。
+
+
 ## V3.29.41 — AMF cqp 不再对 -CRF 装聋，库头边界写清，D–H 段复审清账（2026-12-08）
 
 ### 修正

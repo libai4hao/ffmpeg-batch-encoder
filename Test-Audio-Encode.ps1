@@ -356,6 +356,35 @@ Test-Case 'Run E：1MHz WAV 编码失败 → FAILED + 只清自己的 partial' {
         -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
 }
 
+# ---- Run P：批量里一个坏文件不中断其余（复审"零覆盖"第 5 条的落地用例）----
+# 复审原话是"音频主循环 per-file 异常隔离只测了单文件清理，没测一个抛异常其余继续"。
+# 这里刻意把必失败的文件排在最前（a-bad.wav 按名称先处理）：若主循环没有 per-file 隔离，
+# 后面两个好文件根本轮不到，报表也不会落盘，断言会同时在三处报红。
+Test-Case 'Run P：批量首文件必失败，其余照常编码、报表照落盘' {
+    $inP = Join-Path $WorkDirectory 'inP'
+    New-Item -ItemType Directory -Path $inP -Force | Out-Null
+    Copy-Item -LiteralPath $hiWav -Destination (Join-Path $inP 'a-bad.wav')
+    Copy-Item -LiteralPath $sineWav -Destination (Join-Path $inP 'b-good.wav')
+    Copy-Item -LiteralPath $sineWav -Destination (Join-Path $inP 'c-good.wav')
+    $outP = Join-Path $WorkDirectory 'outK'; $logP = Join-Path $WorkDirectory 'logK'
+    New-Item -ItemType Directory -Path $outP -Force | Out-Null
+    $r = Invoke-Engine -InputPath $inP -OutputPath $outP -Preset 'archive' -LogDir $logP
+    $rows = @()
+    try { $rows = Get-ReportRows -LogRoot $logP } catch { $rows = @() }
+    $badRow = Get-RowByFile $rows 'a-bad.wav'
+    $good1 = Get-RowByFile $rows 'b-good.wav'
+    $good2 = Get-RowByFile $rows 'c-good.wav'
+    $published = @(Get-ChildItem -LiteralPath $outP -Recurse -File -Filter '*.archive.flac' -ErrorAction SilentlyContinue)
+    $ok = $r.ExitCode -eq 1 -and $rows.Count -eq 3 `
+        -and $badRow -and $badRow.Status -eq 'FAILED' `
+        -and $good1 -and $good1.Status -eq 'COMPLETED' -and [long]$good1.OutputBytes -gt 0 `
+        -and $good2 -and $good2.Status -eq 'COMPLETED' -and [long]$good2.OutputBytes -gt 0 `
+        -and $published.Count -eq 2
+    Add-Result -Area 'Run P' -Check '首个文件 FAILED 不中断，后两个照常发布，报表 3 行' -Expected 'exit=1 3 行 2 个 COMPLETED' `
+        -Actual ("exit=$($r.ExitCode) 行数=$($rows.Count) bad=$(if ($badRow) { $badRow.Status } else { '无行' }) good=$(@($good1, $good2 | Where-Object { $_ -and $_.Status -eq 'COMPLETED' }).Count) 产物=$($published.Count)") `
+        -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
 # ---- Run F：有损预设照常发布 ----
 Test-Case 'Run F：portable-aac → <base>.portable.m4a 发布' {
     $out = Join-Path $WorkDirectory 'outF'; $log = Join-Path $WorkDirectory 'logF'
