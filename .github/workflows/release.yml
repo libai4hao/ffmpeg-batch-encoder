@@ -41,12 +41,8 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      # Publish-Queue 自己的是普通 Release 构建；这里保留仓库一贯的"0 警告"门禁，
-      # 避免该 job 成为绕过警告的唯一入口。
-      - name: 构建队列（0 警告 0 错误）
-        shell: pwsh
-        run: dotnet build queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release --nologo -warnaserror
-
+      # 这里不再重复一次 -warnaserror 构建：Publish-Queue 自己就会跑 Release 构建，
+      # 而"0 警告"门禁由 pr.yml / pipeline.yml 负责（release 只关心能不能打出可用的包）。
       - name: 打包（自包含 + zip；含文档契约与发布前后两次自检）
         shell: pwsh
         run: |
