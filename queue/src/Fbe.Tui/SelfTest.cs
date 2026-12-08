@@ -183,10 +183,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 190;
+    public const int CoreCheckCount = 199;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 212;
+    public const int EngineCheckCount = 221;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -2539,6 +2539,7 @@ public static class SelfTest
             sw.Elapsed < TimeSpan.FromSeconds(4.5), $"{sw.Elapsed.TotalSeconds:0.0}s");
 
         CoreRetentionChecks(state, repoRoot, logs);
+        CoreHistoryChecks();
     }
 
     /// <summary>
@@ -3019,6 +3020,148 @@ public static class SelfTest
             JobId = jobId
         });
         return batch;
+    }
+
+    // ---------------- 已处理文件（V3.29.50 FR-4） ----------------
+
+    /// <summary>
+    /// 已处理文件列表：聚合粒度（只收终态、批次去重）、状态归一、四个检索维度、排序与上限。
+    /// 全走纯函数，直接喂快照断言，不起界面、不碰文件系统。
+    /// </summary>
+    private static void CoreHistoryChecks()
+    {
+        var t0 = new DateTime(2026, 12, 7, 8, 0, 0, DateTimeKind.Utc);
+
+        // 当前批次：一条待处理（不进列表）、一条完成、一条"完成但引擎说跳过"
+        var current = new Batch { Id = "cur00000aaaa1111", MediaKind = MediaKind.Video, CreatedUtc = t0 };
+        current.Settings.Mode = "video-movie";
+        current.Segments.Add(new Segment { Inputs = { @"D:\in\pending.mp4" }, State = SegmentState.Pending });
+        current.Segments.Add(new Segment
+        {
+            Inputs = { @"D:\in\done.mp4" },
+            State = SegmentState.Completed,
+            OutputPath = @"D:\out\done.mp4",
+            SourceBytes = 1000,
+            OutputBytes = 400,
+            StartedUtc = t0.AddMinutes(1),
+            FinishedUtc = t0.AddMinutes(2)
+        });
+        current.Segments.Add(new Segment
+        {
+            Inputs = { @"D:\in\small.mp4" },
+            State = SegmentState.Completed,
+            FileStatus = "SKIPPED_NOT_SMALLER",
+            SkipReason = "输出不会更小",
+            StartedUtc = t0.AddMinutes(2),
+            FinishedUtc = t0.AddMinutes(3)
+        });
+
+        // 历史批次：图片分块一段两个文件，引擎状态 SKIPPED_*
+        var imageBatch = new Batch { Id = "hist1111bbbb2222", MediaKind = MediaKind.Mixed, CreatedUtc = t0.AddMinutes(-30) };
+        imageBatch.Settings.Mode = "image-batch";
+        imageBatch.Segments.Add(new Segment
+        {
+            Inputs = { @"D:\pics\img1.jpg", @"D:\pics\img2.jpg" },
+            Kind = MediaKind.Image,
+            State = SegmentState.Skipped,
+            FileStatus = "SKIPPED_HDR_OR_10BIT",
+            SourceBytes = 2048,
+            OutputBytes = 512,
+            StartedUtc = t0,
+            FinishedUtc = t0.AddMinutes(5)
+        });
+
+        // 历史批次：失败，没有引擎状态，只能按段状态归一
+        var failedBatch = new Batch { Id = "hist3333cccc4444", MediaKind = MediaKind.Audio, CreatedUtc = t0.AddMinutes(-60) };
+        failedBatch.Settings.Mode = "audio-lossy";
+        failedBatch.Segments.Add(new Segment
+        {
+            Inputs = { @"D:\in\bad.flac" },
+            State = SegmentState.Failed,
+            FailureReason = "解码失败",
+            FinishedUtc = t0.AddMinutes(6)
+        });
+
+        // 当前批次同时出现在 History 里（建批即入历史），必须按 Id 去重
+        var snapshot = new QueueSnapshot
+        {
+            CurrentBatch = current,
+            History = new List<Batch> { current, imageBatch, failedBatch }
+        };
+
+        var all = HistoryIndex.Collect(snapshot, new HistoryQuery { Limit = 0 });
+        Add("已处理", "只聚合终态段、当前批次与历史按 Id 去重（待处理不进列表）",
+            all.Count == 4
+            && all.All(e => e.State != SegmentState.Pending)
+            && all.Select(e => e.SegmentId).Distinct().Count() == 4
+            && all.Count(e => e.BatchId == current.Id) == 2,
+            $"{all.Count} 条 / 批次 {string.Join(",", all.Select(e => e.BatchId).Distinct())}");
+
+        Add("已处理", "按 EffectiveUtc 从新到旧排（完成时间优先，缺失回落开始/建批）",
+            all[0].BatchId == failedBatch.Id
+            && all[1].BatchId == imageBatch.Id
+            && all[2].Status == "SKIPPED_NOT_SMALLER"
+            && all[3].OutputPath == @"D:\out\done.mp4",
+            string.Join(" | ", all.Select(e => $"{e.Status}@{e.EffectiveUtc:HH:mm}")));
+
+        Add("已处理", "状态归一：引擎逐文件状态优先，否则 Completed→SUCCESS / Skipped→SKIPPED / Failed→FAILED",
+            HistoryIndex.NormalizeStatus(current.Segments[1]) == "SUCCESS"
+            && HistoryIndex.NormalizeStatus(current.Segments[2]) == "SKIPPED_NOT_SMALLER"
+            && HistoryIndex.NormalizeStatus(imageBatch.Segments[0]) == "SKIPPED_HDR_OR_10BIT"
+            && HistoryIndex.NormalizeStatus(failedBatch.Segments[0]) == "FAILED"
+            && HistoryIndex.NormalizeStatus(current.Segments[0]) == "PENDING",
+            "四类终态 + Pending 兜底");
+
+        Add("已处理", "状态过滤是“完全相等或前缀加下划线”：SKIPPED 命中 SKIPPED_*，SKIP 不命中",
+            HistoryIndex.MatchesStatus("SKIPPED_NOT_SMALLER", new[] { "SKIPPED" })
+            && HistoryIndex.MatchesStatus("success", new[] { "SUCCESS" })
+            && !HistoryIndex.MatchesStatus("SKIPPED_NOT_SMALLER", new[] { "SKIP" })
+            && !HistoryIndex.MatchesStatus("SUCCESS", new[] { "FAILED" })
+            && HistoryIndex.SplitStatuses("success, SKIPPED;failed  Success").Count == 3,
+            "SKIPPED→命中、SKIP→不命中、空格/逗号/分号拆分去重");
+
+        Add("已处理", "关键字命中输出路径 / 输入路径 / 批次号前缀，且不区分大小写",
+            HistoryIndex.Collect(snapshot, new HistoryQuery { Keyword = @"d:\OUT" }).Count == 1
+            && HistoryIndex.Collect(snapshot, new HistoryQuery { Keyword = "PICS" }).Count == 1
+            && HistoryIndex.Collect(snapshot, new HistoryQuery { Keyword = "hist3333" }).Count == 1
+            && HistoryIndex.Collect(snapshot, new HistoryQuery { Keyword = "nomatch" }).Count == 0,
+            "out→1 pics→1 hist3333→1 nomatch→0");
+
+        Add("已处理", "媒体类型 / 模式 / 时间窗三个维度可叠加",
+            HistoryIndex.Collect(snapshot, new HistoryQuery { Kind = MediaKind.Image }).Count == 1
+            && HistoryIndex.Collect(snapshot, new HistoryQuery { Kind = MediaKind.Video, Mode = "video-movie" }).Count == 2
+            && HistoryIndex.Collect(snapshot, new HistoryQuery { SinceUtc = t0.AddMinutes(4) }).Count == 2
+            && HistoryIndex.Collect(snapshot, new HistoryQuery { UntilUtc = t0.AddMinutes(3) }).Count == 2
+            && HistoryIndex.Collect(snapshot, new HistoryQuery { SinceUtc = t0.AddMinutes(3), UntilUtc = t0.AddMinutes(5) }).Count == 2
+            && HistoryIndex.Collect(snapshot, new HistoryQuery { BatchId = "HIST" }).Count == 2,
+            "image→1 video+mode→2 since4→2 until3→2 窗口→2 批次前缀HIST→2");
+
+        Add("已处理", "上限按最新截断，0/负数=不限",
+            HistoryIndex.Collect(snapshot, new HistoryQuery { Limit = 2 }).Count == 2
+            && HistoryIndex.Collect(snapshot, new HistoryQuery { Limit = 2 })[0].BatchId == failedBatch.Id
+            && HistoryIndex.Collect(snapshot, new HistoryQuery { Limit = 0 }).Count == 4
+            && HistoryIndex.Collect(snapshot, new HistoryQuery { Limit = -5 }).Count == 4,
+            "Limit2→最新两条，0/-5→全量");
+
+        var image = all.First(e => e.DisplayName.StartsWith("img1", StringComparison.Ordinal));
+        var line = QueueTui.BuildHistoryLine(image, 200);
+        Add("已处理", "列表行含时间、类型、状态、多文件名与产物百分比",
+            image.DisplayName == "img1.jpg 等 2 个文件"
+            && image.RatioPercent is { } pct && Math.Abs(pct - 25.0) < 0.01
+            && image.Seconds is { } secs && Math.Abs(secs - 300) < 0.5
+            && line.Contains("图片", StringComparison.Ordinal)
+            && line.Contains("SKIPPED_HDR_OR_10BIT", StringComparison.Ordinal)
+            && line.Contains("img1.jpg 等 2 个文件", StringComparison.Ordinal)
+            && line.Contains("25%", StringComparison.Ordinal),
+            line);
+
+        Add("已处理", "Ctrl+R 按 KeyCode 命中（含 Shift 形态与 0x12），裸 r / Ctrl+Z 不算",
+            QueueTui.IsHistoryShortcut(new Key(KeyCode.R | KeyCode.CtrlMask))
+            && QueueTui.IsHistoryShortcut(new Key(KeyCode.R | KeyCode.CtrlMask | KeyCode.ShiftMask))
+            && QueueTui.IsHistoryShortcut(new Key((KeyCode)'\u0012' | KeyCode.CtrlMask))
+            && !QueueTui.IsHistoryShortcut(new Key(KeyCode.R))
+            && !QueueTui.IsHistoryShortcut(new Key(KeyCode.Z | KeyCode.CtrlMask)),
+            "Ctrl+R / Ctrl+Shift+R / 0x12 命中，裸 r 与 Ctrl+Z 不命中");
     }
 
     // ---------------- 预检（V3.29.0 FR-1） ----------------

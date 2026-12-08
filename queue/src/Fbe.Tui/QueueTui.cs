@@ -138,15 +138,100 @@ public static class QueueTui
                 X = 3, Y = 4, Width = Dim.Fill(4), Height = 10, Visible = false, CanFocus = true
             };
 
+            // V3.29.50：已处理文件面板（Ctrl+R）。数据只来自队列快照：当前批次 + 最近 30 个历史批次里的终态段。
+            // 用覆盖层而不是嵌套窗口：这套 TUI 里嵌套 Application.Run 已经踩过坑（见上面选择面板的注释）。
+            var historyFrame = new FrameView
+            {
+                Title = "已处理文件",
+                X = 1, Y = 3, Width = Dim.Fill(1), Height = Dim.Fill(6),
+                Visible = false, CanFocus = true
+            };
+            var historyFilter = new TextField { X = 8, Y = 0, Width = Dim.Fill(1) };
+            var historySummary = new Label { X = 1, Y = 1, Width = Dim.Fill(1), Text = "" };
+            var historyList = new ListView { X = 1, Y = 2, Width = Dim.Fill(1), Height = Dim.Fill(2), CanFocus = true };
+            var historyFoot = new Label
+            {
+                X = 1, Y = Pos.AnchorEnd(1), Width = Dim.Fill(1),
+                Text = "输入即过滤（路径/批次号前缀）  ↑↓ 浏览  Enter 详情进消息区  Esc 关闭"
+            };
+            historyFrame.Add(new Label { X = 1, Y = 0, Text = "过滤：" }, historyFilter, historySummary, historyList, historyFoot);
+
+            var historyEntries = new List<HistoryEntry>();
+
+            void ReloadHistory()
+            {
+                var keyword = historyFilter.Text?.ToString();
+                var entries = service.QueryHistory(new HistoryQuery
+                {
+                    Keyword = string.IsNullOrWhiteSpace(keyword) ? null : keyword.Trim(),
+                    Limit = 500
+                });
+                historyEntries = entries.ToList();
+                var width = win.Frame.Width > 0 ? win.Frame.Width - 4 : 100;
+                var lines = historyEntries.Select(e => BuildHistoryLine(e, width)).ToList();
+                historyList.Source = new ListWrapper<string>(
+                    new System.Collections.ObjectModel.ObservableCollection<string>(lines));
+                historyList.SelectedItem = lines.Count > 0 ? 0 : -1;
+                var total = service.QueryHistory(new HistoryQuery { Limit = 0 }).Count;
+                historySummary.Text =
+                    $"命中 {lines.Count} 条 / 共 {total} 条（当前批次 + 最近 30 个历史批次，只含终态段）";
+            }
+
+            // 不在这里调 Refresh()：它捕获的局部量（hint / announcedFinishes…）在下面才声明，
+            // 提前调用会 CS0165；面板的可见性与提示行由 500ms 的周期刷新接手，最多滞后半秒。
+            void OpenHistory()
+            {
+                historyFrame.Visible = true;
+                historyFilter.Text = "";
+                ReloadHistory();
+                historyFilter.SetFocus();
+            }
+
+            void CloseHistory()
+            {
+                historyFrame.Visible = false;
+                historyFilter.Text = "";
+                win.SetFocus();
+            }
+
+            void ToggleHistory()
+            {
+                if (historyFrame.Visible) CloseHistory(); else OpenHistory();
+            }
+
+            void ShowHistoryDetail()
+            {
+                var index = historyList.SelectedItem ?? -1;
+                if (index < 0 || index >= historyEntries.Count) return;
+                var entry = historyEntries[index];
+                var output = string.IsNullOrWhiteSpace(entry.OutputPath) ? "（无产物路径）" : entry.OutputPath;
+                PushMessage($"已处理 · {entry.Status} · {string.Join(" ; ", entry.Inputs)} → {output}");
+            }
+
+            // 过滤框输入即筛（TextField 拿到焦点，字符事件在这里落地）；Esc 关闭、↓ 进列表、Enter 看详情。
+            historyFilter.TextChanged += (_, _) => { if (historyFrame.Visible) ReloadHistory(); };
+            historyFilter.KeyDown += (_, key) =>
+            {
+                if (key.Equals(Key.Esc)) { CloseHistory(); key.Handled = true; return; }
+                if (key.Equals(Key.Enter)) { ShowHistoryDetail(); key.Handled = true; return; }
+                if (key.Equals(Key.CursorDown)) { historyList.SetFocus(); key.Handled = true; }
+            };
+            historyList.KeyDown += (_, key) =>
+            {
+                if (key.Equals(Key.Esc)) { CloseHistory(); key.Handled = true; return; }
+                if (key.Equals(Key.Enter)) { ShowHistoryDetail(); key.Handled = true; }
+            };
+
             var hint = new Label
             {
                 X = 1,
                 Y = Pos.AnchorEnd(1),
                 Width = Dim.Fill(1),
-                Text = "[Enter/F2] 添加  [F6] 模式  [F10] 设置  [F5] 开始  [F7] 暂停/继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [Ctrl+Y] 复制视图  [F12] 退出"
+                Text = "[Enter/F2] 添加  [F6] 模式  [F10] 设置  [F5] 开始  [F7] 暂停/继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [Ctrl+R] 已处理  [Ctrl+Y] 复制视图  [F12] 退出"
             };
 
-            win.Add(status, current, bar, list, batchInfo, messageBox, inputLabel, input, pickerLabel, pickerList, hint);
+            win.Add(status, current, bar, list, batchInfo, messageBox, inputLabel, input, pickerLabel, pickerList,
+                historyFrame, hint);
 
             var lastListSignature = "";
             // -y / --yes（FR-14）：预检无阻塞就自动开跑，不再等人按一下 Enter。一次性：用掉就置 false。
@@ -272,7 +357,9 @@ public static class QueueTui
                 var anyActive = batch is not null && batch.Segments.Any(s => s.State == SegmentState.Running);
                 var canceling = batch is not null && batch.Segments.Any(s => s.State == SegmentState.Running && s.CancelRequestedUtc is not null);
                 var hasFailed = batch is not null && batch.Segments.Any(s => s.State is SegmentState.Failed or SegmentState.Interrupted);
-                hint.Text = BuildHintLine(batch is null, paused, canceling, hasFailed, anyActive);
+                hint.Text = historyFrame.Visible
+                    ? "[过滤框] 输入关键字即筛选  ·  ↑↓/PgUp/PgDn 浏览  ·  Enter 详情  ·  Esc 关闭"
+                    : BuildHintLine(batch is null, paused, canceling, hasFailed, anyActive);
             }
 
             // 同一行输入框两用：add = 入队路径；output = 设置输出根。靠 purpose 区分，避免再堆一套控件。
@@ -1397,7 +1484,7 @@ public static class QueueTui
                 var command = MapFunctionKey(key);
 
                 // 拖入缓冲优先：功能键先结算掉前面那段字符，字符本身只入缓冲不立即执行。
-                if (input.Visible || pickerList.Visible)
+                if (input.Visible || pickerList.Visible || historyFrame.Visible)
                 {
                     if (dropBuffer.Length > 0) FlushDropBuffer();
                 }
@@ -1413,6 +1500,27 @@ public static class QueueTui
                     FlushDropBuffer();
                     // 缓冲里的字符可能已经打开了输入行/面板；后续按键按新状态重新判定。
                     if (pickerList.Visible) { key.Handled = true; return; }
+                }
+
+                // V3.29.50：Ctrl+R = 已处理文件面板。Ctrl 组合不受中文输入法影响，而 F1–F12 已经排满。
+                if (IsHistoryShortcut(key))
+                {
+                    ToggleHistory();
+                    key.Handled = true;
+                    return;
+                }
+
+                if (historyFrame.Visible)
+                {
+                    // Esc 关闭；字符留给过滤框（它持有焦点），功能键先收起面板再照常执行。
+                    if (key.Equals(Key.Esc))
+                    {
+                        CloseHistory();
+                        key.Handled = true;
+                        return;
+                    }
+                    if (!isFunction) return;
+                    CloseHistory();
                 }
 
                 // Ctrl+Y = 复制当前视图。F11 在 conhost 里会被终端的"全屏"抢走（实测按下去应用收不到），
@@ -1690,6 +1798,7 @@ public static class QueueTui
         "F4              清理已完成项（只影响队列展示，不删媒体）",
         "F6              选模式：实拍 / 电影 / MMD / 图片 / 音频",
         "F10             设置页：输出位置 / 冲突策略 / 顺序策略 / 分块与线程超时（字母 o 仍直接开输出）",
+        "Ctrl+R          已处理文件列表（当前批次 + 最近 30 个历史批次；输入关键字即过滤，Esc 关闭）",
         "Ctrl+Y          复制当前视图（状态、批次、队列、最近消息）到系统剪贴板",
         "F11             同上；Windows Terminal 里 F11 是全屏，会被终端抢走",
         "F1              本帮助",
@@ -1841,6 +1950,27 @@ public static class QueueTui
         if (!key.IsCtrl) return false;
         var code = key.KeyCode & ~(KeyCode.CtrlMask | KeyCode.ShiftMask | KeyCode.AltMask);
         return code == KeyCode.Y || (int)code == 0x19;
+    }
+
+    /// <summary>Ctrl+R = 已处理文件列表（V3.29.50）。与 Ctrl+Y 同理只看 KeyCode：Ctrl+R 的 rune 是 0x12。</summary>
+    internal static bool IsHistoryShortcut(Key key)
+    {
+        if (!key.IsCtrl) return false;
+        var code = key.KeyCode & ~(KeyCode.CtrlMask | KeyCode.ShiftMask | KeyCode.AltMask);
+        return code == KeyCode.R || (int)code == 0x12;
+    }
+
+    /// <summary>
+    /// 已处理列表的一行（V3.29.50）：时间 · 类型 · 状态 · 文件（单文件带产物/源百分比）。
+    /// 抽成纯函数是为了自检直接断言这几段都在，不靠人眼看界面。
+    /// </summary>
+    internal static string BuildHistoryLine(HistoryEntry entry, int width = 100)
+    {
+        var at = entry.EffectiveUtc.ToLocalTime().ToString("MM-dd HH:mm:ss");
+        var status = entry.Status.Length > 20 ? entry.Status[..19] + "…" : entry.Status;
+        var ratio = entry.RatioPercent is { } percent ? $" {percent:0}%" : "";
+        var line = $"{at}  {MediaKinds.KindLabel(entry.Kind)}  {status,-20}  {entry.DisplayName}{ratio}";
+        return width > 4 && line.Length > width ? line[..(width - 1)] + "…" : line;
     }
 
     private static bool IsFunctionKey(Key key) =>
@@ -2102,12 +2232,12 @@ public static class QueueTui
     /// </summary>
     internal static string BuildHintLine(bool noBatch, bool paused, bool canceling, bool hasFailed, bool running)
     {
-        if (canceling) return "取消中…再按 F8 立即终止";
-        if (noBatch) return "Enter/F2 添加  ·  F6 模式  ·  F10 设置  ·  F1 帮助  ·  F12 退出";
-        if (paused) return "Space 继续  ·  F9 取消整批  ·  F10 设置  ·  F1 帮助  ·  F12 退出";
-        if (running) return "Space 暂停  ·  F8 停当前  ·  F9 取消整批" + (hasFailed ? "  ·  F3 重试失败" : "");
+        if (canceling) return "取消中…再按 F8 立即终止  ·  Ctrl+R 已处理";
+        if (noBatch) return "Enter/F2 添加  ·  F6 模式  ·  F10 设置  ·  Ctrl+R 已处理  ·  F1 帮助  ·  F12 退出";
+        if (paused) return "Space 继续  ·  F9 取消整批  ·  F10 设置  ·  Ctrl+R 已处理  ·  F1 帮助  ·  F12 退出";
+        if (running) return "Space 暂停  ·  F8 停当前  ·  F9 取消整批" + (hasFailed ? "  ·  F3 重试失败" : "") + "  ·  Ctrl+R 已处理";
         return "Enter/F2 添加  ·  F5 开始（先预检）  ·  F6 模式  ·  F10 设置  ·  F4 清理"
-               + (hasFailed ? "  ·  F3 重试失败" : "") + "  ·  F12 退出";
+               + (hasFailed ? "  ·  F3 重试失败" : "") + "  ·  Ctrl+R 已处理  ·  F12 退出";
     }
 
     /// <summary>汇总页正文（FR-8）。数字全部来自 Batch.Summarize，失败列表按段序取前 8 条。</summary>

@@ -213,6 +213,15 @@ public sealed class QueueService : IDisposable
     public Batch? CurrentBatch { get { lock (_gate) return _snapshot.CurrentBatch; } }
     public IReadOnlyList<Batch> History { get { lock (_gate) return _snapshot.History.ToList(); } }
 
+    /// <summary>
+    /// 已处理文件列表（V3.29.50）：在 _gate 内把当前批次 + 历史批次摊成不可变记录再交给调用方。
+    /// 界面不重跑 Collect、也不拿批次的活引用——否则 worker 正在 Add 段时界面枚举会抛"集合已修改"。
+    /// </summary>
+    public IReadOnlyList<HistoryEntry> QueryHistory(HistoryQuery? query = null)
+    {
+        lock (_gate) return HistoryIndex.Collect(_snapshot, query);
+    }
+
     /// <summary>正在跑的段的**可变引用**。界面禁止使用，改走 <see cref="QueueViewSnapshot.Running"/>。</summary>
     public Segment? RunningSegment { get { lock (_gate) return _runningGroup?.Segments.FirstOrDefault(); } }
 

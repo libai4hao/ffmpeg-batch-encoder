@@ -1,5 +1,15 @@
 # Changelog
 
+## V3.29.50 — 已处理文件列表：能查、能筛，但不新增台账（2026-12-08）
+
+队列以前只能看批次摘要，"刚才那个文件到底处理成什么样了"要么翻 TUI 列表（跑完就滚走），要么去日志目录找按批次落盘的 `report-*.csv`。这版补上一条只读的检索通道：CLI 的 `fbe-queue history` 和 TUI 的 `Ctrl+R` 面板，两者同一份数据。
+
+- **数据来源刻意收窄**：只聚合快照里现成的批次（当前批次 + `Retention.HistoryLimit = 30` 个历史批次），不新建持久台账、不解析 `jobs/*.result.json`、不读文件系统。`Batch.Segments[]` 已经带 `Inputs / Kind / State / FileStatus / SkipReason / FailureReason / OutputPath / SourceBytes / OutputBytes / StartedUtc / FinishedUtc / Attempt`，摊开就是"已处理文件"，再存一份就要自己清理，而 30 个之外的批次连 jobs 文件都被保留策略删了；真要跨月追溯用引擎的 `report-*.csv`。
+- **`Fbe.Queue.Core/History.cs`**：`HistoryEntry`（段粒度，`DisplayName` 多文件写"首个 等 N 个"，`RatioPercent`/`Seconds` 缺一端给 null，`Note` 取 SkipReason→FailureReason→Message，`EffectiveUtc` 完成→开始→建批）、`HistoryQuery`（Keyword / Statuses / SinceUtc / UntilUtc / BatchId / Kind / Mode / Limit，默认 300、0 = 不限）、`HistoryIndex.Collect`（当前批次 + 历史按 Id 去重、只收终态、按 `EffectiveUtc` 新→旧再截断）、`NormalizeStatus`（引擎 `FileStatus` 优先，否则 Completed→SUCCESS / Skipped→SKIPPED / Failed→FAILED…）、`MatchesStatus`（完全相等或"前缀 + 下划线"：`SKIPPED` 命中 `SKIPPED_*`，而 `SKIP` 不命中——少打一个字母也算就是灾难）、`SplitStatuses`。`QueueService.QueryHistory` 在 `_gate` 内取快照，命令行与界面共用一份过滤逻辑。
+- **CLI `history`**：位置参数是路径关键字，`--status` / `--since` / `--until` / `--batch` / `--kind` / `--limit`（`--mode` 复用原选项），`--json` 给机读（camelCase、ISO-8601 UTC、缺字节数给 null 而不是 0）。时间只认 `yyyy-MM-dd`、`yyyy-MM-dd HH:mm[:ss]`、`yyyy-MM-ddTHH:mm[:ss]`，按本地时间换算 UTC，纯日期的 `--until` 补到当天最后一刻；认不出来就报用法错，绝不猜。表格宽度 <120 时先砍批次列，路径是主角。
+- **TUI `Ctrl+R`**：覆盖层（FrameView）而不是嵌套窗口——这套 TUI 里嵌套 `Application.Run` 已经踩过坑。顶部过滤框输入即筛（路径/批次号前缀），↑↓ 浏览、Enter 把完整路径推进消息区、Esc 关闭；功能键先收起面板再照常执行，字符留给过滤框。选 `Ctrl+R` 是因为中文输入法会吞单字母热键，而 F1–F12 已经排满（F11 还被 Windows Terminal 当全屏）。
+- **验证**：`selftest` 190→199（9 项新断言：终态聚合与批次去重、时间排序、状态归一、前缀语义、四个关键字维度、类型/模式/时间窗叠加、上限截断、列表行口径、`Ctrl+R` 判定）；`--engines` 212→221；新增 `Test-Queue-History.ps1` 14 项（构造快照 → 真 exe 跑表格/JSON/空结果/非法 `--since`）；`Test-Docs-Consistency` 44/44。
+
 ## V3.29.49 — pr.yml engines 首次真实运行：vips 包根本不存在（2026-12-08）
 
 V3.29.47 删掉 `continue-on-error` 之后，第一件事不是等 PR，而是手动 dispatch 一次（`workflow_dispatch` 本来就在触发器里）。第一次运行（run 48028672349）就红了，红在环境而不是代码：verify 绿，engines 挂在 `choco install ffmpeg vips` 这步——社区源里没有名为 `vips` 的包，而这行从 V3.29.26 加进 workflow 起就没成功过，一直被 `continue-on-error` 盖着。**这就是"PR 绿 ≠ 引擎通过"的具体样子：门禁看起来在，实际每一步都在失败，只是没人看结论。**

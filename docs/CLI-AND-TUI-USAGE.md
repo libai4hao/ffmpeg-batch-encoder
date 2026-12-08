@@ -1,6 +1,6 @@
 # CLI 与 TUI 使用文档
 
-适用版本：V3.29.49（2026-12-08）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
+适用版本：V3.29.50（2026-12-08）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
 
 ## 0. 先说结论：引擎脚本没有交互，队列前端是独立的 TUI
 
@@ -204,6 +204,22 @@ notepad .\night-batch.json
 
 只读 PDH 计数器，不参与编码；没有传感器时温度列留空而不是写 0。
 
+### 3.12 已处理文件（history）
+
+```powershell
+fbe-queue history                      # 当前批次 + 最近 30 个历史批次的终态文件
+fbe-queue history D:\out                # 路径关键字（输入/输出路径都算，也认批次号前缀）
+fbe-queue history --status skipped     # SKIPPED 命中 SKIPPED_*（SKIP 不算）
+fbe-queue history --since 2026-12-01 --until 2026-12-08 --kind video
+fbe-queue history --batch hist3333 --limit 50
+fbe-queue history pics --json          # 机读：camelCase、ISO-8601 UTC、缺字节给 null
+```
+
+数据只聚合队列快照里现成的批次（当前批次 + `Retention.HistoryLimit = 30` 个历史批次），不新建台账、
+不读 `jobs/*.result.json`、不碰文件系统；粒度是段，只收终态（完成/跳过/失败/取消/中断）。
+时间按本地时间理解、换算 UTC 再筛，`--until` 只给日期时含当天最后一刻。超出 30 个批次要追溯，
+用引擎按批次写的 `report-*.csv`。TUI 侧同一份数据在 `Ctrl+R` 面板（输入即过滤）。
+
 ## 4. TUI：现状与自建接法
 
 ### 4.1 现状
@@ -226,6 +242,8 @@ notepad .\night-batch.json
   派发时按段的类型选引擎，`-ChunkSize` 只在同类型内合并，图片段永远单独成组。规则与已知限制见
   `docs/PRD-V3.26.0-MIXED-BATCH.md`，流程图见 `docs/MIXED-BATCH-FLOW.md`。
   TUI 支持整屏复制：`Ctrl+Y`（或 `F11`，在 Windows Terminal 里 `F11` 会被全屏抢走）把状态/批次/队列/最近消息送进剪贴板；启动时已关闭鼠标捕获，也可以直接拖选复制。
+  已处理文件（V3.29.50）：`Ctrl+R` 打开覆盖层，过滤框输入即筛（路径/批次号前缀），↑↓ 浏览、Enter 把完整路径放进消息区、Esc 关闭；
+  数据与 `fbe-queue history` 同源（当前批次 + 最近 30 个历史批次的终态段），不额外落盘。
 
 ### 4.2 队列机器接口（三个引擎共用）
 

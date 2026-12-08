@@ -164,7 +164,8 @@ $countedTests = @(
     @{ Name = "Test-Manifest-Migration.ps1"; StaticReliable = $true },
     @{ Name = "Test-Resume-Fingerprint.ps1"; StaticReliable = $true },
     @{ Name = "Test-Media-Contract.ps1"; StaticReliable = $false },
-    @{ Name = "Test-Queue-Machine-Interface.ps1"; StaticReliable = $true }
+    @{ Name = "Test-Queue-Machine-Interface.ps1"; StaticReliable = $true },
+    @{ Name = "Test-Queue-History.ps1"; StaticReliable = $false }
 )
 foreach ($spec in $countedTests) {
     $name = $spec["Name"]

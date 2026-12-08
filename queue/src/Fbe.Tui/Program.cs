@@ -1,4 +1,5 @@
-﻿using System.IO.Pipes;
+﻿using System.Globalization;
+using System.IO.Pipes;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -153,6 +154,10 @@ public static class Program
 
                 case "status":
                     return StatusCommand(stateDir);
+
+                case "history":
+                    // V3.29.50：已处理文件列表（只聚合快照里的当前批次 + 最近 30 个历史批次）。
+                    return HistoryCommand(stateDir, parsed);
 
                 case "probe":
                     return ProbeCommand(parsed.Paths);
@@ -330,6 +335,53 @@ public static class Program
                     parsed.AudioFallback = fallbackArg;
                     break;
                 }
+                // history 的检索条件（V3.29.50）。时间按本地时间输入、这里换算成 UTC；
+                // 只给日期的 --until 补到当天最后一刻，"截至 12-08"才真的包含 12-08 一整天。
+                case "--status":
+                    if (i + 1 >= args.Length) return parsed.Fail("--status 需要状态名，例如 SUCCESS 或 SKIPPED（逗号分隔多个；SKIPPED 命中所有 SKIPPED_*）");
+                    parsed.HistoryStatus = args[++i];
+                    break;
+                case "--since":
+                case "--until":
+                {
+                    if (i + 1 >= args.Length) return parsed.Fail($"{token} 需要时间，例如 2026-12-08 或 \"2026-12-08 18:30\"");
+                    var rawTime = args[++i];
+                    if (!TryParseHistoryTime(rawTime, out var utcTime, out var dateOnly))
+                    {
+                        return parsed.Fail($"看不懂的时间：{rawTime}；支持 yyyy-MM-dd、yyyy-MM-dd HH:mm、yyyy-MM-ddTHH:mm:ss（按本地时间理解）");
+                    }
+                    if (token == "--since") parsed.SinceUtc = utcTime;
+                    else parsed.UntilUtc = dateOnly ? utcTime.AddDays(1).AddTicks(-1) : utcTime;
+                    break;
+                }
+                case "--batch":
+                    if (i + 1 >= args.Length) return parsed.Fail("--batch 需要批次 Id（可只给前几位）");
+                    parsed.HistoryBatch = args[++i];
+                    break;
+                case "--kind":
+                {
+                    if (i + 1 >= args.Length) return parsed.Fail("--kind 需要 video / image / audio");
+                    var kindArg = args[++i].Trim().ToLowerInvariant();
+                    parsed.HistoryKind = kindArg switch
+                    {
+                        "video" or "视频" => MediaKind.Video,
+                        "image" or "图片" => MediaKind.Image,
+                        "audio" or "音频" => MediaKind.Audio,
+                        _ => MediaKind.None
+                    };
+                    if (parsed.HistoryKind == MediaKind.None) return parsed.Fail($"未知媒体类型：{kindArg}；可选 video / image / audio");
+                    break;
+                }
+                case "--limit":
+                {
+                    if (i + 1 >= args.Length) return parsed.Fail("--limit 需要条数");
+                    if (!int.TryParse(args[++i], out var historyLimit) || historyLimit < 0)
+                    {
+                        return parsed.Fail("--limit 必须是不小于 0 的整数（0 = 不限）");
+                    }
+                    parsed.HistoryLimit = historyLimit;
+                    break;
+                }
                 case "--order":
                 {
                     if (i + 1 >= args.Length) return parsed.Fail("--order 需要 video-first 或 as-added");
@@ -482,6 +534,14 @@ public static class Program
         public List<string> Paths { get; } = new();
         public List<string> Flags { get; } = new();
         public string? Error { get; set; }
+
+        // history 检索条件（V3.29.50）：只在 history 命令里用，其它命令忽略。
+        public string? HistoryStatus { get; set; }
+        public string? HistoryBatch { get; set; }
+        public MediaKind? HistoryKind { get; set; }
+        public int? HistoryLimit { get; set; }
+        public DateTime? SinceUtc { get; set; }
+        public DateTime? UntilUtc { get; set; }
 
         internal ParsedArgs Fail(string message)
         {
@@ -741,6 +801,144 @@ public static class Program
         return $"{span.Seconds} 秒";
     }
 
+    /// <summary>
+    /// history 命令（V3.29.50）：把快照摊成"已处理文件"列表，按条件过滤后打印表格或 JSON。
+    /// 只读队列状态目录，不跑引擎、不碰媒体文件——批次正在跑时也能查（已完成的段已经在快照里）。
+    /// </summary>
+    private static int HistoryCommand(string stateDir, ParsedArgs parsed)
+    {
+        var store = new QueueStore(stateDir);
+        var snapshot = store.Load();
+        var query = new HistoryQuery
+        {
+            Keyword = parsed.Paths.Count > 0 ? string.Join(" ", parsed.Paths) : null,
+            BatchId = parsed.HistoryBatch,
+            Kind = parsed.HistoryKind,
+            Mode = parsed.Mode,
+            SinceUtc = parsed.SinceUtc,
+            UntilUtc = parsed.UntilUtc,
+            Limit = parsed.HistoryLimit ?? 300
+        };
+        foreach (var token in HistoryIndex.SplitStatuses(parsed.HistoryStatus)) query.Statuses.Add(token);
+
+        var entries = HistoryIndex.Collect(snapshot, query);
+
+        if (parsed.Flags.Contains("--json"))
+        {
+            // 机器接口：字段名 camelCase、时间 ISO-8601（UTC），缺的字节数就给 null，不填 0 冒充"量过"。
+            var payload = entries.Select(e => new
+            {
+                batchId = e.BatchId,
+                batchCreatedUtc = e.BatchCreatedUtc.ToString("O"),
+                segmentId = e.SegmentId,
+                attempt = e.Attempt,
+                kind = e.Kind.ToString(),
+                mode = e.Mode,
+                status = e.Status,
+                state = e.State.ToString(),
+                inputs = e.Inputs,
+                output = e.OutputPath,
+                sourceBytes = e.SourceBytes,
+                outputBytes = e.OutputBytes,
+                ratioPercent = e.RatioPercent is { } ratio ? Math.Round(ratio, 1) : (double?)null,
+                startedUtc = e.StartedUtc?.ToString("O"),
+                finishedUtc = e.FinishedUtc?.ToString("O"),
+                seconds = e.Seconds is { } seconds ? Math.Round(seconds, 1) : (double?)null,
+                note = e.Note
+            }).ToList();
+            var options = new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+                DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+            };
+            Console.WriteLine(JsonSerializer.Serialize(payload, options));
+            return 0;
+        }
+
+        if (entries.Count == 0)
+        {
+            Console.WriteLine("没有匹配的已处理文件。");
+            Console.WriteLine("  范围：当前批次 + 最近 30 个历史批次（更早的批次连 jobs 文件都被保留策略清掉了）。");
+            Console.WriteLine("  看全部：fbe-queue history    按状态：--status SKIPPED    按路径：fbe-queue history \"关键字\"");
+            return 0;
+        }
+
+        // 窄终端先砍"批次/耗时"，再把文件列收窄；路径是这张表的主角，不能被挤没。
+        var width = 120;
+        try { if (Console.WindowWidth > 0) width = Console.WindowWidth; } catch { /* 重定向时拿不到宽度 */ }
+        var showBatch = width >= 120;
+
+        var header = showBatch
+            ? $"{"时间",-19}  {"类型",-4}  {"状态",-20}  {"源 → 产物",-24}  {"耗时",-6}  {"批次",-8}  文件"
+            : $"{"时间",-19}  {"类型",-4}  {"状态",-20}  {"源 → 产物",-24}  {"耗时",-6}  文件";
+        Console.WriteLine(header);
+        var used = showBatch ? 19 + 2 + 4 + 2 + 20 + 2 + 24 + 2 + 6 + 2 + 8 + 2 : 19 + 2 + 4 + 2 + 20 + 2 + 24 + 2 + 6 + 2;
+        var nameWidth = Math.Max(12, width - used);
+
+        foreach (var entry in entries)
+        {
+            var at = entry.EffectiveUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+            var kind = MediaKinds.KindLabel(entry.Kind);
+            var status = Clip(entry.Status, 20);
+            // 体积列用紧凑写法（去掉单位前的空格）：24 列里要同时放下"源 → 产物"和百分比。
+            var size = entry.SourceBytes is { } src && entry.OutputBytes is { } dst
+                ? $"{FormatBytesCompact(src)}→{FormatBytesCompact(dst)}" + (entry.RatioPercent is { } r ? $" {r:0}%" : "")
+                : "—";
+            var took = entry.Seconds is { } sec ? $"{sec:0}s" : "—";
+            var name = entry.DisplayName;
+            // 说明与状态重复时不再抄一遍（SKIPPED_* 的 SkipReason 往往就是状态本身）。
+            if (!string.IsNullOrWhiteSpace(entry.Note)
+                && !string.Equals(entry.Note.Trim(), entry.Status, StringComparison.OrdinalIgnoreCase))
+            {
+                name += $"  （{Clip(entry.Note.Trim(), 40)}）";
+            }
+            name = Clip(name, nameWidth);
+            var row = showBatch
+                ? $"{at,-19}  {kind,-4}  {status,-20}  {Clip(size, 24),-24}  {took,-6}  {entry.BatchId[..Math.Min(8, entry.BatchId.Length)],-8}  {name}"
+                : $"{at,-19}  {kind,-4}  {status,-20}  {Clip(size, 24),-24}  {took,-6}  {name}";
+            Console.WriteLine(row);
+        }
+
+        Console.WriteLine();
+        Console.WriteLine($"共 {entries.Count} 条" + (entries.Count >= (parsed.HistoryLimit ?? 300) ? "（已达 --limit，可能还有更早的：加 --limit 0 看全部）" : "") +
+                          "；范围 = 当前批次 + 最近 30 个历史批次。");
+        return 0;
+    }
+
+    /// <summary>紧凑体积：FormatBytes 的 "976.56 KB" → "976.56KB"，给窄表格省两列。</summary>
+    private static string FormatBytesCompact(long bytes) => FormatBytes(bytes).Replace(" ", "");
+
+    /// <summary>按显示宽度截断（中文按 2 列算不好精确，这里按字符数截，只求不撑破列）。</summary>
+    private static string Clip(string text, int width)
+    {
+        if (width <= 1 || text.Length <= width) return text;
+        return text[..(width - 1)] + "…";
+    }
+
+    /// <summary>
+    /// history 的 --since / --until 解析（V3.29.50）：只认明确格式，认不出就报用法错——猜时间比报错更坏。
+    /// 输入按本地时间理解，换 UTC 存进查询；只给日期的形态要告诉调用方，--until 好补到当天最后一刻。
+    /// </summary>
+    private static bool TryParseHistoryTime(string text, out DateTime utc, out bool dateOnly)
+    {
+        utc = default;
+        dateOnly = false;
+        var trimmed = text.Trim();
+        var formats = new[]
+        {
+            "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd",
+            "yyyy-MM-ddTHH:mm:ss", "yyyy-MM-ddTHH:mm"
+        };
+        if (!DateTime.TryParseExact(trimmed, formats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var local))
+        {
+            return false;
+        }
+        dateOnly = trimmed.Length == 10;
+        utc = DateTime.SpecifyKind(local, DateTimeKind.Local).ToUniversalTime();
+        return true;
+    }
+
     private static int Usage(string? error = null)
     {
         if (error is not null) Console.Error.WriteLine(error);
@@ -760,6 +958,11 @@ public static class Program
               fbe-queue <模式> <路径...>          等价于 add，并把模式一起定下（见下）
               fbe-queue add <路径...>             入队，沿用上次的模式与输出方式
               fbe-queue status                    队列摘要（含模式与输出方式）
+              fbe-queue history [关键字] [--status 状态] [--since 时间] [--until 时间]
+                                [--batch 前缀] [--kind video|image|audio] [--mode 模式] [--limit N] [--json]
+                                                  已处理文件列表：当前批次 + 最近 30 个历史批次里的终态段，
+                                                  一个段一行（图片分块会显示"首个 等 N 个文件"）；
+                                                  关键字匹配输入/输出路径（不区分大小写）或批次号前缀
               fbe-queue preflight [模式] <路径...> [--out <目录> | --here] [--json]
                                                   预检：分流几个、跳过几个、源大小、预计耗时；
                                                   退出码 0 可跑 / 1 有阻塞 / 2 用法错
@@ -805,6 +1008,13 @@ public static class Program
                                    只写默认设置，对已入队的批次没有影响
               --chunk-size <N>     视频/音频一次派发最多合并 N 个文件（默认 1 = 每文件一个进程）；
                                    只对之后新建的批次生效，已入队的批次设置已锁定
+              --status <状态>      history 过滤：SUCCESS / FAILED / SKIPPED / CANCELLED / INTERRUPTED，
+                                   逗号分隔多个；SKIPPED 命中所有 SKIPPED_*（大小写不敏感）
+              --since <时间>       history 过滤：只看这个时刻之后（含）处理的，本地时间
+              --until <时间>       history 过滤：只看这个时刻之前（含）处理的；只给日期则包含当天整天
+              --batch <Id>         history 过滤：按批次 Id 前缀
+              --kind <类型>        history 过滤：video / image / audio
+              --limit <N>          history 最多列 N 条（默认 300，0 = 不限；按时间从新到旧）
               --force-unstable     稳定判定没过（仍在写入）的文件也收进队列；会在消息里单独点名
               -y / --yes           无人值守执行：有路径时不开 TUI，入队 → 预检 → 开跑 → 等全部段终态；
                                    退出码 0 全成功/跳过，1 有失败，2 用法/配置/阻断（未开跑），130 被 Ctrl+C 取消
@@ -813,7 +1023,7 @@ public static class Program
 
             TUI 按键（功能键为主，中文输入法会吞掉单字母）：
               Enter/F2 添加  F5 开始  F7 暂停/继续  F8 取消当前  F9 取消整批  F3 重试  F4 清理
-              F6 选模式  F10 选输出方式  F12 退出
+              F6 选模式  F10 选输出方式  Ctrl+R 已处理文件（可输入关键字过滤）  F12 退出
               （英文输入下 a s p c C r x m o q 同样可用）
             """);
         // 用法错统一 2（与 preflight、命名管道请求被拒同一口径），0 只留给 help。

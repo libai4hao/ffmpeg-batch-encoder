@@ -1,6 +1,6 @@
 # fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.49（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.50（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 定下的 TUI 单类型批次口径（单类型锁、拖放只入队、不移动源文件）。
 
@@ -26,8 +26,10 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe add D:\Videos\2026                      # 沿用上次模式/输出方式
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe status
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 190 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 212 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history                                  # 已处理文件（当前批次 + 最近 30 个历史批次）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history --status skipped --since 2026-12-01   # 按状态/时间检索
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 199 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 221 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -52,6 +54,11 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--replace-untracked` | **一次性**（不写默认设置）：源目录输出下，连"没有本工具清单的同名产物"也替换（引擎 `-ReplaceUntracked`，视频/音频/图片同一口径；临时文件 + 原子替换，失败回滚，替换后写回清单）。默认跳过，因为那个文件可能是真正的同名源 | 关 |
 | `--replace-source` / `--replace-original` | 不存在：本工具从不替换源文件，给了会直接报用法错误并解释三个概念（输出到源目录 / 覆盖产物 / 覆盖无清单产物） | — |
 | `--order` | 组间派发顺序：`video-first`（视频 → 音频 → 图片）或 `as-added` | `video-first` |
+| `--status` | 只对 `history` 生效：状态过滤，逗号/分号/空格分隔；`SKIPPED` 命中所有 `SKIPPED_*`，而 `SKIP` 不命中（不做纯前缀匹配） | 不过滤 |
+| `--since` / `--until` | 只对 `history` 生效：时间窗，按**本地时间**理解再换算 UTC；认 `yyyy-MM-dd`、`yyyy-MM-dd HH:mm[:ss]`、`yyyy-MM-ddTHH:mm[:ss]`，只给日期的 `--until` 含当天最后一刻 | 不限 |
+| `--batch` | 只对 `history` 生效：批次 Id 前缀 | 不限 |
+| `--kind` | 只对 `history` 生效：媒体类型 `video` / `image` / `audio` | 不限 |
+| `--limit` | 只对 `history` 生效：最多返回多少条（新→旧），`0` = 不限 | 300 |
 
 **第一个位置参数可以直接是模式名**：`fbe-queue movie D:\in --out D:\Encoded` 等价于
 `fbe-queue add D:\in --mode video-movie --output D:\Encoded`。判据是这个词不是已存在的文件/目录，
@@ -137,6 +144,13 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 产物体积不预估——没有码率模型就不该编一个数。注意 `-Plan` 的 `skipReason` 在计划态是动作标签
 （`ENCODE_AS_IS` / `ENCODE_WITH_SCALE`），只有 `SKIPPED_*` 才算"会被跳过"。
 
+**已处理文件（V3.29.50）**：`fbe-queue history [关键字] [--status …] [--since …] [--until …] [--batch …] [--kind …] [--limit N]`
+查"刚才那个文件处理成什么样了"——数据只聚合队列快照里现成的批次（当前批次 + `Retention.HistoryLimit = 30` 个历史批次），
+不新建台账、不读 `jobs/*.result.json`、不碰文件系统；粒度是段（图片分块一段带多个文件时显示"首个 等 N 个"），只收终态段
+（完成/跳过/失败/取消/中断）。四个检索维度：路径关键字（输入或输出路径，也认批次号前缀）、`--status`（前缀语义）、
+`--since` / `--until`（本地时间换算 UTC）、`--batch` / `--kind` / `--mode`。`--json` 给机读（camelCase、ISO-8601 UTC、
+缺字节数给 null 而不是 0）。TUI 侧是 `Ctrl+R` 面板，同一份数据、输入即过滤。超过 30 个批次要追溯，用引擎按批次写的 `report-*.csv`。
+
 **动漫参数已定稿（V3.29.4，此前 V3.28.2–V3.29.3 标临时）**：`video-anime`（别名 `anime` / `动漫`）沿用 `movie` 的 profile 与 AMF QP 22/24。
 0.46 Mbps 与 3.47 Mbps 两档码率、各两轮带 VMAF 的扫描都指向 movie 是平衡档，所以 `temporary` 已摘，
 预检与界面不再提示"参数临时"；证据见 `docs/2026-12-06-anime-params.md`。
@@ -185,6 +199,7 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 | `F3` | `r` | 重试失败/中断/取消的段（新 attempt，不复用旧 partial） |
 | `F4` | `x` | 清理完成项（只影响队列展示，不删媒体、sidecar 或报告） |
 | `F11` / `Ctrl+Y` | — | 复制当前视图（状态、批次、队列、最近消息）到系统剪贴板 |
+| `Ctrl+R` | — | 已处理文件面板（V3.29.50）：当前批次 + 最近 30 个历史批次的终态段；顶部过滤框输入即筛（路径/批次号前缀），↑↓ 浏览，Enter 把完整路径放进消息区，Esc 关闭 |
 | `F1` | — | 按键帮助（键位表 + 当前状态下的注意事项） |
 | F12 | q | 退出 |
 
@@ -324,9 +339,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=190 engines=212 -->
+<!-- queue-selftest: core=199 engines=221 -->
 
-`fbe-queue selftest`（190 项核心）与 `fbe-queue selftest --engines`（共 212 项）覆盖：
+`fbe-queue selftest`（199 项核心）与 `fbe-queue selftest --engines`（共 221 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、同名词文件夹在场时模式优先、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external、未知选项直接报错、`--` 之后的词当路径）、命名管道（请求体透传 `--chunk-size` / `--order` / `--audio-fallback` / 两个一次性开关、回执按 Accepted/Rejected 算退出码、参数非法时服务端整批拒绝）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、
@@ -335,7 +350,7 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 运行中拒绝其它类型、取消当前段（exit 90 / Cancelled）、取消后无 partial 残留、
 取消回退（作业对象绑定失败仍能强杀、绑定成功但 Terminate 失败时回退进程树、强杀只执行一次、未注册组不谎报成功、
 强杀清理只删登记的 `*.partial*` 而不碰真实产物与未登记文件）、
-`ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定（整批只等一个窗口 + 多次采样抓住仍在写入的文件 + ForceUnstable 收下并单独记账）、展示口径（完成行比率/耗时、失败行关键原因、跳过单独计数、汇总行总耗时与成功/跳过/失败/待处理/共 N/总节省、输出变大写体积增加、字节按 MB 或 GB 格式化、收益不足的跳过行说人话——给体积变化与重试次数而不甩状态码原文）、线程口径（默认 -1 自动半核、队列显式透传、自定义值不改写）、保留策略（裁到 30 个批次 / 只删已知后缀的陈旧 jobs 文件 / 启动收敛 / `history-pruned` 留痕）、
+`ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定（整批只等一个窗口 + 多次采样抓住仍在写入的文件 + ForceUnstable 收下并单独记账）、展示口径（完成行比率/耗时、失败行关键原因、跳过单独计数、汇总行总耗时与成功/跳过/失败/待处理/共 N/总节省、输出变大写体积增加、字节按 MB 或 GB 格式化、收益不足的跳过行说人话——给体积变化与重试次数而不甩状态码原文）、已处理文件（只收终态、当前批次与历史去重、状态前缀语义、四维过滤、上限截断与列表行口径）、线程口径（默认 -1 自动半核、队列显式透传、自定义值不改写）、保留策略（裁到 30 个批次 / 只删已知后缀的陈旧 jobs 文件 / 启动收敛 / `history-pruned` 留痕）、
 多行粘贴（每行一个、路径带空格、带不带引号）、无人值守覆盖只作用于本次、全程源文件 SHA-256 不变、
 队列快照不写入源目录。
 
@@ -350,5 +365,5 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 运行中拒绝其它类型、取消当前段（exit 90 / Cancelled）、取消后无 partial 残留、
 取消回退（作业对象绑定失败仍能强杀、绑定成功但 Terminate 失败时回退进程树、强杀只执行一次、未注册组不谎报成功、
 强杀清理只删登记的 `*.partial*` 而不碰真实产物与未登记文件）、
-`ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定（整批只等一个窗口 + 多次采样抓住仍在写入的文件 + ForceUnstable 收下并单独记账）、展示口径（完成行比率/耗时、失败行关键原因、跳过单独计数、汇总行总耗时与成功/跳过/失败/待处理/共 N/总节省、输出变大写体积增加、字节按 MB 或 GB 格式化、收益不足的跳过行说人话——给体积变化与重试次数而不甩状态码原文）、线程口径（默认 -1 自动半核、队列显式透传、自定义值不改写）、保留策略（裁到 30 个批次 / 只删已知后缀的陈旧 jobs 文件 / 启动收敛 / `history-pruned` 留痕）、全程源文件 SHA-256 不变、
+`ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定（整批只等一个窗口 + 多次采样抓住仍在写入的文件 + ForceUnstable 收下并单独记账）、展示口径（完成行比率/耗时、失败行关键原因、跳过单独计数、汇总行总耗时与成功/跳过/失败/待处理/共 N/总节省、输出变大写体积增加、字节按 MB 或 GB 格式化、收益不足的跳过行说人话——给体积变化与重试次数而不甩状态码原文）、已处理文件（只收终态、当前批次与历史去重、状态前缀语义、四维过滤、上限截断与列表行口径）、线程口径（默认 -1 自动半核、队列显式透传、自定义值不改写）、保留策略（裁到 30 个批次 / 只删已知后缀的陈旧 jobs 文件 / 启动收敛 / `history-pruned` 留痕）、全程源文件 SHA-256 不变、
 队列快照不写入源目录。
