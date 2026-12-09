@@ -1,7 +1,8 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.57
+Package version: 3.29.58
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.57): §4.4 的入口层落地（R1 最后一项的前半）。新增 `--list <文件>` 与 `--stdin`：每行一个路径、空行与 `#` 注释跳过，Everything 的"复制完整路径"与 `dir /b | fbe-queue add --stdin` 都能直接喂——以前几百个路径会撞 CreateProcess 的 32767 字符上限。清单里的带空格/方括号路径先补引号再交给下游，避免被拖拽粘贴那条通道按空格拆散（原样测试：`D:\in\不存在 的 文件.mkv` 以前被拆成 3 条不存在的路径，现在算 1 条）。新 `fbe-queue-add.cmd` 是"发送到"菜单的薄包装：与 exe 同级时直接调用、在仓库里退回构建输出目录，无参数时给用法并退出 2（不会拉起一个等输入的 TUI），退出码原样透传。帮助文本补两项并删掉 `--manifest-dir` 那句已过时的"有实例在跑时不能改"。验证：`selftest` 221→226（含 5000 路径不截断、`#` 注释、cmd 无参数退出 2）、`--engines` 244→249、`Test-Docs-Consistency.ps1` 44/44。§4.4 剩下的 `QueueService.Intake` 拆分未做。
+Consistency (V3.29.58): §4.4 的另一半落地——`QueueService` 按职责拆 partial（ARCHITECTURE §4.2 第 1 行）。`Add` / `ApplyAddLocked`（建批、混合确认、类型筛选）/ `ApplyMirrorRootLocked`（划镜像根）/ `KnownPaths` / `KnownPathsLocked` 与四段用户文案搬进 `QueueService.Intake.cs`，主文件 1941 → 1492 行。只拆文件不拆类型：状态仍在同一批字段里、锁仍是同一把 `_gate`，调用顺序（扫描在锁外、`ApplyAddLocked` 在锁内）与并发约束不变。同版补上 §4.2 要求的反射自检：`Segment` / `BatchSettings` / `Batch` 的每个可写属性都改成探测值后克隆、逐属性比对，漏复制会直接点名（反向验证：删掉 `Segment.Clone` 里一行 `CancelRequestedUtc`，自检立刻报 `Segment.CancelRequestedUtc：一边是 null`）；另加两条：拆完 `Add` / `ApplyAddLocked` / `KnownPathsLocked` 仍在同一个 `QueueService` 类型上、没有另立 Intake 类型，以及"每个 `RejectReason` 都有中文文案"（顺带补上一直漏掉的 `OutputRootLocked`，以前会在"没有可入队的文件"里露出英文枚举名）。验证：`selftest` 226→231、`--engines` 249→254、`Test-Docs-Consistency.ps1` 44/44。
+
 

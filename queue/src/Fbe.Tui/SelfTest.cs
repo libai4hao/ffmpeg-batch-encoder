@@ -1,4 +1,5 @@
-﻿using System.Security.Cryptography;
+﻿using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Fbe.Queue.Core;
@@ -78,6 +79,7 @@ public static class SelfTest
             CorePackVersionChecks(state, repoRoot, logs, work, videoDir);
             CorePipeV1Checks(state, repoRoot, logs, work, videoDir);
             CorePathListChecks(work, repoRoot);
+            CoreIntakeChecks();
             CorePathParsingChecks(work);
             CoreKeyChecks();
             CoreMetricsChecks();
@@ -187,10 +189,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 226;
+    public const int CoreCheckCount = 231;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 249;
+    public const int EngineCheckCount = 254;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1874,6 +1876,171 @@ public static class SelfTest
         Add("分块派发", "多文件分组改用 -InputListPath（列表落在队列 jobs 目录、UTF-8 无 BOM）",
             listIdx >= 0 && lines.Length == 2 && noBom && inJobsDir && !groupArgs.Contains("-InputPath"),
             $"列表 {lines.Length} 行 / BOM={!noBom} / 在 jobs 目录={inJobsDir}");
+    }
+
+    // ---------------- Intake 拆分与模型克隆（V3.29.58，ARCHITECTURE §4.2） ----------------
+
+    /// <summary>
+    /// §4.2 把 <c>QueueService</c> 按职责拆 partial 时配的两件事：拆完还是同一个类型（拆文件不拆语义）、
+    /// 以及 <c>Segment</c> / <c>BatchSettings</c> / <c>Batch</c> 的每个可写属性都被对应 Clone 覆盖。
+    /// 后者是"漏一个不报错、只在界面上显示错值"的那类缺陷——注释里写了三遍"新增字段要补 Clone"，
+    /// 靠人记不住，这里用反射逐个属性改一遍再比。
+    /// </summary>
+    private static void CoreIntakeChecks()
+    {
+        // 只拆文件：Add / ApplyAddLocked 仍在 QueueService 上（partial 合并后是同一个类型），
+        // 并且没有为了拆分另立一个 Intake 类型把状态掰成两半。
+        var type = typeof(QueueService);
+        var applyAdd = type.GetMethod("ApplyAddLocked", BindingFlags.Instance | BindingFlags.NonPublic);
+        var knownPaths = type.GetMethod("KnownPathsLocked", BindingFlags.Instance | BindingFlags.NonPublic);
+        var strayIntake = type.Assembly.GetTypes().Any(t => t.Name is "Intake" or "QueueIntake" or "IntakeService");
+        Add("Intake 拆分", "拆 partial 后仍是同一个 QueueService：Add / ApplyAddLocked / KnownPathsLocked 都在它上面，没有另立 Intake 类型",
+            typeof(QueueService).GetMethod("Add") is not null && applyAdd is not null && knownPaths is not null
+            && !strayIntake && type.IsSealed && !type.IsAbstract,
+            $"Add={(type.GetMethod("Add") is not null)} ApplyAddLocked={(applyAdd is not null)} KnownPathsLocked={(knownPaths is not null)} 多余的 Intake 类型={strayIntake}");
+
+        // 每个拒绝理由都要有中文文案：漏一个只会在"没有可入队的文件"里冒出英文枚举名。
+        var missingLabels = Enum.GetValues<RejectReason>()
+            .Where(reason => QueueService.ReasonLabel(reason) == reason.ToString())
+            .Select(reason => reason.ToString())
+            .ToList();
+        Add("Intake 拆分", "每个 RejectReason 都有中文文案（不会把枚举名漏给用户）",
+            missingLabels.Count == 0,
+            missingLabels.Count == 0
+                ? $"{Enum.GetValues<RejectReason>().Length} 个理由全部有文案"
+                : $"缺文案：{string.Join(", ", missingLabels)}");
+
+        // Clone 覆盖：把每个可写属性都改成探测值，再克隆，逐个对比。
+        var segment = new Segment { Id = "seg-probe", Inputs = { @"D:\probe\a.mkv" } };
+        MutateAllWritable(segment, "seg");
+        var segmentMiss = FirstPropertyNotCopied(segment, segment.Clone(), "Segment");
+        Add("模型克隆", "Segment.Clone 覆盖每个可写属性（Inputs 还是独立列表，不是共用同一个 List）",
+            segmentMiss is null && !ReferenceEquals(segment.Inputs, segment.Clone().Inputs),
+            segmentMiss ?? "全部属性都被复制");
+
+        var settings = new BatchSettings();
+        MutateAllWritable(settings, "set");
+        var settingsMiss = FirstPropertyNotCopied(settings, settings.Clone(), "BatchSettings");
+        Add("模型克隆", "BatchSettings.Clone 覆盖每个可写属性（含 OutputRoots 字典是副本）",
+            settingsMiss is null && !ReferenceEquals(settings.OutputRoots, settings.Clone().OutputRoots),
+            settingsMiss ?? "全部属性都被复制");
+
+        var batch = new Batch { Id = "batch-probe" };
+        batch.Segments.Add(new Segment { Id = "inner", Inputs = { @"D:\probe\b.mp4" } });
+        MutateAllWritable(batch, "batch");
+        var batchClone = batch.DeepClone();
+        var batchMiss = FirstPropertyNotCopied(batch, batchClone, "Batch");
+        Add("模型克隆", "Batch.DeepClone 覆盖每个可写属性，且 Settings 与 Segments 都是深拷贝",
+            batchMiss is null
+            && !ReferenceEquals(batch.Settings, batchClone.Settings)
+            && !ReferenceEquals(batch.Segments, batchClone.Segments)
+            && batch.Segments.Count == batchClone.Segments.Count
+            && !ReferenceEquals(batch.Segments[0], batchClone.Segments[0]),
+            batchMiss ?? "全部属性都被复制，嵌套设置与段都是新对象");
+    }
+
+    /// <summary>把每个可写属性改成"肯定不是默认值"的探测值（按类型造，造不出来就跳过）。</summary>
+    private static void MutateAllWritable(object target, string tag)
+    {
+        foreach (var prop in target.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (!prop.CanWrite || prop.GetIndexParameters().Length > 0) continue;
+            var current = prop.CanRead ? prop.GetValue(target) : null;
+            var probe = ProbeValue(prop.PropertyType, tag, current);
+            try { prop.SetValue(target, probe); } catch { /* init/只读接缝：跳过，对比阶段会暴露 */ }
+        }
+    }
+
+    private static object? ProbeValue(Type type, string tag, object? current)
+    {
+        if (type == typeof(string)) return "probe-" + tag + "-" + Guid.NewGuid().ToString("N")[..4];
+        if (type == typeof(int) || type == typeof(int?)) return 4242;
+        if (type == typeof(long) || type == typeof(long?)) return 4242L;
+        if (type == typeof(double) || type == typeof(double?)) return 42.5;
+        if (type == typeof(bool)) return current is true ? false : true;
+        var stamp = new DateTime(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        if (type == typeof(DateTime) || type == typeof(DateTime?)) return stamp;
+        if (type == typeof(TimeSpan) || type == typeof(TimeSpan?)) return TimeSpan.FromSeconds(42);
+        if (type.IsEnum)
+        {
+            var currentText = current?.ToString();
+            foreach (var value in Enum.GetValues(type))
+            {
+                if (value.ToString() != currentText) return value;
+            }
+            return current;
+        }
+        if (type == typeof(List<string>)) return new List<string> { "probe-a", "probe-b" };
+        if (type == typeof(Dictionary<string, string>))
+            return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["probe"] = "1" };
+        if (type == typeof(BatchSettings)) return new BatchSettings { Mode = "probe-mode" };
+        if (type == typeof(List<Segment>))
+            return new List<Segment> { new() { Id = "probe-seg", Inputs = { @"D:\probe\c.mkv" } } };
+        return current;
+    }
+
+    /// <summary>返回第一个"原对象改了、副本没跟上"的属性；全部覆盖时返回 null。</summary>
+    private static string? FirstPropertyNotCopied(object original, object clone, string path)
+    {
+        foreach (var prop in original.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (!prop.CanRead || prop.GetIndexParameters().Length > 0) continue;
+            var mine = prop.GetValue(original);
+            var copy = prop.GetValue(clone);
+            var label = path + "." + prop.Name;
+            if (mine is null && copy is null) continue;
+            if (mine is null || copy is null) return $"{label}：一边是 null（原 {mine ?? "null"} / 副本 {copy ?? "null"}）";
+
+            if (prop.PropertyType == typeof(List<Segment>))
+            {
+                var left = (List<Segment>)mine;
+                var right = (List<Segment>)copy;
+                if (ReferenceEquals(left, right)) return $"{label}：列表共用同一对象";
+                if (left.Count != right.Count) return $"{label}：长度 {left.Count} → {right.Count}";
+                for (var i = 0; i < left.Count; i++)
+                {
+                    if (ReferenceEquals(left[i], right[i])) return $"{label}[{i}]：段共用同一对象";
+                    var inner = FirstPropertyNotCopied(left[i], right[i], $"{label}[{i}]");
+                    if (inner is not null) return inner;
+                }
+                continue;
+            }
+
+            if (prop.PropertyType == typeof(BatchSettings))
+            {
+                if (ReferenceEquals(mine, copy)) return $"{label}：设置共用同一对象";
+                var inner = FirstPropertyNotCopied(mine, copy, label);
+                if (inner is not null) return inner;
+                continue;
+            }
+
+            if (prop.PropertyType == typeof(List<string>))
+            {
+                var left = (List<string>)mine;
+                var right = (List<string>)copy;
+                if (ReferenceEquals(left, right)) return $"{label}：列表共用同一对象";
+                if (!left.SequenceEqual(right, StringComparer.Ordinal))
+                    return $"{label}：[{string.Join(" | ", left)}] → [{string.Join(" | ", right)}]";
+                continue;
+            }
+
+            if (prop.PropertyType == typeof(Dictionary<string, string>))
+            {
+                var left = (Dictionary<string, string>)mine;
+                var right = (Dictionary<string, string>)copy;
+                if (ReferenceEquals(left, right)) return $"{label}：字典共用同一对象";
+                if (left.Count != right.Count) return $"{label}：条目 {left.Count} → {right.Count}";
+                foreach (var pair in left)
+                {
+                    if (!right.TryGetValue(pair.Key, out var value) || value != pair.Value)
+                        return $"{label}：键 {pair.Key} 没复制过去";
+                }
+                continue;
+            }
+
+            if (!Equals(mine, copy)) return $"{label}：原 {mine} / 副本 {copy}";
+        }
+        return null;
     }
 
     // ---------------- 路径列表入口（V3.29.57，ARCHITECTURE §4.4） ----------------

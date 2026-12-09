@@ -131,6 +131,8 @@
 
 同时加反射自检：`Segment` / `Batch` / `BatchSettings` 的每个可序列化属性都被对应 `Clone` 覆盖。
 
+> **V3.29.58 已落地本节的第 1 行与反射自检**：`QueueService.Intake.cs`（`Add` / `ApplyAddLocked` / `ApplyMirrorRootLocked` / `KnownPaths(Locked)` / 四段文案），`QueueService` 主文件 1941 → 1492 行、类声明加 `partial`，调用点零改动（状态字段与 `_gate` 仍在同一个类型里，扫描在锁外、`ApplyAddLocked` 在锁内的顺序不变）。反射自检按"全部属性改成探测值 → 克隆 → 逐属性比对"做，列表/字典/嵌套设置/`List<Segment>` 按内容比且额外要求是新对象；反向验证过（删一行 `CancelRequestedUtc = CancelRequestedUtc` 立刻点名）。另两条：拆完 `Add` / `ApplyAddLocked` / `KnownPathsLocked` 仍在同一个类型上且没有另立 Intake 类型；每个 `RejectReason` 都有中文文案（当场补上漏掉的 `OutputRootLocked`）。`Settings.cs` 与 `Dispatch.cs` 两块仍等各自的触发时机。
+
 ### 4.3 IPC v1（在 3.29.19 的信封上加，不重写）
 
 3.29.19 已经有 `QueueAddRequest` / `QueueAddResponse` 与退出码。这一版只补协议层：
@@ -249,7 +251,7 @@
 
 > V3.29.54 覆盖 1、2：三引擎成功 / 跳过 / 坏输入三条路径的 result 与 progress 逐行带 `schemaVersion=1` + `engine`（`Test-Engine-Contract.ps1`；取消路径的 result 由 `SelfTest` E4 的取消用例间接覆盖）；`schemaVersion=99` 的注入断言走了真实派发链（假引擎写文件 → `EngineRunner` 读 → 段落 Failed + `engine-contract-rejected` 事件）。V3.29.55 覆盖 3：`PackVersion` 的四档判定各有自检项，Block 用假引擎验"marker 文件没出现"即真的没起进程。
 
-**D. 既有回归**：`selftest`（核心 226，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（249）、`Test-Docs-Consistency.ps1`（44 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、53 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
+**D. 既有回归**：`selftest`（核心 231，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（254）、`Test-Docs-Consistency.ps1`（44 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、53 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
 
 ## 7. 不做
 

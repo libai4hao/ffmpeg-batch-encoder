@@ -1,5 +1,24 @@
 # Changelog
 
+## V3.29.58 — §4.4 另一半：`QueueService` 按职责拆 partial + 克隆覆盖自检（2026-12-09）
+
+入口层（`--list` / `--stdin` / 发送到）做完之后，§4.4 只剩"入队这条车道自己还压在一个 1900 行的类里"。ARCHITECTURE §4.2 早就定了做法：**不拆程序集、不拆类型，只按职责拆 partial，每次拆一块**。
+
+**拆出 `QueueService.Intake.cs`**：`Add`、`ApplyAddLocked`（建批、混合确认、类型筛选）、`ApplyMirrorRootLocked`（划镜像根）、`KnownPaths` / `KnownPathsLocked`，以及四段给用户看的文案（`DescribeRejectedKinds` / `RejectTail` / `BuildNoCandidateMessage` / `ReasonLabel`）。`QueueService` 主文件 1941 → 1492 行，类声明加 `partial`。**只拆文件不拆语义**：状态还在原来那批字段里，锁还是同一把 `_gate`，"扫描在锁外、`ApplyAddLocked` 在锁内"的顺序没变，所有调用点一行没改。
+
+**反射自检（§4.2 要求的第二句）**：`Segment` / `BatchSettings` / `Batch` 的每个可写属性先改成"肯定不是默认值"的探测值，再克隆，然后逐属性比对；列表、字典、嵌套设置、`List<Segment>` 都按内容比并额外交代"必须是新对象而不是共用引用"。注释里写了三遍"新增字段必须补 Clone"，靠人记不住——漏一个不会报错，只在界面上显示默认值。
+
+反向验证过这套断言不是摆设：把 `Segment.Clone` 里 `CancelRequestedUtc = CancelRequestedUtc` 删掉，自检立刻红成 `Segment.CancelRequestedUtc：一边是 null（原 2020/1/2 3:04:05 / 副本 null）`，恢复后回绿。
+
+**另外两条**：
+
+- 拆完 `Add` / `ApplyAddLocked` / `KnownPathsLocked` 仍在同一个 `QueueService` 类型上（partial 合并后是一个类型），程序集里没有另立的 `Intake` 类型——防止下次"拆分"顺手把状态掰成两半。
+- 每个 `RejectReason` 都有中文文案。这条当场抓到一个：`OutputRootLocked`（文件不在批次锁定的镜像根下）一直没有映射，会以英文枚举名出现在"没有可入队的文件"里。补文案后 10 个理由全覆盖。
+
+**回归。** `SelfTest` 226→231（+5：Intake 类型边界、拒绝理由文案、三个 Clone 覆盖）、`--engines` 249→254、`Test-Docs-Consistency.ps1` 44/44；`selftest` 全绿即等于入队路径（建批 / 追加 / 混合 / 类型锁 / 镜像根 / 去重）行为未变。
+
+**未做**：多选时"一次启动带全部路径还是逐个启动"仍未实测；§4.2 的 `Settings.cs` / `Dispatch.cs` 两块按表继续等触发时机；R3 的两个验收（清单矛盾按未托管、日志目录不可写回落）与 R4 的 `Publish-Queue.ps1 -Bundle` 仍在队列里。
+
 ## V3.29.57 — §4.4 入口层：`--list` / `--stdin` / `fbe-queue-add.cmd`（2026-12-09）
 
 V3.29.56 之后剩下的 §4.4 是"怎么把一大批路径交给队列"。以前只能写在命令行上：Everything 里选 500 个文件再"复制完整路径"，粘进命令行就撞 CreateProcess 的 32767 字符上限；"发送到"菜单更是要用户自己把 exe 拖进去当程序用。
