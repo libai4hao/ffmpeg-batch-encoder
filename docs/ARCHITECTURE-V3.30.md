@@ -1,4 +1,4 @@
-﻿# V3.30 架构与方案（基于 V3.29.20 代码核对）
+# V3.30 架构与方案（基于 V3.29.20 代码核对）
 
 - 日期：2026-12-07（修订版；上一版基线 V3.29.15）
 - 核对对象：工作区 `main` @ `d423e9f`，包版本 3.29.20（`VERSION.txt`）
@@ -160,7 +160,7 @@
 - 服务端：`PipeOptions.CurrentUserOnly | Asynchronous`，允许多个监听实例（上限 4）；每连接 5 秒读超时与长度上限；`add` 进串行车道（`SemaphoreSlim(1)`），队列深度上限 16，超出回 `busy`，接受连接不再被扫描阻塞。
 - 兼容：没有 `v` 的请求视为旧格式，按 3.29.19 语义处理并回旧结构；未知 `v` 回 `version-unsupported`，不猜。
 
-> **V3.29.56 已落地本节**：`PipeProtocol.cs`（信封、`code`、`FromLegacy`、`ExitCodeFor`），`PipeServerHost`（4 个并行实例、`add` 一条 `SemaphoreSlim(1)` 车道、挂起上限 16 超出回 `busy`、每连接 5 秒读超时、单行 1 MiB），客户端 `Program.PipeCall`（信封请求 → 回执；连上旧 TUI 时把旧结构翻成同一形态）。`hello` 回 `queueVersion` / `engineVersion` / `packLevel`（顺带兑现 §4.6 的"hello 回包带两个版本值"）；`status` 回暂停、类型锁、批次计数与正在跑的段，`fbe-queue status` 有实例时先问它一句。`--manifest-dir` 能跟着信封过去，服务端在车道里切目录再入队——V3.29.53 那条"有实例在跑就拒绝"的限制随之解除。自检：`IPC v1` 6 项（hello / status / 未知版本 / 未知 op / 旧格式回旧结构 / manifest-dir 生效）+ 1 项真管道并发（4 实例 + 车道，两个并发 add 都拿到回执）。仍待 §4.4（`--list` / `--stdin` / `fbe-queue-add.cmd`）与 `Intake` 拆分。
+> **V3.29.56 已落地本节**：`PipeProtocol.cs`（信封、`code`、`FromLegacy`、`ExitCodeFor`），`PipeServerHost`（4 个并行实例、`add` 一条 `SemaphoreSlim(1)` 车道、挂起上限 16 超出回 `busy`、每连接 5 秒读超时、单行 1 MiB），客户端 `Program.PipeCall`（信封请求 → 回执；连上旧 TUI 时把旧结构翻成同一形态）。`hello` 回 `queueVersion` / `engineVersion` / `packLevel`（顺带兑现 §4.6 的"hello 回包带两个版本值"）；`status` 回暂停、类型锁、批次计数与正在跑的段，`fbe-queue status` 有实例时先问它一句。`--manifest-dir` 能跟着信封过去，服务端在车道里切目录再入队——V3.29.53 那条"有实例在跑就拒绝"的限制随之解除。自检：`IPC v1` 6 项（hello / status / 未知版本 / 未知 op / 旧格式回旧结构 / manifest-dir 生效）+ 1 项真管道并发（4 实例 + 车道，两个并发 add 都拿到回执）。§4.4 的入口层已在 V3.29.57 落地；仍待 `Intake` 拆分。
 
 ### 4.4 Everything / Send To 入口（零 GUI）
 
@@ -168,6 +168,8 @@
 - 提供 `fbe-queue-add.cmd` 薄包装，供 `shell:sendto` 快捷方式与 Everything 自定义命令调用。
 - 需要实测：多选时是"一次启动带全部路径"还是"逐个启动"。逐个启动依赖 §4.3 的并发接入与串行车道，不会丢请求。
 - 终端拖入（bracketed paste，3.29.20 起另有 90ms 整段路径兜底）保持不变，仍是 TUI 内第一入口。
+
+> **V3.29.57 已落地本节前三项**：`Program.Parse` 新增 `--list <文件>` / `--stdin`（`ReadPathLines` 共用一个读取口径：UTF-8、每行一个路径、空行与 `#` 注释跳过），解析后不管有没有位置参数都先并入路径集合，`fbe-queue --list l.txt` 会带着这些路径进 TUI 而不是开空面板。**清单来源的路径先过 `Program.QuoteListPath` 补引号**再合并：下游 `MediaKinds.SplitInputLine` 为了处理拖拽粘贴还要按空格拆，实测不补引号时 `D:\in\不存在 的 文件.mkv` 会被拆成 3 条不存在的路径。`fbe-queue-add.cmd` 放在仓库根，与 exe 同级时直接调用、在仓库里退回 `bin\Release\net10.0`，无参数给用法并退出 2（不拉起等输入的 TUI），退出码透传；文件为 UTF-8 无 BOM + CRLF。自检 5 项（含 5000 路径不截断、中文/空格/方括号还原、cmd 无参数退出 2）。**本节最后一项（多选时一次启动还是逐个启动）仍未实测**；`Intake` 拆分也仍未做。
 
 ### 4.5 清单（Manifest）链
 
@@ -238,7 +240,7 @@
 6. 新 CLI → 旧 TUI、旧 CLI → 新 TUI 各一次，行为符合 §4.3。
 7. `--list` 含 5000 个路径、中文/空格/方括号。
 
-> V3.29.56 覆盖 1 的前半（信封透传全部参数，含 `--manifest-dir`）、2 的"忙 → 2"、3（同一路径并发 add 只产生一个 Segment：第二条走"已在队列中"拒绝）、4（连接不发 → 5 秒断开）、5 与 6（4 实例 + 车道下两个并发 add 都拿到回执、旧格式回旧结构）。7 与 `--list` / `--stdin` 一起留到 §4.4。真"扫描大目录期间第二个客户端排队"只有单车道的并发证据，没有构造大目录扫描。
+> V3.29.56 覆盖 1 的前半（信封透传全部参数，含 `--manifest-dir`）、2 的"忙 → 2"、3（同一路径并发 add 只产生一个 Segment：第二条走"已在队列中"拒绝）、4（连接不发 → 5 秒断开）、5 与 6（4 实例 + 车道下两个并发 add 都拿到回执、旧格式回旧结构）。7 留到 §4.4 的多选实测（`--list` / `--stdin` 已在 V3.29.57 落地并有 5000 条用例）。真"扫描大目录期间第二个客户端排队"只有单车道的并发证据，没有构造大目录扫描。
 
 **C. 契约（R3）**
 1. 三引擎 success/skip/fail/cancel 结果都带 `schemaVersion`，契约测试断言。
@@ -247,7 +249,7 @@
 
 > V3.29.54 覆盖 1、2：三引擎成功 / 跳过 / 坏输入三条路径的 result 与 progress 逐行带 `schemaVersion=1` + `engine`（`Test-Engine-Contract.ps1`；取消路径的 result 由 `SelfTest` E4 的取消用例间接覆盖）；`schemaVersion=99` 的注入断言走了真实派发链（假引擎写文件 → `EngineRunner` 读 → 段落 Failed + `engine-contract-rejected` 事件）。V3.29.55 覆盖 3：`PackVersion` 的四档判定各有自检项，Block 用假引擎验"marker 文件没出现"即真的没起进程。
 
-**D. 既有回归**：`selftest`（核心 221，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（244）、`Test-Docs-Consistency.ps1`（44 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、53 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
+**D. 既有回归**：`selftest`（核心 226，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（249）、`Test-Docs-Consistency.ps1`（44 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、53 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
 
 ## 7. 不做
 

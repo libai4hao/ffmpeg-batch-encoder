@@ -1,6 +1,6 @@
-﻿# CLI 与 TUI 使用文档
+# CLI 与 TUI 使用文档
 
-适用版本：V3.29.56（2026-12-09）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
+适用版本：V3.29.57（2026-12-09）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
 
 ## 0. 先说结论：引擎脚本没有交互，队列前端是独立的 TUI
 
@@ -220,6 +220,28 @@ fbe-queue history pics --json          # 机读：camelCase、ISO-8601 UTC、缺
 不读 `jobs/*.result.json`、不碰文件系统；粒度是段，只收终态（完成/跳过/失败/取消/中断）。
 时间按本地时间理解、换算 UTC 再筛，`--until` 只给日期时含当天最后一刻。超出 30 个批次要追溯，
 用引擎按批次写的 `report-*.csv`。TUI 侧同一份数据在 `Ctrl+R` 面板（输入即过滤）。
+
+### 3.13 一次交一大批路径（`--list` / `--stdin` / 发送到）
+
+命令行能塞的字符有上限（Windows `CreateProcess` 约 32767），几百个文件就必须换通道：
+
+```powershell
+# Everything 里选中一批 → 右键"复制完整路径" → 存成 paths.txt（每行一个，可写 # 注释）
+fbe-queue add --list paths.txt --here
+fbe-queue movie --list movies.txt --out D:\Encoded      # 和模式名、-y 也能混用
+
+# 从管道读（dir /b、Get-ChildItem、其它工具的清单都行）
+dir /b *.mkv | fbe-queue add --stdin --here
+Get-ChildItem D:\in -Filter *.mp4 -Recurse | ForEach-Object FullName | fbe-queue add --stdin --out D:\Encoded
+```
+
+清单文件的读法固定：UTF-8（BOM 可有可无），每行一条**完整**路径，空行与 `#` 开头的行跳过；
+不加引号也行——带空格/方括号的路径在合并时会被补引号保护，不会被拖拽粘贴那条按空格拆分的通道切碎。
+`--list` / `--stdin` 能和位置参数同时给，合起来走同一套命令判定；`fbe-queue --list l.txt` 会带着这些路径进 TUI。
+
+"发送到"菜单：把 `fbe-queue-add.cmd` 的快捷方式放进 `shell:sendto`（`Win+R` 输入 `shell:sendto` 打开目录），
+以后选中文件右键"发送到 → 队列"。脚本与 `fbe-queue.exe` 同级时直接调它，在仓库里则退回构建输出目录；
+无参数时打印用法并退出 2（不会拉起一个等输入的 TUI），退出码原样透传。
 
 ## 4. TUI：现状与自建接法
 

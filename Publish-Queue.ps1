@@ -9,7 +9,7 @@
       1. 校验仓库（三个引擎 + 公共库 + csproj + VERSION.txt）；
       2. 跑 Test-Docs-Consistency.ps1（默认，-SkipTests 可跳过）；
       3. dotnet publish 到仓库内的临时目录 .tmp-publish/；
-      4. 组装发布目录：exe + 依赖 + modes.json + fbe-queue.cmd + publish-info.txt；
+      4. 组装发布目录：exe + 依赖 + modes.json + fbe-queue.cmd + fbe-queue-add.cmd（发送到用）+ publish-info.txt；
       5. 用发布出来的 exe 跑一遍核心自检，项数从 SelfTest.CoreCheckCount 读（不写死），确认这份产物真的能跑；
       6. 拷到 -Destination，再对装好的那份跑一次自检，并写 fbe-repo.txt 指回引擎仓库（-Zip 时另出一个压缩包）。
 
@@ -198,6 +198,9 @@ exit /b %ERRORLEVEL%
 '@
 Set-Content -LiteralPath (Join-Path $staging 'fbe-queue.cmd') -Value $launcher -Encoding ascii
 
+# "发送到"菜单的薄包装（V3.29.57）：仓库根就是唯一一份，纯 ASCII，直接拷进发布目录。
+Copy-Item -LiteralPath (Join-Path $repo 'fbe-queue-add.cmd') -Destination (Join-Path $staging 'fbe-queue-add.cmd')
+
 $info = @(
     "package: fbe-queue"
     "version: $version"
@@ -283,4 +286,5 @@ Write-Host ''
 Write-Host '下一步：'
 Write-Host ("  1) 验证：& '{0}' selftest" -f (Join-Path $Destination $exeName))
 Write-Host ('  2) 想直接敲 fbe-queue：把安装目录加进 PATH（或用目录里的 fbe-queue.cmd）')
-Write-Host ('  3) 目标机没有 .NET 10 运行时：加 -SelfContained 重新打包')
+Write-Host ('  3) 右键"发送到"入队：把 fbe-queue-add.cmd 的快捷方式放进 shell:sendto（Win+R 输入 shell:sendto）')
+Write-Host ('  4) 目标机没有 .NET 10 运行时：加 -SelfContained 重新打包')

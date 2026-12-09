@@ -1,6 +1,6 @@
-﻿# fbe-queue：媒体队列 TUI 前端（MVP）
+# fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.56（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.57（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 定下的 TUI 单类型批次口径（单类型锁、拖放只入队、不移动源文件）。
 
@@ -28,8 +28,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history                                  # 已处理文件（当前批次 + 最近 30 个历史批次）
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history --status skipped --since 2026-12-01   # 按状态/时间检索
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 221 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 244 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 226 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 249 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -59,6 +59,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--batch` | 只对 `history` 生效：批次 Id 前缀 | 不限 |
 | `--kind` | 只对 `history` 生效：媒体类型 `video` / `image` / `audio` | 不限 |
 | `--limit` | 只对 `history` 生效：最多返回多少条（新→旧），`0` = 不限 | 300 |
+| `--list` | 从文件读路径列表（V3.29.57）：UTF-8、每行一个路径、空行与 `#` 开头的行跳过；与位置参数等价，可和 `add` / 模式名 / `-y` / `--here` 混用 | 无 |
+| `--stdin` | 从标准输入读同样的列表（`dir /b *.mkv \| fbe-queue add --stdin --here`） | 关 |
 
 **第一个位置参数可以直接是模式名**：`fbe-queue movie D:\in --out D:\Encoded` 等价于
 `fbe-queue add D:\in --mode video-movie --output D:\Encoded`。判据是这个词不是已存在的文件/目录，
@@ -177,6 +179,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 | TUI 内 | 按 `Enter` 或 `F2`，输入或粘贴路径，回车；可一次多行/多路径 |
 | 终端拖入 | 把文件或文件夹从 Everything / 资源管理器拖到 Windows Terminal 窗口即入队，不用再按回车（V3.29.14） |
 | 命令行 | `fbe-queue add <路径...>` 或 `fbe-queue <模式> <路径...>`；已有实例时通过命名管道转交，不会启动第二个实例 |
+| 清单文件 | `fbe-queue add --list paths.txt`（V3.29.57）：Everything 里选一批 → "复制完整路径" → 存成文件。几百个路径不会撞命令行 32767 字符上限 |
+| 管道 | `dir /b *.mkv \| fbe-queue add --stdin --here`（V3.29.57）：同一个读法，直接从标准输入拿 |
+| "发送到"菜单 | 把 `fbe-queue-add.cmd` 的快捷方式放进 `shell:sendto`，选中文件后右键"发送到 → 队列"（V3.29.57；脚本与 `fbe-queue.exe` 同级时直接调它，退出码原样透传） |
 
 说明：终端拖入是"拖到终端 = 粘贴路径"，不是 OLE 拖放；多文件时终端会粘贴多个带引号路径，
 `MediaKinds.SplitInputLine` 负责解析。V3.29.14 起 TUI 订阅 bracketed paste，整段路径直接进队列：
@@ -342,9 +347,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=221 engines=244 -->
+<!-- queue-selftest: core=226 engines=249 -->
 
-`fbe-queue selftest`（221 项核心）与 `fbe-queue selftest --engines`（共 244 项）覆盖：
+`fbe-queue selftest`（226 项核心）与 `fbe-queue selftest --engines`（共 249 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、同名词文件夹在场时模式优先、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external、未知选项直接报错、`--` 之后的词当路径）、命名管道（请求体透传 `--chunk-size` / `--order` / `--audio-fallback` / 两个一次性开关、回执按 Accepted/Rejected 算退出码、参数非法时服务端整批拒绝）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

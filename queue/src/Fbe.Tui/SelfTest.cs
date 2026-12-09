@@ -77,6 +77,7 @@ public static class SelfTest
             CoreContractChecks(state, repoRoot, logs, work, videoDir);
             CorePackVersionChecks(state, repoRoot, logs, work, videoDir);
             CorePipeV1Checks(state, repoRoot, logs, work, videoDir);
+            CorePathListChecks(work, repoRoot);
             CorePathParsingChecks(work);
             CoreKeyChecks();
             CoreMetricsChecks();
@@ -186,10 +187,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 221;
+    public const int CoreCheckCount = 226;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 244;
+    public const int EngineCheckCount = 249;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1873,6 +1874,81 @@ public static class SelfTest
         Add("分块派发", "多文件分组改用 -InputListPath（列表落在队列 jobs 目录、UTF-8 无 BOM）",
             listIdx >= 0 && lines.Length == 2 && noBom && inJobsDir && !groupArgs.Contains("-InputPath"),
             $"列表 {lines.Length} 行 / BOM={!noBom} / 在 jobs 目录={inJobsDir}");
+    }
+
+    // ---------------- 路径列表入口（V3.29.57，ARCHITECTURE §4.4） ----------------
+
+    /// <summary>
+    /// `--list` / `--stdin`：Everything 与"发送到"菜单一次拖几百个文件时，命令行会撞
+    /// CreateProcess 的 32767 字符上限；改成从文件或管道读，每行一个路径。
+    /// </summary>
+    private static void CorePathListChecks(string work, string repoRoot)
+    {
+        // 文件的形状按 Everything"复制完整路径"来：一行一个、不加引号，路径里可以有空格。
+        // 空行与 # 开头的行跳过（手写清单时常用它写注释）。
+        var listFile = Path.Combine(work, "paths.txt");
+        File.WriteAllLines(listFile, new[]
+        {
+            @"D:\素材 库\第一 集.mkv",
+            "",
+            "# 这一行是注释，不该进队列",
+            @"D:\in\第二集.mkv",
+            "  ",
+            @"D:\in\带[方括号] 的 名字.mp4"
+        }, new UTF8Encoding(false));
+
+        var parsed = Program.Parse(new[] { "add", "--list", listFile, "--here" });
+        // 关键不是"数对了"，而是这些路径要能整段穿过后面的拆分层（拖拽粘贴那条通道还要按空格拆）。
+        var expanded = parsed.Paths.SelectMany(MediaKinds.SplitInputLine).ToList();
+        Add("路径列表", "--list：每行一个路径，空行与 # 注释跳过，带空格/方括号的路径原样保留",
+            parsed.Error is null && parsed.Command == "add" && expanded.Count == 3
+            && expanded[0] == @"D:\素材 库\第一 集.mkv"
+            && expanded[2] == @"D:\in\带[方括号] 的 名字.mp4",
+            $"命令={parsed.Command} 拆分后={expanded.Count} 首个={expanded.FirstOrDefault()} 错误={parsed.Error ?? "无"}");
+
+        var fromStdin = Program.ReadPathLines(new StringReader("D:\\a.mkv\r\n\r\n# 注释\r\nD:\\b c.mp4\r\n"));
+        Add("路径列表", "--stdin：同一个读取口径（换行统一、注释与空行跳过）",
+            fromStdin.Count == 2 && fromStdin[1].EndsWith("b c.mp4", StringComparison.Ordinal),
+            $"读到 {fromStdin.Count} 条：{string.Join(" | ", fromStdin)}");
+
+        // 5000 条是 §6-B 的验收口径：不能让"路径太多"变成静默截断。
+        var bigFile = Path.Combine(work, "paths-5000.txt");
+        File.WriteAllLines(bigFile, Enumerable.Range(0, 5000).Select(i => $@"D:\in\{i:D4}.mkv"), new UTF8Encoding(false));
+        var big = Program.Parse(new[] { "add", "--list", bigFile, "--here" });
+        var bigExpanded = big.Paths.SelectMany(MediaKinds.SplitInputLine).ToList();
+        Add("路径列表", "5000 个路径：一条不少地进队列（不截断、不吞行）",
+            big.Error is null && bigExpanded.Count == 5000
+            && bigExpanded[4999] == @"D:\in\4999.mkv",
+            $"路径={bigExpanded.Count} 末尾={bigExpanded.LastOrDefault()} 错误={big.Error ?? "无"}");
+
+        var missing = Program.Parse(new[] { "add", "--list", Path.Combine(work, "不存在.txt"), "--here" });
+        Add("路径列表", "--list 文件不存在：用法错退出（2），并说明是哪个文件",
+            missing.Error is not null && missing.Error.Contains("不存在.txt"),
+            $"错误={missing.Error ?? "无"}");
+
+        // fbe-queue-add.cmd："发送到"菜单的入口。没参数时不能把 exe 当 TUI 拉起来（看着像卡住），
+        // 要给用法并退出 2；这里只验这一条，真拖文件需要交互。
+        var repoCmd = Path.Combine(repoRoot, "fbe-queue-add.cmd");
+        var rc = -1;
+        var output = "";
+        if (OperatingSystem.IsWindows() && File.Exists(repoCmd))
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c \"\"{repoCmd}\"\"")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = new UTF8Encoding(false),
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using var proc = System.Diagnostics.Process.Start(psi)!;
+            output = proc.StandardOutput.ReadToEnd();
+            proc.WaitForExit(10000);
+            rc = proc.ExitCode;
+        }
+        Add("路径列表", "fbe-queue-add.cmd 无参数：给用法并退出 2，不拉起 TUI",
+            !OperatingSystem.IsWindows() || (File.Exists(repoCmd) && rc == 2 && output.Contains("Usage")),
+            $"脚本={repoCmd} 退出码={rc} 输出={(output.Length > 40 ? output[..40] + "…" : output)}");
     }
 
     // ---------------- IPC v1 信封（V3.29.56，ARCHITECTURE §4.3） ----------------

@@ -435,6 +435,15 @@ public static class Program
                     if (i + 1 >= args.Length) return parsed.Fail("--work 需要目录参数");
                     parsed.WorkDir = args[++i];
                     break;
+                // V3.29.57（§4.4）：Everything / 发送到菜单一次拖几百个文件时，命令行会被
+                // CreateProcess 的 32767 字符上限截断。--list 从一个 UTF-8 文件读、--stdin 从管道读。
+                case "--list":
+                    if (i + 1 >= args.Length) return parsed.Fail("--list 需要文件参数（每行一个路径，UTF-8）");
+                    parsed.ListFile = args[++i];
+                    break;
+                case "--stdin":
+                    parsed.FromStdin = true;
+                    break;
                 // V3.29.19：只有这几个"纯开关"允许落进 Flags（以前任何带 - 的词都收，
                 // `--overwite` 这种拼写错误会被静默吞掉，计划任务里就是"参数没生效但退出码 0"）。
                 case "--force-unstable":
@@ -468,9 +477,37 @@ public static class Program
             return parsed.Fail("--out 与 --here 只能选一个：要么指定输出根，要么输出到源目录（产物另起名）");
         }
 
+        // V3.29.57：--list / --stdin 先读进 ExtraPaths，再走与位置参数同一套命令判定。
+        // 顺序放在"位置参数为空 → tui"之前：`fbe-queue --list l.txt` 应当带着路径进 TUI，
+        // 而不是开一个空面板。
+        if (parsed.ListFile is not null)
+        {
+            if (!File.Exists(parsed.ListFile))
+            {
+                return parsed.Fail($"--list 的文件不存在：{parsed.ListFile}");
+            }
+            try
+            {
+                using var reader = new StreamReader(parsed.ListFile, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                parsed.ExtraPaths.AddRange(ReadPathLines(reader));
+            }
+            catch (Exception ex)
+            {
+                return parsed.Fail($"读不了 --list 的文件：{parsed.ListFile}（{ex.Message}）");
+            }
+        }
+        if (parsed.FromStdin)
+        {
+            parsed.ExtraPaths.AddRange(ReadPathLines(Console.In));
+        }
+
         if (parsed.Positional.Count == 0)
         {
             parsed.Command = "tui";
+            if (parsed.ExtraPaths.Count > 0)
+            {
+                parsed.InitialPaths.AddRange(parsed.ExtraPaths.Select(QuoteListPath));
+            }
             return parsed;
         }
 
@@ -491,6 +528,7 @@ public static class Program
         {
             parsed.Command = "tui";
             parsed.InitialPaths.AddRange(parsed.Positional);
+            parsed.InitialPaths.AddRange(parsed.ExtraPaths.Select(QuoteListPath));
             return parsed;
         }
 
@@ -505,16 +543,49 @@ public static class Program
             {
                 parsed.Command = "tui";
                 parsed.InitialPaths.AddRange(parsed.Positional.Skip(1));
+                parsed.InitialPaths.AddRange(parsed.ExtraPaths.Select(QuoteListPath));
                 return parsed;
             }
             parsed.Command = "add";
             parsed.Paths.AddRange(parsed.Positional.Skip(1));
+            parsed.Paths.AddRange(parsed.ExtraPaths.Select(QuoteListPath));
             return parsed;
         }
 
         parsed.Command = first.ToLowerInvariant();
         parsed.Paths.AddRange(parsed.Positional.Skip(1));
+        parsed.Paths.AddRange(parsed.ExtraPaths.Select(QuoteListPath));
         return parsed;
+    }
+
+    /// <summary>
+    /// 清单里的一行就是一条完整路径（V3.29.57）。下游每条通道（add / preflight / tui 首发）
+    /// 都会先过 <see cref="MediaKinds.SplitInputLine(string)"/> —— 那一层为了处理拖进来的多路径
+    /// 粘贴还要按空格拆，带空格或方括号的路径会被拆成几段不存在的路径。所以这里补上引号，
+    /// 让它整段穿过去（SplitInputLine 的整行/引号分支都不会再动它）。
+    /// </summary>
+    internal static string QuoteListPath(string path)
+    {
+        var text = path.Trim();
+        if (text.IndexOfAny(new[] { ' ', '\t' }) < 0) return text;
+        return "\"" + text.Trim('"') + "\"";
+    }
+
+    /// <summary>
+    /// 每行一个路径（V3.29.57，§4.4）：空行与 <c>#</c> 开头的行跳过，行尾多余空白去掉，
+    /// 不加引号——Everything 的"复制完整路径"就是这个形状。认引号是粘贴那条通道的事。
+    /// </summary>
+    internal static List<string> ReadPathLines(TextReader reader)
+    {
+        var result = new List<string>();
+        string? line;
+        while ((line = reader.ReadLine()) is not null)
+        {
+            var text = line.Trim();
+            if (text.Length == 0 || text[0] == '#') continue;
+            result.Add(text);
+        }
+        return result;
     }
 
     /// <summary>命令行解析结果。Paths 只放命令参数，模式名已被摘出去。</summary>
@@ -541,6 +612,15 @@ public static class Program
 
         /// <summary>`fbe-queue "D:\in"` 这种"第一个词就是路径"的写法：路径带进 TUI 直接入队（FR-11）。</summary>
         public List<string> InitialPaths { get; } = new();
+
+        /// <summary>--list / --stdin 读进来的路径（V3.29.57）：与位置参数合并后一起入队。</summary>
+        public List<string> ExtraPaths { get; } = new();
+
+        /// <summary>--list 的清单文件（每行一个路径，UTF-8）。</summary>
+        public string? ListFile { get; set; }
+
+        /// <summary>--stdin：从标准输入读路径列表。</summary>
+        public bool FromStdin { get; set; }
 
         /// <summary>
         /// -y / --yes：无人值守执行（FR-14，V3.29.13 起有路径时不再开 TUI）。
@@ -1029,8 +1109,11 @@ public static class Program
                                    TUI 里按 F10 也能改，改完会记住，下次启动沿用
               --manifest-dir <目录> 集中清单主目录（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\manifests）；
                                    换目录时旧目录会进历史链（<新目录>\.legacy-dirs.txt），
-                                   旧位置里的清单仍然算数；有实例在跑时不能改
+                                   旧位置里的清单仍然算数；有实例在跑时也能改（它会在串行车道里切）
               --repo <目录>        引擎脚本所在仓库根目录（默认自动向上查找）
+              --list <文件>        从文件读路径列表（UTF-8，每行一个；空行与 # 开头的行跳过）。
+                                   给 Everything / 发送到菜单用：一次几百个路径不会撞命令行长度上限
+              --stdin              从标准输入读路径列表（同上；`dir /b *.mkv | fbe-queue add --stdin --here`）
               --mode <模式名>      显式指定模式（与第一个位置参数等价）
               --overwrite          已有同名产物时重压并覆盖（默认跳过，交给引擎的三态保护）；
                                    只覆盖"本工具自己做出来的产物"，源文件永远不动。
