@@ -59,6 +59,30 @@ function Get-ParamNames([string]$Path) {
     return @($block.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
 }
 
+function Get-ParamSurface([string]$Path) {
+    # V3.29.64：参数表要对账，除了真实参数名还要认 [Alias]——脚本里 `[Alias('LogDirectory')]$LogDir`
+    # 这种写法下，用户写 -LogDirectory 确实能跑，文档写别名不算错。
+    $tokens = $null; $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+    $block = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ParamBlockAst] }, $true) | Select-Object -First 1
+    if (-not $block) { return $null }
+    $names = New-Object System.Collections.Generic.List[string]
+    $aliases = New-Object System.Collections.Generic.List[string]
+    foreach ($parameter in $block.Parameters) {
+        $names.Add($parameter.Name.VariablePath.UserPath)
+        foreach ($attribute in $parameter.Attributes) {
+            if ($attribute -isnot [System.Management.Automation.Language.AttributeAst]) { continue }
+            if ($attribute.TypeName.Name -ne 'Alias') { continue }
+            foreach ($argument in $attribute.PositionalArguments) {
+                if ($argument -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                    $aliases.Add($argument.Value)
+                }
+            }
+        }
+    }
+    return [pscustomobject]@{ Names = @($names); Aliases = @($aliases) }
+}
+
 # ----------------------------------------------
 # 1. 编码：README 声称所有 .ps1 都是 UTF-8 BOM
 # ----------------------------------------------
@@ -511,6 +535,33 @@ foreach ($file in $referenceFiles) {
     }
 }
 Assert-That ($deadRefs.Count -eq 0) "文档引用 / 《…》点名的文档都在 docs 下" ("找不到：" + (($deadRefs | Select-Object -Unique) -join "；"))
+
+# 9.10 脚本参数表 ↔ 脚本 param 块（V3.29.64）。
+# docs/CLI-AND-TUI-USAGE.md 的"脚本参数一览"是用户照抄的那张表，此前没有任何对账：V3.29.63
+# 加 -FollowLegacyDirs 时手工改表，顺带发现 Run-NightBatch.ps1 那行还挂着 -ExitWithCode——
+# 这个参数只存在于三个引擎上，那个包装脚本里根本没有，照着敲就是"参数无法识别"。
+# 这张表刻意只列常用参数（未列全不算错），所以只查单向：表里写出来的必须是真的能传的参数。
+$cliPath = Join-Path $repo "docs\CLI-AND-TUI-USAGE.md"
+$cli = if (Test-Path -LiteralPath $cliPath -PathType Leaf) { Get-Content -LiteralPath $cliPath -Raw } else { "" }
+$paramRows = @([regex]::Matches($cli, '(?m)^\|\s*`(?<s>[A-Za-z0-9._-]+\.ps1)`\s*\|\s*(?<p>[^|]*)\|'))
+$rowIssues = New-Object System.Collections.Generic.List[string]
+$ghostParams = New-Object System.Collections.Generic.List[string]
+foreach ($row in $paramRows) {
+    $rowScript = $row.Groups['s'].Value
+    $rowPath = Join-Path $repo $rowScript
+    if (-not (Test-Path -LiteralPath $rowPath -PathType Leaf)) { $rowIssues.Add("$rowScript 在仓库里不存在"); continue }
+    $surface = Get-ParamSurface $rowPath
+    if ($null -eq $surface) { $rowIssues.Add("$rowScript 没有 param 块（不该出现在这张表里）"); continue }
+    foreach ($m in [regex]::Matches($row.Groups['p'].Value, '(?<!\w)-(?<n>[A-Za-z][A-Za-z0-9]*)')) {
+        $candidate = $m.Groups['n'].Value
+        if (($surface.Names -notcontains $candidate) -and ($surface.Aliases -notcontains $candidate)) {
+            $ghostParams.Add("$rowScript -$candidate")
+        }
+    }
+}
+Assert-That ($paramRows.Count -ge 10) "脚本参数表 / 能解析出行" ("只解析出 $($paramRows.Count) 行：表被改坏或格式变了")
+Assert-That ($rowIssues.Count -eq 0) "脚本参数表 / 每个脚本都在、都有 param 块" ($rowIssues -join "；")
+Assert-That ($ghostParams.Count -eq 0) "脚本参数表 / 写出的每个参数都能真传" ("幽灵参数：" + ($ghostParams -join "、"))
 
 # 9.5 电影 QP：modes.json ↔ 引擎映射 ↔ 文档三处同值（V3.29.25）。
 # 复审的头号担忧就是这条漂移——文档说 22/24、队列按 22/24 传，而引擎直调仍跑 24/26，

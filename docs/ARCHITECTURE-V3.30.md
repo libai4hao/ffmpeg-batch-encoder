@@ -256,7 +256,7 @@
 
 > V3.29.54 覆盖 1、2：三引擎成功 / 跳过 / 坏输入三条路径的 result 与 progress 逐行带 `schemaVersion=1` + `engine`（`Test-Engine-Contract.ps1`；取消路径的 result 由 `SelfTest` E4 的取消用例间接覆盖）；`schemaVersion=99` 的注入断言走了真实派发链（假引擎写文件 → `EngineRunner` 读 → 段落 Failed + `engine-contract-rejected` 事件）。V3.29.55 覆盖 3：`PackVersion` 的四档判定各有自检项，Block 用假引擎验"marker 文件没出现"即真的没起进程。
 
-**D. 既有回归**：`selftest`（核心 235，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（258）、`Test-Docs-Consistency.ps1`（47 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、55 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
+**D. 既有回归**：`selftest`（核心 235，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（258）、`Test-Docs-Consistency.ps1`（50 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、55 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
 
 > R4 出口条件（干净机器解压后 `selftest --engines` 通过）由 V3.29.61 的 `Test-Publish-Bundle.ps1` 在本机闭环：临时目录真打包 → 解 zip 到临时目录 → 清空 `FBE_REPO`、cwd 挪出仓库 → `selftest --engines` 0 FAIL 且 PASS+SKIP = 258；"挪走 `engine` 必须非 0 退出"的负例也在里面。真正的异地机器（另一台 Windows）仍属实机待验证项。
 
@@ -275,3 +275,5 @@
 3. `docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`、`docs/PRD-V3.23.0-MEDIA-QUEUE.md`：文首加状态行"WPF 部分已作废（见 ARCHITECTURE-V3.30 §1）"，不删历史内容。
 4. `docs/DESIGN-UX.md`、`docs/PRD-V3.28.0-GUIDED-FLOW.md`、`docs/CLI-AND-TUI-USAGE.md`、`docs/2026-12-06-v3.27.0-review.md`：逐处核对 WPF 表述。
 5. `Test-Docs-Consistency.ps1` 加两项：`PROJECT-PLAN.md` 的"当前代码版本"等于 `VERSION.txt`；文档里引用的《…》在 `docs/` 下存在。
+
+> **第 1–5 条全部闭环**（1、5 见 9.8/9.9；2、3、4 由 V3.30 文档轮完成，`queue/README` 两处 WPF 表述已改指 §4.4，两份 V3.23.0 文档加"WPF 作废"状态行）。**V3.29.64 补上这张清单没列的一处**：`docs/CLI-AND-TUI-USAGE.md` 的"脚本参数一览"从来没有对账过，顺手查出一个挂了很久的幽灵参数——`Run-NightBatch.ps1` 那行写着 `-ExitWithCode`，而该脚本的 param 块里没有它（这个参数只在三个引擎与 `Add-VideoThumbnail.ps1` 上），照着敲就是"参数无法识别"。现在文档一致性 9.10 会解出这张表的 12 行、按脚本的 param 块（含 `[Alias]`）逐个对账：表里写出来的参数必须真能传，脚本必须真的存在且有 param 块，另外还要求这张表至少能解出 10 行（防止格式一变就静默变成"没检查"）。

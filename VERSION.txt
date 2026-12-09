@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.63
+Package version: 3.29.64
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.63): R3/§4.5 收尾——补写工具跟上读取链。`Repair-ResumeManifest.ps1` 新增 `-FollowLegacyDirs`：`-Path` 指到清单主目录时顺带按 `<主目录>\.legacy-dirs.txt`（队列每次启动按快照重写，一行一个绝对路径、UTF-8 无 BOM）把历史主目录里的清单也扫进来，继续往下跟链、visited 防环、按绝对路径去重（大小写与尾随分隔符统一），空行与 `#` 注释跳过，列到的目录不存在只告警不中断；默认关闭，不加开关行为与之前逐字一致。补的是真实缺口——引擎按 `Get-ManifestChain` 认历史目录里的清单，工具却只扫 `-Path`，改过清单目录的用户手里最需要补指纹的那批清单，恰好是它看不见的那批。回归 `Test-Repair-LegacyDirs.ps1` 13 项（反向验证过：把跟链那行短路，9 项当场报红），文档一致性 46 → 47 项。
+Consistency (V3.29.64): R5 文档对齐的最后一处缺口——`docs/CLI-AND-TUI-USAGE.md` 的"脚本参数一览"从来没进过任何契约。这轮给 `Test-Docs-Consistency.ps1` 加了 9.10：解出这张表的 12 行，按每个脚本的 param 块（含 `[Alias]`）逐个对账——表里写出的参数必须真能传、脚本必须真的存在且有 param 块，另加"至少能解出 10 行"防呆（格式一变就静默变成没检查）。当场抓到一个挂了很久的幽灵参数：`Run-NightBatch.ps1` 那行写着 `-ExitWithCode`，而该脚本的 param 块里没有它（这个开关只在三个引擎与 `Add-VideoThumbnail.ps1` 上），照着敲就是"参数无法识别"；已改文档并补一句"包装脚本一律按批次结果给退出码"。这张表刻意只列常用参数，所以只查单向（写出来的必须真，没写的不算错）。文档一致性 47 → 50 项。

@@ -1,6 +1,6 @@
 ﻿# CLI 与 TUI 使用文档
 
-适用版本：V3.29.63（2026-12-09）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
+适用版本：V3.29.64（2026-12-09）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
 
 ## 0. 先说结论：引擎脚本没有交互，队列前端是独立的 TUI
 
@@ -353,7 +353,7 @@ result 字段：`exitCode`、`status`（`completed` / `failed` / `cancelled`）�
 | 脚本 | 关键参数 |
 |---|---|
 | `Compress-Video.ps1` | `-InputPath -InputListPath -OutputPath -OutputMode -Profile -Encoder -CRF -Preset -Recursive -Plan -MaxHeight -MaxShortEdge -MinGainPercent -Thumbnail -InterlacePolicy -StallTimeoutSeconds -VerifyTimeoutSeconds -ProbeTimeoutSeconds -NoProgress -ExitWithCode` |
-| `Run-NightBatch.ps1` | `-ConfigPath -LiveInput -MovieInput -MmdInput -OutputRoot -Recursive -NoProgress -ExitWithCode`（其余透传） |
+| `Run-NightBatch.ps1` | `-ConfigPath -LiveInput -MovieInput -MmdInput -OutputRoot -Recursive -NoProgress`（其余按任务清单透传给视频引擎） |
 | `Compress-Image.ps1` | `-InputPath -OutputPath -OutputMode -Profile -TargetFormat -Quality -MaxLongEdge -AlphaBackground -MaxWorkers -WhatIf -RequireCompleteFile -VipsPath -ExitWithCode` |
 | `Compress-Audio.ps1` | `-InputPath -InputListPath -OutputPath -OutputMode -Preset -AudioMinGainPercent -WhatIf -ExitWithCode` |
 | `Compress-AudioForUpload.ps1` | `-InputPath -MaxSizeMB -BitrateKbps -MinBitrateKbps -SplitMode -WhatIf -ExitWithCode` |
@@ -366,3 +366,5 @@ result 字段：`exitCode`、`status`（`completed` / `failed` / `cancelled`）�
 | `Measure-Gpu-Counters.ps1` | `-DurationSeconds -IntervalSeconds -ProcessName -ThermalProbeCommand -NoThermal` |
 
 完整参数、默认值与行为边界见 `README.md` 的参数表；状态含义与排错见 `docs/USAGE.md`。
+
+这张表只列常用参数（没列到不等于不能传）。`-ExitWithCode` 只在三个引擎与 `Add-VideoThumbnail.ps1` 上；`Run-NightBatch.ps1` 没这个开关——包装脚本一律按批次结果给退出码（见上文退出码表）。
