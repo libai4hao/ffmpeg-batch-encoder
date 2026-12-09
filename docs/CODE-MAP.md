@@ -1,6 +1,6 @@
 ﻿# 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.29.94（2026-12-10）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
+行号基准：**V3.29.95（2026-12-10）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
@@ -274,7 +274,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `Test-RepairManifest-Roundtrip.ps1`（V3.15.1） | 补写工具的日期保真、产物大小缺失边界与临时文件收尾：`.0000000Z` 字段不被改写、`SKIP_OUTPUT_SIZE_UNKNOWN` 时清单字节不变、崩溃残留的孤儿 `*.partial`（>1 小时）在下次修复时被清走而 1 小时内的活文件不动 | 改 `Repair-ResumeManifest.ps1` |
 | `Test-Repair-LegacyDirs.ps1`（V3.29.63） | 补写工具跟随历史清单目录（ARCHITECTURE §4.5 读取链）：不加 `-FollowLegacyDirs` 只扫 `-Path`；开了以后沿 `.legacy-dirs.txt` 把链上三份清单都收进报告、控制台报跟随目录数；`-WhatIf` 不改历史清单；实跑补 `sourceSha256`/`fingerprintMode`/`fingerprintBackfilledUtc` 并留 `.bak`；链里写自身目录、大小写变体、尾随分隔符、重复行、空行、`#` 注释都不重复处理；目录不存在只告警不中断；`-Path` 传单个文件时开关不起作用。13 项断言 | 改 `Repair-ResumeManifest.ps1` 的入口或 `.legacy-dirs.txt` 口径 |
 | `Test-Profile-Consistency.ps1`（V3.10.1） | AST 静态提取 `$script:Profiles`（主脚本）与 `$profiles`（Benchmark），与 `profiles.json` 比对集合/CRF/x265 参数/描述，并校验两处 `-Profile` ValidateSet；无需 FFmpeg，约 1 秒 | 改任一 profile 定义 |
-| `Test-NativeArgQuoting.ps1`（V3.29.31） | 命令行引号回归：`Compress-Video.ps1` 不再有 `$psi.Arguments` 拼串、`Quote-WindowsArgument` 定义/调用已删（结构断言）；`Add-VideoThumbnail.ps1` 与 `Compress-AudioForUpload.ps1` 的 `ConvertTo-NativeArg`（AST 抽取后装载）各起一个真 `pwsh` 子进程回读 argv，11 个刁钻参数逐个等值（空格、结尾反斜杠、内嵌引号、shell 元字符、空串、中文路径），另断言简单参数不加引号、含空格才加，6 项断言、无需 FFmpeg | 改任一处引号函数或进程启动方式 |
+| `Test-NativeArgQuoting.ps1`（V3.29.31） | 命令行引号回归：`Compress-Video.ps1` 不再有 `$psi.Arguments` 拼串、`Quote-WindowsArgument` 定义/调用已删（结构断言）；`Add-VideoThumbnail.ps1` 与 `Compress-AudioForUpload.ps1` 的 `ConvertTo-NativeArg`（AST 抽取后装载）各起一个真 `pwsh` 子进程回读 argv，11 个刁钻参数逐个等值（空格、结尾反斜杠、内嵌引号、shell 元字符、空串、中文路径），另断言简单参数不加引号、含空格才加，另加 V3.29.95 两条——全仓 `Start-Process` 的 `-ArgumentList` 不许有裸路径元素（解析失败即算违规）、空格路径子进程加引号/不加引号的对照，8 项断言、无需 FFmpeg | 改任一处引号函数或进程启动方式 |
 | `Test-Search-Logs.ps1`（V3.29.35） | 检索截断与计数：500 条合成事件下 `-Last 5` 取最新 5 条且降序、计数仍为 500/500、缺省 100 条、`-Last 0` 全量、`-Keyword` 后截断只出 3 条、`-ExportCsv` 跟随 `-Last`；V3.29.37 追加导出中和范围：`message` 以 `=` 开头、`resolutionClass` 以 `+` 开头都加前导单引号（遍历整行字符串属性，不再点名 8 列）；V3.29.39 追加旧版文本日志用例：`[IO.File]::ReadLines` 流式读取后关键字仍命中、中文不乱码，10 项断言、不依赖引擎 | 改 `Add-Record` 的有界缓冲、收尾排序或 `-ExportCsv` 的中和口径 |
 | `Test-Gpu-Counters.ps1`（V3.22.1） | `Measure-Gpu-Counters.ps1` 的纯函数（AST 抽取）：实例名解析（`engtype_3d`/`video_decode`/`video_encode`/`copy`/下划线写法/非引擎行）、跨实例求和、未知引擎保留原名、AMD 通用 `video` 引擎不被折叠成 Other、`-ProcessIds` 过滤与"PID 不存在即不可用"、均值/P95/最近秩/峰值、温度字段回退、HWiNFO 共享内存解析（头部给出的元素长度 392/460 与旧版 316/320、值区偏移自洽推导、℃ 单位、签名与截断校验、GPU Fan 不得冒充 GPU 温度）与一条自建 `Local\` 映射的端到端用例；再跑一次 6 秒真实采样验证 CSV 表头、`ProcessMatched`、summary 计数与显存段，111 项断言（其中 8 项跑真实采样，无 GPU Engine 计数器或 `-SkipLive` 时跳过） | 改 `Measure-Gpu-Counters.ps1` 的解析/聚合/统计/温探 |
 

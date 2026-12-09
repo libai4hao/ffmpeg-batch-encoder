@@ -9,7 +9,7 @@
 # 断言子进程收到的 argv 与原始值逐个相同——只有这样才能覆盖引号/反斜杠/空串/元字符的转义语义。
 [CmdletBinding()]
 param()
-# TEST-COUNT: 6
+# TEST-COUNT: 8
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -161,6 +161,69 @@ finally {
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+
+# V3.29.95：Start-Process 的 -ArgumentList 是「把数组拼成一个命令行字符串」的语义——元素里的路径
+# 必须自己带引号，否则仓库或临时目录含空格时子进程根本起不来（复审报告 P2 的原话）。这里两头夹住：
+# 静态扫全仓不许有裸路径元素；行为上真起一次子进程，证明「加引号能起、不加就该失败」。
+$bareArgHits = New-Object System.Collections.Generic.List[string]
+Get-ChildItem -LiteralPath $repo -Filter *.ps1 -Recurse -File |
+    Where-Object { $_.FullName -notmatch '\\\.git\\' } |
+    ForEach-Object {
+        $file = $_
+        $tokens = $null
+        $parseErrors = $null
+        $fileAst = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$parseErrors)
+        if ($parseErrors -and $parseErrors.Count -gt 0) { $bareArgHits.Add(("{0}:1 解析失败（{1}）——扫不到不代表没有" -f $file.Name, $parseErrors[0].Message)); return }
+        $fileAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Start-Process' }, $true) | ForEach-Object {
+            $elements = $_.CommandElements
+            for ($i = 0; $i -lt $elements.Count; $i++) {
+                $el = $elements[$i]
+                if (-not ($el -is [System.Management.Automation.Language.CommandParameterAst])) { continue }
+                if ($el.ParameterName -notin @('ArgumentList', 'Args')) { continue }
+                $value = if ($el.Argument) { $el.Argument } elseif (($i + 1) -lt $elements.Count) { $elements[$i + 1] } else { $null }
+                if (-not $value) { continue }
+                $items = @()
+                if ($value -is [System.Management.Automation.Language.ArrayLiteralAst]) { $items = $value.Elements }
+                elseif ($value -is [System.Management.Automation.Language.ArrayExpressionAst]) {
+                    $pipeline = $value.SubExpression.Statements[0].PipelineElements
+                    if (($pipeline.Count -eq 1) -and ($pipeline[0] -is [System.Management.Automation.Language.CommandExpressionAst])) { $items = $pipeline[0].Expression.Elements }
+                    else { $items = $pipeline }
+                }
+                else { continue }  # 整个参数表就是一个变量：已经由调用方拼好引号，静态判不了，交给下面那条行为断言
+                foreach ($item in $items) {
+                    $text = $item.Extent.Text.Trim()
+                    if ($item -is [System.Management.Automation.Language.StringConstantExpressionAst]) { continue }
+                    if ($text -match "^\(*'`"") { continue }
+                    if ($text -match '^"') { continue }
+                    if ($text -match '^-?\d+$') { continue }
+                    $bareArgHits.Add(("{0}:{1} {2}" -f $file.Name, $item.Extent.StartLineNumber, $text))
+                }
+            }
+        }
+    }
+Assert-That ($bareArgHits.Count -eq 0) '全仓 / Start-Process 的 -ArgumentList 里没有裸路径元素' ("命中 {0} 处：{1}" -f $bareArgHits.Count, ($bareArgHits -join '；'))
+
+$spaceRoot = Join-Path ([IO.Path]::GetTempPath()) ('fbe quoting ' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$spaceRoot = Join-Path $spaceRoot '带 空格'
+$pwshExe = (Get-Command pwsh -ErrorAction Stop).Source
+try {
+    New-Item -ItemType Directory -Force -Path $spaceRoot | Out-Null
+    $probePath = Join-Path $spaceRoot 'probe.ps1'
+    $probeBody = 'param([string]$Marker)' + [Environment]::NewLine + '[IO.File]::WriteAllText($Marker, $PSCommandPath)' + [Environment]::NewLine
+    [IO.File]::WriteAllText($probePath, $probeBody, (New-Object System.Text.UTF8Encoding($true)))
+    $quotedMarker = Join-Path $spaceRoot 'quoted.txt'
+    $bareMarker = Join-Path $spaceRoot 'bare.txt'
+    $quotedRun = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-NonInteractive', '-File', ('"{0}"' -f $probePath), '-Marker', ('"{0}"' -f $quotedMarker)) -WorkingDirectory $spaceRoot -NoNewWindow -Wait -PassThru
+    # 反例故意不带引号：先拼成数组变量再传，免得被上面那条静态断言当成违规（这里要的正是它失败）。
+    $bareArgs = @('-NoProfile', '-NonInteractive', '-File', $probePath, '-Marker', $bareMarker)
+    $bareRun = Start-Process -FilePath $pwshExe -ArgumentList $bareArgs -WorkingDirectory $spaceRoot -NoNewWindow -Wait -PassThru -RedirectStandardOutput (Join-Path $spaceRoot 'bare.out') -RedirectStandardError (Join-Path $spaceRoot 'bare.err')
+    $quotedOk = ($quotedRun.ExitCode -eq 0) -and (Test-Path -LiteralPath $quotedMarker)
+    $bareFailed = ($bareRun.ExitCode -ne 0) -and (-not (Test-Path -LiteralPath $bareMarker))
+    Assert-That ($quotedOk -and $bareFailed) '带空格路径 / 加引号起得来、不加就该失败' ("加引号 exit={0} 标记={1}；不加引号 exit={2} 标记={3}；目录=<{4}>" -f $quotedRun.ExitCode, (Test-Path -LiteralPath $quotedMarker), $bareRun.ExitCode, (Test-Path -LiteralPath $bareMarker), $spaceRoot)
+}
+finally {
+    if (Test-Path -LiteralPath $spaceRoot) { Remove-Item -LiteralPath $spaceRoot -Recurse -Force -ErrorAction SilentlyContinue }
+}
 $total = $passed + $failures.Count
 if ($failures.Count -gt 0) {
     Write-Host ""

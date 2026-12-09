@@ -2,7 +2,7 @@
 
 本文是这套工具的**设计说明**：为什么这样切分、每条策略守什么底线、下一步往哪走。使用方式、参数、示例见根目录 `README.md`；分辨率数字见 `Resolution-Guide.md`；代码结构见 `docs/CODE-MAP.md`。
 
-当前代码版本 V3.29.94（2026-12-10），配套 FFmpeg 2026-11-11 与 libvips 8.18.8 实测；本文只写架构约束与取舍，逐版变化见 `CHANGELOG.md`，V3.30 的方向与取舍见 `docs/ARCHITECTURE-V3.30.md` 与 `docs/ADR-V3.30.md`。**图片压缩子系统已交付到 Phase 5 的 TIFF/BMP/AVIF 输入 + 基准脚本 + 受限并发**：`Compress-Image.ps1` 支持静态图批量压缩、清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers` 默认 1（串行）可按需并发；`Benchmark-Image-Profile.ps1` 用真实流水线跑质量/体积/内存矩阵；实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`，本文 §10 只写架构约束。
+当前代码版本 V3.29.95（2026-12-10），配套 FFmpeg 2026-11-11 与 libvips 8.18.8 实测；本文只写架构约束与取舍，逐版变化见 `CHANGELOG.md`，V3.30 的方向与取舍见 `docs/ARCHITECTURE-V3.30.md` 与 `docs/ADR-V3.30.md`。**图片压缩子系统已交付到 Phase 5 的 TIFF/BMP/AVIF 输入 + 基准脚本 + 受限并发**：`Compress-Image.ps1` 支持静态图批量压缩、清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers` 默认 1（串行）可按需并发；`Benchmark-Image-Profile.ps1` 用真实流水线跑质量/体积/内存矩阵；实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`，本文 §10 只写架构约束。
 
 ## 1. 目标与边界
 
@@ -150,6 +150,7 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 6. **libvips 进 PATH**：**已完成（V3.21.0）**。已把 libvips 的 `bin` 目录追加到用户 PATH（原 PATH 已备份），图片脚本不再需要每次传 `-VipsPath`；新开进程即可解析 `vips.exe`/`vipsheader.exe`。
 7. **GPU 采样器跟随编码进程自动停**：现在只有固定 `-DurationSeconds`，所以要手工估时长。计划加 `-UntilProcessId`（或 `-UntilProcessName`）：进程存在就继续采，进程消失后补一个尾样本再收尾，省掉"采到一半编码已结束"的空行。
 8. ~~**HWiNFO 共享内存适配**~~：**已交付（V3.22.0）**。`-ThermalSource auto` 默认读 `Global\HWiNFO_SENS_SM2`，按标签取 Hot Spot / Edge / CPU Package / CPU Package Power / GPU Power，CSV 追加 `ThermalHotspotC`/`ThermalEdgeC`/`CpuPowerW`/`GpuPowerW`，探针与 LHM 仍作回退。踩到的坑：元素长度与条数都是头部给的（本机 392/460，教材式 264/316/320 只是旧变体）、这块内存只授读权限、温度单位是 `℃` 而不是 `°C`、免费版共享内存只在启动后 12 小时内有效。
+9. **长视频实时 GPU 负载/温控保护**：**未实现，已立项**。当前只有两套「文件级」机制——`-ThermalMaxC`（默认 0 关闭，`Wait-ThermalHeadroom` 只在每个文件开始前轮询到回落）与 `Encoder=auto` 的 AMF→x265 回退（要 AMF 返回非零退出码才触发），队列侧也没有透传这两项设置。所以一个连续两三小时的单文件任务，即使 GPU 温度或 Video Encode 引擎占用早已越线，也不会自动暂停或降级。需要补齐：Hot Spot / Video Encode 引擎占用采集、阈值与回差、编码中实时状态事件、异常降级策略（暂停 / 降档 / 切 CPU），以及单文件长跑的验证。**温度保护与利用率限载是两件事，不能互相替代**；在实现之前，README 里「温控只在文件之间生效」这句话就是边界，不要当成已经覆盖。
 
 图片子系统后续阶段（主流程 → 续跑与日志 → 批次编排 → 基准 → 格式扩展）不在此处重复，见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §13。
 

@@ -513,7 +513,7 @@ if (-not $SkipTiming) {
         $serialStart.Stop()
         $parallelStart = [System.Diagnostics.Stopwatch]::StartNew()
         $procs = 1..4 | ForEach-Object {
-            Start-Process -FilePath $script:Vips -ArgumentList @("jpegsave", $bigPath, (Join-Work ("par" + $_ + ".jpg")), "--Q", "85", "--vips-concurrency", "1") -NoNewWindow -PassThru -RedirectStandardError (Join-Work ("par" + $_ + ".err"))
+            Start-Process -FilePath $script:Vips -ArgumentList @("jpegsave", ('"{0}"' -f $bigPath), ('"{0}"' -f (Join-Work ("par" + $_ + ".jpg"))), "--Q", "85", "--vips-concurrency", "1") -NoNewWindow -PassThru -RedirectStandardError (Join-Work ("par" + $_ + ".err"))
         }
         $procs | Wait-Process -ErrorAction SilentlyContinue
         $parallelStart.Stop()
@@ -524,7 +524,7 @@ if (-not $SkipTiming) {
         Add-Result -Area "并发" -Check "4 进程并行 vs 串行" -Expected "并行明显更快（>2x）" -Actual ("串行 ${serialMs} ms / 并行 ${parallelMs} ms = {0:N2}x" -f $speedup) -Verdict $(if ($speedup -gt 1.5) { "PASS" } else { "WARN" })
     }
     $peak = $null
-    $memProbe = Start-Process -FilePath $script:Vips -ArgumentList @("jpegsave", (Join-Work "big.png"), (Join-Work "mem.jpg"), "--Q", "85", "--vips-concurrency", "1") -NoNewWindow -PassThru -RedirectStandardError (Join-Work "mem.err")
+    $memProbe = Start-Process -FilePath $script:Vips -ArgumentList @("jpegsave", ('"{0}"' -f (Join-Work "big.png")), ('"{0}"' -f (Join-Work "mem.jpg")), "--Q", "85", "--vips-concurrency", "1") -NoNewWindow -PassThru -RedirectStandardError (Join-Work "mem.err")
     $peak = 0
     while (-not $memProbe.HasExited) {
         try {

@@ -120,10 +120,10 @@ class Program {
     $env:PATH = $shimDir + [IO.Path]::PathSeparator + $savedPath
     $env:FBE_STUB_SENTINEL = $sentinel
     $child = Start-Process -FilePath $pwsh -PassThru -RedirectStandardOutput $childOut -RedirectStandardError $childErr -ArgumentList @(
-        "-NoProfile", "-NonInteractive", "-File", $compress,
-        "-InputPath", $sourceDir,
-        "-OutputPath", $outputDir,
-        "-LogDirectory", (Join-Path $outputDir '_logs'),
+        "-NoProfile", "-NonInteractive", "-File", ('"{0}"' -f $compress),
+        "-InputPath", ('"{0}"' -f $sourceDir),
+        "-OutputPath", ('"{0}"' -f $outputDir),
+        "-LogDirectory", ('"{0}"' -f (Join-Path $outputDir '_logs')),
         "-NoProgress", "-Preset", "ultrafast",
         "-X265Pools", "2", "-X265FrameThreads", "1",
         "-StallTimeoutSeconds", "0",

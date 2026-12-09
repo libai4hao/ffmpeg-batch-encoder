@@ -255,7 +255,7 @@ $stageBodies = @{
             $errLog = Join-Path $LogRoot ($script.BaseName + '.err.log')
             $watch = [Diagnostics.Stopwatch]::StartNew()
             $proc = Start-Process -FilePath $pwshExe `
-                -ArgumentList @('-NoProfile', '-NonInteractive', '-File', $script.FullName) `
+                -ArgumentList @('-NoProfile', '-NonInteractive', '-File', ('"{0}"' -f $script.FullName)) `
                 -WorkingDirectory $repo `
                 -RedirectStandardOutput $log -RedirectStandardError $errLog `
                 -NoNewWindow -PassThru

@@ -1,5 +1,13 @@
 # Changelog
 
+## V3.29.95 — 复审报告里唯一还活着的那条：空格路径把测试流水线打歪（2026-12-10）
+
+- **复核结论（对 V3.29.15 报告的五项）**：① P1 清单目录依赖日志目录——V3.29.22 已解耦，集中在 `%LOCALAPPDATA%\FFmpegBatchEncoder\manifests`，`SelfTest` 有解析优先级用例、`Test-Log-Directory` 有降级与二次跑 `SKIPPED_EXISTS` 的回归；② P2 混合批次漏传清单目录——V3.29.20 起三引擎都收 `-ManifestDirectory`，按 `kind == Video` 门控反而是回退，未采纳；③ P2 长视频实时 GPU 负载保护——确实没实现，`ThermalMaxC` 只在文件之间生效、AMF 回退要等非零退出码，本轮只登记路线图，不伪装完成；④ P3 文档版本漂移——契约已有六处版本与 `CLI-AND-TUI-USAGE`/`PROJECT-PLAN` 的检查；⑤ P2 测试脚本空格路径——仍然存在，本轮修掉。
+- **改法**：`Start-Process -ArgumentList` 是把数组拼成一个命令行字符串，元素里的路径不会自动加引号。全仓 5 个脚本、13 处裸路径改成 `('"{0}"' -f $x)` 显式引用：`Invoke-Pipeline.ps1`（Tests 阶段派发每个 `Test-*.ps1`）、`Test-Stability-Bounds.ps1`（witness / holder 两个子进程）、`Test-Source-Hash-Background.ps1` 与 `Test-Stderr-Streaming.ps1`（引擎子进程的 `-File`、`-InputPath`、`-OutputPath`、`-LogDirectory`）、`Test-Image-Environment.ps1`（vips `jpegsave` 的输入输出）。
+- **回归**：`Test-NativeArgQuoting.ps1` 6 → 8 项。① AST 扫全仓 `Start-Process` 的 `-ArgumentList`，出现裸变量/表达式即失败；文件解析失败也算失败——扫不到不等于没有。② 真起子进程做对照：`<tmp>\fbe quoting xxxx\带 空格\probe.ps1` 加引号 exit 0 且落标记，不加引号 exit 64、不落标记。
+- **顺带抓到自己的错**：这条 AST 断言在写的过程中报红过一次——改 `('"{0}"' -f …)` 时漏了收尾单引号，`Invoke-Pipeline.ps1` 与 `Test-Stability-Bounds.ps1` 落盘后成了「能解析但语义错」，正是「解析失败即违规」这条兜住的。
+- **实测**：`Test-NativeArgQuoting` 8/8、`Test-Stability-Bounds` 12/12、`Test-Source-Hash-Background` 4/4、`Test-Stderr-Streaming` 4/4、`Test-Docs-Consistency` 139/139；反向验证把那行改回裸写法 → 立刻报 `Invoke-Pipeline.ps1:258 $script.FullName`；`Invoke-Pipeline.ps1` 六阶段（Environment / Build / SelfTest / Docs / Tests / Publish）全绿，56 个测试脚本 1230 秒全过。
+
 ## V3.29.94 — 新机器上"缺 libvips"不再报红：图片链路降级成 SKIP（2026-12-10）
 
 - **缺口是笔记本实测撞出来的**：只装了 ffmpeg 的机器上跑随包 `selftest --engines`，结果是 PASS 256 / FAIL 2——`引擎 E6 图片批次正常结束`（exit=1）和 `混合模式 E2`（图片段 Failed）。原因是图片引擎启动即抛"找不到 vips.exe"，而自检把"缺一个可选外部依赖"当成"自检有 2 项失败"。ffmpeg 是硬依赖，libvips 只有图片链路要，这两件事在自检里被混成了一件。

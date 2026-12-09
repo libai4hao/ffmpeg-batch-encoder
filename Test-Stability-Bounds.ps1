@@ -158,10 +158,10 @@ if (-not `$m.WaitOne(0)) { exit 3 }
 Start-Sleep -Seconds 120
 "@, (New-Object Text.UTF8Encoding($false)))
 
-    $witness = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', $witnessScript) -PassThru
+    $witness = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', ('"{0}"' -f $witnessScript)) -PassThru
     $waited = 0
     while (-not (Test-Path -LiteralPath $witnessFlag) -and $waited -lt 40) { Start-Sleep -Milliseconds 250; $waited++ }
-    $holder = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', $holderScript) -PassThru
+    $holder = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', ('"{0}"' -f $holderScript)) -PassThru
     $waited = 0
     while (-not (Test-Path -LiteralPath $holderFlag) -and $waited -lt 40) { Start-Sleep -Milliseconds 250; $waited++ }
     $held = Test-Path -LiteralPath $holderFlag
