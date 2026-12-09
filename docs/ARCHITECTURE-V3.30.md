@@ -184,9 +184,9 @@
 
 ### 4.6 引擎契约：带版本，参数仍是唯一真值
 
-- 三引擎 progress 每行、result 顶层加 `schemaVersion: 1`、`engine`。
-- C# 增加 `EngineContract` 读取层：缺版本按 v0 兼容并记 `contract-legacy`；未知主版本让该段失败并写明原因。
-- 启动时比对 `<repo>\VERSION.txt` 与队列包版本（`AppVersion` 已存在）：次版本不同 → 状态行与预检警告；主版本不同 → 拒绝派发。`hello` 回包带这两个值。
+- 三引擎 progress 每行、result 顶层加 `schemaVersion: 1`、`engine`（**V3.29.54 已落地**：`Compress-Video/Audio/Image.ps1` 的 `Write-QueueProgress` / `Write-QueueResult` 各写一次，脚本内以 `$script:QueueContractSchemaVersion` 与 `$script:QueueEngineName` 为单一来源；注意与清单里的 `schemaVersion`（视频 3.8）不是一回事）。
+- C# `EngineContract` 读取层（**V3.29.54 已落地**，`queue/src/Fbe.Queue.Core/EngineContract.cs`）：缺版本按 v0 兼容并记 `contract-legacy`；主版本未知或 `engine` 与组类型不符，让该段失败并写明原因（记 `engine-contract-rejected`，`files[]` 里写着 SUCCESS 也不采信）。
+- 启动时比对 `<repo>\VERSION.txt` 与队列包版本（`AppVersion` 已存在）：次版本不同 → 状态行与预检警告；主版本不同 → 拒绝派发。`hello` 回包带这两个值。**未做**（V3.29.55）。
 - 不引入 `request.json`，参数仍由 `EngineRunner.BuildArguments` 生成。
 - 图片/音频的机读预检推迟：只有能给出 GPU/CPU 分流或可信估时才有价值。
 
@@ -241,7 +241,9 @@
 2. 注入 `schemaVersion: 99`：该段失败并写明原因，其它段不受影响。
 3. 引擎次版本不同 → 警告；主版本不同 → 拒绝派发。
 
-**D. 既有回归**：`selftest`（核心 201，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（223）、`Test-Docs-Consistency.ps1`（44 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、52 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
+> V3.29.54 覆盖 1、2：三引擎成功 / 跳过 / 坏输入三条路径的 result 与 progress 逐行带 `schemaVersion=1` + `engine`（`Test-Engine-Contract.ps1`；取消路径的 result 由 `SelfTest` E4 的取消用例间接覆盖）；`schemaVersion=99` 的注入断言走了真实派发链（假引擎写文件 → `EngineRunner` 读 → 段落 Failed + `engine-contract-rejected` 事件）。3 仍未做（`VERSION.txt` 与队列包版本的偏差检查），与 `hello` 回包两个值一起排在 V3.29.55。
+
+**D. 既有回归**：`selftest`（核心 209，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（232）、`Test-Docs-Consistency.ps1`（44 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、53 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
 
 ## 7. 不做
 

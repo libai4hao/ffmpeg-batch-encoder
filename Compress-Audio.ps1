@@ -90,6 +90,10 @@ if ($OutputMode -ne 'source' -and $ReplaceUntracked) {
 $script:QueueActive = [bool]$QueueJobId
 $script:QueueProgressOk = $true
 $script:QueueCancelRequested = $false
+# 机器接口契约版本（V3.29.54，ARCHITECTURE §4.6）：progress 每行与 result 顶层都写 schemaVersion
+# 与 engine。加字段不改版本，删字段/改语义才 +1。与清单里的 schemaVersion 无关。
+$script:QueueContractSchemaVersion = 1
+$script:QueueEngineName = "audio"
 
 # ---- 工具解析 ----
 $script:FFprobe = (Get-Command ffprobe -ErrorAction Stop).Source
@@ -611,6 +615,7 @@ function Write-QueueProgress {
     param([string]$Stage, [double]$Percent, [hashtable]$Extra = @{})
     if (-not ($script:QueueActive -and $QueueProgressPath -and $script:QueueProgressOk)) { return }
     $o = [ordered]@{
+        schemaVersion = $script:QueueContractSchemaVersion; engine = $script:QueueEngineName
         stage = $Stage; percent = [math]::Round($Percent, 2)
         fps = $null; speed = $null; etaSeconds = $null; encoder = $null
         sourceBytes = $null; outputBytes = $null
@@ -678,6 +683,7 @@ function Write-QueueResult {
     param([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = '', [string]$ManifestPath = '', [string]$ValidationLevel = '', [object[]]$Files = $null)
     if (-not ($script:QueueActive -and $QueueResultPath)) { return }
     $o = [ordered]@{
+        schemaVersion = $script:QueueContractSchemaVersion; engine = $script:QueueEngineName
         exitCode = $ExitCode; status = $Status; output = $Output; skipReason = $SkipReason
         manifestPath = $ManifestPath; validationLevel = $ValidationLevel; jobId = $QueueJobId; runId = $script:RunId
     }

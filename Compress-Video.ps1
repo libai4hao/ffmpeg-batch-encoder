@@ -592,6 +592,11 @@ function Write-SwallowedException([string]$Context, [string]$Message) {
 $script:QueueActive = -not [string]::IsNullOrEmpty($QueueJobId)
 $script:QueueProgressOk = $true
 $script:QueueCancelRequested = $false
+# 机器接口契约版本（V3.29.54，ARCHITECTURE §4.6）：progress 每行与 result 顶层都写 schemaVersion
+# 与 engine，队列据此判"这份结果是哪个契约、哪个引擎给的"。加字段不改版本，删字段/改语义才 +1。
+# 与清单里的 schemaVersion（$script:ManifestSchemaVersion = 3.8）不是一回事。
+$script:QueueContractSchemaVersion = 1
+$script:QueueEngineName = "video"
 # Filled by Invoke-One before the encode call so the progress reader (a different scope) can
 # report the encoder actually in use (auto may resolve to amf-hevc or x265) and the source size.
 $script:QueueEncoder = $null
@@ -602,6 +607,8 @@ function Write-QueueProgress([string]$Stage, [double]$Percent, [hashtable]$Extra
     if (-not ($script:QueueActive -and $script:QueueProgressOk -and -not [string]::IsNullOrEmpty($QueueProgressPath))) { return }
     try {
         $record = [ordered]@{
+            schemaVersion = $script:QueueContractSchemaVersion
+            engine = $script:QueueEngineName
             stage = $Stage
             percent = [math]::Round([math]::Max(0.0, [math]::Min(100.0, $Percent)), 2)
             fps = $null
@@ -647,6 +654,8 @@ function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [st
     if (-not ($script:QueueActive -and -not [string]::IsNullOrEmpty($QueueResultPath))) { return }
     try {
         $record = [ordered]@{
+            schemaVersion = $script:QueueContractSchemaVersion
+            engine = $script:QueueEngineName
             exitCode = $ExitCode
             status = $Status
             output = $Output

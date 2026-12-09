@@ -1,5 +1,26 @@
 # Changelog
 
+## V3.29.54 — R3：引擎契约头（schemaVersion / engine）与读取层（2026-12-09）
+
+R3 的第二件：把"这份结果是哪个引擎、按哪版字段口径给的"写进文件，队列读的时候能判。以前 progress 与 result 都是无版本的自由 JSON——队列只能假设对面就是它认识的那一版；引擎删字段或换语义时，队列会把"没有字段"读成"值就是空"，然后安静地记成 SUCCESS 或一个空状态。
+
+**引擎侧**：三个引擎的 `Write-QueueProgress`（每行）与 `Write-QueueResult`（顶层）都写 `schemaVersion: 1` 与 `engine: video|audio|image`。加字段不改版本，删字段/改语义才 +1。注意这与清单里的 `schemaVersion`（视频是 3.8）不是一回事。
+
+**队列侧**（新 `EngineContract`，`queue/src/Fbe.Queue.Core/EngineContract.cs`）：
+
+- 缺 `schemaVersion` → 按 v0 兼容并记 `contract-legacy` 事件。V3.29.53 及更早的引擎一个字段都没有，队列升级当天不能把它们的每一批判失败。
+- 主版本高于本程序 → 这一段的结果**不入账**：判失败、原因写成"引擎契约 schemaVersion=N 高于本程序支持的 1"，并记 `engine-contract-rejected`。
+- `engine` 与组内媒体类型对不上 → 同样不入账（脚本选错或结果文件被换过）。
+- 判定点在 `EngineRunner.RunAsync` 收尾读 result 之后、`QueueService.ApplyGroupOutcomeLocked` / `ApplyOutcomeLocked` 落地之前；不兼容时**即使 `files[]` 写着 SUCCESS 也不采信**，整组判失败。
+
+**回归。**
+
+- `SelfTest` 新增 7 项（核心 202→209，含引擎 224→232）：当前版入账 / 缺字段按 legacy / 版本过高拒绝且原因带两边版本 / engine 不匹配 / 契约不兼容时 SUCCESS 不被采信 / legacy 段照常完成 / **注入 `schemaVersion=99` 的真实派发链**（假引擎写文件 → `EngineRunner` 读 → 段落 Failed + 事件留痕）。
+- `--engines` 新增 1 项：真实音频批次的每份 result 与每条 progress 都带 `schemaVersion=1` / `engine=audio`（result 4 份、progress 32 行，逐行检查）。
+- 新增 `Test-Engine-Contract.ps1`：三个引擎各跑三遍（成功 / 跳过 / 坏输入），从引擎自己写出的文件读字段——跳过与失败路径也必须带契约头，否则"续跑复用"和"失败原因"会被队列当成旧引擎或又套一层失败。
+
+**仍未做。** 版本偏差检查（`VERSION.txt` 与队列包版本：次版本不同只警告、主版本不同拒绝派发）与 `hello` 回包带这两个值——同一节 §4.6 的另一半，留到 V3.29.55。取消路径（退出码 90）的契约头由 `SelfTest` E4 的取消用例间接覆盖，`Test-Engine-Contract.ps1` 里没有单独跑。
+
 ## V3.29.53 — R3：清单读取链第 2 层（历史主目录）（2026-12-09）
 
 §4.5 一直写着"读取链有三层"，但中间那层只有设计没有代码：快照里只存当前主目录。后果不是理论问题——换机器、搬盘、换一次清单目录，旧位置里的清单就谁都读不到，整批已在的产物被判 `SKIPPED_UNTRACKED_EXISTING`，日志上看起来像"这些文件不是本工具做的"。

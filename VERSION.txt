@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.53
+Package version: 3.29.54
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.53): R3 清单读取链第 2 层落地（§4.5 的三层读取链现在都在）。此前快照里只有"当前主目录"一个值：主目录换过一次（换机器、搬家、换盘）之后，旧位置里那些清单谁也读不到，整批产物会被判成 `SKIPPED_UNTRACKED_EXISTING`——看起来像"这批文件不是本工具做的"。现在 `QueueSnapshot.LegacyManifestDirectories` 只增不减地记历史主目录（去重、不含当前值），队列每次启动把它写成 `<主目录>\.legacy-dirs.txt`（一行一个绝对路径，UTF-8 无 BOM，列表为空就删掉），三个引擎按"主目录 → 历史主目录 → 产物旁 sidecar"依次读；写入仍只写主目录。改主目录的唯一入口是 `--manifest-dir`（`add`/`video|audio|image`/TUI 启动都认；有实例在跑时拒绝，因为改的是队列自己的状态，不塞进管道请求）。清单命名规则同时收进 `lib\Fbe.Common.ps1` 的 `Get-CentralManifestFilePath`（三引擎同一份，与 `Format-ManifestNamePart` 相邻），引擎里的 `Get-Existing*ManifestPath` 只负责顺序。验证：`selftest` 201→202（换主目录后旧值进链、写文件、重复启动不重复追加）、`--engines` 223→224；新增 `Test-Manifest-Chain.ps1` 24 项（三引擎 × 旧主目录 / 新主目录 + 历史链 / 无历史链空目录，断言 `SKIPPED_EXISTS`、产物字节不变、新目录不补写、无链时回到 `SKIPPED_UNTRACKED_EXISTING`）；`Test-Video-Source-Output` 追加同一链路用例；`Test-Image-Source-Output` 27/27、`Test-Audio-Encode` 25/25、`Test-Docs-Consistency` 44/44。
+Consistency (V3.29.54): R3 引擎契约头落地。三个引擎的 progress 每行与 result 顶层现在都带 `schemaVersion: 1` 与 `engine`（video / audio / image），队列新增 `EngineContract` 读取层：缺字段按 v0 兼容并记 `contract-legacy`（V3.29.53 及更早的引擎不能因为队列升级就整批判失败），主版本高于支持或 `engine` 与组内类型对不上则这一段的结果不入账——判失败并写明原因，即使 `files[]` 里写着 SUCCESS 也不采信，同时记 `engine-contract-rejected` 事件。验证：`selftest` 202→209、`--engines` 224→232（含"注入 schemaVersion=99"的真实派发链），新增 `Test-Engine-Contract.ps1`（三引擎 × 成功/跳过/坏输入，逐行检查 progress）。同节 §4.6 的版本偏差检查与本条同在 R3，留到 V3.29.55。

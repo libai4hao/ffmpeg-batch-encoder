@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.53
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.54
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -73,6 +73,7 @@
 - `Test-Audio-Routing.ps1`：音频引擎探测与预设路由回归——参数块定义（`-OutputMode`/`-Preset` 白名单与默认值）、WAV→`PLANNED`/flac、有损 MP3→`SKIPPED_ALREADY_LOSSY`、裸 FLAC→`SKIPPED_ALREADY_OPTIMAL`、损坏文件→`SKIPPED_UNSUPPORTED` 且 Reason 带原因、attached_pic 封面 MP3 不算视频流、MKA 双 FLAC 轨→`PLANNED` 且 `AudioTracks=2`、本工具产物（`.archive.flac` 等）不进候选、`portable-aac`/`compact-opus`/`preserve` 路由、external 缺 `-OutputPath` 与 source+`-OutputPath` 同传均拒绝，15 项断言
 - `Test-Audio-Encode.ps1`：音频引擎编码/验证/发布回归——external archive 镜像目录产物 `<base>.archive.flac`、CSV 行 `COMPLETED` + `OutputBytes`/`GainPercent`、sidecar 字段齐全（`outputMode`/`preset`/`runId`/`validationLevel=FULL_DECODE` 等）、测试侧独立 framemd5 源/输出一致、CSV/JSONL/summary 三件套；原样重跑→`SKIPPED_EXISTS` 字节不变、删 sidecar 重跑→`SKIPPED_UNTRACKED_EXISTING` 不覆盖且 exit=1；`-Overwrite` 覆盖发布（产物内容更新、sidecar 跟着换、无备份残留）；source 模式产物落源目录；`-AudioMinGainPercent 99`→`SKIPPED_LOW_GAIN` 零产物、白噪声 FLAC 变大→`SKIPPED_LOW_GAIN`+`LargerThanSource=True`；1MHz WAV 编码失败→`FAILED` exit=1 且只清本 RunId 的 partial（decoy 幸存）；`portable-aac`→`<base>.portable.m4a` 发布；MKA 封面→输出 FLAC 保留 attached_pic；编码期间把源换成"同字节数、同 mtime"的另一段音频→`FAILED`（Reason 含"编码期间源文件已变化"）且零产物；源目录下无清单同名产物 `-Overwrite` 不覆盖、`-ReplaceUntracked` 才替换；`-ManifestDirectory` 集中清单且产物旁无 sidecar，V3.29.34 追加 `-ResumeFingerprint metadata` 续跑复用、sidecar 不记哈希、切回 `hash` 判 `SKIPPED_STALE_EXISTING`；批量首文件必失败→其余照常编码、报表 3 行（per-file 隔离），25 项断言
 - `Test-Manifest-Chain.ps1`：清单读取链第 2 层回归（V3.29.53，R3）——三个引擎各跑三遍：旧主目录压一次（清单落旧目录）→ 换新主目录并把旧目录写进 `<新主目录>\.legacy-dirs.txt`（必须 `SKIPPED_EXISTS`、产物字节不变、新目录不补写清单）→ 换成没有历史链的空目录（必须回到 `SKIPPED_UNTRACKED_EXISTING`），24 项断言，需要 FFmpeg + vips
+- `Test-Engine-Contract.ps1`：引擎契约头回归（V3.29.54，R3/§4.6）——三个引擎各跑三遍：首跑（逐文件 `SUCCESS`/`COMPLETED`）、再跑（`SKIPPED_EXISTS`）、坏输入（不报成功），每次都要 `result.json` 带 `schemaVersion=1` + `engine`，且 `progress.jsonl` **每一行**都带这两项（跳过与失败路径同样要求，否则队列会把它们当旧引擎），39 项断言，需要 FFmpeg + vips
 - `Test-Queue-Machine-Interface.ps1`：三引擎队列机器接口回归——视频/图片/音频各自传 `-QueueJobId` + `-QueueProgressPath` + `-QueueResultPath` + `-CancelFilePath`：progress JSONL 字段齐全且 percent 单调不减、result JSON `completed`/`exitCode=0`/`jobId` 一致；`QueueJobId` 为空时即使传了路径 + 预置取消文件也不写 progress/result、退出码与 CLI 完全一致；音频编码中途落 cancel 文件 → `exit=90` + `status=cancelled` + 0 个 `.partial.` + 源文件 SHA-256 不变；progress 目录不存在 → 退出码不受影响 + 事件流记 `queue-progress-write-failed`；result 目录不存在 → 真实退出码与产物不受影响；V3.25.0 追加 `-InputListPath` 列表模式（注释/空行/重复条目忽略、result `files[]` 给出逐文件结果）与 `-InputPath`/`-InputListPath` 互斥（同时给或都不给都在启动即报错退出）；V3.25.1 追加 `-MirrorRoot` 五项断言（同批含子目录的产物布局、单独跑子目录文件仍落同一相对路径、不给根时退回自动根作对照、根不是祖先时报错、目录模式传根报错），38 项断言。
 - `Test-Queue-History.ps1`：已处理文件列表与检索回归（V3.29.50）——构造一份快照（当前批次 + 2 个历史批次、4 个终态段）后跑 `fbe-queue history`：只收终态段、当前批次与历史按 Id 去重、按完成时间新→旧、`--status skipped` 的前缀语义、路径关键字 / `--batch` / `--kind` / `--mode` / 时间窗、`--limit` 截断、`--json` 的 ratioPercent/seconds/inputs 字段口径、表格列与空结果提示、非法 `--since` 报用法错，14 项断言、秒级完成
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
@@ -251,7 +252,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 cd ffmpeg-batch-encoder
 .\Invoke-Pipeline.ps1                      # 环境 → 构建 → 自检 → 文档契约 → 全量测试 → 发布到仓库同级 fbe-queue-dist\
 .\Invoke-Pipeline.ps1 -SkipPublish         # CI 形状：不在 runner 上装东西、不出压缩包
-.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 224 项校验
+.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 232 项校验
 .\Invoke-Pipeline.ps1 -TestFilter 'Test-Image-*.ps1' -SkipPublish   # 只跑图片侧测试
 ```
 

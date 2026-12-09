@@ -61,6 +61,18 @@ public sealed class EngineOutcome
 
     /// <summary>引擎 result.json 的 files[]（V3.25.0）：每个输入文件一行结果。单文件运行也可能带。</summary>
     public IReadOnlyList<EngineFileResult> Files { get; init; } = Array.Empty<EngineFileResult>();
+
+    /// <summary>
+    /// 契约不兼容（V3.29.54，§4.6）：非空表示这份 result 不能按当前口径入账，
+    /// 组内所有段一律判失败，原因就是这行字。缺版本（v0 兼容）不在这里，见 <see cref="ContractLegacy"/>。
+    /// </summary>
+    public string? ContractError { get; init; }
+
+    /// <summary>结果来自 V3.29.53 及更早的引擎（没有 schemaVersion 字段）：按其 v0 口径继续用。</summary>
+    public bool ContractLegacy { get; init; }
+
+    /// <summary>结果里声明的契约版本（null = 旧引擎没写）。</summary>
+    public int? ContractSchemaVersion { get; init; }
 }
 
 /// <summary>
@@ -673,6 +685,10 @@ public sealed class EngineRunner
         var remainder = new List<byte>();
         int exitCode;
         ResultDto? result;
+        // V3.29.54：契约头的判定结果留到 try 外，收尾时据此决定段状态（见 EngineContract）。
+        EngineContract.Verdict? contract = null;
+        // 这一组的类型：契约里的 engine 字段要跟它对上（混合批次里组内同类型）。
+        var kind = KindOfGroup(batch, group);
 
         // 进度行里的 source 匹配不到组内任何段：记进事件日志和作业日志，别让它静默消失。
         void OnProtocolError(string stage, string source)
@@ -749,6 +765,26 @@ public sealed class EngineRunner
             // 必须在 Dispose 之前取：Dispose 之后 ExitCode 读不到
             exitCode = SafeExitCode(process);
             result = ReadResult(resultPath);
+
+            // V3.29.54（§4.6）：契约头判定。缺版本按 v0 兼容（旧引擎不能因为队列升级就整批判失败），
+            // 主版本过高或 engine 与组类型对不上则这一段的结果不入账——宁可判失败，也不能把
+            // 一份自己认不得的结果当成 SUCCESS 写进批次。
+            if (result is not null)
+            {
+                contract = EngineContract.Inspect(result.SchemaVersion, result.Engine, kind);
+                if (contract.Legacy)
+                {
+                    LogLine(logPath, $"[queue] 引擎结果没有 schemaVersion（按 v0 契约兼容）：{contract.Reason ?? "旧引擎"}");
+                    try { _store.AppendEvent("contract-legacy", new { jobId, engine = result.Engine, kind = kind.ToString() }); }
+                    catch { /* 事件写失败不影响收尾 */ }
+                }
+                else if (!contract.Ok)
+                {
+                    LogLine(logPath, $"[queue] 契约不兼容，这一段结果不入账：{contract.Reason}");
+                    try { _store.AppendEvent("engine-contract-rejected", new { jobId, schemaVersion = result.SchemaVersion, engine = result.Engine, kind = kind.ToString(), reason = contract.Reason }); }
+                    catch { /* 事件写失败不影响收尾 */ }
+                }
+            }
         }
         finally
         {
@@ -775,10 +811,12 @@ public sealed class EngineRunner
 
         LogLine(logPath, $"[queue] 结束 exit={exitCode} status={result?.Status ?? "(无 result)"} files={result?.Files.Count ?? 0} kill={job.KillPath ?? "-"} abandoned={(job.Abandoned ? "yes" : "no")}");
 
+        var contractRejected = contract is { Ok: false };
         return new EngineOutcome
         {
             ExitCode = exitCode,
-            Status = result?.Status,
+            // 契约不兼容时批次级状态也要改：上层先看 Status，段级判定只是补细节。
+            Status = contractRejected ? "failed" : result?.Status,
             Output = result?.Output,
             SkipReason = result?.SkipReason,
             ManifestPath = result?.ManifestPath,
@@ -789,8 +827,11 @@ public sealed class EngineRunner
             KillPath = job.KillPath,
             Abandoned = job.Abandoned,
             LogPath = logPath,
-            ErrorTail = result is null ? ReadErrorTail(logPath) : null,
-            Files = result is null ? Array.Empty<EngineFileResult>() : result.Files
+            ErrorTail = contractRejected ? contract!.Reason : result is null ? ReadErrorTail(logPath) : null,
+            Files = result is null ? Array.Empty<EngineFileResult>() : result.Files,
+            ContractError = contractRejected ? contract!.Reason : null,
+            ContractLegacy = contract is { Legacy: true },
+            ContractSchemaVersion = result?.SchemaVersion
         };
     }
 
@@ -958,6 +999,8 @@ public sealed class EngineRunner
 
     internal sealed class ResultDto
     {
+        public int? SchemaVersion { get; init; }
+        public string? Engine { get; init; }
         public string? Status { get; init; }
         public string? Output { get; init; }
         public string? SkipReason { get; init; }
@@ -1015,6 +1058,12 @@ public sealed class EngineRunner
 
                 return new ResultDto
                 {
+                    // V3.29.54（§4.6）：契约头只在 result 顶层。数值走 Number 判断，
+                    // 字符串 "1" 或 null 都按"没写"处理——宁可按 v0 兼容，也不猜。
+                    SchemaVersion = root.TryGetProperty("schemaVersion", out var svEl)
+                                    && svEl.ValueKind == JsonValueKind.Number
+                                    && svEl.TryGetInt32(out var sv) ? sv : null,
+                    Engine = Get("engine"),
                     Status = Get("status"),
                     Output = Get("output"),
                     SkipReason = Get("skipReason"),

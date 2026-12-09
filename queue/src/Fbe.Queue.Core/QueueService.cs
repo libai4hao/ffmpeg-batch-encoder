@@ -1517,6 +1517,14 @@ public sealed class QueueService : IDisposable
 
     internal static void ApplyGroupOutcomeLocked(RunGroup group, EngineOutcome outcome)
     {
+        // V3.29.54（§4.6）：契约不兼容的整组结果一律不入账。哪怕 result 里带着 SUCCESS 的 files[]，
+        // 也不按它落"完成"——字段口径都未必认得，产物也未必是这一版能续跑的东西。
+        if (!string.IsNullOrWhiteSpace(outcome.ContractError))
+        {
+            MarkContractRejected(group.Segments, outcome);
+            return;
+        }
+
         // 引擎没给逐文件结果（V3.24 之前的引擎）且只有一个段：退回批次级判定，行为与旧版一致。
         // 但若这一段已经被 file-done 落了终态，就继续走下面的逐段逻辑，别让批次级判定把它覆盖掉。
         if (outcome.Files.Count == 0 && group.Segments.Count == 1 && !group.Segments[0].State.IsTerminal())
@@ -1667,8 +1675,33 @@ public sealed class QueueService : IDisposable
         }
     }
 
+    /// <summary>
+    /// 契约不兼容（V3.29.54，§4.6）：整组判失败并写明原因。
+    /// 不保留引擎给的 Outcome/SkipReason——那份结果本身就不被承认，照抄只会误导。
+    /// </summary>
+    private static void MarkContractRejected(IEnumerable<Segment> segments, EngineOutcome outcome)
+    {
+        foreach (var segment in segments)
+        {
+            segment.FinishedUtc ??= DateTime.UtcNow;
+            segment.ExitCode = outcome.ExitCode;
+            segment.EngineStatus = outcome.Status;
+            segment.RunId = outcome.RunId;
+            segment.State = SegmentState.Failed;
+            segment.FailureReason = outcome.ContractError;
+            segment.Message = ("引擎契约不兼容：" + outcome.ContractError
+                + (outcome.LogPath is null ? "" : $"（日志 {outcome.LogPath}）")).TrimEnd('；');
+        }
+    }
+
     private static void ApplyOutcomeLocked(Segment segment, EngineOutcome outcome)
     {
+        if (!string.IsNullOrWhiteSpace(outcome.ContractError))
+        {
+            MarkContractRejected(new[] { segment }, outcome);
+            return;
+        }
+
         segment.FinishedUtc = DateTime.UtcNow;
         segment.ExitCode = outcome.ExitCode;
         segment.EngineStatus = outcome.Status;

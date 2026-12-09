@@ -74,6 +74,7 @@ public static class SelfTest
             CoreTypeLockChecks(state, repoRoot, logs, videoDir, imageDir, audioDir, mixedDir);
             CoreReconcileChecks(state, repoRoot, logs, videoDir);
             CoreSchemaChecks(state);
+            CoreContractChecks(state, repoRoot, logs, work, videoDir);
             CorePathParsingChecks(work);
             CoreKeyChecks();
             CoreMetricsChecks();
@@ -183,10 +184,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 202;
+    public const int CoreCheckCount = 209;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 224;
+    public const int EngineCheckCount = 232;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1869,6 +1870,121 @@ public static class SelfTest
         Add("分块派发", "多文件分组改用 -InputListPath（列表落在队列 jobs 目录、UTF-8 无 BOM）",
             listIdx >= 0 && lines.Length == 2 && noBom && inJobsDir && !groupArgs.Contains("-InputPath"),
             $"列表 {lines.Length} 行 / BOM={!noBom} / 在 jobs 目录={inJobsDir}");
+    }
+
+    // ---------------- 引擎契约（V3.29.54，ARCHITECTURE §4.6） ----------------
+
+    /// <summary>
+    /// 引擎 result / progress 的契约头（schemaVersion + engine）怎么判：当前版入账、缺字段按 v0 兼容、
+    /// 主版本过高或 engine 对不上则整组不入账。这里只喂值，不造引擎进程；"引擎真的写了这两行"
+    /// 由 --engines 的 EngineChecks 在真实产物上验。
+    /// </summary>
+    private static void CoreContractChecks(string state, string repoRoot, string logs, string work, string videoDir)
+    {
+        var current = EngineContract.Inspect(EngineContract.SupportedSchemaVersion, "video", MediaKind.Video);
+        Add("引擎契约", "schemaVersion=1 且 engine 与组类型一致：结果入账",
+            current.Ok && !current.Legacy && current.Reason is null,
+            $"ok={current.Ok} legacy={current.Legacy} 原因={current.Reason ?? "(无)"}");
+
+        // V3.29.53 及更早的引擎一个字段都没有。队列升级不能把它们的每一批判失败——
+        // 那是"升级当天整库续跑全红"，比不检查更糟。
+        var legacy = EngineContract.Inspect(null, null, MediaKind.Audio);
+        Add("引擎契约", "缺 schemaVersion（V3.29.53 及更早的引擎）：按 v0 兼容且标 legacy",
+            legacy.Ok && legacy.Legacy,
+            $"ok={legacy.Ok} legacy={legacy.Legacy}");
+
+        var tooNew = EngineContract.SupportedSchemaVersion + 1;
+        var future = EngineContract.Inspect(tooNew, "image", MediaKind.Image);
+        Add("引擎契约", "schemaVersion 高于支持：拒绝入账，原因里带两边版本",
+            !future.Ok && !future.Legacy
+            && future.Reason is not null
+            && future.Reason.Contains($"schemaVersion={tooNew}")
+            && future.Reason.Contains(EngineContract.SupportedSchemaVersion.ToString()),
+            $"ok={future.Ok} 原因={future.Reason ?? "(空)"}");
+
+        var wrongEngine = EngineContract.Inspect(1, "audio", MediaKind.Video);
+        Add("引擎契约", "engine 与组类型不符：拒绝入账（脚本选错 / 结果被换过）",
+            !wrongEngine.Ok && wrongEngine.Reason is not null && wrongEngine.Reason.Contains("audio"),
+            $"ok={wrongEngine.Ok} 原因={wrongEngine.Reason ?? "(空)"}");
+
+        // 判定层的作用点：哪怕 result 里 files[] 写着 SUCCESS，契约不兼容也必须判失败——
+        // 一份自己认不得的结果被当成"完成"，下次续跑就会按不可信的产物跳过。
+        var rejected = new Segment { Inputs = { Path.Combine(state, "contract", "a.mp4") } };
+        var rejectedGroup = new RunGroup
+        {
+            Segments = new[] { rejected },
+            Id = "contract-rejected"
+        };
+        QueueService.ApplyGroupOutcomeLocked(rejectedGroup, new EngineOutcome
+        {
+            ExitCode = 0,
+            Status = "success",
+            Files = new[] { new EngineFileResult { Path = rejected.Inputs[0], Status = "SUCCESS" } },
+            ContractError = $"引擎契约 schemaVersion={tooNew} 高于本程序支持的 1",
+            ContractSchemaVersion = tooNew
+        });
+        Add("引擎契约", "契约不兼容：files[] 里的 SUCCESS 不被采信，段判失败并写原因",
+            rejected.State == SegmentState.Failed
+            && (rejected.Message?.Contains("契约不兼容") ?? false)
+            && rejected.FailureReason is not null,
+            $"状态={rejected.State} 消息={rejected.Message}");
+
+        // 对照：同一份 files[]，只是契约头兼容（v0 legacy），就该照常判完成。
+        var accepted = new Segment { Inputs = { Path.Combine(state, "contract", "b.mp4") } };
+        var acceptedGroup = new RunGroup
+        {
+            Segments = new[] { accepted },
+            Id = "contract-legacy"
+        };
+        QueueService.ApplyGroupOutcomeLocked(acceptedGroup, new EngineOutcome
+        {
+            ExitCode = 0,
+            Status = "success",
+            Files = new[] { new EngineFileResult { Path = accepted.Inputs[0], Status = "SUCCESS" } },
+            ContractLegacy = true
+        });
+        Add("引擎契约", "v0 兼容（legacy）路段照常判完成",
+            accepted.State == SegmentState.Completed,
+            $"状态={accepted.State} 消息={accepted.Message}");
+
+        // 注意：脚本里不能碰 $input —— 它是 PowerShell 的自动变量（管道输入枚举器）。
+        // 派发时子进程继承了父进程的 stdin 句柄，脚本一旦引用它就会去读管道并挂住，
+        // 队列只能在取消宽限 30s 后强杀（自检里就变成一条 30 秒的假超时）。
+        var injectEngine = Path.Combine(work, "fake-engine-contract-99.ps1");
+        File.WriteAllText(injectEngine,
+            "# 假引擎：写出 schemaVersion=99 的 result.json（模拟引擎比队列新）" + Environment.NewLine +
+            "$result = $null; $inPath = $null" + Environment.NewLine +
+            "for ($i = 0; $i -lt ($args.Count - 1); $i++) {" + Environment.NewLine +
+            "    if ($args[$i] -eq '-QueueResultPath') { $result = $args[$i + 1] }" + Environment.NewLine +
+            "    if ($args[$i] -eq '-InputPath') { $inPath = $args[$i + 1] }" + Environment.NewLine +
+            "}" + Environment.NewLine +
+            "$o = [ordered]@{ schemaVersion = 99; engine = 'video'; exitCode = 0; status = 'completed'; files = @([ordered]@{ path = $inPath; status = 'SUCCESS' }) }" + Environment.NewLine +
+            "Set-Content -LiteralPath $result -Value ($o | ConvertTo-Json -Depth 5 -Compress) -Encoding utf8NoBOM" + Environment.NewLine +
+            "exit 0" + Environment.NewLine,
+            new UTF8Encoding(false));
+
+        var injectStore = new QueueStore(Path.Combine(state, "contract-inject"));
+        using (var service = QueueTui.CreateService(injectStore, repoRoot, logs))
+        {
+            service.Runner.ScriptResolver = _ => injectEngine;
+            service.Add(new[] { Path.Combine(videoDir, "v1.mp4") }, new BatchSettings
+            {
+                OutputMode = "source",
+                VideoProfile = "live",
+                VideoMinGainPercent = 0
+            });
+            service.Start();
+            WaitForIdle(service, TimeSpan.FromSeconds(30));
+            var seg = service.SegmentsSnapshot().FirstOrDefault();
+            var events = File.Exists(injectStore.EventsPath)
+                ? File.ReadAllText(injectStore.EventsPath, Encoding.UTF8)
+                : "";
+            Add("引擎契约", "注入 schemaVersion=99：真实派发链上该段判失败、原因写明、事件留下 engine-contract-rejected",
+                seg?.State == SegmentState.Failed
+                && (seg.Message?.Contains("契约不兼容") ?? false)
+                && events.Contains("engine-contract-rejected"),
+                $"状态={seg?.State.ToString() ?? "(无)"} 事件={(events.Contains("engine-contract-rejected") ? "有" : "无")} 消息={seg?.Message}");
+        }
     }
 
     // ---------------- 快照版本（V3.29.23） ----------------
@@ -3554,6 +3670,65 @@ public static class SelfTest
             ? Directory.GetFiles(outRoot, "*.flac", SearchOption.AllDirectories).Length
             : 0;
         Add("引擎 E1", "音频产物已发布", audioOutputs >= 1, $"{audioOutputs} 个 .flac");
+
+        // V3.29.54（§4.6）：上面那组断言只证明"读"对；这里看真实引擎"写"对没有——
+        // 一个 job 的 result.json 与 progress 每一行都必须带 schemaVersion=1 / engine=audio。
+        var jobsDir = Path.Combine(stateC, "jobs");
+        var resultPaths = Directory.Exists(jobsDir) ? Directory.GetFiles(jobsDir, "*.result.json") : Array.Empty<string>();
+        var badResults = new List<string>();
+        var checkedResults = 0;
+        foreach (var path in resultPaths)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(path, Encoding.UTF8));
+                checkedResults++;
+                var root = doc.RootElement;
+                var sv = root.TryGetProperty("schemaVersion", out var svEl) && svEl.ValueKind == JsonValueKind.Number
+                    ? svEl.GetInt32()
+                    : -1;
+                var engine = root.TryGetProperty("engine", out var enEl) && enEl.ValueKind == JsonValueKind.String
+                    ? enEl.GetString()
+                    : "(无)";
+                if (sv != EngineContract.SupportedSchemaVersion || !string.Equals(engine, "audio", StringComparison.OrdinalIgnoreCase))
+                {
+                    badResults.Add($"{Path.GetFileName(path)}: schemaVersion={sv} engine={engine}");
+                }
+            }
+            catch (Exception ex)
+            {
+                badResults.Add($"{Path.GetFileName(path)}: 解析失败 {ex.GetType().Name}");
+            }
+        }
+
+        var progressPaths = Directory.Exists(jobsDir) ? Directory.GetFiles(jobsDir, "*.progress.jsonl") : Array.Empty<string>();
+        var badProgressLines = 0;
+        var checkedProgressLines = 0;
+        foreach (var path in progressPaths)
+        {
+            foreach (var line in File.ReadLines(path, Encoding.UTF8))
+            {
+                if (line.Length == 0 || line[0] != '{') continue;
+                checkedProgressLines++;
+                try
+                {
+                    using var doc = JsonDocument.Parse(line);
+                    var root = doc.RootElement;
+                    var hasVersion = root.TryGetProperty("schemaVersion", out var svEl)
+                                     && svEl.ValueKind == JsonValueKind.Number
+                                     && svEl.GetInt32() == EngineContract.SupportedSchemaVersion;
+                    var hasEngine = root.TryGetProperty("engine", out var enEl)
+                                    && enEl.ValueKind == JsonValueKind.String
+                                    && string.Equals(enEl.GetString(), "audio", StringComparison.OrdinalIgnoreCase);
+                    if (!hasVersion || !hasEngine) badProgressLines++;
+                }
+                catch { badProgressLines++; }
+            }
+        }
+        Add("引擎 E1", "真实音频 result 与每条 progress 都带 schemaVersion=1 / engine=audio",
+            checkedResults > 0 && badResults.Count == 0 && checkedProgressLines > 0 && badProgressLines == 0,
+            $"result {checkedResults} 份（坏 {badResults.Count}）· progress {checkedProgressLines} 行（坏 {badProgressLines}）"
+            + (badResults.Count > 0 ? "；" + string.Join(" | ", badResults.Take(3)) : ""));
 
         // E4 取消当前段
         var cancelDir = Path.Combine(work, "in-cancel");

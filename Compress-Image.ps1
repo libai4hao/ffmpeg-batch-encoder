@@ -613,11 +613,17 @@ $script:QueueActive = -not [string]::IsNullOrEmpty($QueueJobId)
 $script:QueueProgressOk = $true
 $script:QueueCancelRequested = $false
 $script:QueueLastDest = ""
+# 机器接口契约版本（V3.29.54，ARCHITECTURE §4.6）：progress 每行与 result 顶层都写 schemaVersion
+# 与 engine。加字段不改版本，删字段/改语义才 +1。与清单里的 schemaVersion 无关。
+$script:QueueContractSchemaVersion = 1
+$script:QueueEngineName = "image"
 
 
 function Write-QueueProgress([string]$Stage, [double]$Percent, [hashtable]$Extra = $null) {
     if (-not ($script:QueueActive -and $script:QueueProgressOk -and -not [string]::IsNullOrWhiteSpace($QueueProgressPath))) { return }
     $record = [ordered]@{
+        schemaVersion = $script:QueueContractSchemaVersion
+        engine      = $script:QueueEngineName
         stage       = $Stage
         percent     = [math]::Round($Percent, 2)
         fps         = $null
@@ -675,6 +681,8 @@ function Write-ImageFileDone([object]$Row, [int]$Index, [int]$Total) {
 function Write-QueueResult([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = "", [string]$ManifestPath = "", [string]$ValidationLevel = "", [object[]]$Files = $null) {
     if (-not ($script:QueueActive -and -not [string]::IsNullOrWhiteSpace($QueueResultPath))) { return }
     $record = [ordered]@{
+        schemaVersion   = $script:QueueContractSchemaVersion
+        engine          = $script:QueueEngineName
         exitCode        = $ExitCode
         status          = $Status
         output          = $Output
