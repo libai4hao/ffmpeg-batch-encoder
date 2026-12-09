@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.88
+Package version: 3.29.89
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.88): 剩下的 18 个测试脚本补齐 `# TEST-COUNT`：插桩真跑取回 15 个（`Test-Video-Source-Output` 198、`Test-Regression` 137、`Test-Filename-Punctuation` 38 等），另 3 个沿用脚本自报数字，全部登记进 9.7 并标 `StaticReliable = $false`（断言写在循环/分支里，静态行数不等于运行数）。`Test-Environment` / `Test-Image-Environment` 是环境体检打印脚本、没有断言，排除并写明理由。文档一致性 114 → 132 项。
+Consistency (V3.29.89): 9.7c 覆盖完整性——除三个白名单（契约脚本自身、两个环境体检脚本）外，根目录每个 `Test-*.ps1` 都必须登记进 `$countedTests` 且有唯一 `# TEST-COUNT`。这条立刻抓到一个真漏：`Test-Engine-PathLogic.ps1` 早就写了 `# TEST-COUNT: 12`，但从没登记，9.7 一直没查过它。补登记后文档一致性 132 → 134 项。

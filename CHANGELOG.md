@@ -1,5 +1,14 @@
 # Changelog
 
+## V3.29.89 — 9.7c 覆盖完整性：抓到一个从没被查过的脚本（2026-12-10）
+
+- **缺口**：9.7 只遍历 `$countedTests` 登记的脚本。没登记的脚本即使写了 `# TEST-COUNT`，契约也一声不响——标记和文档数字对不对，全靠人记得去登记。
+- **补的那条**：9.7c 除三个白名单（`Test-Docs-Consistency.ps1` 自身、`Test-Environment.ps1`、`Test-Image-Environment.ps1` 两个环境体检脚本）外，根目录每个 `Test-*.ps1` 都必须已在 `$countedTests` 里；漏登记就报红，不再靠自觉。
+- **立刻抓到一个真漏**：`Test-Engine-PathLogic.ps1` 从 V3.29.x 就写着自己的 `# TEST-COUNT: 12`，汇总行也打印"12 项"，但从来没登记，9.7 一次都没查过它。补登记后 9.7 立刻校验通过（README 与 CODE-MAP 的 12 项都对得上）。
+- **反向验证**：临时把 `Test-Engine-PathLogic.ps1` 从 `$countedTests` 摘掉 → 9.7c 报红"既没标记也没进白名单：Test-Engine-PathLogic.ps1"；还原后 134/134 全绿。
+- 文档一致性 132 → 134 项（9.7c 一条 + PathLogic 登记一条），四处计数同步；版本六处与 VERSION.txt 说明整行替换。
+
+
 ## V3.29.88 — 剩余 18 个测试脚本补齐 TEST-COUNT（2026-12-10）
 
 - **收尾**：V3.29.86 只收了 6 个，仍有 20 个 `Test-*.ps1` 说不清自己多少项。这批处理 18 个，剩下 2 个是环境体检脚本（`Test-Environment` 只打印版本、`Test-Image-Environment` 574 行全在 try 里铺环境，两者没有任何断言），排除并在契约注释里写明理由。

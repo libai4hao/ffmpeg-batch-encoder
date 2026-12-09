@@ -352,7 +352,8 @@ $countedTests = @(
     @{ Name = "Test-Regression.ps1"; StaticReliable = $false },
     @{ Name = "Test-Video-MinGain.ps1"; StaticReliable = $false },
     @{ Name = "Test-Thermal-Guard.ps1"; StaticReliable = $false },
-    @{ Name = "Test-Fault-Injection.ps1"; StaticReliable = $false }
+    @{ Name = "Test-Fault-Injection.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Engine-PathLogic.ps1"; StaticReliable = $false }
 )
 foreach ($spec in $countedTests) {
     $name = $spec["Name"]
@@ -391,6 +392,17 @@ foreach ($spec in $countedTests) {
     Assert-That ($issues.Count -eq 0) ("计数 / {0}" -f $name) ("TEST-COUNT=$declared 静态=$staticCount 文档=" + (($docFound | Sort-Object -Unique) -join "/") + "；" + ($issues -join "；"))
 }
 
+
+# 9.7c 覆盖完整性：除白名单外，每个 Test-*.ps1 都必须有 TEST-COUNT。
+# 没有这条，新增测试脚本会悄悄绕过 9.7——标记不写，文档就不用写项数，契约一声不响。
+$countedNames = @($countedTests | ForEach-Object { $_["Name"] })
+$countExempt = @(
+    "Test-Docs-Consistency.ps1",   # 本身就是契约脚本，项数由 9.6 自计数
+    "Test-Environment.ps1",        # 环境体检：只打印版本与路径，没有断言
+    "Test-Image-Environment.ps1"   # 环境体检：铺图片依赖，没有断言
+)
+$noCount = @(Get-ChildItem -LiteralPath $repo -Filter "Test-*.ps1" | ForEach-Object { $_.Name } | Where-Object { $countedNames -notcontains $_ -and $countExempt -notcontains $_ })
+Assert-That ($noCount.Count -eq 0) "覆盖 / 每个 Test-*.ps1 都有 TEST-COUNT" ("没登记进 countedTests 又不在白名单：" + ($noCount -join ", "))
 # ----------------------------------------------
 # 8. 队列：SelfTest 项数的单一事实源 ↔ queue/README ↔ CODE-MAP；queue/ 源码要有地图
 # ----------------------------------------------
