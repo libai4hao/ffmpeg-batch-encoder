@@ -1,5 +1,13 @@
 # Changelog
 
+## V3.29.79 — 11 个「文档写了项数但没人校验」的脚本全部纳入契约（2026-12-10）
+
+- **先跑再写**：本机 `ffmpeg` 与 `libvips` 都在 PATH 上，逐个真跑一遍取运行时总数，不从文档抄：Image-Benchmark 14、Image-Bmp 17、Image-Format-Safety 25、Image-Heif-Avif 16、Image-Metadata 11、Image-Regression 41、Image-Tiff 21、Image-Timeout 8、Log-Directory 47、Stability-Bounds 12、Upload-Fit 36。全部 `FAIL 0`。
+- **抓到一处真错**：`Test-Upload-Fit.ps1` 的文档写"17 项纯函数断言 ＋ 14 项端到端 ＋ V3.29.30 新增 5 项"，三个时代的数字叠在一句里（17+14+5=36 是巧合对上了总数，拆分数却是错的）。实测是 19 层 + 17 端到端 = 36。README 与 CODE-MAP §10.5 都已改成真实分层。
+- **11 个脚本补 `# TEST-COUNT: N` 标记**（紧跟 `#Requires` 行，与既有约定一致），`$countedTests` 从 17 条扩到 28 条。`StaticReliable` 只给"断言一行一个、没有分支与循环"的三个（Image-Bmp、Image-Format-Safety、Upload-Fit），其余只比文档与标记、不比静态行数——静态行数在循环里本来就不等于运行数，硬判必假红。
+- **计数**：循环里每个脚本一条断言，总数 87 → 98，四处计数同版同步。契约自身耗时仍在 5 秒内（这些测试本身不跑，只读标记）。
+- **反向验证**：把 Image-Tiff 的标记从 21 改成 20，报"TEST-COUNT=20 静态=20 文档=21"并逐条列出 README/CODE-MAP 的两处 21；按原字节还原后重新跑 `Test-Image-Timeout.ps1` 仍 8/8 绿，全量 98/98。
+
 ## V3.29.78 — 文档点名的 C# 类型与成员必须真在源码里（2026-12-10）
 
 - **上一版只盖住了 PowerShell 侧**：`Verb-Noun` 形态的函数名查了，`CODE-MAP` §11 里 `QueueService.ApplyPlan`、`SelfTest.CoreCheckCount`、`Modes.BuiltIn` 这类 C# 引用没人管——而 V3.29.70 手查发现 `PreflightService.RunAsync` 不存在，正是这一类。

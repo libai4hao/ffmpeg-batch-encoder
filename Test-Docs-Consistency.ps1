@@ -310,7 +310,22 @@ $countedTests = @(
     @{ Name = "Test-NativeArgQuoting.ps1"; StaticReliable = $false },
     @{ Name = "Test-Publish-Atomically.ps1"; StaticReliable = $false },
     @{ Name = "Test-RepairManifest-Roundtrip.ps1"; StaticReliable = $false },
-    @{ Name = "Test-Search-Logs.ps1"; StaticReliable = $true }
+    @{ Name = "Test-Search-Logs.ps1"; StaticReliable = $true },
+    # V3.29.79：文档里早就写了项数、却一直没人校验的 11 个。数字全部是**真跑一遍**取回来的
+    # （本机 ffmpeg + libvips），不是从文档抄的——`Test-Upload-Fit` 因此从 17/14 两层拆分数
+    # 改成 36 的真实总数（19 层 + 17 端到端，原来的 17+14+5 是三个时代的残留）。
+    # StaticReliable 只给"断言一行一个、没有分支与循环"的三个；其余静态行数与运行数不等，只比文档与标记。
+    @{ Name = "Test-Image-Benchmark.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Image-Bmp.ps1"; StaticReliable = $true },
+    @{ Name = "Test-Image-Format-Safety.ps1"; StaticReliable = $true },
+    @{ Name = "Test-Image-Heif-Avif.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Image-Metadata.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Image-Regression.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Image-Tiff.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Image-Timeout.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Log-Directory.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Stability-Bounds.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Upload-Fit.ps1"; StaticReliable = $true }
 )
 foreach ($spec in $countedTests) {
     $name = $spec["Name"]

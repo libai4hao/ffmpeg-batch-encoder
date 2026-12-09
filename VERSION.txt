@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.78
+Package version: 3.29.79
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.78): 文档点名的 C# 类型与成员必须真在 queue/src 里。V3.29.77 只覆盖了 PowerShell 侧（`Verb-Noun`），`CODE-MAP` §11 里的 `QueueService.ApplyPlan`、`SelfTest.CoreCheckCount` 这类引用没人管。新增一项：`Type.Member` 形态（31 个）的前缀要在 queue/src 里声明过（class/record/struct/enum/interface），成员名要在 C# 源码里出现过。只查存在性不查签名——签名要编译期才说得清。4 个前缀走白名单并写明理由：File / ProcessStartInfo（BCL）、Application（WPF 剪贴板）、Entry（引擎 worker 作业里的 JSON 字段，不是类）。实测 31 个引用全部存在，这条是"防止下一次改名"的护栏。文档一致性 86 → 87 项。
+Consistency (V3.29.79): 文档里还有 11 个测试脚本写着"N 项"却没人校验——现在全部纳入，数字是真跑一遍取回来的。本机 ffmpeg 与 libvips 都在，逐个跑：Image-Benchmark 14、Image-Bmp 17、Image-Format-Safety 25、Image-Heif-Avif 16、Image-Metadata 11、Image-Regression 41、Image-Tiff 21、Image-Timeout 8、Log-Directory 47、Stability-Bounds 12、Upload-Fit 36。**抓到一处真错**：Upload-Fit 文档写"17 项纯函数 + 14 项端到端 + 追加 5 项"，实际 19 + 17 = 36，三个时代的残留叠在一句里。11 个脚本补 `# TEST-COUNT` 标记进契约，计数项 17 → 28，断言总数 87 → 98（循环里每个脚本一条）。StaticReliable 只给"一行一个断言、无分支循环"的三个。

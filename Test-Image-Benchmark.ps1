@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 14
 <#
 .SYNOPSIS
     Benchmark-Image-Profile.ps1 的冒烟回归：固定样本、两格矩阵，校验三份报告与清理行为。

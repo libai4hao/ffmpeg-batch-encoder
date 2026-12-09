@@ -317,3 +317,5 @@ if ($script:Fail -eq 0) {
 Write-Host "日志落点回归：PASS $($script:Pass) / FAIL $($script:Fail)（共 $total 项）" -ForegroundColor Red
 if (-not $KeepArtifacts) { Write-Host "临时目录已清理（加 -KeepArtifacts 可保留）。" }
 exit 1
+
+# TEST-COUNT: 47

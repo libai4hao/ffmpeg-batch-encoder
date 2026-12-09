@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 12
 <#
 .SYNOPSIS
     稳定性边界回归：防休眠请求的成对性、输出根互斥量的释放与接管、进程等待的有界性、

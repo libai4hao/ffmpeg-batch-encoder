@@ -209,3 +209,5 @@ if ($failures.Count -gt 0) {
 }
 Write-Host ""
 Write-Host ("上传压缩回归：PASS {0} / FAIL 0（共 {1} 项）" -f $passed, $total) -ForegroundColor Green
+
+# TEST-COUNT: 36
