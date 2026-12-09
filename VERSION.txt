@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.92
+Package version: 3.29.93
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.92): 9.24 自检项数的其余写法——§8 只校 queue/README 与 CODE-MAP，README、QUICKSTART、ARCHITECTURE 里的"235 项核心 / 258 / （258）/ 含引擎的 258 项 / --engines … 共 258 项"原先是自由文本，改一次断言数就会悄悄过期。现在这五种已知写法全部钉回 SelfTest.cs 的 CoreCheckCount / EngineCheckCount，不认识的新写法收不到（写明取舍）。文档一致性 136 → 137 项。
+Consistency (V3.29.93): 9.25 环境基线——文档里"libvips 8.18.8 / FFmpeg 2026-11-11"原先散落且无人管；新增 `tool-baseline.json` 记工具基线与被扫文档清单，9.25 两条把九份文档里的 libvips 版本与 FFmpeg 构建日期钉回基线。`REVIEW-HISTORY.md` 故意不扫（记录各次评审当时的现场）。首跑发现 `libvips 8.18` 这类"系列号"引用会被误判，正则改为只认三段式版本号。文档一致性 137 → 139 项。

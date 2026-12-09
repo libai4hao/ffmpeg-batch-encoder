@@ -1,0 +1,28 @@
+{
+  "Note": "文档里'本机实测'所依赖的工具基线。契约 9.25 双向比对：被扫文档里出现的 libvips 版本与 FFmpeg 构建日期必须等于这里的值；改了这个文件就要同步改文档，反过来文档写错也会报红。docs/REVIEW-HISTORY.md 不在扫描范围——它记录的是各次评审当时的现场，允许出现旧版本。本机实际版本请手动核对：ffmpeg -version 第一行、vips --version。",
+  "Docs": [
+    "README.md",
+    "docs/QUICKSTART.md",
+    "docs/USAGE.md",
+    "docs/CLI-AND-TUI-USAGE.md",
+    "docs/CODE-MAP.md",
+    "docs/ARCHITECTURE-V3.30.md",
+    "docs/PROJECT-PLAN.md",
+    "docs/IMAGE-COMPRESSION-PROJECT-PLAN.md",
+    "docs/IMAGE-QUALITY-BENCHMARK.md"
+  ],
+  "Tools": [
+    {
+      "Name": "FFmpeg",
+      "Kind": "BuildDate",
+      "Value": "2026-11-11",
+      "How": "ffmpeg -version 第一行的构建日期（gyan.dev full build）"
+    },
+    {
+      "Name": "libvips",
+      "Kind": "Version",
+      "Value": "8.18.8",
+      "How": "vips --version 输出版本号"
+    }
+  ]
+}

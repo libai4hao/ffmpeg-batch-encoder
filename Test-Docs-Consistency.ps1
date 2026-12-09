@@ -1326,6 +1326,52 @@ if ($perfMissing.Count -gt 0) { $perfIssues += "文档有、表里没登记（�
 if ($perfStale.Count -gt 0) { $perfIssues += "表里有、文档已改没（过期记录要删）：" + ($perfStale -join "，") }
 Assert-That ($perfIssues.Count -eq 0) "耗时 / 文档里的耗时承诺都有基线记录" ($perfIssues -join "；")
 
+# ----------------------------------------------
+# 9.25 环境基线：文档里"这套数字是在什么工具上量的"必须与 tool-baseline.json 一致
+# ----------------------------------------------
+# 性能与画质结论都依赖工具版本：FFmpeg 换构建、libvips 换小版本，同一段素材的
+# FPS 与体积都会变。文档里散着"libvips 8.18.8""FFmpeg 2026-11-11"，原先没人管。
+# 这里把它们钉到 tool-baseline.json：改基线要同步改文档，文档写错也会报红。
+# REVIEW-HISTORY 故意不扫——它记录各次评审当时的现场，允许出现旧版本。
+$toolBasePath = Join-Path $repo "tool-baseline.json"
+$vipsIssues = @()
+$ffIssues = @()
+if (-not (Test-Path -LiteralPath $toolBasePath -PathType Leaf)) {
+    $vipsIssues += "tool-baseline.json 不存在"
+    $ffIssues += "tool-baseline.json 不存在"
+} else {
+    $toolBase = Get-Content -LiteralPath $toolBasePath -Raw | ConvertFrom-Json
+    $vipsTool = @($toolBase.Tools | Where-Object { $_.Name -eq "libvips" }) | Select-Object -First 1
+    $ffTool = @($toolBase.Tools | Where-Object { $_.Name -eq "FFmpeg" }) | Select-Object -First 1
+    $vipsExpect = if ($vipsTool) { [string]$vipsTool.Value } else { "" }
+    $ffExpect = if ($ffTool) { [string]$ffTool.Value } else { "" }
+    if (-not $vipsExpect) { $vipsIssues += "tool-baseline.json 里没有 libvips 条目" }
+    if (-not $ffExpect) { $ffIssues += "tool-baseline.json 里没有 FFmpeg 条目" }
+    $vipsSeen = 0
+    $ffSeen = 0
+    foreach ($docRel in @($toolBase.Docs)) {
+        $docPath = Join-Path $repo ([string]$docRel -replace '/', '\')
+        if (-not (Test-Path -LiteralPath $docPath -PathType Leaf)) { $vipsIssues += "文档不存在：$docRel"; continue }
+        $docText = Get-Content -LiteralPath $docPath -Raw
+        foreach ($m in [regex]::Matches($docText, 'libvips\s*\*{0,2}(\d+\.\d+\.\d+)')) {
+            $vipsSeen++
+            if ($vipsExpect -and $m.Groups[1].Value -ne $vipsExpect) {
+                $vipsIssues += "$docRel 写 libvips $($m.Groups[1].Value)，基线是 $vipsExpect"
+            }
+        }
+        foreach ($m in [regex]::Matches($docText, 'FFmpeg[^\r\n]{0,12}?(\d{4}-\d{2}-\d{2})')) {
+            $ffSeen++
+            if ($ffExpect -and $m.Groups[1].Value -ne $ffExpect) {
+                $ffIssues += "$docRel 写 FFmpeg $($m.Groups[1].Value)，基线是 $ffExpect"
+            }
+        }
+    }
+    if ($vipsExpect -and $vipsSeen -eq 0) { $vipsIssues += "被扫文档里一处 libvips 版本都没有，基线等于没绑" }
+    if ($ffExpect -and $ffSeen -eq 0) { $ffIssues += "被扫文档里一处 FFmpeg 构建日期都没有，基线等于没绑" }
+}
+Assert-That ($vipsIssues.Count -eq 0) "环境基线 / libvips 版本与 tool-baseline.json 一致" ($vipsIssues -join "；")
+Assert-That ($ffIssues.Count -eq 0) "环境基线 / FFmpeg 构建日期与 tool-baseline.json 一致" ($ffIssues -join "；")
+
 # 9.6 自计数：README 写的"N 项断言"必须等于本脚本实际断言数（含这一条自己）。
 # 没有它，9.1-9.4 只保证"几处互相一致"，而它们可以一起落后于实际断言数。
 $declaredTotal = if ($readmeDocCount.Success) { [int]$readmeDocCount.Groups[1].Value } else { -1 }
