@@ -804,6 +804,37 @@ Assert-That ($audioTableMissing.Count -eq 0) `
     "引擎参数 / 音频每个参数都在落点表里有一行" `
     ("漏写：" + ($audioTableMissing -join "、"))
 
+# 9.19 README 参数幽灵（V3.29.83）。9.12 只查"代码里的参数有没有被文档提过"，反向从来没查过：
+# README 是唯一给用户照着敲命令的地方，写错一个开关名（比如把内部的 $Quiet 当 CLI 开关、
+# 把 `-MaxWorkers` 写成 `-ImageConcurrency`）整条命令就报参数错误，而契约一片绿。
+# 池只收"脚本级 param 块"的参数与 [Alias] 值——函数级参数不算数，否则这类错会被内部实现洗白。
+$readmeParamPool = @{}
+$readmeParamFiles = @(Get-ChildItem -LiteralPath $repo -Filter *.ps1 -File) +
+    @(Get-ChildItem -LiteralPath (Join-Path $repo 'lib') -Filter *.ps1 -File -ErrorAction SilentlyContinue)
+foreach ($paramFile in $readmeParamFiles) {
+    $paramAst = [System.Management.Automation.Language.Parser]::ParseFile($paramFile.FullName, [ref]$null, [ref]$null)
+    $paramBlocks = @($paramAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.ParamBlockAst] }, $true) |
+            Where-Object { $_.Parent -is [System.Management.Automation.Language.ScriptBlockAst] })
+    if ($paramBlocks.Count -eq 0) { continue }
+    foreach ($parameter in $paramBlocks[0].Parameters) {
+        $readmeParamPool[$parameter.Name.VariablePath.UserPath] = $true
+        foreach ($attribute in $parameter.Attributes) {
+            if ($attribute.TypeName.Name -ne 'Alias') { continue }
+            foreach ($aliasArgument in $attribute.PositionalArguments) {
+                $readmeParamPool[$aliasArgument.Extent.Text.Trim('"', "'")] = $true
+            }
+        }
+    }
+}
+# 白名单只收"不是本仓 CLI 开关"的：PowerShell 指令与宿主参数、外部命令自带开关、内部函数参数。
+$readmeParamWhitelist = @('Version', 'File', 'Scope', 'ProcessIds')
+$readmeParamRefs = @([regex]::Matches($readme, '(?<![A-Za-z0-9_])-([A-Z][A-Za-z0-9]{2,})(?![A-Za-z0-9_])') |
+        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+$readmeParamGhosts = @($readmeParamRefs | Where-Object { -not $readmeParamPool.ContainsKey($_) -and $readmeParamWhitelist -notcontains $_ })
+Assert-That (($readmeParamRefs.Count -gt 120) -and ($readmeParamGhosts.Count -eq 0)) `
+    "引擎参数 / README 提到的每个开关都有对应脚本参数" `
+    ("幽灵：" + ($readmeParamGhosts -join "、") + "（共识别 " + $readmeParamRefs.Count + " 个）")
+
 # 9.13 模式表：queue/modes.json ↔ QUICKSTART 模式对照 ↔ queue/README 的 --mode 行（V3.29.68）。
 # 模式是"数据"不是代码：改 modes.json 就换了 profile / 收益门槛 / AMF QP，而用户是照 QUICKSTART
 # 那张表敲的。以前只有电影 QP 一条被咬住（9.5），模式本身增删、短名改动全靠人盯。

@@ -1,5 +1,17 @@
 # Changelog
 
+## V3.29.83 — 契约反向查 README：4 个写错的开关名（2026-12-10）
+
+- **补的方向是反的**：9.12 只保证"代码里的参数被文档提过"，README 里写错一个开关名、或者把内部开关当 CLI 参数，契约全绿、用户照着敲就报参数错误。README 是唯一给人抄命令的地方，这个方向一直没人查。
+- **9.19 的口径**：README 里每个 `-PascalCase` 必须落在某个 `.ps1` 的**脚本级** `param` 块或该参数的 `[Alias]` 上；函数级参数不收，否则内部实现会把文档的错洗白（这正是 `-Event`、`-Quiet` 藏得住的原因）。白名单只留 4 个并写清理由：`#Requires -Version`、`pwsh -File`、`Set-ExecutionPolicy -Scope`、`Measure-Gpu-Counters` 的函数参数 `-ProcessIds`。
+- **首次跑出 4 个真错，全部已改**：
+  - `-ImageConcurrency 1`（§11 队列接口）——全仓没有这个参数，图片串行路径的真身是 `-MaxWorkers 1`（或有效 worker 数被 CPU/内存/文件数削减到 1）。
+  - `-Event file-skipped-low-gain`（§7 检索）——`Search-Logs.ps1` 没有 `-Event`，事件名要靠 `-Keyword` 做整词检索。
+  - `-Size force`（§9 图片）——那是 vips `thumbnail` 的选项，不是引擎参数；改写为"缩放固定带 `size=force`"。
+  - `-Quiet`（§11）——视频引擎里它只是 `Invoke-FfmpegWithProgress` 的函数级开关，任何调用点都没传过 `$true`，用户根本给不了；真实行为是 `encode` 进度行不受 `-NoProgress` 影响（后者只关控制台进度条）。
+- **反向验证**：把 README 里 `-MaxWorkers 1` 改成 `-MaxWorkersX 1`，断言报红（幽灵 MaxWorkersX）；按原字节还原后 103/103 全绿。
+- 文档一致性 102 → 103 项，四处计数同步；版本六处与 VERSION.txt 说明整行替换。
+
 ## V3.29.82 — 音频侧参数落点表：21 个参数逐个写清落点（2026-12-10）
 
 - **收尾"三引擎同口径"**：视频侧 §6 一直有逐参数落点，图片侧 V3.29.81 补上 §10.8，音频侧这版补 §12——21 个参数逐行写 `校验/默认 → 生效点 → 进清单 → 进 CSV`。
