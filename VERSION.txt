@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.67
+Package version: 3.29.68
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.67): `# TEST-COUNT` 从 9 个脚本扩到 17 个。契约里的"断言数"此前只钉了 9 个脚本，其余 47 个改了断言数没人管；这轮先收"离线、秒级、判定确定"的一批：`Test-ConvertTo-UtcTicks`(6)、`Test-Encoder-Fallback`(22)、`Test-Estimate-Sampling`(42)、`Test-Image-Filename`(10)、`Test-NativeArgQuoting`(6)、`Test-Publish-Atomically`(11)、`Test-RepairManifest-Roundtrip`(11)、`Test-Search-Logs`(10)。数字都是跑一遍脚本、按各自的汇总行或断言调用数核出来的，不是从文档抄的——`Test-RepairManifest-Roundtrip` 就是这样发现文档还停在 9 项而实际 11 项（已改）。`StaticReliable` 只给静态行数真的等于运行数的两个（`Test-Image-Filename` / `Test-Search-Logs`），其余只比"标记 ↔ 文档"。文档一致性 55 → 63 项。
+Consistency (V3.29.68): 模式表进契约。模式是"数据"不是代码——改 `queue/modes.json` 就换了 profile / 收益门槛 / AMF QP，而用户是照 `docs/QUICKSTART.md` 那张对照表敲的；此前只有电影 QP 一条被咬住（9.5），模式增删与短名改动全靠人盯。新增 9.13 三项：`modes.json` 的 id 集合与 QUICKSTART 模式对照双向一致（表里缺一个、多一个都报）；每一行的短名与 `modes.json` 的 `aliases` 双向一致（少写 `电影`、多写一个不存在的别名都报）；`queue/README` 的 `--mode` 行必须列全所有模式。反向验证过：把 QUICKSTART 的 `mixed` 行删掉，当场报"表里缺 mixed"。文档一致性 63 → 66 项。

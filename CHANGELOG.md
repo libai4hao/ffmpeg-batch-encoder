@@ -1,5 +1,21 @@
 # Changelog
 
+## V3.29.68 — 模式表进契约（2026-12-09）
+
+模式是"数据"不是代码：改 `queue/modes.json` 就换了 profile、收益门槛、编码器与 AMF QP，不用动 C#。而用户是照 `docs/QUICKSTART.md` 那张"模式（预设）对照"敲的——此前只有电影 QP 一条被断言咬住（9.5），模式本身的增删、短名的改动全靠人盯。
+
+**新检查 9.13（3 项）：**
+
+1. `modes.json` 的 `id` 集合 ↔ QUICKSTART 模式对照的 id 列，双向一致：表里少一个（用户找不到那个模式）、多一个（敲了报错）都报红；
+2. 每一行的短名 ↔ 该模式的 `aliases`，双向一致：少写 `电影`、或表里写了个 `modes.json` 里没有的别名，都报红；
+3. `queue/README` 的 `--mode` 选项行必须列全所有模式（漏一个就等于文档里没有它）。
+
+反向验证过：把 QUICKSTART 的 `mixed` 行删掉，当场报 `解析 6 行；表里缺 mixed`，按原字节还原。
+
+**顺带说个坑。** 这轮改 CODE-MAP 时用双引号字符串拼文档片段，把 `$countedTests` 当成变量吃掉了，写成两个孤零零的反引号——是靠"反引号计数 + 逐段打印"发现的，已改回。写文档里的反引号代码片段，用 `[char]0x60` 拼或用单引号，别丢进双引号。
+
+**回归**：`Test-Docs-Consistency` 66/66（新 3 项）；零代码与数据改动（`modes.json` 没动，只是开始对账），`selftest` 235 / `--engines` 258 不受影响。
+
 ## V3.29.67 — `TEST-COUNT` 覆盖从 9 个脚本扩到 17 个（2026-12-09）
 
 "断言数"这条契约此前只钉了 9 个脚本（`Test-Thumbnail`、`Test-Manifest-Migration`、`Test-Resume-Fingerprint`、`Test-Media-Contract`、`Test-Queue-Machine-Interface`、`Test-Queue-History`、`Test-Manifest-Chain`、`Test-Publish-Bundle`、`Test-Repair-LegacyDirs`）。剩下 47 个脚本改了断言数、文档没跟上，没人会发现。

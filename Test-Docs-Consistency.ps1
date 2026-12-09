@@ -627,6 +627,43 @@ Assert-That ($undocVideo.Count -eq 0) "引擎参数 / 视频参数都在现行�
 Assert-That ($undocImage.Count -eq 0) "引擎参数 / 图片参数都在现行文档里出现过" ("没写：" + ($undocImage -join "、"))
 Assert-That ($undocAudio.Count -eq 0) "引擎参数 / 音频参数都在现行文档里出现过" ("没写：" + ($undocAudio -join "、"))
 
+# 9.13 模式表：queue/modes.json ↔ QUICKSTART 模式对照 ↔ queue/README 的 --mode 行（V3.29.68）。
+# 模式是"数据"不是代码：改 modes.json 就换了 profile / 收益门槛 / AMF QP，而用户是照 QUICKSTART
+# 那张表敲的。以前只有电影 QP 一条被咬住（9.5），模式本身增删、短名改动全靠人盯。
+$bt = [string][char]0x60
+$modesPath = Join-Path $repo "queue\modes.json"
+$modesDoc = Get-Content -LiteralPath $modesPath -Raw | ConvertFrom-Json
+$modeIds = @($modesDoc.modes | ForEach-Object { $_.id })
+$modeAliases = @{}
+foreach ($mode in $modesDoc.modes) { $modeAliases[[string]$mode.id] = @($mode.aliases | ForEach-Object { [string]$_ }) }
+$qsModeRows = @([regex]::Matches($quickstart, '(?m)^\|\s*' + [regex]::Escape($bt) + '(?<id>[a-z][a-z0-9-]*)' + [regex]::Escape($bt) + '\s*\|\s*(?<short>[^|]*)\|'))
+$qsIds = @($qsModeRows | ForEach-Object { $_.Groups['id'].Value })
+$missingInQs = @($modeIds | Where-Object { $qsIds -notcontains $_ })
+$extraInQs = @($qsIds | Where-Object { $modeIds -notcontains $_ })
+Assert-That (($qsModeRows.Count -ge 5) -and ($missingInQs.Count -eq 0) -and ($extraInQs.Count -eq 0)) `
+    "模式表 / QUICKSTART 对照与 modes.json 双向一致" (
+    "解析 $($qsModeRows.Count) 行；表里缺 " + ($missingInQs -join "、") + "；表里多 " + ($extraInQs -join "、"))
+$aliasIssues = New-Object System.Collections.Generic.List[string]
+foreach ($row in $qsModeRows) {
+    $rowId = $row.Groups['id'].Value
+    if (-not $modeAliases.ContainsKey($rowId)) { continue }
+    $docShorts = @([regex]::Matches($row.Groups['short'].Value, [regex]::Escape($bt) + '([^' + [regex]::Escape($bt) + ']+)' + [regex]::Escape($bt)) | ForEach-Object { $_.Groups[1].Value })
+    $declared = @($modeAliases[$rowId])
+    foreach ($short in ($declared | Where-Object { $docShorts -notcontains $_ })) { $aliasIssues.Add("$rowId 表里少短名 $short") }
+    foreach ($short in ($docShorts | Where-Object { $declared -notcontains $_ })) { $aliasIssues.Add("$rowId 表里多短名 $short") }
+}
+Assert-That ($aliasIssues.Count -eq 0) "模式表 / 短名与 modes.json 的 aliases 一致" ($aliasIssues -join "；")
+$queueModeRows = @((($queueReadme) -split "`r?`n") | Where-Object { ($_ -match '模式预设') -and ($_ -match '--mode') })
+$queueModeIds = @()
+if ($queueModeRows.Count -eq 1) {
+    $queueModeIds = @([regex]::Matches($queueModeRows[0], [regex]::Escape($bt) + '([^' + [regex]::Escape($bt) + ']+)' + [regex]::Escape($bt)) |
+        ForEach-Object { $_.Groups[1].Value } | Where-Object { $modeIds -contains $_ } | Select-Object -Unique)
+}
+$missingInQueue = @($modeIds | Where-Object { $queueModeIds -notcontains $_ })
+Assert-That (($queueModeRows.Count -eq 1) -and ($missingInQueue.Count -eq 0)) `
+    "模式表 / queue/README 的 --mode 行列全了模式" (
+    "命中 $($queueModeRows.Count) 行；缺 " + ($missingInQueue -join "、"))
+
 # 9.6 自计数：README 写的"N 项断言"必须等于本脚本实际断言数（含这一条自己）。
 # 没有它，9.1-9.4 只保证"几处互相一致"，而它们可以一起落后于实际断言数。
 $declaredTotal = if ($readmeDocCount.Success) { [int]$readmeDocCount.Groups[1].Value } else { -1 }
