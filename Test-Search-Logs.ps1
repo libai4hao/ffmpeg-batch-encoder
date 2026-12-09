@@ -9,6 +9,7 @@ param(
     [string]$WorkDirectory = (Join-Path $env:TEMP ("search-logs-" + (Get-Date -Format "yyyyMMdd-HHmmss-fff"))),
     [switch]$KeepArtifacts
 )
+# TEST-COUNT: 10
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 

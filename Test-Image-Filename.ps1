@@ -32,6 +32,7 @@ param(
     [string]$WorkRoot = "",
     [switch]$KeepArtifacts
 )
+# TEST-COUNT: 10
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"

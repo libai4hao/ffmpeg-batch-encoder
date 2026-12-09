@@ -192,7 +192,17 @@ $countedTests = @(
     @{ Name = "Test-Queue-History.ps1"; StaticReliable = $false },
     @{ Name = "Test-Manifest-Chain.ps1"; StaticReliable = $false },
     @{ Name = "Test-Publish-Bundle.ps1"; StaticReliable = $true },
-    @{ Name = "Test-Repair-LegacyDirs.ps1"; StaticReliable = $true }
+    @{ Name = "Test-Repair-LegacyDirs.ps1"; StaticReliable = $true },
+    # V3.29.67：先收"离线、秒级、判定确定"的一批；数字按各脚本自己的汇总行/断言调用数核过，
+    # 不是从文档抄的（`Test-RepairManifest-Roundtrip` 就是这一轮发现文档还停在 9 项、实际 11 项）。
+    @{ Name = "Test-ConvertTo-UtcTicks.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Encoder-Fallback.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Estimate-Sampling.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Image-Filename.ps1"; StaticReliable = $true },
+    @{ Name = "Test-NativeArgQuoting.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Publish-Atomically.ps1"; StaticReliable = $false },
+    @{ Name = "Test-RepairManifest-Roundtrip.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Search-Logs.ps1"; StaticReliable = $true }
 )
 foreach ($spec in $countedTests) {
     $name = $spec["Name"]

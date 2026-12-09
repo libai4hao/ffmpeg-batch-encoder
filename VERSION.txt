@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.66
+Package version: 3.29.67
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.66): 引擎参数不许"加了没人知道"。§2 只对账视频参数 ↔ CODE-MAP §6（双向逐条），图片 37 个、音频 21 个参数此前没有任何契约——给引擎加参数忘了写文档，全仓不会有断言响。新增 9.12 三项：三个引擎的每个参数至少要在现行文档（README / USAGE / CODE-MAP / CLI / QUICKSTART / queue/README，不含 CHANGELOG 与历史评审）里出现过一次。今天三者都是 0 缺失，所以这条直接立住；反向验证过（往 `Compress-Audio.ps1` 的 param 块塞一个 `-ProbeUndocumentedParam`，当场报"没写：ProbeUndocumentedParam"）。只查"提没提"，不替代 §6 的落点语义表。文档一致性 52 → 55 项。
+Consistency (V3.29.67): `# TEST-COUNT` 从 9 个脚本扩到 17 个。契约里的"断言数"此前只钉了 9 个脚本，其余 47 个改了断言数没人管；这轮先收"离线、秒级、判定确定"的一批：`Test-ConvertTo-UtcTicks`(6)、`Test-Encoder-Fallback`(22)、`Test-Estimate-Sampling`(42)、`Test-Image-Filename`(10)、`Test-NativeArgQuoting`(6)、`Test-Publish-Atomically`(11)、`Test-RepairManifest-Roundtrip`(11)、`Test-Search-Logs`(10)。数字都是跑一遍脚本、按各自的汇总行或断言调用数核出来的，不是从文档抄的——`Test-RepairManifest-Roundtrip` 就是这样发现文档还停在 9 项而实际 11 项（已改）。`StaticReliable` 只给静态行数真的等于运行数的两个（`Test-Image-Filename` / `Test-Search-Logs`），其余只比"标记 ↔ 文档"。文档一致性 55 → 63 项。

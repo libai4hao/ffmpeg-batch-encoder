@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 11
 # 单元回归：lib\Fbe.Common.ps1 的 Publish-FileAtomically（V3.29.19 起视频与音频共用这一份）。
 # 背景：音频引擎以前只有裸 [IO.File]::Replace，exFAT/FAT32 移动硬盘与部分 SMB 共享不支持 ReplaceFile，
 # 覆盖发布会直接失败；视频引擎有"备份 + 回退 + 回滚"，但两份实现各自维护。

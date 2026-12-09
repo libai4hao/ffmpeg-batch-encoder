@@ -9,6 +9,7 @@
 # 断言子进程收到的 argv 与原始值逐个相同——只有这样才能覆盖引号/反斜杠/空串/元字符的转义语义。
 [CmdletBinding()]
 param()
+# TEST-COUNT: 6
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'

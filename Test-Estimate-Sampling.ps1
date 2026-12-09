@@ -7,6 +7,7 @@
 #    encode time (startup overhead included), not in clip duration, so short clips still get a median.
 [CmdletBinding()]
 param()
+# TEST-COUNT: 42
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $compress = Join-Path $PSScriptRoot "Compress-Video.ps1"

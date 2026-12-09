@@ -1,5 +1,30 @@
 # Changelog
 
+## V3.29.67 — `TEST-COUNT` 覆盖从 9 个脚本扩到 17 个（2026-12-09）
+
+"断言数"这条契约此前只钉了 9 个脚本（`Test-Thumbnail`、`Test-Manifest-Migration`、`Test-Resume-Fingerprint`、`Test-Media-Contract`、`Test-Queue-Machine-Interface`、`Test-Queue-History`、`Test-Manifest-Chain`、`Test-Publish-Bundle`、`Test-Repair-LegacyDirs`）。剩下 47 个脚本改了断言数、文档没跟上，没人会发现。
+
+这一轮先收"离线、秒级、判定确定"的一批，8 个：
+
+| 脚本 | 断言数 | `StaticReliable` |
+|---|---|---|
+| `Test-ConvertTo-UtcTicks.ps1` | 6 | 否（`Check` 写法，静态取不到） |
+| `Test-Encoder-Fallback.ps1` | 22 | 否（断言在循环里，静态 4 行） |
+| `Test-Estimate-Sampling.ps1` | 42 | 否（静态 32 行） |
+| `Test-Image-Filename.ps1` | 10 | **是**（静态 10 行 = 运行 10 项） |
+| `Test-NativeArgQuoting.ps1` | 6 | 否（静态 4 行） |
+| `Test-Publish-Atomically.ps1` | 11 | 否（`Check` 写法） |
+| `Test-RepairManifest-Roundtrip.ps1` | 11 | 否（`Check` 写法） |
+| `Test-Search-Logs.ps1` | 10 | **是**（静态 10 行 = 运行 10 项） |
+
+**数字是跑出来的，不是抄文档的。** 每个脚本都实跑一遍，按它自己的汇总行（`PASS 10 / FAIL 0（共 10 项）`）或断言调用数点数，再写进 `# TEST-COUNT`。这一步立刻抓到一个真漂移：`Test-RepairManifest-Roundtrip.ps1` 的 README 条目还停在"9 项断言"，实际 11 项（V3.29.36 加的两条孤儿临时文件用例没同步），已改成 11。
+
+**`StaticReliable` 只给真可靠的两个。** 其余脚本的断言写在循环/分支里，静态行数本来就少于运行数；强行标 `$true` 只会逼后来的人写假数字。契约对它们只做"脚本标记 ↔ README/CODE-MAP 的 N 项"对账——两边一起改才会绿。
+
+**没做完的部分。** 还剩 39 个脚本没进契约（多数需要 FFmpeg/libvips 或整批端到端，跑一轮成本高），后续按同样方式一批批收，不在这一版硬塞。
+
+**回归**：`Test-Docs-Consistency` 63/63（新增 8 条计数对账）；8 个脚本改前改后各跑一遍，全部通过（`Test-ConvertTo-UtcTicks` 6/6、`Test-Encoder-Fallback` 22、`Test-Estimate-Sampling` 42、`Test-Image-Filename` 10/10、`Test-NativeArgQuoting` 6/6、`Test-Publish-Atomically` 11/11、`Test-RepairManifest-Roundtrip` 11/11、`Test-Search-Logs` 10/10）；零引擎/C# 改动。
+
 ## V3.29.66 — 引擎参数不许"加了没人知道"（2026-12-09）
 
 参数契约一直只覆盖视频：§2 把 `Compress-Video.ps1` 与 CODE-MAP §6 双向对账、逐条查幽灵与漏项；`Compress-Image.ps1`（37 个参数）和 `Compress-Audio.ps1`（21 个）没有任何契约——给它们加一个参数、忘记写文档，全仓不会有一句提示。

@@ -5,6 +5,7 @@
 # x265 and burn the same hours again before failing identically.
 [CmdletBinding()]
 param()
+# TEST-COUNT: 22
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $compress = Join-Path $PSScriptRoot "Compress-Video.ps1"
