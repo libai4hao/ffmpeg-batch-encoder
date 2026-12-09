@@ -1,5 +1,16 @@
 # Changelog
 
+## V3.29.88 — 剩余 18 个测试脚本补齐 TEST-COUNT（2026-12-10）
+
+- **收尾**：V3.29.86 只收了 6 个，仍有 20 个 `Test-*.ps1` 说不清自己多少项。这批处理 18 个，剩下 2 个是环境体检脚本（`Test-Environment` 只打印版本、`Test-Image-Environment` 574 行全在 try 里铺环境，两者没有任何断言），排除并在契约注释里写明理由。
+- **数字怎么来的**：没有计数器的脚本补了常驻计数点（每个断言前 `$checks++`，文件末尾打印"断言数：N"），插桩留在代码里，以后改断言跑一遍就能自报；自带计数器的（`Test-Interlace-Policy` 的 `$passed`、`Test-Image-Source-Output` 的汇总行）直接用脚本自报；`Test-Video-MinGain` / `Test-Thermal-Guard` / `Test-Fault-Injection` 本来就在汇总行打印项数，读出来即可。
+- **真值**（全部真跑，`exit 0`）：`Test-Video-Source-Output` 198（45 个检查点在多文件循环里反复执行）、`Test-Regression` 137、`Test-Filename-Punctuation` 38、`Test-Image-Source-Output` 27、`Test-Audio-Subtitles-Rotation` 21、`Test-Video-Qp-Grace` 18、`Test-Thermal-Guard` 17、`Test-Benchmark-Profile` 15、`Test-Fault-Injection` 15（另有 2 处 SKIP 未覆盖）、`Test-Interlace-Policy` 13、`Test-Probe-Timeout` 12、`Test-Stall-Watchdog` 10、`Test-Verify-Timeout` 10、`Test-Benchmark-Stall` 9、`Test-Profile-Consistency` 5、`Test-Stderr-Streaming` 4、`Test-Source-Hash-Background` 4、`Test-Video-MinGain` 47。
+- **口径**：18 个全标 `StaticReliable = $false`——断言写在循环或分支里，静态 `Assert-That` 行数不等于运行数，契约只比"标记唯一 + 文档同一行第一次出现的 N 项等于标记"。
+- **顺带修两处同行多数字**：`CODE-MAP` 里 `Test-Fault-Injection` 的"15 项判定 + 2 项 SKIP"、`Test-Image-Source-Output` 的"27 项…输入根锁 3 项"都会让 9.7 判成自相矛盾，改成"2 处 / 3 条"。
+- **反向验证**：把 `Test-Probe-Timeout.ps1` 标记临时改成 13 → "计数 / Test-Probe-Timeout.ps1" 报红（README 写 12）；还原后 132/132 全绿。
+- 文档一致性 114 → 132 项（每个脚本一条），四处计数同步；版本六处与 VERSION.txt 说明整行替换。
+
+
 ## V3.29.87 — 文件名校验扩到五份文档（2026-12-10）
 
 - **9.22 的口径**：9.21 只管 README。QUICKSTART、CLI 用法、图片方案、CODE-MAP、ARCHITECTURE 里同样大量出现脚本名与文档名，改个名这些地方照样指向不存在的文件——现在一起查，共核对 100 多处 `.ps1` / `.md` 引用。

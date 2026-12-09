@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 4
 <#
 .SYNOPSIS
     ffmpeg stderr 流式落盘回归：引擎进程被强杀时，当前文件已经产生的 stderr 必须已经在磁盘上。
@@ -29,6 +30,7 @@ param(
 )
 
 Set-StrictMode -Version Latest
+$checks = 0
 $ErrorActionPreference = "Stop"
 $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 $pwsh = (Get-Command pwsh -ErrorAction Stop).Source
@@ -50,6 +52,7 @@ if ($runtimes.Count -eq 0) { throw "无法解析 dotnet 运行时版本" }
 $tfm = "net$(($runtimes | Measure-Object -Maximum).Maximum).0"
 
 if (Test-Path -LiteralPath $WorkDirectory) {
+    $checks++
     if (@(Get-ChildItem -LiteralPath $WorkDirectory -Force).Count -gt 0) { throw "测试目录必须为空：$WorkDirectory" }
 } else {
     New-Item -ItemType Directory -Force -Path $WorkDirectory | Out-Null
@@ -72,6 +75,7 @@ $stubExe = Join-Path $shimDir "ffmpeg.exe"
 try {
     Write-Host "[1/4] 生成 1 秒真实样片（ffprobe 走真实 FFmpeg）……"
     & $ffmpeg -hide_banner -y -f lavfi -i "testsrc2=size=320x240:rate=5" -t 1 -an -c:v libx264 -preset ultrafast -pix_fmt yuv420p (Join-Path $sourceDir "stderr-fixture.mp4") 2>$null
+    $checks++
     if ($LASTEXITCODE -ne 0) { throw "生成样片失败" }
 
     Write-Host "[2/4] 编译写完 stderr 就挂起的桩 ffmpeg.exe（$tfm）……"
@@ -135,6 +139,7 @@ class Program {
         if ($child.HasExited) { break }
         Start-Sleep -Milliseconds 200
     }
+    $checks++
     if (-not $reached) {
         $tail = if (Test-Path -LiteralPath $childErr) { (Get-Content -LiteralPath $childErr -Tail 15) -join "`n" } else { "(无 stderr)" }
         throw "桩 ffmpeg 没有跑到写 stderr 那一步（引擎已退出=$($child.HasExited)）。子进程 stderr 尾部：`n$tail"
@@ -148,9 +153,11 @@ class Program {
     Write-Host "[4/4] 断言 ffmpeg 日志里已经有那行 stderr 标记……"
     $logs = @(Get-ChildItem -LiteralPath (Join-Path $outputDir "_logs") -Recurse -Filter "*.ffmpeg.log" -File -ErrorAction SilentlyContinue)
     $content = if ($logs.Count -gt 0) { [string](Get-Content -LiteralPath $logs[0].FullName -Raw -ErrorAction SilentlyContinue) } else { "" }
+    $checks++
     if ($logs.Count -eq 0) {
         throw "引擎被强杀后磁盘上没有任何 *.ffmpeg.log：stderr 全程留在内存里，进程一没就丢了"
     }
+    $checks++
     if ($content -notmatch [regex]::Escape($marker)) {
         throw "ffmpeg 日志里没有 stderr 标记（进程已被强杀，stderr 没有落盘）：$($logs[0].FullName)"
     }
@@ -169,3 +176,5 @@ finally {
         Write-Warning "测试未通过，保留现场：$WorkDirectory"
     }
 }
+
+Write-Host ("断言数：{0}" -f $checks)

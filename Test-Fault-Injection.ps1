@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 15
 <#
 .SYNOPSIS
     故障注入回归（V3.25.15）：输出目录拒写、UNC 断链、目标文件被独占锁定。

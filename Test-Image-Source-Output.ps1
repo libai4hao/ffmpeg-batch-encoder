@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 27
 
 <#
 .SYNOPSIS
@@ -37,6 +38,7 @@ param(
 )
 
 Set-StrictMode -Version Latest
+$checks = 0
 $ErrorActionPreference = "Stop"
 
 $script:RepoRoot = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
@@ -46,6 +48,7 @@ $script:Vips = $null
 $script:VipsHeader = $null
 $script:Pwsh = (Get-Process -Id $PID).Path
 
+$checks++
 if (-not (Test-Path -LiteralPath $script:CompressScript)) { throw "缺少主脚本：$script:CompressScript" }
 
 # ---------------------------------------------------------------------------
@@ -105,10 +108,12 @@ function Resolve-VipsTool {
         $command = Get-Command "vips.exe" -ErrorAction SilentlyContinue
         if ($command) { $candidate = $command.Source }
     }
+    $checks++
     if (-not $candidate -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
         throw "找不到 vips.exe。请用 -VipsPath 指定 bin 目录或 vips.exe。"
     }
     $header = Join-Path (Split-Path -Parent $candidate) "vipsheader.exe"
+    $checks++
     if (-not (Test-Path -LiteralPath $header -PathType Leaf)) { throw "vipsheader.exe 必须与 vips.exe 同目录：$header" }
 
     $script:Vips = (Resolve-Path -LiteralPath $candidate).ProviderPath
@@ -120,6 +125,7 @@ function Invoke-Vips {
 
     $text = & $script:Vips @Arguments 2>&1
     $code = $LASTEXITCODE
+    $checks++
     if ($code -ne 0 -and -not $AllowFailure) {
         throw ("vips {0} 失败（退出码 {1}）：{2}" -f ($Arguments -join ' '), $code, ((@($text) -join "`n").Trim()))
     }
@@ -228,6 +234,7 @@ Write-Host "仓库：$script:RepoRoot" -ForegroundColor Cyan
 Write-Host "libvips：$version（$script:Vips）" -ForegroundColor Cyan
 
 if ([string]::IsNullOrWhiteSpace($WorkRoot)) {
+    $checks++
     if ([string]::IsNullOrWhiteSpace($env:TEMP)) { throw "TEMP 为空，请用 -WorkRoot 显式指定工作目录。" }
     $WorkRoot = Join-Path $env:TEMP ("imgsrcout-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
 }
@@ -242,6 +249,7 @@ try {
     Test-Case "参数定义" {
         $tokens = $null; $parseErrors = $null
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:CompressScript, [ref]$tokens, [ref]$parseErrors)
+        $checks++
         if ($parseErrors.Count -gt 0) { throw "主脚本解析失败：$($parseErrors[0].Message)" }
         $paramBlock = $ast.ParamBlock
         $param = $null
@@ -521,3 +529,5 @@ exit `$LASTEXITCODE
 
 if (@($script:Results | Where-Object Verdict -eq "FAIL").Count -gt 0) { exit 1 }
 exit 0
+
+Write-Host ("断言数：{0}" -f $checks)

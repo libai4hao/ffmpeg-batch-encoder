@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 38
 
 [CmdletBinding()]
 param(
@@ -8,12 +9,14 @@ param(
 )
 
 Set-StrictMode -Version Latest
+$checks = 0
 $ErrorActionPreference = "Stop"
 $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 $compress = Join-Path $PSScriptRoot "Compress-Video.ps1"
 if (-not (Test-Path -LiteralPath $compress -PathType Leaf)) { throw "找不到主程序：$compress" }
 if (Test-Path -LiteralPath $WorkDirectory) {
     $existingItems = @(Get-ChildItem -LiteralPath $WorkDirectory -Force -ErrorAction Stop)
+    $checks++
     if ($existingItems.Count -gt 0) { throw "测试目录必须为空：$WorkDirectory" }
 } else {
     [void][IO.Directory]::CreateDirectory($WorkDirectory)
@@ -31,6 +34,7 @@ $workDirectoryWasExplicit = $PSBoundParameters.ContainsKey("WorkDirectory")
 try {
     $base = Join-Path $WorkDirectory "base.mp4"
     & $ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=320x240:rate=10" -t 2 -an -c:v libx264 -preset ultrafast -crf 30 -pix_fmt yuv420p $base
+    $checks++
     if ($LASTEXITCODE -ne 0) { throw "生成测试样片失败" }
 
     # The first two names deliberately use a full-width separator instead of ASCII ".".
@@ -56,10 +60,12 @@ try {
     Write-Host "[1/3] 扫描并压制中文标点/全角扩展名/带标点目录文件……"
     $global:FFmpegBatchExitCode = 0
     & $compress -InputPath $sourceDir -OutputPath $outputDir -LogDirectory (Join-Path $outputDir '_logs') -Recursive -Profile movie -Preset ultrafast -X265Pools 1 -X265FrameThreads 1 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
+    $checks++
     if ($global:FFmpegBatchExitCode -ne 0) { throw "批次返回非零退出码：$global:FFmpegBatchExitCode" }
     Write-Host "二次运行 -Overwrite，验证已有输出替换不报空路径……"
     $global:FFmpegBatchExitCode = 0
     & $compress -InputPath $sourceDir -OutputPath $outputDir -LogDirectory (Join-Path $outputDir '_logs') -Recursive -Overwrite -Profile movie -Preset ultrafast -X265Pools 1 -X265FrameThreads 1 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
+    $checks++
     if ($global:FFmpegBatchExitCode -ne 0) { throw "覆盖批次返回非零退出码：$global:FFmpegBatchExitCode" }
 
     Write-Host "[2/3] 检查 CSV 中 11 个文件全部进入处理……"
@@ -67,10 +73,13 @@ try {
     if ($reports.Count -eq 0) { throw "未生成 CSV 报告" }
     $rows = @(Import-Csv -LiteralPath $reports[0].FullName)
     $allNames = @($names) + $nestedName
+    $checks++
     if ($rows.Count -ne $allNames.Count) { throw "预期 $($allNames.Count) 条结果，实际 $($rows.Count) 条" }
     foreach ($name in $allNames) {
         $row = $rows | Where-Object { [IO.Path]::GetFileName([string]$_.Source) -eq $name }
+        $checks++
         if (-not $row) { throw "扫描漏掉文件：$name" }
+        $checks++
         if ($row.Status -ne "SUCCESS") { throw "文件未成功处理：$name | 状态=$($row.Status) | 错误=$($row.Error)" }
     }
 
@@ -89,11 +98,14 @@ try {
     )
     foreach ($name in $expectedOutputs) {
         $path = Join-Path $outputDir $name
+        $checks++
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "输出文件不存在：$name" }
     }
     $nestedOutput = Join-Path (Join-Path $outputDir "子[目录] 空格，中文") "嵌套 视频【测试】[一].hevc.mp4"
+    $checks++
     if (-not (Test-Path -LiteralPath $nestedOutput -PathType Leaf)) { throw "嵌套目录输出不存在：$nestedOutput" }
     $doubleExtension = @(Get-ChildItem -LiteralPath $outputDir -File -Recurse | Where-Object { $_.Name -like "*..mp4" })
+    $checks++
     if ($doubleExtension.Count -gt 0) { throw "输出名出现双扩展名：$($doubleExtension[0].Name)" }
 
     $testSucceeded = $true
@@ -111,3 +123,5 @@ finally {
         Write-Host "测试目录保留：$WorkDirectory"
     }
 }
+
+Write-Host ("断言数：{0}" -f $checks)

@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.87
+Package version: 3.29.88
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.87): 9.21 的文件名双向从 README 扩到 QUICKSTART、CLI-AND-TUI-USAGE、IMAGE-COMPRESSION-PROJECT-PLAN、CODE-MAP、ARCHITECTURE 五份文档（9.22），共核对 100 多处 `.ps1` / `.md` 引用。顺带修了 9.21 的一处误报源：`Compress-Video/Audio/Image.ps1` 这种斜杠简写会被切成 `Image.ps1` 单独查，现在紧贴斜杠的名字不算。五份文档现状全干净，`Run-ImageBatch.ps1` 三处引用都明确写着"暂不做"，进白名单。文档一致性 113 → 114 项。
+Consistency (V3.29.88): 剩下的 18 个测试脚本补齐 `# TEST-COUNT`：插桩真跑取回 15 个（`Test-Video-Source-Output` 198、`Test-Regression` 137、`Test-Filename-Punctuation` 38 等），另 3 个沿用脚本自报数字，全部登记进 9.7 并标 `StaticReliable = $false`（断言写在循环/分支里，静态行数不等于运行数）。`Test-Environment` / `Test-Image-Environment` 是环境体检打印脚本、没有断言，排除并写明理由。文档一致性 114 → 132 项。

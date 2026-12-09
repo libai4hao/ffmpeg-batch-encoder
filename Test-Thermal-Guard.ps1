@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 17
 # 温控守门回归（V3.16.2）。
 #
 # 两段：

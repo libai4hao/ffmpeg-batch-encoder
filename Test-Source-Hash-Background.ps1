@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 4
 <#
 .SYNOPSIS
     编码前源哈希必须与编码并行：ffmpeg 启动之后，引擎仍应在读源文件算 SHA-256。
@@ -29,6 +30,7 @@ param(
 )
 
 Set-StrictMode -Version Latest
+$checks = 0
 $ErrorActionPreference = "Stop"
 $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 $pwsh = (Get-Command pwsh -ErrorAction Stop).Source
@@ -50,6 +52,7 @@ if ($runtimes.Count -eq 0) { throw "无法解析 dotnet 运行时版本" }
 $tfm = "net$(($runtimes | Measure-Object -Maximum).Maximum).0"
 
 if (Test-Path -LiteralPath $WorkDirectory) {
+    $checks++
     if (@(Get-ChildItem -LiteralPath $WorkDirectory -Force).Count -gt 0) { throw "测试目录必须为空：$WorkDirectory" }
 } else {
     New-Item -ItemType Directory -Force -Path $WorkDirectory | Out-Null
@@ -72,6 +75,7 @@ $stubExe = Join-Path $shimDir "ffmpeg.exe"
 try {
     Write-Host "[1/4] 生成 1 秒样片并稀疏扩展到 4 GB（ffprobe 仍可解析，哈希约 3 秒）……"
     & $ffmpeg -hide_banner -y -f lavfi -i "testsrc2=size=320x240:rate=5" -t 1 -an -c:v libx264 -preset ultrafast -pix_fmt yuv420p $sourcePath 2>$null
+    $checks++
     if ($LASTEXITCODE -ne 0) { throw "生成样片失败" }
     $grow = [IO.File]::Open($sourcePath, [IO.FileMode]::Open, [IO.FileAccess]::Write)
     try { $grow.SetLength(4GB) } finally { $grow.Dispose() }
@@ -139,6 +143,7 @@ class Program {
         if ($child.HasExited) { break }
         Start-Sleep -Milliseconds 200
     }
+    $checks++
     if (-not $started) {
         $tail = if (Test-Path -LiteralPath $childErr) { (Get-Content -LiteralPath $childErr -Tail 15) -join "`n" } else { "(无 stderr)" }
         throw "桩 ffmpeg 没有启动到编码那一步（引擎已退出=$($child.HasExited)）。子进程 stderr 尾部：`n$tail"
@@ -155,6 +160,7 @@ class Program {
         } catch [System.IO.IOException] {
             # 只有共享冲突（ERROR_SHARING_VIOLATION = 0x20）才算"有人占着"；路径没了、磁盘错误之类的
             # IOException 不能拿来当"哈希在跑"的证据。引擎已经退出时占用也不是它的。
+            $checks++
             if (($_.Exception.HResult -band 0xFFFF) -ne 0x20) { throw "探测源文件占用时出现非共享冲突的 IO 异常：$($_.Exception.Message)" }
             if ($child.HasExited) { break }
             $lockedByEngine = $true
@@ -167,6 +173,7 @@ class Program {
     & taskkill /PID $child.Id /T /F 2>&1 | Out-Null
     Start-Sleep -Seconds 1
 
+    $checks++
     if (-not $lockedByEngine) {
         throw "ffmpeg 启动后源文件始终没有被引擎占用：编码前哈希是串行做完才起 ffmpeg 的，GPU 在哈希期间空转"
     }
@@ -185,3 +192,5 @@ finally {
         Write-Warning "测试未通过，保留现场：$WorkDirectory"
     }
 }
+
+Write-Host ("断言数：{0}" -f $checks)

@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 5
 
 # Profile consistency regression.
 #
@@ -15,12 +16,14 @@
 param()
 
 Set-StrictMode -Version Latest
+$checks = 0
 $ErrorActionPreference = "Stop"
 
 $mainScript = Join-Path $PSScriptRoot "Compress-Video.ps1"
 $benchmarkScript = Join-Path $PSScriptRoot "Benchmark-Profile.ps1"
 $profilesJson = Join-Path $PSScriptRoot "profiles.json"
 foreach ($required in @($mainScript, $benchmarkScript, $profilesJson)) {
+    $checks++
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "找不到文件：$required" }
 }
 
@@ -34,6 +37,7 @@ function Get-ProfileHashtableAst([string]$Path, [string]$VariableName) {
     $tokens = $null
     $parseErrors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$parseErrors)
+    $checks++
     if ($parseErrors.Count -gt 0) {
         throw "$(Split-Path -Leaf $Path) 解析失败：$($parseErrors[0].Message)（行 $($parseErrors[0].Extent.StartLineNumber)）"
     }
@@ -43,6 +47,7 @@ function Get-ProfileHashtableAst([string]$Path, [string]$VariableName) {
                 $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
                 $node.Left.VariablePath.UserPath -eq $VariableName
             }, $true))
+    $checks++
     if ($assignment.Count -ne 1) {
         throw "$(Split-Path -Leaf $Path) 中应当恰好有一处 `$$VariableName 赋值，实际 $($assignment.Count) 处"
     }
@@ -59,6 +64,7 @@ function Get-ProfileHashtableAst([string]$Path, [string]$VariableName) {
             break
         }
     }
+    $checks++
     if (-not ($right -is [System.Management.Automation.Language.HashtableAst])) {
         throw "$(Split-Path -Leaf $Path) 的 `$$VariableName 不是字面量哈希表，无法做静态一致性比对"
     }
@@ -67,6 +73,7 @@ function Get-ProfileHashtableAst([string]$Path, [string]$VariableName) {
 
 function Get-ProfileTable([string]$Path, [string]$VariableName) {
     $table = (Get-ProfileHashtableAst $Path $VariableName).SafeGetValue()
+    $checks++
     if ($null -eq $table -or $table.Count -eq 0) {
         throw "$(Split-Path -Leaf $Path) 的 `$$VariableName 未能求值（是否改成了非常量表达式？）"
     }
@@ -78,6 +85,7 @@ function Get-ProfileValidateSet([string]$Path) {
     $parseErrors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$parseErrors)
     $paramBlock = $ast.ParamBlock
+    $checks++
     if ($null -eq $paramBlock) { throw "$(Split-Path -Leaf $Path) 没有 param 块" }
     foreach ($parameter in $paramBlock.Parameters) {
         if ($parameter.Name.VariablePath.UserPath -ne "Profile") { continue }
@@ -94,6 +102,7 @@ Write-Host "[1/4] 静态解析两处运行时 Profile 定义与 profiles.json…
 $mainProfiles = Get-ProfileTable $mainScript "script:Profiles"
 $benchProfiles = Get-ProfileTable $benchmarkScript "profiles"
 $documented = Get-Content -LiteralPath $profilesJson -Raw | ConvertFrom-Json
+$checks++
 if ($null -eq $documented.profiles) { throw "profiles.json 缺少 profiles 节点" }
 
 Write-Host "[2/4] 比对主脚本与基准脚本的 profile 集合、CRF 与 x265 参数……"
@@ -146,6 +155,7 @@ if (($benchSet -join ",") -ne ($benchNames -join ",")) {
     Add-Problem "Benchmark 的 -Profile ValidateSet（去掉 all）=[$($benchSet -join ',')] 与 profile 表 [$($benchNames -join ',')] 不一致"
 }
 
+$checks++
 if ($problems.Count -gt 0) {
     Write-Host ""
     Write-Host "Profile 一致性检查失败，共 $($problems.Count) 项：" -ForegroundColor Red
@@ -157,3 +167,5 @@ if ($problems.Count -gt 0) {
 
 $summary = ($mainNames | ForEach-Object { "$_=CRF$([int]$mainProfiles[$_].CRF)" }) -join "，"
 Write-Host "Profile 一致性通过：$summary；脚本两处与 profiles.json 的 CRF、x265 参数、描述与 ValidateSet 全部一致。" -ForegroundColor Green
+
+Write-Host ("断言数：{0}" -f $checks)

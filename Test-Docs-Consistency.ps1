@@ -334,7 +334,25 @@ $countedTests = @(
     @{ Name = "Test-Audio-Encode.ps1"; StaticReliable = $false },
     @{ Name = "Test-Hdr-And-Hardware.ps1"; StaticReliable = $false },
     @{ Name = "Test-Interlace-Detection.ps1"; StaticReliable = $false },
-    @{ Name = "Test-Gpu-Counters.ps1"; StaticReliable = $false }
+    @{ Name = "Test-Gpu-Counters.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Audio-Subtitles-Rotation.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Benchmark-Profile.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Benchmark-Stall.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Filename-Punctuation.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Interlace-Policy.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Probe-Timeout.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Profile-Consistency.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Stall-Watchdog.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Stderr-Streaming.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Verify-Timeout.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Video-Qp-Grace.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Video-Source-Output.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Image-Source-Output.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Source-Hash-Background.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Regression.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Video-MinGain.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Thermal-Guard.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Fault-Injection.ps1"; StaticReliable = $false }
 )
 foreach ($spec in $countedTests) {
     $name = $spec["Name"]

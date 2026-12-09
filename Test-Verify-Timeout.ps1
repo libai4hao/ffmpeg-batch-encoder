@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 10
 # Decode-verify timeout regression: builds a stub "ffmpeg.exe" that forwards every call to the real
 # FFmpeg except the "-f null" full-decode pass, which hangs forever. The batch must kill it after
 # -VerifyTimeoutSeconds, mark the file FAILED, keep the output unpublished and leave no partial
@@ -12,6 +13,7 @@ param(
 )
 
 Set-StrictMode -Version Latest
+$checks = 0
 $ErrorActionPreference = "Stop"
 $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 $compress = Join-Path $PSScriptRoot "Compress-Video.ps1"
@@ -32,6 +34,7 @@ if ($runtimes.Count -eq 0) { throw "无法解析 dotnet 运行时版本" }
 $tfm = "net$(($runtimes | Measure-Object -Maximum).Maximum).0"
 
 if (Test-Path -LiteralPath $WorkDirectory) {
+    $checks++
     if (@(Get-ChildItem -LiteralPath $WorkDirectory -Force).Count -gt 0) { throw "测试目录必须为空：$WorkDirectory" }
 } else {
     New-Item -ItemType Directory -Force -Path $WorkDirectory | Out-Null
@@ -48,6 +51,7 @@ $savedPath = $env:PATH
 try {
     Write-Host "[1/4] 生成 1 秒真实样片（ffprobe 走真实 FFmpeg）……"
     & $ffmpeg -hide_banner -y -f lavfi -i "testsrc2=size=640x360:rate=5" -t 1 -an -c:v libx264 -preset ultrafast -pix_fmt yuv420p (Join-Path $sourceDir "verify-timeout-fixture.mp4") 2>$null
+    $checks++
     if ($LASTEXITCODE -ne 0) { throw "生成样片失败" }
 
     Write-Host "[2/4] 编译转发桩 ffmpeg.exe：正常调用转给真实 FFmpeg，-f null 全解码永久挂起（$tfm）……"
@@ -109,7 +113,9 @@ class Program {
     & $compress -InputPath $sourceDir -OutputPath $outputDir -LogDirectory (Join-Path $outputDir '_logs') -NoProgress -Preset ultrafast -X265Pools 2 -X265FrameThreads 1 -VerifyTimeoutSeconds 5 -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0
     $watch.Stop()
     $env:PATH = $savedPath
+    $checks++
     if ($global:FFmpegBatchExitCode -ne 1) { throw "解码验证超时批次应返回退出码 1，实际 $global:FFmpegBatchExitCode" }
+    $checks++
     if ($watch.Elapsed.TotalSeconds -gt 60) { throw "解码验证超时耗时 $([math]::Round($watch.Elapsed.TotalSeconds,1)) 秒，远超 5 秒阈值" }
 
     Write-Host "[4/4] 校验 CSV/事件/未提交与进程清理……"
@@ -117,17 +123,24 @@ class Program {
     if ($reports.Count -lt 1) { throw "未生成 CSV 报告" }
     $rows = @(Import-Csv -LiteralPath $reports[-1].FullName)
     $row = @($rows | Where-Object { $_.Source -like "*verify-timeout-fixture.mp4" })
+    $checks++
     if ($row.Count -ne 1) { throw "CSV 中应有 1 条样片记录" }
+    $checks++
     if ($row[0].Status -ne "FAILED") { throw "解码验证超时的文件状态应为 FAILED，实际 $($row[0].Status)" }
+    $checks++
     if ($row[0].Error -notmatch "解码检查超时") { throw "失败原因应包含解码超时说明，实际：$($row[0].Error)" }
     $events = @(Get-ChildItem -LiteralPath (Join-Path $outputDir "_logs") -Filter "events-*.jsonl" -File)
     $timeoutEvents = @($events | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object { $_ -match '"decode-verify-timeout"' })
+    $checks++
     if ($timeoutEvents.Count -lt 1) { throw "事件日志缺少 decode-verify-timeout 记录" }
     $published = @(Get-ChildItem -LiteralPath $outputDir -Filter "*.mp4" -File -ErrorAction SilentlyContinue)
+    $checks++
     if ($published.Count -gt 0) { throw "解码验证超时后不应发布输出，实际存在 $($published.Count) 个 mp4" }
     $partials = @(Get-ChildItem -LiteralPath $outputDir -Filter "*.partial.mp4" -Recurse -File -ErrorAction SilentlyContinue)
+    $checks++
     if ($partials.Count -gt 0) { throw "失败后残留 partial 临时文件" }
     $leftover = @(Get-Process -Name ffmpeg -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $stubExe })
+    $checks++
     if ($leftover.Count -gt 0) {
         $leftover | Stop-Process -Force
         throw "挂起的验证桩进程未被终止（残留 $($leftover.Count) 个）"
@@ -145,3 +158,5 @@ finally {
         Write-Warning "测试未通过，保留现场：$WorkDirectory"
     }
 }
+
+Write-Host ("断言数：{0}" -f $checks)

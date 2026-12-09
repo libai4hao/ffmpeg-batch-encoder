@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 47
 # 视频侧最小收益门槛（-MinGainPercent）回归。
 #
 # 造两个源：一个已经被压到很小（再压必变大），一个高码率（再压明显变小）。要验证的四件事：
