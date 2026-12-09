@@ -776,6 +776,83 @@ for ($i = 0; $i -lt $clHeadings.Count; $i++) {
 }
 Assert-That ($clEmpty.Count -eq 0) "CHANGELOG / 每段都有正文" ("空段：" + ($clEmpty -join "、"))
 
+# 9.16 默认值漂移（V3.29.72）。
+# 9.12 只保证"参数名被文档提过"，管不到"文档写的默认值还是不是代码里的那个"。而默认值恰恰是
+# 用户最容易踩的：文档说"默认 5%"，代码改成 3%，没人会去翻 param 块——用户只会觉得"工具坏了"。
+# 做法：把"文档明确承诺过默认值"的少数几条钉成一张表，两头都查——代码里得是这个值，文档里
+# 还得留着那句话。表故意短：只收真被文档写成句子的，不做"全参数默认值自动比对"（prose 解析
+# 会误伤，比如"默认关闭""默认成功后清理"这些不是值）。
+function Get-ParamDefaultMap([string]$Path) {
+    $tokens = $null; $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+    $block = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ParamBlockAst] }, $true) | Select-Object -First 1
+    $map = @{}
+    if (-not $block) { return $map }
+    foreach ($parameter in $block.Parameters) {
+        $name = $parameter.Name.VariablePath.UserPath
+        if (-not $parameter.DefaultValue) { continue }
+        $value = switch ($parameter.DefaultValue) {
+            { $_ -is [System.Management.Automation.Language.ConstantExpressionAst] } { [string]$_.Value }
+            { $_ -is [System.Management.Automation.Language.StringConstantExpressionAst] } { $_.Value }
+            { $_ -is [System.Management.Automation.Language.VariableExpressionAst] } { $_.VariablePath.UserPath }
+            default { "<表达式>" }
+        }
+        $map[$name] = [string]$value
+    }
+    return $map
+}
+$documentedDefaults = @(
+    @{ Script = 'Compress-Video.ps1'; Name = 'MinGainPercent'; Value = '5'; Doc = 'docs\USAGE.md' },
+    @{ Script = 'Compress-Video.ps1'; Name = 'ProbeTimeoutSeconds'; Value = '120'; Doc = 'README.md' },
+    @{ Script = 'Compress-Video.ps1'; Name = 'EstimateSampleSeconds'; Value = '8'; Doc = 'README.md' },
+    @{ Script = 'Compress-Video.ps1'; Name = 'ThermalMaxWaitMinutes'; Value = '30'; Doc = 'README.md' },
+    @{ Script = 'Compress-Video.ps1'; Name = 'ThermalPollSeconds'; Value = '15'; Doc = 'README.md' },
+    @{ Script = 'Compress-Image.ps1'; Name = 'MinGainPercent'; Value = '3'; Doc = 'README.md' },
+    @{ Script = 'Compress-Image.ps1'; Name = 'FileTimeoutSeconds'; Value = '600'; Doc = 'README.md' },
+    @{ Script = 'Compress-Audio.ps1'; Name = 'AudioMinGainPercent'; Value = '2'; Doc = 'README.md' }
+)
+$defaultCache = @{}
+$missingDefaults = @()
+foreach ($entry in $documentedDefaults) {
+    if (-not $defaultCache.ContainsKey($entry.Script)) {
+        $defaultCache[$entry.Script] = Get-ParamDefaultMap (Join-Path $repo $entry.Script)
+    }
+    if (-not $defaultCache[$entry.Script].ContainsKey($entry.Name)) {
+        $missingDefaults += "$($entry.Script) 里没有 $($entry.Name)"
+    }
+}
+Assert-That ($missingDefaults.Count -eq 0) "默认值 / 表里的参数都还在且带默认值" ($missingDefaults -join "；")
+
+$defaultDrift = @()
+foreach ($entry in $documentedDefaults) {
+    if ($missingDefaults.Count -gt 0) { continue }
+    $actual = $defaultCache[$entry.Script][$entry.Name]
+    if ($actual -cne $entry.Value) {
+        $defaultDrift += "$($entry.Script) -$($entry.Name)：文档承诺 $($entry.Value)，代码是 $actual"
+    }
+}
+Assert-That ($defaultDrift.Count -eq 0) "默认值 / 代码默认值与文档承诺一致" ($defaultDrift -join "；")
+
+$claimMissing = @()
+foreach ($entry in $documentedDefaults) {
+    # 只认这张表指定的那个文档，不对全仓扫：视频 5 与图片 3 是同一个参数名，全仓扫会让改错的
+    # 那一处被另一处的正确声明盖住（反验证过）。两种句式都收：
+    #   「`-Param` 默认 5」「`-Param`（默认 120）」——值紧跟"默认"；
+    #   「`-Param 8`（默认）」——值写在参数后面、"默认"只是标记。
+    # 值必须紧挨着"默认"（窗口 6 字符），不能靠同一行里别处的数字蒙过关——这是 9.16 第一次
+    # 反验证漏掉的那种情况：把"默认 5"改成"默认 6"，行里还有一句"至少小 5%"，就蒙过去了。
+    $docPath = Join-Path $repo $entry.Doc
+    if (-not (Test-Path -LiteralPath $docPath -PathType Leaf)) { $claimMissing += "$($entry.Doc) 不存在"; continue }
+    $nameEsc = [regex]::Escape('-' + $entry.Name)
+    $valueEsc = '(?<![\d.])' + [regex]::Escape($entry.Value) + '(?![\d.])'
+    $claimPattern = '(' + $nameEsc + '[^。\r\n]{0,16}?默认[^。\r\n]{0,6}?' + $valueEsc + ')|(' +
+        $nameEsc + '\s+' + $valueEsc + '`?（默认）)'
+    $hit = @([IO.File]::ReadAllLines($docPath) | Where-Object { $_ -match $claimPattern })
+    if ($hit.Count -eq 0) { $claimMissing += "$($entry.Doc)：$($entry.Script) -$($entry.Name) 默认 $($entry.Value)" }
+}
+Assert-That ($claimMissing.Count -eq 0) "默认值 / 现行文档还写着这句承诺" (
+    "文档里找不到「-参数名 + 默认 + 值」同行：" + ($claimMissing -join "；"))
+
 # 9.6 自计数：README 写的"N 项断言"必须等于本脚本实际断言数（含这一条自己）。
 # 没有它，9.1-9.4 只保证"几处互相一致"，而它们可以一起落后于实际断言数。
 $declaredTotal = if ($readmeDocCount.Success) { [int]$readmeDocCount.Groups[1].Value } else { -1 }

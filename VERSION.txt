@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.71
+Package version: 3.29.72
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.71): CHANGELOG 结构进契约。§5 只查"顶部版本 == VERSION"，管不到"这一版到底有没有段"：漏写一段、两段撞同一个版本号、段落被打乱、标题没日期、标题底下空着，之前一条断言都不响。新增 9.15 五项：段数可解析（≥30）；V3.29.0 起每段标题必须带（YYYY-MM-DD）（更早的段落当年没写，不追溯）；版本严格递减且无重复；同一 minor 内 patch 连号（豁免表只放 3.28.7 这个从未发布的号，加一条就等于承认"这版故意不做"）；每段正文非空。反向验证三次：把 3.29.68 撞成 3.29.60、去掉顶段日期、塞一个只有标题的空段，各自当场报红。文档一致性 71 → 76 项。
+Consistency (V3.29.72): 默认值漂移进契约。9.12 只保证"参数名被文档提过"，管不到"文档写的默认值还是不是代码里那个"——而这恰恰是用户最容易踩的：文档说"默认 5%"，代码改成 3%，没人会去翻 param 块，用户只会觉得工具坏了。新增 9.16 三项：把文档明确承诺过默认值的 8 条钉成一张表（视频 -MinGainPercent 5 / -ProbeTimeoutSeconds 120 / -EstimateSampleSeconds 8 / -ThermalMaxWaitMinutes 30 / -ThermalPollSeconds 15，图片 -MinGainPercent 3 / -FileTimeoutSeconds 600，音频 -AudioMinGainPercent 2），每条同时查三件事——参数还在且带默认值、代码默认值等于表里的值、指定文档里还写着这句话。表故意短：只收真被写成句子的，不做全参数自动比对（"默认关闭""默认成功后清理"这类 prose 不是值，自动解析会误伤）。反向验证两侧都红过，其中文档侧第一次没咬住（把"默认 5"改成"默认 6"，同行还有一句"至少小 5%"就蒙过去了），改成"值必须紧挨默认、窗口 6 字符"后才咬住。文档一致性 76 → 79 项。
