@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.95
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.96
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -55,7 +55,7 @@
 - `Test-Resume-Fingerprint.ps1`：续跑源指纹回归——同长度同 mtime 的内容改写被 `hash` 模式识破、`metadata` 模式退回弱指纹、旧清单没有 `sourceSha256` 判 `SKIPPED_STALE_EXISTING`（图片段需 libvips，缺库时退出码 2 而非失败）
 - `Test-Video-MinGain.ps1`：视频侧收益门槛端到端回归（真 FFmpeg、6 秒 720p 双源）——关闭时变大仍发布并告警、门槛 3 时零产物零清单且临时文件已清、事件与 summary 计数一致、真省 82% 仍发布、门槛关闭时预检不越权（只发 preflight-larger-output-estimate，不发 preflight-low-gain-risk、不跳过）、收益不足自动更激进重试（`-LowGainRetries`）链路与临时文件清理、重试救回来的产物同参数续跑必须判 `SKIPPED_EXISTS`（清单 `crf` 记请求值）/ 重试途中取消立即收口（退出码 90、`result.json=cancelled`、零残留），47 项断言
 - `Test-Video-Qp-Grace.ps1`：QP 迁移宽限端到端回归（真 FFmpeg + AMF）——旧默认 24/26 的产物在电影 22/24 下复用为 `SKIPPED_EXISTS` 且 mtime 不变、只记一条 `existing-qp-migration-grace`、手工改成 30/32 仍判 `SKIPPED_STALE_EXISTING`（宽限不做通用放宽）；AMF 产物上改 `-Preset`/`-CRF` 仍复用为 `SKIPPED_EXISTS`（这两者不进 AMF CQP 码流，V3.29.32 起续跑按实际编码器决定比较项，只记一条 `existing-amf-knob-reuse`）；V3.29.44 追加产物级比对——QP 22/24 与 40/42 各压一遍，高 QP 产物体积必须降到 75% 以下（实测 20%），证明参数真进了码流；auto 回退 x265 时自报 SKIP，18 项断言
-- `Test-Thermal-Guard.ps1`：温控守门回归——取值规则单测（两路传感器取最热、缺字段跳过、字符串数字、0 视为缺失）＋真实批次端到端（探针先报 95 ℃ 再报 45 ℃：`thermal-pause`→`thermal-resume`、两文件完成、退出码 0；探针不可读且 `-ThermalRequireSensor`：停机、零行、退出码 1），17 项断言
+- `Test-Thermal-Guard.ps1`：温控守门回归——取值规则单测（两路传感器取最热、缺字段跳过、字符串数字、0 视为缺失）＋真实批次端到端（探针先报 95 ℃ 再报 45 ℃：`thermal-pause`→`thermal-resume`、两文件完成、退出码 0；探针不可读且 `-ThermalRequireSensor`：停机、零行、退出码 1）＋**编码中实时温控**（`-ThermalWatchdog`：开编后一直热 → 冻住 ffmpeg、超过挂起上限终止本文件且既不发布也不留 `.partial`；热一次再回落 → `thermal-encode-resume` 并正常发布；开编前读不到温度且硬保护 → 不盲跑；只给开关不给 `-ThermalMaxC` → 启动即拒绝），36 项断言
 - `Test-Thumbnail.ps1`：V3.24.0 封面回归（函数级 + 双流端到端）——取流入口（`Get-PrimaryVideoStream(s)` 跳过 `attached_pic`、`Get-CoverStream` 无封面返回 `$null`）、长边上限（16:9→640x360、9:16→360x640、4:3→640x480、小源不放大、变形像素按显示宽高比）、取帧位置夹取、`thumbnailParamHash` 源串（`none` 忽略全部、`source` 忽略百分比）、`Export-SourceCover`（PNG 重编成 mjpeg、超限缩放、合规 JPEG 直通、超 512 KB 直通图回退重编）、`New-ThumbnailImage`（横屏/竖屏）、`Test-ThumbnailImage`（截断图判失败、方图不比对画幅），再真跑一次引擎验证"恰 2 条视频流 / 封面 mjpeg+attached_pic / none 回到单流"，另有偏大封面（60~512 KB）与超硬上限端到端，以及发布出口 `Publish-LocalFile` 的四种终态（目标不存在直接移动、覆盖时原件落到备份名、不给备份名不留 `.publish-bak-`、源缺失抛错且目标不动），58 项断言，合成样本自建自清
 - `Test-Image-Regression.ps1`：图片流水线端到端回归——13 组用例、41 项断言，样本现场合成（`gaussnoise` + `bandjoin`），不依赖 FFmpeg；覆盖报表字段、幂等续跑、源指纹、既有产物三态、graphics 直通、格式门禁、输出碰撞、`-WhatIf`、透明转 JPEG、缩放、验证等级、串行/并发逐字节一致与探测下放（作业文件不再下发像素信息、串/并发结论逐条相同、`-WhatIf` 仍由父进程探测）
 - `Test-Image-Format-Safety.ps1`：动图/多页（GIF、动画 WebP、注入 acTL 的 APNG）整体跳过、零字节与截断不产半成品、尾部垃圾仍可完整解码、伪装扩展名在编码前拦下、APNG 判定无法确认时 fail-closed、输出卷磁盘预检，25 项断言（含 `-RequireCompleteFile` 的 5 项）
@@ -509,7 +509,7 @@ cd ffmpeg-batch-encoder
 
 规则与取舍：
 
-- 检查点在**文件之间**，不在编码中。40 分钟一个 4K 文件中途被杀是纯浪费；在文件边界停下，续跑从该文件继续。
+- 默认检查点在**文件之间**，不在编码中。40 分钟一个 4K 文件中途被杀是纯浪费；在文件边界停下，续跑从该文件继续。需要连编码中一起守时另开 `-ThermalWatchdog`（见下）。
 - 超过 `-ThermalMaxC` 就暂停采样（`-ThermalPollSeconds`，默认 15 秒），读数回落到 `-ThermalResumeC`（默认 MaxC-8，留回差）以下才继续；等满 `-ThermalMaxWaitMinutes`（默认 30）仍不回落则停止本批次：摘要写 `thermalHalted: true`、退出码 1（引擎层）、`Run-NightBatch` 不再启动后续任务并以 75 收尾。
 - 传感器两路：`-ThermalProbeCommand` 指定的外部命令（stdout 输出一个 JSON 对象，字段名由 `-ThermalJsonField` 指定，默认 `hotspot_c,cpu_c`——**可以写多个，取最热的那个**，缺的字段跳过而不是当 0 ℃；这样同一份 `/data.json` 里的 CPU 与热点不会只守住一个），以及 LibreHardwareMonitor 的 `http://127.0.0.1:8085/data.json`（优先取 GPU Hot Spot，其次 GPU Core / CPU Tctl）。
 - x265 是纯 CPU 负载，真正该盯的是 `cpu_c`；`hotspot_c` 是 AMF/GPU 编码时才吃紧的那一路。默认两个都读、取最大值，避免"GPU 空着 → 视为凉快 → 停止保护"这种最坏的失效方式。
@@ -517,6 +517,22 @@ cd ffmpeg-batch-encoder
 - 事件：`thermal-pause` / `thermal-resume` / `thermal-sensor-missing` / `thermal-sensor-missing-halt` / `batch-thermal-halted`，`Search-Logs.ps1` 可直接按事件名检索。
 - **`Run-NightBatch.ps1` 的退出码**（V3.29.40）：`0` 全部跑完；`1` 有批次失败或有输入目录缺失；`75` 温控提前结束、后面的任务没开始——冷却后重跑同一条命令即可续跑，自动化可以据此区分"该等"和"该查"。
 - **QP 只在你显式传了的时候才下发**（V3.29.40）：不传 `-AmfQpI/-AmfQpP` 时，各任务按自身 profile 走引擎的映射（电影 22/24、实拍与 MMD 24/26）；以前脚本会把默认 24/26 一路传下去，把电影档映射整个盖掉。
+
+### 编码中实时温控（V3.29.96）
+
+文件之间的检查点挡不住"单个文件本身就过热"：一条 40 分钟的 4K 任务从第 5 分钟起就一直顶在 90 ℃。`-ThermalWatchdog` 把同一个传感器接进编码循环，默认关闭：
+
+```powershell
+.\Compress-Video.ps1 -InputPath "D:\Videos\Live" -OutputPath "D:\Encoded" -Profile live `
+    -ThermalMaxC 85 -ThermalWatchdog
+```
+
+- 越线时**挂起 ffmpeg 进程**（`NtSuspendProcess`），不是杀掉：已编码的内容还在管道与临时文件里，温度回落就 `NtResumeProcess` 接着跑，进度不丢。暂停写"已挂起 ffmpeg（PID xxxx）"与事件 `thermal-encode-pause`，恢复写 `thermal-encode-resume`；队列模式下进度阶段显示 `thermal-wait`。
+- 挂起期间 ffmpeg 不产生任何进度输出，所以每个 tick 都重置停摆计时器——否则 `-StallTimeoutSeconds` 会把"温控保护"当成"进程挂死"杀掉，保护反成凶手。
+- 挂起超过 `-ThermalWatchdogMaxPauseSeconds`（默认 600 秒）仍不回落，才终止**本次编码**：该文件判 FAILED、不发布、不留 `.partial`，下次续跑重来，其余文件继续。这里故意抛异常而不是让退出码非零——AMF 自动回退只在非零退出码时触发，混进去就变成"因为太热所以换 x265 再跑一遍"，正是保护想避免的。
+- 采样间隔 `-ThermalWatchdogPollSeconds` 默认 30 秒。单文件编码比这更短时看门狗来不及采第一拍，属预期行为。
+- `-ThermalWatchdog` 必须配 `-ThermalMaxC`（阈值 0 等于关闭温控），缺了在扫盘之前就报错；叠加 `-ThermalRequireSensor` 时，开编前读不到温度就判该文件失败，不盲跑。挂起依赖 ntdll，加载不到就降级成"只告警、不做实时保护"，不会假装守住。
+- 计数进 summary：`thermalWatchdog`、`thermalEncodePauseCount`、`thermalEncodeAbortCount`（批次汇总对象同名）。温度保护与"GPU 利用率限载"是两件事，后者仍未实现（见 `docs/PROJECT-PLAN.md` §7）。
 
 ### 基准矩阵
 
@@ -1123,7 +1139,7 @@ D:\Encoded\Movies\
 
 - **GPU 采样看到的是驱动愿意报的东西**：AMD RX 6650 XT 只有一个 `engtype_video`（编解码合并）和一个 `engtype_3d`，没有独立的 VideoDecode/VideoEncode 计数器，所以这台机器上分不清"在解码"还是"在编码"，只能看视频引擎是否打满；换 NVIDIA 才会出现分开的四类。`Get-Counter` 全通配一次约 2 秒，采样间隔低于 3 秒意义不大；`typeperf` 虽快但实例集合在启动时固定，抓不到采样开始后才启动的 ffmpeg，因此没采用。
 - **HWiNFO 温度有三个前提**：HWiNFO 必须在跑、设置里开了共享内存支持、且距离它启动不满 12 小时（免费版限制；Pro 版不受限）。三者缺一，`ThermalHotspotC`/`CpuPowerW` 等列就是空的，原因写在汇总的 `thermalNote` 与 `hwInfo.error` 里；这时可以退回 `-ThermalProbeCommand` 或 LHM。这块内存只授读权限，脚本用 `MemoryMappedFileRights.Read` 打开。**元素长度不写死**：本机 HWiNFO 8 给的是 392 字节传感器（8 + 3×128 名称）与 460 字节读数（12 + 3×128 + 16 单位 + 32 数值），教材式的 264/316/320 只是旧版变体，脚本直接取头部给出的长度与条数；值区起点在 284 与 288 之间用"Min ≤ Value ≤ Max 自洽"打分选，选错就是整片"像温度但不是温度"的数。温度单位在中文系统上写作 `℃`（U+2103），不是 `°C`，三种都要认。
-- **温控只在文件之间生效**：批次只会停在文件边界，不会因为温度升高中断正在进行的编码——中断一个 40 分钟的 4K 文件是纯损失。单个文件本身就长到会过热时（例如一小时以上的 4K），要靠 `-DecoderThreads`/`-FilterThreads`/`-X265Pools` 降档，而不是靠守护。
+- **温控默认只在文件之间生效**：不加 `-ThermalWatchdog` 时，批次只会停在文件边界，不会因为温度升高中断正在进行的编码——中断一个 40 分钟的 4K 文件是纯损失。加了 `-ThermalWatchdog`（V3.29.96）后编码中也会介入，但手段是**挂起**而不是杀进程，挂起超上限才终止本文件留给续跑。想从源头少发热仍要靠 `-DecoderThreads`/`-FilterThreads`/`-X265Pools` 降档。
 - **温控没有内置传感器**：Linux 上没有 LHM、Windows 上没装 HWiNFO/LHM 时读不到温度。默认只告警一次并继续跑，夜批要硬保护必须显式 `-ThermalRequireSensor`，同时确保探针命令真的能输出 JSON。
 - **`-vbaq` / `-preanalysis` 在本机是空操作**：两种 `-rc` 模式下输出逐字节相同（见 Performance-Estimates.md 第 8 节）。这不是本工程的 bug，是这套 FFmpeg + 6650 XT 的行为；换驱动或换 FFmpeg 版本后需要重测再用。
 - **AMF 的 qvbr 与 cqp 不能互比**：`-qvbr_quality_level` 与 `qp_i` 不是同一刻度，22 对 22 不代表同一质量；换档会让 `encoderParamHash` 变化，存量产物判 `SKIPPED_STALE_EXISTING` 属预期。

@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.95
+Package version: 3.29.96
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.95): 复审报告（针对 V3.29.15）里唯一还活着的一条——Start-Process -ArgumentList 是把数组拼成一个命令行字符串，元素里的路径不会自动加引号，仓库或临时目录含空格时子进程起不来。全仓 5 个脚本、13 处裸路径改成 ('"{0}"' -f $x) 显式引用：Invoke-Pipeline.ps1 的 Tests 派发、Test-Stability-Bounds.ps1 的 witness/holder、Test-Source-Hash-Background.ps1 与 Test-Stderr-Streaming.ps1 的引擎子进程、Test-Image-Environment.ps1 的 vips jpegsave。Test-NativeArgQuoting.ps1 6 → 8 项：AST 扫全仓 Start-Process 的 -ArgumentList 不许出现裸路径元素（文件解析失败也算违规），再真起子进程对照「加引号能起、不加就该 exit≠0」。其余四项经复核：P1 清单目录已于 V3.29.22 与日志目录解耦、P2 混合批次自 V3.29.20 起三引擎都收 -ManifestDirectory（按媒体类型门控反而是回退，未采纳）、P3 文档版本漂移已由契约六处版本检查覆盖、长视频实时 GPU 负载保护确实未实现，已登记进 docs/PROJECT-PLAN.md §7 路线图。文档一致性维持 139 项。
+Consistency (V3.29.96): 复审结论里唯一明确的「未实现」——长视频编码中的实时温控——现在有了：-ThermalWatchdog 把温度传感器接进 Invoke-FfmpegWithProgress 的编码循环，到 -ThermalMaxC 用 NtSuspendProcess 冻住 ffmpeg、回落到 -ThermalResumeC 用 NtResumeProcess 恢复，挂起超过 -ThermalWatchdogMaxPauseSeconds 才 Kill 并抛异常（不走非零退出码，避免误触发 AMF 到 x265 的回退）。挂起期间每个 tick 重置停摆计时器，否则 -StallTimeoutSeconds 会把保护当挂死杀掉。Test-Thermal-Guard.ps1 17 到 36 项：一直热要挂起后超时终止且零产物零 .partial、热一次再回落要恢复并发布、开编前读不到温度且硬保护要拒绝、只给开关不给阈值要启动即拒。仍未做：GPU 利用率限载与队列侧参数透传（docs/PROJECT-PLAN.md §7 第 9 条）。

@@ -1,14 +1,18 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 17
-# 温控守门回归（V3.16.2）。
+# TEST-COUNT: 36
+# 温控守门回归（V3.16.2；V3.29.96 补编码中实时温控）。
 #
-# 两段：
+# 三段：
 #   A. 单元：Get-HottestTemperatureField 的取值规则——一个 JSON 里同时有 cpu_c 和 hotspot_c 时
 #      必须取最热的那个，缺字段跳过而不是当 0 ℃，字符串数字也要认。规则抽成纯函数正是为了这
 #      一段能在秒级跑完、不用等传感器。
-#   B. 端到端：用一个会自变的探针桩跑真实批次。先热后凉 → thermal-pause 再 thermal-resume，
+#   B. 端到端（文件之间）：用一个会自变的探针桩跑真实批次。先热后凉 → thermal-pause 再 thermal-resume，
 #      两个文件都 SUCCESS、退出码 0；探针完全不可读且 -ThermalRequireSensor → 停机、只处理第一个
 #      文件、退出码 1。这条路径是"夜里没人看着"的全部意义所在，必须真跑。
+#   C. 端到端（编码中，-ThermalWatchdog）：开编之后一直热 → 冻住 ffmpeg、超过挂起上限才终止本次
+#      编码且不留产物/残件；热一次再回落 → 恢复并正常发布；开编前读不到温度且硬保护 → 不盲跑；
+#      只开开关不给阈值 → 启动即拒绝。判定依据是结果（FAILED/无产物）而不是日志措辞：3 秒样片
+#      正常编码只要 1 秒左右，没真冻住进程它会在挂起上限之前就成功。
 
 [CmdletBinding()]
 param(
@@ -129,8 +133,138 @@ try {
     $haltEvents = @(Get-ChildItem -LiteralPath (Join-Path $out2 "_logs") -Filter "events-*.jsonl" | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object { $_ -match '"event":"thermal-sensor-missing-halt"' })
     Assert-That ($haltEvents.Count -eq 1) "发出一条 thermal-sensor-missing-halt"
 
+    # ---- C. 编码中实时温控（-ThermalWatchdog）：挂起 / 恢复 / 中止 ----
+    # 和段 B 的区别：段 B 的暂停发生在文件之间（Wait-ThermalHeadroom 把整个批次停下来），
+    # 这里要验的是「已经开始编码之后」那条路径——冻住 ffmpeg 而不是杀进程，回落到阈值以下
+    # 再恢复，挂起太久才终止本次编码。三个桩都先报一拍凉，让文件边界检查放行。
+    # C 段需要一段「编码够久」的素材：段 B 的 3 秒 640x360 片子单次编码不到 1 秒，看门狗还没采到
+    # 第一拍就已经收工，测不到挂起。10 秒 720p 大约编码 6~8 秒，能覆盖「采样 → 挂起 → 超时」。
+    $heavySource = Join-Path $sourceDir "heavy.mp4"
+    & $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i "testsrc2=size=1280x720:rate=25:duration=10" -f lavfi -i "sine=frequency=330:duration=10" -c:v libx264 -preset veryfast -crf 28 -pix_fmt yuv420p -c:a aac -b:a 64k $heavySource
+
+    $counterHot = Join-Path $stubDir "calls-hot.txt"
+    $stubHot = Join-Path $stubDir "sensor-hot.ps1"
+    @'
+param([string]$CounterFile)
+$n = 0
+if (Test-Path -LiteralPath $CounterFile) { $n = [int](Get-Content -LiteralPath $CounterFile -Raw) }
+$n++
+Set-Content -LiteralPath $CounterFile -Value $n -Encoding ascii
+if ($n -le 1) { '{"cpu_c": 45.0}' } else { '{"cpu_c": 95.0}' }
+'@ | Set-Content -LiteralPath $stubHot -Encoding utf8BOM
+
+    $counterDip = Join-Path $stubDir "calls-dip.txt"
+    $stubDip = Join-Path $stubDir "sensor-dip.ps1"
+    @'
+param([string]$CounterFile)
+$n = 0
+if (Test-Path -LiteralPath $CounterFile) { $n = [int](Get-Content -LiteralPath $CounterFile -Raw) }
+$n++
+Set-Content -LiteralPath $CounterFile -Value $n -Encoding ascii
+if ($n -eq 2) { '{"cpu_c": 95.0}' } else { '{"cpu_c": 45.0}' }
+'@ | Set-Content -LiteralPath $stubDip -Encoding utf8BOM
+
+    $counterGone = Join-Path $stubDir "calls-gone.txt"
+    $stubGone = Join-Path $stubDir "sensor-gone.ps1"
+    @'
+param([string]$CounterFile)
+$n = 0
+if (Test-Path -LiteralPath $CounterFile) { $n = [int](Get-Content -LiteralPath $CounterFile -Raw) }
+$n++
+Set-Content -LiteralPath $CounterFile -Value $n -Encoding ascii
+if ($n -le 1) { '{"cpu_c": 45.0}' } else { exit 3 }
+'@ | Set-Content -LiteralPath $stubGone -Encoding utf8BOM
+
+    function Get-Events([string]$OutputDir) {
+        return @(Get-ChildItem -LiteralPath (Join-Path $OutputDir "_logs") -Filter "events-*.jsonl" -ErrorAction SilentlyContinue | ForEach-Object { Get-Content -LiteralPath $_.FullName })
+    }
+    function Get-Products([string]$OutputDir) {
+        return @(Get-ChildItem -LiteralPath $OutputDir -Filter "*.mp4" -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike "*.partial.*" })
+    }
+    function Get-Partials([string]$OutputDir) {
+        return @(Get-ChildItem -LiteralPath $OutputDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "*.partial*" })
+    }
+
+    # C1：编码中一直热 → 挂起，超过 -ThermalWatchdogMaxPauseSeconds 后终止本次编码。
+    # 断言「真的挂住了」的关键不是日志文字，而是结果：3 秒 640x360 的片子单次编码只要 1 秒左右，
+    # 若只是记日志没冻进程，它会在 5 秒上限之前正常结束并 SUCCESS。
+    $out3 = Join-Path $WorkDirectory "out-encode-abort"
+    $case3 = Invoke-Batch $out3 @{
+        InputPath = $heavySource
+        ThermalMaxC = 85
+        ThermalJsonField = "cpu_c"
+        ThermalWatchdog = $true
+        ThermalWatchdogPollSeconds = 1
+        ThermalWatchdogMaxPauseSeconds = 5
+        ThermalProbeCommand = $pwsh
+        ThermalProbeArguments = @("-NoProfile", "-File", $stubHot, $counterHot)
+    }
+    Assert-That ($case3.Rows.Count -eq 1 -and @($case3.Rows | Where-Object Status -eq "FAILED").Count -eq 1) "编码中超时：该文件 FAILED（$($case3.Rows.Count) 行）"
+    Assert-That ($case3.Summary.thermalEncodePauseCount -ge 1) "summary 记录了编码中挂起次数（$($case3.Summary.thermalEncodePauseCount)）"
+    Assert-That ($case3.Summary.thermalEncodeAbortCount -ge 1) "summary 记录了编码中终止次数（$($case3.Summary.thermalEncodeAbortCount)）"
+    Assert-That ($case3.Summary.exitCode -eq 1) "退出码 1"
+    Assert-That (-not [bool]$case3.Summary.thermalHalted) "编码中终止不算整批停机（下一个文件仍可继续）"
+    $events3 = Get-Events $out3
+    Assert-That (@($events3 | Where-Object { $_ -match '"event":"thermal-encode-pause"' }).Count -ge 1) "发出一条 thermal-encode-pause"
+    Assert-That (@($events3 | Where-Object { $_ -match '"event":"thermal-encode-abort"' }).Count -ge 1) "发出一条 thermal-encode-abort"
+    Assert-That (@(Get-Products $out3).Count -eq 0) "中止后没有发布任何产物"
+    Assert-That (@(Get-Partials $out3).Count -eq 0) "中止后没有留下 .partial 残件"
+
+    # C2：编码中热一次再回落 → 恢复编码并正常发布（挂起不是杀进程的全部意义）。
+    $out4 = Join-Path $WorkDirectory "out-encode-resume"
+    $case4 = Invoke-Batch $out4 @{
+        InputPath = $heavySource
+        ThermalMaxC = 85
+        ThermalJsonField = "cpu_c"
+        ThermalWatchdog = $true
+        ThermalWatchdogPollSeconds = 1
+        ThermalWatchdogMaxPauseSeconds = 60
+        ThermalProbeCommand = $pwsh
+        ThermalProbeArguments = @("-NoProfile", "-File", $stubDip, $counterDip)
+    }
+    Assert-That ($case4.Rows.Count -eq 1 -and @($case4.Rows | Where-Object Status -eq "SUCCESS").Count -eq 1) "编码中挂起后回落：文件完成"
+    Assert-That ($case4.Summary.thermalEncodePauseCount -ge 1 -and $case4.Summary.thermalEncodeAbortCount -eq 0) "挂起一次、没有中止（pause=$($case4.Summary.thermalEncodePauseCount) abort=$($case4.Summary.thermalEncodeAbortCount)）"
+    Assert-That ($case4.Summary.exitCode -eq 0) "退出码 0"
+    $events4 = Get-Events $out4
+    Assert-That (@($events4 | Where-Object { $_ -match '"event":"thermal-encode-resume"' }).Count -ge 1) "发出一条 thermal-encode-resume"
+    Assert-That (@(Get-Partials $out4).Count -eq 0) "正常发布后没有 .partial 残件"
+    Assert-That ([bool]$case4.Summary.thermalWatchdog -eq $true -and $case4.Summary.thermalWatchdogPollSeconds -eq 1) "summary 记下看门狗开关与采样间隔"
+
+    # C3：编码开始后才发现读不到温度，且 -ThermalRequireSensor → 文件不开始编码（不盲跑）。
+    $out5 = Join-Path $WorkDirectory "out-encode-sensor-gone"
+    $case5 = Invoke-Batch $out5 @{
+        InputPath = $heavySource
+        ThermalMaxC = 85
+        ThermalJsonField = "cpu_c"
+        ThermalWatchdog = $true
+        ThermalRequireSensor = $true
+        ThermalWatchdogPollSeconds = 1
+        ThermalProbeCommand = $pwsh
+        ThermalProbeArguments = @("-NoProfile", "-File", $stubGone, $counterGone)
+    }
+    Assert-That ($case5.Rows.Count -eq 1 -and @($case5.Rows | Where-Object Status -eq "FAILED").Count -eq 1) "编码前读不到温度 + 硬保护：文件 FAILED"
+    $events5 = Get-Events $out5
+    Assert-That (@($events5 | Where-Object { $_ -match '"event":"thermal-encode-sensor-missing-halt"' }).Count -eq 1) "发出一条 thermal-encode-sensor-missing-halt"
+    Assert-That (@(Get-Partials $out5).Count -eq 0 -and @(Get-Products $out5).Count -eq 0) "没有开始编码，也就没有产物与 .partial"
+
+    # C4：开关挂着但阈值是 0 —— 配置错误必须在扫盘/编码之前就被拒绝，不能每个文件各失败一次。
+    $threw = $false
+    $threwMessage = ""
+    try {
+        [void](Invoke-Batch (Join-Path $WorkDirectory "out-no-threshold") @{
+            InputPath = $heavySource
+            ThermalWatchdog = $true
+            ThermalProbeCommand = $pwsh
+            ThermalProbeArguments = @("-NoProfile", "-File", $stub, $counterFile)
+        })
+    } catch {
+        $threw = $true
+        $threwMessage = $_.Exception.Message
+    }
+    Assert-That ($threw -and $threwMessage -match "ThermalMaxC") "只给 -ThermalWatchdog 不给 -ThermalMaxC：启动即拒绝并点名 ThermalMaxC"
+
     $testSucceeded = $true
-    Write-Host "温控守门回归通过：$assertions 项断言（多传感器取最热 / 热后回落继续 / 传感器缺失硬停且退出码 1）。"
+    Write-Host "温控守门回归通过：$assertions 项断言（多传感器取最热 / 热后回落继续 / 传感器缺失硬停且退出码 1 / 编码中挂起恢复、挂起超时终止且不留残件 / 缺阈值启动即拒绝）。"
 }
 finally {
     if ($testSucceeded -and -not $KeepWorkDirectory) {

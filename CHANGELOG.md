@@ -1,5 +1,15 @@
 # Changelog
 
+## V3.29.96 — 编码中的实时温控：热到越线就冻住 ffmpeg，而不是把它杀掉（2026-12-10）
+
+- **缺口**：上一轮复核结论里唯一明确「未实现」的那条。`-ThermalMaxC` 只在文件之间生效，一个 40 分钟的 4K 文件从第 5 分钟起顶在 90 ℃ 也只能干看着；AMF→x265 的回退又要等非零退出码，救不了这种情况。
+- **为什么是挂起不是杀**：已经编码的内容在管道与 `.partial` 里，挂起 → 回落 → 恢复，进度不丢；杀掉等于把已跑的几十分钟扔掉重来。`NtSuspendProcess`/`NtResumeProcess` 一次冻住整个进程，比逐线程 `SuspendThread` 干净（x265 有线程池）。
+- **实现**：`Invoke-FfmpegWithProgress` 的编码循环里每 `-ThermalWatchdogPollSeconds`（默认 30 秒）采一次读数；`Add-Type` 声明 ntdll 两个入口，加载结果缓存，加载不到就降级成「只告警、不做实时保护」，绝不假装守住；挂起期间每个 tick 重置停摆计时器——否则 `-StallTimeoutSeconds` 会把温控保护当成进程挂死杀掉，保护反成凶手；挂起超过 `-ThermalWatchdogMaxPauseSeconds`（默认 600 秒）才 `Kill` 并**抛异常**，故意不走非零退出码，避免触发 AMF→x265 自动回退（「因为太热所以换 x265 再跑一遍」）。
+- **边界**：`-ThermalWatchdog` 必须配 `-ThermalMaxC`（阈值 0 等于关闭温控），缺了在扫盘之前就报错；叠加 `-ThermalRequireSensor` 时，开编前读不到温度就判该文件失败、不启动 ffmpeg，不盲跑长任务。计数器进 summary：`thermalWatchdog`/`thermalWatchdogPollSeconds`/`thermalWatchdogMaxPauseSeconds`/`thermalEncodePauseCount`/`thermalEncodeAbortCount`（批次汇总同名）；事件 `thermal-encode-watchdog-armed`/`thermal-encode-pause`/`thermal-encode-resume`/`thermal-encode-abort`/`thermal-encode-suspend-failed`/`thermal-encode-sensor-missing(-halt)`。
+- **回归**：`Test-Thermal-Guard.ps1` 17 → 36 项。新增四条端到端：开编后一直热 → 挂起、超时终止、FAILED、零产物零 `.partial`；热一次再回落 → `thermal-encode-resume` 且正常发布；开编前读不到温度 + 硬保护 → 不启动编码；只给开关不给阈值 → 启动即拒绝。判据是结果而不是日志措辞：3 秒 640x360 的样片单次编码不到 1 秒，看门狗连第一拍都来不及采，所以这一段改用 10 秒 720p（编码 6~8 秒），而「没真冻住就会 SUCCESS」本身就是断言。
+- **写测试时踩的两个坑**：`(Get-Products $dir).Count` 在空结果上是 `$null`，StrictMode 下直接抛 `property 'Count' cannot be found`，得写成 `@(...).Count`；前置检查抛出的路径上 `$process` 从未启动，`finally` 里的 `HasExited` 会抛 `No process is associated with this object`，改用 `$processStarted` 守卫，顺带把这条 DEBUG 噪音也消掉。
+- **实测**：`Test-Thermal-Guard` 36/36（约 35 秒，含真实挂起与真实中止）；手工冒烟两条路径都对得上——中止那次 12 秒 720p 样片挂起 6 秒后终止，`exitCode=1`、`pause=1 abort=1`、产物与 `.partial` 皆空；回落那次 `thermal-encode-pause`/`thermal-encode-resume` 齐全并正常发布。
+- **仍未做**：GPU **利用率**限载（Video Encode 引擎占用采集 + 自动降档）没实现；队列侧（`EngineRunner`/`QueueService.Settings`/TUI 设置页）没透传 `-ThermalMaxC`/`-ThermalRequireSensor`/`-ThermalWatchdog`，从队列发起的长任务仍开不了实时保护——都写进 `docs/PROJECT-PLAN.md` §7 第 9 条，不假装覆盖。
 ## V3.29.95 — 复审报告里唯一还活着的那条：空格路径把测试流水线打歪（2026-12-10）
 
 - **复核结论（对 V3.29.15 报告的五项）**：① P1 清单目录依赖日志目录——V3.29.22 已解耦，集中在 `%LOCALAPPDATA%\FFmpegBatchEncoder\manifests`，`SelfTest` 有解析优先级用例、`Test-Log-Directory` 有降级与二次跑 `SKIPPED_EXISTS` 的回归；② P2 混合批次漏传清单目录——V3.29.20 起三引擎都收 `-ManifestDirectory`，按 `kind == Video` 门控反而是回退，未采纳；③ P2 长视频实时 GPU 负载保护——确实没实现，`ThermalMaxC` 只在文件之间生效、AMF 回退要等非零退出码，本轮只登记路线图，不伪装完成；④ P3 文档版本漂移——契约已有六处版本与 `CLI-AND-TUI-USAGE`/`PROJECT-PLAN` 的检查；⑤ P2 测试脚本空格路径——仍然存在，本轮修掉。

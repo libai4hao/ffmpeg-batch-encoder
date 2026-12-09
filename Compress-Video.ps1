@@ -136,9 +136,9 @@ param(
     # Optional aggressive preflight: skip before the full encode when the short sample predicts
     # less than MinGainPercent. Off by default because short clips cannot represent every scene.
     [switch]$SkipIfEstimatedGainBelowThreshold,
-    # Thermal guard. Checked between files, never inside an encode: a batch that is 40 minutes into a
-    # 4K file must not be killed halfway. 0 disables it (historical behaviour). ResumeC defaults to
-    # MaxC-8 so the batch does not flap at the threshold.
+    # 温控守门。文件之间那道检查（本组参数）默认只在两个文件之间生效：0 关闭（历史行为），
+    # ResumeC 默认 MaxC-8，避免在阈值上抖。编码中的实时保护是另一组开关（-ThermalWatchdog），
+    # 它对单个长任务是「挂起—恢复」，不是「跑一半把它杀了」。
     [ValidateRange(0,120)][int]$ThermalMaxC = 0,
     [ValidateRange(0,120)][int]$ThermalResumeC = 0,
     [ValidateRange(1,600)][int]$ThermalPollSeconds = 15,
@@ -156,6 +156,15 @@ param(
     # Fail closed instead of open when the sensor cannot be read: a machine that has hard-powered-off
     # under load should stop the batch rather than keep encoding blind.
     [switch]$ThermalRequireSensor,
+    # 编码中的实时保护（V3.29.96）。文件之间那道检查救不了单个 2–3 小时的长任务：跑到第 90 分钟
+    # 温度越线时，旧实现什么都不会做。打开这项后，ffmpeg 跑起来之后每 N 秒采一次温度——超过
+    # ThermalMaxC 就把整个 ffmpeg 冻住（挂起，不是杀掉，已编码的进度不丢），回落到 ThermalResumeC
+    # 以下再恢复；连续挂起超过上限才终止本次编码，让这个文件以 FAILED 收场、下次续跑。
+    # 默认关（老行为不变），要求 -ThermalMaxC > 0。温度保护与「GPU 利用率限载」是两件事：
+    # 这里只管温度，不降低编码负载、也不改编码器。
+    [switch]$ThermalWatchdog,
+    [ValidateRange(1,600)][int]$ThermalWatchdogPollSeconds = 30,
+    [ValidateRange(5,86400)][int]$ThermalWatchdogMaxPauseSeconds = 600,
     [switch]$NoProgress,
     [switch]$VerifyExistingDecode,
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1,
@@ -303,6 +312,11 @@ if ($StallTimeoutSeconds -gt 0 -and $StallTimeoutSeconds -lt ($ProgressRefreshSe
 # and polls in a tight loop for the whole batch.
 if ($ThermalMaxC -gt 0 -and $ThermalResumeC -ge $ThermalMaxC) {
     throw "ThermalResumeC（$ThermalResumeC）必须小于 ThermalMaxC（$ThermalMaxC）；留 5–10 ℃ 的回差，否则温度刚过阈值就会立刻恢复。"
+}
+# 编码中温控：开关挂着但阈值是 0（等于关闭温控）属于配置错误，必须在扫盘、编码之前就拒绝，
+# 而不是让整批文件一个个失败在同一个原因上。
+if ($ThermalWatchdog -and $ThermalMaxC -le 0) {
+    throw "已指定 -ThermalWatchdog，但没有给 -ThermalMaxC（阈值 0 等于关闭温控）；实时保护必须有一个明确的暂停阈值，例如 -ThermalMaxC 85。"
 }
 
 
@@ -536,6 +550,9 @@ $script:ThermalSensorMissingLogged = $false
 $script:ThermalLhmLogged = $false
 $script:ThermalHalted = $false
 $script:ThermalPauseCount = 0
+# 编码中实时温控的计数（V3.29.96）：挂起次数，以及「挂起超时被终止」的文件数，进 summary。
+$script:ThermalEncodePauseCount = 0
+$script:ThermalEncodeAbortCount = 0
 # 封面失败的计数：CSV 只有 Mode/Source/Bytes 三列（方案 §5.6），状态不上行，因此单独累计，
 # 供 summary.thumbnailFailed 使用。-Plan 与 none 模式不会触碰这个计数器。
 $script:ThumbnailFailedCount = 0
@@ -865,6 +882,46 @@ function Wait-ThermalHeadroom {
 }
 
 
+function Initialize-ProcessSuspendSupport {
+    # 编码中温控要冻住的是整个 ffmpeg：x265 有线程池，SuspendThread 一条一条挂不干净，
+    # ntdll 的 NtSuspendProcess / NtResumeProcess 才是「一次挂起整个进程」的稳定入口。
+    # 只在这台机器上真能加载才继续；加载失败就降级成「不做实时保护」，并只告警一次。
+    if ($null -ne (Get-Variable -Name SuspendSupportReady -Scope Script -ValueOnly -ErrorAction SilentlyContinue)) { return [bool]$script:SuspendSupportReady }
+    try {
+        Add-Type -Namespace FbeNative -Name ProcessSuspend -MemberDefinition @'
+[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr processHandle);
+[DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr processHandle);
+'@ -ErrorAction Stop
+        $script:SuspendSupportReady = $true
+    }
+    catch {
+        $script:SuspendSupportReady = $false
+        Write-SwallowedException "thermal-suspend-addtype" $_.Exception.Message
+    }
+    return [bool]$script:SuspendSupportReady
+}
+
+function Set-EncodeProcessSuspended {
+    # 返回 $true 只代表 NTSTATUS 0、状态确实切过去了。失败时调用方必须能看出来，
+    # 不能记一条「已挂起」然后继续烧 GPU。
+    param([Diagnostics.Process]$Process, [bool]$Suspend)
+    if ($null -eq $Process) { return $false }
+    if (-not (Initialize-ProcessSuspendSupport)) { return $false }
+    try {
+        $handle = $Process.Handle
+        $status = if ($Suspend) { [FbeNative.ProcessSuspend]::NtSuspendProcess($handle) } else { [FbeNative.ProcessSuspend]::NtResumeProcess($handle) }
+        if ($status -ne 0) {
+            $callName = if ($Suspend) { "NtSuspendProcess" } else { "NtResumeProcess" }
+            Write-SwallowedException "thermal-suspend-status" ("{0} 返回 NTSTATUS {1}" -f $callName, $status)
+            return $false
+        }
+        return $true
+    }
+    catch {
+        Write-SwallowedException "thermal-suspend-call" $_.Exception.Message
+        return $false
+    }
+}
 function Save-Report {
     if ($script:Rows.Count -gt $script:SavedRowCount) {
         $pending = New-Object System.Collections.Generic.List[object]
@@ -926,6 +983,7 @@ function Invoke-FfmpegWithProgress {
     $lastLog = [Diagnostics.Stopwatch]::StartNew()
     $lastState = @{}
     $exitCode = -1
+    $processStarted = $false
     $stderrStream = $null
     $stderrTask = $null
     try {
@@ -938,7 +996,37 @@ function Invoke-FfmpegWithProgress {
             $stderrStream = $null
             Write-Log "无法创建 ffmpeg stderr 日志，本次编码继续但丢弃 stderr：$StderrLog" "WARN" "ffmpeg-stderr-log-unavailable" @{ source=$DisplayName; index=$Index; total=$Total; reason=$_.Exception.Message }
         }
+        # V3.29.96：编码中实时温控的前置检查。要求「没传感器就不许盲跑」时，与其编码到一半才
+        # 发现读不到温度，不如在启动前就把这个文件判失败——省下的是一整个文件的 GPU 时间。
+        $thermalWatch = $null
+        $thermalAborted = $false
+        if ($ThermalWatchdog) {
+            if ($ThermalMaxC -le 0) {
+                throw "已指定 -ThermalWatchdog，但没有给 -ThermalMaxC（阈值 0 等于关闭温控）；实时保护必须有一个明确的暂停阈值。"
+            }
+            $encodeResumeC = if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { [math]::Max(1, $ThermalMaxC - 8) }
+            if ($ThermalRequireSensor) {
+                $preReading = Get-ThermalReading
+                if ($null -eq $preReading) {
+                    Write-Log "编码中温控：传感器不可用，且已指定 -ThermalRequireSensor；本文件不开始编码（不盲跑长任务） | 文件 $Index/$Total" "ERROR" "thermal-encode-sensor-missing-halt" @{ source=$DisplayName; index=$Index; total=$Total; probe=$ThermalProbeCommand }
+                    throw "温控：-ThermalWatchdog 与 -ThermalRequireSensor 同时要求硬保护，但读不到温度（$ThermalProbeCommand / LHM 127.0.0.1:8085 都没有读数），本文件不开始编码。"
+                }
+            }
+            $thermalWatch = @{
+                ResumeC        = $encodeResumeC
+                NextSampleUtc  = [datetime]::UtcNow
+                Suspended      = $false
+                PausedFromUtc  = $null
+                MissingLogged  = $false
+                SuspendWarned  = $false
+                LastPercent    = 0.0
+            }
+            Write-Log ("编码中温控已启用：每 {0} 秒采样，≥{1}℃ 挂起、<{2}℃ 恢复，最长挂起 {3} 秒 | 文件 {4}/{5}" -f $ThermalWatchdogPollSeconds,$ThermalMaxC,$encodeResumeC,$ThermalWatchdogMaxPauseSeconds,$Index,$Total) "INFO" "thermal-encode-watchdog-armed" @{ source=$DisplayName; index=$Index; total=$Total; threshold=$ThermalMaxC; resumeC=$encodeResumeC; pollSeconds=$ThermalWatchdogPollSeconds; maxPauseSeconds=$ThermalWatchdogMaxPauseSeconds }
+        }
         if (-not $process.Start()) { throw "无法启动 FFmpeg 进程" }
+        # 进程真的起来了才允许在后面判断 HasExited/Kill：前置检查直接抛（温控硬保护、缺少阈值）时
+        # 进程从未创建，HasExited 会抛 "No process is associated with this object"。
+        $processStarted = $true
         # BelowNormal keeps a multi-hour encode from starving the desktop. x265 already caps its
         # thread pool, so this only lowers the scheduling class; failing to set it is cosmetic.
         try { $process.PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch { Write-SwallowedException "set-ffmpeg-priority" $_.Exception.Message }
@@ -973,6 +1061,59 @@ function Invoke-FfmpegWithProgress {
                     Write-Log "队列请求取消，终止正在编码的 ffmpeg：$DisplayName" "WARN" "queue-cancelled-encode" @{ source=$SourcePath; index=$Index; total=$Total } -Key -Tone warn
                     try { $process.Kill($true); [void]$process.WaitForExit(10000) } catch { try { $process.Kill() } catch { Write-SwallowedException "kill-cancelled-ffmpeg" $_.Exception.Message } }
                     break
+                }
+                # V3.29.96：编码中的实时温控。挂起期间 ffmpeg 不产生任何输出，这是预期行为——
+                # 所以挂起状态下每个 tick 都把停摆计时器重置一次，否则 -StallTimeoutSeconds 会把
+                # 「温控保护」当成「进程挂死」杀掉，保护反而变成凶手。
+                if ($null -ne $thermalWatch -and -not $process.HasExited) {
+                    if ([datetime]::UtcNow -ge $thermalWatch.NextSampleUtc) {
+                        $thermalWatch.NextSampleUtc = [datetime]::UtcNow.AddSeconds($ThermalWatchdogPollSeconds)
+                        $watchReading = Get-ThermalReading
+                        if ($null -eq $watchReading) {
+                            if (-not $thermalWatch.MissingLogged) {
+                                Write-Log "编码中温控读不到温度（$ThermalProbeCommand / LHM 127.0.0.1:8085 都没有读数）；本次编码不做实时保护，编码继续" "WARN" "thermal-encode-sensor-missing" @{ source=$DisplayName; index=$Index; total=$Total }
+                                $thermalWatch.MissingLogged = $true
+                            }
+                        }
+                        elseif (-not $thermalWatch.Suspended -and $watchReading.Celsius -ge $ThermalMaxC) {
+                            if (Set-EncodeProcessSuspended -Process $process -Suspend $true) {
+                                $thermalWatch.Suspended = $true
+                                $thermalWatch.PausedFromUtc = [datetime]::UtcNow
+                                $script:ThermalEncodePauseCount++
+                                Write-Log ("编码中温度 {0:N1}℃ 达到阈值 {1}℃，已挂起 ffmpeg（PID {2}），等回落到 {3}℃ 以下 | 文件 {4}/{5}" -f $watchReading.Celsius,$ThermalMaxC,$process.Id,$thermalWatch.ResumeC,$Index,$Total) "WARN" "thermal-encode-pause" @{ source=$DisplayName; index=$Index; total=$Total; celsius=[math]::Round($watchReading.Celsius,1); threshold=$ThermalMaxC; resumeC=$thermalWatch.ResumeC; sensorSource=$watchReading.Source; pid=$process.Id; percent=[math]::Round([double]$thermalWatch.LastPercent,1) } -Key -Tone warn
+                                if ($script:QueueActive -and -not $Quiet) { Write-QueueProgress -Stage "thermal-wait" -Percent ([double]$thermalWatch.LastPercent) -Extra @{ celsius=[math]::Round($watchReading.Celsius,1); threshold=$ThermalMaxC; resumeC=$thermalWatch.ResumeC; scope="encode"; source=$SourcePath; index=$Index; total=$Total } }
+                            }
+                            elseif (-not $thermalWatch.SuspendWarned) {
+                                Write-Log "编码中温控：挂起 ffmpeg 失败（NtSuspendProcess 不可用或被拒绝），本次编码继续跑但不做温度保护" "WARN" "thermal-encode-suspend-failed" @{ source=$DisplayName; index=$Index; total=$Total }
+                                $thermalWatch.SuspendWarned = $true
+                            }
+                        }
+                        elseif ($thermalWatch.Suspended -and $watchReading.Celsius -lt $thermalWatch.ResumeC) {
+                            $pausedNow = ([datetime]::UtcNow - $thermalWatch.PausedFromUtc).TotalSeconds
+                            if (Set-EncodeProcessSuspended -Process $process -Suspend $false) {
+                                $thermalWatch.Suspended = $false
+                                $thermalWatch.PausedFromUtc = $null
+                                Write-Log ("编码中温度回落到 {0:N1}℃，恢复 ffmpeg（挂了 {1:N0} 秒）| 文件 {2}/{3}" -f $watchReading.Celsius,$pausedNow,$Index,$Total) "INFO" "thermal-encode-resume" @{ source=$DisplayName; index=$Index; total=$Total; celsius=[math]::Round($watchReading.Celsius,1); resumeC=$thermalWatch.ResumeC; pausedSeconds=[math]::Round($pausedNow,1); pid=$process.Id } -Key -Tone ok
+                                if ($script:QueueActive -and -not $Quiet) { Write-QueueProgress -Stage "thermal-resume" -Percent ([double]$thermalWatch.LastPercent) -Extra @{ celsius=[math]::Round($watchReading.Celsius,1); scope="encode"; pausedSeconds=[math]::Round($pausedNow,1); source=$SourcePath; index=$Index; total=$Total } }
+                            }
+                            else {
+                                Write-Log "编码中温控：恢复 ffmpeg 失败（NtResumeProcess 返回异常），按挂起超时策略处理" "ERROR" "thermal-encode-resume-failed" @{ source=$DisplayName; index=$Index; total=$Total }
+                            }
+                        }
+                    }
+                    if ($thermalWatch.Suspended) {
+                        $stallClock.Restart()
+                        $pausedSeconds = ([datetime]::UtcNow - $thermalWatch.PausedFromUtc).TotalSeconds
+                        if ($pausedSeconds -ge $ThermalWatchdogMaxPauseSeconds) {
+                            $thermalAborted = $true
+                            $thermalPausedSeconds = $pausedSeconds
+                            $script:ThermalEncodeAbortCount++
+                            Write-Log ("编码中温度持续 ≥{0}℃ 超过 {1} 秒（已挂起 {2:N0} 秒仍不回落），终止本次编码 | 文件 {3}/{4}" -f $ThermalMaxC,$ThermalWatchdogMaxPauseSeconds,$pausedSeconds,$Index,$Total) "ERROR" "thermal-encode-abort" @{ source=$DisplayName; index=$Index; total=$Total; threshold=$ThermalMaxC; maxPauseSeconds=$ThermalWatchdogMaxPauseSeconds; pausedSeconds=[math]::Round($pausedSeconds,1); pid=$process.Id } -Key -Tone warn
+                            try { [void](Set-EncodeProcessSuspended -Process $process -Suspend $false) } catch { Write-SwallowedException "thermal-resume-before-abort" $_.Exception.Message }
+                            try { $process.Kill($true); [void]$process.WaitForExit(10000) } catch { try { $process.Kill() } catch { Write-SwallowedException "kill-thermal-aborted-ffmpeg" $_.Exception.Message } }
+                            break
+                        }
+                    }
                 }
             }
             if (-not $Quiet -and (Test-QueueCancelled)) {
@@ -1032,12 +1173,18 @@ function Invoke-FfmpegWithProgress {
                     if ($script:QueueActive -and -not $Quiet) {
                         Write-QueueProgress -Stage "encode" -Percent $overall -Extra @{ fps=$fpsText; speed=$speed; etaSeconds=$remaining; encoder=$script:QueueEncoder; sourceBytes=$script:QueueSourceBytes; source=$SourcePath; index=$Index; total=$Total }
                     }
+                    if ($null -ne $thermalWatch) { $thermalWatch.LastPercent = $overall }
                     if ($lastLog.Elapsed.TotalSeconds -ge 30) {
                         Write-Log "编码进度：$status" "DEBUG" "progress" @{ source=$DisplayName; index=$Index; total=$Total; percent=[math]::Round($percent,1); outTimeSeconds=[math]::Round($outSeconds,2); speed=$speed; fps=$fpsText; frame=$frame; bitrate=$bitrate; etaSeconds=[math]::Round($remaining,1); batchEtaSeconds=[math]::Round($batchEta,1); remainingFiles=$remainingFiles }
                         $lastLog.Restart()
                     }
                 }
             }
+        }
+        if ($thermalAborted) {
+            # 抛而不是「让 exit code 非零」：AMF 自动回退只在 exit code 非零时触发，把温控终止
+            # 混进去会变成「因为太热所以换 x265 再跑一遍」——正好是保护想避免的事。
+            throw ("温控：编码中温度持续 ≥{0}℃ 超过 {1} 秒（已挂起 {2:N0} 秒仍不回落），已终止本次编码。该文件未发布，留待下次续跑；阈值、回差与挂起上限见 -ThermalMaxC / -ThermalResumeC / -ThermalWatchdogMaxPauseSeconds。stderr 日志：{3}" -f $ThermalMaxC, $ThermalWatchdogMaxPauseSeconds, [double]$thermalPausedSeconds, $StderrLog)
         }
         # ReadLineAsync returning null only means stdout closed; ffmpeg can still hang while flushing
         # the trailer. Bound the wait and never read ExitCode from a process that did not exit.
@@ -1058,9 +1205,15 @@ function Invoke-FfmpegWithProgress {
         return [pscustomobject]@{ ExitCode=$exitCode; ElapsedSeconds=$clock.Elapsed.TotalSeconds; LastProgress=$lastState; StderrLog=$StderrLog }
     } finally {
         $clock.Stop()
+        if ($null -ne $thermalWatch -and $thermalWatch.Suspended -and $processStarted -and -not $process.HasExited) {
+            # 停在一个「冻住」的 ffmpeg 上：先恢复，再让它按正常退出路径收口（Kill 也能杀冻住的进程，
+            # 但恢复后再退，stderr 管道才关得干净）。
+            try { [void](Set-EncodeProcessSuspended -Process $process -Suspend $false) } catch { Write-SwallowedException "thermal-resume-on-exit" $_.Exception.Message }
+            $thermalWatch.Suspended = $false
+        }
         if ($process) {
             try {
-                if (-not $process.HasExited) {
+                if ($processStarted -and -not $process.HasExited) {
                     # 退出路径同样不能无期限等待：Kill 之后卡住的进程会把整批留在 finally 里。
                     [void](Wait-ProcessExitBounded -Process $process -WaitMilliseconds 10000 -Context "ffmpeg-finally-kill" -Data @{ source=$DisplayName })
                 }
@@ -4288,14 +4441,14 @@ $gainGuardText = if ($MinGainPercent -gt 0) {
     if ($LowGainRetries -gt 0) { "$MinGainPercent%，不足不发布（不达标先自动更激进重试 $LowGainRetries 次）" } else { "$MinGainPercent%，不足不发布" }
 } else { "关闭（变大也发布）" }
 $coverGuardText = if ($CoverPolicy -eq "overwrite") { "覆盖（源有封面也抽帧替换）" } else { "保留原有（默认）" }
-$guardText = "收益门槛 $gainGuardText · 封面策略 $coverGuardText · 隔行 $(if ($InterlacePolicy -eq "auto") { "auto（bwdif 去隔行）" } else { "skip（保护性跳过）" }) · 预估采样 $(if ($EstimateSampleSeconds -gt 0) { "$EstimateSampleSeconds 秒" } else { "关闭" }) · 温控 $(if ($ThermalMaxC -gt 0) { "$ThermalMaxC℃ 停 / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃" } else { "关闭" }) · 挂起看门狗 $(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" })"
+$guardText = "收益门槛 $gainGuardText · 封面策略 $coverGuardText · 隔行 $(if ($InterlacePolicy -eq "auto") { "auto（bwdif 去隔行）" } else { "skip（保护性跳过）" }) · 预估采样 $(if ($EstimateSampleSeconds -gt 0) { "$EstimateSampleSeconds 秒" } else { "关闭" }) · 温控 $(if ($ThermalMaxC -gt 0) { "$ThermalMaxC℃ 停 / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃" } else { "关闭" }) · 编码中温控 $(if ($ThermalWatchdog) { "开（${ThermalWatchdogPollSeconds}s 采样 / 最长挂起 ${ThermalWatchdogMaxPauseSeconds}s）" } else { "关闭（只在文件之间检查）" }) · 挂起看门狗 $(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" })"
 Write-Log "本批任务：$resolvedInput → $($script:OutputRoot)（$modeText）| Profile=$Profile | $(if ($Plan) { "计划模式：只判定，不编码、不写产物" } else { "开始执行" })" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; lowGainRetries=$LowGainRetries; coverPolicy=$CoverPolicy; resumeFingerprint=$ResumeFingerprint; plan=[bool]$Plan; logDirectory=$script:LogFile } -Key -Tone batch
 Write-Log "编码策略：$policyText" "INFO" "batch-start-policy" @{ encoder=$Encoder; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; preset=$Preset; crf=$CRF } -Key -Tone decision
 Write-Log "保护策略：$guardText" "INFO" "batch-start-guard" @{ minGainPercent=$MinGainPercent; lowGainRetries=$LowGainRetries; coverPolicy=$CoverPolicy; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; thermalMaxC=$ThermalMaxC; stallTimeoutSeconds=$StallTimeoutSeconds } -Key -Tone decision
 if ($Plan -and $script:SourceOutputMode) {
     Write-Log "计划模式不写入源目录：计划报表与日志位于 $logDir" "INFO" "plan-log-location" @{ logDir=$logDir; inputRoot=$script:InputRoot } -Key -Tone note
 }
-Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | OutputMode=$OutputMode | Profile=$Profile | Encoder=$Encoder | 速率控制=$(if ($Encoder -eq "auto") { "AUTO(8-bit SDR AMF / 10-bit x265)" } elseif ($Encoder -eq "amf-hevc") { "AMF $AmfRateControl" } else { "x265 CRF" }) | AMF速率控制=$(if ($Encoder -ne "x265") { "$AmfRateControl quality=$AmfQuality qp=$AmfQpI/$AmfQpP vbaq=$([int][bool]$AmfVbaq) pa=$([int][bool]$AmfPreAnalysis)" } else { "不适用" }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$($threadText.Decoder) 滤镜线程=$($threadText.Filter) | 隔行=$InterlacePolicy | 预估采样=${EstimateSampleSeconds}s | 温控=$(if ($ThermalMaxC -gt 0) { "阈值 $ThermalMaxC℃ / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃（$(if ($ThermalRequireSensor) { "无传感器即停" } else { "无传感器则仅告警" })）" } else { "关闭" }) | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 收益门槛=$(if ($MinGainPercent -gt 0) { "$MinGainPercent%" } else { "关闭" }) | 预估收益不足时跳过=$([bool]$SkipIfEstimatedGainBelowThreshold) | 解码验证超时=$(if ($VerifyTimeoutSeconds -eq -1) { "自动(按时长)" } elseif ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "DEBUG" "batch-start-params" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; resumeFingerprint=$ResumeFingerprint; interlaceProbeSeconds=$InterlaceProbeSeconds; hardwareDecode=$HardwareDecode; hardwareScale=[bool]$HardwareScale }
+Write-Log "批次开始 | 输入=$resolvedInput | 输出=$script:OutputRoot | OutputMode=$OutputMode | Profile=$Profile | Encoder=$Encoder | 速率控制=$(if ($Encoder -eq "auto") { "AUTO(8-bit SDR AMF / 10-bit x265)" } elseif ($Encoder -eq "amf-hevc") { "AMF $AmfRateControl" } else { "x265 CRF" }) | AMF速率控制=$(if ($Encoder -ne "x265") { "$AmfRateControl quality=$AmfQuality qp=$AmfQpI/$AmfQpP vbaq=$([int][bool]$AmfVbaq) pa=$([int][bool]$AmfPreAnalysis)" } else { "不适用" }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | x265 pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$($threadText.Decoder) 滤镜线程=$($threadText.Filter) | 隔行=$InterlacePolicy | 预估采样=${EstimateSampleSeconds}s | 温控=$(if ($ThermalMaxC -gt 0) { "阈值 $ThermalMaxC℃ / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃（$(if ($ThermalRequireSensor) { "无传感器即停" } else { "无传感器则仅告警" })）" } else { "关闭" }) | 编码中温控=$(if ($ThermalWatchdog) { "$ThermalWatchdogPollSeconds 秒采样 / 最长挂起 $ThermalWatchdogMaxPauseSeconds 秒" } else { "关闭" }) | 挂起看门狗=$(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" }) | 收益门槛=$(if ($MinGainPercent -gt 0) { "$MinGainPercent%" } else { "关闭" }) | 预估收益不足时跳过=$([bool]$SkipIfEstimatedGainBelowThreshold) | 解码验证超时=$(if ($VerifyTimeoutSeconds -eq -1) { "自动(按时长)" } elseif ($VerifyTimeoutSeconds -gt 0) { "$VerifyTimeoutSeconds 秒" } else { "关闭" }) | 探测超时=$(if ($ProbeTimeoutSeconds -gt 0) { "$ProbeTimeoutSeconds 秒" } else { "关闭" }) | $ffmpegVersion" "DEBUG" "batch-start-params" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; thermalWatchdog=[bool]$ThermalWatchdog; thermalWatchdogPollSeconds=$ThermalWatchdogPollSeconds; thermalWatchdogMaxPauseSeconds=$ThermalWatchdogMaxPauseSeconds; minGainPercent=$MinGainPercent; resumeFingerprint=$ResumeFingerprint; interlaceProbeSeconds=$InterlaceProbeSeconds; hardwareDecode=$HardwareDecode; hardwareScale=[bool]$HardwareScale }
 $scanTimer = [Diagnostics.Stopwatch]::StartNew()
 if ($script:ListMode) {
     $files = @($script:ListFiles | ForEach-Object { $_ })
@@ -4426,6 +4579,11 @@ try {
         thermalResumeC = $ThermalResumeC
         thermalPauseCount = $script:ThermalPauseCount
         thermalHalted = $script:ThermalHalted
+        thermalWatchdog = [bool]$ThermalWatchdog
+        thermalWatchdogPollSeconds = $ThermalWatchdogPollSeconds
+        thermalWatchdogMaxPauseSeconds = $ThermalWatchdogMaxPauseSeconds
+        thermalEncodePauseCount = $script:ThermalEncodePauseCount
+        thermalEncodeAbortCount = $script:ThermalEncodeAbortCount
         resumeFingerprint = $ResumeFingerprint
         stallTimeoutSeconds = $StallTimeoutSeconds
         verifyTimeoutSeconds = $VerifyTimeoutSeconds
@@ -4564,6 +4722,11 @@ return [pscustomobject]@{
     plan = [bool]$Plan
     thermalHalted = [bool]$script:ThermalHalted
     thermalPauseCount = [int]$script:ThermalPauseCount
+    thermalWatchdog = [bool]$ThermalWatchdog
+    thermalWatchdogPollSeconds = $ThermalWatchdogPollSeconds
+    thermalWatchdogMaxPauseSeconds = $ThermalWatchdogMaxPauseSeconds
+    thermalEncodePauseCount = [int]$script:ThermalEncodePauseCount
+    thermalEncodeAbortCount = [int]$script:ThermalEncodeAbortCount
     exitCode = $global:FFmpegBatchExitCode
     summaryFile = $script:SummaryFile
     report = $script:CsvFile
