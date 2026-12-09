@@ -1,6 +1,6 @@
 ﻿# fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.74（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.75（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 定下的 TUI 单类型批次口径（单类型锁、拖放只入队、不移动源文件）。
 
@@ -46,7 +46,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--mode` | 模式预设：`video` / `video-movie` / `video-anime` / `video-mmd` / `image` / `audio` / `mixed`，也认 `movie` / `电影` / `anime` / `动漫` / `mmd` / `photo` / `archive` / `mix` / `混合` 等短名 | 未设置（沿用字段默认） |
 | `--json` | 只对 `preflight` 生效：输出机读报告（计数、逐文件字段、警告、阻塞） | 关 |
 | `--out` / `--output` | 输出根目录（external：产物 = 输出根 + 源相对路径） | 空 |
-| `--here` / `--same-dir` | 输出方式改 `source`：**输出到源目录**——同目录、产物另起名 `<原名>.hevc.mp4`，源文件只读（这个参数不覆盖、也不替换源文件），不需要输出根 | external |
+| `--here` / `--same-dir` / `--source` | 输出方式改 `source`：**输出到源目录**——同目录、产物另起名 `<原名>.hevc.mp4`，源文件只读（这个参数不覆盖、也不替换源文件），不需要输出根 | external |
 | `--chunk-size` | 视频/音频一次派发最多合并 N 个文件（1~500） | 1（每文件一个进程） |
 | `--audio-fallback` | P-001：`off` / `reencode`，复制音频流不可解时是否重编码音频再发布（默认与以前一致） | `off` |
 | `--force-unstable` | 稳定判定没过（仍在写入）的文件也收进队列，记进 `UnstableAccepted` 并单独提示 | 关 |
@@ -61,6 +61,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--limit` | 只对 `history` 生效：最多返回多少条（新→旧），`0` = 不限 | 300 |
 | `--list` | 从文件读路径列表（V3.29.57）：UTF-8、每行一个路径、空行与 `#` 开头的行跳过；与位置参数等价，可和 `add` / 模式名 / `-y` / `--here` 混用 | 无 |
 | `--stdin` | 从标准输入读同样的列表（`dir /b *.mkv \| fbe-queue add --stdin --here`） | 关 |
+| `--yes` | 与 `-y` 同义：预检通过就直接开跑、不开 TUI（有阻断项仍然只弹卡，不绕过） | 关 |
+| `--help` / `-h` | 打印用法并退出（`fbe-queue help` 同义）。`selftest` 专用开关 `--keep` / `--work` 只在 `fbe-queue selftest` 的用法行里列出 | — |
 
 **第一个位置参数可以直接是模式名**：`fbe-queue movie D:\in --out D:\Encoded` 等价于
 `fbe-queue add D:\in --mode video-movie --output D:\Encoded`。判据是这个词不是已存在的文件/目录，

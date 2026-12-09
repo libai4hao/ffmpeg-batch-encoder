@@ -1,5 +1,13 @@
 # Changelog
 
+## V3.29.75 — 队列选项的第三向：解析器 ⊆ 用户文档（2026-12-10）
+
+- **缺的那一向最要命**：契约原来只查两头——`queue/README` 选项表里不许有解析器不认识的幽灵项、解析器每个长选项都要进 `fbe-queue help`。两头都过，用户仍然可能看不到某个选项：新的长选项在 help 里写了、在 README 和 QUICKSTART 里没写，只有翻源码或者试 `help` 才知道。补齐第三向：解析器认识的 33 个长选项，每个都要在 `queue/README.md` / `docs/CLI-AND-TUI-USAGE.md` / `docs/QUICKSTART.md` / `README.md` 任一出现（整词匹配，前后不许接 `[a-z-]`，防 `--out` 被 `--output` 蒙过）。
+- **实测缺口 5 个，逐个定性**：`--help`（`-h` 同义）、`--source`（等价 `--here` / `--same-dir`）、`--yes`（`-y` 同义）是用户真会用到的，补进 `queue/README.md` 选项表——`--source` 并进 `--here` 那行作别名，`--yes` 与 `--help` 各起一行；`--keep`、`--work` 只对 `fbe-queue selftest` 有意义（保留自检工作目录、指定自检工作目录），走白名单，并在断言上方注释里写明"加一条等于承认这个选项只对开发者有意义"。
+- **项数**：文档一致性 83 → 84 项。四处计数（README / QUICKSTART / CODE-MAP / ARCHITECTURE §6-D）同版同步。
+- **反向验证**：给解析器临时插一个 `case "--probe-undocumented":`，`每个选项都出现在 fbe-queue help` 与新增的"都在用户文档里出现过"同时报红（PASS 81 / FAIL 3），按原字节还原后 `git diff --quiet` 干净。
+- 只查"提没提"，不查写得对不对——语义仍靠 `docs/CLI-AND-TUI-USAGE.md` 与 `queue/README` 的正文；这条断言能挡住"新选项上线却对用户隐身"这一整类。
+
 ## V3.29.74 — 文档里的"文件:行号"引用进契约（2026-12-10）
 
 ARCHITECTURE 里有十几处 `Compress-Image.ps1:2167-2181` 这种定位。行号每改一次代码就会漂，而没人会为了一个行号回头改文档。最难看的一种失效不是"偏了几行"，是**引用越过文件末尾**——那指向的是空气，读者照它去翻只会以为文档是编的。

@@ -393,6 +393,23 @@ $helpMissing = @($parserOptions | Where-Object { $usageText -notmatch [regex]::E
 Assert-That ($usageText.Length -gt 500 -and $helpMissing.Count -eq 0) "队列 / 每个选项都出现在 fbe-queue help" (
     "help 缺：" + ($helpMissing -join ", "))
 
+# 8.1.4 反向：解析器认识的每个长选项都得在用户文档里出现过（V3.29.75）。
+# 原来只查两个方向——文档表里不许有幽灵选项、每个选项都要在 `fbe-queue help` 里。缺的这条最要命：
+# 新加一个选项、help 里写了、文档里没写，用户只能靠 help 或读源码才发现它。实测缺口有 5 个
+# （--help / --source / --yes / --keep / --work），前三个是用户真会用到的，已补进 queue/README 的选项表。
+$optionDocText = (@(@('queue\README.md', 'docs\CLI-AND-TUI-USAGE.md', 'docs\QUICKSTART.md', 'README.md') |
+        ForEach-Object { Join-Path $repo $_ } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        ForEach-Object { Get-Content -LiteralPath $_ -Raw }) -join "`n")
+# 白名单只留给 selftest 自己的开关：它们只对开发者有意义，用法在 `fbe-queue selftest` 那一行里。
+$optionDocWhitelist = @('--keep', '--work')
+$undocumentedOptions = @($parserOptions | Where-Object {
+        ($optionDocWhitelist -notcontains $_) -and
+        ($optionDocText -notmatch ('(?<![a-z-])' + [regex]::Escape($_) + '(?![a-z-])')) })
+Assert-That (($optionDocText.Length -gt 500) -and ($undocumentedOptions.Count -eq 0)) `
+    "队列 / 每个解析器选项都在用户文档里出现过" `
+    ("没写：" + ($undocumentedOptions -join "、"))
+
 # ----------------------------------------------
 # 9. 三入口快速使用（QUICKSTART）与发布流程：文档 ↔ SelfTest / README / Publish-Queue
 # ----------------------------------------------
