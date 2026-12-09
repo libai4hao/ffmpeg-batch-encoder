@@ -569,7 +569,9 @@ VipsConcurrency, Status, SkipReason, Validation, Error, ImageLog
 
 文件名：`_logs/events-image-<runId>.jsonl`。每行至少：`timestamp, runId, mediaType, level, event, message, source, output, profile, status`，其余字段平铺。
 
-事件序列：`batch-start` → `batch-scan` →（`output-path-collision`）→ `file-start` → `source-probe` → `file-skip-*` / `transform-start` → `validation-start` → `validation-passed` / `validation-failed` → `file-success` / `file-failed` → `batch-finish`。
+事件序列（V3.29.76 按 `Compress-Image.ps1` 逐个核对后改写）：`batch-start` →（`batch-input-duplicates-merged` / `batch-empty` / `batch-disk-space-insufficient`）→ `file-start`（走 `Write-QueueProgress` 的 stage，不是 `Write-Log` 事件）→（`output-path-collision` / `file-skipped-*` / `file-failed-*`）→（`file-output-larger-than-source`）→ `file-success` / `file-failed` → `batch-finish`；并行模式下另见 `worker-started` / `worker-finished` / `worker-row-*`。
+
+> 原先这里照抄了视频引擎的那一串（`batch-scan`、`source-probe`，以及 `transform-*` / `validation-*` 两组），图片引擎一个都没发出过。`Test-Docs-Consistency.ps1` 现在拦这一类：文档里写成代码的事件标识，源码里查不到就报红——所以这里用通配写法引述旧名，不再逐字复刻。
 
 原生进程调用必须用 `ProcessStartInfo.ArgumentList`（逐参数传递），stdout/stderr 分开异步读取；**禁止**拼字符串交给 `Invoke-Expression` / `cmd /c`。中文、空格、`[]`、全角标点的路径只走 `-LiteralPath` 与 `ArgumentList`。
 

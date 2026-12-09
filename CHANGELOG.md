@@ -1,5 +1,14 @@
 # Changelog
 
+## V3.29.76 — 文档里的事件标识必须在源码里存在（2026-12-10）
+
+- **原来的 §6 只查格式**：`Write-Log` 的事件标识是不是 kebab-case。格式对、名字假，一样过。图片方案文档里那条"事件序列"就是从视频侧整段照抄的——`transform-start`、`validation-start`、`validation-passed`、`validation-failed` 图片引擎从未发出过一个（`Compress-Image.ps1` 里 0 命中），`batch-scan`、`source-probe` 也只存在于视频引擎。
+- **新增一项（文档 → 代码）**：README、`queue/README.md`、`docs/*.md` 里凡是含"事件"字样的行，反引号包的整词 kebab 串都要在源码里作为字面量存在。代码侧取"字面量出现过"而不是按调用形态抓——发事件至少有四种写法（`Write-Log` 的第三/四位置参数、`Write-QueueProgress -Stage`、`AppendEvent("x")`、由变量传名），按形态抓必漏，漏了就是假红。
+- **反向（代码 → 文档）刻意不做**：三个引擎加队列共 150 多个事件标识，一大半是内部诊断（`worker-row-*`、`swallowed-exception`、`native-stdout-truncated`），逐个写进文档只会把文档变成日志字典。要挡的是"文档里讲的序列别是编的"。
+- **实测抓出 3 个幽灵**，已按 `Compress-Image.ps1` 的真实序列改写 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §8.3：`batch-start` →（重复合并 / 空批 / 磁盘不足）→ `file-start`（走 `Write-QueueProgress` 的 stage，不是 `Write-Log` 事件）→（冲突 / 跳过 / 失败类）→（输出比源大）→ `file-success` / `file-failed` → `batch-finish`，并行模式另有 `worker-started` / `worker-finished` / `worker-row-*`。旧名改用 `transform-*` / `validation-*` 通配引述，不再逐字复刻（否则新断言自己会红）。
+- **性能**：源码侧一次性抽成 `HashSet` 再比对；只读根与 `lib` 的 `.ps1`、`queue/src` 的 `.cs`、`.json`——整仓 `-Recurse` 会把 `queue/bin` 的构建产物和 `out-probe/` 的测试现场扫进来（1923 个文件、8 秒），限定源后 18 秒降到 4 秒。
+- 文档一致性 84 → 85 项，四处计数同步。反向验证：往 README 里塞一行"事件 `probe-ghost-event` 测试。"，报"幽灵：probe-ghost-event"，按原字节还原后全绿。
+
 ## V3.29.75 — 队列选项的第三向：解析器 ⊆ 用户文档（2026-12-10）
 
 - **缺的那一向最要命**：契约原来只查两头——`queue/README` 选项表里不许有解析器不认识的幽灵项、解析器每个长选项都要进 `fbe-queue help`。两头都过，用户仍然可能看不到某个选项：新的长选项在 help 里写了、在 README 和 QUICKSTART 里没写，只有翻源码或者试 `help` 才知道。补齐第三向：解析器认识的 33 个长选项，每个都要在 `queue/README.md` / `docs/CLI-AND-TUI-USAGE.md` / `docs/QUICKSTART.md` / `README.md` 任一出现（整词匹配，前后不许接 `[a-z-]`，防 `--out` 被 `--output` 蒙过）。

@@ -176,6 +176,47 @@ foreach ($m in [regex]::Matches($videoText, '"(?:INFO|WARN|ERROR|DEBUG)"\s+"([^"
 $badEvents = @($eventTokens | Where-Object { $_ -cnotmatch '^[a-z][a-z0-9-]*$' } | Sort-Object -Unique)
 Assert-That ($badEvents.Count -eq 0) "事件 / 事件标识为 kebab-case" ("不规范：" + ($badEvents -join ", "))
 
+# 6.1 文档里写的事件名必须在源码里存在（V3.29.76）。只查这一向：文档 → 代码。
+# 反向（代码 → 文档）刻意不做：三个引擎加队列共有 150 多个事件标识，其中一大半是内部诊断
+# （worker-row-* / swallowed-exception / native-stdout-truncated / keep-awake-on），逐个写进
+# 文档只会把文档变成日志字典。用户真正需要的是"文档里讲的序列别是编的"。
+# 代码侧取"字面量在 .ps1 / .cs / .json 里出现过"，而不是按某个调用形态抓：发事件至少有四种
+# 写法（Write-Log 的第三/四位置参数、Write-QueueProgress -Stage、AppendEvent("x")、由变量
+# 传名），按形态抓必漏，漏了就是假红——假红比不查更坏。
+# 文档侧只认反引号里整词的 kebab 串：`queue-events.jsonl` 这种带点的整串取不进来，
+# 不会把文件名误当事件名。实测抓出 3 个幽灵（图片方案文档把视频的事件序列照抄过去）。
+$eventDocFiles = @('README.md', 'queue\README.md') +
+    @(Get-ChildItem -LiteralPath (Join-Path $repo 'docs') -Filter *.md -File | ForEach-Object { 'docs\' + $_.Name })
+$eventDocTokens = @()
+foreach ($eventDocFile in $eventDocFiles) {
+    $eventDocPath = Join-Path $repo $eventDocFile
+    if (-not (Test-Path -LiteralPath $eventDocPath -PathType Leaf)) { continue }
+    foreach ($eventDocLine in Get-Content -LiteralPath $eventDocPath) {
+        if ($eventDocLine -notmatch '事件|event') { continue }
+        foreach ($eventTokenMatch in [regex]::Matches($eventDocLine, '`([a-z0-9]+(?:-[a-z0-9]+)+)`')) {
+            $eventDocTokens += $eventTokenMatch.Groups[1].Value
+        }
+    }
+}
+$eventDocTokens = @($eventDocTokens | Sort-Object -Unique)
+# 源码侧也一次性抽成集合（8 MB 文本上逐个 token 正则扫一遍要十几秒，抽成集合后只扫一次）。
+# 只读真正的源：根目录与 lib 下的 .ps1、queue/src 下的 .cs、根与 queue 的 .json。
+# 整仓 -Recurse 会把 queue/bin 的构建产物和测试现场（out-probe/）一起扫进来——既慢又脏。
+$eventSourceFiles = @(@(Get-ChildItem -LiteralPath $repo -Filter *.ps1 -File) +
+    @(Get-ChildItem -LiteralPath (Join-Path $repo 'lib') -Filter *.ps1 -File) +
+    @(Get-ChildItem -LiteralPath (Join-Path $repo 'queue\src') -Recurse -Filter *.cs -File) +
+    @(Get-ChildItem -LiteralPath $repo -Filter *.json -File) +
+    @(Get-ChildItem -LiteralPath (Join-Path $repo 'queue') -Filter *.json -File))
+$eventSourceText = (@($eventSourceFiles | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n")
+$eventSourceTokens = [System.Collections.Generic.HashSet[string]]::new()
+foreach ($sourceTokenMatch in [regex]::Matches($eventSourceText, '[a-z0-9]+(?:-[a-z0-9]+)+')) {
+    [void]$eventSourceTokens.Add($sourceTokenMatch.Value)
+}
+$eventGhosts = @($eventDocTokens | Where-Object { -not $eventSourceTokens.Contains($_) })
+Assert-That (($eventDocTokens.Count -gt 40) -and ($eventGhosts.Count -eq 0)) `
+    "事件 / 文档里写的事件名在源码里都存在" `
+    ("幽灵：" + ($eventGhosts -join "、") + "（文档侧 " + $eventDocTokens.Count + " 个）")
+
 # ----------------------------------------------
 # 7. 测试计数：脚本里的 TEST-COUNT ↔ README / CODE-MAP 的"N 项"
 # ----------------------------------------------

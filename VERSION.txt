@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.75
+Package version: 3.29.76
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.75): 队列选项的第三向——解析器认识的每个长选项都得在用户文档里出现过。原来只查两向：选项表里不许有幽灵项、每个选项要进 `fbe-queue help`；缺的这向最要命（新选项 help 里写了、文档没写，用户只能读源码）。实测 5 个缺口：`--help`、`--source`、`--yes` 是用户真会用的，已补进 queue/README 选项表（`--source` 并入 `--here` 行作别名）；`--keep`、`--work` 只对 `fbe-queue selftest` 有意义，走白名单并在注释里写明理由。反向验证：给解析器加 `case "--probe-undocumented":`，两项同时报红，按原字节还原后 `git diff --quiet` 干净。文档一致性 83 → 84 项。
+Consistency (V3.29.76): 文档里写成代码的事件标识必须真在源码里出现过。原来 §6 只查 `Write-Log` 的事件标识是不是 kebab-case（格式），不查它存不存在；图片方案文档因此把视频的事件序列整段照抄了下来，一直没人核对，`transform-start` / `validation-*` 那几个名字图片引擎一个都没发出过。新增一项：文档（README、queue/README、docs/*.md）里含"事件"字样的行中，反引号包的整词 kebab 串都在源码（根与 lib 的 .ps1、queue/src 的 .cs、.json）里作为字面量存在。反向（代码 → 文档）刻意不做：150+ 个事件名里一半是内部诊断，逐个写进文档只会变成日志字典。实测抓出 3 个幽灵，已按 `Compress-Image.ps1` 的真实序列改写该段。文档一致性 84 → 85 项。
