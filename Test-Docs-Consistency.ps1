@@ -767,6 +767,26 @@ Assert-That ($undocVideo.Count -eq 0) "引擎参数 / 视频参数都在现行�
 Assert-That ($undocImage.Count -eq 0) "引擎参数 / 图片参数都在现行文档里出现过" ("没写：" + ($undocImage -join "、"))
 Assert-That ($undocAudio.Count -eq 0) "引擎参数 / 音频参数都在现行文档里出现过" ("没写：" + ($undocAudio -join "、"))
 
+# 9.12.1 图片参数落点表双向（V3.29.81）。9.12 只保证"参数名在文档里出现过"，图片侧没有像 §6 那样
+# 的逐参数落点表——加个参数在随便哪句话里提一嘴就能过。§10.8 按 §6 的口径立起表之后补两条：
+# 表里每行都得是脚本真认识的参数（防幽灵），脚本每个参数都得在表里有一行（防漏写）。
+$imageTableText = ''
+$imageTableStart = $map.IndexOf('### 10.8 参数落点')
+if ($imageTableStart -ge 0) {
+    $imageTableEnd = $map.IndexOf("`n## 11.", $imageTableStart)
+    $imageTableText = if ($imageTableEnd -gt $imageTableStart) { $map.Substring($imageTableStart, $imageTableEnd - $imageTableStart) } else { '' }
+}
+$imageTableRows = @([regex]::Matches($imageTableText, '(?m)^\|\s*`-([A-Za-z][A-Za-z0-9]*)`\s*\|') |
+        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+$imageTableGhosts = @($imageTableRows | Where-Object { $imageParams -notcontains $_ })
+$imageTableMissing = @($imageParams | Where-Object { $imageTableRows -notcontains $_ })
+Assert-That (($imageTableRows.Count -gt 30) -and ($imageTableGhosts.Count -eq 0)) `
+    "引擎参数 / 图片落点表没有脚本不认识的参数" `
+    ("幽灵：" + ($imageTableGhosts -join "、") + "（表里 " + $imageTableRows.Count + " 行）")
+Assert-That ($imageTableMissing.Count -eq 0) `
+    "引擎参数 / 图片每个参数都在落点表里有一行" `
+    ("漏写：" + ($imageTableMissing -join "、"))
+
 # 9.13 模式表：queue/modes.json ↔ QUICKSTART 模式对照 ↔ queue/README 的 --mode 行（V3.29.68）。
 # 模式是"数据"不是代码：改 modes.json 就换了 profile / 收益门槛 / AMF QP，而用户是照 QUICKSTART
 # 那张表敲的。以前只有电影 QP 一条被咬住（9.5），模式本身增删、短名改动全靠人盯。

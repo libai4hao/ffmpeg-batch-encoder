@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.80
+Package version: 3.29.81
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.80): 解压即用补上"真编码"这一条。原来 R4 的回归只到 `selftest --engines`——它证明引擎文件在、参数解析得动，不证明真能编。现在 `Test-Publish-Bundle.ps1` 解压后会拿解压出来的 exe 无人值守跑一个 1 秒 320x240 样片（`video <目录> -y --here --state-dir <临时>`，ffmpeg 现造源），断言产物落盘、队列事件流里有 `segment-finish` 与 `completed`；本机没有 ffmpeg 时明确打 `[SKIP]` 不计入 PASS/FAIL。2026-12-10 在笔记本（Windows 11 + .NET 10）实测 20 项全绿、约 6 分钟（含两轮 dotnet 发布）。异地另一台 Windows 仍未验证。
+Consistency (V3.29.81): 图片侧有了与视频同口径的参数落点表。`CODE-MAP` §6 一直只有视频的逐参数落点（校验 / 生效点 / 进清单 / 进 CSV），图片 37 个参数只被 9.12 保到"名字在某句话里出现过"。新增 §10.8：37 行逐参数写清默认值、生效函数（AST 归因得出，不是猜）、进不进清单、进不进 CSV；两条断言钉住双向（表里无幽灵、脚本每个参数都有一行）。核对时确认的事实：CSV 是 `New-Row` 一张表定义的 24 列；清单键以 `outputMode` / `fingerprintMode` / `policySignature` / `source.sha256` / `verification` 为主干；`policySignature` 只覆盖会改变产物字节的五个参数。音频 21 个参数下一版做。文档一致性 98 → 100 项。

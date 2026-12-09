@@ -1,5 +1,13 @@
 # Changelog
 
+## V3.29.81 — 图片侧参数落点表：37 个参数逐个写清落点（2026-12-10）
+
+- **补的是同一类缺口**：`CODE-MAP` §6 的逐参数落点只有视频侧；图片 37 个参数只被 9.12 保到"名字在某句话里出现过"——加个参数在任意一句里提一嘴就能过，落点（改什么行为、进不进清单、进不进 CSV）没人管。
+- **§10.8 按 §6 的口径立表**：37 行，每行写 `校验/默认 → 生效点 → 进清单 → 进 CSV`。默认值与 `ValidateSet`/`ValidateRange` 用 AST 取，生效点用"每个参数的使用行落在哪个 function 范围里"归因得出，不是凭印象写；CSV 列来自 `New-Row` 那张 24 列定义，清单键来自 `$manifestRecord`（`outputMode` / `fingerprintMode` / `policySignature` / `source.*` / `output.*` / `verification.*` / `tool.*` / `runId`）。
+- **核对中确认的三个事实**：① `policySignature` 只覆盖"会改变产物字节"的五个参数（`-Profile`、`-Quality`、`-MaxLongEdge`、`-TargetFormat`、`-AlphaBackground`），改发布策略不触发重判；② 六个 `-Worker*` / `-RunIdOverride` 是父进程专用内部参数，不进 CSV 只影响合并顺序与 RunId 归属；③ `-MinGainPercent` 图片默认 3、视频默认 5，同一名字两套默认值，表里明确标出。
+- **两条断言钉双向**：表里每行都得是脚本真认识的参数（防幽灵）、脚本每个参数都得在表里有一行（防漏写）。反向验证：把 `-Quality` 行改成 `-QualityX`，两条同时报红（幽灵 `QualityX` / 漏写 `Quality`），按原字节还原后全绿。
+- 文档一致性 98 → 100 项。音频 21 个参数留到下一版（同表结构，`CODE-MAP` 再加 §12 一节）。
+
 ## V3.29.80 — 解压即用补上「真编码」：解压出来的 exe 真跑一个文件（2026-12-10）
 
 - **原来的 R4 回归只到 `selftest --engines`**：它证明 `engine\` 七个文件齐、参数解析得动，不证明"解压到别处能真的编码"。这一段差距正是"解压即用"最要紧的部分。

@@ -1,6 +1,6 @@
 ﻿# 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.29.80（2026-12-10）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
+行号基准：**V3.29.81（2026-12-10）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
@@ -266,7 +266,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `Test-Encoder-Fallback.ps1`（V3.17.1） | `Get-EncoderFallbackVerdict` 七类 stderr 的 Allowed/Class、IO 与 amf 特征同时出现时以 IO 为准、22 项断言、不调 FFmpeg | 改 AMF 回退条件 |
 | `Test-Estimate-Sampling.ps1`（V3.18.0 / V3.20.0） | `Get-MedianValue`（奇数/偶数/空/含 0 与负数/单点异常）、`Get-EstimateSampleOffsets`（1/2/3/4/5 点的百分比与偏移、窗口不越界、15% 媒体预算与可调收紧、退化输入）与 `Test-EstimateSampleCostBudget`（快编码器短片收手、长片继续、慢编码器采满、速度未知不阻塞）、42 项断言、不调 FFmpeg | 改采样点位置、媒体预算、启动开销校正或成本闸门 |
 | `Test-Engine-PathLogic.ps1`（V3.27.0） | 公共路径逻辑与装载契约：逐引擎用 AST 验"顶层把 `lib\Fbe.Common.ps1` 赋给变量并点源、且早于任何顶层公共函数调用"（解析赋值与点源语句本身，不靠文本匹配），再验三个引擎解析到同一份实现，最后对该实现跑 8 个用例（同目录/兄弟/卷根/跨卷/同与不同 UNC/单文件/大小写），不执行引擎主体，共 12 项（3+1+8） | 改公共祖先、UNC 归一、点源接入或新增引擎时 |
-| `Test-Docs-Consistency.ps1`（V3.18.2） | 文档与代码一致性契约：BOM 覆盖、§6 参数表双向、§5 状态表双向、测试清单三处对齐、版本号三处一致、事件名 kebab-case、文档里写成代码的事件标识是否在源码里存在（V3.29.76 起）、文档点名的 PowerShell 函数是否都真有 `function` 定义、C# 侧「类型.成员」引用的类型与成员是否都在 `queue/src`（V3.29.77 / 78 起）、测试脚本 `# TEST-COUNT` 与 README/CODE-MAP 的"N 项"一致（Test-Media-Contract 因断言在分支/循环里，只比文档与标记、不比静态行数），校验 queue/ 的自检项数标记、源码清单与适用基线，并把 QUICKSTART 的计数、Publish-Queue 的自检项数来源（必须读 `SelfTest.CoreCheckCount`，不许写死）、CODE-MAP 自身的项数都钉在单一事实源上，以及（V3.29.19 起）任何 `.md` 的"适用版本 / 适用基线 / 行号基准"声明、关键文档里"选项说明被误粘进正文"的缩进行与未闭合围栏、`queue/README` 选项表的幽灵选项、解析器选项是否都进了 `fbe-queue help` 且都在用户文档里出现过（V3.29.75 起）、`PROJECT-PLAN` 的"当前代码版本"是否等于 VERSION、正文《…》点名的文档是否都在 `docs/` 下、`docs/CLI-AND-TUI-USAGE.md` 脚本参数表的每个参数是否真能传（V3.29.64 起）、`ARCHITECTURE` §6-D 的测试脚本总数是否等于磁盘实数（V3.29.65 起）、三个引擎的每个参数是否都在现行文档里出现过（V3.29.66 起，只查"提没提"，落点语义仍靠 §6）、测试脚本的 `# TEST-COUNT` 与文档"N 项"对账（V3.29.67 起扩充覆盖面；具体名单在脚本的 `$countedTests` 里，不在这里写数字免得又漂）、`queue/modes.json` 的模式与短名是否等于 QUICKSTART 模式对照与 queue/README 的 --mode 行（V3.29.68 起）；队列进度 stage 是否两头对得上（引擎写 / 队列认，V3.29.69 起）、CHANGELOG 段落是否递减连号且都有正文（V3.29.71 起）、文档承诺过的默认值是否还与 param 块一致（V3.29.72 起）、方案文档的核对基线是不是真发布过的版本（V3.29.73 起）、文档里的「文件:行号」引用是否越界（V3.29.74 起），98 项断言、不调 FFmpeg/libvips | 加参数、加状态、加测试、改版本号、改 Write-Log 事件名或改断言行数之后 |
+| `Test-Docs-Consistency.ps1`（V3.18.2） | 文档与代码一致性契约：BOM 覆盖、§6 参数表双向、§5 状态表双向、测试清单三处对齐、版本号三处一致、事件名 kebab-case、文档里写成代码的事件标识是否在源码里存在（V3.29.76 起）、文档点名的 PowerShell 函数是否都真有 `function` 定义、C# 侧「类型.成员」引用的类型与成员是否都在 `queue/src`（V3.29.77 / 78 起）、测试脚本 `# TEST-COUNT` 与 README/CODE-MAP 的"N 项"一致（Test-Media-Contract 因断言在分支/循环里，只比文档与标记、不比静态行数），校验 queue/ 的自检项数标记、源码清单与适用基线，并把 QUICKSTART 的计数、Publish-Queue 的自检项数来源（必须读 `SelfTest.CoreCheckCount`，不许写死）、CODE-MAP 自身的项数都钉在单一事实源上，以及（V3.29.19 起）任何 `.md` 的"适用版本 / 适用基线 / 行号基准"声明、关键文档里"选项说明被误粘进正文"的缩进行与未闭合围栏、`queue/README` 选项表的幽灵选项、解析器选项是否都进了 `fbe-queue help` 且都在用户文档里出现过（V3.29.75 起）、`PROJECT-PLAN` 的"当前代码版本"是否等于 VERSION、正文《…》点名的文档是否都在 `docs/` 下、`docs/CLI-AND-TUI-USAGE.md` 脚本参数表的每个参数是否真能传（V3.29.64 起）、`ARCHITECTURE` §6-D 的测试脚本总数是否等于磁盘实数（V3.29.65 起）、三个引擎的每个参数是否都在现行文档里出现过（V3.29.66 起，只查"提没提"，落点语义仍靠 §6）、测试脚本的 `# TEST-COUNT` 与文档"N 项"对账（V3.29.67 起扩充覆盖面；具体名单在脚本的 `$countedTests` 里，不在这里写数字免得又漂）、`queue/modes.json` 的模式与短名是否等于 QUICKSTART 模式对照与 queue/README 的 --mode 行（V3.29.68 起）；队列进度 stage 是否两头对得上（引擎写 / 队列认，V3.29.69 起）、CHANGELOG 段落是否递减连号且都有正文（V3.29.71 起）、文档承诺过的默认值是否还与 param 块一致（V3.29.72 起）、方案文档的核对基线是不是真发布过的版本（V3.29.73 起）、文档里的「文件:行号」引用是否越界（V3.29.74 起），100 项断言、不调 FFmpeg/libvips | 加参数、加状态、加测试、改版本号、改 Write-Log 事件名或改断言行数之后 |
 | `Test-Video-MinGain.ps1`（V3.16.1，V3.29.11 加低收益重试，V3.29.12 加续跑断言） | 视频侧收益门槛：关闭时变大仍发布并写 `output-larger-than-source`；门槛 3 时 `SKIPPED_NOT_SMALLER`、0 产物、0 清单、临时文件已清、`file-skipped-low-gain` 带 `gainPercent`/`minGainPercent`、summary `lowGainSkipCount=1`、退出码 0（该用例显式 `-LowGainRetries 0` 保住旧口径）；真省 82% 的源照常发布；门槛关闭（`-MinGainPercent 0`）时预检不越权——只发 `preflight-larger-output-estimate`，不发 `preflight-low-gain-risk`、不因 `-SkipIfEstimatedGainBelowThreshold` 跳过；低收益重试链路：`low-gain-retry` 事件 ≥1、无 `low-gain-retry-exhausted`、非 `_logs` 目录无 `*.retry*` 残留、成功与仍跳过两条分支自洽；重试被采用的产物清单 `crf` 是请求值、`effectiveCrf`/`lowGainRetriesAdopted` 记实际值，同参数续跑判 `SKIPPED_EXISTS`；重试途中取消：`queue-cancelled` 带 `phase=post-retry`、退出码 90、`result.json=cancelled`、无 `low-gain-retry-failed`/`file-skipped-low-gain`、零残留零发布。47 项断言，用真 FFmpeg，不建桩 | 改门槛判定、发布顺序或重试策略 |
 | `Test-Video-Qp-Grace.ps1`（V3.28.0） | QP 迁移宽限：旧默认 24/26 的产物在 `-Profile movie -AmfQpI 22 -AmfQpP 24` 下复用（`SKIPPED_EXISTS`、mtime 不变、`existing-qp-migration-grace` 恰好 1 条）；改成 30/32 仍 `SKIPPED_STALE_EXISTING` + `SOURCE_OR_ENCODING_SETTINGS_CHANGED`；auto 回退 x265 时自报 SKIP（QP 不进 x265 指纹）；V3.29.32 追加：AMF 产物在 `-Preset slow -CRF 32` 下仍 `SKIPPED_EXISTS`、mtime 不变、`existing-amf-knob-reuse` 恰好 1 条（续跑按清单里的 `actualEncoder` 决定比哪些键）；V3.29.44 追加产物级比对：同源 QP 40/42 重压后体积 < 22/24 产物的 75%（门槛留余量，实测 20%），钉住"参数真进码流" | 改 `Test-ExistingOutput` 的参数指纹/宽限判定/比较键 |
 | `Test-Thermal-Guard.ps1`（V3.16.2） | 取值规则单测（AST 抽取 `Get-HottestTemperatureField`：两路取最热、只点名一路、字符串数字、缺字段、读 0、空列表）＋真实批次端到端（探针先 95 ℃ 后 45 ℃ → `thermal-pause`/`thermal-resume`、两文件完成、退出码 0；探针不可读 + `-ThermalRequireSensor` → 停机、零行、退出码 1）。17 项断言 | 改 `Get-ThermalReading` / `Wait-ThermalHeadroom` |
@@ -482,6 +482,52 @@ Phase 2 追加的续跑与记账项：
 | worker 被强杀 | 运行中 `Stop-Process` 杀掉一个 worker | 该片 4 行按 `FAILED` 记账（原因指向 `worker-image-*-w<i>.console.log`）、其余 4 行 SUCCESS、exit=1 |
 | 父进程被强杀 | 运行中杀掉父 pwsh | 6 s 后无残留 worker（子进程每文件前查父 PID，消失即 `exit 1`） |
 | 并发期间第二实例 | 第一批并发运行中，对同一输出根再起一批 | 第二批整批 `SKIPPED_LOCKED`、exit=0（父进程持锁，worker 不参与抢锁） |
+
+### 10.8 参数落点（图片侧，V3.29.81 逐参数核对）
+
+与 §6 的视频侧同口径：每个参数写清「校验/默认 → 生效点 → 进不进清单 → 进不进 CSV」。图片侧的清单是 `<产物>.ffmpeg-batch.json`（`Write-ImageManifest`），CSV 列由 `New-Row` 一张表定义（`Source`…`CompletedAt` 共 24 列）。
+
+| 参数 | 校验 / 默认 | 生效点 | 进清单 | 进 CSV |
+|---|---|---|---|---|
+| `-InputPath` | `string[]`，默认空；与 `-InputListPath` 二选一，都给或都不给启动即抛错 | 顶层输入规格段：单文件 / 扫目录（`-Recursive` 决定深度）→ `$script:InputSpecs`；`Assert-NoOutputCollision` 做输出碰撞预检 | 否 | `Source`、`RelativePath` |
+| `-InputListPath` | `string`，默认空；UTF-8 一行一个路径，空行与 `#` 跳过，条目去重 | 顶层列表装载段（在输入规格装配之前）：不扫目录，整批共用一个镜像根，`Label` 留空 | 否 | `Source`、`RelativePath` |
+| `-MirrorRoot` | `string`，默认空；只在 `-InputListPath` 下有效，必须是绝对路径且是每条目的父目录或更上层 | 顶层镜像根解析 → `Get-ImageOutputTarget`：决定产物相对路径，队列分块派发靠它保证布局稳定 | 否 | `Dest` |
+| `-OutputPath` | `string`，默认空（`OutputMode=external` 时的输出根） | 顶层输出目标 → `Get-ImageOutputTarget`；`Assert-NoOutputCollision` 预检 | 否 | `Dest` |
+| `-OutputMode` | `ValidateSet`：`external`（默认）/ `source`；`source` 下不允许同时给 `-OutputPath` | 顶层输出目标 → `Get-ImageOutputTarget`；`Invoke-OneImage` 与 `Invoke-ImageWorkerBatch` 各自处理发布落点；清单 `outputMode` | 是（`outputMode`） | `Dest` |
+| `-Profile` | `ValidateSet`：`photo`（默认）/ `graphics` | 顶层 profile 表 → `Get-SaveArguments`（Q/effort/lossless/exact）与 `Get-PolicyDescriptor`；子进程按 `-Profile` 透传 | 是（`profile`） | `Profile` |
+| `-TargetFormat` | `ValidateSet`：`Source`（默认）/ `JPEG` / `PNG` / `WebP` | `Get-ImageTargetFormat` 先定有效格式 → `Get-PolicyDescriptor` / `Get-PolicySignature`（会改变产物字节的决策）→ `Get-SaveArguments` | 是（`output.format`、`policySignature`） | `TargetFormat` |
+| `-Quality` | `ValidateRange(0,100)`，默认 `0` = 用 profile 值 | `Get-SaveArguments`（Q 与 compression/effort 的组合）＋ `Get-PolicyDescriptor` | 是（经 `policySignature`） | 否 |
+| `-MaxLongEdge` | `ValidateRange(0,10000)`，默认 `0` = 不缩 | `Invoke-OneImage` 的缩放决策（只缩不放，长边为准）＋ `Get-PolicyDescriptor` | 是（经 `policySignature`） | `OutputWidth`、`OutputHeight`（实际值） |
+| `-MinGainPercent` | `ValidateRange(0,100)`，默认 `3`（**与视频侧默认 5 不同**）；显式 `0` 关闭 | `Invoke-OneImage`：发布前按真实体积判收益，不达标落 `SKIPPED_NOT_SMALLER` 且不发布临时产物 | 否 | `Status`、`Reason`、`ReductionPercent` |
+| `-AlphaBackground` | `string`，默认空（如 `#FFFFFF`）；目标不支持 alpha 又读到透明区时必填 | `Invoke-OneImage` 合成底色（不给就按策略拒绝，fail-closed）＋ `Get-PolicyDescriptor` | 是（经 `policySignature`） | `HasAlpha`（源侧实况） |
+| `-InputName` | `string[]`，默认空；给了就必须与 `-InputPath` 数量一致（数量不等启动即抛错） | 顶层输入规格段：逐条覆盖 `Label`（CSV 的显示名来源） | 否 | `RelativePath`（间接） |
+| `-Recursive` | switch | 顶层扫目录的深度开关（`InputListPath` 模式下无效） | 否 | 否 |
+| `-Overwrite` | switch；只覆盖"本工具自己做出来的产物" | `Invoke-OneImage` 的既有产物判定与发布段（`Get-ResumeDecision` 的上游） | 否 | `Status`（`SKIPPED_EXISTS` 与否） |
+| `-ReplaceUntracked` | switch；源目录输出下才有效（`-OutputMode source`） | `Invoke-OneImage` 发布段：替换"没有本工具清单的同名产物"（临时文件 + 原子替换，失败回滚） | 否 | `Status` |
+| `-KeepFailedTemp` | switch | `Invoke-OneImage` 失败清理段：保留临时产物便于排查（默认清理） | 否 | 否 |
+| `-WhatIf` | switch | 顶层：只打印决策、不写产物；`Assert-NoOutputCollision` 仍照跑 | 否 | 否 |
+| `-NoDecodeVerify` | switch | `Invoke-OneImage`：跳过全解码校验，清单只记结构校验 | 是（`verification.decodeVerifySkipped`） | `ValidationLevel` |
+| `-VerifyExistingDecode` | switch | `Invoke-OneImage`：对既有产物也做一次全解码校验 | 是（`verification.fullDecodeVerified`） | `ValidationLevel` |
+| `-RequireCompleteFile` | switch | 顶层稳定判定：源还在被写入就不收（不指定时按窗口等） | 否 | `Status`（`SKIPPED_*`） |
+| `-ResumeFingerprint` | `ValidateSet`：`hash`（默认）/ `metadata` | `Get-ResumeDecision` 的源指纹口径（`hash` 比 `source.sha256`，`metadata` 退回大小+mtime）；`New-Row` 记进行 | 是（`fingerprintMode`） | `FingerprintMode`、`SourceSha256` |
+| `-MaxWorkers` | `ValidateRange(1,16)`，默认 `1`（串行） | 顶层 → `Get-EffectiveWorkerCount`（三层限流：CPU/内存/上限）→ `Invoke-ImageWorkerBatch` 起 N 个子进程 | 否 | 否（`workers-*` 事件记削减原因） |
+| `-VipsPath` | `string`，默认空（按 `VIPS_HOME` 与 PATH 查） | `Resolve-VipsTools`：定位 `vips.exe` 与版本；子进程按 `-VipsPath` 透传 | 是（`tool.vipsPath`、`tool.vipsVersion`） | 否 |
+| `-FileTimeoutSeconds` | `ValidateRange(1,1800)`，默认 `600` | `Invoke-OneImage`：每次 `vips` 调用与全解码校验的单文件超时（超时判 `FAILED` 并落 `file-exception`） | 否 | `Status`、`Reason` |
+| `-ExitWithCode` | switch | 顶层末尾：按汇总结果 `exit`（默认只写 `$global:` 退出码） | 否 | 否 |
+| `-QueueJobId` | `string`，默认空；非空才激活下面三个队列参数 | `Write-QueueProgress` / `Write-QueueResult` / 取消检查点；队列靠它把进度与队列侧 jobId 对上 | 否 | 否 |
+| `-QueueProgressPath` | `string`，默认空 | `Write-QueueProgress`：progress JSONL 追加写（`probe`/`encode`/`verify`/`publish`/`completed`/`cancelled`，percent 单调不减） | 否 | 否 |
+| `-QueueResultPath` | `string`，默认空 | `Write-QueueResult`：结束时原子写一次 result JSON（`files[]` 与 CSV 同源） | 否 | 否（result JSON 里的 `files[]`） |
+| `-CancelFilePath` | `string`，默认空 | 顶层取消检查点：文件出现即在下一个检查点以 `90` 退出，已发布产物保留 | 否 | `Status`（`Cancelled`） |
+| `-WorkerJobsFile` | `string`，默认空；**内部参数**，只由父进程传给 `-File` 子进程 | `Invoke-ImageWorkerBatch`：父进程写作业清单，子进程据此取自己的那一片 | 否 | 否 |
+| `-WorkerIndex` | `ValidateRange(0,63)`，默认 `-1`；内部参数 | `Invoke-ImageWorkerBatch`：当前子进程的序号（决定合并顺序） | 否 | 否 |
+| `-WorkerCount` | `ValidateRange(0,64)`，默认 `0`；内部参数 | `Invoke-ImageWorkerBatch`：并发总数，用于进度百分比与合并校验 | 否 | 否 |
+| `-WorkerResultFile` | `string`，默认空；内部参数 | `Invoke-ImageWorkerBatch`：子进程写回自己那几行，父进程按原顺序合并，缺行补 `FAILED` | 否 | 否 |
+| `-RunIdOverride` | `string`，默认空；内部参数 | 顶层 RunId 装配：子进程沿用父进程的 RunId，保证日志/清单同一批 | 是（`runId`） | 否 |
+| `-WorkerParentPid` | `ValidateRange(0,2147483647)`，默认 `0`；内部参数 | `Invoke-ImageWorkerBatch`：子进程 watchdog 盯父进程，父进程没了就收尾退出（`worker-parent-gone`） | 否 | 否 |
+| `-LogDirectory` | `string`，默认空（`%LOCALAPPDATA%\FFmpegBatchEncoder\logs\image\<runId>`；队列传 `<队列日志根>\jobs\<jobId>`） | 顶层日志目录解析（`batch-*.log`、`events-*.jsonl`、`report-*.csv`、`summary-*.json` 全落这里；建不出来降级 `%TEMP%` 并写 `log-dir-fallback`） | 否 | 否 |
+| `-ManifestDirectory` | `string`，默认空（V3.29.14 起） | 空 = 清单写 `<产物>.ffmpeg-batch.json`；给定时集中到该目录、文件名带产物路径哈希；读、写、产物排除扫描走同一落点（`Get-ManifestPath`） | 是（清单文件本身的位置） | `Manifest` |
+
+图片侧的 `policySignature` 覆盖"会改变产物字节"的决策：`Profile`、`Quality`、`MaxLongEdge`、`TargetFormat`、`AlphaBackground`（见 `Get-PolicyDescriptor`）。改这些值会让既有清单失配、下次按新策略重判；改发布策略（`-Overwrite` / `-ReplaceUntracked`）不影响签名。
 
 ## 11. 队列前端（`queue/`，C#，V3.25.0 起）
 
