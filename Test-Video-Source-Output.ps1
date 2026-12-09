@@ -131,8 +131,49 @@ try {
     if ([int]$central3.exitCode -ne 1) { throw "无清单的既有产物应计入需处理（exitCode=1），实际 $($central3.exitCode)" }
     if ((Get-FileHash -LiteralPath $centralProduct -Algorithm SHA256).Hash -ne $centralHash) { throw "换了清单目录后产物被重写" }
 
+    # V3.29.51: 升级场景。V3.29.13 及更早把 sidecar 写在产物旁，队列升级后一律带 -ManifestDirectory。
+    # 集中目录里没有这份清单时必须回退认产物旁的旧 sidecar，而不是把已有产物判成"无主"
+    # （音频侧有 Run M 盯着，视频侧一直没有用例）。
+    $legacyDir = Join-Path $WorkDirectory "manifest-legacy"
+    New-Item -ItemType Directory -Force -Path $legacyDir | Out-Null
+    Copy-Item -LiteralPath $source -Destination (Join-Path $legacyDir "旧片.mp4")
+    $legacyProduct = Join-Path $legacyDir "旧片.hevc.mp4"
+    $legacyCommon = @{
+        InputPath = $legacyDir; OutputMode = "source"; Encoder = "x265"; CRF = 34; Preset = "ultrafast"
+        MinGainPercent = 0; EstimateSampleSeconds = 0; NoProgress = $true; LogDirectory = (Join-Path $legacyDir '_logs')
+    }
+    $legacy1 = Get-BatchSummary (& $compress @legacyCommon)
+    if ($null -eq $legacy1 -or -not (Test-Path -LiteralPath ($legacyProduct + ".ffmpeg-batch.json") -PathType Leaf)) {
+        throw "旧写法没有在产物旁写 sidecar，升级场景无从复现"
+    }
+    $legacyHash = (Get-FileHash -LiteralPath $legacyProduct -Algorithm SHA256).Hash
+    $legacyCentral = Join-Path $WorkDirectory "manifests-legacy"
+    $legacy2 = Get-BatchSummary (& $compress @legacyCommon -ManifestDirectory $legacyCentral)
+    $legacyRow = @(Import-Csv -LiteralPath $legacy2.report)[0]
+    if ($legacyRow.Status -ne "SKIPPED_EXISTS") { throw "旧 sidecar + -ManifestDirectory 没被认成本工具产物：$($legacyRow.Status)" }
+    if ((Get-FileHash -LiteralPath $legacyProduct -Algorithm SHA256).Hash -ne $legacyHash) { throw "识别旧 sidecar 时重写了产物" }
+    $legacyCentralFiles = @(Get-ChildItem -LiteralPath $legacyCentral -File -ErrorAction SilentlyContinue)
+    if ($legacyCentralFiles.Count -ne 0) { throw "续跑判定不该往集中目录补写清单，实际 $($legacyCentralFiles.Count) 份" }
+
+    # V3.29.51: 清单名的头尾截断（产物名超过 150 个 UTF-16 单元时）不能切在代理对中间：
+    # 半个代理对写进文件名，之后按产物路径拼回来就是另一个串，续跑认不出自己的产物。
+    . (Join-Path $PSScriptRoot 'lib\Fbe.Common.ps1')
+    $emoji = [char]::ConvertFromUtf32(0x1F600)
+    foreach ($case in @((('a' * 109) + $emoji + ('b' * 60)), ($emoji * 80), ('x' * 151))) {
+        $trimmed = Format-ManifestNamePart $case
+        if ($trimmed.Length -gt 150) { throw "清单名截断后仍有 $($trimmed.Length) 个单元" }
+        for ($i = 0; $i -lt $trimmed.Length; $i++) {
+            if ([char]::IsHighSurrogate($trimmed[$i])) {
+                if ($i + 1 -ge $trimmed.Length -or -not [char]::IsLowSurrogate($trimmed[$i + 1])) { throw "清单名截断切在代理对中间（保留了半个头）" }
+            } elseif ([char]::IsLowSurrogate($trimmed[$i])) {
+                if ($i -eq 0 -or -not [char]::IsHighSurrogate($trimmed[$i - 1])) { throw "清单名截断切在代理对中间（保留了半个尾）" }
+            }
+        }
+    }
+    if ((Format-ManifestNamePart '短名字.mp4') -ne '短名字.mp4') { throw "短名字不该被截断" }
+
     $testOk = $true
-    Write-Host "源目录输出与处理前估时回归通过：输出不覆盖源文件、sidecar 存在、ETA 写入 CSV/JSONL、重复扫描不把产物作为输入；集中清单可续跑、清单目录丢失时逐文件跳过；-ReplaceUntracked 才替换无清单产物（源只读、替换后写回清单）。"
+    Write-Host "源目录输出与处理前估时回归通过：输出不覆盖源文件、sidecar 存在、ETA 写入 CSV/JSONL、重复扫描不把产物作为输入；集中清单可续跑、清单目录丢失时逐文件跳过；旧 sidecar 在 -ManifestDirectory 下仍被认成本工具产物；清单名截断不切代理对；-ReplaceUntracked 才替换无清单产物（源只读、替换后写回清单）。"
     Write-Host "输出：$output"
     Write-Host "报告：$($summary.report)"
 }

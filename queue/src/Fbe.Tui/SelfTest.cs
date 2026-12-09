@@ -183,10 +183,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 199;
+    public const int CoreCheckCount = 201;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 221;
+    public const int EngineCheckCount = 223;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -3347,6 +3347,37 @@ public static class SelfTest
             && restored.Mode == beforeOverrides.Mode,
             $"覆盖后 conflict={afterOverrides.ConflictPolicy}/output={afterOverrides.OutputMode}；" +
             $"还原后 conflict={restored.ConflictPolicy}/output={restored.OutputMode}/mode={restored.Mode}");
+
+        // V3.29.51：跑到一半的批次设置是冻结的，-y 追加的新文件按它落盘，而回显读的是本次参数。
+        // 计划任务里这表现为"产物落到上一次的目录"，没有任何提示——设置对不上要在入队前退出 2。
+        var halfRun = new Batch
+        {
+            MediaKind = MediaKind.Video,
+            Settings = new BatchSettings { OutputMode = "external", OutputRoot = Path.Combine(state, "out-old"), Mode = "movie" },
+            Segments =
+            {
+                new Segment { State = SegmentState.Completed },
+                new Segment { State = SegmentState.Pending }
+            }
+        };
+        var mismatchNow = Program.HeadlessSettingsMismatch(halfRun,
+            new BatchSettings { OutputMode = "source", Mode = "movie" });
+        Add("无人值守", "跑到一半的批次与本次输出方式不一致 → 拦下（说明里带两边设置）",
+            mismatchNow is not null && mismatchNow.Contains("源目录") && mismatchNow.Contains("out-old"),
+            mismatchNow is null ? "未拦截" : mismatchNow.Replace("\n", " "));
+
+        var finishedBatch = new Batch
+        {
+            MediaKind = MediaKind.Video,
+            Settings = halfRun.Settings,
+            Segments = { new Segment { State = SegmentState.Completed } }
+        };
+        Add("无人值守", "设置一致（含输出根末尾分隔符差异）/ 批次已结束 / 没有批次 → 不拦",
+            Program.HeadlessSettingsMismatch(halfRun,
+                new BatchSettings { OutputMode = "external", OutputRoot = Path.Combine(state, "out-old") + Path.DirectorySeparatorChar, Mode = "movie" }) is null
+            && Program.HeadlessSettingsMismatch(finishedBatch, new BatchSettings { OutputMode = "source", Mode = "movie" }) is null
+            && Program.HeadlessSettingsMismatch(null, new BatchSettings { OutputMode = "source", Mode = "movie" }) is null,
+            "误拦了一致的设置或已结束的批次");
 
         // V3.29.18：统一口径——危险开关（--overwrite 覆盖已有产物、--replace-untracked 覆盖无清单产物）
         // 一律一次性：只进本次批次的设置，默认设置一位都不能变。以前 --overwrite 会写默认设置，

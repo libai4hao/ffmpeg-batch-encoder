@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.50
+Package version: 3.29.51
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.50): 队列终于能回答"刚才那个文件到底处理成什么样了"。以前只有批次级摘要，`Retention.HistoryLimit = 30` 之外的记录连 jobs 文件都没了，想查某个文件的结果只能翻日志目录里按批次落盘的 `report-*.csv`。这版把 `Batch.Segments[]` 里本来就有的逐文件字段（Inputs / Kind / State / FileStatus / SkipReason / FailureReason / OutputPath / 源与产物字节 / 起止时间 / Attempt）摊成只读索引：`Fbe.Queue.Core/History.cs` 的 `HistoryIndex.Collect` 聚合"当前批次 + 最近 30 个历史批次"、按 Id 去重、只收终态段、按完成时间从新到旧，`HistoryQuery` 提供路径关键字 / 状态（`SKIPPED` 命中 `SKIPPED_*` 而 `SKIP` 不命中）/ 时间窗 / 批次前缀 / 媒体类型 / 模式 / 上限七个条件。CLI 新增 `fbe-queue history`（表格 + `--json`，时间按本地时间解析后换 UTC，缺字节数给 null 不填 0），TUI 新增 `Ctrl+R` 覆盖层（`Ctrl` 组合不受中文输入法影响，F1–F12 已排满）。刻意**不**新建持久台账、不解析 `jobs/*.result.json`、不碰文件系统：段上已有逐文件字段，再存一份就要自己清理，而这批数据的用途只是"刚才那个文件"。验证：`selftest` 190→199（新增 9 项：终态聚合与去重、排序、状态归一、前缀语义、四关键字、三维度叠加、上限截断、列表行口径、Ctrl+R 判定），`--engines` 212→221，新增 `Test-Queue-History.ps1` 14 项（构造快照跑真 exe，覆盖表格/JSON/空结果/非法时间），`Test-Docs-Consistency` 44/44。
+Consistency (V3.29.51): 12-09 送来的那份 V3.29.15 静态审阅与 V3.29.16 补丁到货时仓库已在 3.29.50，五条里四条已由其后的版本覆盖（清单不再是整批开关 + 旁车读回退、清单主目录与日志解耦、长清单名封顶），只剩一条仍成立：跑到一半的批次设置是冻结的，`-y` 追加的新文件按它落盘，而回显读的是本次参数，计划任务里表现为产物悄悄落到上一次的目录、没人看得见。新增 `Program.HeadlessSettingsMismatch`：入队前核对模式/输出方式/输出根（末尾分隔符与大小写不计），不一致就打印两边设置、退出码 2、一个文件都不入队；全部 Pending 的批次本来会被 `UpdateDefaults` 同步、已结束的批次会在下次 `Add` 时归档新建，所以只拦"跑到一半"这一支。清单长名的头尾截断搬进 `lib\Fbe.Common.ps1` 的 `Format-ManifestNamePart`（三个引擎同一份），并且不再切在代理对中间——半个代理对写进文件名，之后按产物路径拼回来就是另一个串，续跑会认不出自己的产物。验证：`selftest` 199→201（跑到一半且设置不一致被拦、设置一致/已结束/无批次不拦），`--engines` 221→223，`Test-Video-Source-Output` 增加"旧旁车 + `-ManifestDirectory` 仍是 `SKIPPED_EXISTS`"与截断代理对断言，`Test-Docs-Consistency` 44/44。

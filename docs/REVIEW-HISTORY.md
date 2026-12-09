@@ -1387,3 +1387,42 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - **仍未真机覆盖的只有 SMB 共享**（本机无可用共享）。但 SMB 与 FAT32 走同一条“Replace 不可用 → 跨卷 stage”分支，差异只在网络错误码，不再单列为零覆盖；真要验，借一台机器开个临时共享即可，不必再当作“新发现”。
 
 至此，复审“高风险零覆盖”清单为零：5 条里 2 条在 V3.29.42 改正（schema、音频隔离早已落地），1 条管道服务端在 V3.29.45 补齐，AMF QP 在 V3.29.44 补产物级证据，跨卷回退在本版做掉。仍开放的外部依赖只剩 Task：`pr.yml` engines 硬门禁首次真实运行确认（要 PR 或 GitHub API 触发，本机做不了）。
+
+## V3.29.51 复核（12-09 的 V3.29.15 静态审阅，连同它自带的 V3.29.16 补丁）
+
+**来源**：外部静态审阅，读的是 12-07 上传的 v3.29.15 包（`-ManifestDirectory`、headless `-y`、拖入入队三条新路径），环境里没有 pwsh/dotnet，结论全是读代码得出；同一份材料还带了一个自称 V3.29.16 的补丁与整包 zip。到货时仓库已经是 3.29.50。
+
+### 一、补丁：不能落地
+
+- 版本号 `3.29.16` 在 12-07 就已被真正的 V3.29.16（清单不再是整批开关、`-y` 覆盖不写默认设置）占用；自检计数写 `167/189`，现状是 `199/221`。
+- 14 个文件里 6 个是 CHANGELOG/README/VERSION/CLI/CODE-MAP/QUICKSTART 的版本与计数改动，全部与现状冲突；`git apply --check -p2` 逐块失败（`patch does not apply`），zip 里是 3.29.15 的整棵树。
+- 补丁的 P2 方案（清单目录固定在 `<日志目录>\manifests`）也与 V3.29.22 的结论相反：那里已经判定"清单不能跟日志走"，主目录搬到 `%LOCALAPPDATA%\FFmpegBatchEncoder\manifests`。
+
+### 二、逐条核对
+
+| 审阅条目 | 现状态 | 证据 |
+|---|---|---|
+| P1 旧旁车 + `-ManifestDirectory` → 整批预检拒绝 | **已修，且比补丁彻底** | V3.29.16 把"目标存在但没有清单"从整批 `throw` 降成逐文件 `SKIPPED_UNTRACKED_EXISTING`（`Assert-NoOutputCollision` 只留"两个源写同一个目标"）；读清单走 `Get-ExistingManifestPath`（主目录 → 产物旁 sidecar）；V3.29.17 另给 `-ReplaceUntracked` 一条显式放行 |
+| P2 集中清单挂在日志目录下 | **已修，方案不同** | V3.29.22：`ManifestPaths.Resolve`（快照 → `<日志>\manifests` 有存量清单则作升级种子 → `%LOCALAPPDATA%\FFmpegBatchEncoder\manifests`）+ 快照 `ManifestDirectory`，改日志目录不再带走清单 |
+| P2 这条功能没有回归用例 | **部分已补** | `Test-Video-Source-Output` 有"集中清单续跑 / 清单目录丢失逐文件跳过"；音频侧有 Run M/N。**旧旁车 + `-ManifestDirectory` 的视频用例确实一直缺**，本版补上 |
+| P3 无人值守追加到跑到一半的批次按旧设置落盘 | **仍成立** | `QueueService.Add` 用 `CurrentBatch.Settings`，`UpdateDefaults` 只同步"全部 Pending"的批次；`RunHeadless` 打印的是本次参数 → 计划任务里产物落到旧位置、退出码仍 0。本版修 |
+| P3 清单文件名可能超 255、截断可能切代理对 | **长度已封顶，代理对仍会切** | V3.29.16 起产物名 >150 时头尾各留一段，但按 UTF-16 单元切；边界正好落在 emoji 上会写出半个代理对。本版把截断搬进 `Format-ManifestNamePart` 并加边界保护 |
+| 无人值守退出码、实例锁、Ctrl+C 两段式、预检崩溃降级 | 审阅判定"没问题" | 与现状一致，未改 |
+
+### 三、本版做了什么
+
+- `Program.HeadlessSettingsMismatch`：当前批次还有 Pending/Running 段、且模式/输出方式/输出根与本次命令不一致 → 打印两边设置、退出码 2、不入队（忽略大小写与末尾分隔符）。全部 Pending 的批次由 `UpdateDefaults` 同步、已结束的批次在下次 `Add` 时归档新建，所以只拦"跑到一半"。
+- `lib\Fbe.Common.ps1` 新增 `Format-ManifestNamePart`，视频/音频/图片三处内联截断改为调用；边界落在代理对上时向内让一格（正常情况结果与旧实现逐字相同，已存在的清单名不受影响）。
+- `SelfTest` 199→201（两条：跑到一半设置不一致被拦且说明带两边设置、一致/已结束/无批次不拦），`--engines` 221→223。
+- `Test-Video-Source-Output`：旧旁车 + `-ManifestDirectory` 二跑 `SKIPPED_EXISTS`、产物字节不变、集中目录不补写；三条 `Format-ManifestNamePart` 断言（头边界、尾边界、纯 ASCII 超长）。
+
+### 四、验证（本机 pwsh 7.6.4 / dotnet 10.0.404 / FFmpeg 2026-11-11）
+
+- `dotnet build -c Release -warnaserror`：0 警告 0 错误。
+- `selftest --strict-skip`：201 PASS / 0 FAIL / 0 SKIP。
+- `Test-Video-Source-Output.ps1`：通过（含新增三组；日志里 `旧片` 一跑成功、二跑 `SKIPPED_EXISTS` 且集中目录为空）。
+
+### 五、仍未做
+
+- **历史中央目录读取链**（`LegacyManifestDirectories`：主目录换过一次之后，旧位置的清单仍然读不到）随 R3 与契约读取层一起加，当前读取链仍是"主目录 → 产物旁 sidecar"，三引擎一致。
+- 审阅建议把"清单丢失"再降级成"静默继续"——这两条已经是逐文件跳过（`SKIPPED_UNTRACKED_EXISTING`，计入 exit 1），不再整批拒绝，不再往下改。

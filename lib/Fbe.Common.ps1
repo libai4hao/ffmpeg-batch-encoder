@@ -135,6 +135,18 @@ function Get-StringSha256([string]$Text) {
     } finally { $sha.Dispose() }
 }
 
+function Format-ManifestNamePart([string]$Name) {
+    # 集中清单名 = 产物名 + "-" + 16 位哈希 + 后缀，比历史写法多 17 个字符；单个路径组件上限 255。
+    # 产物名超过 150 就头尾各留一段（唯一性由哈希保证，产物名只是给人看的）。
+    # 截断点不能落在代理对中间（V3.29.51）：半个代理对写进文件名，之后按名字拼回来就是另一个串。
+    if ([string]::IsNullOrEmpty($Name) -or $Name.Length -le 150) { return $Name }
+    $head = 110
+    if ($head -gt 0 -and [char]::IsHighSurrogate($Name[$head - 1])) { $head-- }
+    $tail = $Name.Length - 39
+    if ($tail -lt $Name.Length -and [char]::IsLowSurrogate($Name[$tail])) { $tail++ }
+    return ($Name.Substring(0, $head) + "~" + $Name.Substring($tail))
+}
+
 function Resolve-StageTimeout {
     # 把"配置值"翻译成"本次实际用的秒数"。
     #   -1 = 自动：按媒体时长推导（长视频给长上限，短视频给最小兜底），0 = 明确不限时，>0 = 固定值。

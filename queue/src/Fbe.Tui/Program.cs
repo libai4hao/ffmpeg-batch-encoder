@@ -1194,6 +1194,30 @@ public static class Program
         return settings;
     }
 
+    /// <summary>
+    /// 无人值守追加前的设置核对（V3.29.51）。当前批次还有待处理/运行中的段、且它冻结的
+    /// 模式/输出方式/输出根与本次命令行给出的设置不一致时，返回一句说明；否则 null。
+    /// 全部 Pending 的批次会被 UpdateDefaults 同步、已结束的批次会在下次 Add 时归档新建，
+    /// 所以只有"跑到一半的批次"会走到这里——这一支以前悄悄按旧设置落盘。
+    /// </summary>
+    internal static string? HeadlessSettingsMismatch(Batch? existing, BatchSettings defaults)
+    {
+        if (existing is null || !existing.HasActiveSegments()) return null;
+
+        static string Norm(string? value) => (value ?? "").Trim().TrimEnd('\\', '/');
+        var s = existing.Settings;
+        var same =
+            string.Equals(Norm(s.OutputMode), Norm(defaults.OutputMode), StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(Norm(s.OutputRoot), Norm(defaults.OutputRoot), StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(Norm(s.Mode), Norm(defaults.Mode), StringComparison.OrdinalIgnoreCase);
+        if (same) return null;
+
+        return "当前批次还有没跑完的任务，且它的模式/输出方式与本次命令行不一致：新文件会按旧设置落盘，本次未入队。\n" +
+               $"  现有批次：模式 {(string.IsNullOrWhiteSpace(s.Mode) ? "未设置" : s.Mode)} · 输出 {OutputModeText(s)}\n" +
+               $"  本次命令：模式 {(string.IsNullOrWhiteSpace(defaults.Mode) ? "未设置" : defaults.Mode)} · 输出 {OutputModeText(defaults)}\n" +
+               "先在 TUI 里处理完（或取消）那批任务，或把本次参数改成与它一致后重跑。";
+    }
+
     /// <summary>输出方式的一句话（TUI 状态栏、CLI 回显、status 共用）。</summary>
     public static string OutputModeText(BatchSettings settings)
     {
@@ -1284,6 +1308,18 @@ public static class Program
                 Console.Error.WriteLine("还没选输出方式：加 --out <目录> 或 --here 后重试（无人值守模式不会弹面板问）。");
                 return 2;
             }
+
+            // V3.29.51：上一次无人值守/TUI 留下了跑到一半的批次时，新文件会被追加进去，
+            // 而批次设置是建批时冻结的（UpdateDefaults 只同步"全部 Pending"的批次）。
+            // 这时下面打印的"模式 · 输出"是新参数，文件却按旧设置落盘——计划任务里没人看得见。
+            // 设置对不上就明确失败，别悄悄把产物写到旧位置。
+            var mismatch = HeadlessSettingsMismatch(service.ViewSnapshot().CurrentBatch, defaults);
+            if (mismatch is not null)
+            {
+                Console.Error.WriteLine(mismatch);
+                return 2;
+            }
+
             if (OutputSettings.IsExternal(defaults) && !QueueService.CanWriteDirectory(defaults.OutputRoot!))
             {
                 Console.Error.WriteLine($"输出根不可写：{defaults.OutputRoot}");

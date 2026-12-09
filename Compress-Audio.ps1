@@ -254,7 +254,8 @@ function Get-AudioManifestPath([string]$Dest) {
     $full = [IO.Path]::GetFullPath($Dest)
     $hash = Get-StringSha256 ($full.ToLowerInvariant())
     $name = [IO.Path]::GetFileName($full)
-    if ($name.Length -gt 150) { $name = $name.Substring(0, 110) + "~" + $name.Substring($name.Length - 39) }
+    # V3.29.51：与视频/图片共用 lib\Fbe.Common.ps1 的截断（超过 150 头尾各留一段，不切在代理对中间）。
+    $name = Format-ManifestNamePart $name
     return (Join-Path $script:ManifestRoot ($name + "-" + $hash.Substring(0, 16) + ".audio-batch.json"))
 }
 

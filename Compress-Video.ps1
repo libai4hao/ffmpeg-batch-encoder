@@ -2227,7 +2227,8 @@ function Get-ManifestFilePath([string]$Dest) {
     $name = [IO.Path]::GetFileName($full)
     # V3.29.16：集中写法比历史写法多 "-" + 16 位哈希 = 17 个字符，动漫的长文件名本来就容易顶到
     # 单个路径组件 255 的上限。唯一性由哈希保证，产物名只留给人看，超过 150 就头尾各留一段。
-    if ($name.Length -gt 150) { $name = $name.Substring(0, 110) + "~" + $name.Substring($name.Length - 39) }
+    # V3.29.51：截断搬进 lib\Fbe.Common.ps1（三个引擎同一份），并且不再切在代理对中间。
+    $name = Format-ManifestNamePart $name
     return (Join-Path $script:ManifestRoot ($name + "-" + $hash.Substring(0, 16) + ".ffmpeg-batch.json"))
 }
 
