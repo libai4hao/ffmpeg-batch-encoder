@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.89
+Package version: 3.29.90
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.89): 9.7c 覆盖完整性——除三个白名单（契约脚本自身、两个环境体检脚本）外，根目录每个 `Test-*.ps1` 都必须登记进 `$countedTests` 且有唯一 `# TEST-COUNT`。这条立刻抓到一个真漏：`Test-Engine-PathLogic.ps1` 早就写了 `# TEST-COUNT: 12`，但从没登记，9.7 一直没查过它。补登记后文档一致性 132 → 134 项。
+Consistency (V3.29.90): 9.23 耗时承诺——README 与 CODE-MAP 里写死的"约 N 秒 / ≈ N 秒"共 9 处（3 秒、5 秒、25 秒、2 秒、1 秒各档），全部登记进新增的 `perf-claims.json`（含机器、日期、测法）。契约双向比对：文档新增没登记的耗时会报红，表里留着文档已删的会报红，引文数字与表里的 Value/Unit 不一致也报红。文档一致性 134 → 135 项。

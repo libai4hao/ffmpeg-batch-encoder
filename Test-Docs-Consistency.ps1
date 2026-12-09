@@ -1248,6 +1248,51 @@ foreach ($docRel in $lineRefDocs) {
 Assert-That ($lineRefTotal -ge 5) "行号引用 / 引用数可解析" ("只解析到 $lineRefTotal 处")
 Assert-That ($lineRefBad.Count -eq 0) "行号引用 / 指向的文件存在且行号在范围内" ($lineRefBad -join "；")
 
+# ----------------------------------------------
+# 9.23 耗时承诺：文档里写死的"约 N 秒 / ≈ N 秒"必须有基线记录
+# ----------------------------------------------
+# 耗时是最容易腐烂的承诺：换了机器、换了 FFmpeg、换了批大小都会变，而文档里的
+# 数字照旧。这里不假装能复测（CI 机器与开发机不同），只保证两件事：每个写死的
+# 耗时都有出处（perf-claims.json 里一条，含机器与测法），改数字必须两边一起改。
+$perfPath = Join-Path $repo "perf-claims.json"
+$perfIssues = @()
+$perfDocText = @{}
+foreach ($d in @("README.md", "docs/CODE-MAP.md")) {
+    $perfDocText[$d] = Get-Content -LiteralPath (Join-Path $repo ($d -replace '/', '\')) -Raw
+}
+$perfClaims = @()
+if (Test-Path -LiteralPath $perfPath -PathType Leaf) {
+    $perfClaims = @((Get-Content -LiteralPath $perfPath -Raw | ConvertFrom-Json).Claims)
+} else {
+    $perfIssues += "perf-claims.json 不存在"
+}
+$perfPat = '(约|≈|大约)\s*(\d+(?:\.\d+)?)\s*(秒|分钟)'
+$perfKeys = @{}
+foreach ($c in $perfClaims) {
+    $doc = [string]$c.Doc
+    if (-not $perfDocText.ContainsKey($doc)) { $perfIssues += "未知文档：$doc"; continue }
+    if ($perfDocText[$doc].IndexOf([string]$c.Quote, [StringComparison]::Ordinal) -lt 0) { $perfIssues += "$doc 里找不到引文：$($c.Quote)"; continue }
+    $m = [regex]::Match([string]$c.Quote, $perfPat)
+    if (-not $m.Success) { $perfIssues += "引文里没有耗时数字：$($c.Quote)"; continue }
+    $v = [double]$m.Groups[2].Value
+    $u = $m.Groups[3].Value
+    if (($v -ne [double]$c.Value) -or ($u -ne [string]$c.Unit)) {
+        $perfIssues += "$doc 「$($c.Quote)」引文是 $v $u，表里写 $($c.Value) $($c.Unit)"
+    }
+    $perfKeys["$doc|$u|$v"] = $true
+}
+$perfDocKeys = @{}
+foreach ($d in $perfDocText.Keys) {
+    foreach ($m in [regex]::Matches($perfDocText[$d], $perfPat)) {
+        $perfDocKeys["$d|$($m.Groups[3].Value)|$([double]$m.Groups[2].Value)"] = $true
+    }
+}
+$perfMissing = @($perfDocKeys.Keys | Where-Object { -not $perfKeys.ContainsKey($_) } | Sort-Object)
+$perfStale = @($perfKeys.Keys | Where-Object { -not $perfDocKeys.ContainsKey($_) } | Sort-Object)
+if ($perfMissing.Count -gt 0) { $perfIssues += "文档有、表里没登记（新写死耗时前先补 perf-claims.json）：" + ($perfMissing -join "，") }
+if ($perfStale.Count -gt 0) { $perfIssues += "表里有、文档已改没（过期记录要删）：" + ($perfStale -join "，") }
+Assert-That ($perfIssues.Count -eq 0) "耗时 / 文档里的耗时承诺都有基线记录" ($perfIssues -join "；")
+
 # 9.6 自计数：README 写的"N 项断言"必须等于本脚本实际断言数（含这一条自己）。
 # 没有它，9.1-9.4 只保证"几处互相一致"，而它们可以一起落后于实际断言数。
 $declaredTotal = if ($readmeDocCount.Success) { [int]$readmeDocCount.Groups[1].Value } else { -1 }

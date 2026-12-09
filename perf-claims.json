@@ -1,0 +1,95 @@
+{
+  "Note": "文档里写死的耗时承诺（约 N 秒 / ≈ N 秒）都在这里登记一条。契约 9.23 双向比对：文档新增没登记的耗时承诺会报红，表里留着文档已删的会报红，引文里的数字与 Value/Unit 不一致也报红。Value 单位见 Unit；Machine 写明在哪台机器上量的，没复测的如实写。",
+  "Claims": [
+    {
+      "Doc": "README.md",
+      "Quote": "约 1 秒、不需要 FFmpeg，5 项断言",
+      "Value": 1,
+      "Unit": "秒",
+      "What": "Test-Profile-Consistency.ps1 的 AST 静态比对耗时",
+      "Machine": "开发机 SSD",
+      "Date": "2026-12-10",
+      "How": "本版真跑 1.2 秒（pwsh 7，冷启动含在内）"
+    },
+    {
+      "Doc": "README.md",
+      "Quote": "36 项断言、约 25 秒",
+      "Value": 25,
+      "Unit": "秒",
+      "What": "Test-Upload-Fit.ps1 全量回归耗时",
+      "Machine": "开发机 SSD",
+      "Date": "2026-12-10",
+      "How": "历史实测，本版未复测"
+    },
+    {
+      "Doc": "README.md",
+      "Quote": "同盘哈希通常是秒级（4 GB ≈ 3 秒）",
+      "Value": 3,
+      "Unit": "秒",
+      "What": "4 GB 源文件 SHA-256 全量读数耗时（同盘）",
+      "Machine": "开发机 SSD",
+      "Date": "2026-12-10",
+      "How": "历史实测；机械归档盘上为数分钟级，文档另有说明"
+    },
+    {
+      "Doc": "README.md",
+      "Quote": "`Get-Counter` 全通配一次约 2 秒",
+      "Value": 2,
+      "Unit": "秒",
+      "What": "Get-Counter 全通配枚举一次 GPU 计数器的开销",
+      "Machine": "AMD RX 6650 XT 开发机",
+      "Date": "2026-12-10",
+      "How": "历史实测；这也是采样间隔不建议低于 3 秒的原因"
+    },
+    {
+      "Doc": "README.md",
+      "Quote": "本地盘是秒级（4 GB ≈ 3 秒，编码本身是分钟到小时级）",
+      "Value": 3,
+      "Unit": "秒",
+      "What": "续跑 sha256 指纹在本地盘上的读数开销",
+      "Machine": "开发机 SSD",
+      "Date": "2026-12-10",
+      "How": "与上一条同源；网络盘上会成为主要开销"
+    },
+    {
+      "Doc": "docs/CODE-MAP.md",
+      "Quote": "验证阈值校验、约 3 秒杀进程",
+      "Value": 3,
+      "Unit": "秒",
+      "What": "Test-Stall-Watchdog.ps1 里看门狗判定挂起并杀进程的耗时（-StallTimeoutSeconds 3）",
+      "Machine": "开发机",
+      "Date": "2026-12-10",
+      "How": "本版真跑该脚本 27.7 秒（含多轮桩与清理），单次判定约 3 秒"
+    },
+    {
+      "Doc": "docs/CODE-MAP.md",
+      "Quote": "验证约 5 秒超时",
+      "Value": 5,
+      "Unit": "秒",
+      "What": "Test-Verify-Timeout.ps1 里解码验证超时的判定耗时",
+      "Machine": "开发机",
+      "Date": "2026-12-10",
+      "How": "本版真跑该脚本 31 秒（含解码），单次超时判定约 5 秒"
+    },
+    {
+      "Doc": "docs/CODE-MAP.md",
+      "Quote": "验证阈值校验、约 3 秒终止",
+      "Value": 3,
+      "Unit": "秒",
+      "What": "Test-Benchmark-Stall.ps1 里基准挂起的终止耗时",
+      "Machine": "开发机",
+      "Date": "2026-12-10",
+      "How": "本版真跑该脚本 6.7 秒，单次终止判定约 3 秒"
+    },
+    {
+      "Doc": "docs/CODE-MAP.md",
+      "Quote": "无需 FFmpeg，约 1 秒",
+      "Value": 1,
+      "Unit": "秒",
+      "What": "Test-Profile-Consistency.ps1 的静态比对耗时（CODE-MAP 条目）",
+      "Machine": "开发机 SSD",
+      "Date": "2026-12-10",
+      "How": "与 README 同一条实测，1.2 秒"
+    }
+  ]
+}
