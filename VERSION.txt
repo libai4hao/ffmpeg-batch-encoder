@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.83
+Package version: 3.29.84
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.83): 契约第一次反向查 README。以前只保证"代码里的参数都被文档提过"，README 写错开关名照样全绿——而 README 是唯一给用户照着敲的地方。新增 9.19：README 里每个 `-PascalCase` 开关都必须落在某个 .ps1 的脚本级 `param` 块或 `[Alias]` 上（函数级参数不算，否则内部实现会把错洗白），只留 4 个白名单交代理由。首次跑出 4 个真错：`-ImageConcurrency 1`（真实参数是 `-MaxWorkers`）、`-Event file-skipped-low-gain`（Search-Logs 没有 `-Event`，用 `-Keyword`）、`-Size force`（是 vips `thumbnail` 的选项不是 CLI 参数）、`-Quiet`（视频内部的函数级开关，不是用户参数）。文档一致性 102 → 103 项。
+Consistency (V3.29.84): README 开头新增 §0 模式速选表（素材 → 模式 → 档位），并把它钉进契约。两条断言：① 表里每行的模式名都是 `modes.json` 的真 id 或别名，且 `modes.json` 每个模式至少一行（改名或新增都会被咬住）；② 表里出现的 `-Profile` / `-Preset` 值必须真的存在——图片档直接读 `image-profiles.json` 的键，音频档读 `Compress-Audio.ps1` 里 `-Preset` 的 `ValidateSet`。文档一致性 103 → 105 项。

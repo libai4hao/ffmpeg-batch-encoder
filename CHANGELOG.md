@@ -1,5 +1,13 @@
 # Changelog
 
+## V3.29.84 — README §0 模式速选表，并钉进契约（2026-12-10）
+
+- **补的是入口**：`modes.json` 有七种模式、`image-profiles.json` 有两档、音频四预设，但新手要翻三份文档才知道"我这堆素材该选哪个"。README 开头加 §0：素材长什么样 → 模式 → 要动的档位，一张表看完。
+- **表里的数值都取自真值**：视频 AMF CQP 24/26（live、mmd）与 22/24（movie、anime）来自 `modes.json`；图片 `photo` = JPEG Q85 / WebP Q82，`graphics` = PNG compression 9 / WebP 无损 / JPEG 直通，来自 `image-profiles.json`；音频 `archive` = FLAC compression_level 8 且门槛 2%，`portable-aac` 192k，`compact-opus` 96k。
+- **两条断言防漂**：① 表里每行的模式名必须是 `modes.json` 的真 id 或别名，且每个模式至少出现一行——模式改名或新加模式而漏改表都会报红；② 表里出现的 `-Profile` / `-Preset` 值必须真的存在，图片档直接读 `image-profiles.json` 的键、音频档读 `Compress-Audio.ps1` 里 `-Preset` 的 `ValidateSet`。
+- **反向验证**：把表里 `video-movie` 改成 `movie-hd`（不存在）→ 模式断言报红；还原后 105/105 全绿。
+- 文档一致性 103 → 105 项，四处计数同步；版本六处与 VERSION.txt 说明整行替换。
+
 ## V3.29.83 — 契约反向查 README：4 个写错的开关名（2026-12-10）
 
 - **补的方向是反的**：9.12 只保证"代码里的参数被文档提过"，README 里写错一个开关名、或者把内部开关当 CLI 参数，契约全绿、用户照着敲就报参数错误。README 是唯一给人抄命令的地方，这个方向一直没人查。

@@ -835,6 +835,46 @@ Assert-That (($readmeParamRefs.Count -gt 120) -and ($readmeParamGhosts.Count -eq
     "引擎参数 / README 提到的每个开关都有对应脚本参数" `
     ("幽灵：" + ($readmeParamGhosts -join "、") + "（共识别 " + $readmeParamRefs.Count + " 个）")
 
+# 9.20 README 模式速选表 ↔ modes.json / 档位真值（V3.29.84）。
+# §0 那张表把"素材长什么样"直接对到模式与档位，是用户第一眼照着抄的东西。它有三处会漂：
+# 模式 id 被改名（modes.json 改了、表里还是旧 id）、表里漏掉新加的模式、以及把 `-Profile` / `-Preset`
+# 写成不存在的档位。三条都查，档位真值直接读 image-profiles.json 与 Compress-Audio 的 ValidateSet。
+$pinText = ''
+$pinStart = $readme.IndexOf('## 0. 模式速选')
+if ($pinStart -ge 0) {
+    $pinEnd = $readme.IndexOf("`n## 1.", $pinStart)
+    $pinText = if ($pinEnd -gt $pinStart) { $readme.Substring($pinStart, $pinEnd - $pinStart) } else { '' }
+}
+$pinModesDoc = Get-Content -LiteralPath (Join-Path $repo "queue\modes.json") -Raw | ConvertFrom-Json
+$pinModeIds = @($pinModesDoc.modes | ForEach-Object { [string]$_.id })
+$pinModeNames = @($pinModeIds)
+foreach ($pinMode in $pinModesDoc.modes) { $pinModeNames += @($pinMode.aliases | ForEach-Object { [string]$_ }) }
+$pinRows = @([regex]::Matches($pinText, '(?m)^\|\s*[^|\r\n]*\|\s*`([a-z][a-z0-9-]*)`') |
+        ForEach-Object { $_.Groups[1].Value })
+$pinGhostModes = @($pinRows | Where-Object { $pinModeNames -notcontains $_ } | Sort-Object -Unique)
+$pinMissingModes = @($pinModeIds | Where-Object { $pinRows -notcontains $_ })
+Assert-That (($pinRows.Count -ge 9) -and ($pinGhostModes.Count -eq 0) -and ($pinMissingModes.Count -eq 0)) `
+    "模式表 / README 速选表的模式名与 modes.json 双向一致" `
+    ("解析 " + $pinRows.Count + " 行；不认识 " + ($pinGhostModes -join "、") + "；漏掉 " + ($pinMissingModes -join "、"))
+$pinImageDoc = Get-Content -LiteralPath (Join-Path $repo "image-profiles.json") -Raw | ConvertFrom-Json
+$pinImageProfiles = @($pinImageDoc.profiles.PSObject.Properties.Name)
+$pinAudioAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repo "Compress-Audio.ps1"), [ref]$null, [ref]$null)
+$pinAudioPresets = @($pinAudioAst.ParamBlock.Parameters |
+        Where-Object { $_.Name.VariablePath.UserPath -eq 'Preset' } |
+        ForEach-Object { $_.Attributes } |
+        Where-Object { $_.TypeName.Name -eq 'ValidateSet' } |
+        ForEach-Object { $_.PositionalArguments } | ForEach-Object { $_.Value })
+$pinBadPresets = New-Object System.Collections.Generic.List[string]
+foreach ($pinProfile in [regex]::Matches($pinText, '-Profile\s+([a-z][a-z0-9-]*)')) {
+    if ($pinImageProfiles -notcontains $pinProfile.Groups[1].Value) { $pinBadPresets.Add("-Profile " + $pinProfile.Groups[1].Value) }
+}
+foreach ($pinPreset in [regex]::Matches($pinText, '-Preset\s+([a-z][a-z0-9-]*)')) {
+    if ($pinAudioPresets -notcontains $pinPreset.Groups[1].Value) { $pinBadPresets.Add("-Preset " + $pinPreset.Groups[1].Value) }
+}
+Assert-That (($pinImageProfiles.Count -gt 0) -and ($pinAudioPresets.Count -gt 2) -and ($pinBadPresets.Count -eq 0)) `
+    "模式表 / README 速选表提到的档位都真实存在" `
+    ("不存在：" + ($pinBadPresets -join "、") + "（图片档 " + ($pinImageProfiles -join "/") + "；音频档 " + ($pinAudioPresets -join "/") + "）")
+
 # 9.13 模式表：queue/modes.json ↔ QUICKSTART 模式对照 ↔ queue/README 的 --mode 行（V3.29.68）。
 # 模式是"数据"不是代码：改 modes.json 就换了 profile / 收益门槛 / AMF QP，而用户是照 QUICKSTART
 # 那张表敲的。以前只有电影 QP 一条被咬住（9.5），模式本身增删、短名改动全靠人盯。
