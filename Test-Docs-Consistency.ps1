@@ -260,6 +260,30 @@ Assert-That (($funcNameCandidates.Count -gt 60) -and ($funcNameGhosts.Count -eq 
     "文档 / CODE-MAP 点名的 PowerShell 函数都定义了" `
     ("找不到定义：" + ($funcNameGhosts -join "、") + "（候选 " + $funcNameCandidates.Count + " 个）")
 
+# 6.3 同一件事的 C# 侧：CODE-MAP 里 `Type.Member` 形态的引用，前缀类型要在 queue/src 里
+# 声明过（class/record/struct/enum/interface），成员名要在 C# 源码里出现过（V3.29.78）。
+# 只查"存不存在"，不查签名——签名要编译期才说得清，静态硬判必假红。
+# 4 个前缀是 BCL 或 JSON 契约里的名字，不是 queue 的类型，白名单里写明理由：
+#   File / ProcessStartInfo —— BCL；Application —— WPF 剪贴板；Entry —— 引擎 worker 作业里的条目，是 JSON 字段不是类。
+$csharpTypeText = (@(Get-ChildItem -LiteralPath (Join-Path $repo 'queue\src') -Recurse -Filter *.cs -File |
+            ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n")
+$csharpTypes = [System.Collections.Generic.HashSet[string]]::new()
+foreach ($csharpTypeMatch in [regex]::Matches($csharpTypeText, '(?m)^\s*(?:public|internal|private|sealed|static|abstract|partial|readonly|\s)*\s*(?:class|record|struct|enum|interface)\s+([A-Za-z_]\w*)')) {
+    [void]$csharpTypes.Add($csharpTypeMatch.Groups[1].Value)
+}
+$csharpPrefixWhitelist = @('File', 'ProcessStartInfo', 'Application', 'Entry')
+$csharpMemberRefs = @([regex]::Matches($map, '`([A-Z][A-Za-z0-9]+\.[A-Z][A-Za-z0-9]+)`') |
+        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+$csharpBadRefs = @($csharpMemberRefs | Where-Object {
+        $csharpParts = $_ -split '\.'
+        if ($csharpPrefixWhitelist -contains $csharpParts[0]) { return $false }
+        if (-not $csharpTypes.Contains($csharpParts[0])) { return $true }
+        return ($csharpTypeText -notmatch ('\b' + [regex]::Escape($csharpParts[1]) + '\b'))
+    })
+Assert-That (($csharpMemberRefs.Count -gt 20) -and ($csharpBadRefs.Count -eq 0)) `
+    "文档 / CODE-MAP 点名的 C# 类型与成员都在 queue/src 里" `
+    ("找不到：" + ($csharpBadRefs -join "、") + "（候选 " + $csharpMemberRefs.Count + " 个）")
+
 # ----------------------------------------------
 # 7. 测试计数：脚本里的 TEST-COUNT ↔ README / CODE-MAP 的"N 项"
 # ----------------------------------------------

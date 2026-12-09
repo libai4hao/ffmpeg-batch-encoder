@@ -1,5 +1,13 @@
 # Changelog
 
+## V3.29.78 — 文档点名的 C# 类型与成员必须真在源码里（2026-12-10）
+
+- **上一版只盖住了 PowerShell 侧**：`Verb-Noun` 形态的函数名查了，`CODE-MAP` §11 里 `QueueService.ApplyPlan`、`SelfTest.CoreCheckCount`、`Modes.BuiltIn` 这类 C# 引用没人管——而 V3.29.70 手查发现 `PreflightService.RunAsync` 不存在，正是这一类。
+- **新增一项**：`Type.Member` 形态（31 个候选）的前缀类型要在 `queue/src` 里声明过（`class`/`record`/`struct`/`enum`/`interface`），成员名要在 C# 源码里出现过（整词匹配）。只查存在性、不查签名——签名要编译期才说得清，静态硬判必假红。
+- **4 个前缀走白名单，理由写在断言里**：`File`、`ProcessStartInfo`（BCL）、`Application`（WPF 剪贴板）、`Entry`（引擎 worker 作业里的 JSON 字段，不是类）。
+- **实测 31 个引用全部存在**，这一版不修文档，纯粹是"下一次改名"的护栏：`queue/src` 里 65 个类型都进了集合，任何一个被改名而文档没跟上，报红。
+- 文档一致性 86 → 87 项。反向验证同上一版的手法（改坏一个成员名），列表里会点名。
+
 ## V3.29.77 — 文档点名的函数必须真有定义（2026-12-10）
 
 - **一类最难自查的失效**：`CODE-MAP` 与 `ARCHITECTURE` 里到处是 `Get-OutputTarget` 这种定位（§2 分区表、§10.2 函数边界、§11 队列成员）。函数一改名或删掉，文档里的名字就变成空气，读文档的人照着找不到；写文档的人不会回头改。人工核对靠运气，V3.29.70 那次就是手查才发现 `StyleCatalog.cs` 与 `PreflightService.RunAsync` 根本不存在。

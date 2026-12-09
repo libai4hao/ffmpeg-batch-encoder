@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.77
+Package version: 3.29.78
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.77): 文档点名的 PowerShell 函数必须真有定义。CODE-MAP 与 ARCHITECTURE 里到处是 `Get-OutputTarget` 这种定位，函数一改名或删掉，读文档的人照着找不到——而写文档的人不会回头改。新增一项：两份文档里反引号包的 PowerShell 形态标识（`Verb-Noun`）都要在全仓 `.ps1` 里有 `function` 定义；三条排除规则写在断言里：文档明确标"已删/已移除"的行不算（讲历史的那行该留）、同名 `<名字>.ps1` 存在时按脚本名理解、真 PowerShell 命令进白名单。实测抓出 3 个：`Get-InputSpecs`（图片侧从无此名，装载的是 `$script:InputSpecs`）、`Test-ImageSourceUnchanged`（从未存在，判定实际在 `Get-ResumeDecision` 里）、`Quote-WindowsArgument`（V3.29.31 已删，文档还当现役分区写）。三处都已改。文档一致性 85 → 86 项。
+Consistency (V3.29.78): 文档点名的 C# 类型与成员必须真在 queue/src 里。V3.29.77 只覆盖了 PowerShell 侧（`Verb-Noun`），`CODE-MAP` §11 里的 `QueueService.ApplyPlan`、`SelfTest.CoreCheckCount` 这类引用没人管。新增一项：`Type.Member` 形态（31 个）的前缀要在 queue/src 里声明过（class/record/struct/enum/interface），成员名要在 C# 源码里出现过。只查存在性不查签名——签名要编译期才说得清。4 个前缀走白名单并写明理由：File / ProcessStartInfo（BCL）、Application（WPF 剪贴板）、Entry（引擎 worker 作业里的 JSON 字段，不是类）。实测 31 个引用全部存在，这条是"防止下一次改名"的护栏。文档一致性 86 → 87 项。
