@@ -1,5 +1,14 @@
 # Changelog
 
+## V3.29.92 — 自检项数的其余写法也钉回源码（2026-12-10）
+
+- **缺口**：§8 已经把"单一事实源"钉在 `SelfTest.cs` 的 `CoreCheckCount` / `EngineCheckCount` 上，但只校验 queue/README 与 CODE-MAP 的标记和正文。README、QUICKSTART、ARCHITECTURE 里还散着"235 项核心""258""（258）""含引擎的 258 项""`--engines` … 共 258 项"这些自由文本——加一条自检断言，它们会悄悄过期。
+- **9.24 的做法**：把这五种已知写法各给一个正则，扫 README、QUICKSTART、ARCHITECTURE、queue/README、CODE-MAP 五份文档，每处数字都必须等于源码声明。
+- **写明的取舍**："共 N 项"原来收得太宽，README 里"共 12 项"这种无关表述会被误判，改成必须紧跟 `--engines`（同一行 30 字以内）。仍然**收不到不认识的写法**——宁可漏也不乱猜，这条写在断言上方的注释里。
+- **反向验证**：把 ARCHITECTURE 的"核心 235"改成"核心 236" → 9.24 报红"docs/ARCHITECTURE-V3.30.md 写「核心 N」= 236，SelfTest.cs 声明 235"；按原字节还原后 137/137 全绿。
+- 文档一致性 136 → 137 项，四处计数同步；版本六处与 VERSION.txt 说明整行替换。
+
+
 ## V3.29.91 — 新机器解压即用：一条能在别人电脑上跑的验证（2026-12-10）
 
 - **缺口**：`Test-Publish-Bundle.ps1` 验了"本机发的包能解压、能跑 `selftest --engines`"，但它跑在开发机上——仓库在、pwsh 7 在、ffmpeg 在 PATH 里、路径全是 ASCII。R4 的出口条件是"干净机器解压后能跑"，一直缺一个能在目标机上执行的检查。

@@ -1250,6 +1250,38 @@ Assert-That ($lineRefTotal -ge 5) "行号引用 / 引用数可解析" ("只解�
 Assert-That ($lineRefBad.Count -eq 0) "行号引用 / 指向的文件存在且行号在范围内" ($lineRefBad -join "；")
 
 # ----------------------------------------------
+# ----------------------------------------------
+# 9.24 自检项数的其余写法：§8 只管 queue/README 与 CODE-MAP，别的文档照样能写错
+# ----------------------------------------------
+# §8 把"单一事实源"钉在 SelfTest.cs 的 CoreCheckCount / EngineCheckCount 上，但只
+# 校验 queue/README 与 CODE-MAP 的标记与正文。README、QUICKSTART、ARCHITECTURE 里
+# 还有"235 项核心 / 258 项 / （258）"这些写法，改一次断言数就会悄悄过期。
+# 这里把已知的几种写法都钉回声明值；不认识的写法收不到（宁可漏，也不能乱猜）。
+$selftestIssues = @()
+if ($queueFilesPresent -and $coreDeclared -ge 0 -and $engineDeclared -ge 0) {
+    $stDocs = @("README.md", "docs/QUICKSTART.md", "docs/ARCHITECTURE-V3.30.md", "queue/README.md", "docs/CODE-MAP.md")
+    $stPatterns = @(
+        @{ Regex = '核心\s*(\d+)'; Expected = 'core'; What = '核心 N' },
+        @{ Regex = '(\d+)\s*项核心'; Expected = 'core'; What = 'N 项核心' },
+        @{ Regex = '--engines[^\r\n]{0,30}?共\s*(\d+)\s*项'; Expected = 'engines'; What = '--engines … 共 N 项' },
+        @{ Regex = '含引擎的\s*(\d+)\s*项'; Expected = 'engines'; What = '含引擎的 N 项' },
+        @{ Regex = '--engines`?\s*（(\d+)）'; Expected = 'engines'; What = '--engines（N）' }
+    )
+    foreach ($docRel in $stDocs) {
+        $docPath = Join-Path $repo ($docRel -replace '/', '\')
+        if (-not (Test-Path -LiteralPath $docPath -PathType Leaf)) { continue }
+        $docText = Get-Content -LiteralPath $docPath -Raw
+        foreach ($pat in $stPatterns) {
+            $expect = if ($pat.Expected -eq 'core') { $coreDeclared } else { $engineDeclared }
+            foreach ($m in [regex]::Matches($docText, $pat.Regex)) {
+                $got = [int]$m.Groups[1].Value
+                if ($got -ne $expect) { $selftestIssues += "$docRel 写「$($pat.What)」= $got，SelfTest.cs 声明 $expect" }
+            }
+        }
+    }
+}
+Assert-That ($selftestIssues.Count -eq 0) "自检项数 / 其余文档的写法都等于 SelfTest.cs 声明" ($selftestIssues -join "；")
+
 # 9.23 耗时承诺：文档里写死的"约 N 秒 / ≈ N 秒"必须有基线记录
 # ----------------------------------------------
 # 耗时是最容易腐烂的承诺：换了机器、换了 FFmpeg、换了批大小都会变，而文档里的
