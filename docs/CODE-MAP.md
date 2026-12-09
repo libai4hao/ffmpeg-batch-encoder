@@ -1,6 +1,6 @@
 ﻿# 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.29.81（2026-12-10）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
+行号基准：**V3.29.82（2026-12-10）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
@@ -266,7 +266,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `Test-Encoder-Fallback.ps1`（V3.17.1） | `Get-EncoderFallbackVerdict` 七类 stderr 的 Allowed/Class、IO 与 amf 特征同时出现时以 IO 为准、22 项断言、不调 FFmpeg | 改 AMF 回退条件 |
 | `Test-Estimate-Sampling.ps1`（V3.18.0 / V3.20.0） | `Get-MedianValue`（奇数/偶数/空/含 0 与负数/单点异常）、`Get-EstimateSampleOffsets`（1/2/3/4/5 点的百分比与偏移、窗口不越界、15% 媒体预算与可调收紧、退化输入）与 `Test-EstimateSampleCostBudget`（快编码器短片收手、长片继续、慢编码器采满、速度未知不阻塞）、42 项断言、不调 FFmpeg | 改采样点位置、媒体预算、启动开销校正或成本闸门 |
 | `Test-Engine-PathLogic.ps1`（V3.27.0） | 公共路径逻辑与装载契约：逐引擎用 AST 验"顶层把 `lib\Fbe.Common.ps1` 赋给变量并点源、且早于任何顶层公共函数调用"（解析赋值与点源语句本身，不靠文本匹配），再验三个引擎解析到同一份实现，最后对该实现跑 8 个用例（同目录/兄弟/卷根/跨卷/同与不同 UNC/单文件/大小写），不执行引擎主体，共 12 项（3+1+8） | 改公共祖先、UNC 归一、点源接入或新增引擎时 |
-| `Test-Docs-Consistency.ps1`（V3.18.2） | 文档与代码一致性契约：BOM 覆盖、§6 参数表双向、§5 状态表双向、测试清单三处对齐、版本号三处一致、事件名 kebab-case、文档里写成代码的事件标识是否在源码里存在（V3.29.76 起）、文档点名的 PowerShell 函数是否都真有 `function` 定义、C# 侧「类型.成员」引用的类型与成员是否都在 `queue/src`（V3.29.77 / 78 起）、测试脚本 `# TEST-COUNT` 与 README/CODE-MAP 的"N 项"一致（Test-Media-Contract 因断言在分支/循环里，只比文档与标记、不比静态行数），校验 queue/ 的自检项数标记、源码清单与适用基线，并把 QUICKSTART 的计数、Publish-Queue 的自检项数来源（必须读 `SelfTest.CoreCheckCount`，不许写死）、CODE-MAP 自身的项数都钉在单一事实源上，以及（V3.29.19 起）任何 `.md` 的"适用版本 / 适用基线 / 行号基准"声明、关键文档里"选项说明被误粘进正文"的缩进行与未闭合围栏、`queue/README` 选项表的幽灵选项、解析器选项是否都进了 `fbe-queue help` 且都在用户文档里出现过（V3.29.75 起）、`PROJECT-PLAN` 的"当前代码版本"是否等于 VERSION、正文《…》点名的文档是否都在 `docs/` 下、`docs/CLI-AND-TUI-USAGE.md` 脚本参数表的每个参数是否真能传（V3.29.64 起）、`ARCHITECTURE` §6-D 的测试脚本总数是否等于磁盘实数（V3.29.65 起）、三个引擎的每个参数是否都在现行文档里出现过（V3.29.66 起，只查"提没提"，落点语义仍靠 §6）、测试脚本的 `# TEST-COUNT` 与文档"N 项"对账（V3.29.67 起扩充覆盖面；具体名单在脚本的 `$countedTests` 里，不在这里写数字免得又漂）、`queue/modes.json` 的模式与短名是否等于 QUICKSTART 模式对照与 queue/README 的 --mode 行（V3.29.68 起）；队列进度 stage 是否两头对得上（引擎写 / 队列认，V3.29.69 起）、CHANGELOG 段落是否递减连号且都有正文（V3.29.71 起）、文档承诺过的默认值是否还与 param 块一致（V3.29.72 起）、方案文档的核对基线是不是真发布过的版本（V3.29.73 起）、文档里的「文件:行号」引用是否越界（V3.29.74 起），100 项断言、不调 FFmpeg/libvips | 加参数、加状态、加测试、改版本号、改 Write-Log 事件名或改断言行数之后 |
+| `Test-Docs-Consistency.ps1`（V3.18.2） | 文档与代码一致性契约：BOM 覆盖、§6 参数表双向、§5 状态表双向、测试清单三处对齐、版本号三处一致、事件名 kebab-case、文档里写成代码的事件标识是否在源码里存在（V3.29.76 起）、文档点名的 PowerShell 函数是否都真有 `function` 定义、C# 侧「类型.成员」引用的类型与成员是否都在 `queue/src`（V3.29.77 / 78 起）、测试脚本 `# TEST-COUNT` 与 README/CODE-MAP 的"N 项"一致（Test-Media-Contract 因断言在分支/循环里，只比文档与标记、不比静态行数），校验 queue/ 的自检项数标记、源码清单与适用基线，并把 QUICKSTART 的计数、Publish-Queue 的自检项数来源（必须读 `SelfTest.CoreCheckCount`，不许写死）、CODE-MAP 自身的项数都钉在单一事实源上，以及（V3.29.19 起）任何 `.md` 的"适用版本 / 适用基线 / 行号基准"声明、关键文档里"选项说明被误粘进正文"的缩进行与未闭合围栏、`queue/README` 选项表的幽灵选项、解析器选项是否都进了 `fbe-queue help` 且都在用户文档里出现过（V3.29.75 起）、`PROJECT-PLAN` 的"当前代码版本"是否等于 VERSION、正文《…》点名的文档是否都在 `docs/` 下、`docs/CLI-AND-TUI-USAGE.md` 脚本参数表的每个参数是否真能传（V3.29.64 起）、`ARCHITECTURE` §6-D 的测试脚本总数是否等于磁盘实数（V3.29.65 起）、三个引擎的每个参数是否都在现行文档里出现过（V3.29.66 起，只查"提没提"，落点语义仍靠 §6）、测试脚本的 `# TEST-COUNT` 与文档"N 项"对账（V3.29.67 起扩充覆盖面；具体名单在脚本的 `$countedTests` 里，不在这里写数字免得又漂）、`queue/modes.json` 的模式与短名是否等于 QUICKSTART 模式对照与 queue/README 的 --mode 行（V3.29.68 起）；队列进度 stage 是否两头对得上（引擎写 / 队列认，V3.29.69 起）、CHANGELOG 段落是否递减连号且都有正文（V3.29.71 起）、文档承诺过的默认值是否还与 param 块一致（V3.29.72 起）、方案文档的核对基线是不是真发布过的版本（V3.29.73 起）、文档里的「文件:行号」引用是否越界（V3.29.74 起），102 项断言、不调 FFmpeg/libvips | 加参数、加状态、加测试、改版本号、改 Write-Log 事件名或改断言行数之后 |
 | `Test-Video-MinGain.ps1`（V3.16.1，V3.29.11 加低收益重试，V3.29.12 加续跑断言） | 视频侧收益门槛：关闭时变大仍发布并写 `output-larger-than-source`；门槛 3 时 `SKIPPED_NOT_SMALLER`、0 产物、0 清单、临时文件已清、`file-skipped-low-gain` 带 `gainPercent`/`minGainPercent`、summary `lowGainSkipCount=1`、退出码 0（该用例显式 `-LowGainRetries 0` 保住旧口径）；真省 82% 的源照常发布；门槛关闭（`-MinGainPercent 0`）时预检不越权——只发 `preflight-larger-output-estimate`，不发 `preflight-low-gain-risk`、不因 `-SkipIfEstimatedGainBelowThreshold` 跳过；低收益重试链路：`low-gain-retry` 事件 ≥1、无 `low-gain-retry-exhausted`、非 `_logs` 目录无 `*.retry*` 残留、成功与仍跳过两条分支自洽；重试被采用的产物清单 `crf` 是请求值、`effectiveCrf`/`lowGainRetriesAdopted` 记实际值，同参数续跑判 `SKIPPED_EXISTS`；重试途中取消：`queue-cancelled` 带 `phase=post-retry`、退出码 90、`result.json=cancelled`、无 `low-gain-retry-failed`/`file-skipped-low-gain`、零残留零发布。47 项断言，用真 FFmpeg，不建桩 | 改门槛判定、发布顺序或重试策略 |
 | `Test-Video-Qp-Grace.ps1`（V3.28.0） | QP 迁移宽限：旧默认 24/26 的产物在 `-Profile movie -AmfQpI 22 -AmfQpP 24` 下复用（`SKIPPED_EXISTS`、mtime 不变、`existing-qp-migration-grace` 恰好 1 条）；改成 30/32 仍 `SKIPPED_STALE_EXISTING` + `SOURCE_OR_ENCODING_SETTINGS_CHANGED`；auto 回退 x265 时自报 SKIP（QP 不进 x265 指纹）；V3.29.32 追加：AMF 产物在 `-Preset slow -CRF 32` 下仍 `SKIPPED_EXISTS`、mtime 不变、`existing-amf-knob-reuse` 恰好 1 条（续跑按清单里的 `actualEncoder` 决定比哪些键）；V3.29.44 追加产物级比对：同源 QP 40/42 重压后体积 < 22/24 产物的 75%（门槛留余量，实测 20%），钉住"参数真进码流" | 改 `Test-ExistingOutput` 的参数指纹/宽限判定/比较键 |
 | `Test-Thermal-Guard.ps1`（V3.16.2） | 取值规则单测（AST 抽取 `Get-HottestTemperatureField`：两路取最热、只点名一路、字符串数字、缺字段、读 0、空列表）＋真实批次端到端（探针先 95 ℃ 后 45 ℃ → `thermal-pause`/`thermal-resume`、两文件完成、退出码 0；探针不可读 + `-ThermalRequireSensor` → 停机、零行、退出码 1）。17 项断言 | 改 `Get-ThermalReading` / `Wait-ThermalHeadroom` |
@@ -564,3 +564,33 @@ Phase 2 追加的续跑与记账项：
 
 不变量（改动前先读）：单写入者（TUI 持 Mutex，`add` 只通过管道投递）；快照原子替换，绝不写源目录；
 批次设置在建批时冻结；保留最近 30 个批次、只删队列自己的 jobs 文件；事件流两文件封顶 8 MiB。
+
+## 12. 参数落点（音频侧，V3.29.82 逐参数核对）
+
+与 §6 / §10.8 同口径：每个参数写清「校验/默认 → 生效点 → 进不进清单 → 进不进 CSV」。音频侧清单是产物旁的 sidecar `<产物>.audio-batch.json`（`Write-AudioSidecar`，`-ManifestDirectory` 时集中存放，文件名 = 产物名 + 产物绝对路径哈希）；CSV 是 `report-audio-*.csv`，列由 L940 的 `$rows.Add([pscustomobject]@...)` 一张表定义（`File`…`OutputPath` 共 19 列），另有 `summary-audio-*.json` 汇总。
+
+| 参数 | 校验 / 默认 | 生效点 | 进清单 | 进 CSV |
+|---|---|---|---|---|
+| `-InputPath` | `string[]`，默认空；与 `-InputListPath` 二选一，都给或都不给启动即抛错 | 顶层候选收集：单文件 / 扫目录 → `Get-AudioCandidates` → `Test-AudioCandidate` 过滤 | 否 | `File`、`FullPath`、`SourceBytes` |
+| `-InputListPath` | `string`，默认空；UTF-8 一行一个路径，空行与 `#` 跳过；给列表时不扫目录 | 顶层列表装载段（在参数校验里与 `-MirrorRoot` 互斥） | 否 | `File`、`FullPath`、`SourceBytes` |
+| `-MirrorRoot` | `string`，默认空；给了列表文件时不允许再给 | 顶层镜像段：把源相对路径投影到镜像根，决定 `Get-AudioOutputTarget` 的基准 | 否 | 间接：`OutputPath` |
+| `-OutputPath` | `string`，默认空；与 `-MirrorRoot` 互斥 | 顶层 + `Get-AudioOutputTarget`：单文件直指目标文件，多文件按目录处理 | 否 | `OutputPath` |
+| `-OutputMode` | `Set: external` / `source`，默认 `external` | `Get-AudioOutputTarget` 选落点；`Assert-AudioNoOutputCollision` 预检碰撞；`Write-AudioSidecar` 记 `outputMode` | 是：`outputMode` | 否 |
+| `-Preset` | `Set: archive` / `preserve` / `portable-aac` / `compact-opus`，默认 `archive` | `Get-AudioPlan` 定编不编与编法；`Invoke-AudioEncode` 拼 ffmpeg 参数；`Write-AudioSidecar` / `Test-SidecarMatches` 参与复用判定 | 是：`preset` | 是：`Preset` |
+| `-AudioMinGainPercent` | `double`，默认 2；只在 `archive` 档生效 | 顶层判定：收益低于门槛 → `SKIPPED_LOW_GAIN`，不发布 | 否 | 间接：`Status`、`GainPercent` |
+| `-Overwrite` | switch，默认关 | 既有产物保护：关时走 MD5 三态判定（`Test-AudioMd5Equal`），相同判 `SKIPPED_EXISTS` | 否 | 间接：`Status`、`Reason` |
+| `-ReplaceUntracked` | switch，默认关；只在 `-OutputMode source` 下有意义，其余组合打警告忽略 | 顶层（`OutputMode` 判定之后）：允许覆盖没有 sidecar 的既有产物 | 否 | 间接：`Status` |
+| `-WhatIf` | switch，默认关 | 编码入口：只探测与路由，不编码、不发布、不写 sidecar；汇总写 `whatIf = true` | 否（不写） | 间接：`Status`、`Plan` |
+| `-ExitWithCode` | switch，默认关 | 收尾：本批有失败则 `exit 1`（队列调用不带此开关，退出码只由 `Write-QueueResult` 表达） | 否 | 否 |
+| `-LogDir` | `string`，默认空 → 仓库 `logs/` | 报表段：`report-audio-*.csv` 与 `summary-audio-*.json` 的落点，`Write-QueueResult` 把 CSV 路径当 `ManifestPath` 上报 | 否 | 否 |
+| `-ManifestDirectory` | `string`，默认空 → 与产物同目录 | 顶层：解析/创建目录后置 `$script:ManifestRoot`，`Get-AudioManifestPath` 据此改成集中存放 | 否（决定清单放哪，不入字段） | 否 |
+| `-QueueJobId` | `string`，默认空；非空即 `$script:QueueActive = $true`，四参数齐全才走机器接口 | 顶层开门；`Write-QueueProgress` / `Write-QueueResult` 每行携带（`jobId`） | 否 | 否 |
+| `-QueueProgressPath` | `string`，默认空 | `Write-QueueProgress`：追加 `progress` JSON 行 | 否 | 否 |
+| `-QueueResultPath` | `string`，默认空 | `Write-QueueResult`：批末写 `result`，逐文件结局来自 `Get-QueueFileResults` | 否 | 否 |
+| `-CancelFilePath` | `string`，默认空；文件出现 = 协作取消，退出码 90 | 取消轮询（每文件前后各查一次） | 否 | 否 |
+| `-VerifyTimeoutSeconds` | `int`，`ValidateRange(-1, 86400)`，默认 -1（不额外限制） | `Test-AudioMd5Equal` / `Test-AudioDecodable` 的子进程超时 | 是：`validationLevel` | 是：`ValidationLevel` |
+| `-EncodeTimeoutSeconds` | `int`，`ValidateRange(-1, 86400)`，默认 -1 | `Invoke-AudioEncode`：超时后 `Stop-AudioProcessTree` 收尾 | 否 | 间接：`Status` |
+| `-ProbeTimeoutSeconds` | `int`，`ValidateRange(0, 86400)`，默认 120 | `Get-AudioProbe`：ffprobe 超时即整文件判失败 | 否 | 间接：`Status`、`Codec`、`SampleRate`、`Channels`、`BitDepth` |
+| `-ResumeFingerprint` | `Set: metadata` / `hash`，默认 `hash` | 顶层透传给 `Write-AudioSidecar` 的 `-FingerprintMode`；`Test-SidecarMatches` 按口径判 stale | 是：`fingerprintMode`（`metadata` 下 `source.sha256` 明确留空） | 否 |
+
+两点与图片侧不同、值得单记：① 音频没有 `policySignature` 这类聚合指纹，复用判定是 sidecar 逐字段比对（`Test-SidecarMatches` 看 `outputMode` / `preset` / `fingerprintMode` / 源三要素）；② `-Preset` 是唯一同时进清单和 CSV 的产物语义参数，改 `-AudioMinGainPercent`、`-Overwrite` 这类发布策略不改变产物字节，因此不进清单。

@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.81
+Package version: 3.29.82
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.81): 图片侧有了与视频同口径的参数落点表。`CODE-MAP` §6 一直只有视频的逐参数落点（校验 / 生效点 / 进清单 / 进 CSV），图片 37 个参数只被 9.12 保到"名字在某句话里出现过"。新增 §10.8：37 行逐参数写清默认值、生效函数（AST 归因得出，不是猜）、进不进清单、进不进 CSV；两条断言钉住双向（表里无幽灵、脚本每个参数都有一行）。核对时确认的事实：CSV 是 `New-Row` 一张表定义的 24 列；清单键以 `outputMode` / `fingerprintMode` / `policySignature` / `source.sha256` / `verification` 为主干；`policySignature` 只覆盖会改变产物字节的五个参数。音频 21 个参数下一版做。文档一致性 98 → 100 项。
+Consistency (V3.29.82): 音频侧补齐同口径的参数落点表，三引擎至此都有逐参数落点。`CODE-MAP` 新增 §12：21 个参数逐行写清校验/默认、生效函数、进不进 sidecar 清单、进不进 report CSV；断言 9.12.2 与图片侧 9.12.1 同形（表里无幽灵、脚本每个参数都有一行）。核对中确认：音频 CSV 是 19 列（`File`…`OutputPath`）；sidecar 字段以 `outputMode` / `preset` / `fingerprintMode` / `source.*` / `output.*` / `validationLevel` 为主干；音频没有图片那种 `policySignature` 聚合指纹，复用判定是逐字段比对。文档一致性 100 → 102 项。

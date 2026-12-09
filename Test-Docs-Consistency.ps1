@@ -787,6 +787,23 @@ Assert-That ($imageTableMissing.Count -eq 0) `
     "引擎参数 / 图片每个参数都在落点表里有一行" `
     ("漏写：" + ($imageTableMissing -join "、"))
 
+# 9.12.2 音频参数落点表双向（V3.29.82）。同 9.12.1 的口径，表在 §12，脚本是 Compress-Audio.ps1。
+# 音频侧此前连"名字进过文档"都只靠 9.12 的三条兜着，落点（进不进清单、进不进 CSV）无人核对。
+$audioTableText = ''
+$audioTableStart = $map.IndexOf('## 12. 参数落点（音频侧')
+if ($audioTableStart -ge 0) { $audioTableText = $map.Substring($audioTableStart) }
+$audioTableRows = @([regex]::Matches($audioTableText, '(?m)^\|\s*`-([A-Za-z][A-Za-z0-9]*)`\s*\|') |
+        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+$audioTableParams = @(Get-ParamNames (Join-Path $repo "Compress-Audio.ps1"))
+$audioTableGhosts = @($audioTableRows | Where-Object { $audioTableParams -notcontains $_ })
+$audioTableMissing = @($audioTableParams | Where-Object { $audioTableRows -notcontains $_ })
+Assert-That (($audioTableRows.Count -gt 18) -and ($audioTableGhosts.Count -eq 0)) `
+    "引擎参数 / 音频落点表没有脚本不认识的参数" `
+    ("幽灵：" + ($audioTableGhosts -join "、") + "（表里 " + $audioTableRows.Count + " 行）")
+Assert-That ($audioTableMissing.Count -eq 0) `
+    "引擎参数 / 音频每个参数都在落点表里有一行" `
+    ("漏写：" + ($audioTableMissing -join "、"))
+
 # 9.13 模式表：queue/modes.json ↔ QUICKSTART 模式对照 ↔ queue/README 的 --mode 行（V3.29.68）。
 # 模式是"数据"不是代码：改 modes.json 就换了 profile / 收益门槛 / AMF QP，而用户是照 QUICKSTART
 # 那张表敲的。以前只有电影 QP 一条被咬住（9.5），模式本身增删、短名改动全靠人盯。
