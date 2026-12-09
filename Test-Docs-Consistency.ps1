@@ -217,6 +217,49 @@ Assert-That (($eventDocTokens.Count -gt 40) -and ($eventGhosts.Count -eq 0)) `
     "事件 / 文档里写的事件名在源码里都存在" `
     ("幽灵：" + ($eventGhosts -join "、") + "（文档侧 " + $eventDocTokens.Count + " 个）")
 
+# 6.2 CODE-MAP / ARCHITECTURE 里点名的 PowerShell 函数必须真的定义了（V3.29.77）。
+# 这类失效最难自己发现：函数改名或删掉，文档里的 `Get-OutputTarget` 还写着，读文档的人照着找找不到。
+# 实测抓出 3 个：`Get-InputSpecs`（图片侧从来没有这个名字，装载的是 `$script:InputSpecs`）、
+# `Test-ImageSourceUnchanged`（从未存在，判定实际在 `Get-ResumeDecision` 里）、
+# `Quote-WindowsArgument`（V3.29.31 已删除，文档还当现役分区写）。
+# 三条排除规则，都写在断言里而不是散在数据里：
+#  (a) 文档明确标"已删/已移除"的行不算——讲历史的那行本来就该留（`已删除` 也命中 `已删`）；
+#  (b) 同名的 `<名字>.ps1` 存在时按"脚本名"理解（`Search-Logs` 指向 Search-Logs.ps1）；
+#  (c) 真 PowerShell 命令（Move-Item 之类）进白名单——文档讲取舍时会提到它们。
+$funcNameDocs = @('docs\CODE-MAP.md', 'docs\ARCHITECTURE-V3.30.md')
+$funcNameCandidates = @()
+foreach ($funcNameDoc in $funcNameDocs) {
+    $funcNamePath = Join-Path $repo $funcNameDoc
+    if (-not (Test-Path -LiteralPath $funcNamePath -PathType Leaf)) { continue }
+    foreach ($funcNameLine in Get-Content -LiteralPath $funcNamePath) {
+        if ($funcNameLine -match '已删|已移除') { continue }
+        foreach ($funcNameMatch in [regex]::Matches($funcNameLine, '`([A-Z][a-z]+-[A-Z][A-Za-z0-9]+)`')) {
+            $funcNameCandidates += $funcNameMatch.Groups[1].Value
+        }
+    }
+}
+$funcNameCandidates = @($funcNameCandidates | Sort-Object -Unique)
+$definedFunctions = [System.Collections.Generic.HashSet[string]]::new()
+foreach ($funcSourceText in @(@(Get-ChildItem -LiteralPath $repo -Filter *.ps1 -File) +
+            @(Get-ChildItem -LiteralPath (Join-Path $repo 'lib') -Filter *.ps1 -File) |
+        ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw })) {
+    foreach ($funcDefMatch in [regex]::Matches($funcSourceText, '(?m)^\s*function\s+([A-Za-z][\w-]+)')) {
+        [void]$definedFunctions.Add($funcDefMatch.Groups[1].Value)
+    }
+}
+$funcNameBuiltins = @('Add-Content', 'Add-Type', 'Clear-Content', 'Copy-Item', 'Get-ChildItem', 'Get-Content',
+    'Get-Date', 'Get-Item', 'Get-ItemProperty', 'Invoke-Expression', 'Join-Path', 'Measure-Command', 'Move-Item',
+    'New-Item', 'Out-File', 'Out-Null', 'Remove-Item', 'Rename-Item', 'Select-Object', 'Set-Content', 'Set-Item',
+    'Set-StrictMode', 'Sort-Object', 'Split-Path', 'Start-Process', 'Stop-Process', 'Test-Path', 'Where-Object',
+    'Write-Error', 'Write-Host', 'Write-Output', 'Write-Warning')
+$funcNameGhosts = @($funcNameCandidates | Where-Object {
+        (-not $definedFunctions.Contains($_)) -and
+        ($funcNameBuiltins -notcontains $_) -and
+        (-not (Test-Path -LiteralPath (Join-Path $repo ($_ + '.ps1')) -PathType Leaf)) })
+Assert-That (($funcNameCandidates.Count -gt 60) -and ($funcNameGhosts.Count -eq 0)) `
+    "文档 / CODE-MAP 点名的 PowerShell 函数都定义了" `
+    ("找不到定义：" + ($funcNameGhosts -join "、") + "（候选 " + $funcNameCandidates.Count + " 个）")
+
 # ----------------------------------------------
 # 7. 测试计数：脚本里的 TEST-COUNT ↔ README / CODE-MAP 的"N 项"
 # ----------------------------------------------

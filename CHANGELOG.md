@@ -1,5 +1,13 @@
 # Changelog
 
+## V3.29.77 — 文档点名的函数必须真有定义（2026-12-10）
+
+- **一类最难自查的失效**：`CODE-MAP` 与 `ARCHITECTURE` 里到处是 `Get-OutputTarget` 这种定位（§2 分区表、§10.2 函数边界、§11 队列成员）。函数一改名或删掉，文档里的名字就变成空气，读文档的人照着找不到；写文档的人不会回头改。人工核对靠运气，V3.29.70 那次就是手查才发现 `StyleCatalog.cs` 与 `PreflightService.RunAsync` 根本不存在。
+- **新增一项**：两份文档里反引号包的 PowerShell 形态标识（`Verb-Noun`，共 118 个候选）都要在全仓 `.ps1` 里有 `function` 定义。三条排除规则写在断言里而不是散在数据里——(a) 文档明确标"已删/已移除"的行不算（讲历史的那行本来就该留）；(b) 同名 `<名字>.ps1` 存在时按"脚本名"理解（`Search-Logs` 指 `Search-Logs.ps1`）；(c) 真 PowerShell 命令（`Move-Item`、`Stop-Process`、`Write-Warning` 等 31 个）进白名单。
+- **实测抓出 3 个，都改了**：`Get-InputSpecs`（图片侧从来没有这个名字，实际是装载 `$script:InputSpecs` 列表）、`Test-ImageSourceUnchanged`（从未存在，"源是否变了"的判定在 `Get-ResumeDecision` 里）、`Quote-WindowsArgument`（V3.29.31 就删了，`Test-NativeArgQuoting.ps1` 还在断言它不许出现，文档却把它当现役分区写）。
+- **只查这一侧**：C# 成员（`Xxx.Method()`）暂不纳入——`CODE-MAP` §11 的成员名与类型/属性名混在一起，静态区分会造出假红；真正的跨语言校验要等 `queue` 侧有自己的成员清单。
+- 文档一致性 85 → 86 项。反向验证：把 `CODE-MAP` 里的 `Get-OutputTarget` 改成 `Get-OutputTargetX`，报"找不到定义：Get-OutputTargetX"，按原字节还原后全绿。
+
 ## V3.29.76 — 文档里的事件标识必须在源码里存在（2026-12-10）
 
 - **原来的 §6 只查格式**：`Write-Log` 的事件标识是不是 kebab-case。格式对、名字假，一样过。图片方案文档里那条"事件序列"就是从视频侧整段照抄的——`transform-start`、`validation-start`、`validation-passed`、`validation-failed` 图片引擎从未发出过一个（`Compress-Image.ps1` 里 0 命中），`batch-scan`、`source-probe` 也只存在于视频引擎。
