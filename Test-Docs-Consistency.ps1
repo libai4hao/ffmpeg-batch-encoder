@@ -596,6 +596,27 @@ $archCount = if ($archCountMatch.Success) { [int]$archCountMatch.Groups[1].Value
 Assert-That ($archCount -eq $diskTestScripts.Count) "磁盘计数 / ARCHITECTURE 的测试脚本总数" (
     "文档写 $archCount，磁盘上是 $($diskTestScripts.Count)（加删 Test-*.ps1 要同步这句）")
 
+# 9.12 引擎参数不许"加了没人知道"（V3.29.66）。
+# §2 只对账视频参数 ↔ CODE-MAP §6（双向、逐条）；图片 37 个、音频 21 个参数没有任何契约——
+# 给引擎加一个参数、忘记写文档，全仓不会有断言响。今天三者都是 0 缺失，所以这条能直接立住。
+# 只查"至少被现行文档提到一次"，不替代 §6 的落点表（那要逐个写行为，得跟代码一起审）；
+# 历史快照（CHANGELOG / REVIEW-HISTORY / 评审记录）不算现行文档。
+$currentDocs = @('README.md', 'docs\USAGE.md', 'docs\CODE-MAP.md', 'docs\CLI-AND-TUI-USAGE.md', 'docs\QUICKSTART.md', 'queue\README.md')
+$docsBlob = (@($currentDocs | ForEach-Object { Join-Path $repo $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        ForEach-Object { Get-Content -LiteralPath $_ -Raw }) -join "`n")
+function Get-UndocumentedParams([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @("<缺文件>$([IO.Path]::GetFileName($Path))") }
+    $names = @(Get-ParamNames $Path)
+    if ($names.Count -eq 0) { return @("<$([IO.Path]::GetFileName($Path)) 解析不出 param 块>") }
+    return @($names | Where-Object { $docsBlob -notmatch ('(?<![A-Za-z0-9_])-?' + [regex]::Escape($_) + '(?![A-Za-z0-9_])') })
+}
+$undocVideo = @(Get-UndocumentedParams $videoPath)
+$undocImage = @(Get-UndocumentedParams $imagePath)
+$undocAudio = @(Get-UndocumentedParams (Join-Path $repo "Compress-Audio.ps1"))
+Assert-That ($undocVideo.Count -eq 0) "引擎参数 / 视频参数都在现行文档里出现过" ("没写：" + ($undocVideo -join "、"))
+Assert-That ($undocImage.Count -eq 0) "引擎参数 / 图片参数都在现行文档里出现过" ("没写：" + ($undocImage -join "、"))
+Assert-That ($undocAudio.Count -eq 0) "引擎参数 / 音频参数都在现行文档里出现过" ("没写：" + ($undocAudio -join "、"))
+
 # 9.6 自计数：README 写的"N 项断言"必须等于本脚本实际断言数（含这一条自己）。
 # 没有它，9.1-9.4 只保证"几处互相一致"，而它们可以一起落后于实际断言数。
 $declaredTotal = if ($readmeDocCount.Success) { [int]$readmeDocCount.Groups[1].Value } else { -1 }

@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.65
+Package version: 3.29.66
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.65): 能数出来的数字改成数出来。ARCHITECTURE §6-D 那句"NN 个 `Test-*.ps1` 全过"是手写的——V3.29.63 加了一个测试脚本后从 54 改成 55，而磁盘上已经是 56，改了个寂寞。新增 9.11 两项：ARCHITECTURE 必须写得出这个总数；该总数必须等于磁盘实数（反向验证过：把 56 写成 57，当场报"文档写 57，磁盘上是 56"）。顺带把 §6-D 修到 56。文档一致性 50 → 52 项。
+Consistency (V3.29.66): 引擎参数不许"加了没人知道"。§2 只对账视频参数 ↔ CODE-MAP §6（双向逐条），图片 37 个、音频 21 个参数此前没有任何契约——给引擎加参数忘了写文档，全仓不会有断言响。新增 9.12 三项：三个引擎的每个参数至少要在现行文档（README / USAGE / CODE-MAP / CLI / QUICKSTART / queue/README，不含 CHANGELOG 与历史评审）里出现过一次。今天三者都是 0 缺失，所以这条直接立住；反向验证过（往 `Compress-Audio.ps1` 的 param 块塞一个 `-ProbeUndocumentedParam`，当场报"没写：ProbeUndocumentedParam"）。只查"提没提"，不替代 §6 的落点语义表。文档一致性 52 → 55 项。
