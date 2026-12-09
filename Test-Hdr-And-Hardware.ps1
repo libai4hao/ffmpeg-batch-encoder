@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 31
 # HDR10 直通 + 硬件解码参数装配测试。
 # 三部分：① 把 ffprobe 的分数型 mastering-display 换算成 x265 整数串的纯函数；
 # ② New-FfmpegArgs 的参数装配（HDR10 的 master-display/max-cll/hdr10/repeat-headers、

@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 25
 <#
 .SYNOPSIS
     Test-Audio-Encode.ps1 — V3.23.0 音频引擎编码/验证/发布测试（Task 4）。

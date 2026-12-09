@@ -325,7 +325,16 @@ $countedTests = @(
     @{ Name = "Test-Image-Timeout.ps1"; StaticReliable = $false },
     @{ Name = "Test-Log-Directory.ps1"; StaticReliable = $false },
     @{ Name = "Test-Stability-Bounds.ps1"; StaticReliable = $false },
-    @{ Name = "Test-Upload-Fit.ps1"; StaticReliable = $true }
+    @{ Name = "Test-Upload-Fit.ps1"; StaticReliable = $true },
+    # V3.29.86：第二批"离线、能真跑、汇总行里就有项数"的 6 个。数字全部真跑一遍取回，
+    # 断言写在循环/分支里（静态行数 ≠ 运行数），所以 StaticReliable 全为 $false：
+    # 只比"标记唯一"与"文档数字等于标记"。
+    @{ Name = "Test-Engine-Contract.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Audio-Routing.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Audio-Encode.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Hdr-And-Hardware.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Interlace-Detection.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Gpu-Counters.ps1"; StaticReliable = $false }
 )
 foreach ($spec in $countedTests) {
     $name = $spec["Name"]

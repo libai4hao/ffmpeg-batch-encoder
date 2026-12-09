@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.85
+Package version: 3.29.86
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.85): README 的文件索引第一次双向查。以前没有任何断言保证 README 写的脚本名真实存在，也没人保证根目录新增的脚本进了 README 索引。新增 9.21 两条：README 里出现的 `.ps1` / `.md` 名字必须在仓库里找得到（白名单两条都写明理由：`Run-ImageBatch.ps1` 在"还没做"那句里、`START-NIGHT-BATCH.ps1` 是让用户复制 example 出来的本地文件）；根目录每个 `.ps1` 必须在 README 出现。首个真错：`Test-Fault-Injection.ps1` 只在命令示例里出现过，目录索引漏了它，已补条目。文档一致性 105 → 107 项。
+Consistency (V3.29.86): 给 6 个测试脚本补上 `# TEST-COUNT`，纳入"标记 ↔ 文档数字"的校验（30 → 36 个）。这 6 个都是离线、能真跑的：`Test-Engine-Contract` 42、`Test-Audio-Routing` 15、`Test-Audio-Encode` 25、`Test-Hdr-And-Hardware` 31、`Test-Interlace-Detection` 24、`Test-Gpu-Counters` 111，数字全部真跑一遍取回，不是从文档抄的。副产品：`Test-Engine-Contract.ps1` 此前根本没有 `#Requires -Version 7.0`，已补。`Test-Gpu-Counters` 的 README 条目原写"111 项断言（其中 8 项来自真实采样）"，两个数字会被契约当成互相矛盾，改成"8 条…不占额"。剩下 20 个测试脚本待补。文档一致性 107 → 113 项。

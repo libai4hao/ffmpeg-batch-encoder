@@ -1,5 +1,14 @@
 # Changelog
 
+## V3.29.86 — 第二批 TEST-COUNT：6 个脚本、真跑取真值（2026-12-10）
+
+- **补的是"文档写不了项数"的根**：56 个 `Test-*.ps1` 里只有 30 个带 `# TEST-COUNT`，剩下 26 个连自己多少项都说不清，9.7 那条"标记 ↔ 文档 N 项"对它们完全不生效。这批先收 6 个离线、能真跑、汇总行里本来就有项数的。
+- **数字全部真跑一遍取回**：`Test-Engine-Contract` 42（42 条 `[PASS]`）、`Test-Audio-Routing` 15（脚本自报 PASS 15）、`Test-Audio-Encode` 25、`Test-Hdr-And-Hardware` 31、`Test-Interlace-Detection` 24、`Test-Gpu-Counters` 111（含 8 条真实采样）。没有一个是从 README 抄的。
+- **两个副产品**：① `Test-Engine-Contract.ps1` 此前**没有** `#Requires -Version 7.0`，补上（仓库其他脚本都有）；② `Test-Gpu-Counters` 的 README 条目写"111 项断言（其中 8 项来自真实采样）"，两个"项"会被契约判成自相矛盾，改成"8 条…不占额"。
+- **口径**：6 个都标 `StaticReliable = $false`——断言写在循环与分支里，静态行数不等于运行数，只比"标记唯一"与"文档数字等于标记"。
+- **反向验证**：把 `Test-Audio-Routing.ps1` 的标记改成 16 → "计数 / Test-Audio-Routing.ps1" 报红（README 写 15、标记 16）；还原后 113/113 全绿。
+- 文档一致性 107 → 113 项（每个脚本一条断言），四处计数同步；版本六处与 VERSION.txt 说明整行替换。剩 20 个测试脚本待补。
+
 ## V3.29.85 — README 文件索引双向：漏了一个脚本（2026-12-10）
 
 - **缺口**：README 的脚本索引是"仓库里有什么"的唯一入口，但契约从没查过它——脚本改名删除后条目留着，用户照着敲就是找不到文件；新加脚本没进索引，用户根本不知道它存在。

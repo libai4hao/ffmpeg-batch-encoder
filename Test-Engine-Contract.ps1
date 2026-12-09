@@ -1,4 +1,6 @@
-﻿<#
+﻿#Requires -Version 7.0
+# TEST-COUNT: 42
+<#
 .SYNOPSIS
     引擎机器接口契约头的回归（V3.29.54，R3/§4.6）：三个引擎的 progress 每行与 result 顶层都带
     schemaVersion 与 engine。

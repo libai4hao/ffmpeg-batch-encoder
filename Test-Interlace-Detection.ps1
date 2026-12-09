@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 24
 # 隔行探测测试：一部分是纯函数的判定阈值，一部分是真的用 FFmpeg 的 idet 跑出来的计数要能被
 # Get-InterlaceReading 正确解析。前者防"阈值随手改"，后者防"idet 输出格式变了却没人发现"。
 # 需要 FFmpeg；不需要 GPU、不需要 libvips。

@@ -1,4 +1,5 @@
 ﻿#Requires -Version 7.0
+# TEST-COUNT: 15
 <#
 .SYNOPSIS
     Test-Audio-Routing.ps1 — V3.23.0 音频引擎探测与预设路由测试（Task 3）。
