@@ -1,4 +1,4 @@
-# V3.30 架构与方案（基于 V3.29.20 代码核对）
+﻿# V3.30 架构与方案（基于 V3.29.20 代码核对）
 
 - 日期：2026-12-07（修订版；上一版基线 V3.29.15）
 - 核对对象：工作区 `main` @ `d423e9f`，包版本 3.29.20（`VERSION.txt`）
@@ -184,7 +184,7 @@
   3. 紧挨产物的 `<产物>.<后缀>.json`（视频 3.29.16、图片 3.29.20、音频 3.29.21）
 - **写入**只写主目录。命中旧位置的清单用于续跑判定；该产物下次成功发布时在主目录写新清单。视频/音频/图片在发布后都删掉该产物旁的旧 sidecar（`Compress-Video.ps1:2569-2573`、音频 3.29.21、`Compress-Image.ps1:2167-2181` 的 V3.29.24）——三引擎同口径，此项已完成。
 - **音频先补回退**（P1-1）：与图片同形，8 行，含发布时清理旁车。**已完成（V3.29.21）**，Run M/N 盯着。
-- **冲突**：主目录优先；否则以"清单记录的产物大小/源指纹与现状一致"者为准；两份旧清单互相矛盾 → 按未托管处理。
+- **冲突**（**V3.29.59 已落地**）：主目录优先；否则以"清单记录的产物大小/源指纹与现状一致"者为准；两份旧清单互相矛盾 → 按未托管处理。落地口径：读取链收进 `lib\Fbe.Common.ps1` 的 `Get-ManifestChain`（三引擎只调用这一处），主目录有清单就直接用、不看副本；主目录没有时把历史目录与旁车的副本收齐两两比对**判据字段**（`$script:ManifestSignatureFields`：产物/源字节数与源指纹、编码参数散列、模式与预设等；**刻意不含** `completedAt` / `jobId` / `kitVersion`，它们一变就整份不同，会把同一份清单的副本误判成矛盾），只比两边都有的字段，一个共同字段都没有也算矛盾。矛盾时 `State=conflict`、返回一个不存在的规范路径（调用方自然走 `SKIPPED_UNTRACKED_EXISTING`），并记 `file-skip-manifest-conflict` 事件说明差在哪个字段；给了 `-Overwrite` 也不覆盖，仍要 `-ReplaceUntracked` 显式放行。
 - 作用范围：三引擎 + 源文件旁模式（3.29.20 起三种媒体都走中央目录）；外部输出模式的清单仍在产物旁。
 - 自检同步（V3.29.22 已落地）：`SelfTest` 断言"清单落在快照记录的 `ManifestDirectory`"与"改日志目录后仍不变"，并加解析优先级（种子 / 默认根 / 快照值）。
 
@@ -231,7 +231,7 @@
 6. 迁移不删除：旧清单文件的存在性与哈希不变（引擎只清"该产物旁"那一份）。
 7. `SchemaVersion` 高于当前：拒绝加载，快照未被改动。
 
-> 3.29.22 已覆盖：1（音频 Run M/N 的等价形态）、2（自检断言改日志目录后 `-ManifestDirectory` 不变）、5 的守卫代码（失败分支需实机验证）。3.29.23 已覆盖 7（`CoreSchemaChecks`：过高拒绝且原文件不动、过低迁移且留 `.bak`）。3.29.53 追加覆盖 6（迁移不删除：历史链只读、清单文件不搬不删；`Test-Manifest-Chain.ps1` 24 项三引擎）。3/4 仍待 R1 余下项与 R3 契约层。
+> 3.29.22 已覆盖：1（音频 Run M/N 的等价形态）、2（自检断言改日志目录后 `-ManifestDirectory` 不变）、5 的守卫代码（失败分支需实机验证）。3.29.23 已覆盖 7（`CoreSchemaChecks`：过高拒绝且原文件不动、过低迁移且留 `.bak`）。3.29.53 追加覆盖 6（迁移不删除：历史链只读、清单文件不搬不删；`Test-Manifest-Chain.ps1` 24 项三引擎）。3.29.59 覆盖 3（主目录没有清单、历史链里两份副本矛盾 → `SKIPPED_UNTRACKED_EXISTING` 且记 `file-skip-manifest-conflict`；同一文件的 60 项用例里另含"两份副本一致照旧复用"与"主目录优先，历史副本矛盾不影响"的反向面）。4 仍待 R1 余下项。
 
 **B. IPC（R2）**
 1. `add --overwrite --replace-untracked --order as-added --chunk-size 4 --audio-fallback reencode` 每项都生效（与直接路径逐项对齐）。
@@ -251,7 +251,7 @@
 
 > V3.29.54 覆盖 1、2：三引擎成功 / 跳过 / 坏输入三条路径的 result 与 progress 逐行带 `schemaVersion=1` + `engine`（`Test-Engine-Contract.ps1`；取消路径的 result 由 `SelfTest` E4 的取消用例间接覆盖）；`schemaVersion=99` 的注入断言走了真实派发链（假引擎写文件 → `EngineRunner` 读 → 段落 Failed + `engine-contract-rejected` 事件）。V3.29.55 覆盖 3：`PackVersion` 的四档判定各有自检项，Block 用假引擎验"marker 文件没出现"即真的没起进程。
 
-**D. 既有回归**：`selftest`（核心 231，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（254）、`Test-Docs-Consistency.ps1`（44 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、53 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
+**D. 既有回归**：`selftest`（核心 231，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（254）、`Test-Docs-Consistency.ps1`（45 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、53 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
 
 ## 7. 不做
 

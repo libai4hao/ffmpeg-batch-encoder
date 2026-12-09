@@ -440,6 +440,9 @@ if ($OutputMode -eq "source" -and -not [string]::IsNullOrWhiteSpace($OutputPath)
 
 # V3.29.20：清单集中存放（与视频/音频同一套解析）。只影响清单读写落点。
 $script:ManifestRoot = ""
+# V3.29.59：最近一次清单读取链的结论（main/legacy/conflict/none）与矛盾说明，供无主分支说清原因。
+$script:ManifestChainState = ""
+$script:ManifestChainConflict = ""
 if (-not [string]::IsNullOrWhiteSpace($ManifestDirectory)) {
     $manifestDirFull = ""
     $resolvedManifestDir = Resolve-Path -LiteralPath $ManifestDirectory -ErrorAction SilentlyContinue
@@ -1643,15 +1646,12 @@ function Get-ManifestPath([string]$Dest) {
 function Get-ExistingManifestPath([string]$Dest) {
     # 读的落点回退：主目录 → 历史主目录（<主目录>\.legacy-dirs.txt，V3.29.53）→ 产物旁旧清单。
     # 只影响"读"：写仍写 Get-ManifestPath 算出的规范位置，避免已有产物被当成无主。
-    $canonical = Get-ManifestPath $Dest
-    if (Test-Path -LiteralPath $canonical -PathType Leaf) { return $canonical }
-    foreach ($root in (Get-LegacyManifestRoots $script:ManifestRoot)) {
-        $older = Get-CentralManifestFilePath $root $Dest ".image-batch.json"
-        if (Test-Path -LiteralPath $older -PathType Leaf) { return $older }
-    }
-    $legacy = $Dest + ".image-batch.json"
-    if ($legacy -ne $canonical -and (Test-Path -LiteralPath $legacy -PathType Leaf)) { return $legacy }
-    return $canonical
+    # V3.29.59：多份历史副本互相矛盾时按未托管处理（§4.5），返回规范位置（不存在）。
+    $chain = Get-ManifestChain $script:ManifestRoot $Dest ".image-batch.json"
+    $script:ManifestChainState = $chain.State
+    $script:ManifestChainConflict = $chain.Detail
+    if ($chain.State -eq 'conflict') { return (Get-ManifestPath $Dest) }
+    return $chain.Path
 }
 
 function Read-ImageManifest([string]$Dest) {
@@ -1808,6 +1808,11 @@ function Get-ResumeDecision([string]$Dest, [string]$SourcePath, [string]$PolicyS
     # 全对上 → exists（复用）。只有 -Overwrite 才无条件重压，调用方负责。
     $manifest = Read-ImageManifest $Dest
     if ($null -eq $manifest) {
+        if ($script:ManifestChainState -eq 'conflict') {
+            # §4.5：多份旧清单互相矛盾 → 不采信任一份，按未托管处理并说清矛盾在哪。
+            Write-Log "目标文件的多份来源清单互相矛盾：$($script:ManifestChainConflict)；按未托管处理：$Dest" 'WARN' 'file-skip-manifest-conflict' @{ output=$Dest; detail=$script:ManifestChainConflict }
+            return [pscustomobject]@{ Status = "SKIPPED_UNTRACKED_EXISTING"; Reason = "目标已存在，多份旧清单互相矛盾（$($script:ManifestChainConflict)），不采信任一份；确认后加 -ReplaceUntracked"; Manifest = $null; ValidationLevel = "UNKNOWN" }
+        }
         return [pscustomobject]@{ Status = "SKIPPED_UNTRACKED_EXISTING"; Reason = "目标已存在但没有清单，无法证明是本源的产物；源目录模式下 -Overwrite 也不覆盖，确认后加 -ReplaceUntracked"; Manifest = $null; ValidationLevel = "UNKNOWN" }
     }
     $schema = 0

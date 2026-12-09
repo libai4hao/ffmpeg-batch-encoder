@@ -1,5 +1,25 @@
 # Changelog
 
+## V3.29.59 — R3 验收第 1 项：清单冲突按未托管（2026-12-09）
+
+§4.5 最后一句"两份旧清单互相矛盾 → 按未托管处理"之前只有文档，没有代码。读取链有主目录、历史主目录、产物旁三层，用户的清单目录换过几次、机器搬过之后，同一个产物可能在三层里各留一份副本；这几份副本如果指向不同的压制（上次压坏的一半、另一份源的记录、手改过的清单），拿其中任意一份去判"可以复用"就是拿错依据。
+
+**做法：读取链收成一份实现。** `lib\Fbe.Common.ps1` 新增 `Get-ManifestChain`，三引擎的 `Get-ExistingManifestPath` / `Get-ExistingAudioManifestPath` 从"自己按顺序找第一份"改成调用它。规则：
+
+- 主目录里有清单 → 直接用，副本再多也不看（主目录优先）；
+- 主目录没有、历史目录与旁车只有一份 → 用那一份（V3.29.53 的语义不变）；
+- 有多份 → 两两比对**判据字段**（`outputBytes` / `sourceBytes` / `sourceSha256` / `sourceLastWriteUtcTicks` / `fingerprintMode` / `encoderParamHash` / `profile` / `encoder` / `crf` / `preset` / `targetFormat` / `quality` / 输出宽高与时长）。这里刻意排除 `completedAt` / `jobId` / `kitVersion`：它们一变整份就不同，同一份清单的两个副本会被冤枉成矛盾。只比两边都有的字段（旧版清单缺字段很常见），一个共同字段都没有也算矛盾——那等于没有任何证据说明是同一份产物。
+
+矛盾时 `State=conflict`，返回一个**不存在的规范路径**，调用方自然落到原来的"目标存在但没清单"分支（`SKIPPED_UNTRACKED_EXISTING`）：不给 `-Overwrite` 也不给 `-ReplaceUntracked` 时一律不覆盖，出路与以前一致（只删这一个产物后重跑，或显式 `-ReplaceUntracked`）。三引擎各在自己的无主分支前加一条说明，并记 `file-skip-manifest-conflict` 事件，`detail` 里写着差在哪个字段、哪两份文件。
+
+**回归。** `Test-Manifest-Chain.ps1` 24 → 60 项：每个引擎增加三步——两份副本矛盾（改一个判据字段）→ 必须 `SKIPPED_UNTRACKED_EXISTING`、不能判成可复用、必须留下冲突事件、产物字节不变；两份副本逐字一致 → 仍要 `SKIPPED_EXISTS`（防止把正常情况误判成冲突）；主目录里放一份 → `SKIPPED_EXISTS` 且不报冲突（主目录优先）。顺手把测试里写死的 `-VipsPath` 改成按 `vips.exe` 实际位置推导。其余回归：`Test-Audio-Encode` 25、`Test-Image-Source-Output` 27、`Test-Video-Source-Output`、`Test-Engine-Contract` 42、`Test-Queue-Machine-Interface` 38、`selftest` 231 / `--engines` 254、`Test-Docs-Consistency` 45/45（新增 `Test-Manifest-Chain.ps1` 的 `# TEST-COUNT: 60` 进计数契约）。
+
+**过程中抓到的两个真问题**：音频引擎的日志入口不叫 `Write-Log`（它只有 `Write-Event` + 报告 CSV），第一版冲突分支直接把它写成 `FAILED：The term 'Write-Log' is not recognized`——测试立刻点名，改成 `Write-Event` + 一行黄色控制台提示。另一个是"冲突事件按文件修改时间判"不成立：事件是按追加写进同一个 `events-*.jsonl` 的，文件时间是新的，里面的冲突行却是上一步的；改成比对条数基线。
+
+**顺带修掉一条与删除语义绑定的自检**：`包版本 :: 读不到版本` 原来靠 `File.Delete(VERSION.txt)` 造场景，在"删除被虚拟化的受管环境"里会变成假失败（`File.Delete` 不抛错、文件仍在，于是读到的还是 4.0.0）。改成另建一个空仓库目录，不依赖删除；自检项数仍是 231 / 254。
+
+**未做**：R3 另一个验收（默认日志目录不可写时回落到主目录）仍未做；`Repair-ResumeManifest.ps1` 还不会扫历史目录。
+
 ## V3.29.58 — §4.4 另一半：`QueueService` 按职责拆 partial + 克隆覆盖自检（2026-12-09）
 
 入口层（`--list` / `--stdin` / 发送到）做完之后，§4.4 只剩"入队这条车道自己还压在一个 1900 行的类里"。ARCHITECTURE §4.2 早就定了做法：**不拆程序集、不拆类型，只按职责拆 partial，每次拆一块**。

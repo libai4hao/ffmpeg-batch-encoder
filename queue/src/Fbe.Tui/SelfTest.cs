@@ -2280,8 +2280,11 @@ public static class SelfTest
 
         // 读不到版本（新装的开发树、或 VERSION.txt 被删）：不阻断，但必须说"没比对成"，
         // 不能静默当成"同代"——那等于假装检查过。
-        File.Delete(Path.Combine(repo, "VERSION.txt"));
-        var unknown = PackVersion.Compare(repo, "dev");
+        // 用"另建一个空仓库目录"造这个场景，不靠 File.Delete：受管环境里 DeleteFile 会返回成功而文件仍在
+        // （同 ProbeDeleteWorks 那条注释），拿"删了还在"去判会把它记成缺陷。
+        var missingRepo = Path.Combine(state, "pack-version-repo-missing");
+        Directory.CreateDirectory(missingRepo);
+        var unknown = PackVersion.Compare(missingRepo, "dev");
         Add("包版本", "读不到版本（无 VERSION.txt / dev 构建）：Unknown 且不阻断",
             unknown.Level == PackVersionLevel.Unknown && !unknown.BlocksDispatch && unknown.RepoVersion is null,
             $"等级={unknown.Level} 消息={unknown.Message}");

@@ -172,6 +172,87 @@ function Format-ManifestNamePart([string]$Name) {
     return ($Name.Substring(0, $head) + "~" + $Name.Substring($tail))
 }
 
+# 清单"同一次压制"的判据字段（V3.29.59，ARCHITECTURE §4.5 冲突规则）。
+# 只放"同一次压制必然相等、不同次压制必然有差"的字段：产物字节数、源字节数/指纹、编码参数散列、
+# 模式与预设。刻意不含 completedAt / jobId / kitVersion —— 它们一变就整份不同，会把
+# "同一份清单的两个副本"误判成矛盾。字段在只在一份里出现时跳过比对（旧版清单缺字段很常见）。
+$script:ManifestSignatureFields = @(
+    'outputBytes', 'sourceBytes', 'sourceSha256', 'sourceLastWriteUtcTicks', 'fingerprintMode',
+    'encoderParamHash', 'profile', 'encoder', 'crf', 'preset', 'targetFormat', 'quality',
+    'outputWidth', 'outputHeight', 'outputDurationSeconds'
+)
+
+function Get-ManifestSignature([string]$Path) {
+    # 读一份清单的判据字段；读不动/不是 JSON 返回 $null（调用方按"矛盾"处理：无法证明同源）。
+    try {
+        $text = [IO.File]::ReadAllText($Path)
+        $document = $text | ConvertFrom-Json
+    } catch { return $null }
+    $fields = @{}
+    foreach ($name in $script:ManifestSignatureFields) {
+        $property = $document.PSObject.Properties[$name]
+        if ($null -ne $property -and $null -ne $property.Value) { $fields[$name] = $property.Value }
+    }
+    return $fields
+}
+
+function Compare-ManifestProvenance([string]$Left, [string]$Right) {
+    # 两份清单是否互相矛盾：返回 $null = 不矛盾（可能字段各不相同但共同字段一致），否则返回一句说明。
+    # 只有两边都有的字段才比；一个共同字段都没有时按矛盾处理 —— 那等于"没有任何证据说明是同一份产物"。
+    $leftFields = Get-ManifestSignature $Left
+    $rightFields = Get-ManifestSignature $Right
+    if ($null -eq $leftFields) { return "读不动或不是清单：$Left" }
+    if ($null -eq $rightFields) { return "读不动或不是清单：$Right" }
+    $common = 0
+    foreach ($name in $script:ManifestSignatureFields) {
+        if (-not $leftFields.ContainsKey($name) -or -not $rightFields.ContainsKey($name)) { continue }
+        $common++
+        if ([string]$leftFields[$name] -ne [string]$rightFields[$name]) {
+            return ("{0}：{1} vs {2}（{3} / {4}）" -f $name, $leftFields[$name], $rightFields[$name],
+                (Split-Path -Leaf $Left), (Split-Path -Leaf $Right))
+        }
+    }
+    if ($common -eq 0) {
+        return ("两份清单没有可比的字段（{0} / {1}）" -f (Split-Path -Leaf $Left), (Split-Path -Leaf $Right))
+    }
+    return $null
+}
+
+function Get-ManifestChain([string]$Root, [string]$Dest, [string]$Suffix) {
+    # 清单读取链的唯一实现（V3.29.59，§4.5）：主目录 → 历史主目录 → 产物旁 sidecar。
+    # 三层里可能同时存在同一份清单的多个副本（换过主目录、搬过机器、升级时留下的 sidecar）。
+    # 规则：
+    #   * 主目录里有 → 直接用（主目录优先，副本再多也不影响）；
+    #   * 主目录没有、历史/sidecar 只有一份 → 用那一份；
+    #   * 主目录没有、历史/sidecar 有多份且互相矛盾 → State=conflict、Path 指向一个不存在的规范位置，
+    #     调用方按"未托管"处理（宁可让用户显式 -Overwrite / -ReplaceUntracked，也不拿一份对不上的清单
+    #     去判"可以复用"——那会把上次压坏或另一份源的记录当成这次的依据）。
+    # 返回 { Path, State = main|legacy|conflict|none, Copied, Detail }。
+    $canonical = if ([string]::IsNullOrWhiteSpace($Root)) { $Dest + $Suffix } else { Get-CentralManifestFilePath $Root $Dest $Suffix }
+    if (Test-Path -LiteralPath $canonical -PathType Leaf) {
+        return [pscustomobject]@{ Path = $canonical; State = 'main'; Copied = @(); Detail = '' }
+    }
+    $older = New-Object System.Collections.Generic.List[string]
+    foreach ($legacyRoot in (Get-LegacyManifestRoots $Root)) {
+        $candidate = Get-CentralManifestFilePath $legacyRoot $Dest $Suffix
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $older.Add($candidate) }
+    }
+    $sidecar = $Dest + $Suffix
+    if ($sidecar -ne $canonical -and (Test-Path -LiteralPath $sidecar -PathType Leaf)) { $older.Add($sidecar) }
+    if ($older.Count -eq 0) {
+        return [pscustomobject]@{ Path = $canonical; State = 'none'; Copied = @(); Detail = '' }
+    }
+    for ($i = 0; $i -lt $older.Count; $i++) {
+        for ($j = $i + 1; $j -lt $older.Count; $j++) {
+            $difference = Compare-ManifestProvenance $older[$i] $older[$j]
+            if ($null -ne $difference) {
+                return [pscustomobject]@{ Path = $canonical; State = 'conflict'; Copied = $older.ToArray(); Detail = $difference }
+            }
+        }
+    }
+    return [pscustomobject]@{ Path = $older[0]; State = 'legacy'; Copied = $older.ToArray(); Detail = '' }
+}
+
 function Resolve-StageTimeout {
     # 把"配置值"翻译成"本次实际用的秒数"。
     #   -1 = 自动：按媒体时长推导（长视频给长上限，短视频给最小兜底），0 = 明确不限时，>0 = 固定值。

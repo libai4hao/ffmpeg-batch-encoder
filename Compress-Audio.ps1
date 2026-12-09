@@ -69,6 +69,9 @@ if ($OutputMode -eq 'external' -and -not $OutputPath) {
 }
 # V3.29.20：清单集中存放（与视频引擎同一套解析）。只影响 sidecar 落点，产物与临时文件不变。
 $script:ManifestRoot = ""
+# V3.29.59：最近一次清单读取链的结论（main/legacy/conflict/none）与矛盾说明，供无主分支说清原因。
+$script:ManifestChainState = ""
+$script:ManifestChainConflict = ""
 if (-not [string]::IsNullOrWhiteSpace($ManifestDirectory)) {
     $manifestDirFull = ""
     $resolvedManifestDir = Resolve-Path -LiteralPath $ManifestDirectory -ErrorAction SilentlyContinue
@@ -264,15 +267,12 @@ function Get-ExistingAudioManifestPath([string]$Dest) {
     # V3.29.53 起顺序是：主目录 → 历史主目录（<主目录>\.legacy-dirs.txt）→ 产物旁 sidecar。
     # 写入口径不变，仍写 Get-AudioManifestPath 算出的规范位置；回退只影响"读"，
     # 避免已有产物被当成无主（升级后整批音频被判 SKIPPED_UNTRACKED_EXISTING）。
-    $canonical = Get-AudioManifestPath $Dest
-    if (Test-Path -LiteralPath $canonical -PathType Leaf) { return $canonical }
-    foreach ($root in (Get-LegacyManifestRoots $script:ManifestRoot)) {
-        $older = Get-CentralManifestFilePath $root $Dest ".audio-batch.json"
-        if (Test-Path -LiteralPath $older -PathType Leaf) { return $older }
-    }
-    $legacy = $Dest + ".audio-batch.json"
-    if ($legacy -ne $canonical -and (Test-Path -LiteralPath $legacy -PathType Leaf)) { return $legacy }
-    return $canonical
+    # V3.29.59：多份历史副本互相矛盾时按未托管处理（§4.5），返回规范位置（不存在）。
+    $chain = Get-ManifestChain $script:ManifestRoot $Dest ".audio-batch.json"
+    $script:ManifestChainState = $chain.State
+    $script:ManifestChainConflict = $chain.Detail
+    if ($chain.State -eq 'conflict') { return (Get-AudioManifestPath $Dest) }
+    return $chain.Path
 }
 
 function Get-AudioOutputTarget {
@@ -805,6 +805,14 @@ foreach ($file in $candidates) {
                     $destBytes = (Get-Item -LiteralPath $target.Dest).Length
                     if (-not (Test-Path -LiteralPath $existingSidecar)) {
                         $plan = @{ Status = 'SKIPPED_UNTRACKED_EXISTING'; Plan = ''; Reason = '目标已存在但无 sidecar，不覆盖；确认是产物后用 -ReplaceUntracked 显式替换' }
+                        if ($script:ManifestChainState -eq 'conflict') {
+                            # §4.5：多份旧清单互相矛盾 → 不采信任一份，按未托管处理并说清矛盾在哪。
+                            $plan.Reason = "目标已存在，多份旧清单互相矛盾（$($script:ManifestChainConflict)），不采信任一份；确认后用 -ReplaceUntracked 显式替换"
+                            Write-Event -Event 'file-skip-manifest-conflict' -File $target.Dest -Extra @{
+                                source = $file.FullName; output = $target.Dest; detail = $script:ManifestChainConflict
+                            }
+                            Write-Host ("目标文件的多份来源清单互相矛盾（{0}）；按未托管处理：{1}" -f $script:ManifestChainConflict, $target.Dest) -ForegroundColor Yellow
+                        }
                         $needsAttention++
                     }
                     elseif (Test-SidecarMatches -SidecarPath $existingSidecar -File $file -DestBytes $destBytes -FingerprintMode $ResumeFingerprint) {

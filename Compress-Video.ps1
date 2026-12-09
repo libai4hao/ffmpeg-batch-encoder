@@ -399,6 +399,9 @@ $script:SourceOutputMode = ($OutputMode -eq "source")
 # V3.29.14: 清单集中存放（队列在"源文件旁"模式下用来避免 sidecar 落进素材目录）。
 # 只影响清单的读写路径，产物、临时文件与续跑键都不变。
 $script:ManifestRoot = ""
+# V3.29.59：最近一次清单读取链的结论（main/legacy/conflict/none）与矛盾说明，供无主分支说清原因。
+$script:ManifestChainState = ""
+$script:ManifestChainConflict = ""
 if (-not [string]::IsNullOrWhiteSpace($ManifestDirectory)) {
     $manifestDirFull = ""
     $resolvedManifestDir = Resolve-Path -LiteralPath $ManifestDirectory -ErrorAction SilentlyContinue
@@ -2242,14 +2245,14 @@ function Get-ExistingManifestPath([string]$Dest, [string]$CanonicalPath) {
     #   3. 产物旁的 sidecar（历史写法、手工搬回来的归档）
     # 写入口径不变，仍写 Get-ManifestFilePath 算出的规范位置；回退只影响"读"，
     # 避免已有产物被误判成无主而白压一遍。
-    if (Test-Path -LiteralPath $CanonicalPath -PathType Leaf) { return $CanonicalPath }
-    foreach ($root in (Get-LegacyManifestRoots $script:ManifestRoot)) {
-        $older = Get-CentralManifestFilePath $root $Dest ".ffmpeg-batch.json"
-        if (Test-Path -LiteralPath $older -PathType Leaf) { return $older }
-    }
-    $legacy = $Dest + ".ffmpeg-batch.json"
-    if ($legacy -ne $CanonicalPath -and (Test-Path -LiteralPath $legacy -PathType Leaf)) { return $legacy }
-    return $CanonicalPath
+    # V3.29.59：三层里出现"同一产物、多份副本且互相矛盾"时按未托管处理（§4.5 冲突规则）：
+    # 主目录优先；主目录没有时，多份历史副本必须彼此一致才敢用，否则宁可让用户显式覆盖。
+    # 返回的路径在 conflict 下等于规范位置（不存在），调用方照旧按"没有清单"走 SKIPPED_UNTRACKED_EXISTING。
+    $chain = Get-ManifestChain $script:ManifestRoot $Dest ".ffmpeg-batch.json"
+    $script:ManifestChainState = $chain.State
+    $script:ManifestChainConflict = $chain.Detail
+    if ($chain.State -eq 'conflict') { return $CanonicalPath }
+    return $chain.Path
 }
 
 function Get-OutputTarget([System.IO.FileInfo]$File) {
@@ -2881,7 +2884,13 @@ function Test-ExistingOutput {
             } elseif (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
                 $skipReason = "EXISTING_OUTPUT_HAS_NO_PROVENANCE_SIDECAR"
                 $status = "SKIPPED_UNTRACKED_EXISTING"
-                Write-Log "目标文件可播放但缺少本工程来源清单，无法确认源文件/CRF/分辨率设置是否一致；确认要重新压制时，可只删除这一个输出文件后重跑（无需 -Overwrite 整批重压），或用 -Overwrite：$dest" "WARN" "file-skip-untracked" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
+                if ($script:ManifestChainState -eq 'conflict') {
+                    # §4.5：多份旧清单互相矛盾 —— 不采信任一份，按未托管处理并说清矛盾在哪。
+                    $skipReason = "EXISTING_OUTPUT_MANIFESTS_CONFLICT"
+                    Write-Log "目标文件有多份来源清单且互相矛盾（$($script:ManifestChainConflict)）；不采信任一份，按未托管处理。确认要重压时用 -Overwrite / -ReplaceUntracked：$dest" "WARN" "file-skip-manifest-conflict" @{ source=$File.FullName; output=$dest; status=$status; detail=$script:ManifestChainConflict; index=$Index; total=$Total }
+                } else {
+                    Write-Log "目标文件可播放但缺少本工程来源清单，无法确认源文件/CRF/分辨率设置是否一致；确认要重新压制时，可只删除这一个输出文件后重跑（无需 -Overwrite 整批重压），或用 -Overwrite：$dest" "WARN" "file-skip-untracked" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
+                }
             } else {
                 $existingManifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
                 $sourceTicks = [long]$File.LastWriteTimeUtc.Ticks
@@ -3263,9 +3272,14 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $untrackedExisting = $script:SourceOutputMode -and (Test-Path -LiteralPath $dest) -and
             -not (Test-Path -LiteralPath (Get-ExistingManifestPath $dest $manifestPath))
         $replaceUntrackedHere = $untrackedExisting -and [bool]$ReplaceUntracked
+        if ($untrackedExisting -and $script:ManifestChainState -eq 'conflict') {
+            # V3.29.59：矛盾清单不算"没有清单"的另一种运气——先说清为什么不认，再走原来的出路。
+            $skipReason = "EXISTING_OUTPUT_MANIFESTS_CONFLICT"
+            Write-Log "目标文件的多份来源清单互相矛盾（$($script:ManifestChainConflict)）；按未托管处理（即使给了 -Overwrite 也不覆盖）：$dest" "WARN" "file-skip-manifest-conflict" @{ source=$File.FullName; output=$dest; detail=$script:ManifestChainConflict; index=$Index; total=$Total }
+        }
         if ($untrackedExisting -and -not $replaceUntrackedHere -and $Overwrite) {
             $status = "SKIPPED_UNTRACKED_EXISTING"
-            $skipReason = "EXISTING_OUTPUT_HAS_NO_PROVENANCE_SIDECAR"
+            if ($skipReason -ne "EXISTING_OUTPUT_MANIFESTS_CONFLICT") { $skipReason = "EXISTING_OUTPUT_HAS_NO_PROVENANCE_SIDECAR" }
             Write-Log "目标文件缺少本工程来源清单，即使给了 -Overwrite 也不覆盖（可能是同名源文件）；确认要重压时只删除这一个输出文件后重跑，或显式加 -ReplaceUntracked：$dest" "WARN" "file-skip-untracked-overwrite" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total }
             return
         }
