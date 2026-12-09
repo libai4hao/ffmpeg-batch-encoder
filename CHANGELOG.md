@@ -1,5 +1,13 @@
 # Changelog
 
+## V3.29.87 — 文件名校验扩到五份文档（2026-12-10）
+
+- **9.22 的口径**：9.21 只管 README。QUICKSTART、CLI 用法、图片方案、CODE-MAP、ARCHITECTURE 里同样大量出现脚本名与文档名，改个名这些地方照样指向不存在的文件——现在一起查，共核对 100 多处 `.ps1` / `.md` 引用。
+- **顺带修掉 9.21 的一处误报源**：`Compress-Video/Audio/Image.ps1` 这种斜杠简写原来会被切成 `Image.ps1` 单独查，从而误报"文件不存在"；现在紧贴斜杠的名字不算引用。
+- **现状盘点**（全部为真跑）：QUICKSTART 11 处、CLI-AND-TUI-USAGE 24 处、图片方案 29 处、CODE-MAP 85 处、ARCHITECTURE 26 处，除 `Run-ImageBatch.ps1` 外全部命中真实文件。`Run-ImageBatch.ps1` 在三份文档里都明确写着"暂不做 / 决定不做"，进白名单并注明理由。
+- **反向验证**：把 QUICKSTART 里 `Test-Docs-Consistency.ps1` 改成 `Test-Docs-ConsistencyX.ps1` → 9.22 报红；还原后 114/114 全绿。
+- 文档一致性 113 → 114 项，四处计数同步；版本六处与 VERSION.txt 说明整行替换。
+
 ## V3.29.86 — 第二批 TEST-COUNT：6 个脚本、真跑取真值（2026-12-10）
 
 - **补的是"文档写不了项数"的根**：56 个 `Test-*.ps1` 里只有 30 个带 `# TEST-COUNT`，剩下 26 个连自己多少项都说不清，9.7 那条"标记 ↔ 文档 N 项"对它们完全不生效。这批先收 6 个离线、能真跑、汇总行里本来就有项数的。

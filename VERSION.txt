@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.86
+Package version: 3.29.87
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.86): 给 6 个测试脚本补上 `# TEST-COUNT`，纳入"标记 ↔ 文档数字"的校验（30 → 36 个）。这 6 个都是离线、能真跑的：`Test-Engine-Contract` 42、`Test-Audio-Routing` 15、`Test-Audio-Encode` 25、`Test-Hdr-And-Hardware` 31、`Test-Interlace-Detection` 24、`Test-Gpu-Counters` 111，数字全部真跑一遍取回，不是从文档抄的。副产品：`Test-Engine-Contract.ps1` 此前根本没有 `#Requires -Version 7.0`，已补。`Test-Gpu-Counters` 的 README 条目原写"111 项断言（其中 8 项来自真实采样）"，两个数字会被契约当成互相矛盾，改成"8 条…不占额"。剩下 20 个测试脚本待补。文档一致性 107 → 113 项。
+Consistency (V3.29.87): 9.21 的文件名双向从 README 扩到 QUICKSTART、CLI-AND-TUI-USAGE、IMAGE-COMPRESSION-PROJECT-PLAN、CODE-MAP、ARCHITECTURE 五份文档（9.22），共核对 100 多处 `.ps1` / `.md` 引用。顺带修了 9.21 的一处误报源：`Compress-Video/Audio/Image.ps1` 这种斜杠简写会被切成 `Image.ps1` 单独查，现在紧贴斜杠的名字不算。五份文档现状全干净，`Run-ImageBatch.ps1` 三处引用都明确写着"暂不做"，进白名单。文档一致性 113 → 114 项。

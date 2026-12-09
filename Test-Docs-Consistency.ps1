@@ -907,6 +907,30 @@ Assert-That (($rootScripts.Count -gt 40) -and ($rootScriptsMissing.Count -eq 0))
     "文件索引 / 根目录每个脚本都在 README 里露过一次面" `
     ("没写进 README：" + ($rootScriptsMissing -join "、") + "（根目录 " + $rootScripts.Count + " 个脚本）")
 
+# 9.22 其余文档的文件名引用（V3.29.87）。9.21 只管 README；QUICKSTART、CLI 用法、图片方案、CODE-MAP、
+# ARCHITECTURE 里同样大量出现脚本名与文档名，改个名这些地方照样指向不存在的文件。
+# 规则同 9.21：只查 .ps1/.md；名字前面紧贴斜杠的不算——`Compress-Video/Audio/Image.ps1` 这种简写
+# 不是完整文件名，单独查 `Image.ps1` 只会误报。
+$refDocs = @('docs\QUICKSTART.md', 'docs\CLI-AND-TUI-USAGE.md', 'docs\IMAGE-COMPRESSION-PROJECT-PLAN.md',
+    'docs\CODE-MAP.md', 'docs\ARCHITECTURE-V3.30.md')
+$refGhosts = New-Object System.Collections.Generic.List[string]
+$refChecked = 0
+foreach ($refDoc in $refDocs) {
+    $refPath = Join-Path $repo $refDoc
+    if (-not (Test-Path -LiteralPath $refPath -PathType Leaf)) { $refGhosts.Add("缺文档 $refDoc"); continue }
+    $refBody = Get-Content -LiteralPath $refPath -Raw
+    foreach ($refMatch in [regex]::Matches($refBody, '(?<![A-Za-z0-9_.\-/\\])([A-Za-z0-9_.\-]+\.(ps1|md))(?![A-Za-z0-9_.\-])')) {
+        $refName = $refMatch.Groups[1].Value
+        $refChecked++
+        if ($repoFileNames -notcontains $refName -and $fileGhostWhitelist -notcontains $refName) {
+            $refGhosts.Add("$refDoc → $refName")
+        }
+    }
+}
+Assert-That (($refChecked -gt 100) -and ($refGhosts.Count -eq 0)) `
+    "文件索引 / 其余文档提到的文件都存在" `
+    ("找不到：" + ($refGhosts -join "、") + "（共核对 " + $refChecked + " 处引用）")
+
 # 9.13 模式表：queue/modes.json ↔ QUICKSTART 模式对照 ↔ queue/README 的 --mode 行（V3.29.68）。
 # 模式是"数据"不是代码：改 modes.json 就换了 profile / 收益门槛 / AMF QP，而用户是照 QUICKSTART
 # 那张表敲的。以前只有电影 QP 一条被咬住（9.5），模式本身增删、短名改动全靠人盯。
