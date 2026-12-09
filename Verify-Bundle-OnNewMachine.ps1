@@ -1,8 +1,9 @@
 ﻿#Requires -Version 5.1
-# TEST-COUNT: 21
+# TEST-COUNT: 22
 <#
 .SYNOPSIS
     在新机器上验证"解压即用"：只要 PowerShell 7 + ffmpeg，不碰仓库、不设环境变量。
+    图片链路另需 libvips，缺了只 SKIP 并说明，不算失败。
 
 .DESCRIPTION
     为什么单独有这个脚本：`Test-Publish-Bundle.ps1` 已经验了本机发的包能解压、
@@ -43,16 +44,27 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $script:total = 0
+$script:pass = 0
+$script:skip = 0
 $script:fail = 0
 
 function Check([bool]$Condition, [string]$Name, [string]$Actual) {
     $script:total++
     if ($Condition) {
+        $script:pass++
         Write-Host ("[PASS] {0}" -f $Name) -ForegroundColor Green
     } else {
         $script:fail++
         Write-Host ("[FAIL] {0} —— 实际：{1}" -f $Name, $Actual) -ForegroundColor Red
     }
+}
+
+# 本机不具备判定条件（可选外部依赖缺失）时的降级：算进总数，但既不算通过也不算失败。
+# 明细必须写清为什么判不了——否则"SKIP"会变成掩盖问题的口袋。
+function Skip([string]$Name, [string]$Why) {
+    $script:total++
+    $script:skip++
+    Write-Host ("[SKIP] {0} —— {1}" -f $Name, $Why) -ForegroundColor Yellow
 }
 
 function New-Section([string]$Text) {
@@ -87,7 +99,7 @@ foreach ($ev in @('FBE_REPO', 'FBE_HOME', 'FBE_QUEUE_REPO')) {
 }
 
 # ----------------------------------------------
-# 1. 前置条件：zip、pwsh 7、ffmpeg
+# 1. 前置条件：zip、pwsh 7、ffmpeg（必需）、libvips（可选）
 # ----------------------------------------------
 New-Section '前置条件'
 Check (Test-Path -LiteralPath $BundleZip -PathType Leaf) 'zip 存在' $BundleZip
@@ -108,6 +120,28 @@ $ffmpegText = if ($ffmpegPath) { (Get-ToolVersion $ffmpegPath @('-version')).Spl
 Check ($ffmpegPath -ne '') 'ffmpeg 在 PATH 里（随包不带 ffmpeg，目标机必须自备）' $ffmpegText
 if ($ffmpegText.Length -gt 120) { $ffmpegText = $ffmpegText.Substring(0, 120) + " …" }
 Write-Host ("ffmpeg：{0}" -f $ffmpegText)
+
+# libvips 只服务图片链路：没有它，视频/音频/队列照常，`selftest --engines` 会把图片两项
+# 判成 SKIP（V3.29.94）。所以这里不判"必须有"，但要留证据，并确认 vipsheader 与它同目录
+# ——引擎在两处不一致时是直接拒绝，不跨目录拼版本。
+$vipsExe = ''
+$vipsHome = $env:VIPS_HOME
+if (-not [string]::IsNullOrWhiteSpace($vipsHome)) {
+    foreach ($candidate in @((Join-Path $vipsHome 'bin\vips.exe'), (Join-Path $vipsHome 'vips.exe'))) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $vipsExe = $candidate; break }
+    }
+}
+if ($vipsExe -eq '') {
+    $vipsCmd = Get-Command vips.exe -ErrorAction SilentlyContinue
+    if ($vipsCmd) { $vipsExe = $vipsCmd.Source }
+}
+if ($vipsExe -ne '') {
+    $vipsHeader = Join-Path (Split-Path -Parent $vipsExe) 'vipsheader.exe'
+    Check (Test-Path -LiteralPath $vipsHeader -PathType Leaf) 'libvips 与 vipsheader 同目录（图片链路可用）' ("找到 $vipsExe，缺 $vipsHeader")
+    Write-Host ("libvips：{0}" -f $vipsExe)
+} else {
+    Skip 'libvips 可用（VIPS_HOME / PATH，可选）' '没装 libvips：视频/音频/队列不受影响，图片链路的自检项会 SKIP'
+}
 
 # 环境变量清干净，避免引擎被指回开发机
 foreach ($ev in @('FBE_REPO', 'FBE_HOME', 'FBE_QUEUE_REPO')) {
@@ -181,10 +215,14 @@ Check (-not ($runText -match '找不到引擎脚本目录|找不到主程序')) 
 # 5. 收尾
 # ----------------------------------------------
 New-Section '结果'
-if ($script:fail -eq 0) {
-    Write-Host ("新机器解压即用验证：PASS {0} / FAIL 0（共 {1} 项）" -f $script:total, $script:total) -ForegroundColor Green
+$summaryColor = if ($script:fail -gt 0) { 'Red' } else { 'Green' }
+if ($script:skip -gt 0) {
+    Write-Host ("新机器解压即用验证：PASS {0} / SKIP {1} / FAIL {2}（共 {3} 项）" -f $script:pass, $script:skip, $script:fail, $script:total) -ForegroundColor $summaryColor
 } else {
-    Write-Host ("新机器解压即用验证：PASS {0} / FAIL {1}（共 {2} 项）" -f ($script:total - $script:fail), $script:fail, $script:total) -ForegroundColor Red
+    Write-Host ("新机器解压即用验证：PASS {0} / FAIL {1}（共 {2} 项）" -f $script:pass, $script:fail, $script:total) -ForegroundColor $summaryColor
+}
+if ($script:fail -gt 0) {
+    Write-Host ("有 {0} 项判错，见上面 [FAIL] 行。" -f $script:fail) -ForegroundColor Red
 }
 if ($Keep) {
     Write-Host ("现场已保留：{0}" -f $room)

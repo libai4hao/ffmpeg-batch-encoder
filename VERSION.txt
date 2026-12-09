@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.93
+Package version: 3.29.94
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.93): 9.25 环境基线——文档里"libvips 8.18.8 / FFmpeg 2026-11-11"原先散落且无人管；新增 `tool-baseline.json` 记工具基线与被扫文档清单，9.25 两条把九份文档里的 libvips 版本与 FFmpeg 构建日期钉回基线。`REVIEW-HISTORY.md` 故意不扫（记录各次评审当时的现场）。首跑发现 `libvips 8.18` 这类"系列号"引用会被误判，正则改为只认三段式版本号。文档一致性 137 → 139 项。
+Consistency (V3.29.94): 新机器解压即用补上"缺 libvips"这一岔——只装 ffmpeg 的机器上 `selftest --engines` 原先把图片 E6 与混合 E2 判成 FAIL（图片引擎起不来），把"缺一个可选外部依赖"报成"自检 2 项失败"。现改为：SelfTest 加 `ProbeVips` 探针（口径同 `Compress-Image.ps1` 的 `Resolve-VipsTools`：`VIPS_HOME` 含安装根写法、`PATH` 两处来源，`vipsheader.exe` 必须同目录），缺 vips 时 E6 与"图片源 SHA-256"降级 SKIP、混合 E2 收成视频+音频两类并在明细写明"图片未参与"；`Verify-Bundle-OnNewMachine.ps1` 加"libvips 可选"前置项与 SKIP 计数（21 → 22 项），汇总行分开报 PASS/SKIP/FAIL。文档一致性维持 139 项。

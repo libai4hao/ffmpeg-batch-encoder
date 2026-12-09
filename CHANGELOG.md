@@ -1,5 +1,14 @@
 # Changelog
 
+## V3.29.94 — 新机器上"缺 libvips"不再报红：图片链路降级成 SKIP（2026-12-10）
+
+- **缺口是笔记本实测撞出来的**：只装了 ffmpeg 的机器上跑随包 `selftest --engines`，结果是 PASS 256 / FAIL 2——`引擎 E6 图片批次正常结束`（exit=1）和 `混合模式 E2`（图片段 Failed）。原因是图片引擎启动即抛"找不到 vips.exe"，而自检把"缺一个可选外部依赖"当成"自检有 2 项失败"。ffmpeg 是硬依赖，libvips 只有图片链路要，这两件事在自检里被混成了一件。
+- **`SelfTest` 加 `ProbeVips` 探针**：口径与 `Compress-Image.ps1` 的 `Resolve-VipsTools` 对齐——`VIPS_HOME`（含"安装根"写法，会自动找 `<根>\bin\vips.exe`）与 `PATH` 两个来源，且 `vipsheader.exe` 必须与 `vips.exe` 同目录（引擎在两处不一致时直接拒绝，不跨目录拼版本）。
+- **缺 vips 时的降级**：`引擎 E6` 与`源文件保护 / 图片压缩前后源 SHA-256 不变` 改为 `AddSkipped`（项数不变，明细写清"图片链路没跑：…"）；`混合模式 E2` 不放图片样本进去，收成"视频 + 音频两类各自落盘"，明细里写"本机无 libvips，图片未参与"——不假装验过图片，也不让缺依赖掩盖视频/音频那两段的真实覆盖。
+- **`Verify-Bundle-OnNewMachine.ps1`（21 → 22 项）**：加一条 `libvips 可选` 前置项——装了要验 `vipsheader.exe` 同目录，没装就打 `[SKIP]` 并说明图片链路的自检项会 SKIP；`Check` / `Skip` 分开计 PASS、SKIP、FAIL，汇总行在有 SKIP 时报 `PASS x / SKIP y / FAIL z`，有失败时按红字并单独提示。
+- **反向验证**：把 `VIPS_HOME` 指向只有 `vips.exe`、没有 `vipsheader.exe` 的目录 → 新前置项报红"找到 …\fakevips\vips.exe，缺 …\vipsheader.exe"（说明它不是在空转）；台式机抽掉 PATH 里的 vips 再跑 `selftest --engines`：PASS 256 / FAIL 0 / SKIP 2（退出码 0），E2 明细写"接受 2/2（本机无 libvips，图片未参与）| image=未参与"。
+- **实测**：笔记本（Windows 11 Build 26300、i5-8300H、无 libvips）跑 `Verify-Bundle-OnNewMachine.ps1`：PASS 21 / SKIP 1 / FAIL 0（共 22 项，154 秒，zip 37.4 MB 自包含）；台式机（libvips 8.18.8）22/22 全绿、199 秒；两侧 `selftest --engines` 都是 0 FAIL。
+- 文档一致性维持 139 项（本轮只改自检与验证脚本，没加契约断言）；版本六处与 VERSION.txt 说明整行替换。
 ## V3.29.93 — 环境基线：这些数字是在什么工具上量的（2026-12-10）
 
 - **缺口**：文档里到处写着"libvips 8.18.8""FFmpeg 2026-11-11 实测"，但没有任何检查保证这些说法彼此一致——换一次 libvips 小版本，性能与画质结论的适用前提就变了，读者却看不出来。

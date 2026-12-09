@@ -4333,19 +4333,30 @@ public static class SelfTest
             videoChanged.Count == 0 ? $"{videoBefore.Count} 个文件一致" : string.Join(", ", videoChanged));
 
         // E6 图片端到端（需要 libvips）
-        var imageAdd = service.Add(new[] { imageDir }, settings);
-        service.Start();
-        WaitForIdle(service, TimeSpan.FromMinutes(4));
-        var imageBatch = service.CurrentBatch;
-        var imageDone = imageBatch?.Segments.All(s => s.State is SegmentState.Completed or SegmentState.Skipped) ?? false;
-        Add("引擎 E6", "图片批次正常结束（成功或跳过，libvips）",
-            imageAdd.AcceptedCount == 1 && imageDone,
-            $"状态：{string.Join(",", imageBatch?.Segments.Select(s => $"{s.State}/exit={s.ExitCode}") ?? Array.Empty<string>())}");
+        // V3.29.94：ffmpeg 是硬依赖，libvips 只有图片链路要——新机器上常见"ffmpeg 有、vips 没有"。
+        // 缺 vips 时判不了，降级成 SKIP（项数不变），不能把"少一个可选外部依赖"报成自检失败。
+        var vips = ProbeVips();
+        if (vips.Ok)
+        {
+            var imageAdd = service.Add(new[] { imageDir }, settings);
+            service.Start();
+            WaitForIdle(service, TimeSpan.FromMinutes(4));
+            var imageBatch = service.CurrentBatch;
+            var imageDone = imageBatch?.Segments.All(s => s.State is SegmentState.Completed or SegmentState.Skipped) ?? false;
+            Add("引擎 E6", "图片批次正常结束（成功或跳过，libvips）",
+                imageAdd.AcceptedCount == 1 && imageDone,
+                $"状态：{string.Join(",", imageBatch?.Segments.Select(s => $"{s.State}/exit={s.ExitCode}") ?? Array.Empty<string>())}");
 
-        var imageAfter = SnapshotHashes(imageDir);
-        var imageChanged = imageBefore.Keys.Where(k => imageAfter.GetValueOrDefault(k) != imageBefore[k]).ToList();
-        Add("源文件保护", "图片压缩前后源 SHA-256 不变", imageChanged.Count == 0,
-            imageChanged.Count == 0 ? $"{imageBefore.Count} 个文件一致" : string.Join(", ", imageChanged));
+            var imageAfter = SnapshotHashes(imageDir);
+            var imageChanged = imageBefore.Keys.Where(k => imageAfter.GetValueOrDefault(k) != imageBefore[k]).ToList();
+            Add("源文件保护", "图片压缩前后源 SHA-256 不变", imageChanged.Count == 0,
+                imageChanged.Count == 0 ? $"{imageBefore.Count} 个文件一致" : string.Join(", ", imageChanged));
+        }
+        else
+        {
+            AddSkipped("引擎 E6", "图片批次正常结束（成功或跳过，libvips）", $"图片链路没跑：{vips.Detail}");
+            AddSkipped("源文件保护", "图片压缩前后源 SHA-256 不变", $"图片链路没跑：{vips.Detail}");
+        }
 
         // E7 分块派发（V3.25.0）：ChunkSize=2 → 两个文件合成一次引擎调用，逐文件结果映射回各段
         var chunkState = Path.Combine(state, "d");
@@ -4448,8 +4459,14 @@ public static class SelfTest
                   $"-f lavfi -i sine=frequency=440:duration=2 -c:v libx264 -preset ultrafast -pix_fmt yuv420p " +
                   $"-c:a aac -shortest \"{Path.Combine(media, "mv.mp4")}\"");
         // 图片样本要用"压得动"的图：testsrc 那种纯色块重压后反而更大，会被 SKIPPED_NOT_SMALLER 跳过。
-        RunFfmpeg($"-y -hide_banner -loglevel error -f lavfi -i \"nullsrc=s=800x600,geq=random(1)*255:128:128\" " +
-                  $"-frames:v 1 -q:v 1 \"{Path.Combine(media, "mi.jpg")}\"");
+        // V3.29.94：没有 libvips 时干脆不放图进来——放进去只会让这一段变成"图片段失败"，
+        // 而那时能判的本来就只有视频与音频两类。
+        var vips = ProbeVips();
+        if (vips.Ok)
+        {
+            RunFfmpeg($"-y -hide_banner -loglevel error -f lavfi -i \"nullsrc=s=800x600,geq=random(1)*255:128:128\" " +
+                      $"-frames:v 1 -q:v 1 \"{Path.Combine(media, "mi.jpg")}\"");
+        }
         RunFfmpeg($"-y -hide_banner -loglevel error -f lavfi -i sine=frequency=660:duration=2:sample_rate=44100 \"{Path.Combine(media, "ma.wav")}\"");
 
         var outRoot = Path.Combine(work, "out-mixed");
@@ -4476,19 +4493,26 @@ public static class SelfTest
         // external 模式保持原文件名镜像到输出根。
         var imageOutput = Path.Combine(outRoot, "mi.jpg");
         var imageSource = new FileInfo(Path.Combine(media, "mi.jpg"));
-        var imageDone = File.Exists(imageOutput)
-                        && new FileInfo(imageOutput).Length > 0
-                        && new FileInfo(imageOutput).Length != imageSource.Length;
+        // 没有 libvips 时压根没放图片进来，这一条对图片不设期望（不是"通过了"，是"没验"），
+        // 明细里已经写明"图片未参与"，别在这儿报一个假的 image=False 把人引向错误方向。
+        var imageDone = !vips.Ok
+            || (File.Exists(imageOutput)
+                && new FileInfo(imageOutput).Length > 0
+                && new FileInfo(imageOutput).Length != imageSource.Length);
+        // 没有 libvips 时这一段只验视频+音频两类（项数不变），明细里写明图片没参与，
+        // 免得读日志的人以为"混合模式只跑两类"是正常口径。
+        var expected = vips.Ok ? 3 : 2;
         var summary = service.CurrentBatch?.Summarize(DateTime.UtcNow) ?? default;
         Add("混合模式 E2", "混合批次一次跑完视频/图片/音频并各自落盘",
-            add.BatchCreated && add.AcceptedCount == 3 && segments.Count == 3 && completed == 3
-            && summary.Ok == 3 && summary.Skipped == 0
+            add.BatchCreated && add.AcceptedCount == expected && segments.Count == expected && completed == expected
+            && summary.Ok == expected && summary.Skipped == 0
             && outputs.Any(p => p.EndsWith(".hevc.mp4", StringComparison.OrdinalIgnoreCase) && File.Exists(p))
             && outputs.Any(p => p.EndsWith(".archive.flac", StringComparison.OrdinalIgnoreCase) && File.Exists(p))
             && imageDone,
-            $"接受 {add.AcceptedCount} / 完成 {completed} / ok={summary.Ok} skip={summary.Skipped} / " +
+            $"接受 {add.AcceptedCount}/{expected}（{(!vips.Ok ? "本机无 libvips，图片未参与" : "含图片")}） / " +
+            $"完成 {completed} / ok={summary.Ok} skip={summary.Skipped} / " +
             string.Join(" | ", segments.Select(s => $"{s.Kind}:{s.State}:{Path.GetFileName(s.OutputPath ?? "")}")) +
-            $" | image={imageDone}");
+            $" | image={(vips.Ok ? imageDone.ToString() : "未参与")}");
     }
 
     private static void WaitForIdle(QueueService service, TimeSpan timeout)
@@ -4546,6 +4570,49 @@ public static class SelfTest
             map[file] = Convert.ToHexString(SHA256.HashData(stream));
         }
         return map;
+    }
+
+    /// <summary>
+    /// 这台机器上有没有可用的 libvips（V3.29.94）。
+    /// 口径与 `Compress-Image.ps1` 的 `Resolve-VipsTools` 对齐：`VIPS_HOME`（含"安装根"写法）
+    /// 与 PATH 两个来源，且 `vipsheader.exe` 必须与 `vips.exe` 同目录——引擎在两处不一致时是
+    /// 直接拒绝，不跨目录拼版本。
+    /// 为什么需要这个探针：`selftest --engines` 在只装了 ffmpeg 的新机器上会把图片链路判成
+    /// FAIL（引擎起不来），把"缺一个可选依赖"报成"自检有 2 项失败"。缺 libvips 时判不了，
+    /// 如实降级成 SKIP 才是对的。
+    /// </summary>
+    private static (bool Ok, string Detail) ProbeVips()
+    {
+        var candidates = new List<string>();
+        var home = Environment.GetEnvironmentVariable("VIPS_HOME");
+        if (!string.IsNullOrWhiteSpace(home))
+        {
+            candidates.Add(Path.Combine(home, "bin", "vips.exe"));
+            candidates.Add(Path.Combine(home, "vips.exe"));
+        }
+        var pathVar = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (var dir in pathVar.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var trimmed = dir.Trim().Trim('"');
+            if (trimmed.Length == 0) continue;
+            candidates.Add(Path.Combine(trimmed, "vips.exe"));
+        }
+
+        foreach (var candidate in candidates)
+        {
+            bool exists;
+            try { exists = File.Exists(candidate); }
+            catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException) { continue; }
+            if (!exists) continue;
+            var toolDir = Path.GetDirectoryName(candidate) ?? "";
+            var header = Path.Combine(toolDir, "vipsheader.exe");
+            if (!File.Exists(header))
+            {
+                return (false, $"找到 {candidate}，但同目录没有 vipsheader.exe（引擎拒绝跨目录拼版本）");
+            }
+            return (true, candidate);
+        }
+        return (false, "VIPS_HOME 与 PATH 都找不到 vips.exe（libvips 是图片链路的可选外部依赖，需单独安装）");
     }
 
     private static void RunFfmpeg(string arguments)
