@@ -172,6 +172,11 @@ $candidate = $null
 if ($VipsPath) {
     if (Test-Path -LiteralPath $VipsPath -PathType Container) {
         $candidate = Join-Path $VipsPath "vips.exe"
+        # V3.29.51：与 Compress-Image.ps1 同口径，安装根（<根>\bin\vips.exe）也算。
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            $nested = Join-Path $VipsPath "bin\vips.exe"
+            if (Test-Path -LiteralPath $nested -PathType Leaf) { $candidate = $nested }
+        }
     } else {
         $candidate = $VipsPath
     }
@@ -184,7 +189,7 @@ if ($VipsPath) {
 }
 
 if (-not $candidate -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
-    throw "找不到 vips.exe。请用 -VipsPath 指定 vips.exe 或其所在目录（见 docs/IMAGE-FORMAT-POLICY.md §1）。"
+    throw "找不到 vips.exe。请用 -VipsPath 指定 vips.exe、其所在目录，或安装根（见 docs/IMAGE-FORMAT-POLICY.md §1）。"
 }
 
 $script:Vips = (Resolve-Path -LiteralPath $candidate).ProviderPath

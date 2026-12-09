@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.51
+Package version: 3.29.52
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.51): 12-09 送来的那份 V3.29.15 静态审阅与 V3.29.16 补丁到货时仓库已在 3.29.50，五条里四条已由其后的版本覆盖（清单不再是整批开关 + 旁车读回退、清单主目录与日志解耦、长清单名封顶），只剩一条仍成立：跑到一半的批次设置是冻结的，`-y` 追加的新文件按它落盘，而回显读的是本次参数，计划任务里表现为产物悄悄落到上一次的目录、没人看得见。新增 `Program.HeadlessSettingsMismatch`：入队前核对模式/输出方式/输出根（末尾分隔符与大小写不计），不一致就打印两边设置、退出码 2、一个文件都不入队；全部 Pending 的批次本来会被 `UpdateDefaults` 同步、已结束的批次会在下次 `Add` 时归档新建，所以只拦"跑到一半"这一支。清单长名的头尾截断搬进 `lib\Fbe.Common.ps1` 的 `Format-ManifestNamePart`（三个引擎同一份），并且不再切在代理对中间——半个代理对写进文件名，之后按产物路径拼回来就是另一个串，续跑会认不出自己的产物。验证：`selftest` 199→201（跑到一半且设置不一致被拦、设置一致/已结束/无批次不拦），`--engines` 221→223，`Test-Video-Source-Output` 增加"旧旁车 + `-ManifestDirectory` 仍是 `SKIPPED_EXISTS`"与截断代理对断言，`Test-Docs-Consistency` 44/44。
+Consistency (V3.29.52): 两件事。一是 `docs/ARCHITECTURE-V3.30.md` 的口径落后于代码：§4.5 还写着"图片待补：发布后删产物旁旧 sidecar"，而 V3.29.24 就已经做了（`Compress-Image.ps1` 发布前清规范落点与 legacy 两份），同节"音频先补回退"也早是 V3.29.21 的完成态；§6-D 引的还是核心 176 / 引擎 195 / 契约 38 / 49 个测试脚本，现在是 201 / 223 / 44 / 52。活文档不是历史记录，改成现状。二是 `-VipsPath` 接受安装根：官方 Windows 包解压出来是 `<根>\bin\vips.exe`，用户给的往往是大目录（`D:\Tools\vips`），旧实现只认 `vips.exe` 或其所在目录，于是在派发时才抛"找不到 vips.exe"——计划任务里表现为整批零产出。现在给容器目录时先找 `<目录>\vips.exe`，没有就向内找一层 `bin\vips.exe`，与 `$env:VIPS_HOME` 的既有口径一致；`vipsheader.exe` 仍要求同目录。`Test-Image-Environment.ps1` 的同一段解析同步改，两种入口行为不再分叉。验证：`Test-Image-Environment.ps1 -VipsPath D:\Tools\vips` 28 PASS / 1 WARN / 0 FAIL；`-VipsPath` 三种写法各跑一次真实压缩（安装根那张 126.44 KB → 102.57 KB，SUCCESS，sidecar 落位），旧行为下安装根直接抛错；`Test-Image-Source-Output` 27/27、`Test-Docs-Consistency` 44/44、`selftest` 201、`--engines` 223 不变。

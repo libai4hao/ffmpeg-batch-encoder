@@ -1,6 +1,6 @@
-# CLI 与 TUI 使用文档
+﻿# CLI 与 TUI 使用文档
 
-适用版本：V3.29.51（2026-12-09）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
+适用版本：V3.29.52（2026-12-09）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
 
 ## 0. 先说结论：引擎脚本没有交互，队列前端是独立的 TUI
 
@@ -24,7 +24,7 @@
 
 - **必须是 PowerShell 7**（`pwsh.exe`）：所有脚本都带 `#Requires -Version 7.0`，5.1 会在重定向 stderr 时把 FFmpeg 警告变成终止异常。
 - 视频：`ffmpeg.exe` / `ffprobe.exe` 在 PATH（脚本不接路径参数，除基准脚本外）。
-- 图片：libvips 8.18.8，`vips.exe` 与 `vipsheader.exe` 同目录；不在 PATH 时每条命令都要带 `-VipsPath`。
+- 图片：libvips 8.18.8，`vips.exe` 与 `vipsheader.exe` 同目录；不在 PATH 时每条命令都要带 `-VipsPath`（`vips.exe`、它所在目录、或安装根三种写法都认）。
 - 脚本无安装步骤，进目录直接跑；输出根会被自动创建。
 
 ```powershell

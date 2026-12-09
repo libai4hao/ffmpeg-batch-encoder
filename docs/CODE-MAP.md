@@ -1,6 +1,6 @@
-# 代码地图 — ffmpeg-batch-encoder
+﻿# 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.29.51（2026-12-09）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
+行号基准：**V3.29.52（2026-12-09）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
@@ -333,7 +333,7 @@ V3.10 的两类改动可以作为另外两个模板：
 
 ### 10.2 关键函数边界（实际函数名）
 
-- `Resolve-VipsTools`：发现并校验 `vips.exe` / `vipsheader.exe`（同目录、版本一致），返回两者绝对路径。
+- `Resolve-VipsTools`：发现并校验 `vips.exe` / `vipsheader.exe`（同目录、版本一致），返回两者绝对路径。`-VipsPath` 三种写法都认：`vips.exe` 完整路径、它所在目录、安装根（V3.29.52，向内找一层 `bin\vips.exe`，与 `VIPS_HOME` 同口径）。
 - `Invoke-VipsNative` / `Invoke-VipsHeader`：所有 vips 调用的唯一入口，禁止拼接命令行。V3.29.8 起捕获/超时/强杀走 `lib\Fbe.Common.ps1` 的 `Invoke-CapturedNative`，本函数只拼并发前缀、写 `--- vips <args>` 日志头并按"头→stdout→stderr"追加。
 - `Get-MagicFormat`：按文件头魔数判容器格式（JPEG/PNG/WebP/GIF/TIFF/HEIF 族），扩展名只做初筛。
 - `Get-MagicFormat`：按文件头魔数判容器（JPEG/PNG/GIF/BMP/TIFF/WebP/JXL/ISO-BMFF(HEIC·AVIF)/PDF/PSD），外加 SVG 文本嗅探与 TGA 尾部 `TRUEVISION-XFILE` 签名；认不出来返回 `UNKNOWN`，由调用方区分"损坏"与"不支持"。

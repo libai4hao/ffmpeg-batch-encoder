@@ -2,7 +2,7 @@
 
 > 状态：**Phase 0 已完成**（2026-11-30）。本文是 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` 的地基，冲突时以本文的实测为准。
 > 实测环境：Windows 11 x64、16 逻辑核；libvips `vips-8.18.8`，Windows 预编译包 `vips-dev-x64-all-8.18.8.zip`。
-> 复现：`.\Test-Image-Environment.ps1 -VipsPath <vips.exe 或所在目录>`（28 项 PASS / 1 项 WARN / 0 项 FAIL 即视为通过）。
+> 复现：`.\Test-Image-Environment.ps1 -VipsPath <vips.exe / 所在目录 / 安装根>`（28 项 PASS / 1 项 WARN / 0 项 FAIL 即视为通过）。
 > 本文不含本机绝对路径：示例统一写 `C:\vips\bin\vips.exe` 这类占位符。
 
 ---
@@ -301,5 +301,7 @@ vips -l dcrawload → 注册，覆盖 3fr/ari/arw/cap/cr2/cr3/crw/dcr/dng/erf/ff
 ```
 
 判定口径：`FAIL=0` 即通过，`WARN` 需人工确认（版本不一致、线程收益为 0 属预期 WARN）。脚本退出码 0/1，可直接串进 CI 或夜间批次的预检。
+
+`-VipsPath` 三种写法等价（V3.29.51）：`vips.exe` 完整路径、它所在的目录、或安装根（`<根>\bin\vips.exe`，官方 Windows 包解压出来的形状）。给安装根时两个脚本各自向内找一层 `bin\`，与 `VIPS_HOME` 的解析口径一致；`vipsheader.exe` 仍必须与 `vips.exe` 同目录。
 
 升级 libvips 版本时的强制流程见方案 §3.1：新版本必须让本脚本全绿，并抽样比对新旧版本的输出字节与像素差异。

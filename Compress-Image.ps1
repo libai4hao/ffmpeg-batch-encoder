@@ -233,6 +233,12 @@ function Resolve-VipsTools([string]$ExplicitPath) {
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
         if (Test-Path -LiteralPath $ExplicitPath -PathType Container) {
             $candidate = Join-Path $ExplicitPath "vips.exe"
+            # V3.29.51：也接受安装根。官方 Windows 包解压出来是 <根>\bin\vips.exe，用户给的
+            # 往往是大目录（与 $env:VIPS_HOME 的解析口径一致），不能让这种写法在派发时才炸。
+            if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+                $nested = Join-Path $ExplicitPath "bin\vips.exe"
+                if (Test-Path -LiteralPath $nested -PathType Leaf) { $candidate = $nested }
+            }
         } else {
             $candidate = $ExplicitPath
         }
@@ -244,7 +250,7 @@ function Resolve-VipsTools([string]$ExplicitPath) {
         if ($command) { $candidate = $command.Source }
     }
     if (-not $candidate -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
-        throw "找不到 vips.exe。请用 -VipsPath 指定 vips.exe 或其所在目录；解压路径与版本要求见 docs/IMAGE-FORMAT-POLICY.md §2。"
+        throw "找不到 vips.exe。请用 -VipsPath 指定 vips.exe、其所在目录，或安装根（会自动找 <根>\bin\vips.exe）；解压路径与版本要求见 docs/IMAGE-FORMAT-POLICY.md §2。"
     }
     $vips = (Resolve-Path -LiteralPath $candidate).ProviderPath
     $toolDir = Split-Path -Parent $vips
