@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.70
+Package version: 3.29.71
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.70): 总 PRD 与两张流程图校准。这三份文档一直停在"设计稿"口径：总 PRD（`PRD-V3.23.0-MEDIA-QUEUE.md`）的状态还写着"待评审 / 未实现"，把单类型锁、WPF 七块界面、`Reports/<RunId>/` 报告包当成现状；`GUIDED-FLOW.md` 基线停在 V3.29.13，§9 的表还标着"计划"（里面 `StyleCatalog.cs` 从未新建、`PreflightService.RunAsync` 实际叫 `Run`）；`MIXED-BATCH-FLOW.md` 说 §1 在 V3.29.0 之前仍有效。这轮把三份都按 V3.29.69 的代码重写口径：总 PRD 加 §0「现状对照」逐条标明已实现/部分实现/未实现/已作废（重排、`CustomPerJob`、`ReportLocation`、`jobs.csv`、Review Bundle 都在"没做"那一栏），正文各节保留原需求原文并加现状注；流程图补上 `--list` / `--stdin` 入口并把代码位置表改成实际成员。文档一致性 71 项不变（本轮没有新断言，三份文档不进现行文档白名单）。
+Consistency (V3.29.71): CHANGELOG 结构进契约。§5 只查"顶部版本 == VERSION"，管不到"这一版到底有没有段"：漏写一段、两段撞同一个版本号、段落被打乱、标题没日期、标题底下空着，之前一条断言都不响。新增 9.15 五项：段数可解析（≥30）；V3.29.0 起每段标题必须带（YYYY-MM-DD）（更早的段落当年没写，不追溯）；版本严格递减且无重复；同一 minor 内 patch 连号（豁免表只放 3.28.7 这个从未发布的号，加一条就等于承认"这版故意不做"）；每段正文非空。反向验证三次：把 3.29.68 撞成 3.29.60、去掉顶段日期、塞一个只有标题的空段，各自当场报红。文档一致性 71 → 76 项。

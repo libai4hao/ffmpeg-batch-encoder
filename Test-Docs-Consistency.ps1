@@ -728,6 +728,54 @@ Assert-That ($thermalUnpaired.Count -eq 0) "进度 stage / thermal-wait 有对�
 $stageBadCase = @($stageNames | Where-Object { $_ -cmatch '\s' -or $_ -cnotmatch '^[a-z][a-z0-9-]*$' })
 Assert-That ($stageBadCase.Count -eq 0) "进度 stage / 命名小写连字符" ("不规范：" + ($stageBadCase -join "、"))
 
+# 9.15 CHANGELOG 的结构（V3.29.71）。
+# §5 只查"顶部版本 == VERSION"，管不到"这一版到底有没有段"：发版时手滑漏写一段、两段撞同一个
+# 版本号、或者段落顺序被打乱，之前一条断言都不会响。这里查五件事：段数、日期、递减无重复、
+# 同 minor 连号、段有正文。
+$clHeadings = @([regex]::Matches($changelog, '(?m)^## V(\d+\.\d+\.\d+)'))
+$clVersions = @($clHeadings | ForEach-Object { [version]$_.Groups[1].Value })
+Assert-That ($clVersions.Count -ge 30) "CHANGELOG / 段数可解析" ("只解析到 $($clVersions.Count) 段")
+$clMissingDate = @()
+for ($i = 0; $i -lt $clHeadings.Count; $i++) {
+    $headline = ($changelog.Substring($clHeadings[$i].Index) -split "`r?`n")[0]
+    # V3.29.0 起每段标题都要求（YYYY-MM-DD）。更早的段落当年没写日期，不追溯改。
+    if (($clVersions[$i] -ge [version]'3.29.0') -and ($headline -notmatch '（\d{4}-\d{2}-\d{2}）')) {
+        $clMissingDate += [string]$clVersions[$i]
+    }
+}
+Assert-That ($clMissingDate.Count -eq 0) "CHANGELOG / V3.29.0 起每段带日期" ("缺（YYYY-MM-DD）：" + ($clMissingDate -join "、"))
+
+$clDup = @($clVersions | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
+$clRising = @()
+for ($i = 1; $i -lt $clVersions.Count; $i++) {
+    if ($clVersions[$i] -ge $clVersions[$i - 1]) { $clRising += "$($clVersions[$i - 1]) → $($clVersions[$i])" }
+}
+Assert-That (($clDup.Count -eq 0) -and ($clRising.Count -eq 0)) "CHANGELOG / 版本递减且不重复" (
+    "重复：" + ($clDup -join "、") + "；顺序不对：" + ($clRising -join "、"))
+
+# 同一 minor 内 patch 必须连号：这能抓住"改了代码但忘了写段"和"版本号手滑跳一格"。
+# 豁免表只放确实从未发布的号，加一条就等于承认"这一版故意不做"。
+$clAllowedGaps = @('3.28.7')
+$clGaps = @()
+for ($i = 1; $i -lt $clVersions.Count; $i++) {
+    $newer = $clVersions[$i - 1]; $older = $clVersions[$i]
+    if ($newer.Major -ne $older.Major -or $newer.Minor -ne $older.Minor) { continue }
+    for ($patch = $older.Build + 1; $patch -lt $newer.Build; $patch++) {
+        $missing = "$($newer.Major).$($newer.Minor).$patch"
+        if ($clAllowedGaps -notcontains $missing) { $clGaps += $missing }
+    }
+}
+Assert-That ($clGaps.Count -eq 0) "CHANGELOG / 同一 minor 内连号" ("缺段：" + ($clGaps -join "、"))
+
+$clEmpty = @()
+for ($i = 0; $i -lt $clHeadings.Count; $i++) {
+    $end = if ($i -lt $clHeadings.Count - 1) { $clHeadings[$i + 1].Index } else { $changelog.Length }
+    $segment = $changelog.Substring($clHeadings[$i].Index, $end - $clHeadings[$i].Index)
+    $body = @((($segment -split "`r?`n") | Select-Object -Skip 1 | Where-Object { $_.Trim().Length -gt 0 }))
+    if ($body.Count -eq 0) { $clEmpty += [string]$clVersions[$i] }
+}
+Assert-That ($clEmpty.Count -eq 0) "CHANGELOG / 每段都有正文" ("空段：" + ($clEmpty -join "、"))
+
 # 9.6 自计数：README 写的"N 项断言"必须等于本脚本实际断言数（含这一条自己）。
 # 没有它，9.1-9.4 只保证"几处互相一致"，而它们可以一起落后于实际断言数。
 $declaredTotal = if ($readmeDocCount.Success) { [int]$readmeDocCount.Groups[1].Value } else { -1 }
