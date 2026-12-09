@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.64
+Package version: 3.29.65
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.64): R5 文档对齐的最后一处缺口——`docs/CLI-AND-TUI-USAGE.md` 的"脚本参数一览"从来没进过任何契约。这轮给 `Test-Docs-Consistency.ps1` 加了 9.10：解出这张表的 12 行，按每个脚本的 param 块（含 `[Alias]`）逐个对账——表里写出的参数必须真能传、脚本必须真的存在且有 param 块，另加"至少能解出 10 行"防呆（格式一变就静默变成没检查）。当场抓到一个挂了很久的幽灵参数：`Run-NightBatch.ps1` 那行写着 `-ExitWithCode`，而该脚本的 param 块里没有它（这个开关只在三个引擎与 `Add-VideoThumbnail.ps1` 上），照着敲就是"参数无法识别"；已改文档并补一句"包装脚本一律按批次结果给退出码"。这张表刻意只列常用参数，所以只查单向（写出来的必须真，没写的不算错）。文档一致性 47 → 50 项。
+Consistency (V3.29.65): 能数出来的数字改成数出来。ARCHITECTURE §6-D 那句"NN 个 `Test-*.ps1` 全过"是手写的——V3.29.63 加了一个测试脚本后从 54 改成 55，而磁盘上已经是 56，改了个寂寞。新增 9.11 两项：ARCHITECTURE 必须写得出这个总数；该总数必须等于磁盘实数（反向验证过：把 56 写成 57，当场报"文档写 57，磁盘上是 56"）。顺带把 §6-D 修到 56。文档一致性 50 → 52 项。

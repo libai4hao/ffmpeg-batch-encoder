@@ -584,6 +584,18 @@ $qpDocHits = @(
 Assert-That ($qpDocHits.Count -eq 3) "设计对齐 / 三份文档都写了电影 QP 22/24" (
     "命中 " + $qpDocHits.Count + " 份：" + (($qpDocHits | ForEach-Object { $_.Label }) -join "、"))
 
+# 9.11 磁盘能数出来的数字就得数出来（V3.29.65）。
+# ARCHITECTURE §6-D 那句"NN 个 `Test-*.ps1` 全过"是手写的：V3.29.63 加了一个测试脚本后我把它从
+# 54 改成 55，而磁盘上已经是 56——改了个寂寞。这类数字不该靠人记，直接数磁盘再比对。
+$archPath = Join-Path $repo "docs\ARCHITECTURE-V3.30.md"
+$arch = if (Test-Path -LiteralPath $archPath -PathType Leaf) { Get-Content -LiteralPath $archPath -Raw } else { "" }
+$diskTestScripts = @(Get-ChildItem -LiteralPath $repo -Filter "Test-*.ps1" -File)
+$archCountMatch = [regex]::Match($arch, '(\d+)\s*个\s*`Test-\*\.ps1`')
+Assert-That ($archCountMatch.Success) "磁盘计数 / ARCHITECTURE §6-D 写得出测试脚本总数" "那份文档里找不到「N 个 `Test-*.ps1`」"
+$archCount = if ($archCountMatch.Success) { [int]$archCountMatch.Groups[1].Value } else { -1 }
+Assert-That ($archCount -eq $diskTestScripts.Count) "磁盘计数 / ARCHITECTURE 的测试脚本总数" (
+    "文档写 $archCount，磁盘上是 $($diskTestScripts.Count)（加删 Test-*.ps1 要同步这句）")
+
 # 9.6 自计数：README 写的"N 项断言"必须等于本脚本实际断言数（含这一条自己）。
 # 没有它，9.1-9.4 只保证"几处互相一致"，而它们可以一起落后于实际断言数。
 $declaredTotal = if ($readmeDocCount.Success) { [int]$readmeDocCount.Groups[1].Value } else { -1 }
