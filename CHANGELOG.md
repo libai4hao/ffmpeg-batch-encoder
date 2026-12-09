@@ -1,5 +1,18 @@
 # Changelog
 
+## V3.29.91 — 新机器解压即用：一条能在别人电脑上跑的验证（2026-12-10）
+
+- **缺口**：`Test-Publish-Bundle.ps1` 验了"本机发的包能解压、能跑 `selftest --engines`"，但它跑在开发机上——仓库在、pwsh 7 在、ffmpeg 在 PATH 里、路径全是 ASCII。R4 的出口条件是"干净机器解压后能跑"，一直缺一个能在目标机上执行的检查。
+- **新增 `Verify-Bundle-OnNewMachine.ps1`（21 项）**：只要 zip、PowerShell 与 ffmpeg，不需要仓库。逐条把"另一台机器"的差异当断言：
+  - 前置条件：zip 存在且不是空壳、`pwsh` 在且主版本 ≥ 7（引擎 `#Requires -Version 7.0`，Windows 自带的 5.1 不够）、`ffmpeg` 在 PATH（随包不带 ffmpeg）；顺手清掉 `FBE_REPO` / `FBE_HOME` / `FBE_QUEUE_REPO`，避免被指回开发机的仓库；
+  - 解压到同时含空格与中文的目录（`%TEMP%\fbe 新机 验证 <时间戳>\zip 解压 出来的包`），再找 exe 与 `engine\` 四个随包文件；
+  - 随包 `selftest --engines` 退出码 0、汇总无 FAIL；
+  - 端到端：用 PATH 里的 ffmpeg 造 4 秒 320×180 样片（没有 libx264 时退回 mpeg4），跑随包 `Compress-Video.ps1 -Profile live -NoProgress`，检查 mp4 产物非 0 字节、`report-*.csv`、JSONL 事件流，且输出里没有"找不到引擎/主程序"。
+- **本机真跑**：21/21 通过、退出码 0、约 147 秒（含一包 4 秒样片的真编码）。首次跑抓到两个可读性问题——ffmpeg 版本行把整段 configure 全打出来、以及"自检走 <exe>\engine"这条其实是弱证据（只匹配了 `engine` 字样），已收窄并在断言名里写明"旁证"。
+- **登记**：脚本带 `# TEST-COUNT: 21` 并进 `$countedTests`（`StaticReliable = $false`），README 索引与 CODE-MAP 各一条，9.7c 覆盖检查通过。
+- 文档一致性 135 → 136 项，四处计数同步；版本六处与 VERSION.txt 说明整行替换。
+
+
 ## V3.29.90 — 耗时承诺进契约：9 处数字各有出处（2026-12-10）
 
 - **为什么要管**：耗时是最容易腐烂的承诺。换机器、换 FFmpeg、改批大小都会变，文档里的"约 25 秒"照旧——它不会让任何检查报红，只会让读文档的人算错等待时间。

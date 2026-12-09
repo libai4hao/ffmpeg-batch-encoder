@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.90
+Package version: 3.29.91
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.90): 9.23 耗时承诺——README 与 CODE-MAP 里写死的"约 N 秒 / ≈ N 秒"共 9 处（3 秒、5 秒、25 秒、2 秒、1 秒各档），全部登记进新增的 `perf-claims.json`（含机器、日期、测法）。契约双向比对：文档新增没登记的耗时会报红，表里留着文档已删的会报红，引文数字与表里的 Value/Unit 不一致也报红。文档一致性 134 → 135 项。
+Consistency (V3.29.91): 新增 `Verify-Bundle-OnNewMachine.ps1`——把 `-Bundle -Zip` 的产物拷到另一台 Windows 上跑的解压即用验证（21 项）：前置条件（pwsh 7、PATH 里的 ffmpeg、zip 不是空壳）、解压到同时含空格与中文的目录、随包 `selftest --engines`、再用随包 `Compress-Video.ps1` 真压 4 秒合成样片并检查产物/CSV/JSONL。本机跑通 21/21、退出码 0；脚本已登记进 9.7。文档一致性 135 → 136 项。
