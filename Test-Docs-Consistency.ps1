@@ -664,6 +664,70 @@ Assert-That (($queueModeRows.Count -eq 1) -and ($missingInQueue.Count -eq 0)) `
     "模式表 / queue/README 的 --mode 行列全了模式" (
     "命中 $($queueModeRows.Count) 行；缺 " + ($missingInQueue -join "、"))
 
+# 9.14 队列进度 stage：引擎写的 ↔ 队列认的（V3.29.69）。
+# 队列界面判断"这个文件开始了/结束了/在等散热"全靠 progress JSONL 里的 stage 字符串匹配——
+# 引擎那边改个名，C# 不会编译报错、没有任何测试会红，界面只会永远停在"编码中"或永远
+# 显示"等待散热"。这是最容易漂、又最没人管的一处契约，所以两头都数出来对一遍。
+# 认的是 EngineRunner 里对 stage 变量的等值比较（`string.Equals(stage, "x")`），
+# 别把 Program.cs 的 CLI 动词、History 里的状态字符串误算进来。
+$progressWriters = @('Compress-Video.ps1', 'Compress-Image.ps1', 'Compress-Audio.ps1')
+$stageByEngine = @{}
+$stageNames = New-Object System.Collections.Generic.List[string]
+foreach ($engineName in $progressWriters) {
+    $enginePath = Join-Path $repo $engineName
+    if (-not (Test-Path -LiteralPath $enginePath -PathType Leaf)) { continue }
+    $stageTokens = $null; $stageErrors = $null
+    $engineAst = [System.Management.Automation.Language.Parser]::ParseFile($enginePath, [ref]$stageTokens, [ref]$stageErrors)
+    $writerCalls = $engineAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Write-QueueProgress' }, $true)
+    foreach ($call in $writerCalls) {
+        $stage = $null
+        $positional = New-Object System.Collections.Generic.List[object]
+        foreach ($element in $call.CommandElements) {
+            if ($element -is [System.Management.Automation.Language.CommandParameterAst]) {
+                # -Stage 'x'：只认字面量，变量/表达式留给运行时，静态契约管不到
+                if ($element.ParameterName -eq 'Stage' -and $element.Argument -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                    $stage = $element.Argument.Value
+                }
+                continue
+            }
+            if ($element -ne $call.CommandElements[0]) { $positional.Add($element) }
+        }
+        if (-not $stage -and $positional.Count -gt 0 -and $positional[0] -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+            $stage = $positional[0].Value
+        }
+        if (-not $stage) { continue }
+        if (-not $stageByEngine.ContainsKey($stage)) { $stageByEngine[$stage] = New-Object System.Collections.Generic.List[string] }
+        if (-not $stageByEngine[$stage].Contains($engineName)) { $stageByEngine[$stage].Add($engineName) }
+        if (-not $stageNames.Contains($stage)) { $stageNames.Add($stage) }
+    }
+}
+$runnerPath = Join-Path $repo 'queue\src\Fbe.Queue.Core\EngineRunner.cs'
+$runnerText = if (Test-Path -LiteralPath $runnerPath -PathType Leaf) { Get-Content -LiteralPath $runnerPath -Raw } else { "" }
+$stageConsumed = @([regex]::Matches($runnerText, 'string\.Equals\(\s*stage\s*,\s*"([a-z][a-z0-9-]*)"') |
+    ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+Assert-That (($stageNames.Count -ge 6) -and ($stageConsumed.Count -ge 3)) "进度 stage / 两头都数得出来" (
+    "引擎写出 $($stageNames.Count) 个（" + ($stageNames -join "、") + "）；队列认领 $($stageConsumed.Count) 个（" + ($stageConsumed -join "、") + "）")
+
+$stageGhost = @($stageConsumed | Where-Object { -not $stageByEngine.ContainsKey($_) })
+Assert-That ($stageGhost.Count -eq 0) "进度 stage / 队列认领的 stage 引擎都写" (
+    "队列在等、引擎从不写：" + ($stageGhost -join "、"))
+
+# 白名单不是"懒得管"，是明确记录"这些 stage 队列只按 percent / source 消费，不按名分支"。
+# 往里加一个名字，等于承认"又有一个没人看的 stage"——所以要显式改这一行。
+$genericStages = @('probe', 'encode', 'verify', 'publish', 'completed', 'cancelled')
+$stageOrphan = @($stageNames | Where-Object { ($stageConsumed -notcontains $_) -and ($genericStages -notcontains $_) })
+Assert-That ($stageOrphan.Count -eq 0) "进度 stage / 引擎写的 stage 队列都认（或显式归入通用阶段）" (
+    "没人认、也没进白名单：" + ($stageOrphan -join "、"))
+
+# 温控配对：只写 thermal-wait 不写 thermal-resume，队列的 WaitingFor 会永久挂在"等待散热"上。
+$thermalWriters = if ($stageByEngine.ContainsKey('thermal-wait')) { @($stageByEngine['thermal-wait']) } else { @() }
+$thermalUnpaired = @($thermalWriters | Where-Object { -not ($stageByEngine.ContainsKey('thermal-resume') -and $stageByEngine['thermal-resume'].Contains($_)) })
+Assert-That ($thermalUnpaired.Count -eq 0) "进度 stage / thermal-wait 有对应的 thermal-resume" (
+    "只写 wait 不写 resume：" + ($thermalUnpaired -join "、"))
+
+$stageBadCase = @($stageNames | Where-Object { $_ -cmatch '\s' -or $_ -cnotmatch '^[a-z][a-z0-9-]*$' })
+Assert-That ($stageBadCase.Count -eq 0) "进度 stage / 命名小写连字符" ("不规范：" + ($stageBadCase -join "、"))
+
 # 9.6 自计数：README 写的"N 项断言"必须等于本脚本实际断言数（含这一条自己）。
 # 没有它，9.1-9.4 只保证"几处互相一致"，而它们可以一起落后于实际断言数。
 $declaredTotal = if ($readmeDocCount.Success) { [int]$readmeDocCount.Groups[1].Value } else { -1 }

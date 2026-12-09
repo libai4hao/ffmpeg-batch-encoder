@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.68
+Package version: 3.29.69
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.68): 模式表进契约。模式是"数据"不是代码——改 `queue/modes.json` 就换了 profile / 收益门槛 / AMF QP，而用户是照 `docs/QUICKSTART.md` 那张对照表敲的；此前只有电影 QP 一条被咬住（9.5），模式增删与短名改动全靠人盯。新增 9.13 三项：`modes.json` 的 id 集合与 QUICKSTART 模式对照双向一致（表里缺一个、多一个都报）；每一行的短名与 `modes.json` 的 `aliases` 双向一致（少写 `电影`、多写一个不存在的别名都报）；`queue/README` 的 `--mode` 行必须列全所有模式。反向验证过：把 QUICKSTART 的 `mixed` 行删掉，当场报"表里缺 mixed"。文档一致性 63 → 66 项。
+Consistency (V3.29.69): 队列进度 stage 两头对账。队列界面判断"这个文件开始了/结束了/在等散热"全靠 progress JSONL 里的 stage 字符串匹配——引擎那边改个名，C# 不编译报错、没有测试会红，界面只会永远停在"编码中"或永远显示"等待散热"。新增 9.14 五项：队列认领的 stage（EngineRunner 里对 stage 变量的等值比较）必须都是引擎真会写的；引擎写的每个 stage 必须被认领或显式归进"通用进度阶段"白名单（probe/encode/verify/publish/completed/cancelled 只按 percent / source 消费，不按名分支）；写 thermal-wait 的引擎必须也写 thermal-resume（否则 WaitingFor 永久挂着）；stage 命名小写连字符。反向验证过三次：把队列的 thermal-resume 改成 thermal-resumed、往音频引擎塞一个 warming、把视频引擎的 thermal-resume 改成 thermal-wake，各自当场报红。文档一致性 66 → 71 项。

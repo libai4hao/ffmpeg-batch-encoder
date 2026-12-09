@@ -256,7 +256,7 @@
 
 > V3.29.54 覆盖 1、2：三引擎成功 / 跳过 / 坏输入三条路径的 result 与 progress 逐行带 `schemaVersion=1` + `engine`（`Test-Engine-Contract.ps1`；取消路径的 result 由 `SelfTest` E4 的取消用例间接覆盖）；`schemaVersion=99` 的注入断言走了真实派发链（假引擎写文件 → `EngineRunner` 读 → 段落 Failed + `engine-contract-rejected` 事件）。V3.29.55 覆盖 3：`PackVersion` 的四档判定各有自检项，Block 用假引擎验"marker 文件没出现"即真的没起进程。
 
-**D. 既有回归**：`selftest`（核心 235，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（258）、`Test-Docs-Consistency.ps1`（66 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、56 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
+**D. 既有回归**：`selftest`（核心 235，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（258）、`Test-Docs-Consistency.ps1`（71 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、56 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
 
 > R4 出口条件（干净机器解压后 `selftest --engines` 通过）由 V3.29.61 的 `Test-Publish-Bundle.ps1` 在本机闭环：临时目录真打包 → 解 zip 到临时目录 → 清空 `FBE_REPO`、cwd 挪出仓库 → `selftest --engines` 0 FAIL 且 PASS+SKIP = 258；"挪走 `engine` 必须非 0 退出"的负例也在里面。真正的异地机器（另一台 Windows）仍属实机待验证项。
 

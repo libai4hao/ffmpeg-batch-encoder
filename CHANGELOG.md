@@ -1,5 +1,29 @@
 # Changelog
 
+## V3.29.69 — 队列进度 stage 两头对账（2026-12-10）
+
+队列界面判断"这个文件开始了/结束了/在等散热"，靠的是引擎写进 progress JSONL 里的 `stage` 字符串——纯字符串匹配，跨语言（PowerShell 写、C# 读）、跨进程。改个名，C# 不会编译报错，没有任何测试会红，界面只会永远停在"编码中"，或者永远显示"等待散热"。这是全仓最容易漂、也最没人管的一处契约。
+
+**新检查 9.14（5 项）：**
+
+1. 队列认领的 stage 必须都是引擎真会写的——认领集合从 `EngineRunner` 里对 `stage` 变量的等值比较里数出来（只数 `string.Equals(stage, "...")`，不把 `Program.cs` 的 CLI 动词、`History` 的状态串误算进来）；
+2. 引擎写的每个 stage 必须被认领，或显式归进"通用进度阶段"白名单。白名单是明确记录，不是偷懒：`probe` / `encode` / `verify` / `publish` / `completed` / `cancelled` 这六个队列只按 `percent` 和 `source` 消费、不按名分支。往白名单加一个名字，等于承认"又有一个没人看的 stage"；
+3. 写 `thermal-wait` 的引擎必须也写 `thermal-resume`——只 wait 不 resume，`segment.WaitingFor` 会永久挂着；
+4. stage 命名小写连字符（`FileStart` 这种一眼看不出是 bug，但日志侧 grep 全废）；
+5. 两头都数得出来（防呆：解析逻辑坏了不至于 0 个就算通过）。
+
+当前实况：引擎三个（视频/图片/音频）写出 10 个 stage，队列认领 4 个（`file-start` / `file-done` / `thermal-wait` / `thermal-resume`），其余 6 个正好落在白名单里——两块拼起来刚好等于引擎那 10 个，没有剩下没人管的。
+
+**反向验证（三次，都真红了）：**
+
+- 把队列的 `thermal-resume` 改成 `thermal-resumed` → 报"队列在等、引擎从不写：thermal-resumed"，同时报"没人认：thermal-resume"；
+- 往音频引擎塞一句 `Write-QueueProgress "warming" 0` → 报"没人认、也没进白名单：warming"；
+- 把视频引擎的 `thermal-resume` 改成 `thermal-wake` → 报"只写 wait 不写 resume：Compress-Video.ps1"。
+
+三次都按原字节还原，`git diff` 确认与 HEAD 一致。
+
+**回归**：`Test-Docs-Consistency` 71/71；零改动引擎与队列代码（只加断言），`selftest` 235 / `--engines` 258 不受影响。
+
 ## V3.29.68 — 模式表进契约（2026-12-09）
 
 模式是"数据"不是代码：改 `queue/modes.json` 就换了 profile、收益门槛、编码器与 AMF QP，不用动 C#。而用户是照 `docs/QUICKSTART.md` 那张"模式（预设）对照"敲的——此前只有电影 QP 一条被断言咬住（9.5），模式本身的增删、短名的改动全靠人盯。
