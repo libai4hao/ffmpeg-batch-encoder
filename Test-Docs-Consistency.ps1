@@ -853,6 +853,35 @@ foreach ($entry in $documentedDefaults) {
 Assert-That ($claimMissing.Count -eq 0) "默认值 / 现行文档还写着这句承诺" (
     "文档里找不到「-参数名 + 默认 + 值」同行：" + ($claimMissing -join "；"))
 
+# 9.17 方案类文档的"核对基线"（V3.29.73）。
+# 总 PRD 与两张流程图都带一句"按仓库 Vx.y.z 核对"。这句话一旦指向一个不存在的版本号，或者指向
+# "未来版本"（复制粘贴改错），读者就失去了判断"这份文档有多新"的唯一锚点。这里只查两件事：
+# 基线写得出、且那个版本真在 CHANGELOG 里存在、并且不高于 VERSION。**不要求它等于 VERSION**：
+# 逼着每版都改这句，只会让人不改内容只改数字，"核对过"就变成了谎。
+$baselineDocs = @(
+    @{ Path = 'docs\PRD-V3.23.0-MEDIA-QUEUE.md'; Pattern = '按仓库 V(\d+\.\d+\.\d+)' },
+    @{ Path = 'docs\GUIDED-FLOW.md'; Pattern = '基线 V(\d+\.\d+\.\d+)' },
+    @{ Path = 'docs\MIXED-BATCH-FLOW.md'; Pattern = '基线 V(\d+\.\d+\.\d+)' }
+)
+$baselineMissing = @()
+$baselineVersions = @{}
+foreach ($doc in $baselineDocs) {
+    $docPath = Join-Path $repo $doc.Path
+    if (-not (Test-Path -LiteralPath $docPath -PathType Leaf)) { $baselineMissing += "$($doc.Path) 不存在"; continue }
+    $found = [regex]::Match([IO.File]::ReadAllText($docPath), $doc.Pattern)
+    if (-not $found.Success) { $baselineMissing += "$($doc.Path) 里找不到核对基线"; continue }
+    $baselineVersions[$doc.Path] = [version]$found.Groups[1].Value
+}
+Assert-That ($baselineMissing.Count -eq 0) "方案文档 / 核对基线写得出来" ($baselineMissing -join "；")
+
+$baselineBogus = @()
+foreach ($path in $baselineVersions.Keys) {
+    $baseline = $baselineVersions[$path]
+    if ($clVersions -notcontains $baseline) { $baselineBogus += "$path 指向 $baseline，CHANGELOG 里没有这一版" }
+    elseif ($baseline -gt [version]$vVersion) { $baselineBogus += "$path 指向 $baseline，高于当前 $vVersion" }
+}
+Assert-That ($baselineBogus.Count -eq 0) "方案文档 / 基线是真实发布过的版本且不穿越" ($baselineBogus -join "；")
+
 # 9.6 自计数：README 写的"N 项断言"必须等于本脚本实际断言数（含这一条自己）。
 # 没有它，9.1-9.4 只保证"几处互相一致"，而它们可以一起落后于实际断言数。
 $declaredTotal = if ($readmeDocCount.Success) { [int]$readmeDocCount.Groups[1].Value } else { -1 }
