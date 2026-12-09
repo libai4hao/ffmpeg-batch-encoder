@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.61
+Package version: 3.29.62
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.61): R4 发布项——`Publish-Queue.ps1 -Bundle` 把引擎打进 `<安装目录>\engine`（三引擎 + `lib\Fbe.Common.ps1` + `profiles.json` + `image-profiles.json` + `VERSION.txt`），解压到别的机器就能跑（ARCHITECTURE §4.8 / §6-D）。`fbe-queue` 的引擎仓库解析顺序补上 `<exe>\engine`（放在 `fbe-repo.txt` 之后：本机指针永远优先，同机开发不会莫名跑起包里的旧引擎）。带 `-Bundle` 不写 `fbe-repo.txt`、并清掉目标目录里上一版留下的旧指针（否则指针优先会把包拽回开发仓库），`publish-info.txt` 记 `bundle: true` 与每个随包文件一行 SHA-256；有 FFmpeg + libvips 时装好后再跑一次 `selftest --engines`，项数取自 `SelfTest.EngineCheckCount`（`Assert-SelfTestLog` 加了"期望项数"参数）。试打包立刻抓到两个真问题：`SelfTest` 里 `fbe-queue-add.cmd` 那条用例按仓库根找脚本，随包安装的仓库根是 `engine\`、里面没有它（改为先看 exe 目录再退回仓库根）；`-Bundle` 覆盖旧安装时残留的 `fbe-repo.txt` 会让随包引擎永远不生效。新增 `Test-Publish-Bundle.ps1` 17 项：产物形状与哈希、`zip` 解到临时目录清空 `FBE_REPO` 后 `selftest --engines` 0 FAIL 且 PASS+SKIP = 254、缺 `engine\` 必须非 0 退出、不带 `-Bundle` 的老行为不变。自检计数不变（231 / 254），`Test-Docs-Consistency.ps1` 45 → 46 项。
+Consistency (V3.29.62): R5 机会性第一项——ARCHITECTURE §4.2 第 2 行落地：`QueueService.Settings.cs` 收 `ManifestDirectory` / `SetManifestDirectory` / `TrySetLogDirectory` / `UpdateDefaults` / `RestoreDefaults`（主文件 1492 → 1350 行，拆文件不拆类型）。同一提交里把 `UpdateDefaults` 那段手写二十多行的"默认值 → 未开跑批次"字段同步换成 `BatchSettings.CopyFrom`（按属性表整表搬）——手写那版已经漏了 `VideoCoverPolicy` / `VideoLowGainRetries` / `AudioFallback` / `Recursive`：F10 里改封面策略或低收益重试，正在排队的批次照旧按老设置跑，界面上完全看不出来。三个例外仍由调用方显式处理：输出方式未选时不覆盖 `OutputMode` / `OutputRoot`、`MirrorRoot` 按本批次输入重算、批次里有终态段就整批冻结。自检 +4 项（`设置同步`：整表同步 / 未选不覆盖 / 字典深拷 / 终态冻结，核心 231 → 235、含引擎 254 → 258），反向验证过（在 `CopyFrom` 里跳过 `VideoCoverPolicy`，用例当场点名 `没跟上：VideoCoverPolicy`）。

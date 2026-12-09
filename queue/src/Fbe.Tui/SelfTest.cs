@@ -80,6 +80,7 @@ public static class SelfTest
             CorePipeV1Checks(state, repoRoot, logs, work, videoDir);
             CorePathListChecks(work, repoRoot);
             CoreIntakeChecks();
+            CoreSettingsChecks(state, repoRoot, logs, videoDir);
             CorePathParsingChecks(work);
             CoreKeyChecks();
             CoreMetricsChecks();
@@ -189,10 +190,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 231;
+    public const int CoreCheckCount = 235;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 254;
+    public const int EngineCheckCount = 258;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1937,6 +1938,93 @@ public static class SelfTest
             && batch.Segments.Count == batchClone.Segments.Count
             && !ReferenceEquals(batch.Segments[0], batchClone.Segments[0]),
             batchMiss ?? "全部属性都被复制，嵌套设置与段都是新对象");
+    }
+
+    // ---------------- 设置块与默认值同步（V3.29.62，ARCHITECTURE §4.2 第二行） ----------------
+
+    /// <summary>
+    /// <c>QueueService.Settings.cs</c> 拆出来之后要钉住的两类东西：
+    /// 一是"默认值改了对未开跑批次生效"必须是**整表**生效（以前手写字段，漏了四个）；
+    /// 二是那三个例外不能被整表搬移冲掉（输出未选时不许覆盖、镜像根按本批次重算、
+    /// 已开跑的批次一律不许动）。漏一处都不报错，只在界面上表现为"改了没用"或"位置丢了"。
+    /// </summary>
+    private static void CoreSettingsChecks(string state, string repoRoot, string logs, string videoDir)
+    {
+        var batchRoot = Path.Combine(state, "settings-batch");
+        using var service = new QueueService(new QueueStore(batchRoot), repoRoot, logs);
+
+        var outDir = Path.Combine(state, "settings-out");
+        Directory.CreateDirectory(outDir);
+        var added = service.Add(new[] { Path.Combine(videoDir, "v1.mp4") }, new BatchSettings
+        {
+            OutputMode = "external",
+            OutputRoot = outDir
+        });
+        if (!added.BatchCreated || service.CurrentBatch is null)
+        {
+            Add("设置同步", "能建出一个未开跑的视频批次（后续断言的载体）", false,
+                $"BatchCreated={added.BatchCreated} 批次={(service.CurrentBatch is null ? "无" : "有")}");
+            return;
+        }
+
+        // 1) 整表同步：把默认值的每个属性都改成探测值，再调一次空的 UpdateDefaults。
+        var defaults = service.Defaults;
+        MutateAllWritable(defaults, "defaults");
+        service.UpdateDefaults(_ => { });
+
+        var batchSettings = service.CurrentBatch!.Settings;
+        var missed = new List<string>();
+        foreach (var prop in typeof(BatchSettings).GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (!prop.CanRead || prop.GetIndexParameters().Length > 0) continue;
+            // 镜像根是例外：它按该批次自己的输入重算，不从默认值搬（空值会毁掉镜像布局）。
+            if (prop.Name == nameof(BatchSettings.MirrorRoot)) continue;
+
+            var mine = prop.GetValue(defaults);
+            var copy = prop.GetValue(batchSettings);
+            if (prop.PropertyType == typeof(Dictionary<string, string>))
+            {
+                var left = (Dictionary<string, string>)mine!;
+                var right = (Dictionary<string, string>)copy!;
+                if (ReferenceEquals(left, right)
+                    || left.Count != right.Count
+                    || left.Any(kv => !right.TryGetValue(kv.Key, out var v) || v != kv.Value))
+                {
+                    missed.Add(prop.Name);
+                }
+                continue;
+            }
+            if (!Equals(mine, copy)) missed.Add(prop.Name);
+        }
+        Add("设置同步", "未开跑批次跟随默认值的每个属性（整表同步，不靠手写字段）",
+            missed.Count == 0,
+            missed.Count == 0 ? "全部属性一致（OutputRoots 是副本）" : $"没跟上：{string.Join(", ", missed)}");
+
+        // 2) 输出方式为空（刚换过模式、还没重新选）时不许覆盖已建批次的位置。
+        var keepMode = batchSettings.OutputMode;
+        var keepRoot = batchSettings.OutputRoot;
+        service.UpdateDefaults(d => OutputSettings.Clear(d));
+        Add("设置同步", "输出方式未选时不覆盖已建批次的输出方式/输出根",
+            batchSettings.OutputMode == keepMode && batchSettings.OutputRoot == keepRoot,
+            $"mode={batchSettings.OutputMode}（应 {keepMode}）root={batchSettings.OutputRoot}（应 {keepRoot}）");
+
+        // 3) 按类型记忆表是深拷：批次那一份改了不许回头改默认值。
+        service.UpdateDefaults(d => OutputSettings.UseExternal(d, outDir));
+        var defaultsBefore = service.Defaults.OutputRoots.Count;
+        batchSettings.OutputRoots["probe-only-in-batch"] = "x";
+        Add("设置同步", "默认值与批次的 OutputRoots 是两份（改批次不动默认值）",
+            service.Defaults.OutputRoots.Count == defaultsBefore
+            && !service.Defaults.OutputRoots.ContainsKey("probe-only-in-batch"),
+            $"默认值 {service.Defaults.OutputRoots.Count} 项（改前 {defaultsBefore}），默认值里含探针键={service.Defaults.OutputRoots.ContainsKey("probe-only-in-batch")}");
+
+        // 4) 已有终态段 = 这一批早就派发过了：默认值再怎么改都不许碰它。
+        batchSettings.VideoCoverPolicy = "keep";
+        service.CurrentBatch!.Segments[0].State = SegmentState.Completed;
+        service.UpdateDefaults(d => d.VideoCoverPolicy = "embed");
+        var frozen = batchSettings.VideoCoverPolicy;
+        service.CurrentBatch!.Segments[0].State = SegmentState.Pending;
+        Add("设置同步", "批次里有终态段后默认值不再改它（入队即锁定）",
+            frozen == "keep", $"coverPolicy={frozen}（应为 keep）");
     }
 
     /// <summary>把每个可写属性改成"肯定不是默认值"的探测值（按类型造，造不出来就跳过）。</summary>

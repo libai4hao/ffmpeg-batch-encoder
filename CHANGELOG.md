@@ -1,5 +1,28 @@
 # Changelog
 
+## V3.29.62 — R5 第一项：设置块拆 partial，默认值同步去手写（2026-12-09）
+
+ARCHITECTURE §4.2 第二行的触发时机写的是"设置项再增加、需要单独测这段时"。这一版就是那个时机：`UpdateDefaults` 里手写的二十多行字段同步**已经漏了四个**。
+
+**拆。** `QueueService.Settings.cs` 收走 `ManifestDirectory`、`SetManifestDirectory`、`TrySetLogDirectory`、`UpdateDefaults`、`RestoreDefaults`，主文件 1492 → 1350 行。拆文件不拆语义：状态字段与 `_gate` 仍在同一个类型上，方法签名与调用点零改动；这三个方法各自的坑（换目录要先探针、改默认值要照顾未开跑批次、还原默认值又**不能**碰批次）现在都在一个文件里，不用在 1300 行里翻。
+
+**手写同步漏了四个字段。** 原来 `UpdateDefaults` 逐行 `settings.X = _snapshot.Defaults.X` 抄一遍，抄了 24 个属性，漏掉 `VideoCoverPolicy`、`VideoLowGainRetries`、`AudioFallback`、`Recursive`。后果不是报错，而是"F10 里把封面策略从保留改成嵌入、按 F5 跑出来还是保留"——界面上没有任何地方显示这个差异。改成 `BatchSettings.CopyFrom`（反射按属性表搬），加字段自动跟随。
+
+三个例外仍由调用方显式处理，没有塞进 `CopyFrom`：
+
+- 输出方式为空（刚换过模式、还没重新选）时不许覆盖批次的 `OutputMode` / `OutputRoot`，否则"换模式"会变成"正在排队的批次输出位置丢了"；
+- `MirrorRoot` 按该批次自己的输入重算，从默认值搬空串会毁掉镜像布局（同一文件重跑落到别处，产生第二份产物）；
+- 批次里一旦有终态段，整批冻结——那些参数早就进了引擎命令行。
+
+**自检 +4 项**（`设置同步`，核心 231 → 235、含引擎 254 → 258）：
+
+1. 把默认值的**每个**属性都改成探测值，再调一次空的 `UpdateDefaults`，逐属性比对当前批次——以后新增设置项忘了同步，用例直接点名（反向验证过：在 `CopyFrom` 里跳过 `VideoCoverPolicy`，报 `没跟上：VideoCoverPolicy`）；
+2. 输出方式改成"未选"时，批次原有的 `OutputMode` / `OutputRoot` 不变；
+3. `OutputRoots` 是两份：改批次那一份不会漏回默认值；
+4. 批次里出现终态段后，默认值再改也不动它。
+
+**回归**：`selftest` 235、`--engines` 258、`Test-Docs-Consistency` 46/46、`Test-Queue-Machine-Interface` 38、`Test-Queue-History`、`Test-Publish-Bundle` 17、`Test-Log-Directory` 47、`Test-Manifest-Chain` 60、`Test-Media-Contract` 67、`Test-Audio-Encode` 25、`Test-Image-Source-Output` 27、`Test-Video-Source-Output`、`Test-Engine-Contract` 42。
+
 ## V3.29.61 — R4 发布项：`Publish-Queue.ps1 -Bundle`，解压即用（2026-12-09）
 
 §4.8 的发布设计一直停在纸面：队列发布出来只是"一个目录 + 一个指回仓库的 `fbe-repo.txt`"，拿到别的机器上必须再拷一份引擎仓库，或者设 `FBE_REPO`、敲 `--repo`。R4 的出口条件（§6-D）写的是"干净机器解压后 `selftest --engines` 通过"，这一版把这条打通。

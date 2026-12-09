@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json.Serialization;
 
 namespace Fbe.Queue.Core;
@@ -340,6 +341,41 @@ public sealed class BatchSettings
             ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, string>(OutputRoots, StringComparer.OrdinalIgnoreCase);
         return copy;
+    }
+
+    /// <summary>
+    /// 把另一份设置搬到自己身上（V3.29.62，ARCHITECTURE §4.2）。
+    /// <para>
+    /// 以前 <c>QueueService.UpdateDefaults</c> 手写二十多行 <c>settings.X = _snapshot.Defaults.X</c>，
+    /// 补新设置项时漏一行**不报错**：默认值改了、正在排队的批次不跟，用户看到的是
+    /// "F10 里改了封面策略，F5 跑出来还是老样子"（当时的漏项就是 `VideoCoverPolicy` /
+    /// `VideoLowGainRetries` / `AudioFallback` / `Recursive`）。这里改成按属性表搬，
+    /// 新增字段自动跟随，漏项由自检的反射用例抓。
+    /// </para>
+    /// <para>
+    /// 三个例外由调用方管，不在这里搬：<c>OutputMode</c> / <c>OutputRoot</c>（"还没选输出方式"时
+    /// 绝不能拿空值覆盖已建批次的位置）、<c>MirrorRoot</c>（要按该批次自己的输入重算）。
+    /// </para>
+    /// </summary>
+    public void CopyFrom(BatchSettings other, bool includeOutput = true)
+    {
+        foreach (var prop in typeof(BatchSettings).GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (!prop.CanRead || !prop.CanWrite || prop.GetIndexParameters().Length > 0) continue;
+            if (prop.Name is nameof(MirrorRoot)) continue;
+            if (!includeOutput && prop.Name is nameof(OutputMode) or nameof(OutputRoot)) continue;
+
+            // 字典必须换新对象，否则批次与默认值共用同一张记忆表。
+            if (prop.Name is nameof(OutputRoots))
+            {
+                OutputRoots = other.OutputRoots is null
+                    ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, string>(other.OutputRoots, StringComparer.OrdinalIgnoreCase);
+                continue;
+            }
+
+            prop.SetValue(this, prop.GetValue(other));
+        }
     }
 }
 
