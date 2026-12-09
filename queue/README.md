@@ -1,6 +1,6 @@
 ﻿# fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.55（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.56（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 定下的 TUI 单类型批次口径（单类型锁、拖放只入队、不移动源文件）。
 
@@ -28,8 +28,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history                                  # 已处理文件（当前批次 + 最近 30 个历史批次）
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history --status skipped --since 2026-12-01   # 按状态/时间检索
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 214 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 237 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 221 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 244 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -71,7 +71,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 **覆盖类开关一律一次性（V3.29.16 / V3.29.18）**：`--overwrite` 与 `--replace-untracked` 都只作用于这次命令建的批次、都不写默认设置，`-y` 收尾还会把模式/输出位置原样还回去。
 计划任务里跑过一次 `--overwrite` 不会让之后不带它的运行继续覆盖；要长期覆盖，只能在 TUI 里按 F10 设冲突策略（界面上看得见、随时能改回）。`--here` 指"输出到源目录、产物另起文件名"，不是"覆盖源文件"；带这两个开关起交互式 TUI 时，它们只作用于这次命令建的第一个批次（建成即作废），没带路径时会明确提示"本次没有任何东西会被覆盖"。
 `--mode` 单独给出（同一条命令里没带 `--out` / `--here`）时会把输出方式清成"未选"，要求重新确认落点（V3.25.16，和 TUI 的 F6 同一口径）；`fbe-queue add` 沿用上次设置则不受影响。
-**已有 TUI 在跑时（V3.29.19）**：`add` 走命名管道交给那个实例，请求体带本次命令的**全部**参数（模式/输出方式/输出根/分块/顺序/音频兜底/`--overwrite`/`--replace-untracked`/`--force-unstable`），所以"有没有 TUI 在跑"不再改变同一条命令的效果。服务端先应用参数再入队；参数不合法或应用失败时整批拒绝（回执 `Success=false`）。退出码按回执给：`0` 已入队（或有拒绝明细但收下了文件）、`1` 全部被拒、`2` 请求本身失败（参数被拒、输出方式未定、实例正忙）。以前是"连上管道就返回 0"，脚本会把整批拒绝当成成功。
+**已有 TUI 在跑时（V3.29.19，V3.29.56 起带协议信封）**：`add` 走命名管道交给那个实例，请求体带本次命令的**全部**参数（模式/输出方式/输出根/分块/顺序/音频兜底/`--overwrite`/`--replace-untracked`/`--force-unstable`/`--manifest-dir`），所以"有没有 TUI 在跑"不再改变同一条命令的效果——`--manifest-dir` 也不再是例外：服务端在串行车道里切主目录再入队。服务端先应用参数再入队；参数不合法或应用失败时整批拒绝。退出码按回执给：`0` 已入队（或有拒绝明细但收下了文件）、`1` 全部被拒、`2` 请求本身失败（参数被拒、输出方式未定、实例正忙、协议版本不认识）。以前是"连上管道就返回 0"，脚本会把整批拒绝当成成功。
+协议（`queue/src/Fbe.Tui/PipeProtocol.cs`，单行 JSON）：请求 `{"v":1,"id":"…","op":"add|hello|status","request":{…}}`，回执 `{"v":1,"id":"…","op":"add","ok":true,"code":"accepted|partial|rejected|busy|bad-request|version-unsupported",…}`；`hello` 回协议版本与两边包版本（`queueVersion` / `engineVersion` / `packLevel`），`status` 回暂停、类型锁、当前批次计数与正在跑的段。**没有 `v` 的请求按旧格式处理并回旧结构**，所以旧 CLI 连新 TUI 不会把成功读成失败；未知 `v` 直接 `version-unsupported`，不猜语义。服务端 4 个并行监听实例、`add` 一条串行车道（挂起上限 16，超出回 `busy`）、每连接 5 秒读超时、单行 1 MiB 上限——一次大目录扫描不再让后续 `add` 连不上。
 `add` 的退出码（两种情况同一口径）：`0` 已入队、`1` 全部被拒或没有可入队的新文件、`2` 用法错（未知选项、`--out`/`--here` 同给、参数取值非法、输出方式未定）。
 **TUI 里能看到版本（V3.29.20）**：窗口标题是 `FFmpeg Batch Queue V3.29.x — 状态 <目录>`，F1 帮助第一行同款。版本来自 `VERSION.txt`（构建时拷到可执行文件旁，找不到显示 `dev`），不再需要去翻安装目录。
 **拖入路径（V3.29.20）**：把文件/文件夹从资源管理器或 Everything 拖进终端窗口时，终端多数情况下是把路径当**逐键输入**送进来（没有 Enter）。TUI 现在先把没有输入框时的可打印字符收进 90ms 的缓冲：整段能解析成现存路径就按拖入入队（与粘贴同一条路径过滤），否则按原来的字母热键逐个执行。所以"拖进去没反应、还顺手触发了取消/退出"不会再出现。若终端本身把拖放转成了 bracketed paste，仍走原来的粘贴通道。
@@ -341,9 +342,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=214 engines=237 -->
+<!-- queue-selftest: core=221 engines=244 -->
 
-`fbe-queue selftest`（214 项核心）与 `fbe-queue selftest --engines`（共 237 项）覆盖：
+`fbe-queue selftest`（221 项核心）与 `fbe-queue selftest --engines`（共 244 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、同名词文件夹在场时模式优先、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external、未知选项直接报错、`--` 之后的词当路径）、命名管道（请求体透传 `--chunk-size` / `--order` / `--audio-fallback` / 两个一次性开关、回执按 Accepted/Rejected 算退出码、参数非法时服务端整批拒绝）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

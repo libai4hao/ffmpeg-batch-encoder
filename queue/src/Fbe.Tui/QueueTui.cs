@@ -2413,6 +2413,20 @@ public static class QueueTui
                $"失败 {summary.Failed} · 取消 {summary.Cancelled} · 待处理 {summary.Pending} / 共 {summary.Total}    {saved}";
     }
 
+    /// <summary>
+    /// 自检接缝（V3.29.56）：不起界面、不连管道，直接让宿主处理一行请求。
+    /// 信封解析、各 op 的回执、未知版本的拒绝都靠它验，比起一个 TUI 再连管道稳。
+    /// </summary>
+    internal static string? HandlePipeLineForSelfTest(QueueService service, string line, CancellationToken ct) =>
+        new PipeServerHost(service, _ => { }).HandleLine(line, ct);
+
+    /// <summary>
+    /// 自检接缝（V3.29.56）：把真的管道宿主起来（多实例 + 串行车道），让自检用真客户端连它。
+    /// HandleLine 只能验"解析与回执"，验不了"4 个实例 + 一次扫描不挡住第二个客户端"。
+    /// </summary>
+    internal static Task StartPipeServerForSelfTest(QueueService service, string pipeName, CancellationToken ct) =>
+        PipeServerLoop(pipeName, service, _ => { }, ct);
+
     private static string Shorten(string? text, int max)
     {
         if (string.IsNullOrWhiteSpace(text)) return "";
@@ -2428,59 +2442,237 @@ public static class QueueTui
     }
 
     /// <summary>
-    /// 入队管道的单连接读超时（V3.29.24）。以前 ReadLineAsync 只挂会话级 CT，一个"连上但不发"的
-    /// 客户端就能永久占住 maxInstances=1 的服务端实例，后续 fbe-queue add 全部失败。
-    /// 10 s 远高于本机 CLI 写入一行 JSON 的时间，正常入队不会撞上。
+    /// 单连接读超时（V3.29.24，V3.29.56 收到 §4.3 的 5 秒）。以前 ReadLineAsync 只挂会话级 CT，
+    /// 一个"连上但不发"的客户端就能永久占住管道实例，后续 fbe-queue add 全部失败。
+    /// 5 秒远高于本机 CLI 写入一行 JSON 的时间，正常入队不会撞上。
     /// </summary>
-    private static readonly TimeSpan PipeReadTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan PipeReadTimeout = TimeSpan.FromSeconds(5);
 
-    /// <summary>入队请求的单行长度上限（V3.29.24）：粘贴一个超长路径列表也不该把内存读爆。</summary>
-    private const int PipeMaxRequestChars = 32 * 1024;
+    /// <summary>单个请求的行长度上限（V3.29.56，§4.3 的 1 MiB）：粘贴超长路径列表也不该把内存读爆。</summary>
+    private const int PipeMaxRequestChars = 1024 * 1024;
 
-    private static async Task PipeServerLoop(string pipeName, QueueService service, Action<string> log, CancellationToken ct)
+    private static Task PipeServerLoop(string pipeName, QueueService service, Action<string> log, CancellationToken ct) =>
+        new PipeServerHost(service, log).RunAsync(pipeName, ct);
+
+    /// <summary>
+    /// 管道服务端（V3.29.56，§4.3）：<see cref="PipeProtocol.MaxInstances"/> 个并行监听实例，
+    /// add 走一条串行车道（改默认设置 + 写快照必须串行），超出 <see cref="PipeProtocol.MaxAddQueueDepth"/>
+    /// 直接回 busy。以前是单实例 + 同步处理：一次大目录扫描就能让后续所有 add 连不上。
+    /// </summary>
+    private sealed class PipeServerHost
     {
-        // 仅当前用户可连接（Windows）：管道以前用默认 DACL，本机任意进程都能提交路径，
-        // 让 TUI 以当前用户权限去编码任意文件。普通用户账户下影响有限，但没有理由放开。
-        var options = PipeOptions.Asynchronous;
-        if (OperatingSystem.IsWindows()) options |= PipeOptions.CurrentUserOnly;
+        private readonly QueueService _service;
+        private readonly Action<string> _log;
+        private readonly SemaphoreSlim _addLane = new(1, 1);
+        private int _addWaiting;
 
-        while (!ct.IsCancellationRequested)
+        public PipeServerHost(QueueService service, Action<string> log)
         {
-            try
+            _service = service;
+            _log = log;
+        }
+
+        public async Task RunAsync(string pipeName, CancellationToken ct)
+        {
+            // 仅当前用户可连接（Windows）：以前用默认 DACL，本机任意进程都能提交路径，
+            // 让 TUI 以当前用户权限去编码任意文件。
+            var options = PipeOptions.Asynchronous;
+            if (OperatingSystem.IsWindows()) options |= PipeOptions.CurrentUserOnly;
+
+            var loops = new Task[PipeProtocol.MaxInstances];
+            for (var i = 0; i < loops.Length; i++) loops[i] = AcceptLoopAsync(pipeName, options, ct);
+            await Task.WhenAll(loops).ConfigureAwait(false);
+        }
+
+        private async Task AcceptLoopAsync(string pipeName, PipeOptions options, CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
             {
-                using var server = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, options);
-                await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
-
-                var reader = new StreamReader(server, Encoding.UTF8);
-                var writer = new StreamWriter(server, new UTF8Encoding(false)) { AutoFlush = true };
-
-                var line = await ReadBoundedLineAsync(reader, PipeMaxRequestChars, PipeReadTimeout, ct).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(line))
+                try
                 {
-                    // V3.29.19：解析/应用/入队都在 HandleAddRequest 里（自检能直接调用），
-                    // 这里只负责把结构化回执写回去。以前回一行自由文本，CLI 无从判断成功与否。
-                    var response = HandleAddRequest(service, line, ct);
-                    await writer.WriteLineAsync(JsonSerializer.Serialize(response, Program.PipeJson)).ConfigureAwait(false);
+                    await using var server = new NamedPipeServerStream(pipeName, PipeDirection.InOut,
+                        PipeProtocol.MaxInstances, PipeTransmissionMode.Byte, options);
+                    await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
+
+                    var reader = new StreamReader(server, Encoding.UTF8);
+                    var writer = new StreamWriter(server, new UTF8Encoding(false)) { AutoFlush = true };
+
+                    var line = await ReadBoundedLineAsync(reader, PipeMaxRequestChars, PipeReadTimeout, ct).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(line))
+                    {
+                        var reply = HandleLine(line, ct);
+                        if (reply is not null) await writer.WriteLineAsync(reply).ConfigureAwait(false);
+                    }
+
+                    server.Disconnect();
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (TimeoutException)
+                {
+                    _log($"命名管道连接 {PipeReadTimeout.TotalSeconds:0} 秒内没有发来请求，已断开（不阻塞后续入队）。");
+                }
+                catch (InvalidDataException ex)
+                {
+                    _log($"命名管道请求被拒绝：{ex.Message}");
+                }
+                catch (Exception ex)
+                {
+                    _log($"命名管道异常：{ex.Message}");
+                    try { await Task.Delay(500, ct).ConfigureAwait(false); } catch { break; }
+                }
+            }
+        }
+
+        /// <summary>
+        /// 一行请求 → 一行回执。带 <c>v</c> 的走 v1 信封；没有 <c>v</c> 的按 V3.29.55 及更早的旧格式
+        /// （纯文本路径或裸 QueueAddRequest）处理，并回旧结构——旧 CLI 连新 TUI 不会把回执读成"全拒绝"。
+        /// </summary>
+        internal string? HandleLine(string line, CancellationToken ct)
+        {
+            JsonDocument? doc = null;
+            try { doc = JsonDocument.Parse(line); }
+            catch (JsonException) { /* 纯文本路径：旧格式的兼容路径 */ }
+
+            using (doc)
+            {
+                if (doc is not null && doc.RootElement.ValueKind == JsonValueKind.Object
+                    && doc.RootElement.TryGetProperty("v", out var vEl) && vEl.ValueKind == JsonValueKind.Number)
+                {
+                    var version = vEl.GetInt32();
+                    var id = StringField(doc.RootElement, "id");
+                    var op = StringField(doc.RootElement, "op") ?? "";
+
+                    if (version != PipeProtocol.Version)
+                    {
+                        return PipeProtocol.Serialize(PipeProtocol.Reply.Fail(id, op, "version-unsupported",
+                            $"不支持的 IPC 协议版本 {version}；本程序说 v{PipeProtocol.Version}。请把两边换成同一个发布包。"));
+                    }
+
+                    var reply = op switch
+                    {
+                        "hello" => HandleHello(id),
+                        "status" => HandleStatus(id),
+                        "add" => HandleAdd(id, doc.RootElement, ct),
+                        _ => PipeProtocol.Reply.Fail(id, op, "bad-request", $"未知操作：{op}；可选 hello / status / add。")
+                    };
+                    return PipeProtocol.Serialize(reply);
                 }
 
-                server.Disconnect();
+                // 旧格式：结构体或纯文本路径，回旧结构。
+                var legacy = HandleAddRequest(_service, line, ct);
+                return JsonSerializer.Serialize(legacy, Program.PipeJson);
             }
-            catch (OperationCanceledException)
+        }
+
+        private static string? StringField(JsonElement root, string name) =>
+            root.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String ? el.GetString() : null;
+
+        private PipeProtocol.Reply HandleHello(string? id)
+        {
+            var pack = _service.Runner.PackVersion;
+            return new PipeProtocol.Reply
             {
-                break;
+                Id = id,
+                Op = "hello",
+                Ok = true,
+                Code = "accepted",
+                Message = $"fbe-queue {Program.AppVersion}（IPC v{PipeProtocol.Version}）",
+                Data = new Dictionary<string, object?>
+                {
+                    ["protocol"] = PipeProtocol.Version,
+                    // §4.6：hello 回包带两边版本，客户端不用自己再读 VERSION.txt。
+                    ["queueVersion"] = Program.AppVersion,
+                    ["engineVersion"] = pack?.RepoVersion,
+                    ["packLevel"] = pack?.Level.ToString().ToLowerInvariant() ?? "unknown"
+                }
+            };
+        }
+
+        private PipeProtocol.Reply HandleStatus(string? id)
+        {
+            var view = _service.ViewSnapshot();
+            var batch = view.CurrentBatch;
+            var summary = batch?.Summarize(DateTime.UtcNow);
+            return new PipeProtocol.Reply
+            {
+                Id = id,
+                Op = "status",
+                Ok = true,
+                Code = "accepted",
+                Message = "队列实例在运行。",
+                Mode = view.Defaults.Mode,
+                Data = new Dictionary<string, object?>
+                {
+                    ["paused"] = view.IsPaused,
+                    ["locked"] = view.LockedMediaKind.ToString(),
+                    ["running"] = view.Running?.Inputs.FirstOrDefault(),
+                    ["batch"] = batch is null ? null : new Dictionary<string, object?>
+                    {
+                        ["id"] = batch.Id,
+                        ["kind"] = batch.MediaKind.ToString(),
+                        ["state"] = batch.State.ToString(),
+                        ["total"] = summary?.Total ?? batch.Segments.Count,
+                        ["done"] = summary?.Done ?? 0,
+                        ["ok"] = summary?.Ok ?? 0,
+                        ["skipped"] = summary?.Skipped ?? 0,
+                        ["failed"] = summary?.Failed ?? 0,
+                        ["pending"] = summary?.Pending ?? 0
+                    }
+                }
+            };
+        }
+
+        private PipeProtocol.Reply HandleAdd(string? id, JsonElement root, CancellationToken ct)
+        {
+            // §4.3：add 进串行车道，队列深度上限 16；超了回 busy，client 按 2 退出、可重试。
+            // 深度与等待都不设无限：一个卡住的导入不能把后续请求全拖死。
+            var depth = Interlocked.Increment(ref _addWaiting);
+            try
+            {
+                if (depth > PipeProtocol.MaxAddQueueDepth)
+                {
+                    return PipeProtocol.Reply.Fail(id, "add", "busy",
+                        $"队列正忙（已排 {PipeProtocol.MaxAddQueueDepth} 个入队请求），本次未入队，请稍后重试。");
+                }
+
+                if (!_addLane.Wait(TimeSpan.FromSeconds(120)))
+                {
+                    return PipeProtocol.Reply.Fail(id, "add", "busy", "队列正忙（等待车道超过 120 秒），本次未入队，请稍后重试。");
+                }
+
+                try
+                {
+                    Program.QueueAddRequest? request = null;
+                    if (root.TryGetProperty("request", out var reqEl) && reqEl.ValueKind == JsonValueKind.Object)
+                    {
+                        request = JsonSerializer.Deserialize<Program.QueueAddRequest>(reqEl.GetRawText(), Program.PipeJson);
+                    }
+                    // 也接受把 add 字段平铺在信封上：手写调试（echo 一行 JSON）时省一层缩进。
+                    request ??= JsonSerializer.Deserialize<Program.QueueAddRequest>(root.GetRawText(), Program.PipeJson);
+                    if (request is null)
+                    {
+                        return PipeProtocol.Reply.Fail(id, "add", "bad-request", "入队请求是空的。");
+                    }
+
+                    var legacy = HandleAddRequest(_service, request, ct);
+                    var reply = PipeProtocol.FromLegacy(legacy, id);
+                    return reply with
+                    {
+                        Ok = legacy.Success,
+                        Message = string.IsNullOrWhiteSpace(legacy.Message) ? legacy.Error : legacy.Message
+                    };
+                }
+                finally
+                {
+                    _addLane.Release();
+                }
             }
-            catch (TimeoutException)
+            finally
             {
-                log($"命名管道连接 {PipeReadTimeout.TotalSeconds:0} 秒内没有发来请求，已断开（不阻塞后续入队）。");
-            }
-            catch (InvalidDataException ex)
-            {
-                log($"命名管道请求被拒绝：{ex.Message}");
-            }
-            catch (Exception ex)
-            {
-                log($"命名管道异常：{ex.Message}");
-                try { await Task.Delay(500, ct).ConfigureAwait(false); } catch { break; }
+                Interlocked.Decrement(ref _addWaiting);
             }
         }
     }
@@ -2533,6 +2725,15 @@ public static class QueueTui
                 null, false, null, null, false, false);
         }
 
+        return HandleAddRequest(service, request, cancellationToken);
+    }
+
+    /// <summary>
+    /// 已经解析成对象的入口（V3.29.56：IPC v1 的 <c>request</c> 直接交到这里，不再序列化一遍）。
+    /// </summary>
+    internal static Program.QueueAddResponse HandleAddRequest(QueueService service, Program.QueueAddRequest request,
+        CancellationToken cancellationToken)
+    {
         var paths = (request.Paths ?? Array.Empty<string>()).Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
         if (paths.Count == 0)
         {
@@ -2570,6 +2771,14 @@ public static class QueueTui
         catch (Exception ex)
         {
             return Program.QueueAddResponse.Fail($"应用本次参数失败，整批未入队：{ex.Message}");
+        }
+
+        // V3.29.56：--manifest-dir 现在能跟着信封过来。切目录会改写历史链并落盘，所以只在这里
+        // （串行车道内、参数校验之后、真正入队之前）做；失败就整批不入队，不静默沿用旧目录。
+        if (!string.IsNullOrWhiteSpace(request.ManifestDir)
+            && !service.SetManifestDirectory(request.ManifestDir, out var manifestError))
+        {
+            return Program.QueueAddResponse.Fail(manifestError);
         }
 
         // 与 CLI 本机入队同口径：还没选输出方式时不把文件塞进一个派发不出去的批次。

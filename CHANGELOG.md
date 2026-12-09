@@ -1,5 +1,23 @@
 # Changelog
 
+## V3.29.56 — R2：IPC v1 信封与服务端并发（2026-12-09）
+
+V3.29.19 定了"结构化请求 + 结构化回执 + 退出码"，但管道没有协议版本、没有操作名，连接是串行的：一次大目录扫描就能让后续所有 `add` 连不上；CLI 与 TUI 只能假设对面就是这一版；`--manifest-dir` 因为要改队列自己的状态，干脆被排除在管道之外。
+
+**信封（`queue/src/Fbe.Tui/PipeProtocol.cs`）**：请求 `{"v":1,"id":"…","op":"add|hello|status","request":{…}}`，回执 `{"v":1,"id":"…","op":"…","ok":true,"code":"accepted|partial|rejected|busy|bad-request|version-unsupported",…}`。
+
+- `hello` 回协议版本与两边包版本（`queueVersion` / `engineVersion` / `packLevel`）——顺带兑现了 §4.6 剩下的"hello 回包带两个版本值"。
+- `status` 回暂停、类型锁、批次计数与正在跑的段；`fbe-queue status` 有实例在跑时先问它一句，再照旧打快照表。
+- **旧格式兼容**：没有 `v` 的请求按 V3.29.55 及更早的语义处理并回**旧结构**——旧 CLI 连新 TUI 不会把成功读成失败；新 CLI 连旧 TUI 时把旧回执翻成同一形态。未知 `v` 回 `version-unsupported`，不猜语义。
+
+**服务端并发**：4 个并行监听实例，`add` 走一条 `SemaphoreSlim(1)` 串行车道（挂起上限 16，超出回 `busy`，退出码 2），每连接 5 秒读超时，单行 1 MiB 上限，Windows 上仍 `CurrentUserOnly`。以前是单实例 + 同步处理。
+
+**`--manifest-dir` 解除限制**：现在跟着信封过去，服务端在车道里 `SetManifestDirectory` 再入队。以前"给了它就不转发、改为抢锁"，有实例在跑时会直接拒绝，用户只能先关 TUI。
+
+**回归。** `SelfTest` 221（+7）：hello / status / 未知版本 / 未知 op / 旧格式回旧结构 / `--manifest-dir` 经服务端生效 / 真管道上 hello + 两个并发 add 都拿到回执（4 实例 + 车道）。`--engines` 244。原有的通道用例（信封透传全部参数、连接后不发 5 秒断开、单行超限、服务端先应用参数再入队）随之改成按信封断言。
+
+**未做**：§4.4 的 `add --list` / `--stdin` 与 `fbe-queue-add.cmd`、`Intake` 拆分；"扫描大目录期间第二个客户端排队"只有单车道并发证据，没有构造大目录扫描。这些做完才谈 3.30.0。
+
 ## V3.29.55 — R3：队列包与引擎包的版本偏差检查（2026-12-09）
 
 R3 的第三件，§4.6 的另一半。队列与引擎现在能分开发布，但"哪一边换了代"以前没人看：队列 V3.29 的 exe 配 V4 的引擎脚本也能起，引擎删了参数、改了结果字段，队列只会得到一堆对不上号的失败，或者更糟——安静地少读一段。

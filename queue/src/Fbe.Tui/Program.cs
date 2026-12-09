@@ -223,7 +223,7 @@ public static class Program
                             Console.WriteLine(parsed.Yes
                                 ? "已有队列实例在运行：文件已交给它；-y 只在本次新开的 TUI 里自动确认预检。"
                                 : "已有队列实例在运行：文件已交给它（在那边的窗口里按 F5 开始）。");
-                            return ExitCodeFor(remote);
+                            return PipeProtocol.ExitCodeFor(remote);
                         }
                     }
                     return QueueTui.Run(stateDir, repoRoot, logDir, parsed.ChunkSize, parsed.Mode, parsed.Output, parsed.OutputMode,
@@ -1127,7 +1127,10 @@ public static class Program
         string? Order,
         string? AudioFallback,
         bool ForceUnstable,
-        bool ReplaceUntracked);
+        bool ReplaceUntracked,
+        // V3.29.56：--manifest-dir 现在跟着信封一起过去（以前"给了它就不转发"，
+        // 因为有实例在跑时改主目录会改到队列自己的状态；现在服务端在串行车道里改）。
+        string? ManifestDir = null);
 
     /// <summary>
     /// V3.29.19：服务端回执。以前只回一行自由文本，客户端"连上管道就返回 0"——
@@ -1156,20 +1159,11 @@ public static class Program
     };
 
     /// <summary>
-    /// 管道回执 → 退出码。口径与"本机直接入队"一致：
-    /// 请求本身失败（参数被拒、输出方式未定）2；已入队或有拒绝明细 0；全都拒绝 1。
+    /// 管道回执 → 退出码（V3.29.56 起按 IPC v1 的 code 判，三档口径与 3.29.19 一致：
+    /// 请求本身失败/忙 2；已入队或有拒绝明细 0；全都拒绝 1）。旧回执先经
+    /// <see cref="PipeProtocol.FromLegacy"/> 翻译，不会漏档。
     /// </summary>
-    internal static int ExitCodeFor(QueueAddResponse response)
-    {
-        if (!response.Success) return 2;
-        return response.AcceptedCount > 0 || response.RejectedCount == 0 ? 0 : 1;
-    }
-
-    private static void WriteRemoteDiagnostics(QueueAddResponse response)
-    {
-        if (!string.IsNullOrWhiteSpace(response.Error)) Console.Error.WriteLine(response.Error);
-        foreach (var item in response.Errors) Console.Error.WriteLine("  " + item);
-    }
+    internal static int ExitCodeFor(QueueAddResponse response) => PipeProtocol.ExitCodeFor(PipeProtocol.FromLegacy(response));
 
     /// <summary>
     /// 把命令行覆盖项写进默认设置（模式 / 输出方式 / 输出根 / 分块大小 / 顺序 / 音频兜底）。
@@ -1529,16 +1523,15 @@ public static class Program
 
         // 已有实例 → 走命名管道，保证单写入者；模式/输出方式/输出根/分块/顺序/音频兜底一起带过去。
         // V3.29.19：回执是结构化的，退出码按"真的入队了几个"给，而不是"管道连上了"。
-        // V3.29.53：--manifest-dir 改的是队列自己的状态，不塞进管道请求（IPC 信封是 R2 的事）。
-        // 给了它就不转发，改为抢实例锁——真有实例在跑时下面会明确拒绝，不会两边各说各话。
+        // V3.29.56：--manifest-dir 跟着信封一起过去——服务端在串行车道里切主目录再入队，
+        // 不再"给了它就不转发、改为抢锁"（那时有实例在跑时会直接拒绝，用户只能先关 TUI）。
         var request = new QueueAddRequest(inputs.ToArray(), mode, output, outputMode, chunkSize, overwrite,
-            order, audioFallback, forceUnstable, replaceUntracked);
-        if (string.IsNullOrWhiteSpace(manifestDir)
-            && TrySendToRunningInstance(stateDir, request) is { } remote)
+            order, audioFallback, forceUnstable, replaceUntracked, manifestDir);
+        if (TrySendToRunningInstance(stateDir, request) is { } remote)
         {
             Console.WriteLine(remote.Message);
             WriteRemoteDiagnostics(remote);
-            return ExitCodeFor(remote);
+            return PipeProtocol.ExitCodeFor(remote);
         }
 
         // 管道没连上不等于"没有实例"：TUI 可能正忙（一次导入要等稳定判定），此时它的服务端
@@ -1609,12 +1602,14 @@ public static class Program
     }
 
     /// <summary>
-    /// 把一次入队请求交给已有实例。返回 null = 没有可连接的实例（调用方自己建队列）；
-    /// 返回回执 = 服务端已经处理过（无论成功失败），调用方按回执给退出码。
+    /// 把一次请求交给已有实例（V3.29.56 起走 IPC v1 信封）。返回 null = 没有可连接的实例
+    /// （调用方自己建队列）；返回回执 = 服务端已经处理过（无论成功失败），调用方按回执给退出码。
+    /// 连上旧 TUI（只认旧结构）时，它的旧回执会被翻译成同一个 <see cref="PipeProtocol.Reply"/>。
     /// </summary>
-    internal static QueueAddResponse? TrySendToRunningInstance(string stateDir, QueueAddRequest request)
+    internal static PipeProtocol.Reply? PipeCall(string stateDir, string op, QueueAddRequest? request, int timeoutMs = 5000)
     {
         var pipeName = PipeNameFor(stateDir);
+        var id = Guid.NewGuid().ToString("N");
         // 整段交换放后台线程，主线程只等到一个总预算：另一端接了连接却不回（TUI 正在导入、
         // 界面线程被占）时，同步 ReadLine 会把 CLI 永久挂住。超时即按"没有可用实例"处理，
         // 调用方去抢实例锁，不会造成双写入者。
@@ -1625,25 +1620,33 @@ public static class Program
                 using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
                 client.Connect(1500);
                 var writer = new StreamWriter(client, new UTF8Encoding(false)) { AutoFlush = true };
-                writer.WriteLine(JsonSerializer.Serialize(request, PipeJson));
+                writer.WriteLine(JsonSerializer.Serialize(new PipeProtocol.Envelope(PipeProtocol.Version, id, op, request), PipeJson));
                 var reader = new StreamReader(client, Encoding.UTF8);
                 var line = reader.ReadLine();
                 if (string.IsNullOrWhiteSpace(line))
                 {
-                    return QueueAddResponse.Fail("运行中的队列实例返回了空响应；本次可能未入队，请到 TUI 里确认。");
+                    return PipeProtocol.Reply.Fail(id, op, "bad-request", "运行中的队列实例返回了空响应；本次可能未入队，请到 TUI 里确认。");
                 }
-                try
+
+                using var doc = JsonDocument.Parse(line);
+                var root = doc.RootElement;
+                // 有 v = 新服务端；没有 v = V3.29.55 及更早的那一版（只回旧 QueueAddResponse）。
+                if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("v", out var vEl)
+                    && vEl.ValueKind == JsonValueKind.Number)
                 {
-                    return JsonSerializer.Deserialize<QueueAddResponse>(line, PipeJson)
-                           ?? QueueAddResponse.Fail("运行中的队列实例返回了空回执；本次可能未入队。");
+                    return JsonSerializer.Deserialize<PipeProtocol.Reply>(line, PipeJson)
+                           ?? PipeProtocol.Reply.Fail(id, op, "bad-request", "运行中的队列实例返回了空回执；本次可能未入队。");
                 }
-                catch (JsonException)
+
+                var legacy = JsonSerializer.Deserialize<QueueAddResponse>(line, PipeJson);
+                if (legacy is null)
                 {
-                    // 另一端的版本还不认识结构化回执（或写坏了）。不回显原文，免得把协议细节甩给用户。
-                    return QueueAddResponse.Fail(
-                        "运行中的队列实例返回了无法识别的回执（可能与当前 CLI 版本不一致）；请重启该实例后重试。",
-                        line);
+                    return PipeProtocol.Reply.Fail(id, op, "bad-request", "运行中的队列实例返回了空回执；本次可能未入队。");
                 }
+                return op == "add"
+                    ? PipeProtocol.FromLegacy(legacy, id)
+                    : PipeProtocol.Reply.Fail(id, op, "version-unsupported",
+                        "运行中的队列实例还不支持这个请求（升级前的老版本）；请重启该实例后重试。");
             }
             catch (Exception)
             {
@@ -1652,7 +1655,17 @@ public static class Program
                 return null;
             }
         });
-        return exchange.Wait(5000) ? exchange.Result : null;
+        return exchange.Wait(timeoutMs) ? exchange.Result : null;
+    }
+
+    /// <summary>add 的便捷入口：老调用方只关心"服务端处理过没有"与回执内容。</summary>
+    internal static PipeProtocol.Reply? TrySendToRunningInstance(string stateDir, QueueAddRequest request) =>
+        PipeCall(stateDir, "add", request);
+
+    private static void WriteRemoteDiagnostics(PipeProtocol.Reply reply)
+    {
+        if (!string.IsNullOrWhiteSpace(reply.Message)) Console.Error.WriteLine(reply.Message);
+        foreach (var item in reply.Errors) Console.Error.WriteLine("  " + item);
     }
 
     /// <summary>
@@ -1690,6 +1703,18 @@ public static class Program
     private static int StatusCommand(string stateDir)
     {
         var store = new QueueStore(stateDir);
+
+        // V3.29.56：有实例在跑就先问它一句（hello/status），把"暂停中 / 正在跑哪个文件"这类
+        // 只在内存里的状态显示出来；连不上就照旧看快照文件，不因为一次 IPC 失败少打半张表。
+        var live = PipeCall(stateDir, "status", null, 1500);
+        if (live is { Ok: true })
+        {
+            var paused = live.Data?.TryGetValue("paused", out var p) == true && p is true;
+            var running = live.Data?.TryGetValue("running", out var r) == true ? r as string : null;
+            Console.WriteLine($"运行中的实例：{Program.AppVersion}（IPC v{PipeProtocol.Version}）· 握手正常 · 派发：{(paused ? "已暂停" : "继续")}"
+                              + (running is null ? " · 当前没有运行中的段" : $" · 正在跑：{running}"));
+        }
+
         var snapshot = store.Load();
 
         Console.WriteLine($"状态目录：{store.StateDir}");

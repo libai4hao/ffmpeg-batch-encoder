@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.55
+Package version: 3.29.56
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.55): R3 版本偏差检查落地。新增 `PackVersion`：读本文件的 `Package version:` 与队列包的 `AppVersion` 比，四档——主次版本都同 Ok（补丁号不同算同代）、次版本不同 Warn（照跑，TUI 状态行 / CLI stderr / 预检 Warnings 各说一句）、主版本不同 Block（在 `EngineRunner` 起进程前拒绝，TUI/CLI/无人值守同一卡点；`Main` 对非只读命令退出 2，预检进 Blocking）、读不到 Unknown（不阻断但明说"没比对成"）。被拒的段走 `EngineOutcome.DispatchRefused`，报"主版本不同：拒绝派发"而不是"result.json 缺失"。验证：`selftest` 209→214、`--engines` 232→237（四档各一项 + 假引擎验 marker 没出现）。§4.6 仅剩 `hello` 回包两个版本值，属 R2 的 IPC 信封。
+Consistency (V3.29.56): R2 的协议层落地。命名管道升级到 IPC v1 信封（`{"v":1,"id":…,"op":"add|hello|status",…}`，回执带 `ok`/`code`/`accepted`/`rejected`/`errors`/`data`）：`hello` 回协议版本与两边包版本（含 §4.6 的 `queueVersion`/`engineVersion`/`packLevel`），`status` 回暂停/类型锁/批次计数/正在跑的段（`fbe-queue status` 有实例时先问它），没有 `v` 的旧请求仍按旧语义处理并回旧结构（旧 CLI 不会把成功读成失败），未知 `v` 回 `version-unsupported`。服务端从"单实例 + 同步"改为 4 个并行监听实例 + `add` 一条串行车道（挂起上限 16 超出回 `busy`），每连接 5 秒读超时、单行 1 MiB。`--manifest-dir` 现在跟着信封过去，服务端在车道里切主目录再入队（V3.29.53 的"有实例在跑就拒绝"解除）。验证：`selftest` 214→221、`--engines` 237→244。§4.4（`--list`/`--stdin`/`fbe-queue-add.cmd`）与 `Intake` 拆分仍未做，那之后才谈 3.30.0。

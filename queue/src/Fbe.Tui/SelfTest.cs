@@ -76,6 +76,7 @@ public static class SelfTest
             CoreSchemaChecks(state);
             CoreContractChecks(state, repoRoot, logs, work, videoDir);
             CorePackVersionChecks(state, repoRoot, logs, work, videoDir);
+            CorePipeV1Checks(state, repoRoot, logs, work, videoDir);
             CorePathParsingChecks(work);
             CoreKeyChecks();
             CoreMetricsChecks();
@@ -185,10 +186,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 214;
+    public const int CoreCheckCount = 221;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 237;
+    public const int EngineCheckCount = 244;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -717,11 +718,11 @@ public static class SelfTest
                 new[] { @"D:\x.mp4：已在队列中（Pending/Running）" });
             writer.WriteLine(JsonSerializer.Serialize(reply, Program.PipeJson));
         });
-        Program.QueueAddResponse? remote;
+        PipeProtocol.Reply? remote;
         try
         {
             var sent = new Program.QueueAddRequest(new[] { videoDir }, "video", null, "source", 7, true,
-                "as-added", "reencode", true, true);
+                "as-added", "reencode", true, true, Path.Combine(state, "ipc-manifest"));
             remote = Program.TrySendToRunningInstance(ipcState, sent);
             stubTask.Wait(5000);
         }
@@ -731,15 +732,16 @@ public static class SelfTest
         }
         var echoed = string.IsNullOrWhiteSpace(seenRequest)
             ? null
-            : JsonSerializer.Deserialize<Program.QueueAddRequest>(seenRequest, Program.PipeJson);
-        Add("CLI 管道", "请求体透传全部分块/顺序/音频兜底字段，回执解析成结构化结果",
+            : JsonSerializer.Deserialize<PipeProtocol.Envelope>(seenRequest, Program.PipeJson)?.Request;
+        Add("CLI 管道", "v1 信封透传全部分块/顺序/音频兜底/清单目录字段，回执解析成结构化结果",
             echoed is not null && echoed.ChunkSize == 7 && echoed.Order == "as-added"
             && echoed.AudioFallback == "reencode" && echoed.Overwrite && echoed.ReplaceUntracked
             && echoed.OutputMode == "source" && echoed.ForceUnstable
-            && remote is { Success: true, AcceptedCount: 3, RejectedCount: 1 }
-            && remote is not null && Program.ExitCodeFor(remote) == 0,
-            $"回显 chunk={echoed?.ChunkSize} order={echoed?.Order} audio={echoed?.AudioFallback}；" +
-            $"回执 accepted={remote?.AcceptedCount} rejected={remote?.RejectedCount}");
+            && echoed.ManifestDir is not null
+            && remote is { Ok: true, Accepted: 3, Rejected: 1, Code: "partial" }
+            && PipeProtocol.ExitCodeFor(remote) == 0,
+            $"回显 chunk={echoed?.ChunkSize} order={echoed?.Order} audio={echoed?.AudioFallback} " +
+            $"manifest={(echoed?.ManifestDir is null ? "无" : "有")}；回执 accepted={remote?.Accepted} rejected={remote?.Rejected} code={remote?.Code}");
 
         // 退出码口径：只有"请求被拒"才是 2；全都拒绝是 1；入队成功是 0。
         var exitOk = Program.ExitCodeFor(new Program.QueueAddResponse(true, null, 2, 0, true, false, false, "", Array.Empty<string>()));
@@ -763,7 +765,7 @@ public static class SelfTest
         });
         _ = busyTask;
         var busyWatch = System.Diagnostics.Stopwatch.StartNew();
-        Program.QueueAddResponse? busyResult;
+        PipeProtocol.Reply? busyResult;
         try
         {
             busyResult = Program.TrySendToRunningInstance(busyState,
@@ -1871,6 +1873,130 @@ public static class SelfTest
         Add("分块派发", "多文件分组改用 -InputListPath（列表落在队列 jobs 目录、UTF-8 无 BOM）",
             listIdx >= 0 && lines.Length == 2 && noBom && inJobsDir && !groupArgs.Contains("-InputPath"),
             $"列表 {lines.Length} 行 / BOM={!noBom} / 在 jobs 目录={inJobsDir}");
+    }
+
+    // ---------------- IPC v1 信封（V3.29.56，ARCHITECTURE §4.3） ----------------
+
+    /// <summary>
+    /// 信封层：hello / status / add 三个 op、未知版本与未知 op 的拒绝、旧格式兼容、以及
+    /// <c>--manifest-dir</c> 能跟着信封过来。全部走服务端的 HandleLine（不起界面、不连管道）。
+    /// </summary>
+    private static void CorePipeV1Checks(string state, string repoRoot, string logs, string work, string videoDir)
+    {
+        var pipeState = Path.Combine(state, "pipe-v1");
+        var store = new QueueStore(pipeState);
+        using var service = QueueTui.CreateService(store, repoRoot, logs);
+        var ct = CancellationToken.None;
+
+        string? Call(object payload) =>
+            QueueTui.HandlePipeLineForSelfTest(service, JsonSerializer.Serialize(payload, Program.PipeJson), ct);
+
+        // hello：回协议版本与两边包版本（§4.6 的 hello 回包），客户端不必自己读 VERSION.txt。
+        var helloLine = Call(new PipeProtocol.Envelope(PipeProtocol.Version, "h1", "hello", null));
+        PipeProtocol.Reply? hello = null;
+        try { hello = helloLine is null ? null : JsonSerializer.Deserialize<PipeProtocol.Reply>(helloLine, Program.PipeJson); }
+        catch (JsonException) { }
+        Add("IPC v1", "hello：回 v1 信封、队列版本、引擎版本与包版本等级",
+            hello is { Ok: true, Op: "hello", V: PipeProtocol.Version }
+            && hello.Data?.ContainsKey("queueVersion") == true
+            && hello.Data.ContainsKey("engineVersion")
+            && hello.Data.ContainsKey("packLevel"),
+            $"op={hello?.Op} code={hello?.Code} data={string.Join(",", hello?.Data?.Keys.Select(k => k) ?? Enumerable.Empty<string>())}");
+
+        // status：只在内存里的状态（暂停 / 类型锁 / 当前批次计数）能拿到，CLI 不必等快照落盘。
+        var statusLine = Call(new PipeProtocol.Envelope(PipeProtocol.Version, "s1", "status", null));
+        PipeProtocol.Reply? status = null;
+        try { status = statusLine is null ? null : JsonSerializer.Deserialize<PipeProtocol.Reply>(statusLine, Program.PipeJson); }
+        catch (JsonException) { }
+        Add("IPC v1", "status：回暂停/类型锁/当前批次计数",
+            status is { Ok: true, Op: "status" }
+            && status.Data?.ContainsKey("paused") == true
+            && status.Data.ContainsKey("locked"),
+            $"op={status?.Op} code={status?.Code} data={string.Join(",", status?.Data?.Keys.Select(k => k) ?? Enumerable.Empty<string>())}");
+
+        // 未知主版本：不猜语义，直接 version-unsupported（退出码 2）。
+        var futureLine = Call(new PipeProtocol.Envelope(PipeProtocol.Version + 1, "f1", "add", null));
+        PipeProtocol.Reply? future = null;
+        try { future = futureLine is null ? null : JsonSerializer.Deserialize<PipeProtocol.Reply>(futureLine, Program.PipeJson); }
+        catch (JsonException) { }
+        Add("IPC v1", "未知协议版本：回 version-unsupported，不当成 add 硬解",
+            future is { Ok: false, Code: "version-unsupported" } && PipeProtocol.ExitCodeFor(future) == 2,
+            $"code={future?.Code} 退出码={(future is null ? "-" : PipeProtocol.ExitCodeFor(future))}");
+
+        var unknownOpLine = Call(new PipeProtocol.Envelope(PipeProtocol.Version, "u1", "drop", null));
+        PipeProtocol.Reply? unknownOp = null;
+        try { unknownOp = unknownOpLine is null ? null : JsonSerializer.Deserialize<PipeProtocol.Reply>(unknownOpLine, Program.PipeJson); }
+        catch (JsonException) { }
+        Add("IPC v1", "未知 op：回 bad-request 并列出可用操作",
+            unknownOp is { Ok: false, Code: "bad-request" } && (unknownOp.Message?.Contains("hello") ?? false),
+            $"code={unknownOp?.Code} 消息={unknownOp?.Message}");
+
+        // 旧格式（V3.29.55 及更早的裸 QueueAddRequest）仍要回旧结构：旧 CLI 不认信封，
+        // 若这里回 v1 结构，它会读到 success=false → 把成功入队报成失败。
+        var legacyLine = QueueTui.HandlePipeLineForSelfTest(service,
+            JsonSerializer.Serialize(new Program.QueueAddRequest(Array.Empty<string>(), null, null, null, null,
+                false, null, null, false, false), Program.PipeJson), ct);
+        var legacyHasV = false;
+        var legacyHasSuccess = false;
+        try
+        {
+            using var doc = JsonDocument.Parse(legacyLine ?? "{}");
+            legacyHasV = doc.RootElement.TryGetProperty("v", out _);
+            legacyHasSuccess = doc.RootElement.TryGetProperty("success", out _);
+        }
+        catch (JsonException) { }
+        Add("IPC v1", "旧格式请求回旧结构（不带 v、带 success），旧 CLI 不会把成功读成失败",
+            legacyLine is not null && !legacyHasV && legacyHasSuccess,
+            $"回执带 v={legacyHasV} success={legacyHasSuccess}");
+
+        // --manifest-dir 现在跟着信封过来：服务端在车道里切主目录再入队（V3.29.53 那时有实例在跑会直接拒）。
+        var manifestDir = Path.Combine(work, "pipe-v1-manifests");
+        var addLine = Call(new PipeProtocol.Envelope(PipeProtocol.Version, "a1", "add",
+            new Program.QueueAddRequest(new[] { videoDir }, "video", null, "source", null,
+                false, null, null, false, false, manifestDir)));
+        PipeProtocol.Reply? add = null;
+        try { add = addLine is null ? null : JsonSerializer.Deserialize<PipeProtocol.Reply>(addLine, Program.PipeJson); }
+        catch (JsonException) { }
+        var snapshotManifest = service.ViewSnapshot();
+        var manifestApplied = string.Equals(store.Load().ManifestDirectory, Path.GetFullPath(manifestDir),
+            StringComparison.OrdinalIgnoreCase);
+        Add("IPC v1", "add 带 --manifest-dir：服务端切主目录再入队，快照里记的是新目录",
+            add is { Ok: true } && manifestApplied,
+            $"回执 ok={add?.Ok} code={add?.Code}；快照主目录={store.Load().ManifestDirectory}");
+
+        // 真管道（不只是 HandleLine）：4 个监听实例 + add 串行车道。两个并发 add 都必须拿到回执，
+        // 不能像以前那样"第二个连不上、报没有实例"。
+        var realState = Path.Combine(state, "pipe-v1-real");
+        Directory.CreateDirectory(realState);
+        var realStore = new QueueStore(realState);
+        using var realService = QueueTui.CreateService(realStore, repoRoot, logs);
+        using var realCts = new CancellationTokenSource();
+        var serverTask = QueueTui.StartPipeServerForSelfTest(realService, Program.PipeNameFor(realState), realCts.Token);
+        PipeProtocol.Reply? helloReal = null;
+        var listenWatch = System.Diagnostics.Stopwatch.StartNew();
+        while (listenWatch.ElapsedMilliseconds < 5000 && helloReal is null)
+        {
+            helloReal = Program.PipeCall(realState, "hello", null, 800);
+            if (helloReal is null) Thread.Sleep(120);
+        }
+
+        Program.QueueAddRequest RealRequest() => new(new[] { videoDir }, "video", null, "source", null,
+            false, null, null, false, false);
+
+        var addA = Task.Run(() => Program.TrySendToRunningInstance(realState, RealRequest()));
+        var addB = Task.Run(() => Program.TrySendToRunningInstance(realState, RealRequest()));
+        var bothDone = Task.WaitAll(new Task[] { addA, addB }, 20000);
+        var replyA = bothDone ? addA.Result : null;
+        var replyB = bothDone ? addB.Result : null;
+
+        realCts.Cancel();
+        try { serverTask.Wait(TimeSpan.FromSeconds(5)); } catch { /* 关停期间中断是正常的 */ }
+
+        Add("IPC v1", "真实管道：hello 有回执；两个并发 add 都拿到回执（4 实例 + 串行车道）",
+            helloReal is { Ok: true, Op: "hello" }
+            && replyA is not null && replyA.Ok
+            && replyB is not null && replyB.Ok,
+            $"hello={(helloReal?.Op ?? "无")} addA={(replyA?.Code ?? "无")} addB={(replyB?.Code ?? "无")} 用时={listenWatch.ElapsedMilliseconds}ms");
     }
 
     // ---------------- 包版本偏差（V3.29.55，ARCHITECTURE §4.6） ----------------
