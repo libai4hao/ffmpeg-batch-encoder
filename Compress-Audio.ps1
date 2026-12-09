@@ -250,22 +250,22 @@ function Get-AudioManifestPath([string]$Dest) {
     # V3.29.20：与视频引擎的 Get-ManifestFilePath 同一规则——默认 <产物>.audio-batch.json；
     # 指定 -ManifestDirectory 时集中存放，文件名 = "产物名 + 产物绝对路径哈希"，
     # 下次运行（哪怕换了 job 目录）仍能按产物路径算回同一份清单。
+    # V3.29.53：命名规则收进 lib\Fbe.Common.ps1（三引擎共用，含长名截断）。
     if ([string]::IsNullOrWhiteSpace($script:ManifestRoot)) { return ($Dest + ".audio-batch.json") }
-    $full = [IO.Path]::GetFullPath($Dest)
-    $hash = Get-StringSha256 ($full.ToLowerInvariant())
-    $name = [IO.Path]::GetFileName($full)
-    # V3.29.51：与视频/图片共用 lib\Fbe.Common.ps1 的截断（超过 150 头尾各留一段，不切在代理对中间）。
-    $name = Format-ManifestNamePart $name
-    return (Join-Path $script:ManifestRoot ($name + "-" + $hash.Substring(0, 16) + ".audio-batch.json"))
+    return (Get-CentralManifestFilePath $script:ManifestRoot $Dest ".audio-batch.json")
 }
 
 function Get-ExistingAudioManifestPath([string]$Dest) {
     # V3.29.21：读清单时的落点回退（与视频/图片同形）。
-    # 集中目录里找不到，就看产物旁的旧 sidecar——V3.29.20 之前的运行、或 -ManifestDirectory
-    # 换过目录时留下的。写入口径不变，仍写 Get-AudioManifestPath 算出的规范位置；回退只影响"读"，
+    # V3.29.53 起顺序是：主目录 → 历史主目录（<主目录>\.legacy-dirs.txt）→ 产物旁 sidecar。
+    # 写入口径不变，仍写 Get-AudioManifestPath 算出的规范位置；回退只影响"读"，
     # 避免已有产物被当成无主（升级后整批音频被判 SKIPPED_UNTRACKED_EXISTING）。
     $canonical = Get-AudioManifestPath $Dest
     if (Test-Path -LiteralPath $canonical -PathType Leaf) { return $canonical }
+    foreach ($root in (Get-LegacyManifestRoots $script:ManifestRoot)) {
+        $older = Get-CentralManifestFilePath $root $Dest ".audio-batch.json"
+        if (Test-Path -LiteralPath $older -PathType Leaf) { return $older }
+    }
     $legacy = $Dest + ".audio-batch.json"
     if ($legacy -ne $canonical -and (Test-Path -LiteralPath $legacy -PathType Leaf)) { return $legacy }
     return $canonical

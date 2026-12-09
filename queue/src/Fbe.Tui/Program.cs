@@ -150,7 +150,7 @@ public static class Program
                     return AddCommand(stateDir, repoRoot, logDir, parsed.Paths, parsed.ChunkSize,
                         parsed.Mode, parsed.Output, parsed.OutputMode, parsed.Overwrite, parsed.Order,
                         forceUnstable: parsed.Flags.Contains("--force-unstable"), audioFallback: parsed.AudioFallback,
-                        replaceUntracked: parsed.ReplaceUntracked);
+                        replaceUntracked: parsed.ReplaceUntracked, manifestDir: parsed.ManifestDir);
 
                 case "status":
                     return StatusCommand(stateDir);
@@ -209,7 +209,7 @@ public static class Program
                     }
                     return QueueTui.Run(stateDir, repoRoot, logDir, parsed.ChunkSize, parsed.Mode, parsed.Output, parsed.OutputMode,
                         parsed.Order, parsed.InitialPaths, parsed.Yes, parsed.AudioFallback,
-                        new QueueTui.OneShotFlags(parsed.Overwrite, parsed.ReplaceUntracked));
+                        new QueueTui.OneShotFlags(parsed.Overwrite, parsed.ReplaceUntracked), parsed.ManifestDir);
                 }
 
                 default:
@@ -273,6 +273,15 @@ public static class Program
                     if (i + 1 >= args.Length) return parsed.Fail("--log-dir 需要目录参数");
                     parsed.LogDir = args[++i];
                     break;
+                case "--manifest-dir":
+                {
+                    // V3.29.53：换集中清单主目录。旧目录会进历史链（.legacy-dirs.txt），
+                    // 换过之后旧位置里的清单仍然算数，不至于整批产物被判成无主。
+                    if (i + 1 >= args.Length) return parsed.Fail("--manifest-dir 需要目录参数");
+                    try { parsed.ManifestDir = Path.GetFullPath(args[++i]); }
+                    catch (Exception ex) { return parsed.Fail($"--manifest-dir 不是有效路径：{ex.Message}"); }
+                    break;
+                }
                 case "--mode":
                     if (i + 1 >= args.Length) return parsed.Fail("--mode 需要模式名");
                     var modeArg = args[++i];
@@ -495,6 +504,9 @@ public static class Program
         public string? StateDir { get; set; }
         public string? RepoRoot { get; set; }
         public string? LogDir { get; set; }
+
+        /// <summary>集中清单主目录（V3.29.53）；null = 沿用快照里解析过的那一个。</summary>
+        public string? ManifestDir { get; set; }
         public string? Mode { get; set; }
         public string? Output { get; set; }
 
@@ -992,6 +1004,9 @@ public static class Program
               --state-dir <目录>   队列状态目录（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\queue）
               --log-dir <目录>     队列日志目录（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\logs）；
                                    TUI 里按 F10 也能改，改完会记住，下次启动沿用
+              --manifest-dir <目录> 集中清单主目录（默认 %LOCALAPPDATA%\FFmpegBatchEncoder\manifests）；
+                                   换目录时旧目录会进历史链（<新目录>\.legacy-dirs.txt），
+                                   旧位置里的清单仍然算数；有实例在跑时不能改
               --repo <目录>        引擎脚本所在仓库根目录（默认自动向上查找）
               --mode <模式名>      显式指定模式（与第一个位置参数等价）
               --overwrite          已有同名产物时重压并覆盖（默认跳过，交给引擎的三态保护）；
@@ -1297,6 +1312,11 @@ public static class Program
         {
             var store = new QueueStore(stateDir);
             service = new QueueService(store, repoRoot, logDir);
+            if (parsed.ManifestDir is { Length: > 0 } && !service.SetManifestDirectory(parsed.ManifestDir, out var manifestError))
+            {
+                Console.Error.WriteLine(manifestError);
+                return 2;
+            }
             service.StartWorker();
             defaultsBeforeOverrides = service.ViewSnapshot().Defaults.Clone();
             ApplyOverrides(service, parsed.Mode, parsed.Output, parsed.ChunkSize, parsed.OutputMode,
@@ -1470,7 +1490,8 @@ public static class Program
 
     private static int AddCommand(string stateDir, string repoRoot, string logDir, List<string> paths,
         int? chunkSize, string? mode, string? output, string? outputMode, bool overwrite, string? order,
-        bool forceUnstable = false, string? audioFallback = null, bool replaceUntracked = false)
+        bool forceUnstable = false, string? audioFallback = null, bool replaceUntracked = false,
+        string? manifestDir = null)
     {
         var inputs = new List<string>();
         foreach (var p in paths) inputs.AddRange(MediaKinds.SplitInputLine(p));
@@ -1482,9 +1503,12 @@ public static class Program
 
         // 已有实例 → 走命名管道，保证单写入者；模式/输出方式/输出根/分块/顺序/音频兜底一起带过去。
         // V3.29.19：回执是结构化的，退出码按"真的入队了几个"给，而不是"管道连上了"。
+        // V3.29.53：--manifest-dir 改的是队列自己的状态，不塞进管道请求（IPC 信封是 R2 的事）。
+        // 给了它就不转发，改为抢实例锁——真有实例在跑时下面会明确拒绝，不会两边各说各话。
         var request = new QueueAddRequest(inputs.ToArray(), mode, output, outputMode, chunkSize, overwrite,
             order, audioFallback, forceUnstable, replaceUntracked);
-        if (TrySendToRunningInstance(stateDir, request) is { } remote)
+        if (string.IsNullOrWhiteSpace(manifestDir)
+            && TrySendToRunningInstance(stateDir, request) is { } remote)
         {
             Console.WriteLine(remote.Message);
             WriteRemoteDiagnostics(remote);
@@ -1522,6 +1546,11 @@ public static class Program
         {
             var store = new QueueStore(stateDir);
             using var service = new QueueService(store, repoRoot, logDir);
+            if (!string.IsNullOrWhiteSpace(manifestDir) && !service.SetManifestDirectory(manifestDir, out var manifestError))
+            {
+                Console.Error.WriteLine(manifestError);
+                return 2;
+            }
             ApplyOverrides(service, mode, output, chunkSize, outputMode, order, audioFallback);
             // 换过模式（或从没设过）时输出方式是"未选"：命令行也要一次说清楚，别等派发才报错。
             // CLI 也是"读队列的一方"：统一走 ViewSnapshot，不直接拿内部可变的 Defaults 引用。

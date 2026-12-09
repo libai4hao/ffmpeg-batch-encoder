@@ -135,6 +135,31 @@ function Get-StringSha256([string]$Text) {
     } finally { $sha.Dispose() }
 }
 
+function Get-CentralManifestFilePath([string]$Root, [string]$Dest, [string]$Suffix) {
+    # 集中清单的规范路径：<根>\<产物名>-<产物绝对路径哈希前16位><后缀>。
+    # 三个引擎同一条规则（V3.29.53 收进公共库）：按绝对路径算哈希，所以下一次运行、
+    # 哪怕换了 job 目录或换了主目录，都还能按产物路径算回同一个文件名。
+    $full = [IO.Path]::GetFullPath($Dest)
+    $hash = Get-StringSha256 ($full.ToLowerInvariant())
+    $name = Format-ManifestNamePart ([IO.Path]::GetFileName($full))
+    return (Join-Path $Root ($name + "-" + $hash.Substring(0, 16) + $Suffix))
+}
+
+function Get-LegacyManifestRoots([string]$Root) {
+    # R3 清单读取链第 2 层（V3.29.53）：<主目录>\.legacy-dirs.txt 里是"历史主目录"，
+    # 一行一个绝对路径。队列每次启动按快照重写这份文件，引擎只读不写。
+    # 主目录换过一次之后，旧位置里那些清单仍然要算数——否则整批产物会被当成无主。
+    # 读不动 / 目录已不存在 → 当作没有历史目录，不影响主目录与旁车两层。
+    if ([string]::IsNullOrWhiteSpace($Root)) { return @() }
+    $file = Join-Path $Root ".legacy-dirs.txt"
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return @() }
+    try {
+        return @([IO.File]::ReadAllLines($file) |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) })
+    } catch { return @() }
+}
+
 function Format-ManifestNamePart([string]$Name) {
     # 集中清单名 = 产物名 + "-" + 16 位哈希 + 后缀，比历史写法多 17 个字符；单个路径组件上限 255。
     # 产物名超过 150 就头尾各留一段（唯一性由哈希保证，产物名只是给人看的）。

@@ -155,6 +155,40 @@ try {
     $legacyCentralFiles = @(Get-ChildItem -LiteralPath $legacyCentral -File -ErrorAction SilentlyContinue)
     if ($legacyCentralFiles.Count -ne 0) { throw "续跑判定不该往集中目录补写清单，实际 $($legacyCentralFiles.Count) 份" }
 
+    # V3.29.53（R3 读取链第 2 层）：主目录换过一次之后，旧位置里的清单仍要算数。
+    # 队列每次启动把历史主目录写进 <主目录>\.legacy-dirs.txt（一行一个绝对路径），引擎只读。
+    $chainSrc = Join-Path $WorkDirectory "manifest-chain"
+    New-Item -ItemType Directory -Force -Path $chainSrc | Out-Null
+    Copy-Item -LiteralPath $source -Destination (Join-Path $chainSrc "换目录.mp4")
+    $chainProduct = Join-Path $chainSrc "换目录.hevc.mp4"
+    $chainOld = Join-Path $WorkDirectory "manifests-old"
+    $chainNew = Join-Path $WorkDirectory "manifests-new"
+    $chainBare = Join-Path $WorkDirectory "manifests-bare"
+    $chainCommon = @{
+        InputPath = $chainSrc; OutputMode = "source"; Encoder = "x265"; CRF = 34; Preset = "ultrafast"
+        MinGainPercent = 0; EstimateSampleSeconds = 0; NoProgress = $true; LogDirectory = (Join-Path $chainSrc '_logs')
+    }
+    $chain1 = Get-BatchSummary (& $compress @chainCommon -ManifestDirectory $chainOld)
+    $oldCount = @(Get-ChildItem -LiteralPath $chainOld -File -Filter '*.json' -ErrorAction SilentlyContinue).Count
+    if ($oldCount -ne 1) { throw "旧主目录里应有一份清单，实际 $oldCount" }
+    $chainHash = (Get-FileHash -LiteralPath $chainProduct -Algorithm SHA256).Hash
+
+    # 换到新主目录，并把旧目录写进历史链：应续跑复用，产物不动、新目录不写清单。
+    New-Item -ItemType Directory -Force -Path $chainNew | Out-Null
+    Set-Content -LiteralPath (Join-Path $chainNew ".legacy-dirs.txt") -Value $chainOld -Encoding utf8NoBOM
+    $chain2 = Get-BatchSummary (& $compress @chainCommon -ManifestDirectory $chainNew)
+    $chainRow2 = @(Import-Csv -LiteralPath $chain2.report)[0]
+    if ($chainRow2.Status -ne "SKIPPED_EXISTS") { throw "历史主目录里的清单没被读到：$($chainRow2.Status)" }
+    if ((Get-FileHash -LiteralPath $chainProduct -Algorithm SHA256).Hash -ne $chainHash) { throw "按历史主目录续跑时重写了产物" }
+    if (@(Get-ChildItem -LiteralPath $chainNew -File -Filter '*.json' -ErrorAction SilentlyContinue).Count -ne 0) { throw "续跑判定不该往新主目录补写清单" }
+
+    # 同一份产物，换成没有历史链的空目录：必须回到"无主"判定——证明上面读到的是历史链，不是别的原因。
+    New-Item -ItemType Directory -Force -Path $chainBare | Out-Null
+    $chain3 = Get-BatchSummary (& $compress @chainCommon -ManifestDirectory $chainBare)
+    $chainRow3 = @(Import-Csv -LiteralPath $chain3.report)[0]
+    if ($chainRow3.Status -ne "SKIPPED_UNTRACKED_EXISTING") { throw "没有历史链时应判无主，实际 $($chainRow3.Status)" }
+    if ((Get-FileHash -LiteralPath $chainProduct -Algorithm SHA256).Hash -ne $chainHash) { throw "无主判定下产物被改动了" }
+
     # V3.29.51: 清单名的头尾截断（产物名超过 150 个 UTF-16 单元时）不能切在代理对中间：
     # 半个代理对写进文件名，之后按产物路径拼回来就是另一个串，续跑认不出自己的产物。
     . (Join-Path $PSScriptRoot 'lib\Fbe.Common.ps1')
@@ -173,7 +207,7 @@ try {
     if ((Format-ManifestNamePart '短名字.mp4') -ne '短名字.mp4') { throw "短名字不该被截断" }
 
     $testOk = $true
-    Write-Host "源目录输出与处理前估时回归通过：输出不覆盖源文件、sidecar 存在、ETA 写入 CSV/JSONL、重复扫描不把产物作为输入；集中清单可续跑、清单目录丢失时逐文件跳过；旧 sidecar 在 -ManifestDirectory 下仍被认成本工具产物；清单名截断不切代理对；-ReplaceUntracked 才替换无清单产物（源只读、替换后写回清单）。"
+    Write-Host "源目录输出与处理前估时回归通过：输出不覆盖源文件、sidecar 存在、ETA 写入 CSV/JSONL、重复扫描不把产物作为输入；集中清单可续跑、清单目录丢失时逐文件跳过；旧 sidecar 在 -ManifestDirectory 下仍被认成本工具产物；换过主目录后历史链（.legacy-dirs.txt）里的清单仍算数、无历史链时回到无主判定；清单名截断不切代理对；-ReplaceUntracked 才替换无清单产物（源只读、替换后写回清单）。"
     Write-Host "输出：$output"
     Write-Host "报告：$($summary.report)"
 }

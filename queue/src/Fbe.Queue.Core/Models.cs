@@ -659,6 +659,14 @@ public sealed class QueueSnapshot
     /// </summary>
     public string ManifestDirectory { get; set; } = "";
 
+    /// <summary>
+    /// 历史清单主目录（V3.29.53，R3 读取链第 2 层）。主目录每换一次就把旧值追加进来，
+    /// 只增不减、去重、不含当前主目录。引擎只读：启动时由队列写成
+    /// <c>&lt;ManifestDirectory&gt;\.legacy-dirs.txt</c>（一行一个绝对路径），让换过目录之后
+    /// 旧位置里那些清单仍然算数，不至于整批产物被判成无主。
+    /// </summary>
+    public List<string> LegacyManifestDirectories { get; set; } = new();
+
     public DateTime SavedUtc { get; set; } = DateTime.UtcNow;
 }
 

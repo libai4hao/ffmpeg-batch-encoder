@@ -32,7 +32,7 @@ public static class QueueTui
     public static int Run(string stateDir, string repoRoot, string logDir, int? chunkSize = null,
         string? mode = null, string? output = null, string? outputMode = null, string? order = null,
         IReadOnlyList<string>? initialPaths = null, bool yes = false, string? audioFallback = null,
-        OneShotFlags oneShot = default)
+        OneShotFlags oneShot = default, string? manifestDir = null)
     {
         var instanceKey = Program.PipeNameFor(stateDir);
         Mutex mutex;
@@ -54,7 +54,19 @@ public static class QueueTui
         }
 
         var store = new QueueStore(stateDir);
-        using var service = CreateService(store, repoRoot, logDir);
+        QueueService service;
+        try
+        {
+            service = CreateService(store, repoRoot, logDir, manifestDir);
+        }
+        catch (ArgumentException ex)
+        {
+            // --manifest-dir 不可用：起 TUI 之前就说清楚，别等派发才报错。
+            Console.Error.WriteLine(ex.Message);
+            mutex.Dispose();
+            return 2;
+        }
+        using var serviceScope = service;
         // 模式/输出根/分块大小只影响之后新建的批次（设置在入队时锁定），改默认值不会动正在跑的批次。
         Program.ApplyOverrides(service, mode, output, chunkSize, outputMode, order, audioFallback);
 
@@ -1753,9 +1765,14 @@ public static class QueueTui
     /// 这一步曾经漏掉——Start() 只释放一次信号量，没有线程在等它，于是队列永远 Idle、
     /// 按 F5 有提示却什么都不跑（自检因为自己调了 StartWorker，反而一直是绿的）。
     /// </summary>
-    public static QueueService CreateService(QueueStore store, string repoRoot, string logDir)
+    public static QueueService CreateService(QueueStore store, string repoRoot, string logDir, string? manifestDir = null)
     {
         var service = new QueueService(store, repoRoot, logDir);
+        // V3.29.53：--manifest-dir 给的目录在起派发线程之前落定，旧目录进历史链。
+        if (!string.IsNullOrWhiteSpace(manifestDir) && !service.SetManifestDirectory(manifestDir, out var error))
+        {
+            throw new ArgumentException(error);
+        }
         service.StartWorker();
         return service;
     }

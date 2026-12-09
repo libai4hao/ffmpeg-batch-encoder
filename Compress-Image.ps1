@@ -1627,19 +1627,20 @@ function Get-PolicySignature([string]$ResolvedTargetFormat) {
 function Get-ManifestPath([string]$Dest) {
     # V3.29.20：与视频/音频同规则——默认 <产物>.image-batch.json；指定 -ManifestDirectory 时集中存放，
     # 文件名 = 产物名 + 产物绝对路径哈希（下一次运行仍能按产物路径找回来）。
+    # V3.29.53：命名规则收进 lib\Fbe.Common.ps1（三引擎共用，含长名截断）。
     if ([string]::IsNullOrWhiteSpace($script:ManifestRoot)) { return ($Dest + ".image-batch.json") }
-    $full = [IO.Path]::GetFullPath($Dest)
-    $hash = Get-StringSha256 ($full.ToLowerInvariant())
-    $name = [IO.Path]::GetFileName($full)
-    # V3.29.51：与视频/音频共用 lib\Fbe.Common.ps1 的截断（超过 150 头尾各留一段，不切在代理对中间）。
-    $name = Format-ManifestNamePart $name
-    return (Join-Path $script:ManifestRoot ($name + "-" + $hash.Substring(0, 16) + ".image-batch.json"))
+    return (Get-CentralManifestFilePath $script:ManifestRoot $Dest ".image-batch.json")
 }
 
 function Get-ExistingManifestPath([string]$Dest) {
-    # 读的落点回退：集中目录找不到就看产物旁的旧清单（历史运行留下的），避免已有产物被当成无主。
+    # 读的落点回退：主目录 → 历史主目录（<主目录>\.legacy-dirs.txt，V3.29.53）→ 产物旁旧清单。
+    # 只影响"读"：写仍写 Get-ManifestPath 算出的规范位置，避免已有产物被当成无主。
     $canonical = Get-ManifestPath $Dest
     if (Test-Path -LiteralPath $canonical -PathType Leaf) { return $canonical }
+    foreach ($root in (Get-LegacyManifestRoots $script:ManifestRoot)) {
+        $older = Get-CentralManifestFilePath $root $Dest ".image-batch.json"
+        if (Test-Path -LiteralPath $older -PathType Leaf) { return $older }
+    }
     $legacy = $Dest + ".image-batch.json"
     if ($legacy -ne $canonical -and (Test-Path -LiteralPath $legacy -PathType Leaf)) { return $legacy }
     return $canonical

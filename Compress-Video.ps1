@@ -2221,22 +2221,23 @@ function Get-ManifestFilePath([string]$Dest) {
     # V3.29.14：清单落点的唯一出口。默认仍是 <产物>.ffmpeg-batch.json（历史行为）；
     # 指定 -ManifestDirectory 时集中存放，文件名用"产物名 + 产物绝对路径哈希"，
     # 这样同一产物在下一次运行（甚至换了 job 目录）仍能按路径算回同一个清单。
+    # V3.29.53：命名规则收进 lib\Fbe.Common.ps1（三引擎共用，含长名截断）。
     if ([string]::IsNullOrWhiteSpace($script:ManifestRoot)) { return ($Dest + ".ffmpeg-batch.json") }
-    $full = [IO.Path]::GetFullPath($Dest)
-    $hash = Get-StringSha256 ($full.ToLowerInvariant())
-    $name = [IO.Path]::GetFileName($full)
-    # V3.29.16：集中写法比历史写法多 "-" + 16 位哈希 = 17 个字符，动漫的长文件名本来就容易顶到
-    # 单个路径组件 255 的上限。唯一性由哈希保证，产物名只留给人看，超过 150 就头尾各留一段。
-    # V3.29.51：截断搬进 lib\Fbe.Common.ps1（三个引擎同一份），并且不再切在代理对中间。
-    $name = Format-ManifestNamePart $name
-    return (Join-Path $script:ManifestRoot ($name + "-" + $hash.Substring(0, 16) + ".ffmpeg-batch.json"))
+    return (Get-CentralManifestFilePath $script:ManifestRoot $Dest ".ffmpeg-batch.json")
 }
 
 function Get-ExistingManifestPath([string]$Dest, [string]$CanonicalPath) {
-    # V3.29.16：读清单时的落点回退。集中目录里找不到，就看产物旁的 sidecar（历史写法、手工搬回来的
-    # 归档、或 -ManifestDirectory 换过目录的旧运行留下的）。写入口径不变，仍写 Get-ManifestFilePath
-    # 算出的规范位置；回退只影响"读"，避免已有产物被误判成无主而白压一遍。
+    # V3.29.16：读清单时的落点回退。集中目录里找不到，依次看（V3.29.53 起中间多一层）：
+    #   1. 主目录里按产物路径算出来的规范位置
+    #   2. 历史主目录（<主目录>\.legacy-dirs.txt，由队列按快照重写）
+    #   3. 产物旁的 sidecar（历史写法、手工搬回来的归档）
+    # 写入口径不变，仍写 Get-ManifestFilePath 算出的规范位置；回退只影响"读"，
+    # 避免已有产物被误判成无主而白压一遍。
     if (Test-Path -LiteralPath $CanonicalPath -PathType Leaf) { return $CanonicalPath }
+    foreach ($root in (Get-LegacyManifestRoots $script:ManifestRoot)) {
+        $older = Get-CentralManifestFilePath $root $Dest ".ffmpeg-batch.json"
+        if (Test-Path -LiteralPath $older -PathType Leaf) { return $older }
+    }
     $legacy = $Dest + ".ffmpeg-batch.json"
     if ($legacy -ne $CanonicalPath -and (Test-Path -LiteralPath $legacy -PathType Leaf)) { return $legacy }
     return $CanonicalPath

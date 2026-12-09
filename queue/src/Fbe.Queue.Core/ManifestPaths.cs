@@ -49,4 +49,38 @@ public static class ManifestPaths
 
         return DefaultRoot;
     }
+
+    /// <summary>
+    /// 把历史主目录写给引擎看（V3.29.53）：<c>&lt;root&gt;\.legacy-dirs.txt</c>，一行一个绝对路径，
+    /// UTF-8 无 BOM。队列每次启动按快照重写；列表为空就删掉这份文件。
+    /// 主目录不可写 / 磁盘出错一律吞掉：这只是"让旧清单继续算数"的加成，不该让队列起不来。
+    /// </summary>
+    internal static bool WriteLegacyList(string root, IEnumerable<string> legacyDirs)
+    {
+        if (string.IsNullOrWhiteSpace(root)) return false;
+        var file = Path.Combine(root, ".legacy-dirs.txt");
+        try
+        {
+            var dirs = legacyDirs
+                .Where(d => !string.IsNullOrWhiteSpace(d))
+                .Select(d => { try { return Path.GetFullPath(d).TrimEnd('\\', '/'); } catch { return null; } })
+                .Where(d => d is not null)
+                .Select(d => d!)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (dirs.Count == 0)
+            {
+                if (File.Exists(file)) File.Delete(file);
+                return true;
+            }
+
+            Directory.CreateDirectory(root);
+            var temp = file + ".tmp";
+            File.WriteAllLines(temp, dirs, new System.Text.UTF8Encoding(false));
+            File.Move(temp, file, overwrite: true);
+            return true;
+        }
+        catch { return false; }
+    }
 }

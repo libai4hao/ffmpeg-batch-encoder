@@ -41,9 +41,27 @@ public sealed class QueueService : IDisposable
         // 就在这里），新装落 %LOCALAPPDATA%\FFmpegBatchEncoder\manifests；之后改日志目录不再动它。
         var manifestDir = ManifestPaths.Resolve(_snapshot.ManifestDirectory, _runner.LogDir);
         _runner.SetManifestDirectory(manifestDir);
-        if (!string.Equals(_snapshot.ManifestDirectory, manifestDir, StringComparison.OrdinalIgnoreCase))
+        var manifestChanged = !string.Equals(_snapshot.ManifestDirectory, manifestDir, StringComparison.OrdinalIgnoreCase);
+
+        // V3.29.53（R3 读取链第 2 层）：主目录换了就把旧值收进历史链——只增不减、去重、不含当前主目录。
+        // 否则"改了清单目录"等于宣告此前所有产物无主（逐文件 SKIPPED_UNTRACKED_EXISTING）。
+        var legacyDirs = _snapshot.LegacyManifestDirectories ??= new List<string>();
+        var legacyBefore = string.Join("|", legacyDirs);
+        if (manifestChanged && !string.IsNullOrWhiteSpace(_snapshot.ManifestDirectory)
+            && !legacyDirs.Any(d => string.Equals(d, manifestDir, StringComparison.OrdinalIgnoreCase)))
         {
-            _snapshot.ManifestDirectory = manifestDir;
+            legacyDirs.Add(_snapshot.ManifestDirectory);
+        }
+        legacyDirs.RemoveAll(d => string.IsNullOrWhiteSpace(d)
+            || string.Equals(d, manifestDir, StringComparison.OrdinalIgnoreCase));
+        _snapshot.ManifestDirectory = manifestDir;
+
+        // 引擎只读这份列表：写在主目录里，跟着主目录走，换机器/换日志目录都还在同一处。
+        ManifestPaths.WriteLegacyList(manifestDir, legacyDirs);
+
+        // 历史链被清理过（例如手改过快照、把当前主目录写了进去）也要落盘，别只在内存里干净。
+        if (manifestChanged || !string.Equals(legacyBefore, string.Join("|", legacyDirs), StringComparison.Ordinal))
+        {
             try { _store.Save(_snapshot); } catch { /* 下一次写入会带上 */ }
         }
 
@@ -145,6 +163,50 @@ public sealed class QueueService : IDisposable
 
     /// <summary>集中清单主目录（V3.29.22）：与日志目录解耦，改日志目录不影响它。</summary>
     public string ManifestDirectory => _runner.ManifestDirectory;
+
+    /// <summary>
+    /// 换清单主目录（V3.29.53，R3 读取链）：旧值进历史链、重写 &lt;新目录&gt;\.legacy-dirs.txt、
+    /// 写回快照。换过之后旧位置里的清单仍然算数——否则等于当场宣告此前所有产物无主。
+    /// </summary>
+    public bool SetManifestDirectory(string dir, out string error)
+    {
+        error = "";
+        string full;
+        try { full = Path.GetFullPath(dir); }
+        catch (Exception ex) { error = $"清单目录不是有效路径：{ex.Message}"; return false; }
+        if (!CanWriteDirectory(full))
+        {
+            error = $"清单目录不可写：{full}（父目录不存在或没有写权限）";
+            return false;
+        }
+
+        List<string> legacy;
+        lock (_gate)
+        {
+            legacy = _snapshot.LegacyManifestDirectories ??= new List<string>();
+            var current = _snapshot.ManifestDirectory;
+            if (string.Equals(current, full, StringComparison.OrdinalIgnoreCase))
+            {
+                _runner.SetManifestDirectory(full);
+                ManifestPaths.WriteLegacyList(full, legacy);
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(current)
+                && !legacy.Any(d => string.Equals(d, full, StringComparison.OrdinalIgnoreCase)))
+            {
+                legacy.Add(current);
+            }
+            legacy.RemoveAll(d => string.IsNullOrWhiteSpace(d)
+                || string.Equals(d, full, StringComparison.OrdinalIgnoreCase));
+            _snapshot.ManifestDirectory = full;
+            _runner.SetManifestDirectory(full);
+            ManifestPaths.WriteLegacyList(full, legacy);
+            try { _store.Save(_snapshot); } catch { /* 下一次写入会带上 */ }
+        }
+
+        return true;
+    }
 
     /// <summary>
     /// 改日志保存目录并记住它（V3.29.11）。先探针再落：写不进去就拒绝，不把队列带进一个写不了的目录。

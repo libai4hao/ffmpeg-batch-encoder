@@ -183,10 +183,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 201;
+    public const int CoreCheckCount = 202;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 223;
+    public const int EngineCheckCount = 224;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1516,6 +1516,46 @@ public static class SelfTest
                 && string.Equals(mfService.ManifestDirectory, resolvedDir, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(mfService.LogDirectory, Path.GetFullPath(mfLogB), StringComparison.OrdinalIgnoreCase),
                 $"resolved={resolvedDir} snapshot={persistedDir} after={mfService.ManifestDirectory} log={mfService.LogDirectory}");
+        }
+
+        // V3.29.53（R3 读取链第 2 层）：换主目录时旧值要进历史链，并写成 <新主目录>\.legacy-dirs.txt
+        // 给引擎读。当前主目录自己不能出现在这份列表里，重复启动不能重复追加。
+        var lcState = new QueueStore(Path.Combine(state, "legacy-dirs"));
+        var lcA = Path.Combine(work, "mf-legacy-a");
+        var lcB = Path.Combine(work, "mf-legacy-b");
+        var lcLog = Path.Combine(work, "mf-legacy-log");
+        Directory.CreateDirectory(lcA);
+        Directory.CreateDirectory(lcB);
+
+        using (var lcService = new QueueService(lcState, repoRoot, lcLog))
+        {
+            var initial = lcService.ManifestDirectory;   // 自检把默认根钉在临时目录，起手就有值
+            var okA = lcService.SetManifestDirectory(lcA, out var errA);
+            var afterA = lcState.Load();
+            var okB = lcService.SetManifestDirectory(lcB, out var errB);
+            var afterB = lcState.Load();
+            var fileB = Path.Combine(lcB, ".legacy-dirs.txt");
+            var lines = File.Exists(fileB) ? File.ReadAllLines(fileB) : Array.Empty<string>();
+
+            using (var lcAgain = new QueueService(lcState, repoRoot, lcLog))
+            {
+                var after = lcState.Load().LegacyManifestDirectories;
+                Add("清单主目录", "换主目录后旧值进历史链、写成 .legacy-dirs.txt、重复启动不重复追加",
+                    okA && okB && errA.Length == 0 && errB.Length == 0
+                    && string.Equals(afterA.ManifestDirectory, Path.GetFullPath(lcA), StringComparison.OrdinalIgnoreCase)
+                    && afterA.LegacyManifestDirectories.Count == 1
+                    && string.Equals(afterA.LegacyManifestDirectories[0], initial, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(afterB.ManifestDirectory, Path.GetFullPath(lcB), StringComparison.OrdinalIgnoreCase)
+                    && afterB.LegacyManifestDirectories.Count == 2
+                    && afterB.LegacyManifestDirectories.Count(d => string.Equals(d, Path.GetFullPath(lcA), StringComparison.OrdinalIgnoreCase)) == 1
+                    && !afterB.LegacyManifestDirectories.Any(d => string.Equals(d, Path.GetFullPath(lcB), StringComparison.OrdinalIgnoreCase))
+                    && lines.Count(l => string.Equals(l.TrimEnd('\\', '/'), lcA.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)) == 1
+                    && string.Equals(lcAgain.ManifestDirectory, Path.GetFullPath(lcB), StringComparison.OrdinalIgnoreCase)
+                    && after.Count == 2
+                    && after.Count(d => string.Equals(d, Path.GetFullPath(lcA), StringComparison.OrdinalIgnoreCase)) == 1,
+                    $"initial={initial} A=[{string.Join(",", afterA.LegacyManifestDirectories)}] " +
+                    $"B=[{string.Join(",", afterB.LegacyManifestDirectories)}] file={lines.Length}行 restart=[{string.Join(",", after)}] err={errA}{errB}");
+            }
         }
 
         // V3.29.20：三个引擎都声明了 -ManifestDirectory，源文件旁模式一律集中清单（混合批次同规则）。
