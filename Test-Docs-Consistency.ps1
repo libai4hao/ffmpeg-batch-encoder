@@ -875,6 +875,29 @@ Assert-That (($pinImageProfiles.Count -gt 0) -and ($pinAudioPresets.Count -gt 2)
     "模式表 / README 速选表提到的档位都真实存在" `
     ("不存在：" + ($pinBadPresets -join "、") + "（图片档 " + ($pinImageProfiles -join "/") + "；音频档 " + ($pinAudioPresets -join "/") + "）")
 
+# 9.21 README 文件名双向（V3.29.85）。
+# README §目录 是"仓库里有什么"的索引：脚本改名/删除后条目留着，用户照名字敲就是找不到文件；
+# 新加的脚本没进索引，用户根本不知道它存在。两头都查。只查脚本与 md：json 多半是运行时产物或示例
+# （sidecar 清单、result.json 之类），混进来只会制造噪声；外部程序如 ffmpeg.exe、用户自己复制出来的文件同理不在范围。
+$fileRefText = $readme
+$fileRefNames = @([regex]::Matches($fileRefText, '(?<![A-Za-z0-9_.\-])([A-Za-z0-9_.\-]+\.(ps1|md))(?![A-Za-z0-9_.\-])') |
+        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+$repoFileNames = @(Get-ChildItem -LiteralPath $repo -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '\\(bin|obj|out-probe|\.git)\\' } |
+        ForEach-Object { $_.Name } | Sort-Object -Unique)
+# 白名单两条都写着"文档明说它不存在于仓库"：Run-ImageBatch.ps1 在"还没做"那句里，
+# START-NIGHT-BATCH.ps1 是让用户复制 example 出来的本地文件。
+$fileGhostWhitelist = @('Run-ImageBatch.ps1', 'START-NIGHT-BATCH.ps1')
+$fileGhosts = @($fileRefNames | Where-Object { $repoFileNames -notcontains $_ -and $fileGhostWhitelist -notcontains $_ })
+$rootScripts = @(Get-ChildItem -LiteralPath $repo -Filter *.ps1 -File | ForEach-Object { $_.Name })
+$rootScriptsMissing = @($rootScripts | Where-Object { $fileRefNames -notcontains $_ })
+Assert-That (($fileRefNames.Count -gt 60) -and ($fileGhosts.Count -eq 0)) `
+    "文件索引 / README 提到的脚本与文档文件都存在" `
+    ("找不到：" + ($fileGhosts -join "、") + "（共引用 " + $fileRefNames.Count + " 个）")
+Assert-That (($rootScripts.Count -gt 40) -and ($rootScriptsMissing.Count -eq 0)) `
+    "文件索引 / 根目录每个脚本都在 README 里露过一次面" `
+    ("没写进 README：" + ($rootScriptsMissing -join "、") + "（根目录 " + $rootScripts.Count + " 个脚本）")
+
 # 9.13 模式表：queue/modes.json ↔ QUICKSTART 模式对照 ↔ queue/README 的 --mode 行（V3.29.68）。
 # 模式是"数据"不是代码：改 modes.json 就换了 profile / 收益门槛 / AMF QP，而用户是照 QUICKSTART
 # 那张表敲的。以前只有电影 QP 一条被咬住（9.5），模式本身增删、短名改动全靠人盯。

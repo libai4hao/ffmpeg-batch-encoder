@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.84
+Package version: 3.29.85
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.84): README 开头新增 §0 模式速选表（素材 → 模式 → 档位），并把它钉进契约。两条断言：① 表里每行的模式名都是 `modes.json` 的真 id 或别名，且 `modes.json` 每个模式至少一行（改名或新增都会被咬住）；② 表里出现的 `-Profile` / `-Preset` 值必须真的存在——图片档直接读 `image-profiles.json` 的键，音频档读 `Compress-Audio.ps1` 里 `-Preset` 的 `ValidateSet`。文档一致性 103 → 105 项。
+Consistency (V3.29.85): README 的文件索引第一次双向查。以前没有任何断言保证 README 写的脚本名真实存在，也没人保证根目录新增的脚本进了 README 索引。新增 9.21 两条：README 里出现的 `.ps1` / `.md` 名字必须在仓库里找得到（白名单两条都写明理由：`Run-ImageBatch.ps1` 在"还没做"那句里、`START-NIGHT-BATCH.ps1` 是让用户复制 example 出来的本地文件）；根目录每个 `.ps1` 必须在 README 出现。首个真错：`Test-Fault-Injection.ps1` 只在命令示例里出现过，目录索引漏了它，已补条目。文档一致性 105 → 107 项。

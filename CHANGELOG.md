@@ -1,5 +1,14 @@
 # Changelog
 
+## V3.29.85 — README 文件索引双向：漏了一个脚本（2026-12-10）
+
+- **缺口**：README 的脚本索引是"仓库里有什么"的唯一入口，但契约从没查过它——脚本改名删除后条目留着，用户照着敲就是找不到文件；新加脚本没进索引，用户根本不知道它存在。
+- **9.21 两条**：① README 里出现的 `.ps1` / `.md` 名字必须在仓库里找得到；② 根目录每个 `.ps1` 必须在 README 出现。只查脚本与 md，不查 json——json 在 README 里大多是产物与示例（sidecar 清单、`result.json`），混进来只剩噪声。
+- **白名单两条都写明理由**：`Run-ImageBatch.ps1` 出现在"**还没做**"那句里（有意不存在）；`START-NIGHT-BATCH.ps1` 是文档教用户从 `START-NIGHT-BATCH.example.ps1` 复制出来的本地文件。
+- **首个真错**：`Test-Fault-Injection.ps1` 只在 §3 的命令块里出现过，目录索引没有它——已按脚本头补条目（ACL 拒写 / UNC 断链 / 独占锁定 + `-Overwrite`，断言快速失败、旧文件字节不变、不留 `.partial` 与 `.fbe-bak-*`，并注明脚本头列了"未覆盖"项）。
+- **反向验证**：把 README 里 `Test-Image-Tiff.ps1` 改成 `Test-Image-TiffX.ps1` → 报红"找不到 Test-Image-TiffX.ps1"；还原后 107/107 全绿。
+- 文档一致性 105 → 107 项，四处计数同步；版本六处与 VERSION.txt 说明整行替换。
+
 ## V3.29.84 — README §0 模式速选表，并钉进契约（2026-12-10）
 
 - **补的是入口**：`modes.json` 有七种模式、`image-profiles.json` 有两档、音频四预设，但新手要翻三份文档才知道"我这堆素材该选哪个"。README 开头加 §0：素材长什么样 → 模式 → 要动的档位，一张表看完。
