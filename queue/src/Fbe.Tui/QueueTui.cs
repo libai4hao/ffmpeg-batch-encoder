@@ -295,8 +295,18 @@ public static class QueueTui
                 var defaults = view.Defaults;
                 var modeLabel = Modes.Find(defaults.Mode)?.Label ?? "未设置";
                 var outputLabel = Program.OutputModeText(defaults);
+                // V3.29.55（§4.6）：包版本偏差放在状态行末尾。次版本不同/没比对成都看得见；
+                // 主版本不同这里也会显示——那种情况下派发本身已经被 EngineRunner 拒了。
+                var pack = service.Runner.PackVersion;
+                var packNote = pack switch
+                {
+                    null or { Level: PackVersionLevel.Ok } => "",
+                    { Level: PackVersionLevel.Warn } => $"    ⚠ 引擎包 {pack.RepoVersion}（次版本不同）",
+                    { Level: PackVersionLevel.Block } => $"    ⚠ 引擎包 {pack.RepoVersion} 主版本不同：不会派发",
+                    _ => $"    ⚠ 引擎包版本未能比对（{pack.RepoVersion ?? "未读到"}）"
+                };
                 status.Text = $"状态：{stateText}    {lockText}    模式 {modeLabel}    输出 {outputLabel}    " +
-                              $"段数 {segments.Length}    已暂停：{(paused ? "是" : "否")}";
+                              $"段数 {segments.Length}    已暂停：{(paused ? "是" : "否")}{packNote}";
 
                 var running = view.Running;
                 if (running is null)
@@ -1109,7 +1119,10 @@ public static class QueueTui
                     var cancelled = false;
                     try
                     {
-                        var preflight = new PreflightService(store, repoRoot, service.LogDirectory);
+                        var preflight = new PreflightService(store, repoRoot, service.LogDirectory)
+                        {
+                            PackVersion = PackVersion.Compare(repoRoot, Program.AppVersion)
+                        };
                         report = preflight.Run(inputs, new PreflightOptions
                         {
                             Settings = settings,
@@ -1768,6 +1781,9 @@ public static class QueueTui
     public static QueueService CreateService(QueueStore store, string repoRoot, string logDir, string? manifestDir = null)
     {
         var service = new QueueService(store, repoRoot, logDir);
+        // V3.29.55（§4.6）：包版本偏差随服务一起落地——派发前 EngineRunner 会看一眼，
+        // 主版本不同直接拒绝，TUI / CLI / 无人值守都绕不过这一处。
+        service.Runner.PackVersion = PackVersion.Compare(repoRoot, Program.AppVersion);
         // V3.29.53：--manifest-dir 给的目录在起派发线程之前落定，旧目录进历史链。
         if (!string.IsNullOrWhiteSpace(manifestDir) && !service.SetManifestDirectory(manifestDir, out var error))
         {

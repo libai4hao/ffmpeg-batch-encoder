@@ -142,6 +142,25 @@ public static class Program
 
         var command = parsed.Command;
 
+        // V3.29.55（§4.6）：队列包与引擎包（<仓库>\VERSION.txt）的版本偏差。
+        // 次版本不同只说一句；主版本不同则除了只读命令（看状态、查历史、自检）一律不派发——
+        // 引擎的队列参数/结果字段可能已经改过，硬跑只会得到一堆对不上号的失败。
+        var packVersion = PackVersion.Compare(repoRoot, AppVersion);
+        if (packVersion.Level == PackVersionLevel.Warn)
+        {
+            Console.Error.WriteLine("注意：" + packVersion.Message);
+        }
+        else if (packVersion.Level == PackVersionLevel.Unknown)
+        {
+            Console.Error.WriteLine("注意：" + packVersion.Message);
+        }
+        else if (packVersion.BlocksDispatch)
+        {
+            var readOnly = command is "status" or "history" or "selftest" or "help" or "version";
+            Console.Error.WriteLine(packVersion.Message);
+            if (!readOnly) return 2;
+        }
+
         try
         {
             switch (command)
@@ -661,7 +680,11 @@ public static class Program
         if (outputMode == "source") OutputSettings.UseSource(settings);
         else if (output is not null) OutputSettings.UseExternal(settings, output);
 
-        var service = new PreflightService(store, repoRoot, logDir);
+        var service = new PreflightService(store, repoRoot, logDir)
+        {
+            // V3.29.55（§4.6）：主版本不同就不给"能跑"的计划，次版本不同进 Warnings。
+            PackVersion = PackVersion.Compare(repoRoot, AppVersion)
+        };
         var report = service.Run(inputs, new PreflightOptions
         {
             Settings = settings,
@@ -1374,7 +1397,10 @@ public static class Program
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
 
-            var preflight = new PreflightService(store, repoRoot, logDir);
+            var preflight = new PreflightService(store, repoRoot, logDir)
+            {
+                PackVersion = PackVersion.Compare(repoRoot, AppVersion)
+            };
             PreflightReport report;
             try
             {

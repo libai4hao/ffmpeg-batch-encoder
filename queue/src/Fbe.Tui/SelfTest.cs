@@ -75,6 +75,7 @@ public static class SelfTest
             CoreReconcileChecks(state, repoRoot, logs, videoDir);
             CoreSchemaChecks(state);
             CoreContractChecks(state, repoRoot, logs, work, videoDir);
+            CorePackVersionChecks(state, repoRoot, logs, work, videoDir);
             CorePathParsingChecks(work);
             CoreKeyChecks();
             CoreMetricsChecks();
@@ -184,10 +185,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 209;
+    public const int CoreCheckCount = 214;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 232;
+    public const int EngineCheckCount = 237;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1870,6 +1871,80 @@ public static class SelfTest
         Add("分块派发", "多文件分组改用 -InputListPath（列表落在队列 jobs 目录、UTF-8 无 BOM）",
             listIdx >= 0 && lines.Length == 2 && noBom && inJobsDir && !groupArgs.Contains("-InputPath"),
             $"列表 {lines.Length} 行 / BOM={!noBom} / 在 jobs 目录={inJobsDir}");
+    }
+
+    // ---------------- 包版本偏差（V3.29.55，ARCHITECTURE §4.6） ----------------
+
+    /// <summary>
+    /// 队列包与引擎包（仓库 VERSION.txt）的比对规则：同代放行、次版本只警告、主版本拒绝派发、
+    /// 读不到不阻断。最后一条用假引擎验"拒绝"发生在真的起进程之前——不能等引擎跑完再看结果。
+    /// </summary>
+    private static void CorePackVersionChecks(string state, string repoRoot, string logs, string work, string videoDir)
+    {
+        var repo = Path.Combine(state, "pack-version-repo");
+        Directory.CreateDirectory(repo);
+
+        void WriteVersion(string text) =>
+            File.WriteAllText(Path.Combine(repo, "VERSION.txt"),
+                "Package: FFmpeg Multi-Resolution Batch Encoding Kit" + Environment.NewLine +
+                "Package version: " + text + Environment.NewLine, new UTF8Encoding(false));
+
+        // 同代：补丁号不同也算一致——同一代的补丁不改机器接口，不必每打一个补丁就提示。
+        WriteVersion("3.29.9");
+        var same = PackVersion.Compare(repo, "V3.29.55");
+        Add("包版本", "同一代（主次版本相同、补丁不同）：Ok 且不阻断",
+            same.Level == PackVersionLevel.Ok && !same.BlocksDispatch && same.RepoVersion == "3.29.9",
+            $"等级={same.Level} 读到的引擎版本={same.RepoVersion ?? "(空)"}");
+
+        WriteVersion("3.30.0");
+        var minor = PackVersion.Compare(repo, "V3.29.55");
+        Add("包版本", "次版本不同：Warn 且照常派发，原因说得清",
+            minor.Level == PackVersionLevel.Warn && !minor.BlocksDispatch && minor.Message.Contains("次版本"),
+            $"等级={minor.Level} 消息={minor.Message}");
+
+        WriteVersion("4.0.0");
+        var major = PackVersion.Compare(repo, "V3.29.55");
+        Add("包版本", "主版本不同：Block 且原因里点名两边",
+            major.Level == PackVersionLevel.Block && major.BlocksDispatch
+            && major.Message.Contains("主版本") && major.Message.Contains("V3.29.55") && major.Message.Contains("V4.0.0"),
+            $"等级={major.Level} 消息={major.Message}");
+
+        // 读不到版本（新装的开发树、或 VERSION.txt 被删）：不阻断，但必须说"没比对成"，
+        // 不能静默当成"同代"——那等于假装检查过。
+        File.Delete(Path.Combine(repo, "VERSION.txt"));
+        var unknown = PackVersion.Compare(repo, "dev");
+        Add("包版本", "读不到版本（无 VERSION.txt / dev 构建）：Unknown 且不阻断",
+            unknown.Level == PackVersionLevel.Unknown && !unknown.BlocksDispatch && unknown.RepoVersion is null,
+            $"等级={unknown.Level} 消息={unknown.Message}");
+
+        // 拒绝必须发生在起进程之前：假引擎一旦被派发就会写 marker 文件，marker 存在即说明没拦住。
+        var marker = Path.Combine(work, "pack-block-marker.txt");
+        var blocker = Path.Combine(work, "fake-engine-pack-block.ps1");
+        File.WriteAllText(blocker,
+            "Set-Content -LiteralPath '" + marker + "' -Value 'ran' -Encoding utf8NoBOM" + Environment.NewLine +
+            "exit 0" + Environment.NewLine,
+            new UTF8Encoding(false));
+
+        var blockStore = new QueueStore(Path.Combine(state, "pack-block"));
+        using (var service = QueueTui.CreateService(blockStore, repoRoot, logs))
+        {
+            service.Runner.ScriptResolver = _ => blocker;
+            service.Runner.PackVersion = major;
+            service.Add(new[] { Path.Combine(videoDir, "v1.mp4") }, new BatchSettings
+            {
+                OutputMode = "source",
+                VideoProfile = "live",
+                VideoMinGainPercent = 0
+            });
+            service.Start();
+            WaitForIdle(service, TimeSpan.FromSeconds(30));
+            var seg = service.SegmentsSnapshot().FirstOrDefault();
+            Add("包版本", "主版本不同：段在起进程之前就被拒（假引擎没有运行痕迹）",
+                seg?.State == SegmentState.Failed
+                && !File.Exists(marker)
+                && (seg.Message?.Contains("主版本") ?? false),
+                $"状态={seg?.State.ToString() ?? "(无)"} 引擎已运行={File.Exists(marker)} 消息={seg?.Message}");
+        }
     }
 
     // ---------------- 引擎契约（V3.29.54，ARCHITECTURE §4.6） ----------------

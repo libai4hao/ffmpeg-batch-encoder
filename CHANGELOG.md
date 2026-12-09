@@ -1,5 +1,22 @@
 # Changelog
 
+## V3.29.55 — R3：队列包与引擎包的版本偏差检查（2026-12-09）
+
+R3 的第三件，§4.6 的另一半。队列与引擎现在能分开发布，但"哪一边换了代"以前没人看：队列 V3.29 的 exe 配 V4 的引擎脚本也能起，引擎删了参数、改了结果字段，队列只会得到一堆对不上号的失败，或者更糟——安静地少读一段。
+
+**新 `PackVersion`（`queue/src/Fbe.Queue.Core/PackVersion.cs`）**：读 `<仓库>\VERSION.txt` 的 `Package version: x.y.z`，与队列的 `AppVersion` 比，四档：
+
+- 主次版本都同 → **Ok**（补丁号不同也算同代：同一代的补丁不改机器接口）。
+- 次版本不同 → **Warn**：照跑，但 TUI 状态行尾、CLI 的 stderr、预检的 `Warnings` 各说一句。
+- 主版本不同 → **Block**：拒绝派发。卡点在 `EngineRunner.RunAsync` 起进程之前（TUI / CLI / 无人值守同一处），`Main` 另对非只读命令直接退出 2，预检把它当 `Blocking`。
+- 读不到（`VERSION.txt` 缺失、队列是 dev 构建）→ **Unknown**：不阻断，但明说"没比对成"——不能静默当成同代。
+
+被拒的段走 `EngineOutcome.DispatchRefused`，报的是"队列包 Vx 与引擎包 Vy 主版本不同：拒绝派发……"，而不是含糊的"result.json 缺失"：这种情况下进程根本没起，没有作业日志可翻。
+
+**回归。** `SelfTest` 214（+5）：四档判定各一项（同代补丁不同 / 次版本 Warn / 主版本 Block 且原因点名两边 / 读不到 Unknown），加一项"主版本不同时段在起进程之前就被拒"——用假引擎验 marker 文件没出现，证明真的没派发。`--engines` 237。
+
+**未做**：`hello` 回包带这两个版本值——`hello` 属于 R2 的 IPC 信封，随 R2 一起做。
+
 ## V3.29.54 — R3：引擎契约头（schemaVersion / engine）与读取层（2026-12-09）
 
 R3 的第二件：把"这份结果是哪个引擎、按哪版字段口径给的"写进文件，队列读的时候能判。以前 progress 与 result 都是无版本的自由 JSON——队列只能假设对面就是它认识的那一版；引擎删字段或换语义时，队列会把"没有字段"读成"值就是空"，然后安静地记成 SUCCESS 或一个空状态。

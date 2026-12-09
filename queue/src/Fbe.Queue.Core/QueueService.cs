@@ -1521,7 +1521,14 @@ public sealed class QueueService : IDisposable
         // 也不按它落"完成"——字段口径都未必认得，产物也未必是这一版能续跑的东西。
         if (!string.IsNullOrWhiteSpace(outcome.ContractError))
         {
-            MarkContractRejected(group.Segments, outcome);
+            MarkRejected(group.Segments, outcome, "引擎契约不兼容：");
+            return;
+        }
+
+        // V3.29.55：主版本不同的派发在起进程前就被拒了，段要说"没跑过"，而不是"结果文件缺失"。
+        if (!string.IsNullOrWhiteSpace(outcome.DispatchRefused))
+        {
+            MarkRejected(group.Segments, outcome, "");
             return;
         }
 
@@ -1676,11 +1683,12 @@ public sealed class QueueService : IDisposable
     }
 
     /// <summary>
-    /// 契约不兼容（V3.29.54，§4.6）：整组判失败并写明原因。
+    /// 结果不予采信（V3.29.54 起用于契约不兼容，V3.29.55 起也用于"派发被拒"）：整组判失败并写明原因。
     /// 不保留引擎给的 Outcome/SkipReason——那份结果本身就不被承认，照抄只会误导。
     /// </summary>
-    private static void MarkContractRejected(IEnumerable<Segment> segments, EngineOutcome outcome)
+    private static void MarkRejected(IEnumerable<Segment> segments, EngineOutcome outcome, string prefix)
     {
+        var reason = outcome.ContractError ?? outcome.DispatchRefused;
         foreach (var segment in segments)
         {
             segment.FinishedUtc ??= DateTime.UtcNow;
@@ -1688,8 +1696,8 @@ public sealed class QueueService : IDisposable
             segment.EngineStatus = outcome.Status;
             segment.RunId = outcome.RunId;
             segment.State = SegmentState.Failed;
-            segment.FailureReason = outcome.ContractError;
-            segment.Message = ("引擎契约不兼容：" + outcome.ContractError
+            segment.FailureReason = reason;
+            segment.Message = (prefix + reason
                 + (outcome.LogPath is null ? "" : $"（日志 {outcome.LogPath}）")).TrimEnd('；');
         }
     }
@@ -1698,7 +1706,13 @@ public sealed class QueueService : IDisposable
     {
         if (!string.IsNullOrWhiteSpace(outcome.ContractError))
         {
-            MarkContractRejected(new[] { segment }, outcome);
+            MarkRejected(new[] { segment }, outcome, "引擎契约不兼容：");
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(outcome.DispatchRefused))
+        {
+            MarkRejected(new[] { segment }, outcome, "");
             return;
         }
 

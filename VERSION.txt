@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.54
+Package version: 3.29.55
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.54): R3 引擎契约头落地。三个引擎的 progress 每行与 result 顶层现在都带 `schemaVersion: 1` 与 `engine`（video / audio / image），队列新增 `EngineContract` 读取层：缺字段按 v0 兼容并记 `contract-legacy`（V3.29.53 及更早的引擎不能因为队列升级就整批判失败），主版本高于支持或 `engine` 与组内类型对不上则这一段的结果不入账——判失败并写明原因，即使 `files[]` 里写着 SUCCESS 也不采信，同时记 `engine-contract-rejected` 事件。验证：`selftest` 202→209、`--engines` 224→232（含"注入 schemaVersion=99"的真实派发链），新增 `Test-Engine-Contract.ps1`（三引擎 × 成功/跳过/坏输入，逐行检查 progress）。同节 §4.6 的版本偏差检查与本条同在 R3，留到 V3.29.55。
+Consistency (V3.29.55): R3 版本偏差检查落地。新增 `PackVersion`：读本文件的 `Package version:` 与队列包的 `AppVersion` 比，四档——主次版本都同 Ok（补丁号不同算同代）、次版本不同 Warn（照跑，TUI 状态行 / CLI stderr / 预检 Warnings 各说一句）、主版本不同 Block（在 `EngineRunner` 起进程前拒绝，TUI/CLI/无人值守同一卡点；`Main` 对非只读命令退出 2，预检进 Blocking）、读不到 Unknown（不阻断但明说"没比对成"）。被拒的段走 `EngineOutcome.DispatchRefused`，报"主版本不同：拒绝派发"而不是"result.json 缺失"。验证：`selftest` 209→214、`--engines` 232→237（四档各一项 + 假引擎验 marker 没出现）。§4.6 仅剩 `hello` 回包两个版本值，属 R2 的 IPC 信封。

@@ -73,6 +73,12 @@ public sealed class EngineOutcome
 
     /// <summary>结果里声明的契约版本（null = 旧引擎没写）。</summary>
     public int? ContractSchemaVersion { get; init; }
+
+    /// <summary>
+    /// 派发被拒（V3.29.55）：队列包与引擎包主版本不同时的原文原因。非空表示这一段**根本没起进程**，
+    /// 与"引擎跑了但失败"要分开说——否则用户会去翻一份不存在的作业日志。
+    /// </summary>
+    public string? DispatchRefused { get; init; }
 }
 
 /// <summary>
@@ -136,6 +142,12 @@ public sealed class EngineRunner
 
     /// <summary>集中清单主目录（V3.29.22）：源文件旁模式三个引擎都写这里，与日志目录无关。</summary>
     public string ManifestDirectory => _manifestDir;
+
+    /// <summary>
+    /// 队列包与引擎包的版本偏差（V3.29.55，§4.6）。启动时算一次，派发前看一眼：
+    /// 主版本不同直接拒绝（这里的单一卡点保证 TUI / CLI / 无人值守都绕不过），次版本不同只写一行日志。
+    /// </summary>
+    public PackVersionCheck? PackVersion { get; set; }
 
     /// <summary>设定清单主目录。只在启动时按快照解析一次，改日志目录不会调它。</summary>
     public void SetManifestDirectory(string dir)
@@ -594,6 +606,26 @@ public sealed class EngineRunner
                     ErrorTail = $"清单主目录不可写：{_manifestDir}。换一个可写的日志/清单目录后重试。"
                 };
             }
+        }
+
+        // V3.29.55（§4.6）：包版本偏差。主版本不同不派发——引擎的队列参数/结果字段可能已经改过，
+        // 硬跑只会得到一堆"看不懂的失败"，比直接拒绝更难查。次版本不同照跑，但日志里留一句。
+        if (PackVersion is { Level: PackVersionLevel.Block } blocked)
+        {
+            LogLine(logPath, $"[queue] 拒绝派发：{blocked.Message}");
+            return new EngineOutcome
+            {
+                ExitCode = -1,
+                Status = "failed",
+                ResultMissing = true,
+                LogPath = logPath,
+                ErrorTail = blocked.Message,
+                DispatchRefused = blocked.Message
+            };
+        }
+        if (PackVersion is { Level: PackVersionLevel.Warn } warned)
+        {
+            LogLine(logPath, $"[queue] 版本提示：{warned.Message}");
         }
 
         var psi = new ProcessStartInfo

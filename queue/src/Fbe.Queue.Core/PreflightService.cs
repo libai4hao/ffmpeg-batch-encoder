@@ -156,6 +156,12 @@ public sealed class PreflightService
         _runner = new EngineRunner(store, repoRoot, logDir);
     }
 
+    /// <summary>
+    /// 包版本偏差（V3.29.55，§4.6）：主版本不同 → 预检直接判"不可行"（不给出能跑的计划），
+    /// 次版本不同 → 写进报告的 Warnings。预检不走 `EngineRunner.RunAsync`，所以这里单独判一次。
+    /// </summary>
+    public PackVersionCheck? PackVersion { get; set; }
+
     public PreflightReport Run(IEnumerable<string> paths, PreflightOptions options, CancellationToken cancellationToken = default)
     {
         var settings = options.Settings;
@@ -178,6 +184,12 @@ public sealed class PreflightService
         }
 
         if (report.Blocking.Count > 0) return report;
+
+        // V3.29.55（§4.6）：包版本偏差。Block 进 Blocking（预检说"别跑"），Warn 进 Warnings。
+        if (PackVersion is { Level: PackVersionLevel.Block } blocked) report.Blocking.Add(blocked.Message);
+        else if (PackVersion is { Level: PackVersionLevel.Warn } warned) report.Warnings.Add(warned.Message);
+        if (report.Blocking.Count > 0) return report;
+
         cancellationToken.ThrowIfCancellationRequested();
 
         var scan = new ImportService().Scan(inputs, new ImportOptions
