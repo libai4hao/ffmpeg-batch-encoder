@@ -219,7 +219,7 @@
 | **R1 正确性** | ① 音频清单回退（P1-1，3.29.21 已完成）② 清单主目录固化（P1-2，3.29.22 已完成；历史目录链随 R3）③ `SchemaVersion` 加载校验（P2-3，3.29.23 已完成）④ 反射克隆自检 | 3.29.x 补丁 | §6-A；不改编码参数与产物命名 |
 | **R2 入口** | IPC v1 信封 + 服务端并发/ACL/超时；`--list/--stdin`；`fbe-queue-add.cmd`；Intake 拆分 | 3.30.0 | §6-B |
 | **R3 契约** | `schemaVersion`/`engine` + 读取层 + 版本偏差检查 | 3.30.x | §6-C |
-| **R4 发布** | `-Bundle` | 3.30.x | 干净机器解压后 `selftest --engines` 通过 |
+| **R4 发布** | `-Bundle` | 3.30.x | 干净目录解压后 `selftest --engines` 通过，且解压出来的 exe 真跑完一个文件（V3.29.80 起进回归） |
 | **R5 机会性** | Settings/Dispatch partial、文档对齐（§8）、图片清理旁车 | 随功能走 | 无行为变化 |
 | 推迟 | 图片/音频机读预检；事件订阅；多前端状态同步；清单复制工具 | — | 出现使用方再议 |
 
@@ -258,7 +258,7 @@
 
 **D. 既有回归**：`selftest`（核心 235，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（258）、`Test-Docs-Consistency.ps1`（98 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、56 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
 
-> R4 出口条件（干净机器解压后 `selftest --engines` 通过）由 V3.29.61 的 `Test-Publish-Bundle.ps1` 在本机闭环：临时目录真打包 → 解 zip 到临时目录 → 清空 `FBE_REPO`、cwd 挪出仓库 → `selftest --engines` 0 FAIL 且 PASS+SKIP = 258；"挪走 `engine` 必须非 0 退出"的负例也在里面。真正的异地机器（另一台 Windows）仍属实机待验证项。
+> R4 出口条件由 `Test-Publish-Bundle.ps1` 闭环：临时目录真打包 → 解 zip 到临时目录 → 清空 `FBE_REPO`、cwd 挪出仓库 → `selftest --engines` 0 FAIL 且 PASS+SKIP = 258；"挪走 `engine` 必须非 0 退出"的负例也在里面。V3.29.80 起再加一条端到端：用**解压出来的 exe** 无人值守跑一个 1 秒样片（`video <目录> -y --here --state-dir <临时>`），断言产物落盘、事件流有 `segment-finish` + `completed`——`selftest` 只证明"文件在、参数解析得动"，编码真跑通才算解压即用。2026-12-10 在笔记本（Windows 11 + .NET 10 + FFmpeg 外部依赖）实测 20 项全绿，单次约 6 分钟（含两轮 dotnet 发布）。异地另一台 Windows 仍属未验证项：本机与 CI 都覆盖不到"另一台机器的权限/路径差异"。
 
 ## 7. 不做
 

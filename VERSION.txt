@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.79
+Package version: 3.29.80
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.79): 文档里还有 11 个测试脚本写着"N 项"却没人校验——现在全部纳入，数字是真跑一遍取回来的。本机 ffmpeg 与 libvips 都在，逐个跑：Image-Benchmark 14、Image-Bmp 17、Image-Format-Safety 25、Image-Heif-Avif 16、Image-Metadata 11、Image-Regression 41、Image-Tiff 21、Image-Timeout 8、Log-Directory 47、Stability-Bounds 12、Upload-Fit 36。**抓到一处真错**：Upload-Fit 文档写"17 项纯函数 + 14 项端到端 + 追加 5 项"，实际 19 + 17 = 36，三个时代的残留叠在一句里。11 个脚本补 `# TEST-COUNT` 标记进契约，计数项 17 → 28，断言总数 87 → 98（循环里每个脚本一条）。StaticReliable 只给"一行一个断言、无分支循环"的三个。
+Consistency (V3.29.80): 解压即用补上"真编码"这一条。原来 R4 的回归只到 `selftest --engines`——它证明引擎文件在、参数解析得动，不证明真能编。现在 `Test-Publish-Bundle.ps1` 解压后会拿解压出来的 exe 无人值守跑一个 1 秒 320x240 样片（`video <目录> -y --here --state-dir <临时>`，ffmpeg 现造源），断言产物落盘、队列事件流里有 `segment-finish` 与 `completed`；本机没有 ffmpeg 时明确打 `[SKIP]` 不计入 PASS/FAIL。2026-12-10 在笔记本（Windows 11 + .NET 10）实测 20 项全绿、约 6 分钟（含两轮 dotnet 发布）。异地另一台 Windows 仍未验证。

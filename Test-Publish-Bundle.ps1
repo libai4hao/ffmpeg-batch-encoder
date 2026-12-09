@@ -27,7 +27,7 @@
 [CmdletBinding()]
 param([switch]$KeepArtifacts)
 
-# TEST-COUNT: 17
+# TEST-COUNT: 20
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -176,6 +176,49 @@ try {
         "$($engineRun.ExitCode -eq 0 -and $null -ne $engineSummary -and $engineSummary.Fail -eq 0 -and ($engineSummary.Pass + $engineSummary.Skip) -eq $EngineCheckCount)"
     if ($engineRun.ExitCode -ne 0 -or ($null -ne $engineSummary -and $engineSummary.Fail -gt 0)) {
         Write-Host ($engineRun.Output | Select-Object -Last 20) -ForegroundColor DarkGray
+    }
+
+    # ---------------- 2.5 真跑一版：解压出来的 exe + engine\ 端到端 ----------------
+    # 上一段只证明"引擎文件在、selftest 的参数解析得动"；R4 要的是"换台机器解压就能真的编码"。
+    # 这里用 ffmpeg 现造 1 秒 320x240 的源，拿解压出来的 exe 无人值守跑一版（--here 产物落源目录，
+    # --state-dir 隔离队列状态，免得碰到本机 %LOCALAPPDATA% 里的真实队列），
+    # 断言产物真出现、队列事件流里记了 segment-finish 与 completed。
+    $ffmpegExe = (Get-Command ffmpeg -ErrorAction SilentlyContinue).Source
+    if (-not $ffmpegExe) {
+        Write-Host '[SKIP] 真跑批次 :: 本机没有 ffmpeg，端到端这一组跳过（不计入 PASS/FAIL）' -ForegroundColor Yellow
+    } else {
+        $batchRoot = Join-Path $WorkRoot 'batch'
+        $batchSrc = Join-Path $batchRoot 'src'
+        $batchState = Join-Path $batchRoot 'state'
+        $batchLogs = Join-Path $batchRoot 'logs'
+        New-Item -ItemType Directory -Path $batchSrc, $batchState, $batchLogs -Force | Out-Null
+        $sourceFile = Join-Path $batchSrc 'tiny.mp4'
+        & $ffmpegExe -hide_banner -loglevel error -y -f lavfi -i 'testsrc=size=320x240:rate=25:duration=1' `
+            -f lavfi -i 'sine=frequency=440:duration=1' -c:v libx264 -preset ultrafast -pix_fmt yuv420p `
+            -c:a aac -shortest $sourceFile 2>&1 | Out-Null
+
+        $savedRepo = $env:FBE_REPO
+        $env:FBE_REPO = ''
+        Push-Location $batchRoot
+        try {
+            $batchOut = (& (Join-Path $room 'fbe-queue.exe') 'video' $batchSrc '-y' '--here' `
+                    '--state-dir' $batchState '--log-dir' $batchLogs 2>&1 |
+                ForEach-Object { [string]$_ }) -join "`n"
+            $batchCode = $LASTEXITCODE
+        } finally {
+            Pop-Location
+            $env:FBE_REPO = $savedRepo
+        }
+
+        $products = @(Get-ChildItem -LiteralPath $batchSrc -File | Where-Object { $_.Name -ne 'tiny.mp4' })
+        $eventPath = Join-Path $batchState 'queue-events.jsonl'
+        $eventText = if (Test-Path -LiteralPath $eventPath) { Get-Content -LiteralPath $eventPath -Raw } else { '' }
+        Add-Result '真跑批次' '解压出来的 exe 无人值守跑完一个视频（退出码）' '0' "$batchCode"
+        Add-Result '真跑批次' '源目录里出现产物（不是源本身、体积>0）' 'True' `
+            "$($products.Count -ge 1 -and $products[0].Length -gt 0)"
+        Add-Result '真跑批次' '队列事件流记了 segment-finish 且结果 completed' 'True' `
+            "$($eventText -match 'segment-finish' -and $eventText -match '"status":\s*"completed"')"
+        if ($batchCode -ne 0) { Write-Host ($batchOut | Select-Object -Last 15) -ForegroundColor DarkGray }
     }
 
     # ---------------- 3. 负例：少了 engine 不许静默通过 ----------------

@@ -1,6 +1,6 @@
 ﻿# 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.29.79（2026-12-10）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
+行号基准：**V3.29.80（2026-12-10）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
@@ -280,7 +280,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 
 | `Test-Log-Directory.ps1`（V3.25.15，V3.29.60 起 47 项） | 日志落点：三个引擎不传参数时落 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\<video|image|audio>\<runId>`、输出目录不再有 `_logs`、显式 `-LogDirectory` 原样生效、日志目录建不出来时降级 `%TEMP%` 并给出提示；V3.29.60 加"降级时清单仍落在 `-ManifestDirectory`、降级目录里没有清单、二次运行仍 `SKIPPED_EXISTS` 且产物字节不变"（三引擎各一遍），47 项断言 | 改日志落点、`-LogDirectory`、降级分支或清单目录解析 |
 | `Test-Fault-Injection.ps1`（V3.25.15） | 故障注入：输出目录 ACL 拒写（逐文件 FAILED、退出码 1、无产物无 partial、秒级返回）、UNC 断链（快速失败、报错带路径）、目标文件被独占锁定（旧文件 SHA-256 不变、无 `.fbe-bak-*`、无 `.partial`）；ENOSPC 与跨卷回滚全链路显式标注未覆盖，15 项判定 + 2 项 SKIP | 改发布事务、错误路径或日志降级 |
-| `Test-Publish-Bundle.ps1`（V3.29.61） | 随包发布（ARCHITECTURE §4.8 / §6-D）：临时目录真跑 `-Bundle -Zip` 验 `engine\` 七个文件齐、`publish-info.txt` 的 `bundle: true` 与逐文件 SHA-256 对得上、不写 `fbe-repo.txt` 且清掉旧指针、`fbe-queue-add.cmd` 只在 exe 旁边；把 zip 解到临时目录、清空 `FBE_REPO`、cwd 挪到仓库外跑 `selftest --engines`（不传 `--repo`），必须 0 FAIL 且 PASS+SKIP = `EngineCheckCount`；负例挪走 `engine` 必须非 0 退出并报"找不到引擎脚本目录"；不带 `-Bundle` 的老行为（写指针、不建 `engine\`、`bundle: false`）不变，17 项断言，需要 dotnet SDK 10 | 改 `Publish-Queue.ps1` 的组装/落地、`Program.ResolveRepoRoot`、`publish-info.txt` 字段 |
+| `Test-Publish-Bundle.ps1`（V3.29.61） | 随包发布（ARCHITECTURE §4.8 / §6-D）：临时目录真跑 `-Bundle -Zip` 验 `engine\` 七个文件齐、`publish-info.txt` 的 `bundle: true` 与逐文件 SHA-256 对得上、不写 `fbe-repo.txt` 且清掉旧指针、`fbe-queue-add.cmd` 只在 exe 旁边；把 zip 解到临时目录、清空 `FBE_REPO`、cwd 挪到仓库外跑 `selftest --engines`（不传 `--repo`），必须 0 FAIL 且 PASS+SKIP = `EngineCheckCount`；负例挪走 `engine` 必须非 0 退出并报"找不到引擎脚本目录"；解压后的 exe 还要真跑一版（ffmpeg 造 1 秒样片 → `video <目录> -y --here`，断言产物落盘 + `segment-finish`/`completed`，V3.29.80 起）；不带 `-Bundle` 的老行为（写指针、不建 `engine\`、`bundle: false`）不变，20 项断言，需要 dotnet SDK 10 | 改 `Publish-Queue.ps1` 的组装/落地、`Program.ResolveRepoRoot`、`publish-info.txt` 字段 |
 六条测试自己会造 FFmpeg 桩（`Test-Stall-Watchdog`、`Test-Stderr-Streaming`、`Test-Source-Hash-Background`、`Test-Verify-Timeout`、`Test-Probe-Timeout`、`Test-Benchmark-Stall`），需要 dotnet SDK；缺 SDK 时自动跳过并告警。
 
 ## 8. 改代码的触点清单

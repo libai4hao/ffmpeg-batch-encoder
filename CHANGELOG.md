@@ -1,5 +1,14 @@
 # Changelog
 
+## V3.29.80 — 解压即用补上「真编码」：解压出来的 exe 真跑一个文件（2026-12-10）
+
+- **原来的 R4 回归只到 `selftest --engines`**：它证明 `engine\` 七个文件齐、参数解析得动，不证明"解压到别处能真的编码"。这一段差距正是"解压即用"最要紧的部分。
+- **`Test-Publish-Bundle.ps1` 加一组端到端**：ffmpeg 现造 1 秒 320x240 样片（`testsrc` + `sine`，libx264/aac）→ 用**解压出来**的 `fbe-queue.exe` 无人值守跑 `video <目录> -y --here --state-dir <临时> --log-dir <临时>` → 断言三件事：退出码 0、源目录里出现非源产物且体积 > 0、`queue-events.jsonl` 里有 `segment-finish` 且有 `"status": "completed"`。`--state-dir` 隔离，不会碰本机 `%LOCALAPPDATA%` 里的真实队列。
+- **本机没有 ffmpeg 时打 `[SKIP]` 不计入 PASS/FAIL**：这条回归的前提是真编码，缺 ffmpeg 的 CI 跑不了就不该假绿，也不该假红。
+- **笔记本实测（2026-12-10）**：Windows 11 + .NET 10，`随包发布回归：PASS 20 / FAIL 0（共 20 项）`，单次约 6 分钟（不含两轮 dotnet 发布约 1 分钟）。产物 `tiny.hevc.mp4` 经 `ffprobe` 确认 hevc 320x240 + aac + mjpeg 封面，说明走的是真 AMF 路径。
+- 顺带把 `ARCHITECTURE` 的 R4 出口条件从"`selftest --engines` 通过"改成"通过 **且真跑完一个文件**"，并写明异地另一台 Windows 仍未验证（本机与 CI 都覆盖不到另一台机器的权限/路径差异）。
+- 项数 17 → 20，README / CODE-MAP §10.5 同步。
+
 ## V3.29.79 — 11 个「文档写了项数但没人校验」的脚本全部纳入契约（2026-12-10）
 
 - **先跑再写**：本机 `ffmpeg` 与 `libvips` 都在 PATH 上，逐个真跑一遍取运行时总数，不从文档抄：Image-Benchmark 14、Image-Bmp 17、Image-Format-Safety 25、Image-Heif-Avif 16、Image-Metadata 11、Image-Regression 41、Image-Tiff 21、Image-Timeout 8、Log-Directory 47、Stability-Bounds 12、Upload-Fit 36。全部 `FAIL 0`。
