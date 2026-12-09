@@ -882,6 +882,38 @@ foreach ($path in $baselineVersions.Keys) {
 }
 Assert-That ($baselineBogus.Count -eq 0) "方案文档 / 基线是真实发布过的版本且不穿越" ($baselineBogus -join "；")
 
+# 9.18 文档里的"文件:行号"引用（V3.29.74）。
+# ARCHITECTURE 里有十几处 `Compress-Image.ps1:2167-2181` 这种定位。行号每改一次代码就会漂，
+# 但没人会回头改文档；最难看的一种是引用已经越过文件末尾——那不只是"偏了几行"，是指向空气。
+# 这里只查"文件在、行号在范围内"（语义对不对没法静态判），可它已经能抓住整类失效引用。
+$lineRefDocs = @('docs\ARCHITECTURE-V3.30.md', 'docs\CODE-MAP.md', 'README.md')
+$lineRefTotal = 0
+$lineRefBad = @()
+foreach ($docRel in $lineRefDocs) {
+    $docPath = Join-Path $repo $docRel
+    if (-not (Test-Path -LiteralPath $docPath -PathType Leaf)) { continue }
+    $docLines = [IO.File]::ReadAllLines($docPath)
+    for ($i = 0; $i -lt $docLines.Count; $i++) {
+        foreach ($m in [regex]::Matches($docLines[$i], '([\w.-]+\.ps1):(\d+)(?:-(\d+))?')) {
+            $lineRefTotal++
+            $target = $m.Groups[1].Value
+            $first = [int]$m.Groups[2].Value
+            $last = if ($m.Groups[3].Success) { [int]$m.Groups[3].Value } else { $first }
+            $targetPath = Join-Path $repo $target
+            if (-not (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
+                $lineRefBad += "$($docRel):$($i + 1) 引用 $($m.Value)，文件不存在"
+                continue
+            }
+            $targetCount = [IO.File]::ReadAllLines($targetPath).Count
+            if (($first -lt 1) -or ($last -lt $first) -or ($last -gt $targetCount)) {
+                $lineRefBad += "$($docRel):$($i + 1) 引用 $($m.Value)，该文件只有 $targetCount 行"
+            }
+        }
+    }
+}
+Assert-That ($lineRefTotal -ge 5) "行号引用 / 引用数可解析" ("只解析到 $lineRefTotal 处")
+Assert-That ($lineRefBad.Count -eq 0) "行号引用 / 指向的文件存在且行号在范围内" ($lineRefBad -join "；")
+
 # 9.6 自计数：README 写的"N 项断言"必须等于本脚本实际断言数（含这一条自己）。
 # 没有它，9.1-9.4 只保证"几处互相一致"，而它们可以一起落后于实际断言数。
 $declaredTotal = if ($readmeDocCount.Success) { [int]$readmeDocCount.Groups[1].Value } else { -1 }
