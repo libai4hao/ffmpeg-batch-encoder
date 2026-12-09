@@ -187,6 +187,7 @@
 - **写入**只写主目录。命中旧位置的清单用于续跑判定；该产物下次成功发布时在主目录写新清单。视频/音频/图片在发布后都删掉该产物旁的旧 sidecar（`Compress-Video.ps1:2569-2573`、音频 3.29.21、`Compress-Image.ps1:2167-2181` 的 V3.29.24）——三引擎同口径，此项已完成。
 - **音频先补回退**（P1-1）：与图片同形，8 行，含发布时清理旁车。**已完成（V3.29.21）**，Run M/N 盯着。
 - **冲突**（**V3.29.59 已落地**）：主目录优先；否则以"清单记录的产物大小/源指纹与现状一致"者为准；两份旧清单互相矛盾 → 按未托管处理。落地口径：读取链收进 `lib\Fbe.Common.ps1` 的 `Get-ManifestChain`（三引擎只调用这一处），主目录有清单就直接用、不看副本；主目录没有时把历史目录与旁车的副本收齐两两比对**判据字段**（`$script:ManifestSignatureFields`：产物/源字节数与源指纹、编码参数散列、模式与预设等；**刻意不含** `completedAt` / `jobId` / `kitVersion`，它们一变就整份不同，会把同一份清单的副本误判成矛盾），只比两边都有的字段，一个共同字段都没有也算矛盾。矛盾时 `State=conflict`、返回一个不存在的规范路径（调用方自然走 `SKIPPED_UNTRACKED_EXISTING`），并记 `file-skip-manifest-conflict` 事件说明差在哪个字段；给了 `-Overwrite` 也不覆盖，仍要 `-ReplaceUntracked` 显式放行。
+- **修复工具跟链**（**V3.29.63 已落地**）：`Repair-ResumeManifest.ps1 -FollowLegacyDirs`。读链落地后出现了新的不对称——引擎按 `Get-ManifestChain` 认历史目录里的清单，补写工具却只扫 `-Path` 给的目录，于是"改过清单目录"的用户手里那批最需要补指纹的清单，恰好是工具看不见的那批。开关打开后按 `<主目录>\.legacy-dirs.txt` 同一口径读列表（一行一个绝对路径、UTF-8 无 BOM、空行与 `#` 注释跳过），并继续往下跟（旧主目录自己也留着一份列表就说明改过两次目录），`visited` 防环、按绝对路径去重（大小写与尾随分隔符统一），列到的目录不存在只告警不中断。默认关闭：不加开关行为与之前逐字一致。回归 `Test-Repair-LegacyDirs.ps1` 13 项。
 - 作用范围：三引擎 + 源文件旁模式（3.29.20 起三种媒体都走中央目录）；外部输出模式的清单仍在产物旁。
 - 自检同步（V3.29.22 已落地）：`SelfTest` 断言"清单落在快照记录的 `ManifestDirectory`"与"改日志目录后仍不变"，并加解析优先级（种子 / 默认根 / 快照值）。
 
@@ -255,7 +256,7 @@
 
 > V3.29.54 覆盖 1、2：三引擎成功 / 跳过 / 坏输入三条路径的 result 与 progress 逐行带 `schemaVersion=1` + `engine`（`Test-Engine-Contract.ps1`；取消路径的 result 由 `SelfTest` E4 的取消用例间接覆盖）；`schemaVersion=99` 的注入断言走了真实派发链（假引擎写文件 → `EngineRunner` 读 → 段落 Failed + `engine-contract-rejected` 事件）。V3.29.55 覆盖 3：`PackVersion` 的四档判定各有自检项，Block 用假引擎验"marker 文件没出现"即真的没起进程。
 
-**D. 既有回归**：`selftest`（核心 235，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（258）、`Test-Docs-Consistency.ps1`（46 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、54 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
+**D. 既有回归**：`selftest`（核心 235，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（258）、`Test-Docs-Consistency.ps1`（47 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、55 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
 
 > R4 出口条件（干净机器解压后 `selftest --engines` 通过）由 V3.29.61 的 `Test-Publish-Bundle.ps1` 在本机闭环：临时目录真打包 → 解 zip 到临时目录 → 清空 `FBE_REPO`、cwd 挪出仓库 → `selftest --engines` 0 FAIL 且 PASS+SKIP = 258；"挪走 `engine` 必须非 0 退出"的负例也在里面。真正的异地机器（另一台 Windows）仍属实机待验证项。
 

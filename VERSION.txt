@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.62
+Package version: 3.29.63
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.62): R5 机会性第一项——ARCHITECTURE §4.2 第 2 行落地：`QueueService.Settings.cs` 收 `ManifestDirectory` / `SetManifestDirectory` / `TrySetLogDirectory` / `UpdateDefaults` / `RestoreDefaults`（主文件 1492 → 1350 行，拆文件不拆类型）。同一提交里把 `UpdateDefaults` 那段手写二十多行的"默认值 → 未开跑批次"字段同步换成 `BatchSettings.CopyFrom`（按属性表整表搬）——手写那版已经漏了 `VideoCoverPolicy` / `VideoLowGainRetries` / `AudioFallback` / `Recursive`：F10 里改封面策略或低收益重试，正在排队的批次照旧按老设置跑，界面上完全看不出来。三个例外仍由调用方显式处理：输出方式未选时不覆盖 `OutputMode` / `OutputRoot`、`MirrorRoot` 按本批次输入重算、批次里有终态段就整批冻结。自检 +4 项（`设置同步`：整表同步 / 未选不覆盖 / 字典深拷 / 终态冻结，核心 231 → 235、含引擎 254 → 258），反向验证过（在 `CopyFrom` 里跳过 `VideoCoverPolicy`，用例当场点名 `没跟上：VideoCoverPolicy`）。
+Consistency (V3.29.63): R3/§4.5 收尾——补写工具跟上读取链。`Repair-ResumeManifest.ps1` 新增 `-FollowLegacyDirs`：`-Path` 指到清单主目录时顺带按 `<主目录>\.legacy-dirs.txt`（队列每次启动按快照重写，一行一个绝对路径、UTF-8 无 BOM）把历史主目录里的清单也扫进来，继续往下跟链、visited 防环、按绝对路径去重（大小写与尾随分隔符统一），空行与 `#` 注释跳过，列到的目录不存在只告警不中断；默认关闭，不加开关行为与之前逐字一致。补的是真实缺口——引擎按 `Get-ManifestChain` 认历史目录里的清单，工具却只扫 `-Path`，改过清单目录的用户手里最需要补指纹的那批清单，恰好是它看不见的那批。回归 `Test-Repair-LegacyDirs.ps1` 13 项（反向验证过：把跟链那行短路，9 项当场报红），文档一致性 46 → 47 项。

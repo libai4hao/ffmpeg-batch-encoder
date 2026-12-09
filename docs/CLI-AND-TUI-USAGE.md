@@ -1,6 +1,6 @@
 ﻿# CLI 与 TUI 使用文档
 
-适用版本：V3.29.62（2026-12-09）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
+适用版本：V3.29.63（2026-12-09）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
 
 ## 0. 先说结论：引擎脚本没有交互，队列前端是独立的 TUI
 
@@ -85,6 +85,7 @@ V3.29.16 起的三条口径：
 - **`manifests\` 不能随手清**：它是续跑的依据。清了不会重压已有产物——没有清单的同名产物一律逐文件跳过（`SKIPPED_UNTRACKED_EXISTING`，给不给 `-Overwrite` 都一样，因为那个文件可能是真正的 `X.hevc.mp4` 源），只有删掉那一个产物再跑、或显式加 `-ReplaceUntracked` 才会重编。
 - **清单目录换过/素材搬到另一台机器**：不再整批拒绝。集中目录找不到清单时会回退看产物旁的 sidecar；两边都没有就按上一条逐文件跳过，同一批其它文件照常编。
 - `Repair-ResumeManifest.ps1` 现在也认集中清单：产物名拼不回来时按"源目录 + 产物绝对路径哈希"定位，哈希对不上就报 `SKIP_OUTPUT_NOT_FOUND`，不靠文件名猜。
+- `Repair-ResumeManifest.ps1 -FollowLegacyDirs`（V3.29.63）：`-Path` 指到清单主目录时顺带按 `<主目录>\.legacy-dirs.txt` 把历史主目录也扫一遍（继续往下跟链、按绝对路径去重、目录不存在只告警）。引擎读清单本来就跟着这条链走，不加这个开关，旧目录里的清单就成了"引擎认、工具看不见"。默认关闭，老用法逐字不变。
 
 **V3.29.17 的显式放行与命名区分：**
 
@@ -358,7 +359,7 @@ result 字段：`exitCode`、`status`（`completed` / `failed` / `cancelled`）�
 | `Compress-AudioForUpload.ps1` | `-InputPath -MaxSizeMB -BitrateKbps -MinBitrateKbps -SplitMode -WhatIf -ExitWithCode` |
 | `Search-Logs.ps1` | `-Root -Keyword -Status -Profile -MediaType -RecordType -FailuresOnly -Since -Last -ExportCsv` |
 | `Add-VideoThumbnail.ps1` | `-Path -Recurse -Include -Percent -MaxEdge -Quality -Overwrite -DecodeVerify -SidecarDirectory -ReportPath` |
-| `Repair-ResumeManifest.ps1` | `-Path -Kind -NoBackup -ReportPath` |
+| `Repair-ResumeManifest.ps1` | `-Path -Kind -NoBackup -ReportPath -FollowLegacyDirs` |
 | `Benchmark-Profile.ps1` | `-InputFile -Profile -Encoder -Preset -SampleSeconds -Start -OutputDirectory` |
 | `Invoke-Benchmark-Sweep.ps1` | `-InputFile -Profile -Pools -FrameThreads -SampleSeconds -Repeat -Vmaf` |
 | `Benchmark-Image-Profile.ps1` | `-InputPath -Profile -TargetFormat -Quality -MaxLongEdge -AlphaBackground -SampleLimit` |

@@ -32,6 +32,12 @@ Auto 按文件名后缀识别；Video 只处理 *.ffmpeg-batch.json；Image 只�
 .PARAMETER NoBackup
 改写前不写备份文件。
 
+.PARAMETER FollowLegacyDirs
+V3.29.63：`-Path` 里的目录如果是清单主目录，顺带按 `<目录>\.legacy-dirs.txt` 把历史主目录也扫一遍。
+队列每次启动会按快照写这份列表（一行一个绝对路径，UTF-8 无 BOM，只增不减），引擎读清单本来就跟着它
+走；改过清单目录之后，旧目录里的清单照样算数，修复工具不跟这条链就等于"引擎认、工具看不见"。
+链可以继续往下跟（旧目录自己也可能留着一份），按绝对路径去重；列到的目录不存在只告警、不中断。
+
 .PARAMETER ReportPath
 把逐条结果另存 CSV（UTF-8 带 BOM，Excel 直接打开）。
 
@@ -40,6 +46,9 @@ pwsh -NoProfile -File .\Repair-ResumeManifest.ps1 -Path D:\archive\out -WhatIf
 
 .EXAMPLE
 pwsh -NoProfile -File .\Repair-ResumeManifest.ps1 -Path D:\archive\out -ReportPath .\manifest-repair.csv
+
+.EXAMPLE
+pwsh -NoProfile -File .\Repair-ResumeManifest.ps1 -Path "$env:LOCALAPPDATA\FFmpegBatchEncoder\manifests" -FollowLegacyDirs -WhatIf
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
@@ -51,7 +60,9 @@ param(
 
     [switch]$NoBackup,
 
-    [string]$ReportPath = ""
+    [string]$ReportPath = "",
+
+    [switch]$FollowLegacyDirs
 )
 
 Set-StrictMode -Version Latest
@@ -414,22 +425,82 @@ function Repair-ImageManifest([string]$ManifestPath) {
 # 入口：收集清单 -> 逐条判定 -> 汇总
 # ---------------------------------------------------------------------------
 $targets = New-Object System.Collections.Generic.List[string]
+# V3.29.63：同一份清单可能既被主目录扫到、又被历史目录扫到（用户把旧目录当 -Path，同时又跟了链），
+# 按绝对路径去重，避免同一条被补写两次、报告里出现两行。
+$targetSeen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+
+function Add-ManifestTarget([string]$FilePath) {
+    $full = [IO.Path]::GetFullPath($FilePath)
+    if ($targetSeen.Add($full)) { $targets.Add($full) }
+}
+
+function Add-ManifestsUnderDirectory([string]$Directory) {
+    foreach ($file in Get-ChildItem -LiteralPath $Directory -Recurse -File -ErrorAction SilentlyContinue) {
+        $name = $file.Name
+        if ($name.EndsWith($videoSuffix, [StringComparison]::OrdinalIgnoreCase)) {
+            if ($Kind -ne "Image") { Add-ManifestTarget $file.FullName }
+        } elseif ($name.EndsWith($imageSuffix, [StringComparison]::OrdinalIgnoreCase)) {
+            if ($Kind -ne "Video") { Add-ManifestTarget $file.FullName }
+        }
+    }
+}
+
+function Get-LegacyManifestDirectories([string]$Root) {
+    # 队列把历史主目录写成 <主目录>\.legacy-dirs.txt，一行一个绝对路径、UTF-8 无 BOM、只增不减
+    # （ManifestPaths.WriteLegacyList）；引擎侧读清单已按这条链走（3.29.53），这里用同一口径读。
+    # 继续往下跟是因为旧主目录自己也可能留着一份列表（改过两次目录）；visited 防环，不设深度上限。
+    $found = New-Object System.Collections.Generic.List[string]
+    $visited = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $pending = New-Object 'System.Collections.Generic.Queue[string]'
+    $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd([char]92, [char]47)
+    [void]$visited.Add($rootFull)
+    $pending.Enqueue($rootFull)
+    while ($pending.Count -gt 0) {
+        $current = $pending.Dequeue()
+        $listFile = Join-Path $current ".legacy-dirs.txt"
+        if (-not (Test-Path -LiteralPath $listFile -PathType Leaf)) { continue }
+        foreach ($rawLine in @(Get-Content -LiteralPath $listFile -ErrorAction SilentlyContinue)) {
+            $line = ([string]$rawLine).Trim()
+            if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith("#")) { continue }
+            $full = ""
+            try {
+                $expanded = [Environment]::ExpandEnvironmentVariables($line)
+                $full = [IO.Path]::GetFullPath($expanded).TrimEnd([char]92, [char]47)
+            } catch {
+                Write-Warning "历史清单目录写法读不懂，已跳过：$line"
+                continue
+            }
+            if (-not $visited.Add($full)) { continue }
+            if (-not (Test-Path -LiteralPath $full -PathType Container)) {
+                # 目录被删/盘没挂上都在这里：只是"这份链少一段"，不影响主目录该做的活。
+                Write-Warning "历史清单目录不存在，已跳过：$full（来自 $listFile）"
+                continue
+            }
+            $found.Add($full)
+            $pending.Enqueue($full)
+        }
+    }
+    return $found
+}
+
 foreach ($entry in $Path) {
     if (-not (Test-Path -LiteralPath $entry)) { throw "路径不存在：$entry" }
     $item = Get-Item -LiteralPath $entry
     if ($item.PSIsContainer) {
-        foreach ($file in Get-ChildItem -LiteralPath $item.FullName -Recurse -File -ErrorAction SilentlyContinue) {
-            $name = $file.Name
-            if ($name.EndsWith($videoSuffix, [StringComparison]::OrdinalIgnoreCase)) {
-                if ($Kind -ne "Image") { $targets.Add($file.FullName) }
-            } elseif ($name.EndsWith($imageSuffix, [StringComparison]::OrdinalIgnoreCase)) {
-                if ($Kind -ne "Video") { $targets.Add($file.FullName) }
+        Add-ManifestsUnderDirectory $item.FullName
+        if ($FollowLegacyDirs) {
+            $legacyDirs = @(Get-LegacyManifestDirectories $item.FullName)
+            if ($legacyDirs.Count -gt 0) {
+                Write-Host ("跟随历史清单目录 {0} 个：{1}" -f $legacyDirs.Count, ($legacyDirs -join "；"))
+            } else {
+                Write-Verbose "这条路径下没有 .legacy-dirs.txt，或列表是空的：$($item.FullName)"
             }
+            foreach ($legacyDir in $legacyDirs) { Add-ManifestsUnderDirectory $legacyDir }
         }
     } elseif ($item.Name.EndsWith($videoSuffix, [StringComparison]::OrdinalIgnoreCase)) {
-        if ($Kind -ne "Image") { $targets.Add($item.FullName) }
+        if ($Kind -ne "Image") { Add-ManifestTarget $item.FullName }
     } elseif ($item.Name.EndsWith($imageSuffix, [StringComparison]::OrdinalIgnoreCase)) {
-        if ($Kind -ne "Video") { $targets.Add($item.FullName) }
+        if ($Kind -ne "Video") { Add-ManifestTarget $item.FullName }
     } else {
         throw "不是本工具认识的清单文件（应以 $videoSuffix 或 $imageSuffix 结尾）：$($item.FullName)"
     }
