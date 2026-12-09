@@ -1,5 +1,24 @@
 # Changelog
 
+## V3.29.70 — 总 PRD 与两张流程图校准到现状（2026-12-10）
+
+纯文档，不动一行代码。这三份文档一直停在"设计稿"口径，读者照它们理解产品会得到错的图景：
+
+- **总 PRD**（`docs/PRD-V3.23.0-MEDIA-QUEUE.md`）状态还写着"待评审 / 未实现"，把单类型锁、WPF 七块界面、`Reports/<RunId>/` 报告包当现状；
+- **`docs/GUIDED-FLOW.md`** 基线停在 V3.29.13，§9 的表标着"计划"，里面 `StyleCatalog.cs` 从未新建、`PreflightService.RunAsync` 实际叫 `Run`；
+- **`docs/MIXED-BATCH-FLOW.md`** 说 §1 在 V3.29.0 之前仍有效，而它早就被 `GUIDED-FLOW` §2 取代。
+
+**做了什么：**
+
+1. 总 PRD 加 **§0 现状对照**（V3.29.69 逐条核对）：G-01…G-09 与 §5/§6/§7/§9/§11/§12/§14 每行标"已实现 / 部分实现 / 未实现 / 已作废"。**没做的直接写没做**——等待段重排、`CustomPerJob`、`ReportLocation` 三模式、`Reports/<RunId>/`、`jobs.csv`、`settings-snapshot.json`、Review Bundle、ETA 置信度，都在"没做"那一栏。正文各节保留原需求原文，只加"现状注"块，不偷改历史。
+2. 总 PRD 状态改为**已实现（主链路）**，并在末尾说清楚：按它自己的发布判定，报告/复盘整块未做，所以是"主链路已实现、报告与复盘未实现"，不是"已验收"。
+3. `GUIDED-FLOW` 头部补 V3.29.14 → V3.29.69 的增量（`--list` / `--stdin` / `fbe-queue-add.cmd`、已处理列表、日志目录与检索、包版本偏差检查），§8 CLI 决策流加上批量入口，§9 代码位置表按实际成员重写。
+4. `MIXED-BATCH-FLOW` 标题与修订说明改成"V3.29.0 起已实现；§1 已作废"，§1 保留原图但明确标注"别照它判断今天的行为"，§4 时序把"F6 选混合"改成"预检卡确认"，§6 第一行同步。
+
+**核对方式**：状态枚举、`OutputMode`、`MaxWorkers`、`OrderPolicy`、`PickGroup`、`PreflightService.Run`、`Modes.Load`、`AddSegmentsLocked`、`ApplyGroupOutcomeLocked` 等都在 V3.29.69 代码里逐项 grep 过；`run-summary` / `jobs.csv` / `ReviewBundle` / `settings-snapshot` / `DuplicatePolicy` 在队列代码里 0 命中，才敢写"未实现"。
+
+**回归**：零代码改动，`Test-Docs-Consistency` 71/71（这三份文档不在 9.12 的现行文档白名单里，本轮也不新增断言）。
+
 ## V3.29.69 — 队列进度 stage 两头对账（2026-12-10）
 
 队列界面判断"这个文件开始了/结束了/在等散热"，靠的是引擎写进 progress JSONL 里的 `stage` 字符串——纯字符串匹配，跨语言（PowerShell 写、C# 读）、跨进程。改个名，C# 不会编译报错，没有任何测试会红，界面只会永远停在"编码中"，或者永远显示"等待散热"。这是全仓最容易漂、也最没人管的一处契约。

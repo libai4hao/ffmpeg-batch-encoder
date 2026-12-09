@@ -1,6 +1,12 @@
-﻿# 引导式流程图（V3.28.0 设计稿）
+﻿# 引导式流程图
 
-本文是 `docs/PRD-V3.28.0-GUIDED-FLOW.md` 与 `docs/DESIGN-UX.md` 的流程图，状态为**已实现**（V3.29.0 起；V3.29.13 起 `-y` 是无人值守执行），基线 V3.29.13。
+本文是 `docs/PRD-V3.28.0-GUIDED-FLOW.md` 与 `docs/DESIGN-UX.md` 的流程图，状态为**已实现**（V3.29.0 起；V3.29.13 起 `-y` 是无人值守执行），**基线 V3.29.69（2026-12-10 核对）**。
+
+V3.29.14 → V3.29.69 之间，这张图**没有结构性变化**；补的是入口和外围，都已反映在下面：
+
+- 入队入口多了 `fbe add --list` / `--stdin` 与 `fbe-queue-add.cmd`（V3.29.57），见 §8；
+- 待命页能查"已处理"列表（V3.29.50）；日志目录可设、日志可检索（V3.29.11 / V3.29.35–V3.29.39）；
+- 队列包与引擎包有版本偏差检查（V3.29.55）：跨版本混搭会在开跑前提示，而不是跑到一半才发现。
 
 与 `docs/MIXED-BATCH-FLOW.md` 的分工：
 
@@ -178,7 +184,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A["fbe 路径 ..."] --> B{"已有 TUI 实例?"}
+    A["fbe 路径 ... / fbe add --list / --stdin"] --> B{"已有 TUI 实例?"}
     B -- "是" --> B1["经命名管道交给该实例<br/>不起第二个写入者"]
     B -- "否" --> C["解析参数<br/>旧写法 movie / mixed / add 照常"]
     C --> D{"输出已定?<br/>--out / --here / 已记忆"}
@@ -197,17 +203,23 @@ flowchart TD
     F2 --> R["退出码 0 / 1 / 2"]
 ```
 
-## 9. 关键代码位置（计划）
+`--list` / `--stdin` 是批量入口（V3.29.57）：文件清单从文本或标准输入读，一行一个，`fbe-queue-add.cmd` 是它的 Windows 包装；`--yes` 与 `-y` 同义。
 
-| 环节 | 文件 | 计划成员 |
+## 9. 关键代码位置（V3.29.69 核对）
+
+这张表原来标着"（计划）"，写的是当年打算放哪；下面按 V3.29.69 的实际情况重写：**没落地的一律删掉**（例如原表里的 `StyleCatalog.cs` 从未新建，风格加载一直在 `Modes.cs`）。
+
+| 环节 | 文件 | 实际成员 |
 |---|---|---|
-| 风格预设与 `modes.json` | `Fbe.Queue.Core/Modes.cs`（并新增 `StyleCatalog.cs`） | `Style`、加载与校验、旧 Id 映射 |
-| 预检 | 新增 `Fbe.Queue.Core/Preflight.cs` | `PreflightService.RunAsync`、`PreflightReport` |
-| 预检引擎调用 | `EngineRunner.cs` | 以 plan 模式调用引擎，解析 `files[]` 增量字段 |
-| 参数透传 | `EngineRunner.BuildArguments` | `-Encoder`、`-AmfQpI`、`-AmfQpP`、`-Overwrite` |
-| 输出记忆 | `Models.cs` `QueueSnapshot.Defaults` | 按类型的输出根 |
-| 顺序策略 | `QueueService.cs` | `OrderPolicy`，在 `PickGroup` 之前选队首 |
+| 风格预设与 `modes.json` | `Fbe.Queue.Core/Modes.cs` | `ModePreset`、`Modes`、`Modes.Load`（加载失败的原因记在 `LoadError` 里） |
+| 预检 | `Fbe.Queue.Core/PreflightService.cs` | `PreflightService.Run`、`PreflightReport`、`PreflightOptions`、`PreflightFile` |
+| 预检引擎调用 | `EngineRunner.cs` | 以 plan 模式调引擎，解析 `files[]` 增量字段 |
+| 参数透传 | `EngineRunner.cs` | `-Encoder`、`-AmfQpI`、`-AmfQpP`、`-Overwrite`、`-MaxWorkers 1`（图片强制单 Worker） |
+| 输出记忆与落点 | `Models.cs`、`QueueService.Settings.cs` | 按类型的输出根、`OutputMode`（`source` / `external`）、`MirrorRoot` |
+| 顺序策略 | `QueueService.cs` | `OrderPolicy`、`OrderPending`、`PickGroup` |
+| 入队 | `QueueService.Intake.cs` | `AddSegmentsLocked`（每段写 `Kind` 与 `PlannedEncoder`） |
 | 界面 | `Fbe.Tui/QueueTui.cs` | 待命页、预检卡、运行页、汇总页、设置页、宽度降级 |
-| CLI | `Fbe.Tui/Program.cs` | `preflight`、`-y`、退出码 |
-| 引擎增量 | `Compress-Video.ps1` / `Compress-Image.ps1` / `Compress-Audio.ps1` | plan 的 `files[]` 增量字段；`thermal-wait` 进度；`-Profile anime` |
-| 自检 | `Fbe.Tui/SelfTest.cs` | PRD §10 的各组用例 |
+| CLI | `Fbe.Tui/Program.cs` | `add` / `status` / `history` / `probe` / `preflight` / `selftest` / `tui`、`-y`、`--list`、`--stdin`、退出码 |
+| IPC | `Fbe.Tui/PipeProtocol.cs` | IPC v1 信封（V3.29.56） |
+| 引擎增量 | `Compress-Video.ps1` / `Compress-Image.ps1` / `Compress-Audio.ps1` | plan 的 `files[]` 增量字段；`thermal-wait` / `thermal-resume` 进度；`-Profile anime` |
+| 自检 | `Fbe.Tui/SelfTest.cs` | PRD §10 的各组用例（分核心与引擎两组，项数见 `queue/README.md`） |

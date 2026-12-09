@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.69
+Package version: 3.29.70
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.69): 队列进度 stage 两头对账。队列界面判断"这个文件开始了/结束了/在等散热"全靠 progress JSONL 里的 stage 字符串匹配——引擎那边改个名，C# 不编译报错、没有测试会红，界面只会永远停在"编码中"或永远显示"等待散热"。新增 9.14 五项：队列认领的 stage（EngineRunner 里对 stage 变量的等值比较）必须都是引擎真会写的；引擎写的每个 stage 必须被认领或显式归进"通用进度阶段"白名单（probe/encode/verify/publish/completed/cancelled 只按 percent / source 消费，不按名分支）；写 thermal-wait 的引擎必须也写 thermal-resume（否则 WaitingFor 永久挂着）；stage 命名小写连字符。反向验证过三次：把队列的 thermal-resume 改成 thermal-resumed、往音频引擎塞一个 warming、把视频引擎的 thermal-resume 改成 thermal-wake，各自当场报红。文档一致性 66 → 71 项。
+Consistency (V3.29.70): 总 PRD 与两张流程图校准。这三份文档一直停在"设计稿"口径：总 PRD（`PRD-V3.23.0-MEDIA-QUEUE.md`）的状态还写着"待评审 / 未实现"，把单类型锁、WPF 七块界面、`Reports/<RunId>/` 报告包当成现状；`GUIDED-FLOW.md` 基线停在 V3.29.13，§9 的表还标着"计划"（里面 `StyleCatalog.cs` 从未新建、`PreflightService.RunAsync` 实际叫 `Run`）；`MIXED-BATCH-FLOW.md` 说 §1 在 V3.29.0 之前仍有效。这轮把三份都按 V3.29.69 的代码重写口径：总 PRD 加 §0「现状对照」逐条标明已实现/部分实现/未实现/已作废（重排、`CustomPerJob`、`ReportLocation`、`jobs.csv`、Review Bundle 都在"没做"那一栏），正文各节保留原需求原文并加现状注；流程图补上 `--list` / `--stdin` 入口并把代码位置表改成实际成员。文档一致性 71 项不变（本轮没有新断言，三份文档不进现行文档白名单）。
