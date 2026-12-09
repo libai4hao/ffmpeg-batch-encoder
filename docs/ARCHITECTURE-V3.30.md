@@ -231,7 +231,7 @@
 6. 迁移不删除：旧清单文件的存在性与哈希不变（引擎只清"该产物旁"那一份）。
 7. `SchemaVersion` 高于当前：拒绝加载，快照未被改动。
 
-> 3.29.22 已覆盖：1（音频 Run M/N 的等价形态）、2（自检断言改日志目录后 `-ManifestDirectory` 不变）、5 的守卫代码（失败分支需实机验证）。3.29.23 已覆盖 7（`CoreSchemaChecks`：过高拒绝且原文件不动、过低迁移且留 `.bak`）。3.29.53 追加覆盖 6（迁移不删除：历史链只读、清单文件不搬不删；`Test-Manifest-Chain.ps1` 24 项三引擎）。3.29.59 覆盖 3（主目录没有清单、历史链里两份副本矛盾 → `SKIPPED_UNTRACKED_EXISTING` 且记 `file-skip-manifest-conflict`；同一文件的 60 项用例里另含"两份副本一致照旧复用"与"主目录优先，历史副本矛盾不影响"的反向面）。4 仍待 R1 余下项。
+> 3.29.22 已覆盖：1（音频 Run M/N 的等价形态）、2（自检断言改日志目录后 `-ManifestDirectory` 不变）、5 的守卫代码（失败分支需实机验证）。3.29.23 已覆盖 7（`CoreSchemaChecks`：过高拒绝且原文件不动、过低迁移且留 `.bak`）。3.29.53 追加覆盖 6（迁移不删除：历史链只读、清单文件不搬不删；`Test-Manifest-Chain.ps1` 24 项三引擎）。3.29.59 覆盖 3（主目录没有清单、历史链里两份副本矛盾 → `SKIPPED_UNTRACKED_EXISTING` 且记 `file-skip-manifest-conflict`；同一文件的 60 项用例里另含"两份副本一致照旧复用"与"主目录优先，历史副本矛盾不影响"的反向面）。3.29.60 覆盖 4（`Test-Log-Directory.ps1` 47 项：`-LogDirectory` 指向"父级是文件"的路径 + 显式 `-ManifestDirectory`，三个引擎都断言日志确实降级到 `%TEMP%` 且留 `log-dir-fallback` 事件、降级目录里没有任何清单、清单在主目录里 1 份、二次运行仍 `SKIPPED_EXISTS` 且产物字节不变）。补这条用例时抓到两个真缺陷：视频的降级分支在 `Write-Log` 定义之前调用它（搞到整批 exit 1），音频用 `New-Item -Force` 判定降级（建不出来也不报错，永不降级）。
 
 **B. IPC（R2）**
 1. `add --overwrite --replace-untracked --order as-added --chunk-size 4 --audio-fallback reencode` 每项都生效（与直接路径逐项对齐）。

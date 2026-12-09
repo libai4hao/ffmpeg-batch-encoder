@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.59
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.60
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -773,7 +773,9 @@ D:\Encoded\Movies\
 镜像、备份、同步工具不会再把日志当数据搬走。显式 `-LogDirectory <路径>`（音频侧同义参数 `-LogDir`）
 原样使用；队列会为每个 job 传 `<队列日志根>\jobs\<jobId>`，`queue-<jobId>.log` 与引擎日志放在相邻位置。
 日志目录建不出来（权限、漫游配置、盘掉线）时降级到 `%TEMP%\ffmpeg-batch-encoder-<engine>-logs-<runId>`，
-并在控制台与事件里留一条 `log-dir-fallback`，批次照常跑完。`-Plan` / `-WhatIf` 仍走临时目录，不留默认目录。
+并在控制台与事件里留一条 `log-dir-fallback`，批次照常跑完；**降级只影响日志，清单仍读写 `-ManifestDirectory`**
+（V3.29.60 起三引擎都这样，`Test-Log-Directory.ps1` 里有"日志降级 + 二次续跑仍 `SKIPPED_EXISTS`"的用例）。
+`-Plan` / `-WhatIf` 仍走临时目录，不留默认目录。
 `Search-Logs.ps1` 的默认检索根随之改成这个用户级日志根（旧的 `D:\Encoded\_logs` 仍可用 `-Root` 指过去）。
 
 ### 日志内容

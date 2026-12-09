@@ -1,6 +1,6 @@
 ﻿# 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.29.59（2026-12-09）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
+行号基准：**V3.29.60（2026-12-09）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
@@ -209,7 +209,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `-HardwareScale` | switch；必须同时 `-HardwareDecode d3d11va`，且不能配 `-Encoder x265`（启动即抛错） | AMF 路径把缩放滤镜换成 `vpp_amf=w=..:h=..`（全 GPU，且不再写 `-pix_fmt`）；x265 路径忽略此开关、仍用 CPU Lanczos | 否 | 关键行 `hardware-decode-enabled` 的 `hardwareScale` |
 | `-AudioFallback`（V3.29.2，P-001） | `off`（默认）/`reencode`；只影响"全解码失败且判定为复制音频流不可解"这一种情况；off 时产物、事件与命令行都与之前一致 | `Test-OutputMatchesPlan` 解码校验段：先单独严格解码产物视频流、再解音频流，音频失败再解源音频，判 `source`/`output`；reencode 时视频复制、音频重编码 AAC 128k 后重解两条流并重 probe | 否 | CSV 末尾追加 `DecodeDefect`/`AudioFallbackUsed`；事件 `decode-verify-failed`、`decode-audio-fallback-ok` |
 | `-NoColor` | switch，默认关；另外输出被重定向（`[Console]::IsOutputRedirected`）时也自动关闭 | `Write-Log` 控制台着色（`$script:UseAnsi`/`$script:ToneColor`），关键行加 `◆` 与 `key=$true` | 否 | 日志、JSONL |
-| `-LogDirectory`（V3.25.15；音频侧叫 `LogDir`，两个名字互为别名） | 留空 = `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\<video|image|audio>\<runId>`；显式值原样使用（队列传 `<队列日志根>\jobs\<jobId>`）；`-Plan` / `-WhatIf` 走 `%TEMP%`；目录建不出来降级 `%TEMP%\ffmpeg-batch-encoder-<engine>-logs-<runId>` | 参数解析之后、`$script:RunId` 确定之后解析日志目录；`batch-*.log`、`events-*.jsonl`、`report-*.csv`、`summary-*.json`、ffmpeg/vips 诊断日志全部落在该目录，输出目录不再生成 `_logs` | 否 | 视频 summary 与关键行带 `logDir`；降级时写 `log-dir-fallback` 事件 |
+| `-LogDirectory`（V3.25.15；音频侧叫 `LogDir`，两个名字互为别名） | 留空 = `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\<video|image|audio>\<runId>`；显式值原样使用（队列传 `<队列日志根>\jobs\<jobId>`）；`-Plan` / `-WhatIf` 走 `%TEMP%`；目录建不出来降级 `%TEMP%\ffmpeg-batch-encoder-<engine>-logs-<runId>`（**降级不影响清单落点**，清单仍走 `-ManifestDirectory` / 产物旁 sidecar） | 参数解析之后、`$script:RunId` 确定之后解析日志目录；`batch-*.log`、`events-*.jsonl`、`report-*.csv`、`summary-*.json`、ffmpeg/vips 诊断日志全部落在该目录，输出目录不再生成 `_logs`；降级判定必须核验目录真的建出来了（V3.29.60：`New-Item -Force` 在建不出来时不报错，音频曾因此不降级） | 否 | 视频 summary 与关键行带 `logDir`；降级时三引擎都写 `log-dir-fallback` 事件 |
 | `-Profile` / `-Encoder` / `-CRF` / `-Preset` | 内置表 / ValidateSet / `ValidateRange(0,51)`（0=用 profile 值） | 参数装配段 | 是 | 是 |
 | `-MaxHeight` | `[ValidateSet(0,720,1080,1440,2160)]`（绑定期即拒绝其他值） | 分辨率决策 | 是（`maxHeight`） | 是 |
 | `-MaxShortEdge` | 同上；与 `-MaxHeight` 互斥（互相冲突时抛错） | 分辨率决策 | 是（`maxShortEdge`） | 是 |
@@ -277,7 +277,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `Test-Search-Logs.ps1`（V3.29.35） | 检索截断与计数：500 条合成事件下 `-Last 5` 取最新 5 条且降序、计数仍为 500/500、缺省 100 条、`-Last 0` 全量、`-Keyword` 后截断只出 3 条、`-ExportCsv` 跟随 `-Last`；V3.29.37 追加导出中和范围：`message` 以 `=` 开头、`resolutionClass` 以 `+` 开头都加前导单引号（遍历整行字符串属性，不再点名 8 列）；V3.29.39 追加旧版文本日志用例：`[IO.File]::ReadLines` 流式读取后关键字仍命中、中文不乱码，10 项断言、不依赖引擎 | 改 `Add-Record` 的有界缓冲、收尾排序或 `-ExportCsv` 的中和口径 |
 | `Test-Gpu-Counters.ps1`（V3.22.1） | `Measure-Gpu-Counters.ps1` 的纯函数（AST 抽取）：实例名解析（`engtype_3d`/`video_decode`/`video_encode`/`copy`/下划线写法/非引擎行）、跨实例求和、未知引擎保留原名、AMD 通用 `video` 引擎不被折叠成 Other、`-ProcessIds` 过滤与"PID 不存在即不可用"、均值/P95/最近秩/峰值、温度字段回退、HWiNFO 共享内存解析（头部给出的元素长度 392/460 与旧版 316/320、值区偏移自洽推导、℃ 单位、签名与截断校验、GPU Fan 不得冒充 GPU 温度）与一条自建 `Local\` 映射的端到端用例；再跑一次 6 秒真实采样验证 CSV 表头、`ProcessMatched`、summary 计数与显存段，111 项断言（其中 8 项跑真实采样，无 GPU Engine 计数器或 `-SkipLive` 时跳过） | 改 `Measure-Gpu-Counters.ps1` 的解析/聚合/统计/温探 |
 
-| `Test-Log-Directory.ps1`（V3.25.15） | 日志落点：三个引擎不传参数时落 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\<video|image|audio>\<runId>`、输出目录不再有 `_logs`、显式 `-LogDirectory` 原样生效、日志目录建不出来时降级 `%TEMP%` 并给出提示，20 项断言 | 改日志落点、`-LogDirectory` 或降级分支 |
+| `Test-Log-Directory.ps1`（V3.25.15，V3.29.60 起 47 项） | 日志落点：三个引擎不传参数时落 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\<video|image|audio>\<runId>`、输出目录不再有 `_logs`、显式 `-LogDirectory` 原样生效、日志目录建不出来时降级 `%TEMP%` 并给出提示；V3.29.60 加"降级时清单仍落在 `-ManifestDirectory`、降级目录里没有清单、二次运行仍 `SKIPPED_EXISTS` 且产物字节不变"（三引擎各一遍），47 项断言 | 改日志落点、`-LogDirectory`、降级分支或清单目录解析 |
 | `Test-Fault-Injection.ps1`（V3.25.15） | 故障注入：输出目录 ACL 拒写（逐文件 FAILED、退出码 1、无产物无 partial、秒级返回）、UNC 断链（快速失败、报错带路径）、目标文件被独占锁定（旧文件 SHA-256 不变、无 `.fbe-bak-*`、无 `.partial`）；ENOSPC 与跨卷回滚全链路显式标注未覆盖，15 项判定 + 2 项 SKIP | 改发布事务、错误路径或日志降级 |
 六条测试自己会造 FFmpeg 桩（`Test-Stall-Watchdog`、`Test-Stderr-Streaming`、`Test-Source-Hash-Background`、`Test-Verify-Timeout`、`Test-Probe-Timeout`、`Test-Benchmark-Stall`），需要 dotnet SDK；缺 SDK 时自动跳过并告警。
 

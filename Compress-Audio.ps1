@@ -711,11 +711,15 @@ if (-not $LogDir) {
 }
 $script:LogDirFallback = $null
 try {
-    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    # V3.29.60：必须用 [IO.Directory]::CreateDirectory 并且核验真的建出来了。
+    # 以前用 New-Item -ItemType Directory -Force：父级是个文件时它既不报错也不建目录，
+    # 降级分支永远不触发，接着写 events-*.jsonl 才炸在 Add-Content 上（整批 exit 1）。
+    [void][IO.Directory]::CreateDirectory($LogDir)
+    if (-not (Test-Path -LiteralPath $LogDir -PathType Container)) { throw "目录没能建出来：$LogDir" }
 } catch {
     $failedLogDir = $LogDir
     $LogDir = Join-Path ([IO.Path]::GetTempPath()) ("ffmpeg-batch-encoder-audio-logs-{0}" -f $script:RunId)
-    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    [void][IO.Directory]::CreateDirectory($LogDir)
     $script:LogDirFallback = @{ requested = $failedLogDir; fallback = $LogDir; error = $_.Exception.Message }
 }
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## V3.29.60 — R3 验收第 2 项：日志目录降级时清单仍走主目录（2026-12-09）
+
+§6-A 第 4 条"默认日志目录不可写导致回落：清单仍读写主目录"一直只有"降级能跑完"的用例，没有"清单没跟着搬走"的用例。补这条用例时先撞出两个真缺陷——也就是说，**在这之前视频和音频的降级分支根本救不了场**。
+
+**视频**：降级发生在脚本第 490 行附近，而 `Write-Log` 定义在第 543 行。降级分支里直接调 `Write-Log` 写那条"已退到临时目录"，PowerShell 报 `Write-Log 不是 cmdlet`，整批以 exit 1 结束——日志目录一不可写，这批文件就一个都压不出来。改成先记 `$script:LogDirFallbackPending`，等 `Write-Log` 定义之后再补一条 WARN + `log-dir-fallback` 事件（与图片引擎的 `mutex-abandoned-adopted` 同一个套路）。顺带补 `$script:LogDirFallbackPending = $false` 的初始化：StrictMode 下读未定义变量会直接抛。
+
+**音频**：降级分支用 `New-Item -ItemType Directory -Force`。父级是个文件时它**既不抛错也不建目录**（实测：无异常、无返回、`Test-Path` 为假），于是降级永远不触发，`$LogDir` 还是那个坏路径，直到写 `events-*.jsonl` 才炸在 `Add-Content` 上。改成 `[IO.Directory]::CreateDirectory` + `Test-Path` 核验，建不出来才走降级。
+
+**图片**：之前降级只打一行 `Write-Host`，事件流里没有落点，`docs/TROUBLESHOOTING.md` 却写着"三引擎都写 `log-dir-fallback`"。改成同样延后到 `Write-Log` 定义之后补记，控制台/日志/事件三处一致。
+
+**新用例**（`Test-Log-Directory.ps1` 20 → 47 项，三引擎各 9 项）：把 `-LogDirectory` 指到"父级是文件"的路径（`CreateDirectory` 必失败，且不需要 ACL/管理员权限）+ 显式 `-ManifestDirectory`，断言：批次 `exit=0`、产物照常产出、日志确实进了 `%TEMP%` 的降级目录、降级目录里有 `log-dir-fallback` 事件、**降级目录里没有任何清单**、清单在主目录里有且只有 1 份；再跑第二遍（日志仍不可写）必须 `SKIPPED_EXISTS`、产物字节不变、主目录不补写第二份清单——这条正是"清单跟着日志搬走"会挂掉的地方。
+
+**回归**：`Test-Log-Directory` 47/47（修之前 15 项红）、`Test-Media-Contract`、`Test-Manifest-Chain` 60、`Test-Audio-Encode` 25、`Test-Image-Source-Output` 27、`Test-Video-Source-Output`、`Test-Engine-Contract` 42、`Test-Queue-Machine-Interface` 38、`selftest` 231 / `--engines` 254、`Test-Docs-Consistency` 45/45。
+
 ## V3.29.59 — R3 验收第 1 项：清单冲突按未托管（2026-12-09）
 
 §4.5 最后一句"两份旧清单互相矛盾 → 按未托管处理"之前只有文档，没有代码。读取链有主目录、历史主目录、产物旁三层，用户的清单目录换过几次、机器搬过之后，同一个产物可能在三层里各留一份副本；这几份副本如果指向不同的压制（上次压坏的一半、另一份源的记录、手改过的清单），拿其中任意一份去判"可以复用"就是拿错依据。

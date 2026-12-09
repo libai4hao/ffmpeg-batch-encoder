@@ -471,6 +471,7 @@ if (-not [string]::IsNullOrWhiteSpace($LogDirectory)) {
     $logDir = Join-Path $logRoot $runId
 }
 $script:LogDirFallback = $null
+$script:LogDirFallbackPending = $false
 try {
     [void][IO.Directory]::CreateDirectory($logDir)
 } catch {
@@ -489,7 +490,10 @@ $script:SummaryFile = Join-Path $logDir "summary-$runId.json"
 $script:FfmpegLogDir = Join-Path $logDir "ffmpeg-$runId"
 [void][IO.Directory]::CreateDirectory($script:FfmpegLogDir)
 if ($script:LogDirFallback) {
-    Write-Log "日志目录不可写，已退到临时目录：$($script:LogDirFallback.requested) → $($script:LogDirFallback.fallback)" "WARN" "log-dir-fallback" $script:LogDirFallback
+    # V3.29.60：这条提示不能在降级分支里就地写——Write-Log 定义在下面，那时候还没有它，
+    # 一调用就是 "Write-Log 不是 cmdlet" 并让整批直接结束（本版回归抓到的真问题）。
+    # 记在 $script:LogDirFallback 里，等 Write-Log 定义完再补一条 WARN + log-dir-fallback 事件。
+    $script:LogDirFallbackPending = $true
 }
 if ($script:ListMode -and $script:ListSkipped -and $script:ListSkipped.Count -gt 0) {
     Write-Log "输入列表中有 $($script:ListSkipped.Count) 条被跳过（不存在或不是视频扩展名）：$((@($script:ListSkipped | Select-Object -First 5)) -join '；')$(if ($script:ListSkipped.Count -gt 5) { ' …' } else { '' })" "WARN" "input-list-entries-skipped" @{ count=$script:ListSkipped.Count; sample=(@($script:ListSkipped | Select-Object -First 5)) -join '；' }
@@ -577,6 +581,11 @@ function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "
     if ($Key) { $record["key"] = $true }
     if ($Data) { foreach ($dataKey in $Data.Keys) { $record[$dataKey] = $Data[$dataKey] } }
     Add-Content -LiteralPath $script:EventsFile -Value ($record | ConvertTo-Json -Compress -Depth 8) -Encoding UTF8
+}
+
+# 日志目录降级的补记（V3.29.60）：分支发生在 Write-Log 定义之前，只能等这里再写。
+if ($script:LogDirFallbackPending) {
+    Write-Log "日志目录不可写，已退到临时目录：$($script:LogDirFallback.requested) → $($script:LogDirFallback.fallback)" "WARN" "log-dir-fallback" $script:LogDirFallback
 }
 
 

@@ -534,9 +534,8 @@ $script:CsvFile = if ($script:WorkerMode) { "" } else { Join-Path $logDir ("repo
 $script:SummaryFile = Join-Path $logDir ("summary-image-" + $script:RunId + ".json")
 $script:VipsLogDir = Join-Path $logDir ("vips-" + $script:RunId)
 [void][IO.Directory]::CreateDirectory($script:VipsLogDir)
-if ($script:LogDirFallback) {
-    Write-Host "⚠ 日志目录不可写，已退到临时目录：$($script:LogDirFallback.requested) → $($script:LogDirFallback.fallback)" -ForegroundColor Yellow
-}
+# 降级提示不在这里打：Write-Log 还在下面才定义（同 mutex-abandoned 的处理），到定义之后统一补记，
+# 这样控制台、batch-image 日志与 events JSONL 里都有同一句话。
 $script:Rows = New-Object System.Collections.Generic.List[object]
 $script:CsvEncoding = New-Object Text.UTF8Encoding($true)
 $csvHeader = "File,Status,Reason,Profile,TargetFormat,SourceBytes,OutputBytes,ReductionPercent,SourceWidth,SourceHeight,OutputWidth,OutputHeight,HasAlpha,Orientation,ValidationLevel,LargerThanSource,ElapsedSeconds,SourceSha256,FingerprintMode,Source,Dest,Manifest,VipsLog,CompletedAt"
@@ -605,6 +604,12 @@ function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "
 # abandoned 只可能在 Write-Log 定义之前被检测到（互斥量在启动期就获取），所以在这里补记一次。
 if ($script:MutexAbandoned) {
     Write-Log "输出根互斥量处于 abandoned 状态（上一个实例被强制终止），已接管并继续本批" "WARN" "mutex-abandoned-adopted" @{ mutex = $script:MutexName }
+}
+
+# 日志目录降级同理（V3.29.60）：三个引擎都要在事件流里留 log-dir-fallback，
+# 只给一行控制台提示的话，事后按事件排查就找不到"这次的日志为什么不在我给的目录里"。
+if ($script:LogDirFallback) {
+    Write-Log ("日志目录不可写，已退到临时目录：{0} → {1}" -f $script:LogDirFallback.requested, $script:LogDirFallback.fallback) "WARN" "log-dir-fallback" $script:LogDirFallback
 }
 
 # ---------------------------------------------------------------------------

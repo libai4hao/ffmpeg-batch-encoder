@@ -94,6 +94,64 @@ function Find-NewRunDir([string]$Engine, [string[]]$Before) {
     return @($after | Where-Object { $Before -notcontains $_.Name })
 }
 
+function Get-TempLogDirs {
+    @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter 'ffmpeg-batch-encoder*-logs-*' -ErrorAction SilentlyContinue)
+}
+
+function Test-ManifestStaysInMainDir {
+    # V3.29.60（R3 验收 §6-A 4）：日志目录不可写、引擎退到临时目录时，清单必须仍读写 -ManifestDirectory。
+    # 这一条不成立会怎样：日志一降级，清单跟着落到 %TEMP%，下一次续跑主目录里没有清单，
+    # 整批产物被判成"无主"或被当成"没有清单的同名文件"而不覆盖——降级一次就毁一批续跑。
+    param(
+        [string]$Name,
+        [string]$Script,
+        [string]$Product,
+        [string]$Suffix,
+        [scriptblock]$ArgumentBuilder
+    )
+
+    Write-Host "`n--- 6. 日志降级下的清单落点（$Name） ---" -ForegroundColor Cyan
+    $dir = Join-Path $WorkRoot ("manifest-$Name")
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    # 用一个"文件"当父目录：CreateDirectory 必定失败，且不需要 ACL/管理员权限。
+    $blocker = Join-Path $dir 'blocker.txt'
+    Set-Content -LiteralPath $blocker -Value 'not a directory' -Encoding utf8
+    $badLogDir = Join-Path $blocker 'logs'
+    $manifestDir = Join-Path $dir 'manifests'
+    New-Item -ItemType Directory -Path $manifestDir -Force | Out-Null
+
+    $tempBefore = @(Get-TempLogDirs | ForEach-Object Name)
+    $first = Invoke-Engine $Script (& $ArgumentBuilder $dir $manifestDir $badLogDir)
+    $newTemp = @(Get-TempLogDirs | Where-Object { $tempBefore -notcontains $_.Name })
+
+    Add-Result "降级清单/$Name" '批次仍完成' 'exit=0' "exit=$($first.ExitCode)" $(if ($first.ExitCode -eq 0) { 'PASS' } else { 'FAIL' })
+    $productOk = Test-Path -LiteralPath $Product -PathType Leaf
+    Add-Result "降级清单/$Name" '产物照常产出' '存在' $(if ($productOk) { '存在' } else { '不存在' }) $(if ($productOk) { 'PASS' } else { 'FAIL' })
+    Add-Result "降级清单/$Name" '日志确实降级到临时目录' '1 个新目录' "$($newTemp.Count) 个" $(if ($newTemp.Count -eq 1) { 'PASS' } else { 'FAIL' })
+
+    $fallbackEvents = 0
+    $finalizedInTempDir = 0
+    if ($newTemp.Count -eq 1) {
+        $fallbackEvents = @(Get-ChildItem -LiteralPath $newTemp[0].FullName -File -Filter 'events-*-*.jsonl' -ErrorAction SilentlyContinue |
+            Select-String -Pattern 'log-dir-fallback' -List -ErrorAction SilentlyContinue).Count
+        $finalizedInTempDir = @(Get-ChildItem -LiteralPath $newTemp[0].FullName -File -Filter "*$Suffix" -ErrorAction SilentlyContinue).Count
+    }
+    Add-Result "降级清单/$Name" '降级事件有落点（log-dir-fallback）' '1' "$fallbackEvents" $(if ($fallbackEvents -eq 1) { 'PASS' } else { 'FAIL' })
+    Add-Result "降级清单/$Name" '降级日志目录里没有清单' '0' "$finalizedInTempDir" $(if ($finalizedInTempDir -eq 0) { 'PASS' } else { 'FAIL' })
+
+    $manifests = @(Get-ChildItem -LiteralPath $manifestDir -File -Filter "*$Suffix" -ErrorAction SilentlyContinue)
+    Add-Result "降级清单/$Name" '清单落在主目录' '1 份' "$($manifests.Count) 份" $(if ($manifests.Count -eq 1) { 'PASS' } else { 'FAIL' })
+    $hash = if ($productOk) { (Get-FileHash -LiteralPath $Product -Algorithm SHA256).Hash } else { '' }
+
+    # 再跑一遍：日志仍然降级，但清单在主目录里 → 必须续跑复用，产物字节不变。
+    $second = Invoke-Engine $Script (& $ArgumentBuilder $dir $manifestDir $badLogDir)
+    Add-Result "降级清单/$Name" '二次运行仍能续跑复用' 'SKIPPED_EXISTS' $(if ($second.Output -match 'SKIPPED_EXISTS') { 'SKIPPED_EXISTS' } else { '不是' }) $(if ($second.Output -match 'SKIPPED_EXISTS') { 'PASS' } else { 'FAIL' })
+    $hashAfter = if (Test-Path -LiteralPath $Product -PathType Leaf) { (Get-FileHash -LiteralPath $Product -Algorithm SHA256).Hash } else { '' }
+    Add-Result "降级清单/$Name" '复用时不重写产物' '哈希不变' $(if ($hash -and $hash -eq $hashAfter) { '一致' } else { '变了' }) $(if ($hash -and $hash -eq $hashAfter) { 'PASS' } else { 'FAIL' })
+    $manifestsAfter = @(Get-ChildItem -LiteralPath $manifestDir -File -Filter "*$Suffix" -ErrorAction SilentlyContinue)
+    Add-Result "降级清单/$Name" '续跑不补写第二份清单' '1 份' "$($manifestsAfter.Count) 份" $(if ($manifestsAfter.Count -eq 1) { 'PASS' } else { 'FAIL' })
+}
+
 try {
     # ---------------------------------------------------------------- 1. 图片默认目录
     Write-Host "`n--- 1. 图片引擎默认日志目录 ---" -ForegroundColor Cyan
@@ -204,6 +262,44 @@ try {
         $fallbackLog = @()
         if ($tempAfter.Count -eq 1) { $fallbackLog = @(Get-ChildItem -LiteralPath $tempAfter[0].FullName -Filter 'batch-image-*.log' -File -ErrorAction SilentlyContinue) }
         Add-Result '降级' '降级目录里有 batch-image 日志' '1 个' "$($fallbackLog.Count) 个" $(if ($fallbackLog.Count -eq 1) { 'PASS' } else { 'FAIL' })
+    } while ($false)
+
+    # ---------------------------------------------------------------- 6. 降级时清单仍在主目录
+    do {
+        $vdir = Join-Path $WorkRoot 'manifest-video'
+        $vsrc = Join-Path $vdir 'src'; $vout = Join-Path $vdir 'out'
+        New-Item -ItemType Directory -Path $vsrc, $vout -Force | Out-Null
+        & $Ffmpeg -v error -nostdin -y -f lavfi -i 'testsrc2=size=320x240:rate=15:duration=2' -c:v libx264 -preset ultrafast -crf 20 -pix_fmt yuv420p (Join-Path $vsrc 'clip.mp4') 2>&1 | Out-Null
+        Test-ManifestStaysInMainDir -Name 'video' -Script $VideoScript -Product (Join-Path $vout 'clip.hevc.mp4') -Suffix '.ffmpeg-batch.json' -ArgumentBuilder {
+            param($dir, $manifest, $log)
+            @('-InputPath', (Join-Path $dir 'src'), '-OutputPath', (Join-Path $dir 'out'), '-OutputMode', 'external',
+              '-Encoder', 'x265', '-Preset', 'ultrafast', '-CRF', '34', '-MinGainPercent', '0', '-EstimateSampleSeconds', '0',
+              '-NoProgress', '-LogDirectory', $log, '-ManifestDirectory', $manifest)
+        }
+    } while ($false)
+
+    do {
+        $idir = Join-Path $WorkRoot 'manifest-image'
+        $isrc = Join-Path $idir 'src'; $iout = Join-Path $idir 'out'
+        New-Item -ItemType Directory -Path $isrc, $iout -Force | Out-Null
+        New-RgbJpeg (Join-Path $isrc 'a.jpg')
+        Test-ManifestStaysInMainDir -Name 'image' -Script $ImageScript -Product (Join-Path $iout 'a.webp') -Suffix '.image-batch.json' -ArgumentBuilder {
+            param($dir, $manifest, $log)
+            @('-InputPath', (Join-Path $dir 'src'), '-OutputPath', (Join-Path $dir 'out'), '-TargetFormat', 'WebP',
+              '-Profile', 'photo', '-MinGainPercent', '0', '-LogDirectory', $log, '-ManifestDirectory', $manifest, '-VipsPath', $Vips)
+        }
+    } while ($false)
+
+    do {
+        $adir = Join-Path $WorkRoot 'manifest-audio'
+        $asrc = Join-Path $adir 'src'; $aout = Join-Path $adir 'out'
+        New-Item -ItemType Directory -Path $asrc, $aout -Force | Out-Null
+        & $Ffmpeg -v error -nostdin -y -f lavfi -i 'sine=frequency=440:duration=2:sample_rate=48000' -ac 2 (Join-Path $asrc 'tone.wav') 2>&1 | Out-Null
+        Test-ManifestStaysInMainDir -Name 'audio' -Script $AudioScript -Product (Join-Path $aout 'tone.archive.flac') -Suffix '.audio-batch.json' -ArgumentBuilder {
+            param($dir, $manifest, $log)
+            @('-InputPath', (Join-Path $dir 'src'), '-OutputPath', (Join-Path $dir 'out'), '-OutputMode', 'external',
+              '-Preset', 'archive', '-LogDir', $log, '-ManifestDirectory', $manifest)
+        }
     } while ($false)
 }
 finally {
