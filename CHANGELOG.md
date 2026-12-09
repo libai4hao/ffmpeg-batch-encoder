@@ -1,5 +1,24 @@
 # Changelog
 
+## V3.29.61 — R4 发布项：`Publish-Queue.ps1 -Bundle`，解压即用（2026-12-09）
+
+§4.8 的发布设计一直停在纸面：队列发布出来只是"一个目录 + 一个指回仓库的 `fbe-repo.txt`"，拿到别的机器上必须再拷一份引擎仓库，或者设 `FBE_REPO`、敲 `--repo`。R4 的出口条件（§6-D）写的是"干净机器解压后 `selftest --engines` 通过"，这一版把这条打通。
+
+**`-Bundle`：引擎随包。** `Publish-Queue.ps1` 在组装阶段多建 `<staging>\engine\`，拷入三引擎、`lib\Fbe.Common.ps1`、`profiles.json`、`image-profiles.json`、`VERSION.txt`（路径形状与仓库一致，引擎靠相对位置点源公共库；`Program.IsRepoRoot` 只认"有 `Compress-Video.ps1` 且有 `lib\Fbe.Common.ps1`"，少一份都不算合法仓库）。`publish-info.txt` 记 `bundle: true`，并给每个随包文件写一行 `sha256 <相对路径> = <哈希>`——包被谁改过一眼可见。
+
+**解析顺序补一格。** `Program.ResolveRepoRoot` 增加 `<exe>\engine` 探测，顺序为 `--repo` / `FBE_REPO` > 从 exe 目录逐级上溯 > `fbe-repo.txt` > `<exe>\engine` > 当前目录。放在指针之后是有意的：本机装了指针就听指针的，开发时不会莫名跑起包里那份旧引擎；解压到别的机器上只有 `engine\`，自然落到它。
+
+**两个立刻被自己抓到的问题。**
+
+1. `-Bundle` 安装时目标目录若残留上一版非随包安装的 `fbe-repo.txt`，因为指针优先，随包引擎**永远不生效**——引擎还是开发仓库那一份，"解压到别的机器"的绿灯毫无意义。所以带 `-Bundle` 不写指针，并显式清掉旧的（`publish-info.txt` 里也没有别的本机路径了，只有 `engine-repo:` 这个元数据字段）。
+2. 第一次真打包，安装后自检立刻 1 项红：`SelfTest` 里 `fbe-queue-add.cmd` 那条用例按"仓库根"找脚本，而随包安装的仓库根现在是 `engine\`，里面只放引擎。改成先看 `AppContext.BaseDirectory`（安装目录里这个 `.cmd` 就在 exe 旁边）、再退回仓库根——开发时仍然从仓库根取。
+
+**安装后自检也管引擎。** 装好之后除了 `selftest`，`-Bundle` 且本机有 `ffmpeg` / `vips.exe` 时再跑一次 `selftest --engines`（刻意不传 `--repo`，要验的就是"它自己找得到"），项数从 `SelfTest.cs` 的 `EngineCheckCount` 读；`Assert-SelfTestLog` 因此加了"期望项数"参数（默认仍是 `CoreCheckCount`），SKIP 照旧允许、FAIL 照旧必须为 0。目标机没装 FFmpeg 时打一条 warning 跳过，不把"工具没装"算成"包坏了"。
+
+**新回归**（`Test-Publish-Bundle.ps1`，17 项）：临时目录里真发一遍 `-Bundle -Zip`，验 `engine\` 七个文件齐、`publish-info.txt` 的哈希逐条对得上、指针不写且旧指针被清、`fbe-queue-add.cmd` 只在 exe 旁边；再把 zip 解到临时目录、清空 `FBE_REPO`、cwd 挪到仓库外跑 `selftest --engines`，必须 0 FAIL 且 PASS+SKIP = 254；负例把 `engine` 挪走，必须非 0 退出并说"找不到引擎脚本目录"（否则这个绿灯毫无意义）；最后验不带 `-Bundle` 的老行为不变（写指针、不建 `engine\`、`bundle: false` 且没有哈希行）。发布自身用 `-SkipTests` 跳过内置自检，避免重复跑同一批断言。
+
+**回归**：`Test-Publish-Bundle` 17/17、`selftest` 231 / `--engines` 254（本机 0 SKIP）、`Test-Log-Directory` 47、`Test-Manifest-Chain` 60、`Test-Media-Contract` 67、`Test-Audio-Encode` 25、`Test-Image-Source-Output` 27、`Test-Video-Source-Output`、`Test-Engine-Contract` 42、`Test-Queue-Machine-Interface` 38、`Test-Docs-Consistency` 46/46（新增 `Test-Publish-Bundle.ps1` 的 `# TEST-COUNT: 17` 进计数契约）。
+
 ## V3.29.60 — R3 验收第 2 项：日志目录降级时清单仍走主目录（2026-12-09）
 
 §6-A 第 4 条"默认日志目录不可写导致回落：清单仍读写主目录"一直只有"降级能跑完"的用例，没有"清单没跟着搬走"的用例。补这条用例时先撞出两个真缺陷——也就是说，**在这之前视频和音频的降级分支根本救不了场**。

@@ -1181,6 +1181,13 @@ public static class Program
             if (!string.IsNullOrWhiteSpace(target) && IsRepoRoot(target)) return target;
         }
 
+        // V3.29.61：-Bundle 发布的包里引擎装在 <exe>\engine，它不是 exe 的祖先目录，上面那段上溯找不到。
+        // 顺序按 ARCHITECTURE §4.8：--repo / FBE_REPO > 上一级级上溯 > fbe-repo.txt > <exe>\engine > 当前目录。
+        // 放在 fbe-repo.txt 之后是有意的：本机装了指针就听指针的（开发时用仓库里的引擎），
+        // 指针不在才用随包的这一份（解压即用的机器上就只有这一份）。
+        var bundled = Path.Combine(AppContext.BaseDirectory, "engine");
+        if (IsRepoRoot(bundled)) return bundled;
+
         var cwd = Directory.GetCurrentDirectory();
         if (IsRepoRoot(cwd)) return cwd;
 

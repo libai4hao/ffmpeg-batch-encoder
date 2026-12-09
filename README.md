@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.60
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.61
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -49,7 +49,7 @@
 - `Test-Encoder-Fallback.ps1`：AMF→x265 回退分类单测（磁盘满/写权限/源文件损坏不回退，编码器初始化失败与未知原因回退，IO 与编码器特征同时出现时以 IO 为准），22 项断言，不需要 FFmpeg
 - `Test-Estimate-Sampling.ps1`：多点采样体积预估单测——中位数在单点异常（片头标题卡/动作戏）下不被带偏、1–5 点的取样百分比与偏移、窗口不越界、15% 媒体预算可收紧、按编码耗时占比的成本闸门、退化输入，42 项断言，纯函数、不需要 FFmpeg
 - `Test-Engine-PathLogic.ps1`：公共路径逻辑与装载契约回归——用 AST 取出真实实现（不执行引擎主体；实现只在 `lib\Fbe.Common.ps1`），先验三个引擎都在顶层把公共库赋给变量并点源它、且点源早于任何顶层公共函数调用（只认"文本里出现过文件名"会被引擎自己的注释骗过，所以解析赋值语句与点源语句本身），再验三个引擎解析到的是同一份实现，最后对这份实现跑同目录/兄弟目录/卷根/跨卷/同与不同 UNC 共享/单文件/大小写 8 个用例，共 12 项（3 装载契约 + 1 同一实现 + 8 用例），pwsh 7 与 5.1 均可跑
-- `Test-Docs-Consistency.ps1`：文档与代码的一致性契约——根目录与 `lib\` 下的每个 `.ps1` 是否都带 UTF-8 BOM、`Compress-Video.ps1` 的每个参数是否都进了 `CODE-MAP` §6 参数表（且表里没有幽灵参数）、状态枚举与 §5 状态表双向对齐、每个 `Test-*.ps1` 是否都出现在 README 与 `CODE-MAP`、VERSION/README 标题/CHANGELOG 三处版本号是否一致、`Write-Log` 的事件名是否都是 kebab-case、测试脚本的 `# TEST-COUNT` 与 README/`CODE-MAP` 写的"N 项"是否一致（防止计数漂移），以及 `queue/` 那头：`SelfTest.cs` 的项数声明 ↔ `queue/README.md` 与 `CODE-MAP` §11 的 `queue-selftest` 标记 ↔ 正文数字、`queue/src` 的每个 `.cs` 都在 `CODE-MAP`、根 README 指向 `queue/README.md`、`queue/README` 的适用基线是否等于 VERSION，以及 `docs/QUICKSTART.md` 那头（V3.29.6 起）：三入口文档里的自检项数是否等于 `SelfTest` 声明、`video-anime` 的定性是否与 README 一致、文档一致性自身的项数是否与实际断言数一致、`Publish-Queue.ps1` 是否存在且被 README 收录、发布脚本的自检项数是否来自 `SelfTest`（不许写死）、`CODE-MAP` 的项数是否与 README 一致（V3.29.7 起），以及文档版本声明与结构那头（V3.29.19 起）：任何 `.md` 里以"适用版本 / 适用基线 / 行号基准"开头的版本是否等于 VERSION、关键文档里有没有"选项说明被误粘进正文"的缩进行与未闭合代码围栏、`queue/README` 选项表是否有解析器不认识的幽灵选项、解析器每个长选项是否都出现在 `fbe-queue help`，以及（V3.30 起）`docs/PROJECT-PLAN.md` 的"当前代码版本"是否等于 VERSION、正文里《…》点名的文档是否真的在 `docs/` 下，45 项断言、秒级完成
+- `Test-Docs-Consistency.ps1`：文档与代码的一致性契约——根目录与 `lib\` 下的每个 `.ps1` 是否都带 UTF-8 BOM、`Compress-Video.ps1` 的每个参数是否都进了 `CODE-MAP` §6 参数表（且表里没有幽灵参数）、状态枚举与 §5 状态表双向对齐、每个 `Test-*.ps1` 是否都出现在 README 与 `CODE-MAP`、VERSION/README 标题/CHANGELOG 三处版本号是否一致、`Write-Log` 的事件名是否都是 kebab-case、测试脚本的 `# TEST-COUNT` 与 README/`CODE-MAP` 写的"N 项"是否一致（防止计数漂移），以及 `queue/` 那头：`SelfTest.cs` 的项数声明 ↔ `queue/README.md` 与 `CODE-MAP` §11 的 `queue-selftest` 标记 ↔ 正文数字、`queue/src` 的每个 `.cs` 都在 `CODE-MAP`、根 README 指向 `queue/README.md`、`queue/README` 的适用基线是否等于 VERSION，以及 `docs/QUICKSTART.md` 那头（V3.29.6 起）：三入口文档里的自检项数是否等于 `SelfTest` 声明、`video-anime` 的定性是否与 README 一致、文档一致性自身的项数是否与实际断言数一致、`Publish-Queue.ps1` 是否存在且被 README 收录、发布脚本的自检项数是否来自 `SelfTest`（不许写死）、`CODE-MAP` 的项数是否与 README 一致（V3.29.7 起），以及文档版本声明与结构那头（V3.29.19 起）：任何 `.md` 里以"适用版本 / 适用基线 / 行号基准"开头的版本是否等于 VERSION、关键文档里有没有"选项说明被误粘进正文"的缩进行与未闭合代码围栏、`queue/README` 选项表是否有解析器不认识的幽灵选项、解析器每个长选项是否都出现在 `fbe-queue help`，以及（V3.30 起）`docs/PROJECT-PLAN.md` 的"当前代码版本"是否等于 VERSION、正文里《…》点名的文档是否真的在 `docs/` 下，46 项断言、秒级完成
 - `Test-Gpu-Counters.ps1`：GPU 采样器单测——计数器实例名解析（含下划线写法）、按引擎类型跨实例求和、未知引擎与 AMD 通用 `video` 引擎都保留、`-ProcessIds` 过滤、PID 不存在判为不可用、均值/P95/峰值、温度字段回退、HWiNFO 共享内存解析（头部给出的元素长度 392/460 与旧版 316/320、值区偏移自洽推导、℃ 单位、签名校验）与合成映射端到端，另跑一次 6 秒真实采样（无计数器或 `-SkipLive` 时跳过），111 项断言（其中 8 项来自真实采样）
 - `Test-Resume-Fingerprint.ps1`：续跑源指纹回归——同长度同 mtime 的内容改写被 `hash` 模式识破、`metadata` 模式退回弱指纹、旧清单没有 `sourceSha256` 判 `SKIPPED_STALE_EXISTING`（图片段需 libvips，缺库时退出码 2 而非失败）
 - `Test-Video-MinGain.ps1`：视频侧收益门槛端到端回归（真 FFmpeg、6 秒 720p 双源）——关闭时变大仍发布并告警、门槛 3 时零产物零清单且临时文件已清、事件与 summary 计数一致、真省 82% 仍发布、门槛关闭时预检不越权（只发 preflight-larger-output-estimate，不发 preflight-low-gain-risk、不跳过）、收益不足自动更激进重试（`-LowGainRetries`）链路与临时文件清理、重试救回来的产物同参数续跑必须判 `SKIPPED_EXISTS`（清单 `crf` 记请求值）/ 重试途中取消立即收口（退出码 90、`result.json=cancelled`、零残留），47 项断言
@@ -76,6 +76,7 @@
 - `Test-Engine-Contract.ps1`：引擎契约头回归（V3.29.54，R3/§4.6）——三个引擎各跑三遍：首跑（逐文件 `SUCCESS`/`COMPLETED`）、再跑（`SKIPPED_EXISTS`）、坏输入（不报成功），每次都要 `result.json` 带 `schemaVersion=1` + `engine`，且 `progress.jsonl` **每一行**都带这两项（跳过与失败路径同样要求，否则队列会把它们当旧引擎），42 项断言，需要 FFmpeg + vips
 - `Test-Queue-Machine-Interface.ps1`：三引擎队列机器接口回归——视频/图片/音频各自传 `-QueueJobId` + `-QueueProgressPath` + `-QueueResultPath` + `-CancelFilePath`：progress JSONL 字段齐全且 percent 单调不减、result JSON `completed`/`exitCode=0`/`jobId` 一致；`QueueJobId` 为空时即使传了路径 + 预置取消文件也不写 progress/result、退出码与 CLI 完全一致；音频编码中途落 cancel 文件 → `exit=90` + `status=cancelled` + 0 个 `.partial.` + 源文件 SHA-256 不变；progress 目录不存在 → 退出码不受影响 + 事件流记 `queue-progress-write-failed`；result 目录不存在 → 真实退出码与产物不受影响；V3.25.0 追加 `-InputListPath` 列表模式（注释/空行/重复条目忽略、result `files[]` 给出逐文件结果）与 `-InputPath`/`-InputListPath` 互斥（同时给或都不给都在启动即报错退出）；V3.25.1 追加 `-MirrorRoot` 五项断言（同批含子目录的产物布局、单独跑子目录文件仍落同一相对路径、不给根时退回自动根作对照、根不是祖先时报错、目录模式传根报错），38 项断言。
 - `Test-Queue-History.ps1`：已处理文件列表与检索回归（V3.29.50）——构造一份快照（当前批次 + 2 个历史批次、4 个终态段）后跑 `fbe-queue history`：只收终态段、当前批次与历史按 Id 去重、按完成时间新→旧、`--status skipped` 的前缀语义、路径关键字 / `--batch` / `--kind` / `--mode` / 时间窗、`--limit` 截断、`--json` 的 ratioPercent/seconds/inputs 字段口径、表格列与空结果提示、非法 `--since` 报用法错，14 项断言、秒级完成
+- `Test-Publish-Bundle.ps1`：随包发布回归（V3.29.61，R4/§4.8）——在临时目录里真发一遍 `-Bundle -Zip`：`engine\` 里三引擎 + `lib\Fbe.Common.ps1` + 两份 profile 表 + `VERSION.txt` 齐、`publish-info.txt` 记 `bundle: true` 且每个文件一行 SHA-256 对得上、不写 `fbe-repo.txt`（目标目录里上一版留下的旧指针要清掉）、分发件 `fbe-queue-add.cmd` 只在 exe 旁边不在 `engine\` 里；再把 zip 解到临时目录、清空 `FBE_REPO`、cwd 挪到仓库外跑 `selftest --engines`：必须 0 FAIL 且 PASS+SKIP 等于 `SelfTest.EngineCheckCount`（不传 `--repo`，只能靠 `<exe>\engine`）；负例把 `engine` 挪走，必须非 0 退出并说"找不到引擎脚本目录"；最后验不带 `-Bundle` 的老行为不变（写指针、不建 `engine\`、`bundle: false` 且没有哈希行），17 项断言，需要 dotnet SDK 10
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `docs/QUICKSTART.md`：**快速使用（5 分钟）**——脚本直调 / CLI / TUI 三入口的最小命令、TUI 模式与输出根、按键表、跑完怎么自检
 - `docs/USAGE.md`：**使用文档**——只讲怎么用（场景选型、干跑、按内容选档、结果查看、续跑、排错速查、验收清单），参数全表与设计取舍仍在本 README
@@ -235,6 +236,9 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 # 日志/JSON 落点（V3.25.15：默认目录、显式 -LogDirectory、不可写降级）：
 .\Test-Log-Directory.ps1
 
+# 随包发布（V3.29.61：-Bundle 的形状与哈希、解压到干净目录跑 selftest --engines、缺 engine 不许静默通过）：
+.\Test-Publish-Bundle.ps1
+
 # 故障注入（V3.25.15：输出目录拒写、UNC 断链、目标文件被独占锁定）：
 .\Test-Fault-Injection.ps1
 
@@ -278,6 +282,7 @@ cd ffmpeg-batch-encoder
 .\Publish-Queue.ps1                                   # 默认发布到当前仓库同级的 fbe-queue-dist\
 .\Publish-Queue.ps1 -Destination 'D:\Tools\fbe'       # 目标目录非空时要加 -Force（同名替换，保留状态目录）
 .\Publish-Queue.ps1 -Destination 'D:\Tools\fbe' -Force -Zip   # 另出 fbe-queue-<版本>-win-x64.zip
+.\Publish-Queue.ps1 -Destination 'D:\Tools\fbe' -Bundle -Zip  # 引擎一起打进 engine\，解压到别的机器就能跑（V3.29.61）
 ```
 
 它按顺序做六件事，任何一步失败就停，不会留下"看起来发布成功"的半成品：
@@ -285,9 +290,9 @@ cd ffmpeg-batch-encoder
 1. 校验仓库：三个引擎、`lib\Fbe.Common.ps1`、`queue\src\Fbe.Tui\Fbe.Tui.csproj`、`queue\modes.json`、`VERSION.txt` 必须在位，`.NET SDK 10` 必须可用。
 2. **文档契约当发布门禁**：跑 `Test-Docs-Consistency.ps1`，红了就拒绝发布（`-SkipTests` 可跳过，不建议）。
 3. `dotnet publish -c Release -r win-x64` 到仓库内的 `.tmp-publish\`（已被 `.gitignore` 忽略）。
-4. 组装：`fbe-queue.exe` + 依赖 + `modes.json` + `fbe-queue.cmd`（纯 ASCII 启动器，GBK 控制台不会乱码）+ `publish-info.txt`（版本、提交、RID、构建时间）。
-5. **冒烟自检跑在发布产物上**：用 `.tmp-publish\` 里的 exe 跑 `selftest`，必须报出 `PASS` 等于 `SelfTest.CoreCheckCount`、`FAIL 0`——防止"源码是新的、发布的是旧的"。
-6. 拷到 `-Destination`，写 `fbe-repo.txt` 指回引擎仓库；`-Zip` 时压缩包**不含**这个本机路径指针，换机器用 `FBE_REPO` 环境变量或 `--repo` 指定仓库。
+4. 组装：`fbe-queue.exe` + 依赖 + `modes.json` + `fbe-queue.cmd`（纯 ASCII 启动器，GBK 控制台不会乱码）+ `publish-info.txt`（版本、提交、RID、构建时间）；`-Bundle` 时再加 `engine\`（三引擎 + `lib\Fbe.Common.ps1` + `profiles.json` + `image-profiles.json` + `VERSION.txt`）。
+5. **冒烟自检跑在发布产物上**：用 `.tmp-publish\` 里的 exe 跑 `selftest`，必须报出 `PASS` 等于 `SelfTest.CoreCheckCount`、`FAIL 0`——防止"源码是新的、发布的是旧的"。`-Bundle` 且本机有 FFmpeg + libvips 时，装好之后再对本机目标目录跑一次 `selftest --engines`（项数取自 `SelfTest.EngineCheckCount`），证明"它自己找得到随包引擎"。
+6. 拷到 `-Destination`，写 `fbe-repo.txt` 指回引擎仓库；`-Zip` 时压缩包**不含**这个本机路径指针，换机器用 `FBE_REPO` 环境变量或 `--repo` 指定仓库。带 `-Bundle` 时**不写**指针（还把目标目录里旧指针清掉），改由 `<安装目录>\engine` 顶上——这样整个目录拷到别的机器就能跑，不需要仓库，也不需要改环境变量。
 
 发布目录长这样（和手工装法完全一致）：
 
@@ -297,8 +302,9 @@ cd ffmpeg-batch-encoder
   modes.json                                       # 模式预设（数据，改它不用重新编译）
   fbe-queue.cmd                                    # 双击/直接敲 fbe-queue 的入口
   fbe-queue-add.cmd                                # 右键"发送到"入队（V3.29.57，快捷方式放进 shell:sendto）
-  fbe-repo.txt                                     # 指向引擎仓库，队列靠它找到三个 .ps1
-  publish-info.txt                                 # 这份产物是哪版、哪个提交、什么时候打的
+  fbe-repo.txt                                     # 指向引擎仓库，队列靠它找到三个 .ps1（-Bundle 时没有这份，改用下面的 engine\）
+  engine\                                          # -Bundle 时才有：三引擎 + lib\Fbe.Common.ps1 + 两份 profile 表 + VERSION.txt
+  publish-info.txt                                 # 这份产物是哪版、哪个提交、什么时候打的（-Bundle 时还带每个随包文件的 SHA-256）
 ```
 
 要点：
@@ -308,6 +314,7 @@ cd ffmpeg-batch-encoder
 - **升级 = 重新发布**：同一条命令加 `-Force`，`fbe-repo.txt` 会被重写成当前仓库路径，`.fbe-queue\` 之类的状态目录原样保留。状态与日志默认在 `%LOCALAPPDATA%\FFmpegBatchEncoder\`；那里不可写时程序按启动信息里打印的顺序回退（可能落到安装目录旁的 `.fbe-queue\`），换安装目录前先看一眼那行"状态目录"。
 - 目标机没有 .NET 10 运行时：加 `-SelfContained`，产物会大几十 MB，但不依赖目标机装运行时。
 - 发布只打前端，引擎仍在仓库里：仓库更新后队列无需重发（`fbe-repo.txt` 指着同一处），前端本身有改动才需要重新发布。
+- **给别人一台机器用**：加 `-Bundle`（V3.29.61）。引擎进 `engine\`、不写指针，整个目录（或 zip）拷过去就能跑，目标机只需 PowerShell 7 + FFmpeg（+ libvips 处理图片）。引擎仓库解析顺序是 `--repo` / `FBE_REPO` > 从 exe 目录逐级上溯 > `fbe-repo.txt` > `<exe>\engine` > 当前目录，所以"本机指针"永远优先于随包引擎——同机开发时不会莫名其妙跑起包里的旧引擎。
 
 ## 4. 批量压制
 

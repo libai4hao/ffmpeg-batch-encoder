@@ -2095,7 +2095,15 @@ public static class SelfTest
 
         // fbe-queue-add.cmd："发送到"菜单的入口。没参数时不能把 exe 当 TUI 拉起来（看着像卡住），
         // 要给用法并退出 2；这里只验这一条，真拖文件需要交互。
-        var repoCmd = Path.Combine(repoRoot, "fbe-queue-add.cmd");
+        // 这个 .cmd 是跟着 exe 走的分发件：安装目录里就摆在 exe 旁边，开发时在仓库根。
+        // 所以先看 exe 目录，再退回 repoRoot——-Bundle 安装的 repoRoot 是 <exe>\engine，
+        // 那里只放引擎，没有这个 .cmd（V3.29.61 打随包时就是在这里红的）。
+        var cmdCandidates = new[]
+        {
+            Path.Combine(AppContext.BaseDirectory, "fbe-queue-add.cmd"),
+            Path.Combine(repoRoot, "fbe-queue-add.cmd")
+        };
+        var repoCmd = cmdCandidates.FirstOrDefault(File.Exists) ?? cmdCandidates[0];
         var rc = -1;
         var output = "";
         if (OperatingSystem.IsWindows() && File.Exists(repoCmd))

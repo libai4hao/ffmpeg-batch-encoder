@@ -1,6 +1,6 @@
-Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.60
+﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
+Package version: 3.29.61
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.60): R3 验收第 2 项——日志目录不可写时降级，清单仍读写主目录（ARCHITECTURE §6-A 4）。补用例时先撞出两个真缺陷：视频引擎的降级分支在 `Write-Log` 定义之前就调用它，日志目录一不可写整批以 `Write-Log 不是 cmdlet` 结束；音频引擎的降级判定用 `New-Item -ItemType Directory -Force`，父级是文件时它既不抛错也不建目录，于是降级永不触发、直到写 `events-*.jsonl` 才 Failed。三处改法：视频改"先记 `$script:LogDirFallbackPending`、等 `Write-Log` 定义后再补 WARN + `log-dir-fallback` 事件"（并初始化该变量，否则 StrictMode 会抛）；音频改 `[IO.Directory]::CreateDirectory` + `Test-Path` 核验；图片引擎原先只打一行 `Write-Host`、事件流里没有落点（TROUBLESHOOTING 却宣称三引擎都写），改成同样延后到 `Write-Log` 定义之后补记。`Test-Log-Directory.ps1` 20 → 47 项（三引擎各 9 项）：`-LogDirectory` 指向"父级是文件"的路径 + 显式 `-ManifestDirectory`，断言产物照常产出、日志进 `%TEMP%` 降级目录、降级目录里有 `log-dir-fallback` 事件、**降级目录里没有任何清单**、清单在主目录里 1 份，且二次运行仍 `SKIPPED_EXISTS`、产物字节不变、不补写第二份清单。自检计数不变（231 / 254），`Test-Docs-Consistency.ps1` 45/45。
+Consistency (V3.29.61): R4 发布项——`Publish-Queue.ps1 -Bundle` 把引擎打进 `<安装目录>\engine`（三引擎 + `lib\Fbe.Common.ps1` + `profiles.json` + `image-profiles.json` + `VERSION.txt`），解压到别的机器就能跑（ARCHITECTURE §4.8 / §6-D）。`fbe-queue` 的引擎仓库解析顺序补上 `<exe>\engine`（放在 `fbe-repo.txt` 之后：本机指针永远优先，同机开发不会莫名跑起包里的旧引擎）。带 `-Bundle` 不写 `fbe-repo.txt`、并清掉目标目录里上一版留下的旧指针（否则指针优先会把包拽回开发仓库），`publish-info.txt` 记 `bundle: true` 与每个随包文件一行 SHA-256；有 FFmpeg + libvips 时装好后再跑一次 `selftest --engines`，项数取自 `SelfTest.EngineCheckCount`（`Assert-SelfTestLog` 加了"期望项数"参数）。试打包立刻抓到两个真问题：`SelfTest` 里 `fbe-queue-add.cmd` 那条用例按仓库根找脚本，随包安装的仓库根是 `engine\`、里面没有它（改为先看 exe 目录再退回仓库根）；`-Bundle` 覆盖旧安装时残留的 `fbe-repo.txt` 会让随包引擎永远不生效。新增 `Test-Publish-Bundle.ps1` 17 项：产物形状与哈希、`zip` 解到临时目录清空 `FBE_REPO` 后 `selftest --engines` 0 FAIL 且 PASS+SKIP = 254、缺 `engine\` 必须非 0 退出、不带 `-Bundle` 的老行为不变。自检计数不变（231 / 254），`Test-Docs-Consistency.ps1` 45 → 46 项。

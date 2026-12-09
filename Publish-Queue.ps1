@@ -10,6 +10,8 @@
       2. 跑 Test-Docs-Consistency.ps1（默认，-SkipTests 可跳过）；
       3. dotnet publish 到仓库内的临时目录 .tmp-publish/；
       4. 组装发布目录：exe + 依赖 + modes.json + fbe-queue.cmd + fbe-queue-add.cmd（发送到用）+ publish-info.txt；
+         -Bundle 时再把三引擎、公共库、profiles.json、image-profiles.json、VERSION.txt 装进 engine\
+         （V3.29.61，ARCHITECTURE §4.8：解压到别的机器就能跑，不用再带仓库）；
       5. 用发布出来的 exe 跑一遍核心自检，项数从 SelfTest.CoreCheckCount 读（不写死），确认这份产物真的能跑；
       6. 拷到 -Destination，再对装好的那份跑一次自检，并写 fbe-repo.txt 指回引擎仓库（-Zip 时另出一个压缩包）。
 
@@ -35,6 +37,12 @@
 .PARAMETER Zip
     额外产出 <安装目录名>-<版本>-<RID>.zip（不含 fbe-repo.txt）。
 
+.PARAMETER Bundle
+    把引擎一起打进 <安装目录>\engine（V3.29.61，ARCHITECTURE §4.8）：三个 `Compress-*.ps1`、
+    `lib\Fbe.Common.ps1`、`profiles.json`、`image-profiles.json`、`VERSION.txt`。
+    带 -Bundle 时**不写** fbe-repo.txt（那份是本机指针，会把解压到别处的包拽回开发仓库），
+    并在 publish-info.txt 里给每个随包文件记一行 SHA-256。目标机仍要自备 PowerShell 7 与 FFmpeg。
+
 .PARAMETER Force
     覆盖已有安装：同名文件替换，不删除不认识的文件（例如队列状态目录 .fbe-queue/）。
 
@@ -46,6 +54,9 @@
 
 .EXAMPLE
     .\Publish-Queue.ps1 -Destination 'D:\Tools\fbe' -Force -Zip
+
+.EXAMPLE
+    .\Publish-Queue.ps1 -Destination D:\Tools\fbe -Bundle -Zip
 #>
 [CmdletBinding()]
 param(
@@ -55,6 +66,7 @@ param(
     [switch]$SelfContained,
     [switch]$SkipTests,
     [switch]$Zip,
+    [switch]$Bundle,
     [switch]$Force,
     [string]$RepoRoot
 )
@@ -92,6 +104,9 @@ $selfTestSource = Get-Content -LiteralPath (Join-Path $repo 'queue\src\Fbe.Tui\S
 $coreCountMatch = [regex]::Match($selfTestSource, 'public\s+const\s+int\s+CoreCheckCount\s*=\s*(\d+)')
 if (-not $coreCountMatch.Success) { throw '在 queue\src\Fbe.Tui\SelfTest.cs 里找不到 CoreCheckCount' }
 $coreCheckCount = [int]$coreCountMatch.Groups[1].Value
+$engineCountMatch = [regex]::Match($selfTestSource, 'public\s+const\s+int\s+EngineCheckCount\s*=\s*(\d+)')
+if (-not $engineCountMatch.Success) { throw '在 queue\src\Fbe.Tui\SelfTest.cs 里找不到 EngineCheckCount' }
+$engineCheckCount = [int]$engineCountMatch.Groups[1].Value
 
 function Assert-SelfTestLog {
     # 只认退出码不够：门禁要的是"FAIL 为 0，且每一项都有交代（PASS 或 SKIP）"，
@@ -100,7 +115,8 @@ function Assert-SelfTestLog {
     # 被当成"产物坏了"——以前 PASS 必须等于声明项数，任何一项降级成 SKIP 就让发布失败
     # （例如删除探针在刚写完就删时被外部句柄挡住）。现在把 SKIP 的项与原因单独打出来，
     # 允许 PASS + SKIP = 声明项数，但 FAIL 仍然必须为 0。
-    param([object[]]$Log, [int]$ExitCode, [string]$What)
+    param([object[]]$Log, [int]$ExitCode, [string]$What, [int]$Expected = 0)
+    if ($Expected -le 0) { $Expected = $coreCheckCount }
     $lines = @($Log | ForEach-Object { [string]$_ })
     $text = ($lines -join "`n")
     $summary = [regex]::Match($text, 'PASS\s+(\d+)\s*/\s*FAIL\s+(\d+)(?:\s*/\s*SKIP\s+(\d+))?')
@@ -108,12 +124,12 @@ function Assert-SelfTestLog {
     $pass = [int]$summary.Groups[1].Value
     $fail = [int]$summary.Groups[2].Value
     $skip = if ($summary.Groups[3].Success) { [int]$summary.Groups[3].Value } else { 0 }
-    Write-Host ("    PASS {0} / FAIL {1} / SKIP {2}（声明 {3} 项）" -f $pass, $fail, $skip, $coreCheckCount)
+    Write-Host ("    PASS {0} / FAIL {1} / SKIP {2}（声明 {3} 项）" -f $pass, $fail, $skip, $Expected)
     foreach ($line in @($lines | Where-Object { $_ -match '^\s*\[SKIP\]' })) {
         Write-Host ("    " + $line.TrimStart()) -ForegroundColor Yellow
     }
-    if ($ExitCode -ne 0 -or $fail -ne 0 -or ($pass + $skip) -ne $coreCheckCount) {
-        throw ("$What：PASS {0} / FAIL {1} / SKIP {2}（exit {3}），而 SelfTest.CoreCheckCount 声明 {4} 项" -f $pass, $fail, $skip, $ExitCode, $coreCheckCount)
+    if ($ExitCode -ne 0 -or $fail -ne 0 -or ($pass + $skip) -ne $Expected) {
+        throw ("$What：PASS {0} / FAIL {1} / SKIP {2}（exit {3}），而 SelfTest 声明 {4} 项" -f $pass, $fail, $skip, $ExitCode, $Expected)
     }
 }
 
@@ -201,15 +217,52 @@ Set-Content -LiteralPath (Join-Path $staging 'fbe-queue.cmd') -Value $launcher -
 # "发送到"菜单的薄包装（V3.29.57）：仓库根就是唯一一份，纯 ASCII，直接拷进发布目录。
 Copy-Item -LiteralPath (Join-Path $repo 'fbe-queue-add.cmd') -Destination (Join-Path $staging 'fbe-queue-add.cmd')
 
+# 引擎随包（V3.29.61，ARCHITECTURE §4.8）：解压到别的机器就能跑，不用再带仓库。
+# 路径形状必须与仓库一致（lib\ 子目录），引擎靠相对位置点源公共库；少一份都不是合法仓库，
+# Program.IsRepoRoot 也会因此认不出来。
+$bundleHashes = [ordered]@{}
+if ($Bundle) {
+    $engineDir = Join-Path $staging 'engine'
+    New-Item -ItemType Directory -Path (Join-Path $engineDir 'lib') -Force | Out-Null
+    $bundleFiles = @(
+        'Compress-Video.ps1',
+        'Compress-Audio.ps1',
+        'Compress-Image.ps1',
+        'lib\Fbe.Common.ps1',
+        'profiles.json',
+        'image-profiles.json',
+        'VERSION.txt'
+    )
+    foreach ($relative in $bundleFiles) {
+        $source = Join-Path $repo $relative
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "随包文件缺失：$relative（-Bundle 要求仓库里存在）" }
+        $target = Join-Path $engineDir $relative
+        $parent = Split-Path -Parent $target
+        if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        Copy-Item -LiteralPath $source -Destination $target -Force
+        $bundleHashes[$relative] = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    # 随包引擎的自检要读这两个：profile 表在仓库根，缺了视频/图片会退回内置默认值而不报错——
+    # 那种"能跑但清单对不上"的包最难查，所以在打包阶段就要求它们在。
+    Write-Host ("    随包引擎：{0} 个文件 → {1}" -f $bundleFiles.Count, $engineDir)
+}
+
 $info = @(
     "package: fbe-queue"
     "version: $version"
     "runtime: $Runtime"
     "self-contained: $($SelfContained.IsPresent.ToString().ToLowerInvariant())"
+    "bundle: $($Bundle.IsPresent.ToString().ToLowerInvariant())"
     "built-utc: $([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))"
     "engine-repo: $repo"
     "git-commit: $commit"
-) -join "`n"
+)
+# 随包文件的哈希进 publish-info.txt：解压之后先比一遍就能知道是不是同一个包，
+# 也方便回答"这台机器上的引擎被谁改过"。
+foreach ($relative in $bundleHashes.Keys) {
+    $info += ("sha256 {0} = {1}" -f ($relative -replace '\\', '/'), $bundleHashes[$relative])
+}
+$info = $info -join "`n"
 Set-Content -LiteralPath (Join-Path $staging 'publish-info.txt') -Value $info -Encoding utf8NoBOM
 
 # 冒烟自检用 --repo 显式指回仓库；fbe-repo.txt 只在最终安装目录里写，临时目录里没有这份指针，
@@ -261,7 +314,18 @@ foreach ($file in @(Get-ChildItem -LiteralPath $staging -Recurse -File -Force)) 
     }
 }
 # 指针按最终安装目录写一次（冒烟自检用的是 --repo，不依赖这份文件）
-Set-Content -LiteralPath (Join-Path $Destination 'fbe-repo.txt') -Value $repo -Encoding utf8NoBOM
+# -Bundle 时不写：这份指针是本机专属的，写进随包安装目录会把"解压到别的机器"的包
+# 拽回开发仓库的引擎；目标目录里若有上一次非随包安装留下的旧指针，也要清掉——
+# 解析顺序里 fbe-repo.txt 在 <exe>\engine 之前，留着它就等于让随包引擎永远不生效。
+if ($Bundle) {
+    $stalePointer = Join-Path $Destination 'fbe-repo.txt'
+    if (Test-Path -LiteralPath $stalePointer) {
+        Remove-Item -LiteralPath $stalePointer -Force
+        Write-Host '    已清掉目标目录里上一版留下的 fbe-repo.txt（随包安装以 engine\ 为准）'
+    }
+} else {
+    Set-Content -LiteralPath (Join-Path $Destination 'fbe-repo.txt') -Value $repo -Encoding utf8NoBOM
+}
 
 # 装好的那份要自己跑得起来：临时目录能跑不等于目标目录能跑（权限、杀软、被旧进程占用都会不一样）。
 if (-not $SkipTests) {
@@ -271,6 +335,24 @@ if (-not $SkipTests) {
     $installedExit = $LASTEXITCODE
     @($installedLog | Select-Object -Last 4) | ForEach-Object { Write-Host "    $_" }
     Assert-SelfTestLog -Log $installedLog -ExitCode $installedExit -What '安装后自检失败'
+
+    # 随包安装要证明"真的能端到端跑"：这里刻意不传 --repo，让它按 §4.8 的顺序自己找到 engine\。
+    # 目标机没有 FFmpeg / libvips 时这两项本来就跑不了（引擎自己会 SKIP），所以先探工具；
+    # 有工具却不通过就是包坏了，必须红。
+    if ($Bundle) {
+        $tools = @()
+        if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { $tools += 'ffmpeg' }
+        if (-not (Get-Command vips.exe -ErrorAction SilentlyContinue)) { $tools += 'vips.exe' }
+        if ($tools.Count -gt 0) {
+            Write-Warning ("已跳过随包引擎自检：本机没有 {0}（目标机自备即可；要在这里验证就装上再发布）" -f ($tools -join ' / '))
+        } else {
+            Write-Step "随包引擎自检：目标目录里的 selftest --engines（$engineCheckCount 项）"
+            $engineLog = & $installedExe selftest --engines 2>&1
+            $engineExit = $LASTEXITCODE
+            @($engineLog | Select-Object -Last 4) | ForEach-Object { Write-Host "    $_" }
+            Assert-SelfTestLog -Log $engineLog -ExitCode $engineExit -What '随包引擎自检失败' -Expected $engineCheckCount
+        }
+    }
 } else {
     Write-Warning '已跳过安装后自检（-SkipTests）'
 }
@@ -281,10 +363,20 @@ Write-Host ''
 Write-Host ("发布完成：fbe-queue {0}（{1}，{2}）" -f $version, $Runtime, $(if ($SelfContained) { 'self-contained' } else { '框架依赖' })) -ForegroundColor Green
 Write-Host ("  安装目录：{0}" -f $Destination)
 Write-Host ("  可执行：  {0}" -f (Join-Path $Destination $exeName))
-Write-Host ("  引擎仓库：{0}（写在 fbe-repo.txt）" -f $repo)
+if ($Bundle) {
+    Write-Host ("  引擎：    {0}（随包，{1} 个文件，哈希见 publish-info.txt）" -f (Join-Path $Destination 'engine'), $bundleHashes.Count)
+} else {
+    Write-Host ("  引擎仓库：{0}（写在 fbe-repo.txt）" -f $repo)
+}
 Write-Host ''
 Write-Host '下一步：'
 Write-Host ("  1) 验证：& '{0}' selftest" -f (Join-Path $Destination $exeName))
+if ($Bundle) {
+    Write-Host ("     连引擎一起：& '{0}' selftest --engines" -f (Join-Path $Destination $exeName))
+    Write-Host ('     解压到别的机器：整个安装目录（或 zip）拷过去即可，不用带仓库；目标机只需 PowerShell 7 + FFmpeg')
+} else {
+    Write-Host ('     引擎在仓库里，目标机要能访问 -RepoRoot 指向的目录（或自己改 fbe-repo.txt）')
+}
 Write-Host ('  2) 想直接敲 fbe-queue：把安装目录加进 PATH（或用目录里的 fbe-queue.cmd）')
 Write-Host ('  3) 右键"发送到"入队：把 fbe-queue-add.cmd 的快捷方式放进 shell:sendto（Win+R 输入 shell:sendto）')
 Write-Host ('  4) 目标机没有 .NET 10 运行时：加 -SelfContained 重新打包')

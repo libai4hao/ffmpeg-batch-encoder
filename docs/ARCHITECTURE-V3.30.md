@@ -203,8 +203,10 @@
 
 ### 4.8 发布
 
-- `Publish-Queue.ps1 -Bundle`：把三个引擎、`lib\Fbe.Common.ps1`、`profiles.json`、`image-profiles.json`、`VERSION.txt` 拷到安装目录 `engine\`。`ResolveRepoRoot` 现顺序是 `--repo` > `FBE_REPO` > 从 exe 目录逐级上溯找到的仓库 > `fbe-repo.txt` > 当前目录（`Program.cs:795-821`）；`<exe>\engine` 插在 `fbe-repo.txt` 之后、当前目录之前。
-- 带 `-Bundle` 的包写 `publish-info.txt` 记录哈希；`-Zip` 可在另一台机器解压即用（PowerShell 7、FFmpeg 仍是外部依赖）。
+- `Publish-Queue.ps1 -Bundle`（**3.29.61 已落地**）：把三个引擎、`lib\Fbe.Common.ps1`、`profiles.json`、`image-profiles.json`、`VERSION.txt` 拷到安装目录 `engine\`。`ResolveRepoRoot` 现顺序是 `--repo` > `FBE_REPO` > 从 exe 目录逐级上溯找到的仓库 > `fbe-repo.txt` > `<exe>\engine` > 当前目录（`Program.cs` 的 `ResolveRepoRoot`）；`<exe>\engine` 插在 `fbe-repo.txt` 之后、当前目录之前——指针优先是有意的，同机开发不会莫名跑起包里那份旧引擎。
+- 带 `-Bundle` 的包写 `publish-info.txt` 记录哈希（`bundle: true` + 每个随包文件一行 `sha256 <相对路径> = <哈希>`）；`-Zip` 可在另一台机器解压即用（PowerShell 7、FFmpeg 仍是外部依赖）。
+- 带 `-Bundle` 落地时**不写** `fbe-repo.txt`，并清掉目标目录里上一版留下的旧指针：解析顺序里指针在 `engine` 之前，留着它等于让随包引擎永远不生效。目标机没有 FFmpeg/libvips 时，发行脚本的引擎自检打 warning 跳过（不算包坏）。
+- 回归：`Test-Publish-Bundle.ps1`（17 项）真发一遍包、把 zip 解到临时目录、清空 `FBE_REPO`、cwd 挪出仓库后跑 `selftest --engines`（不传 `--repo`），另验"挪走 `engine` 必须非 0 退出"这条负例。
 - 不带 `-Bundle` 行为不变。不做安装器、不自动下载外部二进制。
 
 ## 5. 路线图
@@ -251,7 +253,9 @@
 
 > V3.29.54 覆盖 1、2：三引擎成功 / 跳过 / 坏输入三条路径的 result 与 progress 逐行带 `schemaVersion=1` + `engine`（`Test-Engine-Contract.ps1`；取消路径的 result 由 `SelfTest` E4 的取消用例间接覆盖）；`schemaVersion=99` 的注入断言走了真实派发链（假引擎写文件 → `EngineRunner` 读 → 段落 Failed + `engine-contract-rejected` 事件）。V3.29.55 覆盖 3：`PackVersion` 的四档判定各有自检项，Block 用假引擎验"marker 文件没出现"即真的没起进程。
 
-**D. 既有回归**：`selftest`（核心 231，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（254）、`Test-Docs-Consistency.ps1`（45 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、53 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
+**D. 既有回归**：`selftest`（核心 231，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（254）、`Test-Docs-Consistency.ps1`（46 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、54 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
+
+> R4 出口条件（干净机器解压后 `selftest --engines` 通过）由 V3.29.61 的 `Test-Publish-Bundle.ps1` 在本机闭环：临时目录真打包 → 解 zip 到临时目录 → 清空 `FBE_REPO`、cwd 挪出仓库 → `selftest --engines` 0 FAIL 且 PASS+SKIP = 254；"挪走 `engine` 必须非 0 退出"的负例也在里面。真正的异地机器（另一台 Windows）仍属实机待验证项。
 
 ## 7. 不做
 
