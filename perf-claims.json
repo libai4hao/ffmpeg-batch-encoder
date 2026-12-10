@@ -1,4 +1,4 @@
-{
+﻿{
   "Note": "文档里写死的耗时承诺（约 N 秒 / ≈ N 秒）都在这里登记一条。契约 9.23 双向比对：文档新增没登记的耗时承诺会报红，表里留着文档已删的会报红，引文里的数字与 Value/Unit 不一致也报红。Value 单位见 Unit；Machine 写明在哪台机器上量的，没复测的如实写。",
   "Claims": [
     {
@@ -90,6 +90,16 @@
       "Machine": "开发机 SSD",
       "Date": "2026-12-10",
       "How": "与 README 同一条实测，1.2 秒"
+    },
+    {
+      "Doc": "README.md",
+      "Quote": "17 项断言、约 9 秒",
+      "Value": 9,
+      "Unit": "秒",
+      "What": "Test-Quality-Measure.ps1 全量回归耗时（含 5 段 lavfi 合成、4 次真 VMAF 比对）",
+      "Machine": "AMD RX 6650 XT 开发机",
+      "Date": "2026-12-11",
+      "How": "本版真跑 9.1 秒（pwsh 7，含子进程冷启动）"
     }
   ]
 }

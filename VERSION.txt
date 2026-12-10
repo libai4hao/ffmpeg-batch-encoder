@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.110
+Package version: 3.29.111
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.110): 只有文档与实验记录，代码零改动。TROUBLESHOOTING 新增第 10 节「新编译的 exe 在 C: 上建目录被拒」：症状是没有访问权限 / exit 2，排查过 ACL、磁盘、完整性、UAC 虚拟化、受控文件夹访问都不成立，决定性对照是同一 shell 里 pwsh 与 ffmpeg 能写、旧发布版 exe 能写、当天新构建的 exe 不能写——差别只有文件哈希，落到杀软按哈希+信誉的应用程序控制上（本机装的是卡巴斯基）。处置：队列实验的 state/log/out 一律放 D 盘，或把该 exe 加进受信任列表。PROJECT-PLAN 第 9 条补节流占空比真机口径（DutyOn 默认 40 秒路径）。selftest 核心 255 / --engines 278、契约 140 项不变。
+Consistency (V3.29.111): 新增质量分旁路 Measure-Quality.ps1：对源/产物一对文件算 VMAF（libvmaf，缺滤镜自动降级 SSIM/PSNR）+ SSIM + PSNR，22 列 CSV 一行，跨分辨率/位深先缩放到源再比，-MaxSeconds 抽样、-NoVmaf、-LibraryOnly；新增 Test-Quality-Measure.ps1（17 项）。退出码分层：缺参数与文件不存在 2，比对失败 3。selftest 核心 255 / --engines 278、契约 141 项（新增「新测试必须登记进 countedTests」的自检）。
