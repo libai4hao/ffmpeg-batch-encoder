@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.99
+Package version: 3.29.100
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.99): V3.29.96 的温控只认温度，而温度反应慢半拍——短任务猝发把 GPU 占满时温度还没起来。这一版给引擎加利用率看门狗：-GpuUtilObserve 只观测，-GpuUtilWatchdog 才按占空比挂起（复用 V3.29.96 的 NtSuspendProcess 挂起机制，编码进度不丢），阈值 -GpuUtilMaxPercent 默认 90、采样 -GpuUtilPollSeconds 默认 30 秒、停/跑 -GpuUtilDutyOffSeconds 20 / -GpuUtilDutyOnSeconds 40。判定按本次 ffmpeg 进程的 VideoEncode（AMD 老驱动只有合并的 video）占用求和，回差 10 个百分点、连续两拍才越线，判定逻辑抽成纯函数 Get-GpuUtilVerdict。两个开关默认都关，命令行逐字不变。summary/batch-summary 增加 gpuUtil* 六字段，Test-Gpu-Util-Guard.ps1 19 项（含真编码跨过采样间隔的端到端）。仍未做：队列侧透传（F10 第 12 项）与越线后的自动降档。
+Consistency (V3.29.100): V3.29.99 给引擎做了利用率限载，可队列一个参数都不传——TUI 里加文件、F5 跑整夜仍然只有温度保护。这一版把链路接上：BatchSettings 增 GpuUtilObserve / GpuUtilWatchdog / GpuUtilMaxPercent / GpuUtilPollSeconds（默认全关，阈值与间隔留 0 交给引擎默认 90% / 30 秒，命令行逐字不变），EngineRunner 视频分支按需派发 -GpuUtilObserve / -GpuUtilWatchdog / -GpuUtilMaxPercent / -GpuUtilPollSeconds，TUI F10 从 11 项扩到 12 项「GPU 利用率」（关 / 只观测 ≥90% / 越线节流，日志保存路径项号 10 → 11）。selftest 241 / --engines 264（各 +3）。仍未做：越线后对后续文件自动降档。

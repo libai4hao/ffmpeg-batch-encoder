@@ -561,6 +561,22 @@ public static class QueueTui
                   (s.ThermalWatchdog ? " · 编码中也挂起" : " · 仅文件之间") +
                   (s.ThermalRequireSensor ? " · 读不到温度就停" : "");
 
+            // F10 里"GPU 利用率"这一项的当前档位（V3.29.100）：0 关闭 / 1 只观测 / 2 越线节流。
+            static int GpuUtilPresetIndex(BatchSettings s) =>
+                s.GpuUtilWatchdog ? 2 : (s.GpuUtilObserve ? 1 : 0);
+            static string GpuUtilText(BatchSettings s)
+            {
+                static int Max(BatchSettings x) => x.GpuUtilMaxPercent > 0 ? x.GpuUtilMaxPercent : 90;
+                static int Poll(BatchSettings x) => x.GpuUtilPollSeconds > 0 ? x.GpuUtilPollSeconds : 30;
+                if (s.GpuUtilWatchdog)
+                {
+                    return $"节流 ≥{Max(s)}%（每 {Poll(s)} 秒采样，停 20 / 跑 40 秒）";
+                }
+                return s.GpuUtilObserve
+                    ? $"只观测 ≥{Max(s)}%（每 {Poll(s)} 秒采样，不改编码节奏）"
+                    : "关闭（默认：不做利用率限载）";
+            }
+
             void OpenSettings()
             {
                 var view = service.ViewSnapshot();
@@ -582,8 +598,9 @@ public static class QueueTui
                     $"7. 封面策略：{CoverText(d.VideoCoverPolicy)}",
                     $"8. 低收益重试：{RetryText(d.VideoLowGainRetries)}",
                     $"9. 温度保护：{ThermalText(d)}",
-                    $"10. 日志保存路径：{service.LogDirectory}",
-                    "11. 关闭"
+                    $"10. GPU 利用率：{GpuUtilText(d)}",
+                    $"11. 日志保存路径：{service.LogDirectory}",
+                    "12. 关闭"
                 };
                 OpenPicker("settings", $"设置（{scope}）：", items, 0);
             }
@@ -780,6 +797,14 @@ public static class QueueTui
                             }, ThermalPresetIndex(service.ViewSnapshot().Defaults));
                             return;
                         case 9:
+                            OpenPicker("set-gpuutil", "GPU 利用率限载（编码引擎被占满时让路，与温度保护互补）：", new[]
+                            {
+                                "1. 关闭（默认：不做利用率限载）",
+                                "2. 只观测（≥90%，每 30 秒采样，只记账不改节奏）",
+                                "3. 越线节流（≥90%，挂起 ffmpeg 停 20 秒再跑 40 秒）"
+                            }, GpuUtilPresetIndex(service.ViewSnapshot().Defaults));
+                            return;
+                        case 10:
                             ClosePicker();
                             PushMessage("日志保存路径：填目录后回车确认，Esc 取消。改完会记住，下次启动沿用。");
                             ShowInput("logdir");
@@ -843,6 +868,26 @@ public static class QueueTui
                             d.ThermalWatchdog = index == 2;
                         });
                         ReopenSettings($"温度保护 → {ThermalText(service.ViewSnapshot().Defaults)}");
+                        return;
+                    }
+                    ClosePicker();
+                    return;
+                }
+
+                if (purpose == "set-gpuutil")
+                {
+                    // 0 = 关闭；1 = 只观测；2 = 越线节流。阈值与采样间隔都留 0，交给引擎默认
+                    // （90% / 30 秒）——队列再抄一份默认值，两边一旦改就会悄悄分叉。
+                    if (index is 0 or 1 or 2)
+                    {
+                        service.UpdateDefaults(d =>
+                        {
+                            d.GpuUtilObserve = index == 1;
+                            d.GpuUtilWatchdog = index == 2;
+                            d.GpuUtilMaxPercent = 0;
+                            d.GpuUtilPollSeconds = 0;
+                        });
+                        ReopenSettings($"GPU 利用率 → {GpuUtilText(service.ViewSnapshot().Defaults)}");
                         return;
                     }
                     ClosePicker();

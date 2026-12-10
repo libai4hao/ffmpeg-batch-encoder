@@ -190,10 +190,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 238;
+    public const int CoreCheckCount = 241;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 261;
+    public const int EngineCheckCount = 264;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1480,6 +1480,38 @@ public static class SelfTest
         batch.Settings.ThermalResumeC = 0;
         batch.Settings.ThermalRequireSensor = false;
         batch.Settings.ThermalWatchdog = false;
+
+        // V3.29.100：利用率限载透传。同样先钉"默认一个参数不多"，再钉开关与阈值的各自独立——
+        // 只观测不节流是正当用法（先量清楚机器），写成"开了 watchdog 才传 observe"就把它弄丢了。
+        Add("GPU 利用率", "默认不派发任何利用率参数，命令行逐字不变",
+            ValueOf(defArgs, "-GpuUtilMaxPercent") == "<missing>"
+            && !defArgs.Contains("-GpuUtilObserve")
+            && !defArgs.Contains("-GpuUtilWatchdog")
+            && !defArgs.Contains("-GpuUtilPollSeconds"),
+            $"max={ValueOf(defArgs, "-GpuUtilMaxPercent")}");
+        batch.Settings.GpuUtilObserve = true;
+        var gpuObserveArgs = runner.BuildArguments(batch, group, "job-gpu-1", "p.json", "r.json", "c.flag");
+        Add("GPU 利用率", "只观测时只派发 -GpuUtilObserve（阈值/间隔留空走引擎默认 90% / 30 秒）",
+            gpuObserveArgs.Contains("-GpuUtilObserve")
+            && !gpuObserveArgs.Contains("-GpuUtilWatchdog")
+            && ValueOf(gpuObserveArgs, "-GpuUtilMaxPercent") == "<missing>"
+            && ValueOf(gpuObserveArgs, "-GpuUtilPollSeconds") == "<missing>",
+            $"observe={gpuObserveArgs.Contains("-GpuUtilObserve")} max={ValueOf(gpuObserveArgs, "-GpuUtilMaxPercent")}");
+        batch.Settings.GpuUtilObserve = false;
+        batch.Settings.GpuUtilWatchdog = true;
+        batch.Settings.GpuUtilMaxPercent = 80;
+        batch.Settings.GpuUtilPollSeconds = 60;
+        var gpuWatchArgs = runner.BuildArguments(batch, group, "job-gpu-2", "p.json", "r.json", "c.flag");
+        Add("GPU 利用率", "节流模式派发开关 + 阈值 80 + 间隔 60（不传 -GpuUtilObserve）",
+            gpuWatchArgs.Contains("-GpuUtilWatchdog")
+            && !gpuWatchArgs.Contains("-GpuUtilObserve")
+            && ValueOf(gpuWatchArgs, "-GpuUtilMaxPercent") == "80"
+            && ValueOf(gpuWatchArgs, "-GpuUtilPollSeconds") == "60",
+            $"watchdog={gpuWatchArgs.Contains("-GpuUtilWatchdog")} max={ValueOf(gpuWatchArgs, "-GpuUtilMaxPercent")} poll={ValueOf(gpuWatchArgs, "-GpuUtilPollSeconds")}");
+        batch.Settings.GpuUtilObserve = false;
+        batch.Settings.GpuUtilWatchdog = false;
+        batch.Settings.GpuUtilMaxPercent = 0;
+        batch.Settings.GpuUtilPollSeconds = 0;
 
         // V3.29.14：F10 改日志目录之后，新派发要走新目录；显式传入的目录优先（一次派发内只读一次，
         // 不会把同一个 job 的 -LogDirectory 与 queue-<jobId>.log 劈到两个目录）。

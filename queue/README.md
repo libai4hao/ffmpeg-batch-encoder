@@ -1,6 +1,6 @@
 ﻿# fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.99（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.100（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 定下的 TUI 单类型批次口径（单类型锁、拖放只入队、不移动源文件）。
 
@@ -28,8 +28,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history                                  # 已处理文件（当前批次 + 最近 30 个历史批次）
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history --status skipped --since 2026-12-01   # 按状态/时间检索
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 238 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 261 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 241 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 264 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -41,7 +41,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | 选项 | 含义 | 默认 |
 |---|---|---|
 | `--state-dir` | 队列状态目录（`queue-v1.json`、`queue-events.jsonl`、`jobs/`） | `%LOCALAPPDATA%\FFmpegBatchEncoder\queue` |
-| `--log-dir` | 队列日志目录（每任务 `queue-<jobId>.log`；引擎日志在 `<--log-dir>\jobs\<jobId>\`）。不给时读状态里记住的值（V3.29.11，TUI 按 `F10` 第 10 项也能改，改完记住），仍过一遍写探针，不可用就回落默认位置 | `%LOCALAPPDATA%\FFmpegBatchEncoder\logs` |
+| `--log-dir` | 队列日志目录（每任务 `queue-<jobId>.log`；引擎日志在 `<--log-dir>\jobs\<jobId>\`）。不给时读状态里记住的值（V3.29.11，TUI 按 `F10` 第 11 项也能改，改完记住），仍过一遍写探针，不可用就回落默认位置 | `%LOCALAPPDATA%\FFmpegBatchEncoder\logs` |
 | `--repo` | 引擎脚本所在仓库根目录 | 自动查找 |
 | `--mode` | 模式预设：`video` / `video-movie` / `video-anime` / `video-mmd` / `image` / `audio` / `mixed`，也认 `movie` / `电影` / `anime` / `动漫` / `mmd` / `photo` / `archive` / `mix` / `混合` 等短名 | 未设置（沿用字段默认） |
 | `--json` | 只对 `preflight` 生效：输出机读报告（计数、逐文件字段、警告、阻塞） | 关 |
@@ -201,7 +201,7 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 |---|---|---|
 | `Enter` / `F2` | `a` | 添加文件/文件夹（入队） |
 | `F6` | `m` | 选模式（列表：实拍 / 电影 / MMD / 图片 / 音频 / 混合；↑↓ + Enter，数字键直选，Esc 取消） |
-| `F10` | `o` | 设置页（V3.28.5，V3.29.11 扩到 9 项，V3.29.98 扩到 11 项）：输出位置 / 冲突策略 / 顺序策略 / 分块大小 / 解码·滤镜线程 / 验证超时 / **封面策略（保留原有 `keep` / 覆盖 `overwrite`）** / **低收益重试次数（0~3，默认 2）** / **温度保护（关闭 / 85℃ 仅文件之间 / 85℃ 加编码中挂起）** / **日志保存路径**。改动落在默认值，**未开跑的当前批次一起同步**；当前批次已开跑则只影响之后新建的批次。日志保存路径写进状态文件记住，之后不给 `--log-dir` 也按它走。字母 `o` 仍直接打开输出方式 |
+| `F10` | `o` | 设置页（V3.28.5，V3.29.11 扩到 9 项，V3.29.98 扩到 11 项，V3.29.100 扩到 12 项）：输出位置 / 冲突策略 / 顺序策略 / 分块大小 / 解码·滤镜线程 / 验证超时 / **封面策略（保留原有 `keep` / 覆盖 `overwrite`）** / **低收益重试次数（0~3，默认 2）** / **温度保护（关闭 / 85℃ 仅文件之间 / 85℃ 加编码中挂起）** / **GPU 利用率（关闭 / 只观测 ≥90% / 越线节流）** / **日志保存路径**。改动落在默认值，**未开跑的当前批次一起同步**；当前批次已开跑则只影响之后新建的批次。日志保存路径写进状态文件记住，之后不给 `--log-dir` 也按它走。字母 `o` 仍直接打开输出方式 |
 | `F5` | `s` | 预检本批并弹卡（V3.28.4：卡上 `Enter` 才派发、`Esc` 返回；输入行开着也有效：先提交框里的路径再预检；空队列/已跑完会给提示；有阻塞项或目标目录不可写会拦住并给出改法） |
 | F7 / Space | p | 暂停 / 继续（只停止派发下一段，当前 FFmpeg 不受影响）。Space 只在输入行与面板都没开时生效 |
 | `F8` | `c` | 取消当前段：按一次=文件边界停（写取消文件，引擎做完当前文件退出 90）；3 秒内再按=立即强杀（当前文件不完成，见下方「三种取消」） |
@@ -350,9 +350,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=238 engines=261 -->
+<!-- queue-selftest: core=241 engines=264 -->
 
-`fbe-queue selftest`（238 项核心）与 `fbe-queue selftest --engines`（共 261 项）覆盖：
+`fbe-queue selftest`（241 项核心）与 `fbe-queue selftest --engines`（共 264 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、同名词文件夹在场时模式优先、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external、未知选项直接报错、`--` 之后的词当路径）、命名管道（请求体透传 `--chunk-size` / `--order` / `--audio-fallback` / 两个一次性开关、回执按 Accepted/Rejected 算退出码、参数非法时服务端整批拒绝）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

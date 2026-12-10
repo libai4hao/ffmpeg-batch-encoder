@@ -314,6 +314,30 @@ public sealed class BatchSettings
     /// </summary>
     public bool ThermalWatchdog { get; set; }
 
+    /// <summary>
+    /// GPU 利用率只观测（V3.29.99 引擎能力；V3.29.100 起队列可开）：编码中按间隔采本进程
+    /// Video Encode 占用、越线写事件与计数，但**不改编码节奏**。想先摸清机器实际占用时用这个。
+    /// </summary>
+    public bool GpuUtilObserve { get; set; }
+
+    /// <summary>
+    /// GPU 利用率越线就节流（V3.29.99 引擎能力；V3.29.100 起队列可开）：越线挂起 ffmpeg、
+    /// 按占空比停/跑，回落恢复。与温度保护相互独立——温度是滞后指标，利用率是先行指标。
+    /// </summary>
+    public bool GpuUtilWatchdog { get; set; }
+
+    /// <summary>
+    /// 利用率阈值（百分比）。0 = 不传，交给引擎默认 90。>0 才派发 -GpuUtilMaxPercent，
+    /// 与 ThermalMaxC 同一口径："没设过"和"设成 0"不是一回事，0 在这里表示不干预。
+    /// </summary>
+    public int GpuUtilMaxPercent { get; set; }
+
+    /// <summary>
+    /// 采样间隔（秒）。0 = 不传，交给引擎默认 30。引擎下限 15：单次计数器查询本身约 2 秒，
+    /// 压得更密等于自己成了负载。
+    /// </summary>
+    public int GpuUtilPollSeconds { get; set; }
+
     public string ImageProfile { get; set; } = "photo";
     public string ImageTargetFormat { get; set; } = "Source";
     public int ImageQuality { get; set; }

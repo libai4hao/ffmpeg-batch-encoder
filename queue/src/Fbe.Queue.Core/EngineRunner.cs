@@ -344,6 +344,26 @@ public sealed class EngineRunner
                         args.Add("-ThermalWatchdog");
                     }
                 }
+                // V3.29.100：利用率限载同样要能排队跑。两个开关各自独立派发——只观测不节流是
+                // 正当用法（先量清楚这台机器），所以不能写成"开了 watchdog 才传 observe"。
+                if (settings.GpuUtilObserve)
+                {
+                    args.Add("-GpuUtilObserve");
+                }
+                if (settings.GpuUtilWatchdog)
+                {
+                    args.Add("-GpuUtilWatchdog");
+                }
+                if ((settings.GpuUtilObserve || settings.GpuUtilWatchdog) && settings.GpuUtilMaxPercent > 0)
+                {
+                    args.Add("-GpuUtilMaxPercent");
+                    args.Add(settings.GpuUtilMaxPercent.ToString());
+                }
+                if ((settings.GpuUtilObserve || settings.GpuUtilWatchdog) && settings.GpuUtilPollSeconds > 0)
+                {
+                    args.Add("-GpuUtilPollSeconds");
+                    args.Add(settings.GpuUtilPollSeconds.ToString());
+                }
                 break;
 
             case MediaKind.Image:
