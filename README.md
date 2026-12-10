@@ -557,7 +557,7 @@ cd ffmpeg-batch-encoder
 - **越线后按占空比挂起**：复用温控的 `NtSuspendProcess` 机制，停 `-GpuUtilDutyOffSeconds`（默认 20）秒、跑 `-GpuUtilDutyOnSeconds`（默认 40）秒再重新采样，编码进度不丢。`-GpuUtilObserve` 只记账不挂起；两个开关同时开时以节流为准。
 - **越线后对后续文件降档（V3.29.103，默认关）**：节流只是把这一次的负载压下去，卡本身还是热的、风扇还没转够——同一批里的下一个文件一开编又会顶上去。`-GpuUtilDownshift` 让**连续 `-GpuUtilDownshiftAfterFiles`（默认 2）个文件**都有越线记录时，把后续文件的 QP/CRF 抬一档（AMF QP `+ -GpuUtilDownshiftQpStep`，默认 4；x265 CRF `+ -GpuUtilDownshiftCrfStep`，默认 2），最多 `-GpuUtilDownshiftMaxSteps`（默认 2）档；中间只要有**一个文件没越线**就清零从头数，但已经降下来的档不回收（回收等于同批产物质量忽高忽低）。降档在文件开始、参数指纹之前落定，所以清单里记的就是这一份产物真正用的值——下次在凉机器上重跑，指纹对不上会按全画质重压，这是想要的语义。它必须有占用数据才算得动，单独给 `-GpuUtilDownshift`（没开观测也没开节流）会在启动时直接拒。
 - **与温控互不干扰**：事件与计数分开（`gpu-util-*` / `thermal-encode-*`），挂起上限不共用——温度挂太久判该文件失败（散热真出问题），利用率只是节流，不该把文件搞成 FAILED。节流期间同样重置停摆计时器，`finally` 里也会解冻，异常路径不留在冻住的进程上。
-- 采样间隔 `-GpuUtilPollSeconds` 默认 30 秒（单次 `\GPU Engine(*)\Utilization Percentage` 查询在这台机器上约 2 秒、近 700 个实例，间隔压到 15 秒以下自身就成了负载）。计数进 summary：`gpuUtilObserve`、`gpuUtilWatchdog`、`gpuUtilMaxPercent`、`gpuUtilPollSeconds`、`gpuUtilHighCount`、`gpuUtilPauseCount`、`gpuUtilSampleCount`。
+- 采样间隔 `-GpuUtilPollSeconds` 默认 30 秒（单次 `\GPU Engine(*)\Utilization Percentage` 查询在这台机器上约 2 秒、近 700 个实例，间隔压到 15 秒以下自身就成了负载）。计数进 summary：`gpuUtilObserve`、`gpuUtilWatchdog`、`gpuUtilMaxPercent`、`gpuUtilPollSeconds`、`gpuUtilHighCount`、`gpuUtilPauseCount`、`gpuUtilSampleCount`、`gpuUtilDownshift`、`gpuUtilDownshiftSteps`、`gpuUtilDownshiftCount`。
 - 队列侧透传已补（V3.29.100）：`BatchSettings` 增四个字段、`EngineRunner` 按需派发、TUI F10 第 10 项「GPU 利用率」（关 / 只观测 / 越线节流）。降档（V3.29.103）目前只在引擎命令行上，队列暂不透传——它比节流更影响画质，先在引擎侧攒够实机数据再决定要不要暴露给队列。
 ### 基准矩阵
 
