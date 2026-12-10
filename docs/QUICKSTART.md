@@ -151,8 +151,8 @@ AMF QP 只在 GPU（AMF 走 CQP）路径上生效；x265 的质量由 profile �
 
 ```powershell
 .\Test-Docs-Consistency.ps1                                    # 140 项：文档/代码/版本/计数/发布流程一致性
-& 'D:\Tools\fbe\fbe-queue.exe' selftest             # 250 项核心
-& 'D:\Tools\fbe\fbe-queue.exe' selftest --engines   # 273 项，含三引擎真实端到端
+& 'D:\Tools\fbe\fbe-queue.exe' selftest             # 255 项核心
+& 'D:\Tools\fbe\fbe-queue.exe' selftest --engines   # 278 项，含三引擎真实端到端
 ```
 
 队列自检要写临时目录：`%TEMP%` 不可写时会自动退到程序目录旁的 `.fbe-queue\`（并打印一行提示），所以不用先手动改 `$env:TEMP`——自检里没有任何一处绕开这个工作目录直接写 `%TEMP%`（V3.29.6 修掉了最后一处）。

@@ -1,6 +1,6 @@
 ﻿# fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.108（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.109（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 定下的 TUI 单类型批次口径（单类型锁、拖放只入队、不移动源文件）。
 
@@ -28,8 +28,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history                                  # 已处理文件（当前批次 + 最近 30 个历史批次）
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history --status skipped --since 2026-12-01   # 按状态/时间检索
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 250 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 273 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 255 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 278 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -242,6 +242,22 @@ F10 第 10/11 项适合"设一次长期用"，计划任务和脚本则不该为�
 有两处口径与引擎侧保持一致：只给降档会自动补 `--gpu-util-observe`（没占用数据就永远数不出
 "连续越线"）；批次已经建好时开关不生效，命令会明说一句而不是静默丢弃。
 
+### 温度保护的一次性开关（V3.29.109）
+
+同一套思路补到 F10 第 9 项（温度保护）。四个开关，同样只进这次入队建的批次：
+
+| 开关 | 取值 | 作用 |
+|---|---|---|
+| `--thermal-max-c` | 1~120 | 到这条线就暂停/挂起，回落到回差以下再继续（不给 = 沿用设置里的阈值，默认关） |
+| `--thermal-resume-c` | 1~120 | 恢复温度；不给则由引擎按阈值 -8 ℃ 算，且必须低于阈值 |
+| `--thermal-watchdog` | 开关 | 编码中的实时温控：越线挂起 ffmpeg、回落恢复（默认只在文件之间停） |
+| `--thermal-require-sensor` | 开关 | 读不到温度就不跑（默认只告警继续） |
+
+**`--thermal-watchdog` / `--thermal-require-sensor` 必须有阈值**，所以给它们时通常要一起给
+`--thermal-max-c 85`。这不是形式主义：引擎在阈值 ≤ 0 时整套温控直接跳过，两个开关会变成静默空转；
+而只给 `--thermal-watchdog` 不给阈值时，引擎要到派发那一刻才 throw，整批已经建好、只能看着它失败。
+所以这条组合在入队之前就被拦下来，回差倒挂（`--thermal-resume-c 85 --thermal-max-c 85`）也一样。
+
 ## 4. 核心规则（与推荐方案一致）
 - **R0 模式与输出方式**（V3.25.5 / V3.25.7 / V3.25.16）：模式只决定引擎与 profile/门槛（`BatchSettings.Mode` + 对应字段），
   输出方式单独定（`OutputMode=external` + `OutputRoot`，或 `OutputMode=source` 写源文件旁）。选了模式后，
@@ -370,9 +386,9 @@ F10 第 10/11 项适合"设一次长期用"，计划任务和脚本则不该为�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=250 engines=273 -->
+<!-- queue-selftest: core=255 engines=278 -->
 
-`fbe-queue selftest`（250 项核心）与 `fbe-queue selftest --engines`（共 273 项）覆盖：
+`fbe-queue selftest`（255 项核心）与 `fbe-queue selftest --engines`（共 278 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、同名词文件夹在场时模式优先、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external、未知选项直接报错、`--` 之后的词当路径）、命名管道（请求体透传 `--chunk-size` / `--order` / `--audio-fallback` / 两个一次性开关、回执按 Accepted/Rejected 算退出码、参数非法时服务端整批拒绝）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

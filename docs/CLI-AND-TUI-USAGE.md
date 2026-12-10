@@ -1,6 +1,6 @@
 ﻿# CLI 与 TUI 使用文档
 
-适用版本：V3.29.108（2026-12-10）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
+适用版本：V3.29.109（2026-12-11）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
 
 ## 0. 先说结论：引擎脚本没有交互，队列前端是独立的 TUI
 
@@ -232,6 +232,26 @@ fbe-queue video "D:\in" --out "D:\Encoded" --gpu-util-downshift --gpu-util-downs
    （与无人值守派发同一口径），不会出现"引擎启动即拒"。
 3. **降档只对长视频有意义**：判定要连续两拍越线，而采样流在每个文件边界重置；几秒钟就编完的短片
    凑不出两拍。想验它，用单个文件能编几十秒以上的 4K 素材。
+
+### 3.11c 温度保护：命令行一次性开（V3.29.109）
+
+```powershell
+# 文件之间停：到 85℃ 就暂停采样，回落到 77℃ 以下再继续
+fbe-queue video "D:\in" --out "D:\Encoded" --thermal-max-c 85 --thermal-resume-c 77
+
+# 编码中也挂起：单个文件跑在 85℃ 上，挂起 ffmpeg 等降温（无人值守的长批次更该开这个）
+fbe-queue video "D:\in" --out "D:\Encoded" --thermal-max-c 85 --thermal-watchdog --thermal-require-sensor
+```
+
+四个开关对应 F10 第 9 项那几条设置：`--thermal-max-c`（1~120）、`--thermal-resume-c`（1~120）、
+`--thermal-watchdog`、`--thermal-require-sensor`。同样是一次性：只进这次入队建的批次，不写默认设置；
+要长期开用 F10 第 9 项，批次已建好时命令会说"未生效"而不是静默丢掉。
+
+两条组合在入队前就会被拦（引擎那边要到派发才 throw，那时整批已经建好了）：
+
+- `--thermal-watchdog` 或 `--thermal-require-sensor` 没有阈值：引擎在阈值 ≤ 0 时整套温控直接跳过，
+  两个开关会变成静默空转。给它们的同时要带 `--thermal-max-c 85`。
+- 回差挂反：`--thermal-resume-c` 必须低于阈值，留 5~10 ℃，否则温度刚过线就恢复，等于没保护。
 
 ### 3.12 已处理文件（history）
 

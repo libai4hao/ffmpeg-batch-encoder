@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.108
+Package version: 3.29.109
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.108): 采样读数加就地表级重试，无参数与行为变化。真机节流实测撞到 PDH 的"其中一个性能计数器样本中的数据无效"：`\GPU Engine(*)` 有几百到近千个实例、实例表随进程起落变动，这类错误是瞬时的，但以前一次失败就让这一拍作废，整文件的利用率判定直接放弃（队列侧真机跑出过一次）。现在 Get-GpuVideoEncodePercent 内部重试 3 次（每次间隔 200ms），全失败才抛最后一次异常，调用方仍然只记账、不中断编码。压测：裸 Get-Counter 20 次失败 1 次（5%），带重试的函数 20 次 0 失败。Test-Gpu-Util-Guard 33 → 35 项。selftest 250 / --engines 273 与契约 140 项不变。
+Consistency (V3.29.109): 温控补上命令行一次性开关，与 GPU 利用率那组同口径。以前温度保护只有 F10 第 9 项能设，计划任务/脚本想开就得先有人在界面里点一次。新参数 --thermal-max-c / --thermal-resume-c / --thermal-watchdog / --thermal-require-sensor，全部只进这次入队建的批次、不写默认设置，批次已建好时明确回"未生效"。两处组合在入队前拦：--thermal-watchdog 或 --thermal-require-sensor 没有阈值（引擎在阈值 ≤ 0 时整套温控直接跳过，开关会静默空转），以及回差 ≥ 阈值（引擎要到派发才 throw，那时整批已建好）。selftest 核心 250 → 255（解析、越界拒绝、默认设置不污染、三处组合拦截、管道 JSON 往返）；--engines 含核心，273 → 278 项；契约 140 项不变。

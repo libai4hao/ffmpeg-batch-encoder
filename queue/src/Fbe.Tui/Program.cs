@@ -170,7 +170,7 @@ public static class Program
                         parsed.Mode, parsed.Output, parsed.OutputMode, parsed.Overwrite, parsed.Order,
                         forceUnstable: parsed.Flags.Contains("--force-unstable"), audioFallback: parsed.AudioFallback,
                         replaceUntracked: parsed.ReplaceUntracked, manifestDir: parsed.ManifestDir,
-                        gpuUtil: parsed.GpuUtil);
+                        gpuUtil: parsed.GpuUtil, thermal: parsed.Thermal);
 
                 case "status":
                     return StatusCommand(stateDir);
@@ -217,6 +217,11 @@ public static class Program
                         Console.Error.WriteLine("--gpu-util-* 只作用于这一次入队建的批次：还没给路径，本次没有任何东西会用到它。");
                         Console.Error.WriteLine("要长期开，请在 TUI 里按 F10 第 10/11 项设置。");
                     }
+                    if (parsed.Thermal is { IsEmpty: false } && parsed.InitialPaths.Count == 0)
+                    {
+                        Console.Error.WriteLine("--thermal-* 只作用于这一次入队建的批次：还没给路径，本次没有任何东西会用到它。");
+                        Console.Error.WriteLine("要长期开温控，请在 TUI 里按 F10 第 9 项设置。");
+                    }
                     if (parsed.InitialPaths.Count > 0)
                     {
                         // V3.29.19：与 add 用同一份请求体，参数不再挑着传（以前 chunk/order/audio-fallback 会丢）。
@@ -225,7 +230,9 @@ public static class Program
                             parsed.Flags.Contains("--force-unstable"), parsed.ReplaceUntracked,
                             // V3.29.107：--gpu-util-* 也是"这一次"的，跟着信封一起交给运行中的实例
                             // （ManifestDir 保持原样不动：它有自己的切换口径）。
-                            GpuUtil: parsed.GpuUtil);
+                            GpuUtil: parsed.GpuUtil,
+                            // V3.29.109：--thermal-* 同样跟着信封过去
+                            Thermal: parsed.Thermal);
                         if (TrySendToRunningInstance(stateDir, handoff) is { } remote)
                         {
                             Console.WriteLine(remote.Message);
@@ -274,6 +281,10 @@ public static class Program
     /// </summary>
     private static void SetGpuUtil(ParsedArgs parsed, Func<GpuUtilOverride, GpuUtilOverride> mutate) =>
         parsed.GpuUtil = mutate(parsed.GpuUtil ?? GpuUtilOverride.None);
+
+    /// <summary>V3.29.109：`--thermal-*` 的同类累加器。</summary>
+    private static void SetThermal(ParsedArgs parsed, Func<ThermalOverride, ThermalOverride> mutate) =>
+        parsed.Thermal = mutate(parsed.Thermal ?? ThermalOverride.None);
 
     /// <summary>
     /// 命令行解析（单独抽出来是为了自检能直接跑：不用起进程、不用建队列）。
@@ -423,6 +434,28 @@ public static class Program
                     });
                     break;
                 }
+                // V3.29.109：温度保护的一次性开关。范围照引擎的 ValidateRange：MaxC/ResumeC 0~120
+                // （0 在这里等于"不传"，要关就设默认设置或别开），1~120 对用户更有意义。
+                case "--thermal-max-c":
+                case "--thermal-resume-c":
+                {
+                    var (min, max, hint) = token == "--thermal-max-c"
+                        ? (1, 120, "暂停阈值（℃）")
+                        : (1, 120, "恢复温度（℃），低于阈值 5~10 ℃ 才不会来回抖");
+                    if (i + 1 >= args.Length) return parsed.Fail($"{token} 需要整数（{hint}，{min}~{max}）");
+                    if (!int.TryParse(args[++i], out var thermalC) || thermalC < min || thermalC > max)
+                    {
+                        return parsed.Fail($"{token} 必须是 {min}~{max} 的整数（{hint}），与引擎取值范围一致");
+                    }
+                    SetThermal(parsed, t => token == "--thermal-max-c" ? t with { MaxC = thermalC } : t with { ResumeC = thermalC });
+                    break;
+                }
+                case "--thermal-watchdog":
+                    SetThermal(parsed, t => t with { Watchdog = true });
+                    break;
+                case "--thermal-require-sensor":
+                    SetThermal(parsed, t => t with { RequireSensor = true });
+                    break;
                 // history 的检索条件（V3.29.50）。时间按本地时间输入、这里换算成 UTC；
                 // 只给日期的 --until 补到当天最后一刻，"截至 12-08"才真的包含 12-08 一整天。
                 case "--status":
@@ -708,6 +741,13 @@ public static class Program
         /// 与 --overwrite 同一口径：只进这次入队建的批次，不写默认设置。
         /// </summary>
         public GpuUtilOverride? GpuUtil { get; set; }
+
+        /// <summary>
+        /// V3.29.109：温度保护的一次性开关（`--thermal-*`）。与 GPU 利用率那组同一口径：
+        /// 只进这次入队建的批次，不写默认设置；数值缺省一律"不传"，交给引擎默认。
+        /// </summary>
+        public ThermalOverride? Thermal { get; set; }
+
         public List<string> Positional { get; } = new();
         public List<string> Paths { get; } = new();
         public List<string> Flags { get; } = new();
@@ -1212,6 +1252,15 @@ public static class Program
               --gpu-util-downshift-max-steps <N>
                                    最多降几档，1~4（默认 2）；降档是持久状态，越线只决定还要不要再降
                                    以上 --gpu-util-* 全部一次性：只作用于这次建的批次，不写默认设置（长期开按 F10 第 10/11 项）
+              --thermal-max-c <N>  温度保护：到 N℃ 暂停、回落到回差以下再继续，1~120
+                                   （默认关；要长期开按 F10 第 9 项）
+              --thermal-resume-c <N>
+                                   恢复温度，1~120；不给则由引擎按阈值 -8 ℃ 算，必须低于阈值
+              --thermal-watchdog   编码中的实时温控：越线挂起 ffmpeg、回落恢复（默认只在文件之间）
+                                   必须有阈值：一起给 --thermal-max-c
+              --thermal-require-sensor
+                                   读不到温度就不跑（默认只告警继续）；同样要求有阈值
+                                   以上 --thermal-* 也是一次性：只作用于这次建的批次，不写默认设置
               --status <状态>      history 过滤：SUCCESS / FAILED / SKIPPED / CANCELLED / INTERRUPTED，
                                    逗号分隔多个；SKIPPED 命中所有 SKIPPED_*（大小写不敏感）
               --since <时间>       history 过滤：只看这个时刻之后（含）处理的，本地时间
@@ -1304,8 +1353,10 @@ public static class Program
         // V3.29.56：--manifest-dir 跟着信封一起过去（以前"给了它就不转发"，
         // 因为有实例在跑时改主目录会改到队列自己的状态；现在服务端在串行车道里改）。
         // V3.29.107：--gpu-util-* 同属一次性，一起过去。
+        // V3.29.109：--thermal-* 同样。
         string? ManifestDir = null,
-        GpuUtilOverride? GpuUtil = null);
+        GpuUtilOverride? GpuUtil = null,
+        ThermalOverride? Thermal = null);
 
     /// <summary>
     /// V3.29.19：服务端回执。以前只回一行自由文本，客户端"连上管道就返回 0"——
@@ -1449,6 +1500,77 @@ public static class Program
     }
 
     /// <summary>
+    /// V3.29.109：`--thermal-*` 的一次性覆盖。与 <see cref="GpuUtilOverride"/> 同口径：字段可空、
+    /// <c>null = 不传</c>，队列不抄引擎默认值（阈值无默认，回差由引擎按 MaxC-8 算）。
+    /// </summary>
+    public sealed record ThermalOverride(
+        int? MaxC = null,
+        int? ResumeC = null,
+        bool Watchdog = false,
+        bool RequireSensor = false)
+    {
+        public static readonly ThermalOverride None = new();
+
+        [System.Text.Json.Serialization.JsonIgnore]
+        public bool IsEmpty => MaxC is null && ResumeC is null && !Watchdog && !RequireSensor;
+
+        /// <summary>一句话描述这一次要传什么（CLI 回显、TUI 提示共用，措辞对齐 F10 第 9 项）。</summary>
+        public string Describe()
+        {
+            var parts = new List<string>();
+            if (MaxC is { } maxC)
+            {
+                parts.Add($"{maxC}℃ 暂停 / 回落 {(ResumeC is { } r ? r : Math.Max(1, maxC - 8))}℃");
+            }
+            else if (ResumeC is { } resumeOnly)
+            {
+                parts.Add($"恢复 {resumeOnly}℃（阈值用当前设置）");
+            }
+            parts.Add(Watchdog ? "编码中也挂起" : "仅文件之间");
+            if (RequireSensor) parts.Add("读不到温度就停");
+            return string.Join(" · ", parts);
+        }
+
+        /// <summary>
+        /// 落到批次之前的一次自洽检查。引擎那边会 throw（Watchdog 缺阈值、回差 ≥ 阈值），
+        /// 而那已经是派发时——整批会失败，所以提前在入队前拦下来。
+        /// 返回 null = 没问题；否则是一句给用户看的话。
+        /// </summary>
+        public string? Problem(BatchSettings defaults)
+        {
+            if (IsEmpty) return null;
+            var maxC = MaxC ?? defaults.ThermalMaxC;
+            var resumeC = ResumeC ?? defaults.ThermalResumeC;
+            if (Watchdog && maxC <= 0)
+            {
+                return "--thermal-watchdog 是编码中的实时温控，必须有一个明确的暂停阈值：" +
+                       "加 --thermal-max-c 85（或在 TUI 里按 F10 第 9 项设好）后重试。";
+            }
+            if (RequireSensor && maxC <= 0)
+            {
+                // 引擎在阈值 ≤ 0 时直接跳过整套温控，--thermal-require-sensor 会变成静默空转。
+                return "--thermal-require-sensor 只在有阈值时才有意义：一起给 --thermal-max-c <N> 后重试。";
+            }
+            if (maxC > 0 && resumeC > 0 && resumeC >= maxC)
+            {
+                return $"恢复温度（{resumeC}℃）必须低于暂停阈值（{maxC}℃）：留 5~10 ℃ 的回差，" +
+                       "否则温度刚过阈值就会立刻恢复，等于没保护。";
+            }
+            return null;
+        }
+    }
+
+    /// <summary>把 <c>--thermal-*</c> 落进一份设置副本；一次性覆盖走这里，不碰默认设置。</summary>
+    public static void ApplyThermalOverride(BatchSettings settings, ThermalOverride thermal)
+    {
+        if (thermal.IsEmpty) return;
+        if (thermal.MaxC is { } maxC) settings.ThermalMaxC = maxC;
+        if (thermal.ResumeC is { } resumeC) settings.ThermalResumeC = resumeC;
+        if (thermal.Watchdog) settings.ThermalWatchdog = true;
+        if (thermal.RequireSensor) settings.ThermalRequireSensor = true;
+    }
+
+    /// <summary>
     /// V3.29.17/18：危险开关（`--overwrite` 覆盖已有产物、`--replace-untracked` 覆盖无清单产物）
     /// 都只作用于**这一次建的批次**，绝不写默认设置。默认设置里一旦粘住，之后每次运行都会
     /// 悄悄覆盖别人/自己的产物，而没有任何地方会把它清零；要长期这么跑，用 TUI 的 F10 显式设置。
@@ -1456,14 +1578,18 @@ public static class Program
     /// V3.29.107：GPU 利用率开关同属一次性，一起并入这份克隆。
     /// </summary>
     public static BatchSettings? OneShotOverrides(QueueService service, bool overwrite, bool replaceUntracked,
-        GpuUtilOverride? gpuUtil = null)
+        GpuUtilOverride? gpuUtil = null, ThermalOverride? thermal = null)
     {
         var gpu = gpuUtil ?? GpuUtilOverride.None;
-        if (!overwrite && !replaceUntracked && gpu.IsEmpty) return null;
+        var heat = thermal ?? ThermalOverride.None;
+        if (!overwrite && !replaceUntracked && gpu.IsEmpty && heat.IsEmpty) return null;
         var settings = service.ViewSnapshot().Defaults.Clone();
         if (overwrite) settings.ConflictPolicy = "overwrite";
         if (replaceUntracked) settings.VideoReplaceUntracked = true;
         ApplyGpuUtilOverride(settings, gpu);
+        // V3.29.109：温度保护同属一次性；Watchdog/RequireSensor 都要求有阈值，调用方要先用
+        // ThermalOverride.Problem(defaults) 拦一次，否则这里只能落一个引擎会拒的组合。
+        ApplyThermalOverride(settings, heat);
         return settings;
     }
 
@@ -1610,7 +1736,13 @@ public static class Program
 
             // -y 已经表示"按默认答案走"，所以混合输入不再拦：等价于在 TUI 的确认卡上按 Enter。
             // V3.29.18：覆盖类开关走"一次性设置"，与上面那份快照互不干扰（它们压根不写默认设置）。
-            var outcome = service.Add(inputs, settings: OneShotOverrides(service, parsed.Overwrite, parsed.ReplaceUntracked, parsed.GpuUtil),
+            // V3.29.109：温控的自洽检查同样要在入队前做（引擎派发时才 throw 会让整批失败）。
+            if (parsed.Thermal is { IsEmpty: false } && parsed.Thermal.Problem(defaults) is { } thermalProblem)
+            {
+                Console.Error.WriteLine(thermalProblem);
+                return 2;
+            }
+            var outcome = service.Add(inputs, settings: OneShotOverrides(service, parsed.Overwrite, parsed.ReplaceUntracked, parsed.GpuUtil, parsed.Thermal),
                 forceUnstable: parsed.Flags.Contains("--force-unstable"), allowMixedKinds: true);
             if (outcome.AcceptedCount == 0)
             {
@@ -1623,6 +1755,12 @@ public static class Program
                 Console.WriteLine(outcome.BatchCreated
                     ? $"GPU 利用率（本批）：{parsed.GpuUtil.Describe()}"
                     : "GPU 利用率（本批）：未生效——本批设置在建批时就冻结了；要改请用 TUI 的 F10 第 10/11 项。");
+            }
+            if (parsed.Thermal is { IsEmpty: false })
+            {
+                Console.WriteLine(outcome.BatchCreated
+                    ? $"温度保护（本批）：{parsed.Thermal.Describe()}"
+                    : "温度保护（本批）：未生效——本批设置在建批时就冻结了；要改请用 TUI 的 F10 第 9 项。");
             }
 
             var batch = service.ViewSnapshot().CurrentBatch;
@@ -1758,7 +1896,7 @@ public static class Program
     private static int AddCommand(string stateDir, string repoRoot, string logDir, List<string> paths,
         int? chunkSize, string? mode, string? output, string? outputMode, bool overwrite, string? order,
         bool forceUnstable = false, string? audioFallback = null, bool replaceUntracked = false,
-        string? manifestDir = null, GpuUtilOverride? gpuUtil = null)
+        string? manifestDir = null, GpuUtilOverride? gpuUtil = null, ThermalOverride? thermal = null)
     {
         var inputs = new List<string>();
         foreach (var p in paths) inputs.AddRange(MediaKinds.SplitInputLine(p));
@@ -1774,7 +1912,7 @@ public static class Program
         // 不再"给了它就不转发、改为抢锁"（那时有实例在跑时会直接拒绝，用户只能先关 TUI）。
         // V3.29.107：--gpu-util-* 也一样跟着走，否则"有没有 TUI 在跑"会让同一条命令行为不同。
         var request = new QueueAddRequest(inputs.ToArray(), mode, output, outputMode, chunkSize, overwrite,
-            order, audioFallback, forceUnstable, replaceUntracked, manifestDir, gpuUtil);
+            order, audioFallback, forceUnstable, replaceUntracked, manifestDir, gpuUtil, thermal);
         if (TrySendToRunningInstance(stateDir, request) is { } remote)
         {
             Console.WriteLine(remote.Message);
@@ -1827,7 +1965,13 @@ public static class Program
                 Console.Error.WriteLine("还没选输出方式：加 --out <目录>（镜像到指定目录）或 --here（输出到源目录、产物另起名）后重试。");
                 return 2;
             }
-            var outcome = service.Add(inputs, settings: OneShotOverrides(service, overwrite, replaceUntracked, gpuUtil), forceUnstable: forceUnstable);
+            // V3.29.109：温控的自洽检查放在入队之前——引擎要到派发时才 throw，那时整批已经建好了。
+            if (thermal is { IsEmpty: false } && thermal.Problem(defaults) is { } thermalProblem)
+            {
+                Console.Error.WriteLine(thermalProblem);
+                return 2;
+            }
+            var outcome = service.Add(inputs, settings: OneShotOverrides(service, overwrite, replaceUntracked, gpuUtil, thermal), forceUnstable: forceUnstable);
             Console.WriteLine(outcome.Message);
             Console.WriteLine($"模式：{Modes.Describe(defaults.Mode)}");
             Console.WriteLine($"输出方式：{OutputModeText(defaults)}");
@@ -1837,6 +1981,12 @@ public static class Program
                 Console.WriteLine(outcome.BatchCreated
                     ? $"GPU 利用率（本批）：{gpuUtil.Describe()}"
                     : $"GPU 利用率（本批）：未生效——这一批已经建好了，它的设置在建批时就冻结了。要改当前批次请用 TUI 的 F10 第 10/11 项。");
+            }
+            if (thermal is { IsEmpty: false })
+            {
+                Console.WriteLine(outcome.BatchCreated
+                    ? $"温度保护（本批）：{thermal.Describe()}"
+                    : "温度保护（本批）：未生效——这一批已经建好了，它的设置在建批时就冻结了。要改当前批次请用 TUI 的 F10 第 9 项。");
             }
             if (overwrite || replaceUntracked)
             {

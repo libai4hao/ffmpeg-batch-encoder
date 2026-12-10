@@ -2925,7 +2925,14 @@ public static class QueueTui
         {
             // 传 ct：界面关闭时这次扫描必须能被取消，否则关闭序列要白等一次完整的大目录扫描。
             // V3.29.107：--gpu-util-* 跟着请求体过来，和 CLI 本机入队走同一条一次性覆盖。
-            outcome = service.Add(paths, settings: Program.OneShotOverrides(service, request.Overwrite, request.ReplaceUntracked, request.GpuUtil),
+            // V3.29.109：--thermal-* 同样；它的自洽检查（阈值/回差）必须在这里先做，
+            // 否则要等派发时引擎 throw，整批已经建好了。
+            if (request.Thermal is { IsEmpty: false }
+                && request.Thermal.Problem(service.ViewSnapshot().Defaults) is { } thermalProblem)
+            {
+                return Program.QueueAddResponse.Fail(thermalProblem);
+            }
+            outcome = service.Add(paths, settings: Program.OneShotOverrides(service, request.Overwrite, request.ReplaceUntracked, request.GpuUtil, request.Thermal),
                 forceUnstable: request.ForceUnstable, cancellationToken: cancellationToken);
         }
         catch (OperationCanceledException)

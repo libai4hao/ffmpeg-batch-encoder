@@ -190,10 +190,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 250;
+    public const int CoreCheckCount = 255;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 273;
+    public const int EngineCheckCount = 278;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -4240,6 +4240,59 @@ public static class SelfTest
         Add("一次性覆盖", "GPU 利用率开关随管道请求体过一遍 JSON 不丢字段",
             gpuBack?.GpuUtil is { Observe: true, MaxPercent: 55, Downshift: false } && !gpuBack.GpuUtil.IsEmpty,
             gpuEnvelope);
+
+        // V3.29.109：--thermal-* 一次性开关。与 GPU 那组同一套要求，另加一条这台机器特有的坑：
+        // 引擎在阈值 ≤ 0 时整套温控直接跳过，RequireSensor/Watchdog 会变成静默空转或派发即拒，
+        // 所以"有开关没阈值"必须在入队前就被拦下来。
+        var thermalParsed = Program.Parse(new[] { "add", @"D:\in", "--out", @"D:\out",
+            "--thermal-max-c", "85", "--thermal-resume-c", "77",
+            "--thermal-watchdog", "--thermal-require-sensor" });
+        Add("一次性覆盖", "温度保护开关解析：阈值/回差/两个开关都落到同一个覆盖对象",
+            thermalParsed.Error is null && thermalParsed.Thermal is
+            { MaxC: 85, ResumeC: 77, Watchdog: true, RequireSensor: true },
+            thermalParsed.Error ?? System.Text.Json.JsonSerializer.Serialize(thermalParsed.Thermal));
+
+        var thermalOutOfRange = Program.Parse(new[] { "add", @"D:\in", "--out", @"D:\out", "--thermal-max-c", "130" });
+        var thermalBadResume = Program.Parse(new[] { "add", @"D:\in", "--out", @"D:\out", "--thermal-resume-c", "0" });
+        Add("一次性覆盖", "温度保护开关越界在命令行就拒（阈值 130 / 回差 0），不留给引擎 throw",
+            thermalOutOfRange.Error is not null && thermalOutOfRange.Error.Contains("1~120")
+            && thermalBadResume.Error is not null && thermalBadResume.Error.Contains("1~120"),
+            $"阈值130={thermalOutOfRange.Error ?? "未拒"}；回差0={thermalBadResume.Error ?? "未拒"}");
+
+        var defaultsBeforeThermal = oneShotService.ViewSnapshot().Defaults.Clone();
+        var thermalSettings = Program.OneShotOverrides(oneShotService, overwrite: false, replaceUntracked: false,
+            gpuUtil: null, new Program.ThermalOverride(MaxC: 85, Watchdog: true));
+        var defaultsAfterThermal = oneShotService.ViewSnapshot().Defaults;
+        Add("一次性覆盖", "温度保护开关只进本次批次设置，默认设置一位都不动",
+            thermalSettings is { ThermalMaxC: 85, ThermalWatchdog: true }
+            && defaultsAfterThermal.ThermalMaxC == defaultsBeforeThermal.ThermalMaxC
+            && defaultsAfterThermal.ThermalWatchdog == defaultsBeforeThermal.ThermalWatchdog
+            && defaultsBeforeThermal.ThermalMaxC == 0 && !defaultsBeforeThermal.ThermalWatchdog,
+            $"本次 maxC={thermalSettings?.ThermalMaxC}/watchdog={thermalSettings?.ThermalWatchdog}；" +
+            $"默认 maxC={defaultsBeforeThermal.ThermalMaxC}→{defaultsAfterThermal.ThermalMaxC}");
+
+        var watchdogNoThreshold = new Program.ThermalOverride(Watchdog: true)
+            .Problem(new BatchSettings());
+        var sensorNoThreshold = new Program.ThermalOverride(RequireSensor: true)
+            .Problem(new BatchSettings());
+        var resumeAboveMax = new Program.ThermalOverride(MaxC: 80, ResumeC: 82)
+            .Problem(new BatchSettings());
+        var thermalOk = new Program.ThermalOverride(MaxC: 85).Problem(new BatchSettings());
+        Add("一次性覆盖", "温控缺阈值 / 回差 ≥ 阈值在入队前就拦（引擎要到派发才 throw）",
+            watchdogNoThreshold is not null && watchdogNoThreshold.Contains("必须有一个明确的暂停阈值")
+            && sensorNoThreshold is not null && sensorNoThreshold.Contains("只在有阈值时才有意义")
+            && resumeAboveMax is not null && resumeAboveMax.Contains("必须低于暂停阈值")
+            && thermalOk is null,
+            $"缺阈值={watchdogNoThreshold ?? "未拦"}；回差倒挂={resumeAboveMax ?? "未拦"}；合法={thermalOk ?? "通过"}");
+
+        var thermalEnvelope = System.Text.Json.JsonSerializer.Serialize(
+            new Program.QueueAddRequest(new[] { @"D:\in" }, "video", null, "source", null, false, null, null, false, false,
+                ManifestDir: null, GpuUtil: null, Thermal: new Program.ThermalOverride(MaxC: 85, RequireSensor: true)),
+            Program.PipeJson);
+        var thermalBack = System.Text.Json.JsonSerializer.Deserialize<Program.QueueAddRequest>(thermalEnvelope, Program.PipeJson);
+        Add("一次性覆盖", "温度保护开关随管道请求体过一遍 JSON 不丢字段",
+            thermalBack?.Thermal is { MaxC: 85, RequireSensor: true, Watchdog: false } && !thermalBack.Thermal.IsEmpty,
+            thermalEnvelope);
     }
 
     // ---------------- 真实引擎端到端 ----------------
