@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 33
+# TEST-COUNT: 35
 # 利用率限载回归（V3.29.99，V3.29.103 增降档状态机）。
 #
 # 三段：
@@ -172,5 +172,34 @@ $badDownshift = & pwsh -NoProfile -File $compress -InputPath $shortSrc -OutputPa
 Assert-That ($LASTEXITCODE -ne 0 -and ($badDownshift -join "`n") -match "GpuUtilDownshift") "只开 -GpuUtilDownshift 被拒（退出码 $LASTEXITCODE）"
 
 if (-not $KeepWorkDirectory) { Remove-Item -LiteralPath $WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue }
+
+# V3.29.108：PDH 的"样本数据无效"是瞬时错误，必须就地重试，而不是让这一拍作废
+# （真机节流实测碰到过：一次失败就整文件放弃利用率判定）。用同名函数盖住 cmdlet 来注入。
+# 这两条必须放在最后：引擎在本进程里跑，盖住的 Get-Counter 会影响它。
+$global:FbeCounterCalls = 0
+function global:Get-Counter {
+    param([Parameter(ValueFromRemainingArguments)][object[]]$Rest)
+    $global:FbeCounterCalls++
+    if ($global:FbeCounterCalls -lt 3) { throw "其中一个性能计数器样本中的数据无效" }
+    return [pscustomobject]@{ CounterSamples = @() }
+}
+$retried = $null
+$retryThrew = $false
+try { $retried = Get-GpuVideoEncodePercent -ProcessId $deadPid } catch { $retryThrew = $true }
+Remove-Item function:global:Get-Counter -ErrorAction SilentlyContinue
+Assert-That (-not $retryThrew -and $null -eq $retried -and $global:FbeCounterCalls -eq 3) "瞬时无效样本会重试（第 3 次成功即返回，调用 $global:FbeCounterCalls 次）"
+
+$global:FbeCounterCalls = 0
+function global:Get-Counter {
+    param([Parameter(ValueFromRemainingArguments)][object[]]$Rest)
+    $global:FbeCounterCalls++
+    throw "其中一个性能计数器样本中的数据无效"
+}
+$allFailThrew = $false
+$allFailMessage = ""
+try { $null = Get-GpuVideoEncodePercent -ProcessId $deadPid } catch { $allFailThrew = $true; $allFailMessage = $_.Exception.Message }
+Remove-Item function:global:Get-Counter -ErrorAction SilentlyContinue
+Assert-That ($allFailThrew -and $global:FbeCounterCalls -eq 3 -and $allFailMessage -like '*样本中的数据无效*') "连续三次失败才抛，且抛的是原始异常（调用 $global:FbeCounterCalls 次）"
+
 Write-Host ""
 Write-Host "利用率限载检验：PASS $assertions / FAIL 0（共 $assertions 项）"

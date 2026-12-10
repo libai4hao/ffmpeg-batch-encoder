@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.107
+Package version: 3.29.108
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.107): 队列前端补 9 个 `--gpu-util-*` 一次性开关，引擎侧无改动。解析值全部走 GpuUtilOverride（数值 null = 不传，走引擎默认），越界在命令行就拒（阈值 50~100、采样 15~600、AfterFiles 1~20、QP/CRF 步长 1~8、档数 1~4）；只给 --gpu-util-downshift 时自动补观测（否则引擎启动即拒）；开关只进本次入队建的批次，不写默认设置，批次已建好时命令会明说未生效。开关随管道请求体一起过去，add / -y / 交互式 TUI 三条入口行为一致。selftest 245 → 250 / 268 → 273（+5：解析、越界拒绝、只进批次不污染默认、降档自动补观测、管道 JSON 往返），契约 140 项不变。
+Consistency (V3.29.108): 采样读数加就地表级重试，无参数与行为变化。真机节流实测撞到 PDH 的"其中一个性能计数器样本中的数据无效"：`\GPU Engine(*)` 有几百到近千个实例、实例表随进程起落变动，这类错误是瞬时的，但以前一次失败就让这一拍作废，整文件的利用率判定直接放弃（队列侧真机跑出过一次）。现在 Get-GpuVideoEncodePercent 内部重试 3 次（每次间隔 200ms），全失败才抛最后一次异常，调用方仍然只记账、不中断编码。压测：裸 Get-Counter 20 次失败 1 次（5%），带重试的函数 20 次 0 失败。Test-Gpu-Util-Guard 33 → 35 项。selftest 250 / --engines 273 与契约 140 项不变。

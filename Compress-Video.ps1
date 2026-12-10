@@ -989,7 +989,20 @@ function Get-GpuVideoEncodePercent {
     # 只算编码引擎：解码在 CPU 时 VideoDecode 是空的，三者相加会把更省电的路径误判成过载。
     [CmdletBinding()]
     param([Parameter(Mandatory)][int]$ProcessId)
-    $counter = Get-Counter '\GPU Engine(*)\Utilization Percentage' -ErrorAction Stop
+    # V3.29.108：`\GPU Engine(*)` 有几百到近千个实例、实例表随进程起落不断变动，PDH 偶尔会抛
+    # "其中一个性能计数器样本中的数据无效"。这类错误是瞬时的，下一拍重采通常就好；以前一次失败
+    # 就让这一拍作废（真机节流实测碰到过：整文件的利用率判定直接放弃）。这里就地重试 3 次，
+    # 全失败才把最后一次的异常抛给调用方（那边仍然只记账、不中断编码）。
+    $counter = $null
+    $lastError = $null
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try { $counter = Get-Counter '\GPU Engine(*)\Utilization Percentage' -ErrorAction Stop; break }
+        catch {
+            $lastError = $_
+            if ($attempt -lt 3) { Start-Sleep -Milliseconds 200 }
+        }
+    }
+    if ($null -eq $counter) { throw $lastError }
     $samples = @($counter.CounterSamples)
     # 计数器集读得到、但这个进程一个 GPU 引擎实例都没有（纯 CPU 跑 x265 就是这样）= 占用 0，
     # 不是"读不到"。两者混为一谈的话，每晚跑 CPU 编码都会刷一条假的"读不到计数器"告警。
