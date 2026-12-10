@@ -1,6 +1,6 @@
 ﻿# CLI 与 TUI 使用文档
 
-适用版本：V3.29.102（2026-12-10）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
+适用版本：V3.29.103（2026-12-10）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
 
 ## 0. 先说结论：引擎脚本没有交互，队列前端是独立的 TUI
 
@@ -352,7 +352,7 @@ result 字段：`exitCode`、`status`（`completed` / `failed` / `cancelled`）�
 
 | 脚本 | 关键参数 |
 |---|---|
-| `Compress-Video.ps1` | `-InputPath -InputListPath -OutputPath -OutputMode -Profile -Encoder -CRF -Preset -Recursive -Plan -MaxHeight -MaxShortEdge -MinGainPercent -Thumbnail -InterlacePolicy -StallTimeoutSeconds -VerifyTimeoutSeconds -ProbeTimeoutSeconds -NoProgress -ExitWithCode`；温控 `-ThermalMaxC -ThermalRequireSensor -ThermalWatchdog -ThermalWatchdogPollSeconds -ThermalWatchdogMaxPauseSeconds`（编码中实时温控见 README「编码中实时温控」）；利用率 `-GpuUtilObserve -GpuUtilWatchdog -GpuUtilMaxPercent -GpuUtilPollSeconds -GpuUtilDutyOffSeconds -GpuUtilDutyOnSeconds`（见 README「GPU 利用率限载」，默认全关） |
+| `Compress-Video.ps1` | `-InputPath -InputListPath -OutputPath -OutputMode -Profile -Encoder -CRF -Preset -Recursive -Plan -MaxHeight -MaxShortEdge -MinGainPercent -Thumbnail -InterlacePolicy -StallTimeoutSeconds -VerifyTimeoutSeconds -ProbeTimeoutSeconds -NoProgress -ExitWithCode`；温控 `-ThermalMaxC -ThermalRequireSensor -ThermalWatchdog -ThermalWatchdogPollSeconds -ThermalWatchdogMaxPauseSeconds`（编码中实时温控见 README「编码中实时温控」）；利用率 `-GpuUtilObserve -GpuUtilWatchdog -GpuUtilMaxPercent -GpuUtilPollSeconds -GpuUtilDutyOffSeconds -GpuUtilDutyOnSeconds -GpuUtilDownshift -GpuUtilDownshiftAfterFiles -GpuUtilDownshiftQpStep -GpuUtilDownshiftCrfStep -GpuUtilDownshiftMaxSteps`（见 README「GPU 利用率限载」，默认全关；降档需同时开观测或节流） |
 | `Run-NightBatch.ps1` | `-ConfigPath -LiveInput -MovieInput -MmdInput -OutputRoot -Recursive -NoProgress`（其余按任务清单透传给视频引擎） |
 | `Compress-Image.ps1` | `-InputPath -OutputPath -OutputMode -Profile -TargetFormat -Quality -MaxLongEdge -AlphaBackground -MaxWorkers -WhatIf -RequireCompleteFile -VipsPath -ExitWithCode` |
 | `Compress-Audio.ps1` | `-InputPath -InputListPath -OutputPath -OutputMode -Preset -AudioMinGainPercent -WhatIf -ExitWithCode` |

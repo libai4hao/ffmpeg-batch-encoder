@@ -1,5 +1,13 @@
-# Changelog
+﻿# Changelog
 
+## V3.29.103 — 越线后对后续文件自动降档（第 9 条收尾）（2026-12-10）
+
+- **缺口**：节流（V3.29.99）只把**当前**这一次的负载压下去。卡还是热的、风扇还没转够，同一批里的下一个文件一开编又顶到 100%，于是整批就在"顶上去 → 挂 20 秒 → 再顶上去"之间来回。对长视频批次来说这是常态，不是偶发。
+- **改法**：`-GpuUtilDownshift`（默认关）。连续 `-GpuUtilDownshiftAfterFiles`（默认 2）个文件都有越线记录时，后续文件的参数抬一档：AMF QP `+ -GpuUtilDownshiftQpStep`（默认 4）、x265 CRF `+ -GpuUtilDownshiftCrfStep`（默认 2），最多 `-GpuUtilDownshiftMaxSteps`（默认 2）档；中间只要有一个文件没越线就清零重新数，但**已降的档不回收**——同批产物质量忽高忽低比整体差一档更难接受。
+- **落在哪**：每个文件开头、`$currentEncoderParamHash` 之前。"上一个文件越线了几次"用计数器差值算（`$script:GpuUtilHighCount` 减文件开始时的快照），所以不需要动主循环的形状。规则抽成纯函数 `Get-GpuDownshiftUpdate`，理由和 `Get-GpuUtilVerdict` 一样：真显卡上凑不出"连续两个文件都越线"的剧本。
+- **清单语义**：降档值就是本文件的**请求参数**（清单、CSV、ffmpeg 参数三处一致）。所以在凉机器上重跑时指纹对不上，会按全画质重压——这是想要的：降档是当时负载的妥协，不该固化成永久画质损失。
+- **不许假开**：只给 `-GpuUtilDownshift` 而没开 `-GpuUtilObserve`/`-GpuUtilWatchdog` 时一个计数器都不会读，连续越线数永远是 0，开关会静默失效——启动即 throw。
+- **实测**（台式机）：`Test-Gpu-Util-Guard.ps1` 19 → **29 项**（新增降档纯函数 6 项、默认不降档 1 项、"只开降档被拒" 1 项、"降档接在逐文件流程且早于参数哈希"的接线断言 1 项），29/29 通过；`selftest` 242 / `--engines` 265 不变，契约 140 项不变。
 ## V3.29.102 — 依赖维护：把带高危告警的 System.Text.Json 抬到修补版（2026-12-10）
 
 - **现象**：每次 `dotnet build` 都刷两条 `NU1903: 包 "System.Text.Json" 11.0.0 具有已知的高严重性漏洞`。它不是本仓直接引用，而是 `Terminal.Gui` 2.6.0 传递带进来的，所以升 Terminal.Gui 之前它一直在。

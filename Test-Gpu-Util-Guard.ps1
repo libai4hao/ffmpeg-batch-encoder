@@ -1,6 +1,6 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 19
-# 利用率限载回归（V3.29.99）。
+# TEST-COUNT: 29
+# 利用率限载回归（V3.29.99，V3.29.103 增降档状态机）。
 #
 # 三段：
 #   A. 判定规则：越线要连续两拍（单拍 95% 只是观察），回落到 阈值-10 才算解除，中间地带保持原状。
@@ -58,6 +58,30 @@ Assert-That ((Get-GpuUtilVerdict -Percent 80 -MaxPercent 90 -Streak 1) -eq "clea
 Assert-That ((Get-GpuUtilVerdict -Percent 81 -MaxPercent 90 -Streak 1) -eq "hold") "回差内侧（81%）保持原状，避免抖动"
 Assert-That ((Get-GpuUtilVerdict -Percent 95 -MaxPercent 90 -Streak 1 -RequiredStreak 3) -eq "hold") "RequiredStreak 可调：要第三次才算"
 
+# ---- A2. 降档状态机（V3.29.103） ----
+# 和判定规则同一个理由：真机上凑不出"连续两个文件都越线"的剧本，规则必须能单独验。
+. ([scriptblock]::Create((Get-FunctionText $compress "Get-GpuDownshiftUpdate")))
+$d1 = Get-GpuDownshiftUpdate -HighInFile $true -Streak 0 -Steps 0 -AfterFiles 2 -MaxSteps 2
+Assert-That ($d1.Streak -eq 1 -and $d1.Steps -eq 0 -and -not $d1.Downshifted) "只越线一个文件不降档（只是记住连续数 1）"
+$d2 = Get-GpuDownshiftUpdate -HighInFile $true -Streak 1 -Steps 0 -AfterFiles 2 -MaxSteps 2
+Assert-That ($d2.Steps -eq 1 -and $d2.Downshifted -and $d2.Streak -eq 0) "连续第二个文件越线降一档，并重新开始数"
+$d3 = Get-GpuDownshiftUpdate -HighInFile $false -Streak 1 -Steps 1 -AfterFiles 2 -MaxSteps 2
+Assert-That ($d3.Streak -eq 0 -and $d3.Steps -eq 1 -and -not $d3.Downshifted) "没越线的文件清零连续数，但已降的档不回收"
+$d4 = Get-GpuDownshiftUpdate -HighInFile $true -Streak 1 -Steps 2 -AfterFiles 2 -MaxSteps 2
+Assert-That ($d4.Steps -eq 2 -and -not $d4.Downshifted) "顶到 MaxSteps 后不再降（画质不再赔）"
+$d5 = Get-GpuDownshiftUpdate -HighInFile $true -Streak 1 -Steps 0 -AfterFiles 3 -MaxSteps 2
+Assert-That ($d5.Steps -eq 0 -and $d5.Streak -eq 2 -and -not $d5.Downshifted) "AfterFiles=3 时第二个文件还不降（连续数到 2）"
+$d5b = Get-GpuDownshiftUpdate -HighInFile $true -Streak 2 -Steps 0 -AfterFiles 3 -MaxSteps 2
+Assert-That ($d5b.Steps -eq 1 -and $d5b.Downshifted) "AfterFiles=3 时第三个文件才降一档"
+$d6 = Get-GpuDownshiftUpdate -HighInFile $true -Streak 0 -Steps 0 -AfterFiles 1 -MaxSteps 2
+Assert-That ($d6.Steps -eq 1 -and $d6.Downshifted) "AfterFiles=1 时每个越线文件都立刻降一档"
+
+# 纯函数再对也没用，得确认它真被逐文件流程调用了：文件开始时算一次、并在哈希之前落定参数。
+$oneText = Get-FunctionText $compress "Invoke-One"
+$downshiftCallAt = $oneText.IndexOf("Get-GpuDownshiftUpdate")
+$hashAt = $oneText.IndexOf('$currentEncoderParamHash = Get-StringSha256')
+Assert-That ($downshiftCallAt -gt 0 -and $hashAt -gt $downshiftCallAt -and $oneText.Contains("gpu-util-downshift")) "降档在逐文件流程里、且在参数哈希之前生效"
+
 # ---- B. 读数不抛 ----
 . ([scriptblock]::Create((Get-FunctionText $compress "Get-GpuVideoEncodePercent")))
 . (Join-Path $PSScriptRoot "Measure-Gpu-Counters.ps1") -LibraryOnly
@@ -107,6 +131,7 @@ New-Item -ItemType Directory -Force -Path $shortSrc | Out-Null
 $off = Invoke-Batch -Name "off" -ExtraArguments @()
 Assert-That ($null -ne $off.Summary) "默认批次跑完并给出 batch-summary"
 Assert-That ($off.Summary.gpuUtilObserve -eq $false -and $off.Summary.gpuUtilWatchdog -eq $false) "默认两个开关都是关"
+Assert-That ($off.Summary.gpuUtilDownshift -eq $false -and $off.Summary.gpuUtilDownshiftCount -eq 0 -and $off.Summary.gpuUtilDownshiftSteps -eq 0) "默认不降档（字段为假、级数 0、次数 0）"
 $offEvents = Join-Path $off.LogDirectory (Get-ChildItem -LiteralPath $off.LogDirectory -Filter "events-*.jsonl" | Select-Object -First 1).Name
 Assert-That (-not (Select-String -LiteralPath $offEvents -Pattern "gpu-util-watchdog-armed" -Quiet)) "默认不装看门狗（事件流里没有 armed）"
 
@@ -128,6 +153,10 @@ $badRun = & pwsh -NoProfile -File $compress -InputPath $shortSrc -OutputPath (Jo
 Assert-That ($LASTEXITCODE -ne 0) "阈值 40% 越界被拒（退出码 $LASTEXITCODE）"
 $badPoll = & pwsh -NoProfile -File $compress -InputPath $shortSrc -OutputPath (Join-Path $WorkDirectory "out-bad2") -GpuUtilPollSeconds 10 2>&1
 Assert-That ($LASTEXITCODE -ne 0) "采样间隔 10 秒越界被拒（退出码 $LASTEXITCODE）"
+
+# 降档依赖占用数据：没开观测/节流却要降档，等于开了个永远不生效的开关，必须启动即拒。
+$badDownshift = & pwsh -NoProfile -File $compress -InputPath $shortSrc -OutputPath (Join-Path $WorkDirectory "out-bad3") -GpuUtilDownshift 2>&1
+Assert-That ($LASTEXITCODE -ne 0 -and ($badDownshift -join "`n") -match "GpuUtilDownshift") "只开 -GpuUtilDownshift 被拒（退出码 $LASTEXITCODE）"
 
 if (-not $KeepWorkDirectory) { Remove-Item -LiteralPath $WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue }
 Write-Host ""

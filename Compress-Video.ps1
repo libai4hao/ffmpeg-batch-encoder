@@ -174,6 +174,13 @@ param(
     [ValidateRange(15,600)][int]$GpuUtilPollSeconds = 30,
     [ValidateRange(5,600)][int]$GpuUtilDutyOffSeconds = 20,
     [ValidateRange(5,600)][int]$GpuUtilDutyOnSeconds = 40,
+    # V3.29.103：越线后对**后续文件**降档（默认关）。连续 N 个文件都有越线就把 QP/CRF 抬一档，
+    # 最多抬 MaxSteps 档，遇到一个不越线的文件就清零。只影响之后开始的文件，不改已编码产物。
+    [switch]$GpuUtilDownshift,
+    [ValidateRange(1,20)][int]$GpuUtilDownshiftAfterFiles = 2,
+    [ValidateRange(1,8)][int]$GpuUtilDownshiftQpStep = 4,
+    [ValidateRange(1,8)][int]$GpuUtilDownshiftCrfStep = 2,
+    [ValidateRange(1,4)][int]$GpuUtilDownshiftMaxSteps = 2,
     [switch]$NoProgress,
     [switch]$VerifyExistingDecode,
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1,
@@ -333,8 +340,11 @@ if ($ThermalWatchdog -and $ThermalMaxC -le 0) {
 if ($GpuUtilObserve -or $GpuUtilWatchdog) {
     . (Join-Path $PSScriptRoot 'Measure-Gpu-Counters.ps1') -LibraryOnly
 }
-
-
+# 降档要有账可算：没开观测也没开节流时，一次 GPU 计数器都不会读，连续越线文件数永远是 0，
+# -GpuUtilDownshift 会静默不生效——这种"看着开了其实没开"的设置必须启动即拒。
+if ($GpuUtilDownshift -and -not ($GpuUtilObserve -or $GpuUtilWatchdog)) {
+    throw "已指定 -GpuUtilDownshift，但既没开 -GpuUtilObserve 也没开 -GpuUtilWatchdog：没有占用数据就没有降档依据。至少开一个。"
+}
 $script:VideoExtensions = @(".m2ts",".m2t",".mts",".mpegts",".webm",".mp4",".mkv",".mov",".avi",".wmv",".m4v",".ts",".flv",".mpg",".mpeg",".mpe",".m1v",".m2v",".3gp",".3g2",".vob",".ogv",".mxf",".asf",".f4v")
 
 function Test-VideoFileName([string]$Name) {
@@ -573,6 +583,13 @@ $script:GpuUtilHighCount = 0
 $script:GpuUtilPauseCount = 0
 # 成功采到数的次数：用来在测试里证明编码循环里真的按间隔采了，而不是只有开关被记下来。
 $script:GpuUtilSampleCount = 0
+# 降档状态（V3.29.103）：Streak = 连续越线文件数，Steps = 已降档级数（0 = 没降）。
+# HighCountAtFileStart 用来在每个文件开始时算出"上一个文件里越线了几次"——计数器只会加，
+# 差值就是那个文件自己的账。
+$script:GpuDownshiftStreak = 0
+$script:GpuDownshiftSteps = 0
+$script:GpuDownshiftCount = 0
+$script:GpuUtilHighCountAtFileStart = 0
 # 封面失败的计数：CSV 只有 Mode/Source/Bytes 三列（方案 §5.6），状态不上行，因此单独累计，
 # 供 summary.thumbnailFailed 使用。-Plan 与 none 模式不会触碰这个计数器。
 $script:ThumbnailFailedCount = 0
@@ -984,6 +1001,36 @@ function Get-GpuVideoEncodePercent {
         if ($key -eq 'videoencode' -or $key -eq 'video') { $sum += [double]$aggregate.Engine[$key] }
     }
     return [math]::Round($sum, 1)
+}
+
+function Get-GpuDownshiftUpdate {
+    # 降档状态机（V3.29.103），纯函数：不读计数器、不碰文件，只回答"这个文件之后该不该降、降到第几档"。
+    # 抽出来的理由和 Get-GpuUtilVerdict 一样——真显卡上凑不出"连续两个文件都越线"的剧本。
+    #   HighInFile   = 上一个文件里有没有越线（由计数器差值算出）
+    #   Streak       = 截至上一个文件的连续越线文件数
+    #   Steps        = 已经降了几档
+    # 规则：连续 AfterFiles 个文件都越线 → 降一档（最多 MaxSteps 档），然后把 streak 清零重新数；
+    # 任何一个文件没越线 → 立刻清零，不累计。
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][bool]$HighInFile,
+        [int]$Streak = 0,
+        [int]$Steps = 0,
+        [int]$AfterFiles = 2,
+        [int]$MaxSteps = 2
+    )
+    if (-not $HighInFile) {
+        return [pscustomobject]@{ Streak = 0; Steps = $Steps; Downshifted = $false }
+    }
+    $nextStreak = $Streak + 1
+    if ($nextStreak -ge $AfterFiles -and $Steps -lt $MaxSteps) {
+        return [pscustomobject]@{ Streak = 0; Steps = $Steps + 1; Downshifted = $true }
+    }
+    if ($nextStreak -ge $AfterFiles) {
+        # 已经顶到上限：继续压只会把画质赔进去，如实保持并继续数（上层据此只记日志、不再降）。
+        return [pscustomobject]@{ Streak = $nextStreak; Steps = $Steps; Downshifted = $false }
+    }
+    return [pscustomobject]@{ Streak = $nextStreak; Steps = $Steps; Downshifted = $false }
 }
 
 function Save-Report {
@@ -3498,6 +3545,24 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
     $actualEncoder = $Encoder
     $estimatedEncodeSeconds = 0.0; $estimateRealtimeFactor = 0.0; $estimateSampleElapsedSeconds = 0.0; $estimatedOutputBytes = 0.0; $estimatedReductionPercent = 0.0
     $estimatedBatchRemainingSeconds = 0.0; $estimatedBatchFinishAt = ""; $estimateCountedInBatchTotal = $false
+    # V3.29.103：按上一个文件的越线情况决定本文件要不要降档。必须在 $currentEncoderParamHash
+    # 与 $requested* 之前落定——清单里的 crf/QP、CSV、ffmpeg 参数三处必须读同一个值，否则续跑判定
+    # 与产物参数会对不上。降档值的语义是"请求参数"：这份产物就是按这个质量做的。
+    if ($GpuUtilDownshift) {
+        $highInLastFile = ($script:GpuUtilHighCount - $script:GpuUtilHighCountAtFileStart) -gt 0
+        $downshiftState = Get-GpuDownshiftUpdate -HighInFile $highInLastFile -Streak $script:GpuDownshiftStreak `
+            -Steps $script:GpuDownshiftSteps -AfterFiles $GpuUtilDownshiftAfterFiles -MaxSteps $GpuUtilDownshiftMaxSteps
+        $script:GpuDownshiftStreak = $downshiftState.Streak
+        $script:GpuDownshiftSteps = $downshiftState.Steps
+        $script:GpuUtilHighCountAtFileStart = $script:GpuUtilHighCount
+        if ($downshiftState.Downshifted) {
+            $script:GpuDownshiftCount++
+            $AmfQpI = [math]::Min(51, [int]$AmfQpI + $GpuUtilDownshiftQpStep)
+            $AmfQpP = [math]::Min(51, [int]$AmfQpP + $GpuUtilDownshiftQpStep)
+            $CRF = [math]::Min(51, [int]$CRF + $GpuUtilDownshiftCrfStep)
+            Write-Log ("连续 {0} 个文件 GPU 占用越线，对后续文件降档第 {1}/{2} 档：AMF QP {3}/{4}、x265 CRF {5} | 本文件 {6}/{7}" -f $GpuUtilDownshiftAfterFiles,$script:GpuDownshiftSteps,$GpuUtilDownshiftMaxSteps,$AmfQpI,$AmfQpP,$CRF,$Index,$Total) "WARN" "gpu-util-downshift" @{ source=$File.FullName; index=$Index; total=$Total; steps=$script:GpuDownshiftSteps; maxSteps=$GpuUtilDownshiftMaxSteps; amfQpI=$AmfQpI; amfQpP=$AmfQpP; crf=$CRF } -Key -Tone warn
+        }
+    }
     $currentEncoderParamHash = Get-StringSha256 (Get-EncoderParamSignature $Encoder $X265Pools $X265FrameThreads $CRF $Profile $AmfRateControl ([bool]$AmfVbaq) ([bool]$AmfPreAnalysis) $AmfQuality $AmfQpI $AmfQpP)
     # V3.29.12：低收益重试会就地抬高 $CRF/$AmfQpI/$AmfQpP。清单里的 crf 与 encoderParamHash 必须仍是"请求值"，
     # 否则同参数续跑会把重试产物判成 SKIPPED_STALE_EXISTING（x265 比对 crf，auto 比对重算的指纹）；
@@ -4584,7 +4649,7 @@ $gainGuardText = if ($MinGainPercent -gt 0) {
     if ($LowGainRetries -gt 0) { "$MinGainPercent%，不足不发布（不达标先自动更激进重试 $LowGainRetries 次）" } else { "$MinGainPercent%，不足不发布" }
 } else { "关闭（变大也发布）" }
 $coverGuardText = if ($CoverPolicy -eq "overwrite") { "覆盖（源有封面也抽帧替换）" } else { "保留原有（默认）" }
-$guardText = "收益门槛 $gainGuardText · 封面策略 $coverGuardText · 隔行 $(if ($InterlacePolicy -eq "auto") { "auto（bwdif 去隔行）" } else { "skip（保护性跳过）" }) · 预估采样 $(if ($EstimateSampleSeconds -gt 0) { "$EstimateSampleSeconds 秒" } else { "关闭" }) · 温控 $(if ($ThermalMaxC -gt 0) { "$ThermalMaxC℃ 停 / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃" } else { "关闭" }) · 编码中温控 $(if ($ThermalWatchdog) { "开（${ThermalWatchdogPollSeconds}s 采样 / 最长挂起 ${ThermalWatchdogMaxPauseSeconds}s）" } else { "关闭（只在文件之间检查）" }) · 利用率 $(if ($GpuUtilWatchdog) { "节流（≥${GpuUtilMaxPercent}% 停 ${GpuUtilDutyOffSeconds}s / 跑 ${GpuUtilDutyOnSeconds}s）" } elseif ($GpuUtilObserve) { "只观测（≥${GpuUtilMaxPercent}%）" } else { "关闭" }) · 挂起看门狗 $(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" })"
+$guardText = "收益门槛 $gainGuardText · 封面策略 $coverGuardText · 隔行 $(if ($InterlacePolicy -eq "auto") { "auto（bwdif 去隔行）" } else { "skip（保护性跳过）" }) · 预估采样 $(if ($EstimateSampleSeconds -gt 0) { "$EstimateSampleSeconds 秒" } else { "关闭" }) · 温控 $(if ($ThermalMaxC -gt 0) { "$ThermalMaxC℃ 停 / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃" } else { "关闭" }) · 编码中温控 $(if ($ThermalWatchdog) { "开（${ThermalWatchdogPollSeconds}s 采样 / 最长挂起 ${ThermalWatchdogMaxPauseSeconds}s）" } else { "关闭（只在文件之间检查）" }) · 利用率 $(if ($GpuUtilWatchdog) { "节流（≥${GpuUtilMaxPercent}% 停 ${GpuUtilDutyOffSeconds}s / 跑 ${GpuUtilDutyOnSeconds}s）" } elseif ($GpuUtilObserve) { "只观测（≥${GpuUtilMaxPercent}%）" } else { "关闭" }) · 降档 $(if ($GpuUtilDownshift) { "连续 ${GpuUtilDownshiftAfterFiles} 个文件越线后 QP+${GpuUtilDownshiftQpStep} / CRF+${GpuUtilDownshiftCrfStep}，最多 ${GpuUtilDownshiftMaxSteps} 档" } else { "关闭" }) · 挂起看门狗 $(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" })"
 Write-Log "本批任务：$resolvedInput → $($script:OutputRoot)（$modeText）| Profile=$Profile | $(if ($Plan) { "计划模式：只判定，不编码、不写产物" } else { "开始执行" })" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; lowGainRetries=$LowGainRetries; coverPolicy=$CoverPolicy; resumeFingerprint=$ResumeFingerprint; plan=[bool]$Plan; logDirectory=$script:LogFile } -Key -Tone batch
 Write-Log "编码策略：$policyText" "INFO" "batch-start-policy" @{ encoder=$Encoder; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; preset=$Preset; crf=$CRF } -Key -Tone decision
 Write-Log "保护策略：$guardText" "INFO" "batch-start-guard" @{ minGainPercent=$MinGainPercent; lowGainRetries=$LowGainRetries; coverPolicy=$CoverPolicy; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; thermalMaxC=$ThermalMaxC; stallTimeoutSeconds=$StallTimeoutSeconds } -Key -Tone decision
@@ -4732,6 +4797,9 @@ try {
     gpuUtilHighCount = [int]$script:GpuUtilHighCount
     gpuUtilPauseCount = [int]$script:GpuUtilPauseCount
     gpuUtilSampleCount = [int]$script:GpuUtilSampleCount
+    gpuUtilDownshift = [bool]$GpuUtilDownshift
+    gpuUtilDownshiftSteps = [int]$script:GpuDownshiftSteps
+    gpuUtilDownshiftCount = [int]$script:GpuDownshiftCount
         thermalEncodePauseCount = $script:ThermalEncodePauseCount
         thermalEncodeAbortCount = $script:ThermalEncodeAbortCount
         resumeFingerprint = $ResumeFingerprint
@@ -4882,6 +4950,9 @@ return [pscustomobject]@{
     gpuUtilHighCount = [int]$script:GpuUtilHighCount
     gpuUtilPauseCount = [int]$script:GpuUtilPauseCount
     gpuUtilSampleCount = [int]$script:GpuUtilSampleCount
+    gpuUtilDownshift = [bool]$GpuUtilDownshift
+    gpuUtilDownshiftSteps = [int]$script:GpuDownshiftSteps
+    gpuUtilDownshiftCount = [int]$script:GpuDownshiftCount
     thermalEncodePauseCount = [int]$script:ThermalEncodePauseCount
     thermalEncodeAbortCount = [int]$script:ThermalEncodeAbortCount
     exitCode = $global:FFmpegBatchExitCode
