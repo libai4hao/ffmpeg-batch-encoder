@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.101
+Package version: 3.29.102
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.101): V3.29.99/100 让利用率节流真能跑起来，但队列看不见它——ffmpeg 被挂起时界面静默几十秒，还可能被 60 秒无进度判定当成卡死。这一版补等待可见化：引擎在节流与恢复时写 gpu-util-wait / gpu-util-resume 进度记录（占用走独立 util 字段，percent 留空，否则进度条会跳回起点），EngineRunner 认这两个 stage、置 WaitingFor「利用率等待 94.5%」并刷新最近进度，恢复时清空。Write-QueueProgress 的 Percent 改为可空。selftest 242 / --engines 265。仍未做：越线后对后续文件自动降档。
+Consistency (V3.29.102): 纯依赖维护，无行为变化。Terminal.Gui 2.6.0 传递引入 System.Text.Json 11.0.0，而 11.0.0 命中 GHSA-jhxf-6qff-p2jg（高危），每次 dotnet build 都刷 NU1903。在 Fbe.Tui.csproj 直接引用 11.0.1（同一条线的修补版）把它抬上去，构建重新回到 0 警告。selftest 242 / --engines 265 不变。

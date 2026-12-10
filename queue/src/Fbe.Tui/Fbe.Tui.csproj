@@ -12,6 +12,10 @@
 
   <ItemGroup>
     <PackageReference Include="Terminal.Gui" Version="2.6.0" />
+    <!-- V3.29.102：钉住 System.Text.Json 的补丁版。Terminal.Gui 2.6.0 传递引入 11.0.0，
+         而 11.0.0 带 GHSA-jhxf-6qff-p2jg（高危），每次构建都刷 NU1903；11.0.1 是同一条线的
+         修补版，直接引用一次把它抬上去，比自己 fork 依赖干净。 -->
+    <PackageReference Include="System.Text.Json" Version="11.0.1" />
     <ProjectReference Include="..\Fbe.Queue.Core\Fbe.Queue.Core.csproj" />
   </ItemGroup>
 
