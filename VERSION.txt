@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.113
+Package version: 3.29.114
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.113): 新增 Compare-Quality-Curve.ps1：同一片源上跑 x265 CRF 与 AMF QP 两条阶梯（每点真编码），用 Measure-Quality 算 VMAF/SSIM/PSNR，输出 curve.csv 与等质量投影。关键坑写进代码：x265 点必须显式 -Encoder x265，否则 auto 在 8-bit SDR 上走 AMF，而 AMF 是 CQP、不看 CRF，CRF 20 与 28 会得到一模一样的结果（实测踩过）；阶梯参数用字符串收，避免 pwsh -File 把 "20,28" 当 2028。Test-Quality-Measure 17 → 24 项。selftest 核心 255 / --engines 278、契约 141 项不变。
+Consistency (V3.29.114): Measure-Gpu-Counters.ps1 新增 -FollowProcessId / -FollowProcessName / -FollowGraceSeconds，采样可跟随编码进程并在其退出（再宽限若干秒）后自动停，不再只靠固定 -DurationSeconds 兜底；停止判定抽成纯函数 Get-FollowVerdict（not-armed / running / duration-limit / waiting / never-seen / exited-grace / process-exited 七个分支），summary JSON 增 follow 块。Test-Gpu-Counters 111 → 114 项。selftest 核心 255 / --engines 278、契约 141 项不变。

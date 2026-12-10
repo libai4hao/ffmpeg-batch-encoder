@@ -24,6 +24,20 @@
 
 .PARAMETER DurationSeconds
     How long to sample. Use a value comfortably longer than the encode you want to observe.
+    With -FollowProcessId / -FollowProcessName this stays an upper bound: the sampler stops by
+    itself when the encode exits instead of burning the full window.
+
+.PARAMETER FollowProcessId
+    Follow this process and stop sampling once it exits (plus -FollowGraceSeconds). The process id
+    may not exist yet when the sampler starts? It must — use -FollowProcessName for that case.
+
+.PARAMETER FollowProcessName
+    Wait for the first process matching -ProcessName, then follow it. Sampling continues until that
+    process exits; -DurationSeconds remains the hard ceiling.
+
+.PARAMETER FollowGraceSeconds
+    How many extra seconds to keep sampling after the followed process exits (default 3, so the
+    last few GPU samples after the encoder drops its counters are not lost).
 
 .PARAMETER IntervalSeconds
     Target spacing between samples. Effective spacing is max(this, ~2 s counter query).
@@ -65,6 +79,12 @@ param(
     [string]$HwInfoSharedMemoryName = "Global\HWiNFO_SENS_SM2",
     [string]$ProcessName = "",
         [switch]$NoThermal,
+    # V3.29.114：跟随编码进程自动停。以前只有固定 -DurationSeconds：短批次白等、长批次采样不够。
+    # -FollowProcessId 跟一个已知 PID；-FollowProcessName 配合 -ProcessName 等第一个同名进程出现再跟。
+    # -DurationSeconds 仍是上限（防进程永不退出），进程退出后再多采 -FollowGraceSeconds 秒收尾。
+    [ValidateRange(0, 2147483647)][int]$FollowProcessId = 0,
+    [switch]$FollowProcessName,
+    [ValidateRange(0, 3600)][int]$FollowGraceSeconds = 3,
     # V3.29.99：点源本文件只为取函数（Compress-Video.ps1 的利用率看门狗用），不要在编码进程里
     # 顺手开一次 30 秒采样。不加这个开关时行为与以前完全一致。
     [switch]$LibraryOnly
@@ -73,6 +93,35 @@ param(
 $ErrorActionPreference = "Stop"
 # Display order only; the aggregation itself is dynamic (see Get-GpuEngineAggregate).
 $script:EngineOrder = @("3d", "video", "videodecode", "videoencode", "copy")
+
+function Get-FollowVerdict {
+    # Pure decision for the auto-stop loop (V3.29.114): kept separate from Get-Process so the
+    # boundary cases (grace window, never-seen, hard ceiling) are testable without real processes.
+    # ExitedSeconds < 0 means "the followed process has not been seen to exit yet".
+    param(
+        [bool]$Armed,
+        [bool]$Followed,
+        [bool]$Seen,
+        [double]$ExitedSeconds = -1,
+        [double]$GraceSeconds = 3,
+        [double]$LoopSeconds = 0,
+        [double]$DurationSeconds = 30
+    )
+    if (-not $Armed) { return [pscustomobject]@{ Stop = $false; Reason = "not-armed" } }
+    if ($Followed) {
+        # Still running: -DurationSeconds is the ceiling, never a target.
+        if ($LoopSeconds -ge $DurationSeconds) { return [pscustomobject]@{ Stop = $true; Reason = "duration-limit" } }
+        return [pscustomobject]@{ Stop = $false; Reason = "running" }
+    }
+    if (-not $Seen) {
+        # Not seen yet: a wrapper usually starts the sampler first, so keep waiting until the ceiling.
+        if ($LoopSeconds -ge $DurationSeconds) { return [pscustomobject]@{ Stop = $true; Reason = "never-seen" } }
+        return [pscustomobject]@{ Stop = $false; Reason = "waiting" }
+    }
+    # Seen and now gone: keep sampling through the grace window, then stop.
+    if ($ExitedSeconds -gt $GraceSeconds) { return [pscustomobject]@{ Stop = $true; Reason = "process-exited" } }
+    return [pscustomobject]@{ Stop = $false; Reason = "exited-grace" }
+}
 
 function ConvertFrom-GpuEngineInstanceName {
     # Turns "pid_1852_luid_0x00000000_0x0001040a_phys_0_eng_1_engtype_copy" into its parts.
@@ -543,6 +592,18 @@ function Get-GpuThermalSample {
 # V3.29.99：库模式到此为止——上面的函数定义拿完就返回，不进采样主流程。
 if ($LibraryOnly) { return }
 
+# 跟随模式的入参校验：跟名字必须有名字，两个跟随方式不能同时给（会互相打架）。
+if ($FollowProcessName -and [string]::IsNullOrWhiteSpace($ProcessName)) {
+    throw "-FollowProcessName 需要同时给 -ProcessName（否则没有可等的进程名）"
+}
+if ($FollowProcessName -and $FollowProcessId -gt 0) {
+    throw "-FollowProcessName 与 -FollowProcessId 只能给一个"
+}
+$followArmed = ($FollowProcessId -gt 0) -or $FollowProcessName
+$followSeen = $false
+$followExitAt = $null
+$followReason = if ($followArmed) { "waiting" } else { "not-armed" }
+
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     $OutputDirectory = Join-Path (Get-Location).Path ("gpu-samples-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
 }
@@ -596,8 +657,13 @@ try {
         $aggregate = $null
         $processIds = @()
         $processMatched = $true
-        if (-not [string]::IsNullOrWhiteSpace($ProcessName)) {
+        if (-not [string]::IsNullOrWhiteSpace($ProcessName) -or $FollowProcessId -gt 0) {
             try { $processIds = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) } catch { $processIds = @() }
+            if ($FollowProcessId -gt 0) {
+                # 钉住 PID：进程退出后 processIds 立刻为空，跟名字相比不会被"同名新进程"骗到。
+                $alive = $null -ne (Get-Process -Id $FollowProcessId -ErrorAction SilentlyContinue)
+                $processIds = if ($alive) { @($FollowProcessId) } else { @() }
+            }
             # With -ProcessName, an unmatched sample must not fall back to whole-GPU numbers: the
             # desktop compositor alone shows 5-10% 3D and would be misread as the encoder's own load.
             $processMatched = $processIds.Count -gt 0
@@ -665,9 +731,23 @@ try {
         $writer.WriteLine((@($columns | ForEach-Object { $row.$_ }) -join ","))
         $writer.Flush()
         $remaining = $IntervalSeconds - $sampleWatch.Elapsed.TotalSeconds
+        if ($followArmed) {
+            # 先判定、再睡：进程已退出的那一拍不再白等一个间隔。
+            $exitedSeconds = if ($null -ne $followExitAt) { ((Get-Date) - $followExitAt).TotalSeconds } else { -1 }
+            $verdict = Get-FollowVerdict -Armed $true -Followed $processMatched -Seen $followSeen `
+                -ExitedSeconds $exitedSeconds -GraceSeconds $FollowGraceSeconds `
+                -LoopSeconds $started.Elapsed.TotalSeconds -DurationSeconds $DurationSeconds
+            $followReason = $verdict.Reason
+            if ($processMatched) { $followSeen = $true; $followExitAt = $null }
+            elseif ($followSeen -and $null -eq $followExitAt) { $followExitAt = Get-Date }
+            if ($verdict.Stop) { break }
+        }
         if ($remaining -gt 0) { Start-Sleep -Milliseconds ([int]($remaining * 1000)) }
     }
     $started.Stop()
+    if ($followArmed -and $followReason -eq "running") { $followReason = "duration-limit" }
+    # 进程从头到尾没出现过：也是撞上上限才停的，如实记 never-seen，别留在中间态 waiting。
+    if ($followArmed -and $followReason -eq "waiting") { $followReason = "never-seen" }
 } finally {
     $writer.Dispose()
     Close-HwInfoSharedMemory -Session $hwInfoSession
@@ -722,6 +802,14 @@ $summary = [ordered]@{
         gpuPowerW = $gpuPowerStats
     }
     hwInfo             = $hwInfoInfo
+    # V3.29.114：跟随模式的结局，读 JSON 就知道"是编码结束停的，还是撞上 DurationSeconds 上限"。
+    follow             = [ordered]@{
+        armed          = [bool]$followArmed
+        processId      = [int]$FollowProcessId
+        processName    = $(if ($FollowProcessName) { $ProcessName } else { "" })
+        graceSeconds   = [int]$FollowGraceSeconds
+        stopReason     = [string]$followReason
+    }
     csv                = $csvPath
     interpretation     = "数值是同一引擎类型下所有实例之和（超 100 = 多引擎/跨进程叠加）。Windows 通常给 3d / videodecode / videoencode / copy 四类：videodecode 明显非 0 才说明解码在 GPU 上，3d 在软解路径上通常是帧上传的开销。AMD RX 6000 这类驱动只报一个 video 引擎，编码与解码合并计数，此时只能看 video 是否被打满，无法区分编解码。启用 -ProcessName ffmpeg 可只看编码进程，排除浏览器/桌面合成的干扰。"
 }
@@ -732,6 +820,10 @@ if (-not $engineSeenAny) {
 }
 Write-Host ""
 Write-Host ("GPU 采样：{0} 个样本 / {1:N1}s，间隔目标 {2}s" -f $rows.Count, $started.Elapsed.TotalSeconds, $IntervalSeconds)
+if ($followArmed) {
+    Write-Host ("  跟随：{0}，停止原因 {1}（宽限 {2}s）" -f `
+        $(if ($FollowProcessId -gt 0) { "PID $FollowProcessId" } else { "进程名 $ProcessName" }), $followReason, $FollowGraceSeconds)
+}
 foreach ($key in $script:EngineOrder) {
     if (-not $engineStats.Contains($key)) { continue }
     $s = $engineStats[$key]

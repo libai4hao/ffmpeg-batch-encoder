@@ -1,6 +1,6 @@
 ﻿# CLI 与 TUI 使用文档
 
-适用版本：V3.29.113（2026-12-11）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
+适用版本：V3.29.114（2026-12-11）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
 
 ## 0. 先说结论：引擎脚本没有交互，队列前端是独立的 TUI
 
@@ -410,7 +410,7 @@ result 字段：`exitCode`、`status`（`completed` / `failed` / `cancelled`）�
 | `Benchmark-Profile.ps1` | `-InputFile -Profile -Encoder -Preset -SampleSeconds -Start -OutputDirectory` |
 | `Invoke-Benchmark-Sweep.ps1` | `-InputFile -Profile -Pools -FrameThreads -SampleSeconds -Repeat -Vmaf` |
 | `Benchmark-Image-Profile.ps1` | `-InputPath -Profile -TargetFormat -Quality -MaxLongEdge -AlphaBackground -SampleLimit` |
-| `Measure-Gpu-Counters.ps1` | `-DurationSeconds -IntervalSeconds -ProcessName -ThermalProbeCommand -NoThermal` |
+| `Measure-Gpu-Counters.ps1` | `-DurationSeconds -IntervalSeconds -ProcessName -ThermalProbeCommand -NoThermal -FollowProcessId -FollowProcessName -FollowGraceSeconds` |
 
 完整参数、默认值与行为边界见 `README.md` 的参数表；状态含义与排错见 `docs/USAGE.md`。
 

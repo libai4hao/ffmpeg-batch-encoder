@@ -1,4 +1,14 @@
-﻿## V3.29.113 — 质量-码率曲线：AMF 的 QP 26 到底相当于 x265 的 CRF 几（2026-12-11）
+﻿## V3.29.114 — GPU 采样器跟随编码进程：编码一停，采样自己收工（2026-12-11）
+
+- **要解决的问题**：采样器此前只有 `-DurationSeconds`，跑长片得猜时长——猜短了缺尾段，猜长了守在空转的 GPU 上白等十几分钟；接在队列后面时更是没法知道这一批什么时候真的结束。
+- **新增三个参数**：`-FollowProcessId <pid>`（钉一个进程）、`-FollowProcessName`（配合 `-ProcessName` 按名字跟）、`-FollowGraceSeconds`（默认 3，0–3600）。两种跟随方式互斥，`-FollowProcessName` 不给 `-ProcessName` 会在启动即报错。`-DurationSeconds` 仍保留，作为"最长守候"上限。
+- **停止判定抽成纯函数 `Get-FollowVerdict`**：输入 Armed / Followed / Seen / ExitedSeconds / GraceSeconds / LoopSeconds / DurationSeconds，输出 `{Stop, Reason}`，七个分支——`not-armed`、`running`、`duration-limit`、`waiting`（还没看见这个 PID）、`never-seen`、`exited-grace`（退出后还在宽限里）、`process-exited`。所以"为什么停"是能断言的，不是埋在循环里的一句 `break`。
+- **summary 增 `follow` 块**（armed / processId / processName / graceSeconds / stopReason），控制台补一行"跟随：PID x，停止原因 y（宽限 z s）"。循环结束后残留的 `running`/`waiting` 归一成 `duration-limit`/`never-seen`，不把内部状态漏进报表。
+- **测试**：`Test-Gpu-Counters.ps1` 111 → **114 项**：纯判定七分支各断言一次（含"正好等于宽限值不停"），再起一个 `cmd /c ping` 真跟随——上限给 60 秒、宽限 1 秒，断言 `follow.armed=true`、`stopReason=process-exited`、总耗时 <30 秒（真的提前停了，不是撞满上限）。
+- **踩到的坑**：在测试脚本里用 `& $sampler` 同进程调用会串味——测试先把采样器的函数点源进当前会话，采样器再跑就继承了测试的桩，报 `The property 'Count' cannot be found`；同一条命令在脚本外手工跑三次都正常。真跟随这条例改成 `pwsh -File` 起子进程，问题消失。
+- **实测**（台式机）：跟一个 5 秒 `cmd /c ping` → 7.5 秒停、`reason=process-exited`；跟一个瞬时 `ffmpeg` → 撞满上限、`reason` 归一为 `never-seen`。
+- `selftest` 核心 255 / `--engines` 278、契约 141 项不变。
+## V3.29.113 — 质量-码率曲线：AMF 的 QP 26 到底相当于 x265 的 CRF 几（2026-12-11）
 
 - **问题本身不可比**：AMF 是 CQP（恒定 QP），x265 是 CRF（恒定质量因子）。同一组 22/24 在两种速率控制下不是同一件事，所以"AMF 用 24 就等于 CRF 22"这种换算没有依据。唯一能比的是——同一条源上，两条曲线在某个 VMAF 处各自的体积。
 - **`Compare-Quality-Curve.ps1`（新增）**：按阶梯逐点调 `Compress-Video.ps1` 真编码（`-MinGainPercent 0`、`-NoDecodeVerify`，只要真实体积），再点源 `Measure-Quality.ps1` 算 VMAF/SSIM/PSNR，输出 `curve.csv`（10 列）+ 控制台曲线 + 等质量投影（每个 AMF 点找 VMAF 最近的 x265 点，报体积差）。`AMF` 不可用时整组留 `SKIPPED_NO_AMF` 行说明原因，不静默少点；`-MaxSeconds` 先 `-c copy` 截样本再测（引擎是批量引擎，没有单文件时长参数）；`-DryRun` 只打印 8 点计划、不建目录。

@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 111
+# TEST-COUNT: 114
 # GPU 采样脚本测试：解析/聚合/统计三段纯函数必须稳，否则"编码在 GPU 上"这种结论就是编的。
 # 不依赖独显：真实采样只在计数器可用时跑一次，读不到就跳过并说明原因。
 [CmdletBinding()]
@@ -285,6 +285,44 @@ try {
     if ($mmf -and $mmfView) { $mmfView.Dispose() }
     if ($mmf) { $mmf.Dispose() }
     if (Test-Path -LiteralPath $selftestDir) { Remove-Item -LiteralPath $selftestDir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# --- 5.5 跟随进程自动停（V3.29.114）：纯判定 + 一次真跟随 ---------------------
+. ([scriptblock]::Create((Get-FunctionText $sampler "Get-FollowVerdict")))
+$vOff = Get-FollowVerdict -Armed $false -Followed $false -Seen $false -LoopSeconds 10
+Assert-That (-not $vOff.Stop -and $vOff.Reason -eq "not-armed") "没开跟随时不该停，实际 $($vOff.Reason)"
+$vRun = Get-FollowVerdict -Armed $true -Followed $true -Seen $true -LoopSeconds 10 -DurationSeconds 60
+Assert-That (-not $vRun.Stop -and $vRun.Reason -eq "running") "进程在跑且没到上限时应继续，实际 $($vRun.Reason)"
+$vCeil = Get-FollowVerdict -Armed $true -Followed $true -Seen $true -LoopSeconds 60 -DurationSeconds 60
+Assert-That ($vCeil.Stop -and $vCeil.Reason -eq "duration-limit") "一直在跑时上限仍是硬停，实际 $($vCeil.Reason)"
+$vWait = Get-FollowVerdict -Armed $true -Followed $false -Seen $false -LoopSeconds 5 -DurationSeconds 60
+Assert-That (-not $vWait.Stop -and $vWait.Reason -eq "waiting") "进程还没出现时先等，不提前收工，实际 $($vWait.Reason)"
+$vNever = Get-FollowVerdict -Armed $true -Followed $false -Seen $false -LoopSeconds 60 -DurationSeconds 60
+Assert-That ($vNever.Stop -and $vNever.Reason -eq "never-seen") "等到上限仍没出现，记 never-seen，实际 $($vNever.Reason)"
+$vGrace = Get-FollowVerdict -Armed $true -Followed $false -Seen $true -ExitedSeconds 1 -GraceSeconds 2 -LoopSeconds 20 -DurationSeconds 60
+Assert-That (-not $vGrace.Stop -and $vGrace.Reason -eq "exited-grace") "退出后仍在宽限内，继续采，实际 $($vGrace.Reason)"
+$vEdge = Get-FollowVerdict -Armed $true -Followed $false -Seen $true -ExitedSeconds 2 -GraceSeconds 2 -LoopSeconds 20 -DurationSeconds 60
+Assert-That (-not $vEdge.Stop) "正好等于宽限值时不该停（要多采到超过为止）"
+$vDone = Get-FollowVerdict -Armed $true -Followed $false -Seen $true -ExitedSeconds 3 -GraceSeconds 2 -LoopSeconds 20 -DurationSeconds 60
+Assert-That ($vDone.Stop -and $vDone.Reason -eq "process-exited") "超过宽限后按进程退出来停，实际 $($vDone.Reason)"
+
+# 真跟随：起一个约 3 秒的 cmd，上限给 60 秒，采样必须在进程退出后自己停（宽限 1 秒）。
+$followDir = Join-Path ([IO.Path]::GetTempPath()) ("gpu-follow-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $followDir -Force | Out-Null
+try {
+    $victim = Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "ping -n 4 127.0.0.1 >nul" -PassThru -WindowStyle Hidden
+    $followWatch = [Diagnostics.Stopwatch]::StartNew()
+    # 必须起子进程：当前会话里点源过采样器的函数（还可能有别的桩），同进程跑会串味。
+    & pwsh -NoProfile -File $sampler -DurationSeconds 60 -IntervalSeconds 1 -FollowProcessId $victim.Id `
+        -FollowGraceSeconds 1 -OutputDirectory $followDir -NoThermal -ProcessName "" 2>&1 | Out-Null
+    $followWatch.Stop()
+    $followJson = Get-ChildItem -LiteralPath $followDir -Filter "gpu-summary-*.json" | Select-Object -First 1
+    $followSummary = if ($followJson) { Get-Content -LiteralPath $followJson.FullName -Raw | ConvertFrom-Json } else { $null }
+    Assert-That ($null -ne $followSummary -and $followSummary.follow.armed) "跟随模式应在汇总里标 armed=true"
+    Assert-That ($null -ne $followSummary -and $followSummary.follow.stopReason -eq "process-exited") "进程退出后应记 process-exited，实际 $(if ($followSummary) { $followSummary.follow.stopReason } else { '没有汇总' })"
+    Assert-That ($followWatch.Elapsed.TotalSeconds -lt 30) "必须早于 60 秒上限停下，实际 $([math]::Round($followWatch.Elapsed.TotalSeconds,1)) 秒"
+} finally {
+    if (Test-Path -LiteralPath $followDir) { Remove-Item -LiteralPath $followDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 # --- 6. 真实采样（可选） ---------------------------------------------------------
