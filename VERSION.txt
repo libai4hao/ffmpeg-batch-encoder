@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.100
+Package version: 3.29.101
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.100): V3.29.99 给引擎做了利用率限载，可队列一个参数都不传——TUI 里加文件、F5 跑整夜仍然只有温度保护。这一版把链路接上：BatchSettings 增 GpuUtilObserve / GpuUtilWatchdog / GpuUtilMaxPercent / GpuUtilPollSeconds（默认全关，阈值与间隔留 0 交给引擎默认 90% / 30 秒，命令行逐字不变），EngineRunner 视频分支按需派发 -GpuUtilObserve / -GpuUtilWatchdog / -GpuUtilMaxPercent / -GpuUtilPollSeconds，TUI F10 从 11 项扩到 12 项「GPU 利用率」（关 / 只观测 ≥90% / 越线节流，日志保存路径项号 10 → 11）。selftest 241 / --engines 264（各 +3）。仍未做：越线后对后续文件自动降档。
+Consistency (V3.29.101): V3.29.99/100 让利用率节流真能跑起来，但队列看不见它——ffmpeg 被挂起时界面静默几十秒，还可能被 60 秒无进度判定当成卡死。这一版补等待可见化：引擎在节流与恢复时写 gpu-util-wait / gpu-util-resume 进度记录（占用走独立 util 字段，percent 留空，否则进度条会跳回起点），EngineRunner 认这两个 stage、置 WaitingFor「利用率等待 94.5%」并刷新最近进度，恢复时清空。Write-QueueProgress 的 Percent 改为可空。selftest 242 / --engines 265。仍未做：越线后对后续文件自动降档。

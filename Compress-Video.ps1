@@ -652,14 +652,16 @@ $script:QueueEncoder = $null
 $script:QueueSourceBytes = $null
 
 
-function Write-QueueProgress([string]$Stage, [double]$Percent, [hashtable]$Extra = $null) {
+function Write-QueueProgress([string]$Stage, $Percent, [hashtable]$Extra = $null) {
     if (-not ($script:QueueActive -and $script:QueueProgressOk -and -not [string]::IsNullOrEmpty($QueueProgressPath))) { return }
     try {
         $record = [ordered]@{
             schemaVersion = $script:QueueContractSchemaVersion
             engine = $script:QueueEngineName
             stage = $Stage
-            percent = [math]::Round([math]::Max(0.0, [math]::Min(100.0, $Percent)), 2)
+            # V3.29.101：Percent 可以是 $null——利用率节流的记录发生在编码中，此刻手里没有
+            # "本文件编码到几成"的可信数字，硬填 0 会把队列的进度条打回起点。null = 本条不带百分比。
+            percent = if ($null -eq $Percent) { $null } else { [math]::Round([math]::Max(0.0, [math]::Min(100.0, [double]$Percent)), 2) }
             fps = $null
             speed = $null
             etaSeconds = $null
@@ -1202,6 +1204,7 @@ function Invoke-FfmpegWithProgress {
                             if (Set-EncodeProcessSuspended -Process $process -Suspend $false) {
                                 $gpuWatch.Throttling = $false
                                 $gpuWatch.NextSampleUtc = [datetime]::UtcNow.AddSeconds($GpuUtilDutyOnSeconds)
+                                if ($script:QueueActive -and -not $Quiet) { Write-QueueProgress -Stage "gpu-util-resume" -Percent $null -Extra @{ util=[math]::Round($gpuWatch.LastPercent,1); source=$SourcePath; index=$Index; total=$Total } }
                                 Write-Log ("利用率节流：让 ffmpeg 跑 {0} 秒，之后重新采样（上一拍 {1:N1}%）| 文件 {2}/{3}" -f $GpuUtilDutyOnSeconds,$gpuWatch.LastPercent,$Index,$Total) "INFO" "gpu-util-duty-resume" @{ source=$DisplayName; index=$Index; total=$Total; dutyOnSeconds=$GpuUtilDutyOnSeconds; percent=[math]::Round($gpuWatch.LastPercent,1) }
                             }
                             else {
@@ -1233,6 +1236,7 @@ function Invoke-FfmpegWithProgress {
                                     $gpuWatch.Throttling = $true
                                     $gpuWatch.ResumeAtUtc = [datetime]::UtcNow.AddSeconds($GpuUtilDutyOffSeconds)
                                     $script:GpuUtilPauseCount++
+                                    if ($script:QueueActive -and -not $Quiet) { Write-QueueProgress -Stage "gpu-util-wait" -Percent $null -Extra @{ util=[math]::Round($utilPercent,1); threshold=$GpuUtilMaxPercent; scope="encode"; source=$SourcePath; index=$Index; total=$Total } }
                                     Write-Log ("利用率节流：挂起 ffmpeg {0} 秒让 GPU 缓一口气（占用 {1:N1}% ≥ {2}%）| 文件 {3}/{4}" -f $GpuUtilDutyOffSeconds,$utilPercent,$GpuUtilMaxPercent,$Index,$Total) "WARN" "gpu-util-pause" @{ source=$DisplayName; index=$Index; total=$Total; percent=[math]::Round($utilPercent,1); threshold=$GpuUtilMaxPercent; dutyOffSeconds=$GpuUtilDutyOffSeconds; pid=$process.Id } -Key -Tone warn
                                 }
                                 elseif ($GpuUtilWatchdog -and -not $gpuWatch.SuspendWarned) {

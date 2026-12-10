@@ -1234,6 +1234,7 @@ public sealed class EngineRunner
             string? status = null, skipReason = null, output = null, validationLevel = null;
             long? sourceBytes = null, outputBytes = null;
             double? celsius = null;
+            double? utilPercent = null;
 
             if (root.TryGetProperty("stage", out var stageEl) && stageEl.ValueKind == JsonValueKind.String)
                 stage = stageEl.GetString();
@@ -1267,6 +1268,10 @@ public sealed class EngineRunner
                 sourceBytes = sb.GetInt64();
             if (root.TryGetProperty("outputBytes", out var ob) && ob.ValueKind == JsonValueKind.Number)
                 outputBytes = ob.GetInt64();
+            // V3.29.101：利用率节流的等待记录（gpu-util-wait）。占用百分比走单独的 util 字段，
+            // 不复用 percent——percent 是"本文件编码到几成"，两条线混用会让进度条跳回去。
+            if (root.TryGetProperty("util", out var utilEl) && utilEl.ValueKind == JsonValueKind.Number)
+                utilPercent = utilEl.GetDouble();
 
             // 引擎的 percent 是整批口径 ((index-1)+p)/total；归到单段时换算回本文件的百分比。
             // 行里带 source 时只写给那一段，避免"组里每个段都显示同一个百分比"。
@@ -1313,6 +1318,19 @@ public sealed class EngineRunner
                     segment.LastProgressUtc = DateTime.UtcNow;
                 }
                 else if (string.Equals(stage, "thermal-resume", StringComparison.OrdinalIgnoreCase))
+                {
+                    segment.WaitingFor = null;
+                    segment.LastProgressUtc = DateTime.UtcNow;
+                }
+                else if (string.Equals(stage, "gpu-util-wait", StringComparison.OrdinalIgnoreCase))
+                {
+                    // V3.29.101：利用率节流时 ffmpeg 被挂起，停止输出进度。不写这条的话，界面
+                    // 会静默卡住几十秒（还有可能被 60 秒无进度判定当成卡死）。文案要与"降温等待"
+                    // 分得开：一个是散热，一个是显卡被占满。
+                    segment.WaitingFor = utilPercent is { } u ? $"利用率等待 {u:0.#}%" : "利用率等待";
+                    segment.LastProgressUtc = DateTime.UtcNow;
+                }
+                else if (string.Equals(stage, "gpu-util-resume", StringComparison.OrdinalIgnoreCase))
                 {
                     segment.WaitingFor = null;
                     segment.LastProgressUtc = DateTime.UtcNow;

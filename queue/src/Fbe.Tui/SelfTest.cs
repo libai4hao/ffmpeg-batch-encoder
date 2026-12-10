@@ -190,10 +190,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 241;
+    public const int CoreCheckCount = 242;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 264;
+    public const int EngineCheckCount = 265;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -3474,6 +3474,26 @@ public static class SelfTest
             && waitLine.Contains("降温等待", StringComparison.Ordinal)
             && thermal.WaitingFor is null && thermal.LastProgressUtc is not null,
             $"等待={waitText} 行={waitLine} 恢复后={thermal.WaitingFor ?? "(空)"}");
+
+        // V3.29.101：利用率节流的等待同样走 WaitingFor，但文案必须与"降温等待"分得开——
+        // 一个是散热、一个是显卡被占满，混成一句话就分不清该怪谁。percent 故意缺省：
+        // 引擎此刻手里没有"本文件编码到几成"的可信数字，硬填会让进度条跳回起点。
+        var gpu = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\p\g.mp4" }, State = SegmentState.Running, Percent = 62 };
+        var gpuGroup = new RunGroup { Segments = new[] { gpu } };
+        EngineRunner.ApplyProgressLine(
+            "{\"stage\":\"gpu-util-wait\",\"source\":\"D:\\\\p\\\\g.mp4\",\"index\":2,\"total\":5,\"util\":94.5,\"threshold\":90}",
+            gpuGroup);
+        var gpuWaitText = gpu.WaitingFor;
+        var gpuWaitLine = QueueTui.BuildSegmentLine(gpu, DateTime.UtcNow, 600, 120);
+        EngineRunner.ApplyProgressLine(
+            "{\"stage\":\"gpu-util-resume\",\"source\":\"D:\\\\p\\\\g.mp4\",\"index\":2,\"total\":5,\"util\":71.2}",
+            gpuGroup);
+        Add("等待可见", "注入 gpu-util-wait 后显示「利用率等待 94.5%」且进度不被打回 0，gpu-util-resume 后消失",
+            gpuWaitText is not null && gpuWaitText.Contains("利用率等待", StringComparison.Ordinal)
+            && gpuWaitText.Contains("94.5", StringComparison.Ordinal)
+            && gpuWaitLine.Contains("利用率等待", StringComparison.Ordinal)
+            && gpu.Percent == 62 && gpu.WaitingFor is null,
+            $"等待={gpuWaitText} 行={gpuWaitLine} 进度={gpu.Percent} 恢复后={gpu.WaitingFor ?? "(空)"}");
 
         // FR-7 宽度降级：≥100 全列 / 80–99 去 fps / 60–79 去编码器与 ETA / <60 单行
         var wide = new Segment
