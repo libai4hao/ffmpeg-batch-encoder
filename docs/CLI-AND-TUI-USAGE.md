@@ -1,6 +1,6 @@
 ﻿# CLI 与 TUI 使用文档
 
-适用版本：V3.29.114（2026-12-11）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
+适用版本：V3.29.115（2026-12-11）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
 
 ## 0. 先说结论：引擎脚本没有交互，队列前端是独立的 TUI
 
@@ -290,6 +290,22 @@ Get-ChildItem D:\in -Filter *.mp4 -Recurse | ForEach-Object FullName | fbe-queue
 "发送到"菜单：把 `fbe-queue-add.cmd` 的快捷方式放进 `shell:sendto`（`Win+R` 输入 `shell:sendto` 打开目录），
 以后选中文件右键"发送到 → 队列"。脚本与 `fbe-queue.exe` 同级时直接调它，在仓库里则退回构建输出目录；
 无参数时打印用法并退出 2（不会拉起一个等输入的 TUI），退出码原样透传。
+
+### 3.14 GPU 采样：跑批时顺手记一条时间线（旁路）
+
+`--gpu-util-*` 那组是**实时保护**（每个文件的编码窗口内看占用、越线挂起/降档）。这里说的是另一件事：
+整批跑下来，GPU 到底被谁、按什么节奏用了——事后复盘用。
+
+```powershell
+fbe-queue video "D:\in" --out "D:\Encoded" --gpu-sample
+fbe-queue video "D:\in" --out "D:\Encoded" --gpu-sample-dir "D:\gpu-logs"
+```
+
+- 默认落 `<-log-dir>\gpu-samples\<批次Id>\`；`--gpu-sample-dir` 指定目录（给了它等于同时打开了开关）。
+- 每 2 秒一拍，写 `gpu-samples-*.csv` + `summary-*.json`：按引擎聚合的占用、专用显存、温度/功耗（有 HWiNFO 或探针时）。
+- **跟随队列进程**：整批跑完自动停，不用猜时长；`--gpu-sample` 不写默认设置，也不影响任何编码参数。
+- 旁路的意思：起不来（脚本缺失、机器没有性能计数器、目录不可写）只在消息里说一句，编码照跑，本批没有采样 CSV。
+- 两个已知特性：第一拍要 ~5 秒（首次查询性能计数器本身慢），很短的批次可能只有表头；采样器被停时 `sampler.log` 可能是空的，数据在 CSV 里已经逐行落盘。
 
 ## 4. TUI：现状与自建接法
 

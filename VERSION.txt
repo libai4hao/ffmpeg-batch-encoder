@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.114
+Package version: 3.29.115
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.114): Measure-Gpu-Counters.ps1 新增 -FollowProcessId / -FollowProcessName / -FollowGraceSeconds，采样可跟随编码进程并在其退出（再宽限若干秒）后自动停，不再只靠固定 -DurationSeconds 兜底；停止判定抽成纯函数 Get-FollowVerdict（not-armed / running / duration-limit / waiting / never-seen / exited-grace / process-exited 七个分支），summary JSON 增 follow 块。Test-Gpu-Counters 111 → 114 项。selftest 核心 255 / --engines 278、契约 141 项不变。
+Consistency (V3.29.115): 队列新增旁路 GPU 采样 --gpu-sample / --gpu-sample-dir：起一个 Measure-Gpu-Counters.ps1 跟随队列自己的进程，每 2 秒一拍写 CSV（默认落 <-log-dir>\gpu-samples\<批次Id>），整批收工或队列退出时停；起不来只记一句、编码照跑。运行时开关，不进快照、不进清单、不参与任何编码决策。selftest 核心 255→263 项（新增「GPU 采样」8 条）、--engines 278→286；契约 141 项不变。

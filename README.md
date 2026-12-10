@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.114
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.115
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -282,7 +282,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 cd ffmpeg-batch-encoder
 .\Invoke-Pipeline.ps1                      # 环境 → 构建 → 自检 → 文档契约 → 全量测试 → 发布到仓库同级 fbe-queue-dist\
 .\Invoke-Pipeline.ps1 -SkipPublish         # CI 形状：不在 runner 上装东西、不出压缩包
-.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 278 项校验
+.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 286 项校验
 .\Invoke-Pipeline.ps1 -TestFilter 'Test-Image-*.ps1' -SkipPublish   # 只跑图片侧测试
 ```
 
@@ -565,6 +565,7 @@ cd ffmpeg-batch-encoder
 - **与温控互不干扰**：事件与计数分开（`gpu-util-*` / `thermal-encode-*`），挂起上限不共用——温度挂太久判该文件失败（散热真出问题），利用率只是节流，不该把文件搞成 FAILED。节流期间同样重置停摆计时器，`finally` 里也会解冻，异常路径不留在冻住的进程上。
 - 采样间隔 `-GpuUtilPollSeconds` 默认 30 秒（单次 `\GPU Engine(*)\Utilization Percentage` 查询在这台机器上约 2 秒、近 700 个实例，间隔压到 15 秒以下自身就成了负载）。计数器偶发返回"样本数据无效"（实例表随进程起落变动，实测约 5%）时，`Get-GpuVideoEncodePercent` 会就地重试 3 次（V3.29.108），不让一个抖动拍废掉整文件的判定。计数进 summary：`gpuUtilObserve`、`gpuUtilWatchdog`、`gpuUtilMaxPercent`、`gpuUtilPollSeconds`、`gpuUtilHighCount`、`gpuUtilPauseCount`、`gpuUtilSampleCount`、`gpuUtilDownshift`、`gpuUtilDownshiftSteps`、`gpuUtilDownshiftCount`。
 - 队列侧透传已补（V3.29.100）：`BatchSettings` 增四个字段、`EngineRunner` 按需派发、TUI F10 第 10 项「GPU 利用率」（关 / 只观测 / 越线节流）。降档（V3.29.104）也进了队列：`BatchSettings` 增 `GpuUtilDownshift` 与四个档位字段（留 0 = 引擎默认 2 / +4 / +2 / 最多 2 档），TUI F10 第 11 项「后续文件降档」；开它时若利用率是关的，界面与 `EngineRunner` 都会把「只观测」补上——降档没有占用数据就没有依据。
+- **旁路时间线（V3.29.115）**：上面那套是实时保护，只看单文件编码窗口。想知道"整批跑下来 GPU 怎么被用"——批次之间的空档、整批温升、显存爬坡——用 `--gpu-sample`：队列起一个 `Measure-Gpu-Counters.ps1` 跟随自己的进程，每 2 秒一拍，CSV 落 `<-log-dir>\gpu-samples\<批次Id>\`（或 `--gpu-sample-dir`），整批跑完自动停。默认关、不写默认设置、不参与任何编码决策；起不来只记一句，编码照跑。
 ### 基准矩阵
 
 `Invoke-Benchmark-Sweep.ps1` 把 pools × frame-threads（以及 AMF 档位）一次跑完，每组独立子进程、`-Repeat` 取中位数、可选 `-Vmaf`：

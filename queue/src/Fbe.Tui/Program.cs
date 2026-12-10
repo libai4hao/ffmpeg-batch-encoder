@@ -237,6 +237,11 @@ public static class Program
                         {
                             Console.WriteLine(remote.Message);
                             WriteRemoteDiagnostics(remote);
+                            if (parsed.GpuSample)
+                            {
+                                // 采样开关是"这一份进程"的，不能通过信封交给别人。
+                                Console.Error.WriteLine("--gpu-sample 只对本次启动的实例生效：文件已交给正在运行的实例，那边没有开采样。");
+                            }
                             Console.WriteLine(parsed.Yes
                                 ? "已有队列实例在运行：文件已交给它；-y 只在本次新开的 TUI 里自动确认预检。"
                                 : "已有队列实例在运行：文件已交给它（在那边的窗口里按 F5 开始）。");
@@ -245,7 +250,9 @@ public static class Program
                     }
                     return QueueTui.Run(stateDir, repoRoot, logDir, parsed.ChunkSize, parsed.Mode, parsed.Output, parsed.OutputMode,
                         parsed.Order, parsed.InitialPaths, parsed.Yes, parsed.AudioFallback,
-                        new QueueTui.OneShotFlags(parsed.Overwrite, parsed.ReplaceUntracked), parsed.ManifestDir);
+                        new QueueTui.OneShotFlags(parsed.Overwrite, parsed.ReplaceUntracked), parsed.ManifestDir,
+                        // V3.29.115：--gpu-sample 是"这一次会话"的，跟 TUI 一起进服务。
+                        parsed.GpuSample ? GpuSamplerOptions.EnabledWith(parsed.GpuSampleDir) : null);
                 }
 
                 default:
@@ -456,6 +463,26 @@ public static class Program
                 case "--thermal-require-sensor":
                     SetThermal(parsed, t => t with { RequireSensor = true });
                     break;
+                // V3.29.115：旁路 GPU 采样。与上面几组不同，这不是"本批的编码参数"，
+                // 而是"这一次队列会话要不要记一条 GPU 时间线"，所以照样不写默认设置。
+                case "--gpu-sample":
+                    parsed.GpuSample = true;
+                    break;
+                case "--gpu-sample-dir":
+                {
+                    if (i + 1 >= args.Length) return parsed.Fail("--gpu-sample-dir 需要目录参数");
+                    try
+                    {
+                        parsed.GpuSampleDir = Path.GetFullPath(args[++i]);
+                    }
+                    catch (Exception ex)
+                    {
+                        return parsed.Fail($"--gpu-sample-dir 不是有效路径：{ex.Message}");
+                    }
+                    // 给了目录就是明确要开：不要求用户再补一个 --gpu-sample（漏写就静默不采，很难发现）。
+                    parsed.GpuSample = true;
+                    break;
+                }
                 // history 的检索条件（V3.29.50）。时间按本地时间输入、这里换算成 UTC；
                 // 只给日期的 --until 补到当天最后一刻，"截至 12-08"才真的包含 12-08 一整天。
                 case "--status":
@@ -747,6 +774,15 @@ public static class Program
         /// 只进这次入队建的批次，不写默认设置；数值缺省一律"不传"，交给引擎默认。
         /// </summary>
         public ThermalOverride? Thermal { get; set; }
+
+        /// <summary>
+        /// V3.29.115：旁路 GPU 采样开关（`--gpu-sample`）。只活在这一次运行里：不写快照、
+        /// 不进清单——它跟的是"整个队列会话"，不是某一份编码参数。
+        /// </summary>
+        public bool GpuSample { get; set; }
+
+        /// <summary>V3.29.115：采样 CSV 落盘目录。给了目录就等于要开采样（不必再写 --gpu-sample）。</summary>
+        public string? GpuSampleDir { get; set; }
 
         public List<string> Positional { get; } = new();
         public List<string> Paths { get; } = new();
@@ -1261,6 +1297,11 @@ public static class Program
               --thermal-require-sensor
                                    读不到温度就不跑（默认只告警继续）；同样要求有阈值
                                    以上 --thermal-* 也是一次性：只作用于这次建的批次，不写默认设置
+              --gpu-sample         旁路采样：整批跑的时候每 2 秒记一次 GPU 利用率/显存/温度/功耗，
+                                   CSV 落在日志目录 gpu-samples\<批次Id>\（默认关，不影响编码）
+              --gpu-sample-dir <目录>
+                                   采样 CSV 落到指定目录；给了这个就等于打开了 --gpu-sample
+                                   采样跟随队列进程：整批跑完自动停，不靠猜时长
               --status <状态>      history 过滤：SUCCESS / FAILED / SKIPPED / CANCELLED / INTERRUPTED，
                                    逗号分隔多个；SKIPPED 命中所有 SKIPPED_*（大小写不敏感）
               --since <时间>       history 过滤：只看这个时刻之后（含）处理的，本地时间
@@ -1702,6 +1743,12 @@ public static class Program
                 return 2;
             }
             service.StartWorker();
+            // V3.29.115：无人值守也一样——采样器跟随本进程，整批跑完自动停。
+            if (parsed.GpuSample)
+            {
+                service.GpuSamplerOptions = GpuSamplerOptions.EnabledWith(parsed.GpuSampleDir);
+                Console.WriteLine($"GPU 采样：{service.GpuSamplerOptions.Describe()}");
+            }
             defaultsBeforeOverrides = service.ViewSnapshot().Defaults.Clone();
             ApplyOverrides(service, parsed.Mode, parsed.Output, parsed.ChunkSize, parsed.OutputMode,
                 parsed.Order, parsed.AudioFallback);

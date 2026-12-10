@@ -1,4 +1,13 @@
-﻿## V3.29.114 — GPU 采样器跟随编码进程：编码一停，采样自己收工（2026-12-11）
+﻿## V3.29.115 — 队列侧旁路 GPU 采样：跑批的时候顺手记一条时间线（2026-12-11）
+
+- **两块拼上但不重叠**：引擎里的 `-GpuUtilObserve` / `-GpuUtilWatchdog` 是**实时保护**，只看单个文件的编码窗口；独立采样器写的是**整批时间线**（批次之间的空档、整批温升、显存爬坡）。以前要复盘就得另开一个窗口敲命令、还得猜时长或抄 PID。
+- **`--gpu-sample` / `--gpu-sample-dir <目录>`（新增，默认关）**：队列起一个 `Measure-Gpu-Counters.ps1`，用上一版的 `-FollowProcessId` 跟随**队列自己的进程**——整批收工或队列退出自动停，`-DurationSeconds 12h` 只是兜底。CSV 默认落 `<-log-dir>\gpu-samples\<批次Id>\`，`--gpu-sample-dir` 可改落点（给了它就等于打开开关）。
+- **`GpuSamplerHost`（新增）**：`EnsureStarted` / `Stop` / `State`（disabled / running / stopped / script-missing / unsupported-platform / start-failed）。所有失败都收敛成状态值，`QueueService` 只把它翻成一句消息，绝不抛进派发路径——采样是旁路，起不来编码照跑。
+- **接线三处**：首次派发前起、批次没有活动段时停（下一批重新起）、`Shutdown` 里兜底停。运行时开关：不写快照、不进清单、不参与 `encoderParamHash`。
+- **自检**：`selftest` 核心 **255 → 263 项**（新增「GPU 采样」8 条：解析两条、缺参数拒绝、关着不起进程、脚本缺失判 `script-missing`、按当前进程起并建目录、停得掉、停掉还能再起；宿主用例用桩脚本，不依赖真显卡），`--engines` 同步 278 → 286。契约 141 项不变。
+- **实测**（台式机）：24.8 MB / 25 秒的 720p 片源，11.6 秒跑完，`gpu-samples-*.csv` 有表头与样本；4 秒的小批次只有 0 字节 CSV——首拍要 ~5 秒（首次查询性能计数器本身慢），这一点已写进文档，不算缺陷。
+- 已知边界：采样器被停时 `sampler.log` 可能为空（CSV 是逐行落盘的，数据不丢）；`--gpu-sample` 不能通过命名管道交给已在跑的实例（那是另一个进程），命令行会明说。
+## V3.29.114 — GPU 采样器跟随编码进程：编码一停，采样自己收工（2026-12-11）
 
 - **要解决的问题**：采样器此前只有 `-DurationSeconds`，跑长片得猜时长——猜短了缺尾段，猜长了守在空转的 GPU 上白等十几分钟；接在队列后面时更是没法知道这一批什么时候真的结束。
 - **新增三个参数**：`-FollowProcessId <pid>`（钉一个进程）、`-FollowProcessName`（配合 `-ProcessName` 按名字跟）、`-FollowGraceSeconds`（默认 3，0–3600）。两种跟随方式互斥，`-FollowProcessName` 不给 `-ProcessName` 会在启动即报错。`-DurationSeconds` 仍保留，作为"最长守候"上限。

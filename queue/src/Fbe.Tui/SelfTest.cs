@@ -1,4 +1,4 @@
-using System.Reflection;
+﻿using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -100,6 +100,7 @@ public static class SelfTest
             CoreMixedBatchChecks(state, repoRoot, logs, videoDir, mixedDir);
             CorePreflightChecks(state, repoRoot, logs, videoDir);
             CorePolicyChecks(state, repoRoot, logs);
+            CoreGpuSamplerChecks(work, repoRoot, logs);
 
             if (withEngines)
             {
@@ -190,10 +191,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 255;
+    public const int CoreCheckCount = 263;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 278;
+    public const int EngineCheckCount = 286;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -4815,8 +4816,7 @@ public static class SelfTest
         return (false, "VIPS_HOME 与 PATH 都找不到 vips.exe（libvips 是图片链路的可选外部依赖，需单独安装）");
     }
 
-    private static void RunFfmpeg(string arguments)
-    {
+    private static void RunFfmpeg(string arguments)    {
         var psi = new System.Diagnostics.ProcessStartInfo
         {
             FileName = "ffmpeg",
@@ -4834,6 +4834,78 @@ public static class SelfTest
         {
             throw new InvalidOperationException($"ffmpeg 生成素材失败（exit={process.ExitCode}）：{err}");
         }
+    }
+
+    /// <summary>
+    /// V3.29.115：旁路 GPU 采样。两件事分开测——
+    /// 参数解析（`--gpu-sample` / `--gpu-sample-dir`）与宿主行为（关着不起进程、脚本缺失只记状态、
+    /// 开着按当前进程起一个、停得掉、停掉还能再起）。
+    /// 宿主用例用桩脚本，不依赖真引擎与真实性能计数器：真计数器在 CI/无独显机器上可能没有。
+    /// </summary>
+    private static void CoreGpuSamplerChecks(string work, string repoRoot, string logs)
+    {
+        var parseOn = Program.Parse(new[] { "add", work, "--gpu-sample" });
+        Add("GPU 采样", "--gpu-sample 打开开关且不要求目录",
+            parseOn.Error is null && parseOn.GpuSample && parseOn.GpuSampleDir is null,
+            parseOn.Error ?? $"enabled={parseOn.GpuSample} dir={parseOn.GpuSampleDir ?? "<null>"}");
+
+        var explicitDir = Path.Combine(work, "gpu-samples-explicit");
+        var parseDir = Program.Parse(new[] { "add", work, "--gpu-sample-dir", explicitDir });
+        Add("GPU 采样", "--gpu-sample-dir 顺手打开开关并解析成绝对路径",
+            parseDir.Error is null && parseDir.GpuSample
+            && string.Equals(parseDir.GpuSampleDir, Path.GetFullPath(explicitDir), StringComparison.OrdinalIgnoreCase),
+            parseDir.Error ?? parseDir.GpuSampleDir ?? "<null>");
+
+        var parseMissing = Program.Parse(new[] { "add", work, "--gpu-sample-dir" });
+        Add("GPU 采样", "--gpu-sample-dir 缺参数在解析阶段就拒",
+            parseMissing.Error is not null && parseMissing.Error.Contains("--gpu-sample-dir"),
+            parseMissing.Error ?? "<没有报错>");
+
+        var runner = new EngineRunner(new QueueStore(Path.Combine(work, "gpu-sampler-state")), repoRoot, logs);
+        using var host = new GpuSamplerHost();
+
+        var disabledDir = Path.Combine(work, "gpu-disabled");
+        var disabledStarted = host.EnsureStarted(repoRoot, runner.PwshPath, logs, disabledDir);
+        Add("GPU 采样", "开关关着时不启进程、也不建目录",
+            !disabledStarted && host.State == "disabled" && !Directory.Exists(disabledDir),
+            $"started={disabledStarted} state={host.State}");
+
+        var emptyRepo = Path.Combine(work, "gpu-empty-repo");
+        Directory.CreateDirectory(emptyRepo);
+        host.Options = GpuSamplerOptions.EnabledWith(null);
+        var missingStarted = host.EnsureStarted(emptyRepo, runner.PwshPath, logs, Path.Combine(work, "gpu-missing"));
+        Add("GPU 采样", "仓库里没有采样脚本时判 script-missing，不抛异常",
+            !missingStarted && host.State == "script-missing",
+            $"started={missingStarted} state={host.State} detail={host.Detail}");
+
+        var stubRepo = Path.Combine(work, "gpu-stub-repo");
+        Directory.CreateDirectory(stubRepo);
+        File.WriteAllText(Path.Combine(stubRepo, "Measure-Gpu-Counters.ps1"), """
+            param(
+                [int]$DurationSeconds = 10,
+                [int]$IntervalSeconds = 1,
+                [int]$FollowProcessId = 0,
+                [int]$FollowGraceSeconds = 3,
+                [string]$OutputDirectory = ''
+            )
+            Start-Sleep -Seconds 60
+            """);
+        var stubDir = Path.Combine(work, "gpu-stub-out");
+        var started = host.EnsureStarted(stubRepo, runner.PwshPath, logs, stubDir);
+        Add("GPU 采样", "开着开关时按当前进程起一个采样器并建目录",
+            started && host.State == "running" && Directory.Exists(stubDir)
+            && File.Exists(Path.Combine(stubDir, "sampler.log")),
+            $"started={started} state={host.State} dir={host.OutputDirectory}");
+
+        host.Stop("selftest");
+        Add("GPU 采样", "停止后状态落 stopped 且进程已退出",
+            host.State == "stopped" && !host.IsRunning,
+            $"state={host.State} detail={host.Detail}");
+
+        var restarted = host.EnsureStarted(stubRepo, runner.PwshPath, logs, stubDir);
+        Add("GPU 采样", "停掉之后还能为下一批重新起一个",
+            restarted && host.State == "running", $"started={restarted} state={host.State}");
+        host.Stop("selftest-cleanup");
     }
 }
 

@@ -12,6 +12,7 @@ public sealed partial class QueueService : IDisposable
     private readonly QueueStore _store;
     private readonly ImportService _importer = new();
     private readonly EngineRunner _runner;
+    private readonly GpuSamplerHost _gpuSampler;
     private readonly QueueSnapshot _snapshot;
     private readonly SemaphoreSlim _signal = new(0);
     private readonly CancellationTokenSource _cts = new();
@@ -35,6 +36,9 @@ public sealed partial class QueueService : IDisposable
     {
         _store = store;
         _runner = new EngineRunner(store, repoRoot, logDir, pwshPath);
+        // V3.29.115：旁路 GPU 采样。挂在这里而不是引擎里——它要跟的是"整个队列会话"，
+        // 而不是某一个文件的编码窗口（窗口内那套由 Compress-Video 的 -GpuUtilObserve 负责）。
+        _gpuSampler = new GpuSamplerHost(m => Raise(m));
         _snapshot = store.Load();
 
         // V3.29.22：清单主目录解析一次、写进快照。升级种子是当时的 <日志>\manifests（存量中央清单
@@ -99,6 +103,60 @@ public sealed partial class QueueService : IDisposable
             }
             catch { /* 事件写失败不影响启动 */ }
         }
+    }
+
+    /// <summary>
+    /// 旁路 GPU 采样开关（V3.29.115）。运行时设置：不写快照、不进清单、不参与复用判定，
+    /// 关掉/重开都不影响已入队的批次。
+    /// </summary>
+    public GpuSamplerOptions GpuSamplerOptions
+    {
+        get => _gpuSampler.Options;
+        set => _gpuSampler.Options = value ?? GpuSamplerOptions.Disabled;
+    }
+
+    /// <summary>采样器现状（State / 落盘目录 / 一句说明），给界面显示用。</summary>
+    public (string State, string? Directory, string? Detail) GpuSamplerStatus =>
+        (_gpuSampler.State, _gpuSampler.OutputDirectory, _gpuSampler.Detail);
+
+    /// <summary>
+    /// 批次开跑时确认采样器在跑：CSV 按批次落到 <c>&lt;日志&gt;\gpu-samples\&lt;批次Id&gt;</c>，
+    /// 或者用户用 <c>--gpu-sample-dir</c> 指定的目录。起不来只记一句，不改批次状态。
+    /// </summary>
+    private void StartGpuSampler(Batch batch)
+    {
+        if (!_gpuSampler.Options.Enabled) return;
+
+        string dir;
+        if (string.IsNullOrWhiteSpace(_gpuSampler.Options.OutputDirectory))
+        {
+            dir = Path.Combine(_runner.LogDir, "gpu-samples", batch.Id);
+        }
+        else
+        {
+            dir = _gpuSampler.Options.OutputDirectory!;
+        }
+
+        try
+        {
+            if (!_gpuSampler.EnsureStarted(_runner.RepoRoot, _runner.PwshPath, _runner.LogDir, dir))
+            {
+                if (_gpuSampler.State is "script-missing" or "unsupported-platform" or "start-failed")
+                {
+                    Raise($"GPU 采样没起来（{_gpuSampler.State}：{_gpuSampler.Detail}）；编码照常，本批没有采样 CSV。");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            // 旁路的任何异常都必须留在这里：引擎已经要开跑了，不能被采样拖住。
+            Raise($"GPU 采样异常（{ex.GetType().Name}: {ex.Message}）；编码照常。");
+        }
+    }
+
+    private void StopGpuSampler(string reason)
+    {
+        try { _gpuSampler.Stop(reason); } catch { /* 收尾失败不影响队列 */ }
     }
 
     /// <summary>
@@ -844,6 +902,10 @@ public sealed partial class QueueService : IDisposable
             inputs = group.Segments.SelectMany(s => s.Inputs).ToList()
         });
 
+        // V3.29.115：开跑才起采样（批次可能被暂停/取消，空转的采样只有噪音）。
+        // 一次运行一个采样器：已开就什么都不做，换批次才会换目录。
+        StartGpuSampler(batch);
+
         EngineOutcome outcome;
         try
         {
@@ -855,6 +917,7 @@ public sealed partial class QueueService : IDisposable
             Raise($"任务异常：{DescribeGroup(group)} — {ex.Message}");
         }
 
+        var batchDone = false;
         lock (_gate)
         {
             try
@@ -882,7 +945,11 @@ public sealed partial class QueueService : IDisposable
             if (ReferenceEquals(_runningGroup, group)) _runningGroup = null;
             RecomputeLocked();
             SaveSnapshotSafe("worker-finish");
+            // 整批没有活动段了：这一批的采样到此为止。下一次派发会重新起一个（可能换个批次、换个目录）。
+            batchDone = !batch.HasActiveSegments();
         }
+
+        if (batchDone) StopGpuSampler("batch-done");
 
         _store.AppendEvent("segment-finish", new
         {
@@ -1302,6 +1369,10 @@ public sealed partial class QueueService : IDisposable
         var stopped = true;
         try { stopped = _worker is null || _worker.Wait(timeout); } catch { stopped = false; }
         _converged = stopped;
+
+        // V3.29.115：采样器是最后一个收的——它跟的就是本进程，这里主动停是让 CSV 在退出前收尾，
+        // 而不是等进程结束时由"跟随"逻辑兜（那条路也没问题，只是会少最后几秒的 flush）。
+        StopGpuSampler("shutdown");
 
         // worker 还没停下来就不释放 CTS / 信号量：RunAsync 里还会读 ct.IsCancellationRequested、
         // 还会 await _signal.WaitAsync，提前 Dispose 只会把"干净退出"换成未观察的 ObjectDisposedException。

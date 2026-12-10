@@ -32,7 +32,7 @@ public static class QueueTui
     public static int Run(string stateDir, string repoRoot, string logDir, int? chunkSize = null,
         string? mode = null, string? output = null, string? outputMode = null, string? order = null,
         IReadOnlyList<string>? initialPaths = null, bool yes = false, string? audioFallback = null,
-        OneShotFlags oneShot = default, string? manifestDir = null)
+        OneShotFlags oneShot = default, string? manifestDir = null, GpuSamplerOptions? gpuSampler = null)
     {
         var instanceKey = Program.PipeNameFor(stateDir);
         Mutex mutex;
@@ -57,7 +57,7 @@ public static class QueueTui
         QueueService service;
         try
         {
-            service = CreateService(store, repoRoot, logDir, manifestDir);
+            service = CreateService(store, repoRoot, logDir, manifestDir, gpuSampler);
         }
         catch (ArgumentException ex)
         {
@@ -1910,9 +1910,13 @@ public static class QueueTui
     /// 这一步曾经漏掉——Start() 只释放一次信号量，没有线程在等它，于是队列永远 Idle、
     /// 按 F5 有提示却什么都不跑（自检因为自己调了 StartWorker，反而一直是绿的）。
     /// </summary>
-    public static QueueService CreateService(QueueStore store, string repoRoot, string logDir, string? manifestDir = null)
+    public static QueueService CreateService(QueueStore store, string repoRoot, string logDir, string? manifestDir = null,
+        GpuSamplerOptions? gpuSampler = null)
     {
         var service = new QueueService(store, repoRoot, logDir);
+        // V3.29.115：旁路 GPU 采样是"这一次运行"的开关，落进服务就要在 StartWorker 之前定好，
+        // 否则第一组派发时读到的还是默认的 Disabled。
+        if (gpuSampler is { Enabled: true }) service.GpuSamplerOptions = gpuSampler;
         // V3.29.55（§4.6）：包版本偏差随服务一起落地——派发前 EngineRunner 会看一眼，
         // 主版本不同直接拒绝，TUI / CLI / 无人值守都绕不过这一处。
         service.Runner.PackVersion = PackVersion.Compare(repoRoot, Program.AppVersion);
