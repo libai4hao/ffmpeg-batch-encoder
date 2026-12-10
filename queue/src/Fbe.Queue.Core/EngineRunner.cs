@@ -364,6 +364,37 @@ public sealed class EngineRunner
                     args.Add("-GpuUtilPollSeconds");
                     args.Add(settings.GpuUtilPollSeconds.ToString());
                 }
+                // V3.29.104：越线后对后续文件降档。降档要有占用数据才算得动，引擎那边"只开降档"
+                // 会在启动时直接 throw（一个计数器都不读 = 开关静默失效）。无人值守的批次不该因为
+                // 一个前置条件整票失败，所以这里就地补一个"只观测"——用户要的是降档，观测只是手段。
+                if (settings.GpuUtilDownshift)
+                {
+                    if (!settings.GpuUtilObserve && !settings.GpuUtilWatchdog)
+                    {
+                        args.Add("-GpuUtilObserve");
+                    }
+                    args.Add("-GpuUtilDownshift");
+                    if (settings.GpuUtilDownshiftAfterFiles > 0)
+                    {
+                        args.Add("-GpuUtilDownshiftAfterFiles");
+                        args.Add(settings.GpuUtilDownshiftAfterFiles.ToString());
+                    }
+                    if (settings.GpuUtilDownshiftQpStep > 0)
+                    {
+                        args.Add("-GpuUtilDownshiftQpStep");
+                        args.Add(settings.GpuUtilDownshiftQpStep.ToString());
+                    }
+                    if (settings.GpuUtilDownshiftCrfStep > 0)
+                    {
+                        args.Add("-GpuUtilDownshiftCrfStep");
+                        args.Add(settings.GpuUtilDownshiftCrfStep.ToString());
+                    }
+                    if (settings.GpuUtilDownshiftMaxSteps > 0)
+                    {
+                        args.Add("-GpuUtilDownshiftMaxSteps");
+                        args.Add(settings.GpuUtilDownshiftMaxSteps.ToString());
+                    }
+                }
                 break;
 
             case MediaKind.Image:

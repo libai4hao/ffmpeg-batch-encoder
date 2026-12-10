@@ -190,10 +190,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 242;
+    public const int CoreCheckCount = 245;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 265;
+    public const int EngineCheckCount = 268;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1512,6 +1512,27 @@ public static class SelfTest
         batch.Settings.GpuUtilWatchdog = false;
         batch.Settings.GpuUtilMaxPercent = 0;
         batch.Settings.GpuUtilPollSeconds = 0;
+
+        // V3.29.104：越线后对后续文件降档。三件事要钉住：默认一个参数不多、开着时数值留空走引擎默认、
+        // 以及"只开降档"会自动补一个 -GpuUtilObserve（引擎那边只开降档会直接 throw）。
+        Add("后续文件降档", "默认不派发降档参数",
+            !defArgs.Contains("-GpuUtilDownshift"), $"downshift={defArgs.Contains("-GpuUtilDownshift")}");
+        batch.Settings.GpuUtilObserve = true;
+        batch.Settings.GpuUtilDownshift = true;
+        var gpuShiftArgs = runner.BuildArguments(batch, group, "job-gpu-3", "p.json", "r.json", "c.flag");
+        Add("后续文件降档", "开着时派发 -GpuUtilDownshift，档位数值留空走引擎默认（2 / +4 / +2 / 2 档）",
+            gpuShiftArgs.Contains("-GpuUtilDownshift")
+            && ValueOf(gpuShiftArgs, "-GpuUtilDownshiftAfterFiles") == "<missing>"
+            && ValueOf(gpuShiftArgs, "-GpuUtilDownshiftQpStep") == "<missing>"
+            && ValueOf(gpuShiftArgs, "-GpuUtilDownshiftCrfStep") == "<missing>"
+            && ValueOf(gpuShiftArgs, "-GpuUtilDownshiftMaxSteps") == "<missing>",
+            $"downshift={gpuShiftArgs.Contains("-GpuUtilDownshift")} after={ValueOf(gpuShiftArgs, "-GpuUtilDownshiftAfterFiles")}");
+        batch.Settings.GpuUtilObserve = false;
+        var gpuShiftOnlyArgs = runner.BuildArguments(batch, group, "job-gpu-4", "p.json", "r.json", "c.flag");
+        Add("后续文件降档", "只开降档时自动补 -GpuUtilObserve（否则引擎启动即拒）",
+            gpuShiftOnlyArgs.Contains("-GpuUtilDownshift") && gpuShiftOnlyArgs.Contains("-GpuUtilObserve"),
+            $"downshift={gpuShiftOnlyArgs.Contains("-GpuUtilDownshift")} observe={gpuShiftOnlyArgs.Contains("-GpuUtilObserve")}");
+        batch.Settings.GpuUtilDownshift = false;
 
         // V3.29.14：F10 改日志目录之后，新派发要走新目录；显式传入的目录优先（一次派发内只读一次，
         // 不会把同一个 job 的 -LogDirectory 与 queue-<jobId>.log 劈到两个目录）。

@@ -577,6 +577,19 @@ public static class QueueTui
                     : "关闭（默认：不做利用率限载）";
             }
 
+            // F10 里"后续文件降档"这一项（V3.29.104）。数值留 0 时按引擎默认显示——队列不抄默认值，
+            // 两边一旦改就会悄悄分叉（阈值与采样间隔也是这个口径）。
+            static string DownshiftText(BatchSettings s)
+            {
+                static int After(BatchSettings x) => x.GpuUtilDownshiftAfterFiles > 0 ? x.GpuUtilDownshiftAfterFiles : 2;
+                static int Qp(BatchSettings x) => x.GpuUtilDownshiftQpStep > 0 ? x.GpuUtilDownshiftQpStep : 4;
+                static int Crf(BatchSettings x) => x.GpuUtilDownshiftCrfStep > 0 ? x.GpuUtilDownshiftCrfStep : 2;
+                static int Steps(BatchSettings x) => x.GpuUtilDownshiftMaxSteps > 0 ? x.GpuUtilDownshiftMaxSteps : 2;
+                return s.GpuUtilDownshift
+                    ? $"开（连续 {After(s)} 个文件越线后 QP+{Qp(s)} / CRF+{Crf(s)}，最多 {Steps(s)} 档）"
+                    : "关（默认：越线只影响当前文件）";
+            }
+
             void OpenSettings()
             {
                 var view = service.ViewSnapshot();
@@ -599,8 +612,9 @@ public static class QueueTui
                     $"8. 低收益重试：{RetryText(d.VideoLowGainRetries)}",
                     $"9. 温度保护：{ThermalText(d)}",
                     $"10. GPU 利用率：{GpuUtilText(d)}",
-                    $"11. 日志保存路径：{service.LogDirectory}",
-                    "12. 关闭"
+                    $"11. 后续文件降档：{DownshiftText(d)}",
+                    $"12. 日志保存路径：{service.LogDirectory}",
+                    "13. 关闭"
                 };
                 OpenPicker("settings", $"设置（{scope}）：", items, 0);
             }
@@ -805,6 +819,13 @@ public static class QueueTui
                             }, GpuUtilPresetIndex(service.ViewSnapshot().Defaults));
                             return;
                         case 10:
+                            OpenPicker("set-downshift", "后续文件降档（越线后让后面的文件按更省参数编码，改产物画质）：", new[]
+                            {
+                                "1. 关（默认：越线只影响当前文件）",
+                                "2. 开（连续 2 个文件越线后 QP+4 / CRF+2，最多 2 档）"
+                            }, service.ViewSnapshot().Defaults.GpuUtilDownshift ? 1 : 0);
+                            return;
+                        case 11:
                             ClosePicker();
                             PushMessage("日志保存路径：填目录后回车确认，Esc 取消。改完会记住，下次启动沿用。");
                             ShowInput("logdir");
@@ -888,6 +909,35 @@ public static class QueueTui
                             d.GpuUtilPollSeconds = 0;
                         });
                         ReopenSettings($"GPU 利用率 → {GpuUtilText(service.ViewSnapshot().Defaults)}");
+                        return;
+                    }
+                    ClosePicker();
+                    return;
+                }
+
+                if (purpose == "set-downshift")
+                {
+                    // 0 = 关；1 = 开（数值全留 0，走引擎默认 2 / +4 / +2 / 最多 2 档）。
+                    // 降档没有占用数据就没有依据，所以开它的时候顺手把利用率置成"只观测"——
+                    // EngineRunner 也会补这个开关，但界面先把话说清楚，别让人以为设了没生效。
+                    if (index is 0 or 1)
+                    {
+                        var forcedObserve = false;
+                        service.UpdateDefaults(d =>
+                        {
+                            d.GpuUtilDownshift = index == 1;
+                            d.GpuUtilDownshiftAfterFiles = 0;
+                            d.GpuUtilDownshiftQpStep = 0;
+                            d.GpuUtilDownshiftCrfStep = 0;
+                            d.GpuUtilDownshiftMaxSteps = 0;
+                            if (index == 1 && !d.GpuUtilObserve && !d.GpuUtilWatchdog)
+                            {
+                                d.GpuUtilObserve = true;
+                                forcedObserve = true;
+                            }
+                        });
+                        ReopenSettings($"后续文件降档 → {DownshiftText(service.ViewSnapshot().Defaults)}" +
+                                       (forcedObserve ? "（利用率同时置为只观测：降档要看占用才知道该不该降）" : ""));
                         return;
                     }
                     ClosePicker();

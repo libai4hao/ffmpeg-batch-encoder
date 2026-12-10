@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.103
+Package version: 3.29.104
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.103): 新增"-GpuUtilDownshift"（默认关）——连续 2 个文件都有 GPU 占用越线记录时，把后续文件的 QP/CRF 抬一档（QP+4 / CRF+2，最多 2 档），中间一个文件不越线就清零重新数、已降档不回收；降档在参数指纹之前落定，清单记实际值，凉机器重跑按全画质重压。只开降档而没开观测/节流会在启动时被拒。selftest 242 / --engines 265 不变，契约 140 项不变；Test-Gpu-Util-Guard 19→29 项。
+Consistency (V3.29.104): 队列侧透传"越线后对后续文件降档"——BatchSettings 增 GpuUtilDownshift 与四个档位字段（0=不传，走引擎默认 2 / +4 / +2 / 最多 2 档），EngineRunner 派发开关、观测与节流都没开时自动补 -GpuUtilObserve（引擎只开降档会启动即拒），TUI F10 第 11 项「后续文件降档」、日志保存路径顺延为第 12 项（13 项）。selftest 245 / --engines 268（各 +3），契约 140 项不变。

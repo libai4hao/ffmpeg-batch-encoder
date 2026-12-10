@@ -338,6 +338,25 @@ public sealed class BatchSettings
     /// </summary>
     public int GpuUtilPollSeconds { get; set; }
 
+    /// <summary>
+    /// 越线后对后续文件降档（V3.29.103 引擎能力；V3.29.104 起队列可开）：连续几个文件都有越线
+    /// 记录时，把后续文件的 QP/CRF 抬一档。**它改的是产物参数**（画质换发热），所以默认关；
+    /// 且必须有占用数据才算得动，EngineRunner 在观测/节流都没开时会补一个 -GpuUtilObserve。
+    /// </summary>
+    public bool GpuUtilDownshift { get; set; }
+
+    /// <summary>连续多少个文件越线才降一档。0 = 不传，交给引擎默认 2。</summary>
+    public int GpuUtilDownshiftAfterFiles { get; set; }
+
+    /// <summary>每降一档 AMF QP 加多少。0 = 不传，交给引擎默认 4。</summary>
+    public int GpuUtilDownshiftQpStep { get; set; }
+
+    /// <summary>每降一档 x265 CRF 加多少。0 = 不传，交给引擎默认 2。</summary>
+    public int GpuUtilDownshiftCrfStep { get; set; }
+
+    /// <summary>最多降几档。0 = 不传，交给引擎默认 2。</summary>
+    public int GpuUtilDownshiftMaxSteps { get; set; }
+
     public string ImageProfile { get; set; } = "photo";
     public string ImageTargetFormat { get; set; } = "Source";
     public int ImageQuality { get; set; }

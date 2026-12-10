@@ -25,7 +25,7 @@
 3. **引擎层**：直接调脚本时落在 `<引擎日志根>\<video|image|audio>\<runId>\`（`-LogDirectory` 可改；`-Plan`/`-WhatIf` 走 `%TEMP%`）。
 4. **FFmpeg 层**：`ffmpeg-<runId>\<序号>_<文件名>.ffmpeg.log` 是那个文件的完整 stderr。引擎层的结论解释不了时，才下钻到这里。
 
-> 队列日志根的默认值是 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs`；V3.29.11 起可在 TUI 的 `F10` 第 9 项（或 `--log-dir`）改并记住。改过之后，先确认自己看的是**当前**那个根。
+> 队列日志根的默认值是 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs`；V3.29.11 起可在 TUI 的 `F10` 第 12 项（或 `--log-dir`）改并记住。改过之后，先确认自己看的是**当前**那个根。
 
 ## 3. 一条命令链（替换尖括号里的值）
 
@@ -145,7 +145,7 @@ Select-String -Path "$dir\logs\events-*.jsonl" -Pattern 'low-gain-retry'
 
 ## 9. 日志本身出问题
 
-- **找不到日志**：确认 `-LogDirectory` / `--log-dir` / TUI `F10` 第 9 项里记住的值；`-Plan` 与 `-WhatIf` 走 `%TEMP%`。
+- **找不到日志**：确认 `-LogDirectory` / `--log-dir` / TUI `F10` 第 12 项里记住的值；`-Plan` 与 `-WhatIf` 走 `%TEMP%`。
 - **目录建不出来**：会降级到 `%TEMP%\ffmpeg-batch-encoder-<engine>-logs-<runId>`，并写 `log-dir-fallback` 事件（V3.29.60 起三个引擎都有）。**降级只影响日志**：清单仍读写 `-ManifestDirectory`（或产物旁 sidecar），不会跟着日志搬进临时目录。
 - **日志被拒绝写入但同用户 pwsh 正常**：受管环境/安全软件可能只拦某个可执行文件的写入；先 `fbe-queue probe "<目录>"` 用同一套探针复测，再判断是目录权限还是进程策略。
 - **日志刷屏**：交互进度与结构化进度分开控制，计划任务加 `-NoProgress`；结构化日志仍每 30 秒一条。
