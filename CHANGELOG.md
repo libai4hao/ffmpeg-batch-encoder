@@ -1,4 +1,12 @@
-﻿## V3.29.112 — HDR 只读标注：CSV / 清单 / 事件里能看到"这是什么 HDR、峰值多亮"（2026-12-11）
+﻿## V3.29.113 — 质量-码率曲线：AMF 的 QP 26 到底相当于 x265 的 CRF 几（2026-12-11）
+
+- **问题本身不可比**：AMF 是 CQP（恒定 QP），x265 是 CRF（恒定质量因子）。同一组 22/24 在两种速率控制下不是同一件事，所以"AMF 用 24 就等于 CRF 22"这种换算没有依据。唯一能比的是——同一条源上，两条曲线在某个 VMAF 处各自的体积。
+- **`Compare-Quality-Curve.ps1`（新增）**：按阶梯逐点调 `Compress-Video.ps1` 真编码（`-MinGainPercent 0`、`-NoDecodeVerify`，只要真实体积），再点源 `Measure-Quality.ps1` 算 VMAF/SSIM/PSNR，输出 `curve.csv`（10 列）+ 控制台曲线 + 等质量投影（每个 AMF 点找 VMAF 最近的 x265 点，报体积差）。`AMF` 不可用时整组留 `SKIPPED_NO_AMF` 行说明原因，不静默少点；`-MaxSeconds` 先 `-c copy` 截样本再测（引擎是批量引擎，没有单文件时长参数）；`-DryRun` 只打印 8 点计划、不建目录。
+- **踩到的真坑（已写进代码注释与测试）**：`-Encoder auto` 在 8-bit SDR 上会选 AMF，而 AMF 根本不看 `-CRF`——第一次跑出来的"曲线"是 CRF 20 与 28 体积完全相同、VMAF 都是 100 的平线。x265 点必须显式钉 `-Encoder x265`。第二个坑：`pwsh -File ... -CrfValues 20,28` 会把 `20,28` 折成整数 **2028**，所以阶梯参数按字符串收、自己按逗号/空格拆并在计划阶段校验 0~51。
+- **测试**：`Test-Quality-Measure.ps1` 17 → **24 项**（曲线脚本存在与 BOM、DryRun 8 点且不建目录、逗号阶梯解析成两个点而非 2022、越界 52 在计划阶段就拒、源不存在 exit 2、单点真跑产出 `OK` 行且 VMAF 有值、`curve.csv` 10 列）。
+- **实测**（320×240 合成片截 3 秒）：x265 CRF 20 → 0.16 MB / VMAF 99.58；CRF 28 → 0.09 MB / VMAF 98.51；AMF QP 24 → 0.16 MB / VMAF 100.00。等质量投影给出"AMF QP 24 ≈ x265 CRF 20，体积基本持平"——合成片只有纹理与色块，这组数字只用来验证流程，真实素材的曲线要在真片上重跑。
+- `selftest` 核心 255 / `--engines` 278、契约 141 项不变。
+## V3.29.112 — HDR 只读标注：CSV / 清单 / 事件里能看到"这是什么 HDR、峰值多亮"（2026-12-11）
 
 - **补的是可观测性**：引擎一直能从 SEI 里读 mastering-display 与 MaxCLL（HDR10 直通就靠它重写 SEI），但这些值只在直通分支里用到，看过就丢——报表上只有一个 `BitDepth=10`，看不出是 HDR 还是 10-bit SDR，更看不出峰值亮度。
 - **只读、三处落点**：HDR 源一律取一次 SEI（直通的、被跳过的都取，SDR 不探），把 `HdrKind`（`hdr10`/`hlg`/`dolby-vision`/`hdr-side-data-only`/`sdr`）、`HdrMasterDisplay`、`HdrMaxCll` 写进 CSV 末尾三列；清单记同名驼峰三字段；事件流发一条 `hdr-detected`（带 transfer/primaries/masterDisplay/maxCll/hasMastering/hasContentLight）。

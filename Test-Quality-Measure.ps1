@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 17
+# TEST-COUNT: 24
 <#
 .SYNOPSIS
     Test-Quality-Measure.ps1 — V3.29.111 质量分旁路脚本（Measure-Quality.ps1）测试。
@@ -215,6 +215,71 @@ $libOk = $dotSource.HasMeasure -and $dotSource.HasFormat -and -not (Test-Path -L
 Add-Result -Area 'LibraryOnly' -Check '点源不测量、函数与列定义可复用' -Expected '函数在 + 无 CSV + 22 列' `
     -Actual ("函数=$($dotSource.HasMeasure)/$($dotSource.HasFormat) 列=$(@($script:QualityColumns).Count)") `
     -Verdict ($(if ($libOk) { 'PASS' } else { 'FAIL' }))
+
+# ---- 9. 曲线脚本（V3.29.113）：计划、阶梯解析、越界与真跑一点 ----
+$curveScript = Join-Path $PSScriptRoot 'Compare-Quality-Curve.ps1'
+$curveExists = Test-Path -LiteralPath $curveScript -PathType Leaf
+$curveBom = $false
+if ($curveExists) {
+    $cb = [System.IO.File]::ReadAllBytes($curveScript)
+    $curveBom = $cb.Length -ge 3 -and $cb[0] -eq 0xEF -and $cb[1] -eq 0xBB -and $cb[2] -eq 0xBF
+}
+Add-Result -Area 'Curve' -Check '曲线脚本存在且带 BOM' -Expected '存在 + 带 BOM' -Actual ("exists=$curveExists bom=$curveBom") `
+    -Verdict ($(if ($curveExists -and $curveBom) { 'PASS' } else { 'FAIL' }))
+
+function Invoke-Curve {
+    param([string[]]$Arguments)
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $script:pwsh
+    foreach ($a in @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $curveScript)) { $psi.ArgumentList.Add($a) }
+    foreach ($a in $Arguments) { $psi.ArgumentList.Add($a) }
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $out = $p.StandardOutput.ReadToEnd(); $err = $p.StandardError.ReadToEnd(); $p.WaitForExit()
+    return [pscustomobject]@{ ExitCode = $p.ExitCode; Stdout = $out; Stderr = $err }
+}
+
+if ($curveExists) {
+    $dryRoot = Join-Path $WorkDirectory 'curve-dry'
+    $rDry = Invoke-Curve -Arguments @('-SourcePath', $src, '-MaxSeconds', '1', '-OutputDirectory', $dryRoot, '-DryRun')
+    $dryPoints = @([regex]::Matches(($rDry.Stdout + $rDry.Stderr), '(?m)^\s+- (x265|amf-hevc)\s')).Count
+    $dryOk = $rDry.ExitCode -eq 0 -and $dryPoints -eq 8 -and -not (Test-Path -LiteralPath $dryRoot)
+    Add-Result -Area 'Curve' -Check '-DryRun 出 8 点计划且不建目录' -Expected 'exit=0 + 8 点 + 目录不存在' `
+        -Actual ("exit=" + $rDry.ExitCode + " 点=" + $dryPoints + " 建目录=" + (Test-Path -LiteralPath $dryRoot)) `
+        -Verdict ($(if ($dryOk) { 'PASS' } else { 'FAIL' }))
+
+    $rLadder = Invoke-Curve -Arguments @('-SourcePath', $src, '-Encoders', 'x265', '-CrfValues', '20,22', '-DryRun')
+    $ladderOk = $rLadder.ExitCode -eq 0 -and ($rLadder.Stdout -match 'CRF 20') -and ($rLadder.Stdout -match 'CRF 22') -and
+        ($rLadder.Stdout -notmatch 'CRF 2022')
+    Add-Result -Area 'Curve' -Check '逗号阶梯按两个点解析' -Expected 'CRF 20 + CRF 22（不是 2022）' `
+        -Actual (($rLadder.Stdout -split "`n" | Where-Object { $_ -match 'CRF' }) -join ' / ') `
+        -Verdict ($(if ($ladderOk) { 'PASS' } else { 'FAIL' }))
+
+    $rBad = Invoke-Curve -Arguments @('-SourcePath', $src, '-CrfValues', '52', '-DryRun')
+    $badOk = $rBad.ExitCode -eq 3 -and ($rBad.Stdout + $rBad.Stderr) -match '越界'
+    Add-Result -Area 'Curve' -Check '越界阶梯在计划阶段就拒' -Expected 'exit=3 + 提示越界' `
+        -Actual ("exit=" + $rBad.ExitCode) -Verdict ($(if ($badOk) { 'PASS' } else { 'FAIL' }))
+
+    $rNoSrc = Invoke-Curve -Arguments @('-SourcePath', (Join-Path $WorkDirectory 'nope.mp4'), '-DryRun')
+    Add-Result -Area 'Curve' -Check '源不存在' -Expected 'exit=2' -Actual ("exit=" + $rNoSrc.ExitCode) `
+        -Verdict ($(if ($rNoSrc.ExitCode -eq 2) { 'PASS' } else { 'FAIL' }))
+
+    # 真跑一点：只钉 x265（auto 在 8-bit SDR 上会走 AMF，AMF 是 CQP、不看 CRF）
+    $curveRoot = Join-Path $WorkDirectory 'curve-run'
+    $rRun = Invoke-Curve -Arguments @('-SourcePath', $src, '-MaxSeconds', '2', '-Encoders', 'x265', '-CrfValues', '34', '-OutputDirectory', $curveRoot)
+    $curveCsv = Join-Path $curveRoot 'curve.csv'
+    $curveRows = @()
+    if (Test-Path -LiteralPath $curveCsv) { $curveRows = @(Import-Csv -LiteralPath $curveCsv) }
+    $runOk = $rRun.ExitCode -eq 0 -and $curveRows.Count -eq 1 -and $curveRows[0].Status -eq 'OK' -and [double]$curveRows[0].VmafMean -gt 0
+    Add-Result -Area 'Curve' -Check '单点真跑出曲线行' -Expected 'exit=0 + 1 行 OK + 有 VMAF' `
+        -Actual ("exit=" + $rRun.ExitCode + " 行=" + $curveRows.Count + " 状态=" + $(if ($curveRows.Count -ge 1) { $curveRows[0].Status } else { '无' }) + " VMAF=" + $(if ($curveRows.Count -ge 1) { $curveRows[0].VmafMean } else { '无' })) `
+        -Verdict ($(if ($runOk) { 'PASS' } else { 'FAIL' }))
+
+    $curveCols = if ($curveRows.Count -ge 1) { @($curveRows[0].PSObject.Properties.Name).Count } else { 0 }
+    $colsOk = $curveCols -eq 10
+    Add-Result -Area 'Curve' -Check 'curve.csv 列数固定' -Expected '10 列' -Actual "$curveCols 列" `
+        -Verdict ($(if ($colsOk) { 'PASS' } else { 'FAIL' }))
+}
 
 # ---- 汇总 ----
 $pass = @($results | Where-Object Verdict -eq 'PASS').Count

@@ -93,13 +93,13 @@
     },
     {
       "Doc": "README.md",
-      "Quote": "17 项断言、约 9 秒",
-      "Value": 9,
+      "Quote": "24 项断言、约 30 秒",
+      "Value": 30,
       "Unit": "秒",
-      "What": "Test-Quality-Measure.ps1 全量回归耗时（含 5 段 lavfi 合成、4 次真 VMAF 比对）",
+      "What": "Test-Quality-Measure.ps1 全量回归耗时（含 5 段 lavfi 合成、4 次真 VMAF 比对、曲线脚本 DryRun 与单点真跑）",
       "Machine": "AMD RX 6650 XT 开发机",
       "Date": "2026-12-11",
-      "How": "本版真跑 9.1 秒（pwsh 7，含子进程冷启动）"
+      "How": "本版真跑 32.5 秒（暖机），冷启动首次 84.8 秒（杀软对新脚本首跑扫描）；取 30 秒口径"
     }
   ]
 }
