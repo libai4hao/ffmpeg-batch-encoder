@@ -1,5 +1,13 @@
 # Changelog
 
+## V3.29.97 — 流水线读自己的子进程读错了码：中文冒号把「PASS」的 P 吃掉（2026-12-10）
+
+- **现象**：本机重跑六阶段，`SelfTest` 阶段报「自检输出里没有 PASS/FAIL 汇总（exit 0）」，可同一份 `selftest.log` 里明明写着「自检结果：PASS 235 / FAIL 0（共 235 项）」，直接跑 `fbe-queue.exe selftest` 也是 exit 0。
+- **根因**：`Invoke-Child` 用 `ProcessStartInfo` 抓子进程 stdout 时没设解码口径，默认按当前控制台代码页（中文 Windows 是 936）解；而 `fbe-queue` 写的是 UTF-8。全角冒号的 UTF-8 是 `EF BC 9A`，末尾那个 `9A` 和紧随其后的 `P`（0x50）被凑成一个 GBK 双字节字符，于是「：PASS」变成「锛歅ASS」，汇总正则 `PASS\s+(\d+)\s*/\s*FAIL\s+(\d+)` 再也匹配不到。落盘的日志也跟着成了双重编码的乱码——这也是为什么第一次在受限 shell 里看到它时，误判成了环境没权限。
+- **改法**：`Invoke-Child` 显式把 `StandardOutputEncoding` / `StandardErrorEncoding` 钉成 UTF-8（no BOM）。解码口径不再随运行环境的控制台代码页漂移。
+- **回归**：`Test-NativeArgQuoting.ps1` 8 → 10 项。① 文本断言 `Invoke-Pipeline.ps1` 的 `Invoke-Child` 必须同时声明两个 UTF-8 解码；② 控制组真起一个输出「自检结果：PASS 7 / FAIL 0」的子进程，按同一套口径读回必须解析出 7/0——证明第一条不是空转。
+- **顺带修掉自己写测试时的两处错**：最初把两条断言写成 `Assert-That $x …`（没加括号），文档契约的静态计行只认 `Assert-That (`，于是「TEST-COUNT=10 静态=8」；另外 README 同一行前半句还留着旧的「8 项断言」，而契约取「脚本名之后第一个 N 项」，两个数字打架。都改好后 139/139。
+- **实测**：四阶段（Environment / Build / SelfTest / Publish）复跑——`SelfTest` 从 FAIL 变 **OK**（92.7 秒，PASS 235 / FAIL 0 / SKIP 0）；Tests 阶段此前已 56/56、1010 条断言全过（含 `Test-Thermal-Guard` 36 项）；文档一致性 139/139。
 ## V3.29.96 — 编码中的实时温控：热到越线就冻住 ffmpeg，而不是把它杀掉（2026-12-10）
 
 - **缺口**：上一轮复核结论里唯一明确「未实现」的那条。`-ThermalMaxC` 只在文件之间生效，一个 40 分钟的 4K 文件从第 5 分钟起顶在 90 ℃ 也只能干看着；AMF→x265 的回退又要等非零退出码，救不了这种情况。

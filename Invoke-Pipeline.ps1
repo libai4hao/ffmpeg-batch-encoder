@@ -140,6 +140,13 @@ function Invoke-Child([string]$FilePath, [string[]]$Arguments, [string]$LogPath,
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    # V3.29.97：子进程写的是 UTF-8（fbe-queue 的事件/日志一直是 UTF-8），但 ProcessStartInfo 不设编码时
+    # 会用「当前控制台代码页」解码——在中文 Windows 上是 936，于是「自检结果：PASS 235 / FAIL 0」里的
+    # 全角冒号把后面的首字母 P 一起吃进一个双字节字符（：PASS → 锛歅ASS），汇总正则就再也匹配不到，
+    # SelfTest 阶段会报「没有 PASS/FAIL 汇总」而自检本身其实是 235/235。解码口径必须钉死成 UTF-8，
+    # 不能随运行环境的控制台代码页漂移。
+    $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $psi.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
     $proc = [Diagnostics.Process]::new()
     $proc.StartInfo = $psi
     [void]$proc.Start()

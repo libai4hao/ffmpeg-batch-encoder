@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.96
+Package version: 3.29.97
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.96): 复审结论里唯一明确的「未实现」——长视频编码中的实时温控——现在有了：-ThermalWatchdog 把温度传感器接进 Invoke-FfmpegWithProgress 的编码循环，到 -ThermalMaxC 用 NtSuspendProcess 冻住 ffmpeg、回落到 -ThermalResumeC 用 NtResumeProcess 恢复，挂起超过 -ThermalWatchdogMaxPauseSeconds 才 Kill 并抛异常（不走非零退出码，避免误触发 AMF 到 x265 的回退）。挂起期间每个 tick 重置停摆计时器，否则 -StallTimeoutSeconds 会把保护当挂死杀掉。Test-Thermal-Guard.ps1 17 到 36 项：一直热要挂起后超时终止且零产物零 .partial、热一次再回落要恢复并发布、开编前读不到温度且硬保护要拒绝、只给开关不给阈值要启动即拒。仍未做：GPU 利用率限载与队列侧参数透传（docs/PROJECT-PLAN.md §7 第 9 条）。
+Consistency (V3.29.97): 流水线自己读自己的子进程读错码——Invoke-Child 抓 stdout 时没设解码口径，中文 Windows 按 936 解 UTF-8，全角冒号的尾字节 9A 与紧随的 P(0x50) 被凑成一个 GBK 字符（：PASS 变 锛歅ASS），汇总正则再也匹配不到，于是自检其实 235/235 的机器上 SelfTest 阶段报「没有 PASS/FAIL 汇总」。改成把 StandardOutputEncoding/StandardErrorEncoding 显式钉成 UTF-8。Test-NativeArgQuoting 8 到 10 项：断言两个解码必须声明 + 真子进程控制组（输出「自检结果：PASS 7 / FAIL 0」读回要能解析）。四阶段复跑：SelfTest 由 FAIL 转 OK（PASS 235 / FAIL 0 / SKIP 0），Tests 56/56、1010 条断言全过，文档一致性 139/139。

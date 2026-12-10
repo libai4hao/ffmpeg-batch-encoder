@@ -7,9 +7,12 @@
 # （`Add-VideoThumbnail.ps1`、`Compress-AudioForUpload.ps1` 仍声明 5.1 兼容，没有 ArgumentList），
 # 本测试把它们钉住：不比对"生成的字符串长什么样"，而是**真的起一个子进程**，
 # 断言子进程收到的 argv 与原始值逐个相同——只有这样才能覆盖引号/反斜杠/空串/元字符的转义语义。
+# V3.29.97 补一段：子进程的 stdout 解码口径必须钉死 UTF-8。否则在中文 Windows 上按 936 解码时，
+# 全角冒号会把紧随其后的首字母吃进同一个双字节字符（"：PASS" → "锛歅ASS"），汇总正则从此匹配不到，
+# 流水线的 SelfTest 阶段就会在自检其实全过的情况下报"没有 PASS/FAIL 汇总"。
 [CmdletBinding()]
 param()
-# TEST-COUNT: 8
+# TEST-COUNT: 10
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -223,6 +226,41 @@ try {
 }
 finally {
     if (Test-Path -LiteralPath $spaceRoot) { Remove-Item -LiteralPath $spaceRoot -Recurse -Force -ErrorAction SilentlyContinue }
+}
+# ---- 子进程输出解码：口径必须钉死 UTF-8（V3.29.97） ----
+$pipelineText = [IO.File]::ReadAllText((Join-Path $repo 'Invoke-Pipeline.ps1'))
+$encPinned = ($pipelineText -match '\$psi\.StandardOutputEncoding\s*=\s*\[Text\.UTF8Encoding\]') -and
+             ($pipelineText -match '\$psi\.StandardErrorEncoding\s*=\s*\[Text\.UTF8Encoding\]')
+Assert-That ($encPinned) '子进程 stdout/stderr 解码显式钉成 UTF-8' 'Invoke-Pipeline.ps1 的 Invoke-Child 未把 StandardOutputEncoding/StandardErrorEncoding 同时赋值为 UTF8Encoding'
+
+# 控制组：证明上面那条不是空转——真的起一个输出中文全角冒号 + 汇总行的子进程，用同一套 UTF-8 口径
+# 读回来必须能匹配；换成按 936 解码，同一个「：PASS」会把 P 吃进双字节字符里，正则就废了。
+$emitRoot = Join-Path ([IO.Path]::GetTempPath()) ('fbe emit ' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+try {
+    New-Item -ItemType Directory -Force -Path $emitRoot | Out-Null
+    $emitter = Join-Path $emitRoot 'emitter.ps1'
+    $emitterBody = 'Write-Output "自检结果：PASS 7 / FAIL 0（共 7 项）"' + [Environment]::NewLine
+    [IO.File]::WriteAllText($emitter, $emitterBody, (New-Object System.Text.UTF8Encoding($true)))
+    $emitterPsi = [Diagnostics.ProcessStartInfo]::new()
+    $emitterPsi.FileName = $pwshExe
+    foreach ($emitterArg in @('-NoProfile', '-NonInteractive', '-File', $emitter)) { [void]$emitterPsi.ArgumentList.Add([string]$emitterArg) }
+    $emitterPsi.UseShellExecute = $false
+    $emitterPsi.RedirectStandardOutput = $true
+    $emitterPsi.RedirectStandardError = $true
+    $emitterPsi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $emitterPsi.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+    $emitterProc = [Diagnostics.Process]::new()
+    $emitterProc.StartInfo = $emitterPsi
+    [void]$emitterProc.Start()
+    $emitterOut = $emitterProc.StandardOutput.ReadToEnd()
+    [void]$emitterProc.WaitForExit(30000)
+    $emitterProc.Dispose()
+    $emitterMatch = [regex]::Match($emitterOut, 'PASS\s+(\d+)\s*/\s*FAIL\s+(\d+)')
+    $emitterOk = $emitterMatch.Success -and $emitterMatch.Groups[1].Value -eq '7' -and $emitterMatch.Groups[2].Value -eq '0'
+    Assert-That ($emitterOk) 'UTF-8 解码后中文全角冒号不再吃掉汇总行首字母' ('读回=<{0}>' -f $emitterOut.Trim())
+}
+finally {
+    if (Test-Path -LiteralPath $emitRoot) { Remove-Item -LiteralPath $emitRoot -Recurse -Force -ErrorAction SilentlyContinue }
 }
 $total = $passed + $failures.Count
 if ($failures.Count -gt 0) {
