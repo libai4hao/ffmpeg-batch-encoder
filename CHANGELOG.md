@@ -1,5 +1,16 @@
 # Changelog
 
+## V3.29.99 — 温度之外补一条利用率线：GPU 被占满时先让路，而不是等它热起来（2026-12-10）
+
+- **缺口**：V3.29.96 的实时温控只认温度。温度是滞后指标——短任务猝发把 GPU 编码引擎打满时，温度还没爬到阈值，卡已经被挤住；反过来风扇转起来之后温度迟迟不落，挂起又挂得太久。利用率是先行指标，两者互补而不是替代。
+- **改动**：`Compress-Video.ps1` 增 `-GpuUtilObserve`（只观测、只记账）、`-GpuUtilWatchdog`（越线后按占空比挂起）、`-GpuUtilMaxPercent`（50..100，默认 90）、`-GpuUtilPollSeconds`（15..600，默认 30）、`-GpuUtilDutyOffSeconds`（5..600，默认 20）、`-GpuUtilDutyOnSeconds`（5..600，默认 40）。两个开关默认都关，命令行与 summary 之外的产物逐字不变。
+- **读数口径**：只算**本次 ffmpeg 进程**的 `engtype_videoencode`（AMD 老驱动只有合并的 `video`，一并算上）占用之和；同机浏览器放视频、桌面合成吃的是 3D，算进来就会把"别人的负载"当成自己的过载。计数器集读得到、但进程一个 GPU 引擎实例都没有（纯 CPU 跑 x265 就是这样）= 占用 0，不是"读不到"——两者混为一谈会让每晚的 CPU 编码刷一条假告警。
+- **判定**：抽成纯函数 `Get-GpuUtilVerdict`：`≥ 阈值` 且连续两拍才算越线（单拍 95% 只是观察，显卡本来就会有一拍的抖动），回落到 `阈值-10` 才解除，中间地带保持原状。真正的动作是 `NtSuspendProcess` 挂起 ffmpeg（与温控共用挂起机制，编码进度不丢），停 `DutyOff` 秒再恢复、跑 `DutyOn` 秒后重新采样。
+- **与温控共存**：事件与计数完全分开（`gpu-util-*` vs `thermal-encode-*`），挂起上限不共用——温度挂太久要判该文件失败（散热真出问题），利用率只是节流，不该把文件搞成 FAILED。节流期间同样重置停摆计时器，否则 `-StallTimeoutSeconds` 会把"故意停住"当成挂死杀掉。`finally` 里也要恢复：异常路径停在冻住的进程上同样要解冻。
+- **报告**：summary / batch-summary 增 `gpuUtilObserve` / `gpuUtilWatchdog` / `gpuUtilMaxPercent` / `gpuUtilPollSeconds` / `gpuUtilHighCount` / `gpuUtilPauseCount` / `gpuUtilSampleCount`，启动日志的「保护策略」行补一段利用率状态；事件 `gpu-util-watchdog-armed` / `-high` / `-pause` / `-duty-resume` / `-resume-failed` / `-suspend-failed` / `-unavailable`。
+- **回归**：新增 `Test-Gpu-Util-Guard.ps1` 19 项。判定规则 6 项（含边界 90 算越线、80 解除、81 保持）、读数不抛 4 项、端到端 5 项（默认不装看门狗且事件流里没有 armed、观测模式**真编码跨过第一拍**采到数、只观测从不挂起、产物与退出码不受影响）、参数越界 2 项。跨拍那一条必须有：只看 armed 事件的话，把 tick 整段删掉测试照样全绿；实测把间隔改成 1 小时，这一项立刻红（"采到了数（0 次）"）。
+- **实测**（台式机，pwsh 7.6.4 / ffmpeg 2026-11-11）：`Test-Gpu-Util-Guard` 19/19（45 秒）；反向验证按上述变异确认能红。
+- **仍未做**：队列侧透传（`BatchSettings` + F10 第 12 项 + `EngineRunner`），以及越线后对**后续文件**自动降档（会改产物参数，留作单独一版）。
 ## V3.29.98 — 队列终于能开温控：F10 一项开关，把 V3.29.96 的保护接到队列派发链上（2026-12-10）
 
 - **缺口**：V3.29.96 给引擎做了编码中实时温控，但队列一个温控参数都不传——`EngineRunner` 只拼 Profile/线程/超时那几样。于是最常见的用法（TUI 里加文件、F5 跑一整夜）永远没有温度保护，只有手工调 `Compress-Video.ps1` 或用 `Run-NightBatch.ps1` 才享受得到。

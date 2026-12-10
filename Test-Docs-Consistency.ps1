@@ -352,6 +352,7 @@ $countedTests = @(
     @{ Name = "Test-Regression.ps1"; StaticReliable = $false },
     @{ Name = "Test-Video-MinGain.ps1"; StaticReliable = $false },
     @{ Name = "Test-Thermal-Guard.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Gpu-Util-Guard.ps1"; StaticReliable = $false },
     @{ Name = "Test-Fault-Injection.ps1"; StaticReliable = $false },
     @{ Name = "Test-Engine-PathLogic.ps1"; StaticReliable = $false },
     @{ Name = "Verify-Bundle-OnNewMachine.ps1"; StaticReliable = $false }

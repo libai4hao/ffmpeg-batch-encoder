@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.98
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.99
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -50,12 +50,13 @@
 - `Test-Encoder-Fallback.ps1`：AMF→x265 回退分类单测（磁盘满/写权限/源文件损坏不回退，编码器初始化失败与未知原因回退，IO 与编码器特征同时出现时以 IO 为准），22 项断言，不需要 FFmpeg
 - `Test-Estimate-Sampling.ps1`：多点采样体积预估单测——中位数在单点异常（片头标题卡/动作戏）下不被带偏、1–5 点的取样百分比与偏移、窗口不越界、15% 媒体预算可收紧、按编码耗时占比的成本闸门、退化输入，42 项断言，纯函数、不需要 FFmpeg
 - `Test-Engine-PathLogic.ps1`：公共路径逻辑与装载契约回归——用 AST 取出真实实现（不执行引擎主体；实现只在 `lib\Fbe.Common.ps1`），先验三个引擎都在顶层把公共库赋给变量并点源它、且点源早于任何顶层公共函数调用（只认"文本里出现过文件名"会被引擎自己的注释骗过，所以解析赋值语句与点源语句本身），再验三个引擎解析到的是同一份实现，最后对这份实现跑同目录/兄弟目录/卷根/跨卷/同与不同 UNC 共享/单文件/大小写 8 个用例，共 12 项（3 装载契约 + 1 同一实现 + 8 用例），pwsh 7 与 5.1 均可跑
-- `Test-Docs-Consistency.ps1`：文档与代码的一致性契约——根目录与 `lib\` 下的每个 `.ps1` 是否都带 UTF-8 BOM、`Compress-Video.ps1` 的每个参数是否都进了 `CODE-MAP` §6 参数表（且表里没有幽灵参数）、状态枚举与 §5 状态表双向对齐、每个 `Test-*.ps1` 是否都出现在 README 与 `CODE-MAP`、VERSION/README 标题/CHANGELOG 三处版本号是否一致、`Write-Log` 的事件名是否都是 kebab-case、文档里写成代码的事件标识是否真在源码里出现过（V3.29.76 起）、`CODE-MAP` / `ARCHITECTURE` 点名的 PowerShell 函数、C# 类型与成员是否都真有（V3.29.77 / 78 起）、图片侧 37 个参数是否都在 `CODE-MAP` §10.8 落点表里（V3.29.81 起）、测试脚本的 `# TEST-COUNT` 与 README/`CODE-MAP` 写的"N 项"是否一致（防止计数漂移），以及 `queue/` 那头：`SelfTest.cs` 的项数声明 ↔ `queue/README.md` 与 `CODE-MAP` §11 的 `queue-selftest` 标记 ↔ 正文数字、`queue/src` 的每个 `.cs` 都在 `CODE-MAP`、根 README 指向 `queue/README.md`、`queue/README` 的适用基线是否等于 VERSION，以及 `docs/QUICKSTART.md` 那头（V3.29.6 起）：三入口文档里的自检项数是否等于 `SelfTest` 声明、`video-anime` 的定性是否与 README 一致、文档一致性自身的项数是否与实际断言数一致、`Publish-Queue.ps1` 是否存在且被 README 收录、发布脚本的自检项数是否来自 `SelfTest`（不许写死）、`CODE-MAP` 的项数是否与 README 一致（V3.29.7 起），以及文档版本声明与结构那头（V3.29.19 起）：任何 `.md` 里以"适用版本 / 适用基线 / 行号基准"开头的版本是否等于 VERSION、关键文档里有没有"选项说明被误粘进正文"的缩进行与未闭合代码围栏、`queue/README` 选项表是否有解析器不认识的幽灵选项、解析器每个长选项是否都出现在 `fbe-queue help`、解析器每个长选项是否都在用户文档里出现过（V3.29.75 起，selftest 专用开关走白名单），以及（V3.30 起）`docs/PROJECT-PLAN.md` 的"当前代码版本"是否等于 VERSION、正文里《…》点名的文档是否真的在 `docs/` 下、`docs/CLI-AND-TUI-USAGE.md` 脚本参数表里写出的每个参数是否真能传（V3.29.64 起，认 `[Alias]`）、三个引擎的每个参数是否至少在现行文档里出现过一次（V3.29.66 起）、`ARCHITECTURE` §6-D 的测试脚本总数是否等于磁盘实数（V3.29.65 起）；文档里写死的耗时承诺（约 N 秒 / ≈ N 秒）统一登记在 `perf-claims.json`，由 9.23 双向校验，139 项断言、秒级完成
+- `Test-Docs-Consistency.ps1`：文档与代码的一致性契约——根目录与 `lib\` 下的每个 `.ps1` 是否都带 UTF-8 BOM、`Compress-Video.ps1` 的每个参数是否都进了 `CODE-MAP` §6 参数表（且表里没有幽灵参数）、状态枚举与 §5 状态表双向对齐、每个 `Test-*.ps1` 是否都出现在 README 与 `CODE-MAP`、VERSION/README 标题/CHANGELOG 三处版本号是否一致、`Write-Log` 的事件名是否都是 kebab-case、文档里写成代码的事件标识是否真在源码里出现过（V3.29.76 起）、`CODE-MAP` / `ARCHITECTURE` 点名的 PowerShell 函数、C# 类型与成员是否都真有（V3.29.77 / 78 起）、图片侧 37 个参数是否都在 `CODE-MAP` §10.8 落点表里（V3.29.81 起）、测试脚本的 `# TEST-COUNT` 与 README/`CODE-MAP` 写的"N 项"是否一致（防止计数漂移），以及 `queue/` 那头：`SelfTest.cs` 的项数声明 ↔ `queue/README.md` 与 `CODE-MAP` §11 的 `queue-selftest` 标记 ↔ 正文数字、`queue/src` 的每个 `.cs` 都在 `CODE-MAP`、根 README 指向 `queue/README.md`、`queue/README` 的适用基线是否等于 VERSION，以及 `docs/QUICKSTART.md` 那头（V3.29.6 起）：三入口文档里的自检项数是否等于 `SelfTest` 声明、`video-anime` 的定性是否与 README 一致、文档一致性自身的项数是否与实际断言数一致、`Publish-Queue.ps1` 是否存在且被 README 收录、发布脚本的自检项数是否来自 `SelfTest`（不许写死）、`CODE-MAP` 的项数是否与 README 一致（V3.29.7 起），以及文档版本声明与结构那头（V3.29.19 起）：任何 `.md` 里以"适用版本 / 适用基线 / 行号基准"开头的版本是否等于 VERSION、关键文档里有没有"选项说明被误粘进正文"的缩进行与未闭合代码围栏、`queue/README` 选项表是否有解析器不认识的幽灵选项、解析器每个长选项是否都出现在 `fbe-queue help`、解析器每个长选项是否都在用户文档里出现过（V3.29.75 起，selftest 专用开关走白名单），以及（V3.30 起）`docs/PROJECT-PLAN.md` 的"当前代码版本"是否等于 VERSION、正文里《…》点名的文档是否真的在 `docs/` 下、`docs/CLI-AND-TUI-USAGE.md` 脚本参数表里写出的每个参数是否真能传（V3.29.64 起，认 `[Alias]`）、三个引擎的每个参数是否至少在现行文档里出现过一次（V3.29.66 起）、`ARCHITECTURE` §6-D 的测试脚本总数是否等于磁盘实数（V3.29.65 起）；文档里写死的耗时承诺（约 N 秒 / ≈ N 秒）统一登记在 `perf-claims.json`，由 9.23 双向校验，140 项断言、秒级完成
 - `Test-Gpu-Counters.ps1`：GPU 采样器单测——计数器实例名解析（含下划线写法）、按引擎类型跨实例求和、未知引擎与 AMD 通用 `video` 引擎都保留、`-ProcessIds` 过滤、PID 不存在判为不可用、均值/P95/峰值、温度字段回退、HWiNFO 共享内存解析（头部给出的元素长度 392/460 与旧版 316/320、值区偏移自洽推导、℃ 单位、签名校验）与合成映射端到端，另跑一次 6 秒真实采样（无计数器或 `-SkipLive` 时跳过），111 项断言（其中 8 条来自真实采样，不占额）
 - `Test-Resume-Fingerprint.ps1`：续跑源指纹回归——同长度同 mtime 的内容改写被 `hash` 模式识破、`metadata` 模式退回弱指纹、旧清单没有 `sourceSha256` 判 `SKIPPED_STALE_EXISTING`（图片段需 libvips，缺库时退出码 2 而非失败）
 - `Test-Video-MinGain.ps1`：视频侧收益门槛端到端回归（真 FFmpeg、6 秒 720p 双源）——关闭时变大仍发布并告警、门槛 3 时零产物零清单且临时文件已清、事件与 summary 计数一致、真省 82% 仍发布、门槛关闭时预检不越权（只发 preflight-larger-output-estimate，不发 preflight-low-gain-risk、不跳过）、收益不足自动更激进重试（`-LowGainRetries`）链路与临时文件清理、重试救回来的产物同参数续跑必须判 `SKIPPED_EXISTS`（清单 `crf` 记请求值）/ 重试途中取消立即收口（退出码 90、`result.json=cancelled`、零残留），47 项断言
 - `Test-Video-Qp-Grace.ps1`：QP 迁移宽限端到端回归（真 FFmpeg + AMF）——旧默认 24/26 的产物在电影 22/24 下复用为 `SKIPPED_EXISTS` 且 mtime 不变、只记一条 `existing-qp-migration-grace`、手工改成 30/32 仍判 `SKIPPED_STALE_EXISTING`（宽限不做通用放宽）；AMF 产物上改 `-Preset`/`-CRF` 仍复用为 `SKIPPED_EXISTS`（这两者不进 AMF CQP 码流，V3.29.32 起续跑按实际编码器决定比较项，只记一条 `existing-amf-knob-reuse`）；V3.29.44 追加产物级比对——QP 22/24 与 40/42 各压一遍，高 QP 产物体积必须降到 75% 以下（实测 20%），证明参数真进了码流；auto 回退 x265 时自报 SKIP，18 项断言
 - `Test-Thermal-Guard.ps1`：温控守门回归——取值规则单测（两路传感器取最热、缺字段跳过、字符串数字、0 视为缺失）＋真实批次端到端（探针先报 95 ℃ 再报 45 ℃：`thermal-pause`→`thermal-resume`、两文件完成、退出码 0；探针不可读且 `-ThermalRequireSensor`：停机、零行、退出码 1）＋**编码中实时温控**（`-ThermalWatchdog`：开编后一直热 → 冻住 ffmpeg、超过挂起上限终止本文件且既不发布也不留 `.partial`；热一次再回落 → `thermal-encode-resume` 并正常发布；开编前读不到温度且硬保护 → 不盲跑；只给开关不给 `-ThermalMaxC` → 启动即拒绝），36 项断言
+- `Test-Gpu-Util-Guard.ps1`：利用率限载回归（V3.29.99）——判定纯函数（首拍 95% 只观察、连续两拍才越线、正好 90 算越线、回落到 80 解除、81 保持、RequiredStreak 可调）＋读数不抛（已退出进程号与本进程都只给数字或 null）＋端到端（默认不装看门狗且事件流里没有 `gpu-util-watchdog-armed`、`-GpuUtilObserve` 下真编码跨过采样间隔采到数、只观测从不挂起、产物与退出码不受影响）＋参数越界启动即拒，19 项断言
 - `Test-Thumbnail.ps1`：V3.24.0 封面回归（函数级 + 双流端到端）——取流入口（`Get-PrimaryVideoStream(s)` 跳过 `attached_pic`、`Get-CoverStream` 无封面返回 `$null`）、长边上限（16:9→640x360、9:16→360x640、4:3→640x480、小源不放大、变形像素按显示宽高比）、取帧位置夹取、`thumbnailParamHash` 源串（`none` 忽略全部、`source` 忽略百分比）、`Export-SourceCover`（PNG 重编成 mjpeg、超限缩放、合规 JPEG 直通、超 512 KB 直通图回退重编）、`New-ThumbnailImage`（横屏/竖屏）、`Test-ThumbnailImage`（截断图判失败、方图不比对画幅），再真跑一次引擎验证"恰 2 条视频流 / 封面 mjpeg+attached_pic / none 回到单流"，另有偏大封面（60~512 KB）与超硬上限端到端，以及发布出口 `Publish-LocalFile` 的四种终态（目标不存在直接移动、覆盖时原件落到备份名、不给备份名不留 `.publish-bak-`、源缺失抛错且目标不动），58 项断言，合成样本自建自清
 - `Test-Image-Regression.ps1`：图片流水线端到端回归——13 组用例、41 项断言，样本现场合成（`gaussnoise` + `bandjoin`），不依赖 FFmpeg；覆盖报表字段、幂等续跑、源指纹、既有产物三态、graphics 直通、格式门禁、输出碰撞、`-WhatIf`、透明转 JPEG、缩放、验证等级、串行/并发逐字节一致与探测下放（作业文件不再下发像素信息、串/并发结论逐条相同、`-WhatIf` 仍由父进程探测）
 - `Test-Image-Format-Safety.ps1`：动图/多页（GIF、动画 WebP、注入 acTL 的 APNG）整体跳过、零字节与截断不产半成品、尾部垃圾仍可完整解码、伪装扩展名在编码前拦下、APNG 判定无法确认时 fail-closed、输出卷磁盘预检，25 项断言（含 `-RequireCompleteFile` 的 5 项）
@@ -532,8 +533,28 @@ cd ffmpeg-batch-encoder
 - 挂起超过 `-ThermalWatchdogMaxPauseSeconds`（默认 600 秒）仍不回落，才终止**本次编码**：该文件判 FAILED、不发布、不留 `.partial`，下次续跑重来，其余文件继续。这里故意抛异常而不是让退出码非零——AMF 自动回退只在非零退出码时触发，混进去就变成"因为太热所以换 x265 再跑一遍"，正是保护想避免的。
 - 采样间隔 `-ThermalWatchdogPollSeconds` 默认 30 秒。单文件编码比这更短时看门狗来不及采第一拍，属预期行为。
 - `-ThermalWatchdog` 必须配 `-ThermalMaxC`（阈值 0 等于关闭温控），缺了在扫盘之前就报错；叠加 `-ThermalRequireSensor` 时，开编前读不到温度就判该文件失败，不盲跑。挂起依赖 ntdll，加载不到就降级成"只告警、不做实时保护"，不会假装守住。
-- 计数进 summary：`thermalWatchdog`、`thermalEncodePauseCount`、`thermalEncodeAbortCount`（批次汇总对象同名）。温度保护与"GPU 利用率限载"是两件事，后者仍未实现（见 `docs/PROJECT-PLAN.md` §7）。
+- 计数进 summary：`thermalWatchdog`、`thermalEncodePauseCount`、`thermalEncodeAbortCount`（批次汇总对象同名）。温度是滞后指标，GPU 利用率是先行指标，两者互补——见下一节。
 
+### GPU 利用率限载（V3.29.99）
+
+温度要等卡热起来才报警，可"卡已经被占满"这件事在温度爬升之前就发生了：短任务猝发时编码引擎打到 100%，温度还在 70 ℃ 附近；而风扇全速之后温度迟迟不落，温控又会挂得太久。这一版把 **Video Encode 引擎占用**接进同一个编码循环，默认关闭：
+
+```powershell
+# 只观测：记账、写事件，不改编码节奏（想先摸清自己机器的实际占用）
+.\Compress-Video.ps1 -InputPath "D:\Videos\Live" -OutputPath "D:\Encoded" -Profile live `
+    -GpuUtilObserve
+
+# 真节流：越线就挂起 ffmpeg，停 20 秒跑 40 秒，直到占用回落
+.\Compress-Video.ps1 -InputPath "D:\Videos\Live" -OutputPath "D:\Encoded" -Profile live `
+    -GpuUtilWatchdog -GpuUtilMaxPercent 90
+```
+
+- **只算本次 ffmpeg 进程的编码引擎**：`engtype_videoencode`（AMD 老驱动只有合并的 `video`，一并算上）。同机浏览器放视频、桌面合成吃的是 `3d`，算进来等于把别人的负载当成自己的过载。计数器集读得到、但本进程一个 GPU 引擎实例都没有（纯 CPU 跑 x265 就是这样）= 占用 0，不是"读不到"——两者混为一谈会让每晚的 CPU 编码刷一条假告警。
+- **判定要连续两拍**：`-GpuUtilMaxPercent` 默认 90，`≥ 阈值` 且连续两拍才算越线（单拍抖动不算账），回落到 `阈值-10` 才解除，中间地带保持原状。判定是纯函数 `Get-GpuUtilVerdict`，所以能用固定序列测，不依赖真显卡。
+- **越线后按占空比挂起**：复用温控的 `NtSuspendProcess` 机制，停 `-GpuUtilDutyOffSeconds`（默认 20）秒、跑 `-GpuUtilDutyOnSeconds`（默认 40）秒再重新采样，编码进度不丢。`-GpuUtilObserve` 只记账不挂起；两个开关同时开时以节流为准。
+- **与温控互不干扰**：事件与计数分开（`gpu-util-*` / `thermal-encode-*`），挂起上限不共用——温度挂太久判该文件失败（散热真出问题），利用率只是节流，不该把文件搞成 FAILED。节流期间同样重置停摆计时器，`finally` 里也会解冻，异常路径不留在冻住的进程上。
+- 采样间隔 `-GpuUtilPollSeconds` 默认 30 秒（单次 `\GPU Engine(*)\Utilization Percentage` 查询在这台机器上约 2 秒、近 700 个实例，间隔压到 15 秒以下自身就成了负载）。计数进 summary：`gpuUtilObserve`、`gpuUtilWatchdog`、`gpuUtilMaxPercent`、`gpuUtilPollSeconds`、`gpuUtilHighCount`、`gpuUtilPauseCount`、`gpuUtilSampleCount`。
+- 队列侧透传（F10 第 12 项）与"越线后对后续文件自动降档"仍未做，见 `docs/PROJECT-PLAN.md` §7 第 9 条。
 ### 基准矩阵
 
 `Invoke-Benchmark-Sweep.ps1` 把 pools × frame-threads（以及 AMF 档位）一次跑完，每组独立子进程、`-Repeat` 取中位数、可选 `-Vmaf`：

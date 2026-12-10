@@ -64,7 +64,10 @@ param(
     [ValidateSet("auto", "hwinfo", "probe", "lhm", "off")][string]$ThermalSource = "auto",
     [string]$HwInfoSharedMemoryName = "Global\HWiNFO_SENS_SM2",
     [string]$ProcessName = "",
-    [switch]$NoThermal
+        [switch]$NoThermal,
+    # V3.29.99：点源本文件只为取函数（Compress-Video.ps1 的利用率看门狗用），不要在编码进程里
+    # 顺手开一次 30 秒采样。不加这个开关时行为与以前完全一致。
+    [switch]$LibraryOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -536,6 +539,9 @@ function Get-GpuThermalSample {
     return $result
 }
 
+
+# V3.29.99：库模式到此为止——上面的函数定义拿完就返回，不进采样主流程。
+if ($LibraryOnly) { return }
 
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     $OutputDirectory = Join-Path (Get-Location).Path ("gpu-samples-" + (Get-Date -Format "yyyyMMdd-HHmmss"))

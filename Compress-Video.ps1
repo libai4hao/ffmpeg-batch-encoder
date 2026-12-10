@@ -165,6 +165,15 @@ param(
     [switch]$ThermalWatchdog,
     [ValidateRange(1,600)][int]$ThermalWatchdogPollSeconds = 30,
     [ValidateRange(5,86400)][int]$ThermalWatchdogMaxPauseSeconds = 600,
+    # V3.29.99：GPU 利用率限载（与温度保护是两条独立通道：温度是后果，利用率是原因）。
+    # -GpuUtilObserve 只采样记账、不改编码节奏；-GpuUtilWatchdog 才真的按占空比挂起 ffmpeg。
+    # 两个都不开时一次计数器查询都不做（命令行与旧日志逐字不变）。
+    [switch]$GpuUtilObserve,
+    [switch]$GpuUtilWatchdog,
+    [ValidateRange(50,100)][int]$GpuUtilMaxPercent = 90,
+    [ValidateRange(15,600)][int]$GpuUtilPollSeconds = 30,
+    [ValidateRange(5,600)][int]$GpuUtilDutyOffSeconds = 20,
+    [ValidateRange(5,600)][int]$GpuUtilDutyOnSeconds = 40,
     [switch]$NoProgress,
     [switch]$VerifyExistingDecode,
     [ValidateRange(1,60)][int]$ProgressRefreshSeconds = 1,
@@ -317,6 +326,12 @@ if ($ThermalMaxC -gt 0 -and $ThermalResumeC -ge $ThermalMaxC) {
 # 而不是让整批文件一个个失败在同一个原因上。
 if ($ThermalWatchdog -and $ThermalMaxC -le 0) {
     throw "已指定 -ThermalWatchdog，但没有给 -ThermalMaxC（阈值 0 等于关闭温控）；实时保护必须有一个明确的暂停阈值，例如 -ThermalMaxC 85。"
+}
+# V3.29.99：利用率看门狗要用 Measure-Gpu-Counters.ps1 里那套实例名解析与按引擎聚合，
+# 但**不能**连带跑它的 30 秒采样主流程——-LibraryOnly 只装载函数就返回。开关没开时
+# 连点源都不做，保证默认路径一个进程都不多起。
+if ($GpuUtilObserve -or $GpuUtilWatchdog) {
+    . (Join-Path $PSScriptRoot 'Measure-Gpu-Counters.ps1') -LibraryOnly
 }
 
 
@@ -553,6 +568,11 @@ $script:ThermalPauseCount = 0
 # 编码中实时温控的计数（V3.29.96）：挂起次数，以及「挂起超时被终止」的文件数，进 summary。
 $script:ThermalEncodePauseCount = 0
 $script:ThermalEncodeAbortCount = 0
+# 利用率限载的计数（V3.29.99）：越线次数与真正挂起次数（只观测时后者恒为 0）。
+$script:GpuUtilHighCount = 0
+$script:GpuUtilPauseCount = 0
+# 成功采到数的次数：用来在测试里证明编码循环里真的按间隔采了，而不是只有开关被记下来。
+$script:GpuUtilSampleCount = 0
 # 封面失败的计数：CSV 只有 Mode/Source/Bytes 三列（方案 §5.6），状态不上行，因此单独累计，
 # 供 summary.thumbnailFailed 使用。-Plan 与 none 模式不会触碰这个计数器。
 $script:ThumbnailFailedCount = 0
@@ -922,6 +942,48 @@ function Set-EncodeProcessSuspended {
         return $false
     }
 }
+function Get-GpuUtilVerdict {
+    # 利用率判定的纯函数（V3.29.99）：不读计数器、不碰进程，只回答这一拍算「越线 / 解除 / 保持」。
+    # 抽出来是为了能用固定序列测：真显卡上跑不出"连续两拍 95% 再回落"这种剧本。
+    #   high  = 本次采样已经连续够次数（Streak 是**之前**的连续次数，含本次判定）
+    #   clear = 回落到 MaxPercent - Hysteresis 以下，解除节流
+    #   hold  = 中间地带：既没越过阈值够久，也没低到能解除（回差就是为这个地带存在的）
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][double]$Percent,
+        [Parameter(Mandatory)][int]$MaxPercent,
+        [int]$Hysteresis = 10,
+        [int]$Streak = 0,
+        [int]$RequiredStreak = 2
+    )
+    if ($Percent -ge $MaxPercent) {
+        if (($Streak + 1) -ge $RequiredStreak) { return 'high' }
+        return 'hold'
+    }
+    if ($Percent -le ($MaxPercent - $Hysteresis)) { return 'clear' }
+    return 'hold'
+}
+
+function Get-GpuVideoEncodePercent {
+    # 本次 ffmpeg 进程在 VideoEncode（AMD 老驱动只有一个合并的 video）引擎上的占用之和。
+    # 只算这个进程：同机浏览器放视频、桌面合成也吃 3D，按整卡会把"别人的负载"算到自己头上。
+    # 只算编码引擎：解码在 CPU 时 VideoDecode 是空的，三者相加会把更省电的路径误判成过载。
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][int]$ProcessId)
+    $counter = Get-Counter '\GPU Engine(*)\Utilization Percentage' -ErrorAction Stop
+    $samples = @($counter.CounterSamples)
+    # 计数器集读得到、但这个进程一个 GPU 引擎实例都没有（纯 CPU 跑 x265 就是这样）= 占用 0，
+    # 不是"读不到"。两者混为一谈的话，每晚跑 CPU 编码都会刷一条假的"读不到计数器"告警。
+    if ($samples.Count -eq 0) { return $null }
+    $aggregate = Get-GpuEngineAggregate -CounterSamples $samples -ProcessIds @($ProcessId)
+    if (-not $aggregate.Available) { return 0.0 }
+    $sum = 0.0
+    foreach ($key in @($aggregate.Engine.Keys)) {
+        if ($key -eq 'videoencode' -or $key -eq 'video') { $sum += [double]$aggregate.Engine[$key] }
+    }
+    return [math]::Round($sum, 1)
+}
+
 function Save-Report {
     if ($script:Rows.Count -gt $script:SavedRowCount) {
         $pending = New-Object System.Collections.Generic.List[object]
@@ -1023,6 +1085,21 @@ function Invoke-FfmpegWithProgress {
             }
             Write-Log ("编码中温控已启用：每 {0} 秒采样，≥{1}℃ 挂起、<{2}℃ 恢复，最长挂起 {3} 秒 | 文件 {4}/{5}" -f $ThermalWatchdogPollSeconds,$ThermalMaxC,$encodeResumeC,$ThermalWatchdogMaxPauseSeconds,$Index,$Total) "INFO" "thermal-encode-watchdog-armed" @{ source=$DisplayName; index=$Index; total=$Total; threshold=$ThermalMaxC; resumeC=$encodeResumeC; pollSeconds=$ThermalWatchdogPollSeconds; maxPauseSeconds=$ThermalWatchdogMaxPauseSeconds }
         }
+        # V3.29.99：利用率看门狗的状态。与温度那套共用挂起机制，但独立判定、独立计数——
+        # 温度挂太久要判失败（散热真出问题），利用率只是节流，不该把文件搞成 FAILED。
+        $gpuWatch = $null
+        if ($GpuUtilObserve -or $GpuUtilWatchdog) {
+            $gpuWatch = @{
+                NextSampleUtc = [datetime]::UtcNow.AddSeconds($GpuUtilPollSeconds)
+                Stream        = 0
+                Throttling    = $false
+                ResumeAtUtc   = $null
+                LastPercent   = 0.0
+                MissingLogged = $false
+                SuspendWarned = $false
+            }
+            Write-Log ("利用率看门狗已启用：每 {0} 秒采样一次 VideoEncode 占用，≥{1}% 判定过载{2}" -f $GpuUtilPollSeconds, $GpuUtilMaxPercent, $(if ($GpuUtilWatchdog) { "，按 停 $GpuUtilDutyOffSeconds 秒 / 跑 $GpuUtilDutyOnSeconds 秒 节流" } else { "，只观测不改编码节奏（-GpuUtilObserve）" })) "INFO" "gpu-util-watchdog-armed" @{ source=$DisplayName; index=$Index; total=$Total; maxPercent=$GpuUtilMaxPercent; pollSeconds=$GpuUtilPollSeconds; watchdog=[bool]$GpuUtilWatchdog; dutyOffSeconds=$GpuUtilDutyOffSeconds; dutyOnSeconds=$GpuUtilDutyOnSeconds }
+        }
         if (-not $process.Start()) { throw "无法启动 FFmpeg 进程" }
         # 进程真的起来了才允许在后面判断 HasExited/Kill：前置检查直接抛（温控硬保护、缺少阈值）时
         # 进程从未创建，HasExited 会抛 "No process is associated with this object"。
@@ -1112,6 +1189,63 @@ function Invoke-FfmpegWithProgress {
                             try { [void](Set-EncodeProcessSuspended -Process $process -Suspend $false) } catch { Write-SwallowedException "thermal-resume-before-abort" $_.Exception.Message }
                             try { $process.Kill($true); [void]$process.WaitForExit(10000) } catch { try { $process.Kill() } catch { Write-SwallowedException "kill-thermal-aborted-ffmpeg" $_.Exception.Message } }
                             break
+                        }
+                    }
+                }
+                # V3.29.99：编码中的利用率通道。判定用纯函数 Get-GpuUtilVerdict（越线要连续两拍、
+                # 回差 10 个百分点），动作分两种：只观测时只记账；开 -GpuUtilWatchdog 才按占空比挂起。
+                # 节流状态也要重置停摆计时器——挂起期间 ffmpeg 不输出进度，否则会被当成挂死杀掉。
+                if ($null -ne $gpuWatch -and -not $process.HasExited) {
+                    if ($gpuWatch.Throttling) {
+                        $stallClock.Restart()
+                        if ([datetime]::UtcNow -ge $gpuWatch.ResumeAtUtc) {
+                            if (Set-EncodeProcessSuspended -Process $process -Suspend $false) {
+                                $gpuWatch.Throttling = $false
+                                $gpuWatch.NextSampleUtc = [datetime]::UtcNow.AddSeconds($GpuUtilDutyOnSeconds)
+                                Write-Log ("利用率节流：让 ffmpeg 跑 {0} 秒，之后重新采样（上一拍 {1:N1}%）| 文件 {2}/{3}" -f $GpuUtilDutyOnSeconds,$gpuWatch.LastPercent,$Index,$Total) "INFO" "gpu-util-duty-resume" @{ source=$DisplayName; index=$Index; total=$Total; dutyOnSeconds=$GpuUtilDutyOnSeconds; percent=[math]::Round($gpuWatch.LastPercent,1) }
+                            }
+                            else {
+                                $gpuWatch.Throttling = $false
+                                $gpuWatch.NextSampleUtc = [datetime]::UtcNow.AddSeconds($GpuUtilPollSeconds)
+                                Write-Log "利用率节流：恢复 ffmpeg 失败（NtResumeProcess 返回异常），放弃节流并继续编码" "WARN" "gpu-util-resume-failed" @{ source=$DisplayName; index=$Index; total=$Total }
+                            }
+                        }
+                    }
+                    elseif ([datetime]::UtcNow -ge $gpuWatch.NextSampleUtc) {
+                        $gpuWatch.NextSampleUtc = [datetime]::UtcNow.AddSeconds($GpuUtilPollSeconds)
+                        $utilPercent = $null
+                        try { $utilPercent = Get-GpuVideoEncodePercent -ProcessId $process.Id }
+                        catch {
+                            if (-not $gpuWatch.MissingLogged) {
+                                Write-Log ("编码中利用率看门狗读不到 GPU Engine 计数器（{0}）；本次编码不做利用率判定，编码继续" -f $_.Exception.Message) "WARN" "gpu-util-unavailable" @{ source=$DisplayName; index=$Index; total=$Total } -Key -Tone warn
+                                $gpuWatch.MissingLogged = $true
+                            }
+                        }
+                        if ($null -ne $utilPercent) {
+                            $script:GpuUtilSampleCount++
+                            $gpuWatch.LastPercent = $utilPercent
+                            $verdict = Get-GpuUtilVerdict -Percent $utilPercent -MaxPercent $GpuUtilMaxPercent -Hysteresis 10 -Streak $gpuWatch.Stream
+                            if ($verdict -eq 'high') {
+                                $gpuWatch.Stream = 0
+                                $script:GpuUtilHighCount++
+                                Write-Log ("编码中 VideoEncode 占用 {0:N1}% 连续达到阈值 {1}%（进程 {2}）| 文件 {3}/{4}" -f $utilPercent,$GpuUtilMaxPercent,$process.Id,$Index,$Total) "WARN" "gpu-util-high" @{ source=$DisplayName; index=$Index; total=$Total; percent=[math]::Round($utilPercent,1); threshold=$GpuUtilMaxPercent; pid=$process.Id; watchdog=[bool]$GpuUtilWatchdog }
+                                if ($GpuUtilWatchdog -and (Set-EncodeProcessSuspended -Process $process -Suspend $true)) {
+                                    $gpuWatch.Throttling = $true
+                                    $gpuWatch.ResumeAtUtc = [datetime]::UtcNow.AddSeconds($GpuUtilDutyOffSeconds)
+                                    $script:GpuUtilPauseCount++
+                                    Write-Log ("利用率节流：挂起 ffmpeg {0} 秒让 GPU 缓一口气（占用 {1:N1}% ≥ {2}%）| 文件 {3}/{4}" -f $GpuUtilDutyOffSeconds,$utilPercent,$GpuUtilMaxPercent,$Index,$Total) "WARN" "gpu-util-pause" @{ source=$DisplayName; index=$Index; total=$Total; percent=[math]::Round($utilPercent,1); threshold=$GpuUtilMaxPercent; dutyOffSeconds=$GpuUtilDutyOffSeconds; pid=$process.Id } -Key -Tone warn
+                                }
+                                elseif ($GpuUtilWatchdog -and -not $gpuWatch.SuspendWarned) {
+                                    Write-Log "利用率节流：挂起 ffmpeg 失败（NtSuspendProcess 不可用或被拒绝），本次编码继续跑但只记账" "WARN" "gpu-util-suspend-failed" @{ source=$DisplayName; index=$Index; total=$Total }
+                                    $gpuWatch.SuspendWarned = $true
+                                }
+                            }
+                            elseif ($verdict -eq 'clear') {
+                                $gpuWatch.Stream = 0
+                            }
+                            else {
+                                $gpuWatch.Stream++
+                            }
                         }
                     }
                 }
@@ -1205,6 +1339,11 @@ function Invoke-FfmpegWithProgress {
         return [pscustomobject]@{ ExitCode=$exitCode; ElapsedSeconds=$clock.Elapsed.TotalSeconds; LastProgress=$lastState; StderrLog=$StderrLog }
     } finally {
         $clock.Stop()
+        # V3.29.99：利用率节流也可能停在「冻住」的 ffmpeg 上，退出前同样先恢复。
+        if ($null -ne $gpuWatch -and $gpuWatch.Throttling -and $processStarted -and -not $process.HasExited) {
+            try { [void](Set-EncodeProcessSuspended -Process $process -Suspend $false) } catch { Write-SwallowedException "gpu-util-resume-on-exit" $_.Exception.Message }
+            $gpuWatch.Throttling = $false
+        }
         if ($null -ne $thermalWatch -and $thermalWatch.Suspended -and $processStarted -and -not $process.HasExited) {
             # 停在一个「冻住」的 ffmpeg 上：先恢复，再让它按正常退出路径收口（Kill 也能杀冻住的进程，
             # 但恢复后再退，stderr 管道才关得干净）。
@@ -4441,7 +4580,7 @@ $gainGuardText = if ($MinGainPercent -gt 0) {
     if ($LowGainRetries -gt 0) { "$MinGainPercent%，不足不发布（不达标先自动更激进重试 $LowGainRetries 次）" } else { "$MinGainPercent%，不足不发布" }
 } else { "关闭（变大也发布）" }
 $coverGuardText = if ($CoverPolicy -eq "overwrite") { "覆盖（源有封面也抽帧替换）" } else { "保留原有（默认）" }
-$guardText = "收益门槛 $gainGuardText · 封面策略 $coverGuardText · 隔行 $(if ($InterlacePolicy -eq "auto") { "auto（bwdif 去隔行）" } else { "skip（保护性跳过）" }) · 预估采样 $(if ($EstimateSampleSeconds -gt 0) { "$EstimateSampleSeconds 秒" } else { "关闭" }) · 温控 $(if ($ThermalMaxC -gt 0) { "$ThermalMaxC℃ 停 / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃" } else { "关闭" }) · 编码中温控 $(if ($ThermalWatchdog) { "开（${ThermalWatchdogPollSeconds}s 采样 / 最长挂起 ${ThermalWatchdogMaxPauseSeconds}s）" } else { "关闭（只在文件之间检查）" }) · 挂起看门狗 $(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" })"
+$guardText = "收益门槛 $gainGuardText · 封面策略 $coverGuardText · 隔行 $(if ($InterlacePolicy -eq "auto") { "auto（bwdif 去隔行）" } else { "skip（保护性跳过）" }) · 预估采样 $(if ($EstimateSampleSeconds -gt 0) { "$EstimateSampleSeconds 秒" } else { "关闭" }) · 温控 $(if ($ThermalMaxC -gt 0) { "$ThermalMaxC℃ 停 / 回落 $(if ($ThermalResumeC -gt 0) { $ThermalResumeC } else { $ThermalMaxC - 8 })℃" } else { "关闭" }) · 编码中温控 $(if ($ThermalWatchdog) { "开（${ThermalWatchdogPollSeconds}s 采样 / 最长挂起 ${ThermalWatchdogMaxPauseSeconds}s）" } else { "关闭（只在文件之间检查）" }) · 利用率 $(if ($GpuUtilWatchdog) { "节流（≥${GpuUtilMaxPercent}% 停 ${GpuUtilDutyOffSeconds}s / 跑 ${GpuUtilDutyOnSeconds}s）" } elseif ($GpuUtilObserve) { "只观测（≥${GpuUtilMaxPercent}%）" } else { "关闭" }) · 挂起看门狗 $(if ($StallTimeoutSeconds -gt 0) { "$StallTimeoutSeconds 秒" } else { "关闭" })"
 Write-Log "本批任务：$resolvedInput → $($script:OutputRoot)（$modeText）| Profile=$Profile | $(if ($Plan) { "计划模式：只判定，不编码、不写产物" } else { "开始执行" })" "INFO" "batch-start" @{ input=$resolvedInput; output=$script:OutputRoot; recursive=[bool]$Recursive; progressEnabled=(-not $NoProgress); progressRefreshSeconds=$ProgressRefreshSeconds; stallTimeoutSeconds=$StallTimeoutSeconds; verifyTimeoutSeconds=$VerifyTimeoutSeconds; probeTimeoutSeconds=$ProbeTimeoutSeconds; verifyExistingDecode=[bool]$VerifyExistingDecode; ffmpeg=$script:FFmpeg; ffprobe=$script:FFprobe; ffmpegVersion=[string]$ffmpegVersion; maxHeight=$MaxHeight; maxShortEdge=$MaxShortEdge; x265Pools=$X265Pools; x265FrameThreads=$X265FrameThreads; decoderThreads=$DecoderThreads; filterThreads=$FilterThreads; outputMode=$OutputMode; amfRateControl=$AmfRateControl; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; skipIfEstimatedGainBelowThreshold=[bool]$SkipIfEstimatedGainBelowThreshold; includeHevcNamedSources=[bool]$IncludeHevcNamedSources; amfVbaq=[bool]$AmfVbaq; amfPreAnalysis=[bool]$AmfPreAnalysis; thermalMaxC=$ThermalMaxC; thermalResumeC=$ThermalResumeC; minGainPercent=$MinGainPercent; lowGainRetries=$LowGainRetries; coverPolicy=$CoverPolicy; resumeFingerprint=$ResumeFingerprint; plan=[bool]$Plan; logDirectory=$script:LogFile } -Key -Tone batch
 Write-Log "编码策略：$policyText" "INFO" "batch-start-policy" @{ encoder=$Encoder; amfQuality=$AmfQuality; amfQpI=$AmfQpI; amfQpP=$AmfQpP; preset=$Preset; crf=$CRF } -Key -Tone decision
 Write-Log "保护策略：$guardText" "INFO" "batch-start-guard" @{ minGainPercent=$MinGainPercent; lowGainRetries=$LowGainRetries; coverPolicy=$CoverPolicy; interlacePolicy=$InterlacePolicy; estimateSampleSeconds=$EstimateSampleSeconds; thermalMaxC=$ThermalMaxC; stallTimeoutSeconds=$StallTimeoutSeconds } -Key -Tone decision
@@ -4582,6 +4721,13 @@ try {
         thermalWatchdog = [bool]$ThermalWatchdog
         thermalWatchdogPollSeconds = $ThermalWatchdogPollSeconds
         thermalWatchdogMaxPauseSeconds = $ThermalWatchdogMaxPauseSeconds
+    gpuUtilObserve = [bool]$GpuUtilObserve
+    gpuUtilWatchdog = [bool]$GpuUtilWatchdog
+    gpuUtilMaxPercent = $GpuUtilMaxPercent
+    gpuUtilPollSeconds = $GpuUtilPollSeconds
+    gpuUtilHighCount = [int]$script:GpuUtilHighCount
+    gpuUtilPauseCount = [int]$script:GpuUtilPauseCount
+    gpuUtilSampleCount = [int]$script:GpuUtilSampleCount
         thermalEncodePauseCount = $script:ThermalEncodePauseCount
         thermalEncodeAbortCount = $script:ThermalEncodeAbortCount
         resumeFingerprint = $ResumeFingerprint
@@ -4725,6 +4871,13 @@ return [pscustomobject]@{
     thermalWatchdog = [bool]$ThermalWatchdog
     thermalWatchdogPollSeconds = $ThermalWatchdogPollSeconds
     thermalWatchdogMaxPauseSeconds = $ThermalWatchdogMaxPauseSeconds
+    gpuUtilObserve = [bool]$GpuUtilObserve
+    gpuUtilWatchdog = [bool]$GpuUtilWatchdog
+    gpuUtilMaxPercent = $GpuUtilMaxPercent
+    gpuUtilPollSeconds = $GpuUtilPollSeconds
+    gpuUtilHighCount = [int]$script:GpuUtilHighCount
+    gpuUtilPauseCount = [int]$script:GpuUtilPauseCount
+    gpuUtilSampleCount = [int]$script:GpuUtilSampleCount
     thermalEncodePauseCount = [int]$script:ThermalEncodePauseCount
     thermalEncodeAbortCount = [int]$script:ThermalEncodeAbortCount
     exitCode = $global:FFmpegBatchExitCode

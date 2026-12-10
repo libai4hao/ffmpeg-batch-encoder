@@ -1,0 +1,134 @@
+﻿#Requires -Version 7.0
+# TEST-COUNT: 19
+# 利用率限载回归（V3.29.99）。
+#
+# 三段：
+#   A. 判定规则：越线要连续两拍（单拍 95% 只是观察），回落到 阈值-10 才算解除，中间地带保持原状。
+#      规则抽成 Get-GpuUtilVerdict 纯函数，正是为了这一段不必依赖真显卡——真机上跑不出
+#      "连续两拍 95% 再回落 85%" 这种剧本。
+#   B. 读数：Get-GpuVideoEncodePercent 面对已退出的进程号、面对没有编码负载的本进程，都只能返回
+#      数字或 null，不许抛——编码到一半因为计数器查询失败而崩掉，比不做事糟糕得多。
+#   C. 端到端：默认（不带开关）不装看门狗、summary 里字段为假、事件流里没有 armed；开 -GpuUtilObserve
+#      后按间隔真的采到数（gpuUtilSampleCount > 0）且一次都不挂起（gpuUtilPauseCount = 0）、产物正常；
+#      参数越界（阈值 40%、间隔 10 秒）在启动时就被拒，不进编码。
+#
+# 采到数这一条必须有：只看 armed 事件和 summary 字段，把 tick 整段删掉测试照样全绿——间隔 15 秒 +
+# 30 秒样片，编码至少要跑 15 秒以上才有第一拍，没真插入循环就凑不出这个计数。
+
+[CmdletBinding()]
+param(
+    [string]$WorkDirectory = (Join-Path $env:TEMP ("ffmpeg-batch-gpu-util-test-" + (Get-Date -Format "yyyyMMdd-HHmmss-fff"))),
+    [switch]$KeepWorkDirectory
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+$ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
+$compress = Join-Path $PSScriptRoot "Compress-Video.ps1"
+if (-not (Test-Path -LiteralPath $compress -PathType Leaf)) { throw "找不到主程序：$compress" }
+
+if (Test-Path -LiteralPath $WorkDirectory) {
+    if (@(Get-ChildItem -LiteralPath $WorkDirectory -Force).Count -gt 0) { throw "测试目录必须为空：$WorkDirectory" }
+} else {
+    New-Item -ItemType Directory -Force -Path $WorkDirectory | Out-Null
+}
+$WorkDirectory = (Resolve-Path -LiteralPath $WorkDirectory).Path
+
+$assertions = 0
+function Assert-That([bool]$Condition, [string]$Message) {
+    $script:assertions++
+    if (-not $Condition) { throw "断言失败：$Message" }
+    Write-Host "PASS $Message"
+}
+
+# ---- A. 判定规则（AST 抽取纯函数，不启动批处理） ----
+function Get-FunctionText([string]$Path, [string]$Name) {
+    $tokens = $null; $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+    $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }, $true) | Select-Object -First 1
+    if ($null -eq $fn) { throw "找不到函数 $Name（$Path）" }
+    return $fn.Extent.Text
+}
+. ([scriptblock]::Create((Get-FunctionText $compress "Get-GpuUtilVerdict")))
+
+Assert-That ((Get-GpuUtilVerdict -Percent 95 -MaxPercent 90 -Streak 0) -eq "hold") "首拍 95% 只是观察，不立刻挂起"
+Assert-That ((Get-GpuUtilVerdict -Percent 95 -MaxPercent 90 -Streak 1) -eq "high") "连续第二拍 95% 判定越线"
+Assert-That ((Get-GpuUtilVerdict -Percent 90 -MaxPercent 90 -Streak 1) -eq "high") "正好等于阈值也算越线"
+Assert-That ((Get-GpuUtilVerdict -Percent 80 -MaxPercent 90 -Streak 1) -eq "clear") "回落到 阈值-10（80%）即解除"
+Assert-That ((Get-GpuUtilVerdict -Percent 81 -MaxPercent 90 -Streak 1) -eq "hold") "回差内侧（81%）保持原状，避免抖动"
+Assert-That ((Get-GpuUtilVerdict -Percent 95 -MaxPercent 90 -Streak 1 -RequiredStreak 3) -eq "hold") "RequiredStreak 可调：要第三次才算"
+
+# ---- B. 读数不抛 ----
+. ([scriptblock]::Create((Get-FunctionText $compress "Get-GpuVideoEncodePercent")))
+. (Join-Path $PSScriptRoot "Measure-Gpu-Counters.ps1") -LibraryOnly
+
+$dead = Get-Process -Id $PID
+$deadPid = $dead.Id
+$null = $dead
+# 用一个刚退出进程的 pid：先起一个立即退出的子进程拿 pid，再查它。
+$probe = Start-Process -FilePath $ffmpeg -ArgumentList @("-version") -PassThru -WindowStyle Hidden
+$probe.WaitForExit()
+$deadValue = $null
+$deadThrew = $false
+try { $deadValue = Get-GpuVideoEncodePercent -ProcessId $probe.Id } catch { $deadThrew = $true }
+Assert-That (-not $deadThrew) "对已退出进程号查询不抛异常"
+Assert-That ($null -eq $deadValue -or $deadValue -ge 0) "对已退出进程号只给 null 或非负数（实际：$deadValue）"
+
+$live = $null
+$liveThrew = $false
+try { $live = Get-GpuVideoEncodePercent -ProcessId $deadPid } catch { $liveThrew = $true }
+Assert-That (-not $liveThrew) "对本进程查询不抛异常"
+Assert-That ($null -eq $live -or ($live -ge -0.05 -and $live -le 100)) "对本进程的占用在 0..100 之间或为 null（实际：$live）"
+
+# ---- C. 端到端 ----
+function Invoke-Batch([string]$Name, [string[]]$ExtraArguments) {
+    $sourceDir = Join-Path $WorkDirectory "src-$Name"
+    $outputDir = Join-Path $WorkDirectory "out-$Name"
+    if (-not (Test-Path -LiteralPath $sourceDir)) { New-Item -ItemType Directory -Force -Path $sourceDir | Out-Null }
+    $params = @{
+        InputPath    = $sourceDir
+        OutputPath   = $outputDir
+        LogDirectory = (Join-Path $WorkDirectory "logs-$Name")
+        Profile      = "live"
+        Preset       = "veryfast"
+    }
+    foreach ($argument in $ExtraArguments) {
+        $parts = $argument -split "=", 2
+        if ($parts.Count -eq 2) { $params[$parts[0]] = $parts[1] } else { $params[$parts[0]] = $true }
+    }
+    $summary = & $compress @params | Where-Object { $null -ne $_ -and $_.PSObject.Properties["kind"] -and $_.kind -eq "batch-summary" } | Select-Object -Last 1
+    return [pscustomobject]@{ Summary = $summary; OutputDir = $outputDir; LogDirectory = (Join-Path $WorkDirectory "logs-$Name") }
+}
+
+$shortSrc = Join-Path $WorkDirectory "src-off"
+New-Item -ItemType Directory -Force -Path $shortSrc | Out-Null
+& $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i "testsrc2=size=640x360:rate=25:duration=6" -f lavfi -i "sine=frequency=440:duration=6" -c:v libx264 -preset veryfast -crf 28 -pix_fmt yuv420p -c:a aac -b:a 64k (Join-Path $shortSrc "off.mp4")
+
+$off = Invoke-Batch -Name "off" -ExtraArguments @()
+Assert-That ($null -ne $off.Summary) "默认批次跑完并给出 batch-summary"
+Assert-That ($off.Summary.gpuUtilObserve -eq $false -and $off.Summary.gpuUtilWatchdog -eq $false) "默认两个开关都是关"
+$offEvents = Join-Path $off.LogDirectory (Get-ChildItem -LiteralPath $off.LogDirectory -Filter "events-*.jsonl" | Select-Object -First 1).Name
+Assert-That (-not (Select-String -LiteralPath $offEvents -Pattern "gpu-util-watchdog-armed" -Quiet)) "默认不装看门狗（事件流里没有 armed）"
+
+# 观测模式：30 秒 720p + 间隔 15 秒，保证编码时长跨过第一拍。
+$longSrc = Join-Path $WorkDirectory "src-observe"
+New-Item -ItemType Directory -Force -Path $longSrc | Out-Null
+& $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=30" -f lavfi -i "sine=frequency=440:duration=30" -c:v libx264 -preset ultrafast -crf 20 -pix_fmt yuv420p -c:a aac -b:a 96k (Join-Path $longSrc "observe.mp4")
+
+# 必须走 CPU 编码：这台机器走 AMF 时 720p 能到 650 FPS，30 秒样片 2 秒就编完，永远等不到 15 秒那一拍。
+$observe = Invoke-Batch -Name "observe" -ExtraArguments @("GpuUtilObserve", "GpuUtilPollSeconds=15", "Encoder=x265", "Preset=slow")
+Assert-That ($observe.Summary.gpuUtilObserve -eq $true -and $observe.Summary.gpuUtilWatchdog -eq $false) "观测模式只开观测开关"
+Assert-That ($observe.Summary.gpuUtilSampleCount -ge 1) "编码循环里按间隔真的采到了数（$($observe.Summary.gpuUtilSampleCount) 次）"
+Assert-That ($observe.Summary.gpuUtilPauseCount -eq 0 -and $observe.Summary.gpuUtilHighCount -eq 0) "只观测时从未挂起（越线计数 $($observe.Summary.gpuUtilHighCount) 也是 0，纯 CPU 编码）"
+$produced = @(Get-ChildItem -LiteralPath $observe.OutputDir -Recurse -File -Filter "*.mp4")
+Assert-That ($produced.Count -eq 1 -and $observe.Summary.exitCode -eq 0) "只观测不影响产物与退出码"
+
+# 参数越界：启动即拒，不进编码。
+$badRun = & pwsh -NoProfile -File $compress -InputPath $shortSrc -OutputPath (Join-Path $WorkDirectory "out-bad") -GpuUtilMaxPercent 40 2>&1
+Assert-That ($LASTEXITCODE -ne 0) "阈值 40% 越界被拒（退出码 $LASTEXITCODE）"
+$badPoll = & pwsh -NoProfile -File $compress -InputPath $shortSrc -OutputPath (Join-Path $WorkDirectory "out-bad2") -GpuUtilPollSeconds 10 2>&1
+Assert-That ($LASTEXITCODE -ne 0) "采样间隔 10 秒越界被拒（退出码 $LASTEXITCODE）"
+
+if (-not $KeepWorkDirectory) { Remove-Item -LiteralPath $WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue }
+Write-Host ""
+Write-Host "利用率限载检验：PASS $assertions / FAIL 0（共 $assertions 项）"
