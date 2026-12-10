@@ -1,4 +1,12 @@
-﻿## V3.29.111 — 质量分旁路：CRF 差一档到底差多少，现在有数（2026-12-11）
+﻿## V3.29.112 — HDR 只读标注：CSV / 清单 / 事件里能看到"这是什么 HDR、峰值多亮"（2026-12-11）
+
+- **补的是可观测性**：引擎一直能从 SEI 里读 mastering-display 与 MaxCLL（HDR10 直通就靠它重写 SEI），但这些值只在直通分支里用到，看过就丢——报表上只有一个 `BitDepth=10`，看不出是 HDR 还是 10-bit SDR，更看不出峰值亮度。
+- **只读、三处落点**：HDR 源一律取一次 SEI（直通的、被跳过的都取，SDR 不探），把 `HdrKind`（`hdr10`/`hlg`/`dolby-vision`/`hdr-side-data-only`/`sdr`）、`HdrMasterDisplay`、`HdrMaxCll` 写进 CSV 末尾三列；清单记同名驼峰三字段；事件流发一条 `hdr-detected`（带 transfer/primaries/masterDisplay/maxCll/hasMastering/hasContentLight）。
+- **红线**：三个值不进 `encoderParamHash`，旧清单缺字段按空处理，产物复用判定与画质路径一位不变——标注只给报表和排查用。DV 配置藏在 SEI 里时（transfer 是 PQ 但带 dovi configuration），`HdrKind` 按 `dolby-vision` 记。
+- **测试**：`Test-Hdr-And-Hardware.ps1` 31 → **35 项**：真实 x265 HDR10 样片端到端跑完，断言 CSV 的 `HdrKind=hdr10` 且结局仍 `SUCCESS`、`HdrMaxCll=1000,400` 与完整 mastering-display 落进 CSV、清单 `hdrKind/hdrMaxCll` 一致、事件流有 `hdr-detected`。
+- **实测**（台式机，320×180 3 秒 HDR10 + SDR 各一条）：CSV 两行分别是 `hdr10 / G(13250,34500)…L(10000000,50) / 1000,400` 与 `sdr / 空 / 空`；清单 `hdrKind=hdr10`；`encoderParamHash` 与上一版同一组参数一致，续跑仍复用。
+- `selftest` 核心 255 / `--engines` 278、契约 141 项不变。
+## V3.29.111 — 质量分旁路：CRF 差一档到底差多少，现在有数（2026-12-11）
 
 - **补的是判断依据的缺口**：仓库里能量速度、量体积、量 GPU 利用率与温度，唯独"画质到底降了多少"一直靠肉眼。路线图第 9 条收尾后，剩下的待办里这一条最影响后续所有档位取舍（尤其 AMF 的 CQP 与 x265 的 CRF 之间根本不可比）。
 - **`Measure-Quality.ps1`（新增，旁路、只读两侧文件）**：一次解码比对出 VMAF（均值/最低/调和）、SSIM、PSNR，连同体积、码率、压缩率、受益百分比写成一行 22 列 CSV。

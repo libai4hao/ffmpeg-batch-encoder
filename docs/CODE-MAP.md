@@ -1,6 +1,6 @@
 ﻿# 代码地图 — ffmpeg-batch-encoder
 
-行号基准：**V3.29.111（2026-12-11）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
+行号基准：**V3.29.112（2026-12-11）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
 设计意图与边界见 `docs/PROJECT-PLAN.md`，使用方式见根目录 `README.md`。
 
@@ -115,7 +115,7 @@ V3.29.12 追加 2 个**全部可选**的低收益重试字段：`effectiveCrf`�
 
 ### 4.2 CSV 列（`$script:Rows.Add`）
 
-`CompletedAt`、`Source`、`Output`、`Profile`、`Encoder`、`RequestedEncoder`、`OutputMode`、`CRF`、`Preset`、**`RateControl`、`QualityTarget`、`QpI`、`QpP`**、`SourceCodec`、`SourcePixelFormat`、`BitDepth`、`ChromaSubsampling`、`Width/Height`、`DisplayWidth/Height`、`OutputWidth/Height`、`ResolutionClass`、`OutputResolutionClass`、`MaxHeight`、`MaxShortEdge`、`ScaleFilter`、`FPS`、`DurationSeconds`、`AudioTracks`、`TextSubtitleTracks`、`SourceReportedBitrateMbps`、`SourceBitrateBasis`、`SourceBytes`、`OutputBytes`、**`FingerprintMode`**、`SourceMB`、`OutputMB`、`OutputVideoBitrateMbps`、`OutputTotalBitrateMbps`、`ReductionPercent`、`CompressionRatio`、`LargerThanSource`、`FramesEncoded`、`EncodeFPS`、`RealTimeFactor`、`EncodeSeconds`、`TotalElapsedSeconds`、`ProjectedMinutesPerSourceHour`、`EstimateSampleSeconds`、`EstimateSampleElapsedSeconds`、`EstimateRealtimeFactor`、`EstimatedEncodeSeconds`、`EstimatedOutputMB`、`EstimatedReductionPercent`、`EstimatedBatchRemainingSeconds`、`EstimatedBatchFinishAt`、`Status`、`SkipReason`、`Error`、**`ValidationLevel`**、`FFmpegLog`、**`ThumbnailMode`、`ThumbnailSource`、`ThumbnailBytes`**（V3.24.0 追加，固定在末尾；复用行填清单里的实际值）。
+`CompletedAt`、`Source`、`Output`、`Profile`、`Encoder`、`RequestedEncoder`、`OutputMode`、`CRF`、`Preset`、**`RateControl`、`QualityTarget`、`QpI`、`QpP`**、`SourceCodec`、`SourcePixelFormat`、`BitDepth`、`ChromaSubsampling`、`Width/Height`、`DisplayWidth/Height`、`OutputWidth/Height`、`ResolutionClass`、`OutputResolutionClass`、`MaxHeight`、`MaxShortEdge`、`ScaleFilter`、`FPS`、`DurationSeconds`、`AudioTracks`、`TextSubtitleTracks`、`SourceReportedBitrateMbps`、`SourceBitrateBasis`、`SourceBytes`、`OutputBytes`、**`FingerprintMode`**、`SourceMB`、`OutputMB`、`OutputVideoBitrateMbps`、`OutputTotalBitrateMbps`、`ReductionPercent`、`CompressionRatio`、`LargerThanSource`、`FramesEncoded`、`EncodeFPS`、`RealTimeFactor`、`EncodeSeconds`、`TotalElapsedSeconds`、`ProjectedMinutesPerSourceHour`、`EstimateSampleSeconds`、`EstimateSampleElapsedSeconds`、`EstimateRealtimeFactor`、`EstimatedEncodeSeconds`、`EstimatedOutputMB`、`EstimatedReductionPercent`、`EstimatedBatchRemainingSeconds`、`EstimatedBatchFinishAt`、`Status`、`SkipReason`、`Error`、**`ValidationLevel`**、`FFmpegLog`、**`ThumbnailMode`、`ThumbnailSource`、`ThumbnailBytes`**（V3.24.0 追加，固定在末尾；复用行填清单里的实际值）。 V3.29.112 追加 `HdrKind`、`HdrMasterDisplay`、`HdrMaxCll`（同样固定末尾，只读标注：`hdr10`/`hlg`/`dolby-vision`/`hdr-side-data-only`/`sdr`，SDR 行后两列为空）。
 
 `Output` 只在 `SUCCESS` / `SKIPPED_EXISTS` 时填值，其余为空。`ValidationLevel` 只有 `FULL_DECODE` / `STRUCTURE_ONLY` / `UNKNOWN` 三值，`SUCCESS` 行也可以是 `STRUCTURE_ONLY`（`-NoDecodeVerify`），别按 `Status` 推断验证强度。
 
@@ -138,6 +138,7 @@ V3.15 新增：`keep-awake-on` / `keep-awake-off`（防休眠请求与恢复）�
 V3.15 续跑与稳定性追加：`file-skip-content-changed`（`hash` 口径判 stale 的 WARN，payload 带 `reason`）、`process-kill-timeout`（进程等待到上限后强杀，`context` 说明是哪一处等待）、`process-kill-unreaped`（强杀后 10 秒仍未退出，该文件按 `FAILED` 记账）、`mutex-abandoned-adopted`（图片侧接管被强杀实例留下的 abandoned 输出根互斥量）。
 
 V3.24.0 封面事件：`thumbnail-created`（成功出图，payload 带 `thumbnailSource`、`width/height`、`thumbnailBytes`、`seekSeconds`、`mode`）、`thumbnail-failed`（WARN，按无封面发布，文件状态不变）、`thumbnail-skipped-no-source-cover`（`-Thumbnail source` 且源里没有封面，属正常结果）、`output-without-thumbnail`（INFO，旧清单没封面字段，本次请求了封面但只复用不重压；逐文件一条，批次末尾另有 `thumbnail-missing-summary` WARN 汇总，payload 带 `count`）、`thumbnail-params-changed`（WARN，封面指纹与清单不同，V3.24.0 只记录不重压）、`thumbnail-failed-existing`（WARN，清单记录上次失败，复用时不再自动重试）。
+V3.29.112 只读标注事件：`hdr-detected`（INFO，每个 HDR 源一条，payload 带 `hdrKind`、`pixelFormat`、`transfer`、`primaries`、`masterDisplay`、`maxCll`、`hasMastering`、`hasContentLight`；SDR 不发）。
 
 ## 5. 状态与跳过原因
 
@@ -266,7 +267,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `Test-Video-Source-Output.ps1`（V3.17.0） | 源目录输出、源 SHA-256 不变、sidecar、ETA CSV/JSONL、重跑识别、参数冲突、未登记同名目标防覆盖；集中清单可续跑、清单目录丢失时逐文件跳过；V3.29.51 加"旧旁车 + `-ManifestDirectory` 仍判 `SKIPPED_EXISTS`（且不往集中目录补写、产物字节不变）"与三条 `Format-ManifestNamePart` 断言（头/尾边界切代理对、纯 ASCII 超长） | 改输出模式、估时或清单落点 |
 | `Test-Interlace-Policy.ps1`（V3.17.1） | tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED` 且零产物、逐行源不加滤镜、unknown 场序按逐行、13 项断言 | 改 `-InterlacePolicy`/滤镜链 |
 | `Test-Interlace-Detection.ps1`（V3.19.0） | 场序判定与取样单测（AST 抽取 `Get-InterlaceVerdict`/`Get-InterlaceProbeOffsets`）：清一色 TFF→`tt`、BFF→`bb`、接近→`tb`、19% 逐行 vs 21% 隔行、<20 帧 insufficient、三点位置递增不越界、1 秒片窗口夹到 0、退化输入空；再合成隔行/逐行样片跑真实 `idet` 验证计数可解析、方向正确、读不到源安静返回 `$null`，24 项断言 | 改 `-InterlaceProbeSeconds`/场序判定/`Get-InterlaceReading` |
-| `Test-Hdr-And-Hardware.ps1`（V3.19.0） | HDR10 直通与硬解参数：分数→整数换算（色度 1/50000、亮度 1/10000）、master-display/max-cll 拼装与字段缺失、`New-FfmpegArgs` 的 `-hwaccel` 必须在 `-i` 之前、AMF 零拷贝 `-pix_fmt d3d11`、`vpp_amf` 路径不写 `-pix_fmt`、x265 不加 `-hwaccel_output_format`；再用真实 x265 样片端到端验证输出 VUI 与 mastering/CLL SEI 逐值还原，31 项断言 | 改 HDR 分类、SEI 解析或硬解参数装配 |
+| `Test-Hdr-And-Hardware.ps1`（V3.19.0） | HDR10 直通与硬解参数：分数→整数换算（色度 1/50000、亮度 1/10000）、master-display/max-cll 拼装与字段缺失、`New-FfmpegArgs` 的 `-hwaccel` 必须在 `-i` 之前、AMF 零拷贝 `-pix_fmt d3d11`、`vpp_amf` 路径不写 `-pix_fmt`、x265 不加 `-hwaccel_output_format`；再用真实 x265 样片端到端验证输出 VUI 与 mastering/CLL SEI 逐值还原，V3.29.112 再补四条只读标注断言（CSV `HdrKind=hdr10` 且仍 `SUCCESS`、`HdrMaxCll=1000,400` 与完整 mastering-display 落 CSV、清单 `hdrKind/hdrMaxCll` 一致、事件流有 `hdr-detected`），35 项断言 | 改 HDR 分类、SEI 解析或硬解参数装配 |
 | `Test-Encoder-Fallback.ps1`（V3.17.1） | `Get-EncoderFallbackVerdict` 七类 stderr 的 Allowed/Class、IO 与 amf 特征同时出现时以 IO 为准、22 项断言、不调 FFmpeg | 改 AMF 回退条件 |
 | `Test-Estimate-Sampling.ps1`（V3.18.0 / V3.20.0） | `Get-MedianValue`（奇数/偶数/空/含 0 与负数/单点异常）、`Get-EstimateSampleOffsets`（1/2/3/4/5 点的百分比与偏移、窗口不越界、15% 媒体预算与可调收紧、退化输入）与 `Test-EstimateSampleCostBudget`（快编码器短片收手、长片继续、慢编码器采满、速度未知不阻塞）、42 项断言、不调 FFmpeg | 改采样点位置、媒体预算、启动开销校正或成本闸门 |
 | `Test-Engine-PathLogic.ps1`（V3.27.0） | 公共路径逻辑与装载契约：逐引擎用 AST 验"顶层把 `lib\Fbe.Common.ps1` 赋给变量并点源、且早于任何顶层公共函数调用"（解析赋值与点源语句本身，不靠文本匹配），再验三个引擎解析到同一份实现，最后对该实现跑 8 个用例（同目录/兄弟/卷根/跨卷/同与不同 UNC/单文件/大小写），不执行引擎主体，共 12 项（3+1+8） | 改公共祖先、UNC 归一、点源接入或新增引擎时 |

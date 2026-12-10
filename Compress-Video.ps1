@@ -3547,6 +3547,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
     $rotation = 0.0; $displayWidth = 0; $displayHeight = 0; $displaySar = 1.0
     $resolutionClass = ""; $outputResolutionClass = ""; $validationLevel = ""; $outputWidth = 0; $outputHeight = 0
     $probeTimedOut = $false
+    # V3.29.112：HDR 只读标注。三个值只进 CSV/清单/事件，不进 encoderParamHash，也不改画面；
+    # 在这里先给默认值，早期失败（探测超时、非媒体文件）的行也要能写出这三列。
+    $hdrKind = ""; $hdrMasterDisplay = ""; $hdrMaxCll = ""
     $catchRan = $false
     $sourceSha256 = ""
     $sourceShaTask = $null
@@ -3784,13 +3787,29 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $ambiguousBt2020 = ($primaries -eq "bt2020") -and (-not $looksHDR) -and ($transfer -notin $knownSdrTransfers)
         $hdrMasterDisplay = ""
         $hdrMaxCll = ""
-        if ($hdr10PassThrough) {
+        $hdrKind = if ($hdrFormat) { $hdrFormat } else { "sdr" }
+        # V3.29.112：HDR 素材一律取一次 SEI 做只读标注（直通的、跳过的都标），SDR 不探。
+        # 这一步只读、只记录：mastering/CLL 只喂 x265 参数与报告，不改画面、不进 encoderParamHash。
+        if ($looksHDR) {
             $hdrSideData = Get-HdrSideData $File.FullName
             if ($null -ne $hdrSideData) {
                 if ($hdrSideData.HasDolbyVision -and -not $isDolbyVision) { $isDolbyVision = $true }
                 $hdrMasterDisplay = [string]$hdrSideData.MasterDisplay
                 $hdrMaxCll = [string]$hdrSideData.MaxCll
             }
+            # DV 配置藏在 SEI 里：transfer 是 PQ 但带 dovi configuration 时，标注按 DV 记。
+            if ($isDolbyVision) { $hdrKind = "dolby-vision" }
+            Write-Log ("HDR 只读标注：{0} | kind={1} pix_fmt={2} transfer={3} primaries={4} master-display={5} max-cll={6}" -f `
+                (Split-Path -Leaf $File.FullName), $hdrKind, $pixelFormat, $transfer, $primaries, `
+                $(if ($hdrMasterDisplay) { $hdrMasterDisplay } else { "缺失" }), `
+                $(if ($hdrMaxCll) { $hdrMaxCll } else { "缺失" })) "INFO" "hdr-detected" @{
+                source = $File.FullName; resolutionClass = $resolutionClass; hdrKind = $hdrKind
+                pixelFormat = $pixelFormat; transfer = $transfer; primaries = $primaries; colorSpace = $colorSpace
+                masterDisplay = $hdrMasterDisplay; maxCll = $hdrMaxCll
+                hasMastering = [bool]($hdrMasterDisplay -ne ""); hasContentLight = [bool]($hdrMaxCll -ne "")
+            }
+        }
+        if ($hdr10PassThrough) {
             if (-not $isDolbyVision) {
                 $hdrDetail = @("pix_fmt=$pixelFormat","transfer=$transfer")
                 if ($hdrMasterDisplay) { $hdrDetail += "master-display=$hdrMasterDisplay" } else { $hdrDetail += "master-display=缺失" }
@@ -4459,6 +4478,11 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             outputWidth = $outputWidth
             outputHeight = $outputHeight
             bitDepth = $bitDepth
+            # V3.29.112：HDR 只读标注（kind= hdr10|hlg|dolby-vision|hdr-side-data-only|sdr）。旧清单没有这三个
+            # 字段，读取方按缺省处理即可；它们不进 encoderParamHash，不会让存量产物被判成需要重压。
+            hdrKind = [string]$hdrKind
+            hdrMasterDisplay = [string]$hdrMasterDisplay
+            hdrMaxCll = [string]$hdrMaxCll
             outputBytes = [long]$outBytes
             ffmpegVersion = [string]$script:FFmpegVersion
             completedAt = (Get-Date).ToString("o")
@@ -4629,6 +4653,10 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             # P-001 追加列（放末尾，既有列序不变）：解码故障归因 source|output|unknown，空=没有失败。
             DecodeDefect = [string]$script:DecodeDefect
             AudioFallbackUsed = [bool]$script:DecodeAudioFallbackUsed
+            # V3.29.112 追加列（放末尾）：HDR 只读标注，不改画面；SDR 记 sdr、HDR 记类型与峰值亮度。
+            HdrKind = [string]$hdrKind
+            HdrMasterDisplay = [string]$hdrMasterDisplay
+            HdrMaxCll = [string]$hdrMaxCll
         }
         $script:Rows.Add($row)
         # V3.27.0：逐文件结局事件。分块组里先完成的文件不必等整组结束；组中途崩溃时，

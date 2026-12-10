@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.111
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.112
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -47,7 +47,7 @@
 - `Test-Video-Source-Output.ps1`：源目录输出与编码前 ETA 端到端回归（原文件 SHA-256 不变、sidecar、二次扫描排除、CSV/JSONL 估时），198 项断言
 - `Test-Interlace-Policy.ps1`：隔行策略回归（tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED`、逐行源不加滤镜、unknown 场序按逐行处理），13 项断言
 - `Test-Interlace-Detection.ps1`：unknown 场序的 `idet` 探测单测——判据边界（19% 逐行 / 21% 隔行、<20 帧证据不足、TFF/BFF 悬殊定 `tt`/`bb`、接近定 `tb`）、三点取样位置递增且不越界、1 秒片窗口夹到 0、退化输入返回空，另有合成隔行/逐行样片跑真实 `idet` 验证计数可解析、方向正确、读不到源安静返回 `$null`，24 项断言
-- `Test-Hdr-And-Hardware.ps1`：HDR10 直通与硬解参数——ffprobe 分数到 x265 整数（色度 1/50000、亮度 1/10000）的换算与 master-display/max-cll 拼装、`-hwaccel` 必须位于 `-i` 之前、AMF 零拷贝用 `-pix_fmt d3d11`、`vpp_amf` 路径不写 `-pix_fmt`，并用真实 x265 样片端到端验证输出 VUI 与 mastering/CLL SEI 逐值还原，31 项断言
+- `Test-Hdr-And-Hardware.ps1`：HDR10 直通与硬解参数——ffprobe 分数到 x265 整数（色度 1/50000、亮度 1/10000）的换算与 master-display/max-cll 拼装、`-hwaccel` 必须位于 `-i` 之前、AMF 零拷贝用 `-pix_fmt d3d11`、`vpp_amf` 路径不写 `-pix_fmt`，并用真实 x265 样片端到端验证输出 VUI 与 mastering/CLL SEI 逐值还原，并在 V3.29.112 追加 CSV/清单/事件三处只读标注（`HdrKind`/`HdrMasterDisplay`/`HdrMaxCll` 与 `hdr-detected`）的断言，35 项断言
 - `Test-Encoder-Fallback.ps1`：AMF→x265 回退分类单测（磁盘满/写权限/源文件损坏不回退，编码器初始化失败与未知原因回退，IO 与编码器特征同时出现时以 IO 为准），22 项断言，不需要 FFmpeg
 - `Test-Estimate-Sampling.ps1`：多点采样体积预估单测——中位数在单点异常（片头标题卡/动作戏）下不被带偏、1–5 点的取样百分比与偏移、窗口不越界、15% 媒体预算可收紧、按编码耗时占比的成本闸门、退化输入，42 项断言，纯函数、不需要 FFmpeg
 - `Test-Engine-PathLogic.ps1`：公共路径逻辑与装载契约回归——用 AST 取出真实实现（不执行引擎主体；实现只在 `lib\Fbe.Common.ps1`），先验三个引擎都在顶层把公共库赋给变量并点源它、且点源早于任何顶层公共函数调用（只认"文本里出现过文件名"会被引擎自己的注释骗过，所以解析赋值语句与点源语句本身），再验三个引擎解析到的是同一份实现，最后对这份实现跑同目录/兄弟目录/卷根/跨卷/同与不同 UNC 共享/单文件/大小写 8 个用例，共 12 项（3 装载契约 + 1 同一实现 + 8 用例），pwsh 7 与 5.1 均可跑
@@ -135,6 +135,8 @@ AMF 默认 `balanced + CQP QP I/P=24/26`，这是速度/质量的初始配置，
 | 隔行视频（field_order 为 tt/bb/tb/bt） | bwdif 软件滤镜 | 按场序去隔行后编码 | `-InterlacePolicy auto` 默认启用；`skip` 可恢复保护性跳过 |
 | field_order 为 unknown/缺失 | 自动 `idet` 探测（默认开） | 判为隔行则 bwdif 去隔行，判为逐行则直通 | `-InterlaceProbeSeconds 2` 控制每窗时长；`0` 关闭探测并退回"按逐行 + 告警" |
 | 扩展名像视频但 ffprobe 判定不是媒体（代码文件 `.ts`、截断下载的 `.mpe` 等） | — | — | `SKIPPED_NOT_MEDIA`，跳过但不计入失败，退出码不受影响 |
+
+> V3.29.112 起，HDR 源（含被跳过的 HLG / DV / 只有侧数据）会在 CSV 的 `HdrKind`/`HdrMasterDisplay`/`HdrMaxCll` 三列、清单的 `hdrKind`/`hdrMasterDisplay`/`hdrMaxCll` 三字段、以及 `hdr-detected` 事件里留下只读标注。这三个值只用于报表与排查，不参与 `encoderParamHash`，不影响复用判定，也不改画面；SDR 源的 `HdrKind` 记 `sdr`、后两列为空。
 
 ### 估时与输出位置
 

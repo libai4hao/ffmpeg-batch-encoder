@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 31
+# TEST-COUNT: 35
 # HDR10 直通 + 硬件解码参数装配测试。
 # 三部分：① 把 ffprobe 的分数型 mastering-display 换算成 x265 整数串的纯函数；
 # ② New-FfmpegArgs 的参数装配（HDR10 的 master-display/max-cll/hdr10/repeat-headers、
@@ -131,7 +131,9 @@ try {
         -x265-params "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400" `
         $source 2>&1 | Out-Null
     $outRoot = Join-Path $work "out"
-    & pwsh -NoProfile -File $compress -InputPath (Join-Path $work "in") -OutputPath $outRoot -Preset ultrafast -MinGainPercent 0 -NoProgress 2>&1 | Out-Null
+    # V3.29.112：显式给 -LogDir，后面要读 CSV 与事件流（HDR 只读标注）。
+    $logRoot = Join-Path $work "log"
+    & pwsh -NoProfile -File $compress -InputPath (Join-Path $work "in") -OutputPath $outRoot -Preset ultrafast -MinGainPercent 0 -NoProgress -LogDir $logRoot 2>&1 | Out-Null
     $output = Join-Path $outRoot "hdr10.hevc.mp4"
     Assert-That (Test-Path -LiteralPath $output) "HDR10 源应产出输出文件（不是被跳过）"
     if (Test-Path -LiteralPath $output) {
@@ -148,6 +150,19 @@ try {
         if ($masteringOut.Count -eq 1) {
             Assert-That ([string]$masteringOut[0].green_x -eq "13250/50000" -and [string]$masteringOut[0].max_luminance -eq "10000000/10000") "mastering 坐标与最大亮度应逐值还原（Gx=13250/50000、Lmax=1000 nit）"
         }
+        # --- ④ V3.29.112：只读标注落在 CSV / 清单 / 事件里，且不改画质判定 ---
+        # 标注是"给运维看的"，所以三处都要能查到；同时 CSV 里必须还是 SUCCESS，不能因为多写三列改变结局。
+        $report = Get-ChildItem -LiteralPath $logRoot -Filter "report-*.csv" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        $row = $null
+        if ($report) { $row = @(Import-Csv -LiteralPath $report.FullName | Where-Object { $_.Source -like "*hdr10.mp4" })[0] }
+        Assert-That ($null -ne $row -and $row.HdrKind -eq "hdr10" -and $row.Status -eq "SUCCESS") "CSV 的 HdrKind 应为 hdr10 且结局仍是 SUCCESS，实际 $(if ($row) { "$($row.HdrKind)/$($row.Status)" } else { "没有行" })"
+        Assert-That ($null -ne $row -and $row.HdrMaxCll -eq "1000,400" -and $row.HdrMasterDisplay -like "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,*") "CSV 应带源的 max-cll=1000,400 与完整 mastering-display，实际 $(if ($row) { "$($row.HdrMaxCll) | $($row.HdrMasterDisplay)" } else { "没有行" })"
+        $manifestPath = $output + ".ffmpeg-batch.json"
+        $manifest = if (Test-Path -LiteralPath $manifestPath) { Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json } else { $null }
+        Assert-That ($null -ne $manifest -and [string]$manifest.hdrKind -eq "hdr10" -and [string]$manifest.hdrMaxCll -eq "1000,400") "清单应记录 hdrKind/hdrMaxCll，实际 $(if ($manifest) { "$($manifest.hdrKind)/$($manifest.hdrMaxCll)" } else { "没有清单" })"
+        $events = Get-ChildItem -LiteralPath $logRoot -Filter "events-*.jsonl" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        $hdrEvent = @(if ($events) { Select-String -LiteralPath $events.FullName -Pattern '"event":"hdr-detected"' -SimpleMatch } else { @() })
+        Assert-That ($hdrEvent.Count -ge 1) "事件流应有一条 hdr-detected（只读标注事件）"
     }
 } finally {
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }

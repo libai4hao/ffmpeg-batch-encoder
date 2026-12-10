@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.111
+Package version: 3.29.112
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.111): 新增质量分旁路 Measure-Quality.ps1：对源/产物一对文件算 VMAF（libvmaf，缺滤镜自动降级 SSIM/PSNR）+ SSIM + PSNR，22 列 CSV 一行，跨分辨率/位深先缩放到源再比，-MaxSeconds 抽样、-NoVmaf、-LibraryOnly；新增 Test-Quality-Measure.ps1（17 项）。退出码分层：缺参数与文件不存在 2，比对失败 3。selftest 核心 255 / --engines 278、契约 141 项（新增「新测试必须登记进 countedTests」的自检）。
+Consistency (V3.29.112): HDR 只读标注。HDR 源（HDR10/HLG/DV/只有侧数据）一律取一次 SEI，把类型、mastering-display、MaxCLL 写进 CSV 三列（HdrKind/HdrMasterDisplay/HdrMaxCll）、清单三字段（hdrKind/hdrMasterDisplay/hdrMaxCll）与 hdr-detected 事件；SDR 记 sdr。三者都不进 encoderParamHash，旧清单缺字段按空处理，不改画面、不影响复用。Test-Hdr-And-Hardware 31 → 35 项（CSV/清单/事件三处标注 + 结局仍 SUCCESS）。selftest 核心 255 / --engines 278、契约 141 项不变。
