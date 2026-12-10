@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 29
+# TEST-COUNT: 33
 # 利用率限载回归（V3.29.99，V3.29.103 增降档状态机）。
 #
 # 三段：
@@ -81,6 +81,19 @@ $oneText = Get-FunctionText $compress "Invoke-One"
 $downshiftCallAt = $oneText.IndexOf("Get-GpuDownshiftUpdate")
 $hashAt = $oneText.IndexOf('$currentEncoderParamHash = Get-StringSha256')
 Assert-That ($downshiftCallAt -gt 0 -and $hashAt -gt $downshiftCallAt -and $oneText.Contains("gpu-util-downshift")) "降档在逐文件流程里、且在参数哈希之前生效"
+
+# V3.29.106：偏移必须乘累计档数。$AmfQpI 等在 Invoke-One 里是局部变量，每文件都从基线重读，
+# 少了这个乘数就只有第 1 档生效、第 2 档起原地踏步（真机 4K 长片实测出来的）。
+Assert-That ($oneText -match '\$downshiftQpOffset\s*=\s*\$script:GpuDownshiftSteps\s*\*\s*\$GpuUtilDownshiftQpStep') "QP 偏移按累计档数 × 每档步长计算"
+Assert-That ($oneText -match '\$downshiftCrfOffset\s*=\s*\$script:GpuDownshiftSteps\s*\*\s*\$GpuUtilDownshiftCrfStep') "CRF 偏移按累计档数 × 每档步长计算"
+$applyQpCount = ([regex]::Matches($oneText, '\+ \$downshiftQpOffset\)')).Count
+$applyCrfCount = ([regex]::Matches($oneText, '\+ \$downshiftCrfOffset\)')).Count
+Assert-That ($applyQpCount -eq 2 -and $applyCrfCount -eq 1) "QP i/p 与 CRF 三处都用了累计偏移（QP $applyQpCount 处 / CRF $applyCrfCount 处）"
+# 偏移必须挂在"累计档数 > 0"上、且在写日志的 Downshifted 分支之前：降档是持久状态，
+# 只在上一个文件触发时加一次，下一个文件就退回基线（真机实测过：file3 又回到 QP 24/26）。
+$guardAt = $oneText.IndexOf('if ($script:GpuDownshiftSteps -gt 0)')
+$logAt = $oneText.IndexOf('if ($downshiftState.Downshifted)')
+Assert-That ($guardAt -gt 0 -and $logAt -gt $guardAt) "累计降档偏移在 Downshifted 分支之外、每个文件都施加"
 
 # ---- B. 读数不抛 ----
 . ([scriptblock]::Create((Get-FunctionText $compress "Get-GpuVideoEncodePercent")))

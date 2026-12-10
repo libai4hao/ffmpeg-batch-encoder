@@ -1,5 +1,15 @@
 ﻿# Changelog
 
+## V3.29.106 — 真机收尾：降档偏移改成持久状态（2026-12-10）
+
+- **由头**：V3.29.103/104 的降档只有纯函数和注入式断言，没有一次"真的把 GPU 压到越线、真的看到后续文件参数抬高"的实机证据。补真机实验时先撞了一堵墙：1080p 20 秒、4K 60 秒的样片跑多少批都是 `gpuUtilHighCount=0`，但外部直接起 `hevc_amf` 4K 编码时采样序列是 `49.9 / 89.9 / 100.1 / 72.8 / 0 / 0`——计数器能到 100%，不是读不到。
+- **第一处结论（口径）**：`Get-GpuUtilVerdict` 要**连续两拍** ≥ 阈值（`RequiredStreak` 默认 2），而采样流 `$gpuWatch.Stream` 在每个文件边界重置。4K 120 秒素材单文件编码约 50 秒、15 秒采样刚好凑两拍才越线；几秒钟就编完的短片段永远只有 0–1 拍，从原理上不可能触发。降档本来就只对长视频有统计意义，已写进 README 的「实机口径」。
+- **第二处结论（真 bug ①）**：`$AmfQpI`/`$AmfQpP`/`$CRF` 在 `Invoke-One` 里是局部变量，每调用一次都从脚本级基线重读。原来的写法是"在现值上再加一档"，等于每次都从基线加一档，第 2 档起原地踏步——实测 file3 仍是 QP 28/30、CRF 24。
+- **第三处结论（真 bug ②）**：偏移写在 `if ($downshiftState.Downshifted)` 里面，只有触发降档的那一个文件生效，下一个文件直接退回基线——实测 file3 干脆回到 QP 24/26，比 file2 还高。这版把它挪成"累计档数 > 0 就施加"，降档成为持久状态。
+- **改法**：`$downshiftQpOffset = $script:GpuDownshiftSteps * $GpuUtilDownshiftQpStep`、CRF 同理，`if ($script:GpuDownshiftSteps -gt 0)` 下每个文件都从基线施加；`Downshifted` 分支只留计数与 `gpu-util-downshift` 日志。参数、事件名、summary 字段都不变。
+- **真机验证**（台式机，4K 3840×2160 120s ×3、`-AmfQuality balanced`、`-GpuUtilObserve -GpuUtilMaxPercent 50 -GpuUtilPollSeconds 15 -GpuUtilDownshift -GpuUtilDownshiftAfterFiles 1`）：`gpu-util-high` 两次（100.4% / 91.1%），`gpu-util-downshift` 两次，三个文件依次是 QP 24/26 → 28/30 → 32/34、CRF 22 → 24 → 26，体积 519.1 → 374.5 → 172.6 MB，`gpuUtilDownshiftSteps=2`（顶到 MaxSteps 不再降）。批次 177 秒、退出码 0。
+- **影响**：`Test-Gpu-Util-Guard.ps1` 29 → **33 项**（QP/CRF 偏移乘累计档数 2 项、QP i/p 与 CRF 三处都施加 1 项、偏移在 `Downshifted` 分支之外 1 项），33/33 全绿；反向验证把乘数删掉能立刻判红。`selftest` 245 / `--engines` 268 与契约 140 项不变。
+
 ## V3.29.105 — 让那次"旁车=False"下次能被查清（2026-12-10）
 
 - **由头**：V3.29.104 的全量 Tests 里 `Test-Audio-Encode.ps1` 的 Run N 失败过一次，`首发旁车=False`。单跑整脚本两次、再单跑该场景 12 次全部通过，说明是个偶发；但**当时的断言根本没记下首跑为什么失败**——那行写的是 `$null = Invoke-Engine ...`，退出码与输出全丢。

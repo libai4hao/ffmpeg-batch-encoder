@@ -3555,11 +3555,19 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $script:GpuDownshiftStreak = $downshiftState.Streak
         $script:GpuDownshiftSteps = $downshiftState.Steps
         $script:GpuUtilHighCountAtFileStart = $script:GpuUtilHighCount
+        # V3.29.106：降档是"持久偏移"，不是"触发那一次加一次"。
+        # $AmfQpI/$AmfQpP/$CRF 在 Invoke-One 里是局部变量，每调用一次都从脚本级基线重新读，所以偏移必须
+        # 每个文件都按"累计档数 × 每档步长"重算；写在 Downshifted 分支里只有触发那个文件生效，
+        # 下一个文件就退回基线（真机 4K 长片实测：第 2 档仍是 QP 28/30、再下个文件退回 24/26）。
+        if ($script:GpuDownshiftSteps -gt 0) {
+            $downshiftQpOffset = $script:GpuDownshiftSteps * $GpuUtilDownshiftQpStep
+            $downshiftCrfOffset = $script:GpuDownshiftSteps * $GpuUtilDownshiftCrfStep
+            $AmfQpI = [math]::Min(51, [int]$AmfQpI + $downshiftQpOffset)
+            $AmfQpP = [math]::Min(51, [int]$AmfQpP + $downshiftQpOffset)
+            $CRF = [math]::Min(51, [int]$CRF + $downshiftCrfOffset)
+        }
         if ($downshiftState.Downshifted) {
             $script:GpuDownshiftCount++
-            $AmfQpI = [math]::Min(51, [int]$AmfQpI + $GpuUtilDownshiftQpStep)
-            $AmfQpP = [math]::Min(51, [int]$AmfQpP + $GpuUtilDownshiftQpStep)
-            $CRF = [math]::Min(51, [int]$CRF + $GpuUtilDownshiftCrfStep)
             Write-Log ("连续 {0} 个文件 GPU 占用越线，对后续文件降档第 {1}/{2} 档：AMF QP {3}/{4}、x265 CRF {5} | 本文件 {6}/{7}" -f $GpuUtilDownshiftAfterFiles,$script:GpuDownshiftSteps,$GpuUtilDownshiftMaxSteps,$AmfQpI,$AmfQpP,$CRF,$Index,$Total) "WARN" "gpu-util-downshift" @{ source=$File.FullName; index=$Index; total=$Total; steps=$script:GpuDownshiftSteps; maxSteps=$GpuUtilDownshiftMaxSteps; amfQpI=$AmfQpI; amfQpP=$AmfQpP; crf=$CRF } -Key -Tone warn
         }
     }

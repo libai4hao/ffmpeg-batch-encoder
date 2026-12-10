@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.105
+Package version: 3.29.106
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.105): 只动测试可诊断性，无行为变化。Test-Audio-Encode 的 Run N 以前把首跑写成 $null = Invoke-Engine，首跑失败时断言只会报"旁车=False"（V3.29.104 全量 Tests 出过一次这种偶发，单跑 12 次都复现不了，因此查不到原因）。现在接住返回值，断言首跑退出码为 0、失败时把错误首行写进 Actual，25 → 26 项。selftest 245 / --engines 268 与契约 140 项不变。
+Consistency (V3.29.106): 只修降档偏移的施加方式，参数与占位口径不变。真机 4K 长片实测暴露两处：偏移写在 Downshifted 分支里，只有触发那一个文件生效、下个文件又退回基线（实测 file3 QP 回到 24/26）；偏移按"现值 + 一档"算，第 2 档起原地踏步（实测 file3 仍是 28/30）。现在改成"累计档数 × 每档步长"，每个文件都按该值从基线起算，实机三个文件跑出 QP 24/26 → 28/30 → 32/34（CRF 22 → 24 → 26，体积 519 → 375 → 173 MB）。Test-Gpu-Util-Guard 29 → 33 项（QP/CRF 偏移乘累计档数 2 项、三处都施加上 1 项、偏移在 Downshifted 分支之外 1 项）。selftest 245 / --engines 268 与契约 140 项不变。
