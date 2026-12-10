@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.109
+Package version: 3.29.110
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.109): 温控补上命令行一次性开关，与 GPU 利用率那组同口径。以前温度保护只有 F10 第 9 项能设，计划任务/脚本想开就得先有人在界面里点一次。新参数 --thermal-max-c / --thermal-resume-c / --thermal-watchdog / --thermal-require-sensor，全部只进这次入队建的批次、不写默认设置，批次已建好时明确回"未生效"。两处组合在入队前拦：--thermal-watchdog 或 --thermal-require-sensor 没有阈值（引擎在阈值 ≤ 0 时整套温控直接跳过，开关会静默空转），以及回差 ≥ 阈值（引擎要到派发才 throw，那时整批已建好）。selftest 核心 250 → 255（解析、越界拒绝、默认设置不污染、三处组合拦截、管道 JSON 往返）；--engines 含核心，273 → 278 项；契约 140 项不变。
+Consistency (V3.29.110): 只有文档与实验记录，代码零改动。TROUBLESHOOTING 新增第 10 节「新编译的 exe 在 C: 上建目录被拒」：症状是没有访问权限 / exit 2，排查过 ACL、磁盘、完整性、UAC 虚拟化、受控文件夹访问都不成立，决定性对照是同一 shell 里 pwsh 与 ffmpeg 能写、旧发布版 exe 能写、当天新构建的 exe 不能写——差别只有文件哈希，落到杀软按哈希+信誉的应用程序控制上（本机装的是卡巴斯基）。处置：队列实验的 state/log/out 一律放 D 盘，或把该 exe 加进受信任列表。PROJECT-PLAN 第 9 条补节流占空比真机口径（DutyOn 默认 40 秒路径）。selftest 核心 255 / --engines 278、契约 140 项不变。
