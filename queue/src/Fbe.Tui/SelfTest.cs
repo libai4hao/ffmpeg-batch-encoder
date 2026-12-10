@@ -190,10 +190,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 235;
+    public const int CoreCheckCount = 238;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 258;
+    public const int EngineCheckCount = 261;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -1456,6 +1456,30 @@ public static class SelfTest
         var setFilter = ValueOf(setArgs, "-FilterThreads");
         Add("线程预算", "自定义线程数原样透传（不缩放、不改写）",
             setDecoder == "3" && setFilter == "2", $"decoder={setDecoder} filter={setFilter}");
+        // V3.29.98：温度保护透传。默认 0 时必须一个参数都不多（对照旧日志逐字不变），
+        // 开了就必须把阈值/硬保护/编码中挂起都带上——否则队列里的长批次还是"看着有温控、其实没开"。
+        var thermalOff = ValueOf(defArgs, "-ThermalMaxC");
+        Add("温度保护", "默认（0）不派发任何温控参数，命令行逐字不变",
+            thermalOff == "<missing>" && !defArgs.Contains("-ThermalRequireSensor") && !defArgs.Contains("-ThermalWatchdog"),
+            $"maxC={thermalOff}");
+        batch.Settings.ThermalMaxC = 85;
+        batch.Settings.ThermalRequireSensor = true;
+        batch.Settings.ThermalWatchdog = true;
+        var thermalArgs = runner.BuildArguments(batch, group, "job-thermal-1", "p.json", "r.json", "c.flag");
+        Add("温度保护", "开到 85℃ 时派发阈值 + 硬保护 + 编码中挂起（回差 0 不传，交给引擎按 MaxC-8 算）",
+            ValueOf(thermalArgs, "-ThermalMaxC") == "85"
+            && thermalArgs.Contains("-ThermalRequireSensor")
+            && thermalArgs.Contains("-ThermalWatchdog")
+            && !thermalArgs.Contains("-ThermalResumeC"),
+            $"maxC={ValueOf(thermalArgs, "-ThermalMaxC")} require={thermalArgs.Contains("-ThermalRequireSensor")} watchdog={thermalArgs.Contains("-ThermalWatchdog")}");
+        batch.Settings.ThermalResumeC = 70;
+        var thermalResumeArgs = runner.BuildArguments(batch, group, "job-thermal-2", "p.json", "r.json", "c.flag");
+        Add("温度保护", "自定义回差原样透传（-ThermalResumeC）",
+            ValueOf(thermalResumeArgs, "-ThermalResumeC") == "70", $"resume={ValueOf(thermalResumeArgs, "-ThermalResumeC")}");
+        batch.Settings.ThermalMaxC = 0;
+        batch.Settings.ThermalResumeC = 0;
+        batch.Settings.ThermalRequireSensor = false;
+        batch.Settings.ThermalWatchdog = false;
 
         // V3.29.14：F10 改日志目录之后，新派发要走新目录；显式传入的目录优先（一次派发内只读一次，
         // 不会把同一个 job 的 -LogDirectory 与 queue-<jobId>.log 劈到两个目录）。

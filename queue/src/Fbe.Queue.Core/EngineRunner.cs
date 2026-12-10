@@ -322,6 +322,28 @@ public sealed class EngineRunner
                 args.Add(settings.DecoderThreads.ToString());
                 args.Add("-FilterThreads");
                 args.Add(settings.FilterThreads.ToString());
+                // V3.29.98：温度保护终于从队列透传下来。以前引擎有 -ThermalMaxC 但队列一个都不传，
+                // 长批次在队列里跑就永远没有温控；只有手工调引擎或 Run-NightBatch 才享受得到。
+                // 默认 0 = 关闭，命令行逐字不变（与 Encoder / QP / CoverPolicy 同一口径）。
+                if (settings.ThermalMaxC > 0)
+                {
+                    args.Add("-ThermalMaxC");
+                    args.Add(settings.ThermalMaxC.ToString());
+                    if (settings.ThermalResumeC > 0)
+                    {
+                        args.Add("-ThermalResumeC");
+                        args.Add(settings.ThermalResumeC.ToString());
+                    }
+                    if (settings.ThermalRequireSensor)
+                    {
+                        args.Add("-ThermalRequireSensor");
+                    }
+                    if (settings.ThermalWatchdog)
+                    {
+                        // 编码中挂起：引擎侧默认 30 秒采样 / 最长挂起 600 秒，队列不另设口径。
+                        args.Add("-ThermalWatchdog");
+                    }
+                }
                 break;
 
             case MediaKind.Image:

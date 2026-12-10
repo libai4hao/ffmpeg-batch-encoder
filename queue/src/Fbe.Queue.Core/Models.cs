@@ -290,6 +290,30 @@ public sealed class BatchSettings
     /// <summary>滤镜线程数，取值含义同 <see cref="DecoderThreads"/>。</summary>
     public int FilterThreads { get; set; } = -1;
 
+    /// <summary>
+    /// 温度保护阈值（V3.29.98）：0 = 关闭（默认，与引擎一致）。>0 时派发 -ThermalMaxC，
+    /// 引擎在**文件之间**到这条线就暂停采样、回落到回差以下再继续；等满 ThermalMaxWaitMinutes
+    /// 仍不回落就停机。以前队列完全不传，长批次只能靠人盯——引擎那套温控写了却没人用得上。
+    /// </summary>
+    public int ThermalMaxC { get; set; }
+
+    /// <summary>
+    /// 恢复温度（回差下沿）。0 = 交给引擎按 MaxC-8 自动算，这是常态；只有需要更宽/更窄的回差才显式给。
+    /// </summary>
+    public int ThermalResumeC { get; set; }
+
+    /// <summary>
+    /// 读不到温度就停（默认 false = 只告警继续）。无人值守的长批次建议打开：传感器被占用、
+    /// 命令写错、驱动没装时，"看起来有温控"比没有更危险。
+    /// </summary>
+    public bool ThermalRequireSensor { get; set; }
+
+    /// <summary>
+    /// 编码中的实时温控（V3.29.96 引擎能力；V3.29.98 起队列可开）：越线挂起 ffmpeg、回落恢复，
+    /// 挂起超过引擎的 ThermalWatchdogMaxPauseSeconds 才终止本文件。只在 <see cref="ThermalMaxC"/> &gt; 0 时有意义。
+    /// </summary>
+    public bool ThermalWatchdog { get; set; }
+
     public string ImageProfile { get; set; } = "photo";
     public string ImageTargetFormat { get; set; } = "Source";
     public int ImageQuality { get; set; }

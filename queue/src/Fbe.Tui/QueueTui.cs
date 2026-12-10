@@ -521,6 +521,9 @@ public static class QueueTui
                     ? "覆盖已有产物（-Overwrite：只动本工具的产物，失败有备份回滚；源文件不动）"
                     : "跳过已有产物（默认，一个字节都不动）";
 
+            // F10 里"温度保护"这一项的当前档位：0 关闭 / 1 只在文件之间 / 2 再加编码中挂起。
+            static int ThermalPresetIndex(BatchSettings s) =>
+                s.ThermalMaxC <= 0 ? 0 : (s.ThermalWatchdog ? 2 : 1);
             static string OrderText(string policy) =>
                 string.Equals(policy, "as-added", StringComparison.OrdinalIgnoreCase)
                     // V3.29.13：原来写"按添加顺序"，但调度只按类型首次出现定组序，组内还会把同类型
@@ -552,6 +555,11 @@ public static class QueueTui
                 <= 0 => "关闭（编完不达标直接丢弃）",
                 _ => $"{retries} 次（AMF QP +4 / x265 CRF +3）"
             };
+            static string ThermalText(BatchSettings s) => s.ThermalMaxC <= 0
+                ? "关闭（默认：不做温度保护）"
+                : $"{s.ThermalMaxC}℃ 暂停 / 回落 {(s.ThermalResumeC > 0 ? s.ThermalResumeC : s.ThermalMaxC - 8)}℃" +
+                  (s.ThermalWatchdog ? " · 编码中也挂起" : " · 仅文件之间") +
+                  (s.ThermalRequireSensor ? " · 读不到温度就停" : "");
 
             void OpenSettings()
             {
@@ -573,8 +581,9 @@ public static class QueueTui
                     $"6. 验证超时：{TimeoutText(d.VerifyTimeoutSeconds)}",
                     $"7. 封面策略：{CoverText(d.VideoCoverPolicy)}",
                     $"8. 低收益重试：{RetryText(d.VideoLowGainRetries)}",
-                    $"9. 日志保存路径：{service.LogDirectory}",
-                    "10. 关闭"
+                    $"9. 温度保护：{ThermalText(d)}",
+                    $"10. 日志保存路径：{service.LogDirectory}",
+                    "11. 关闭"
                 };
                 OpenPicker("settings", $"设置（{scope}）：", items, 0);
             }
@@ -763,6 +772,14 @@ public static class QueueTui
                             }, Math.Clamp(service.ViewSnapshot().Defaults.VideoLowGainRetries, 0, 2));
                             return;
                         case 8:
+                            OpenPicker("set-thermal", "温度保护（长批次过热时暂停，而不是硬跑到底）：", new[]
+                            {
+                                "1. 关闭（默认：不做温度保护）",
+                                "2. 85℃ 仅在文件之间暂停（读不到温度就停）",
+                                "3. 85℃ + 编码中挂起（挂起超过 600 秒才终止本文件）"
+                            }, ThermalPresetIndex(service.ViewSnapshot().Defaults));
+                            return;
+                        case 9:
                             ClosePicker();
                             PushMessage("日志保存路径：填目录后回车确认，Esc 取消。改完会记住，下次启动沿用。");
                             ShowInput("logdir");
@@ -806,6 +823,26 @@ public static class QueueTui
                     {
                         service.UpdateDefaults(d => d.ChunkSize = chunk);
                         ReopenSettings($"分块大小 → {chunk}");
+                        return;
+                    }
+                    ClosePicker();
+                    return;
+                }
+
+                if (purpose == "set-thermal")
+                {
+                    // 0 = 关闭；1 = 只在文件之间；2 = 再加编码中挂起。回差留给引擎按 MaxC-8 自动算，
+                    // 读不到温度一律判失败（无人值守时"看起来有温控"比没有更危险）。
+                    if (index is 0 or 1 or 2)
+                    {
+                        service.UpdateDefaults(d =>
+                        {
+                            d.ThermalMaxC = index == 0 ? 0 : 85;
+                            d.ThermalResumeC = 0;
+                            d.ThermalRequireSensor = index != 0;
+                            d.ThermalWatchdog = index == 2;
+                        });
+                        ReopenSettings($"温度保护 → {ThermalText(service.ViewSnapshot().Defaults)}");
                         return;
                     }
                     ClosePicker();

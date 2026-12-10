@@ -2,7 +2,7 @@
 
 本文是这套工具的**设计说明**：为什么这样切分、每条策略守什么底线、下一步往哪走。使用方式、参数、示例见根目录 `README.md`；分辨率数字见 `Resolution-Guide.md`；代码结构见 `docs/CODE-MAP.md`。
 
-当前代码版本 V3.29.97（2026-12-10），配套 FFmpeg 2026-11-11 与 libvips 8.18.8 实测；本文只写架构约束与取舍，逐版变化见 `CHANGELOG.md`，V3.30 的方向与取舍见 `docs/ARCHITECTURE-V3.30.md` 与 `docs/ADR-V3.30.md`。**图片压缩子系统已交付到 Phase 5 的 TIFF/BMP/AVIF 输入 + 基准脚本 + 受限并发**：`Compress-Image.ps1` 支持静态图批量压缩、清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers` 默认 1（串行）可按需并发；`Benchmark-Image-Profile.ps1` 用真实流水线跑质量/体积/内存矩阵；实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`，本文 §10 只写架构约束。
+当前代码版本 V3.29.98（2026-12-10），配套 FFmpeg 2026-11-11 与 libvips 8.18.8 实测；本文只写架构约束与取舍，逐版变化见 `CHANGELOG.md`，V3.30 的方向与取舍见 `docs/ARCHITECTURE-V3.30.md` 与 `docs/ADR-V3.30.md`。**图片压缩子系统已交付到 Phase 5 的 TIFF/BMP/AVIF 输入 + 基准脚本 + 受限并发**：`Compress-Image.ps1` 支持静态图批量压缩、清单与五态续跑、完整解码验证、CSV/summary 报表，`-MaxWorkers` 默认 1（串行）可按需并发；`Benchmark-Image-Profile.ps1` 用真实流水线跑质量/体积/内存矩阵；实施规格见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`，本文 §10 只写架构约束。
 
 ## 1. 目标与边界
 
@@ -150,7 +150,7 @@ CSV 的质量参数必须能自我解释：`RateControl` 说明是 CRF 还是 CQ
 6. **libvips 进 PATH**：**已完成（V3.21.0）**。已把 libvips 的 `bin` 目录追加到用户 PATH（原 PATH 已备份），图片脚本不再需要每次传 `-VipsPath`；新开进程即可解析 `vips.exe`/`vipsheader.exe`。
 7. **GPU 采样器跟随编码进程自动停**：现在只有固定 `-DurationSeconds`，所以要手工估时长。计划加 `-UntilProcessId`（或 `-UntilProcessName`）：进程存在就继续采，进程消失后补一个尾样本再收尾，省掉"采到一半编码已结束"的空行。
 8. ~~**HWiNFO 共享内存适配**~~：**已交付（V3.22.0）**。`-ThermalSource auto` 默认读 `Global\HWiNFO_SENS_SM2`，按标签取 Hot Spot / Edge / CPU Package / CPU Package Power / GPU Power，CSV 追加 `ThermalHotspotC`/`ThermalEdgeC`/`CpuPowerW`/`GpuPowerW`，探针与 LHM 仍作回退。踩到的坑：元素长度与条数都是头部给的（本机 392/460，教材式 264/316/320 只是旧变体）、这块内存只授读权限、温度单位是 `℃` 而不是 `°C`、免费版共享内存只在启动后 12 小时内有效。
-9. **长视频实时 GPU 负载/温控保护**：**温度侧已交付（V3.29.96），利用率限载仍缺**。V3.29.96 起 `-ThermalWatchdog` 把温度传感器接进编码循环：每 `-ThermalWatchdogPollSeconds`（默认 30 秒）采一次，到 `-ThermalMaxC` 就 `NtSuspendProcess` 挂起 ffmpeg、回落到 `-ThermalResumeC` 用 `NtResumeProcess` 恢复，挂起超过 `-ThermalWatchdogMaxPauseSeconds`（默认 600 秒）才终止本次编码并判该文件 FAILED、留待续跑（故意抛异常，不走非零退出码，避免误触发 AMF→x265 回退）。挂起期间每个 tick 重置停摆计时器，否则 `-StallTimeoutSeconds` 会把保护当挂死杀掉。**仍是缺口**：① GPU **利用率**限载（Video Encode 引擎占用采集 + 自动降档）没有实现，温度排队不等于利用率排队；② 队列侧（`EngineRunner` / `QueueService.Settings` / TUI 设置页）没有透传 `-ThermalMaxC`/`-ThermalRequireSensor`/`-ThermalWatchdog` 这套参数，所以长任务从队列发起时开不了实时保护，只能走 CLI 或 `Run-NightBatch.ps1` 直传。**温度保护与利用率限载是两件事，不能互相替代**；`README.md` 里「温控默认只在文件之间生效」这句话在没开 `-ThermalWatchdog` 时仍是边界。
+9. **长视频实时 GPU 负载/温控保护**：**温度侧已交付（V3.29.96），利用率限载仍缺**。V3.29.96 起 `-ThermalWatchdog` 把温度传感器接进编码循环：每 `-ThermalWatchdogPollSeconds`（默认 30 秒）采一次，到 `-ThermalMaxC` 就 `NtSuspendProcess` 挂起 ffmpeg、回落到 `-ThermalResumeC` 用 `NtResumeProcess` 恢复，挂起超过 `-ThermalWatchdogMaxPauseSeconds`（默认 600 秒）才终止本次编码并判该文件 FAILED、留待续跑（故意抛异常，不走非零退出码，避免误触发 AMF→x265 回退）。挂起期间每个 tick 重置停摆计时器，否则 `-StallTimeoutSeconds` 会把保护当挂死杀掉。**仍是缺口**：① GPU **利用率**限载（Video Encode 引擎占用采集 + 自动降档）没有实现，温度排队不等于利用率排队；② ~~队列侧没有透传温控参数~~ **V3.29.98 已补**：`BatchSettings` 增 `ThermalMaxC`/`ThermalResumeC`/`ThermalRequireSensor`/`ThermalWatchdog`，`EngineRunner` 视频分支按需派发，TUI F10 一点即成（关 / 85℃ 仅文件之间 / 85℃ 加编码中挂起），设一次记住、无人值守入口一并继承。**温度保护与利用率限载是两件事，不能互相替代**；`README.md` 里「温控默认只在文件之间生效」这句话在没开 `-ThermalWatchdog` 时仍是边界。
 
 图片子系统后续阶段（主流程 → 续跑与日志 → 批次编排 → 基准 → 格式扩展）不在此处重复，见 `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §13。
 

@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.97
+Package version: 3.29.98
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.97): 流水线自己读自己的子进程读错码——Invoke-Child 抓 stdout 时没设解码口径，中文 Windows 按 936 解 UTF-8，全角冒号的尾字节 9A 与紧随的 P(0x50) 被凑成一个 GBK 字符（：PASS 变 锛歅ASS），汇总正则再也匹配不到，于是自检其实 235/235 的机器上 SelfTest 阶段报「没有 PASS/FAIL 汇总」。改成把 StandardOutputEncoding/StandardErrorEncoding 显式钉成 UTF-8。Test-NativeArgQuoting 8 到 10 项：断言两个解码必须声明 + 真子进程控制组（输出「自检结果：PASS 7 / FAIL 0」读回要能解析）。四阶段复跑：SelfTest 由 FAIL 转 OK（PASS 235 / FAIL 0 / SKIP 0），Tests 56/56、1010 条断言全过，文档一致性 139/139。
+Consistency (V3.29.98): V3.29.96 给引擎做了编码中实时温控，可队列一个温控参数都不传——TUI 里加文件、F5 跑一夜永远不会过热保护。这一版把链路接上：BatchSettings 增 ThermalMaxC / ThermalResumeC / ThermalRequireSensor / ThermalWatchdog（默认全关，命令行逐字不变），EngineRunner 视频分支按需派发 -ThermalMaxC / -ThermalResumeC / -ThermalRequireSensor / -ThermalWatchdog，TUI F10 从 10 项扩到 11 项「温度保护」（关 / 85℃ 仅文件之间 / 85℃ 加编码中挂起，后两档同时开「读不到温度就停」）。selftest 235 到 238（--engines 258 到 261），三条新断言盯默认不传、开启时参数齐全、回差原样透传。仍未做：GPU 利用率限载（Video Encode 占用采集 + 自动降档）。

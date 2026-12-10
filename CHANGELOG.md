@@ -1,5 +1,14 @@
 # Changelog
 
+## V3.29.98 — 队列终于能开温控：F10 一项开关，把 V3.29.96 的保护接到队列派发链上（2026-12-10）
+
+- **缺口**：V3.29.96 给引擎做了编码中实时温控，但队列一个温控参数都不传——`EngineRunner` 只拼 Profile/线程/超时那几样。于是最常见的用法（TUI 里加文件、F5 跑一整夜）永远没有温度保护，只有手工调 `Compress-Video.ps1` 或用 `Run-NightBatch.ps1` 才享受得到。
+- **改动**：`BatchSettings` 增 `ThermalMaxC` / `ThermalResumeC` / `ThermalRequireSensor` / `ThermalWatchdog` 四项，默认全关；`EngineRunner` 在视频分支按需派发（阈值 > 0 才传，回差 0 不传、交给引擎按 MaxC-8 算）。默认设置下命令行逐字不变——与 Encoder / AMF QP / CoverPolicy 同一口径。
+- **TUI**：F10 设置页从 10 项扩到 11 项，新增「温度保护」：关闭（默认）/ 85℃ 仅在文件之间暂停 / 85℃ 加编码中挂起（挂起超过引擎的 600 秒才终止本文件）。后两档同时打开「读不到温度就停」——无人值守时"看着有温控、其实没开"比没有更危险。
+- **命令行**：没有新增 flag。温控是安全设置而非一次性覆盖，按"写默认设置"处理更合理；TUI 里设一次就记进状态文件，之后 `fbe-queue run --yes` 这类无人值守入口也会继承。真要一次性，可以先用 `--state-dir` 指向临时状态。
+- **回归**：`selftest` 235 → **238**（`--engines` 258 → 261），新增三条：默认 0 时一个温控参数都不多、开到 85℃ 时阈值 + 硬保护 + 编码中挂起都到位（回差 0 不传）、自定义回差 70 原样透传。文档里五处项数（README / QUICKSTART / CODE-MAP 标记 / queue/README / ARCHITECTURE §6-D）同步。
+- **实测**（台式机，pwsh 7.6.4 / dotnet 10.0.405）：`selftest` 238/238、`selftest --engines` 261/261；文档一致性 139/139。
+- **仍未做**：GPU **利用率**限载（Video Encode 引擎占用采集 + 自动降档）——温度排队不等于利用率排队，这条仍是 `docs/PROJECT-PLAN.md` §7 第 9 条的剩余部分。
 ## V3.29.97 — 流水线读自己的子进程读错了码：中文冒号把「PASS」的 P 吃掉（2026-12-10）
 
 - **现象**：本机重跑六阶段，`SelfTest` 阶段报「自检输出里没有 PASS/FAIL 汇总（exit 0）」，可同一份 `selftest.log` 里明明写着「自检结果：PASS 235 / FAIL 0（共 235 项）」，直接跑 `fbe-queue.exe selftest` 也是 exit 0。
