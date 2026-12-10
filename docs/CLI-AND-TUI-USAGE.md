@@ -1,6 +1,6 @@
 ﻿# CLI 与 TUI 使用文档
 
-适用版本：V3.29.106（2026-12-10）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
+适用版本：V3.29.107（2026-12-10）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
 
 ## 0. 先说结论：引擎脚本没有交互，队列前端是独立的 TUI
 
@@ -205,6 +205,33 @@ notepad .\night-batch.json
 ```
 
 只读 PDH 计数器，不参与编码；没有传感器时温度列留空而不是写 0。
+
+### 3.11b GPU 利用率限载：命令行一次性开（V3.29.107）
+
+```powershell
+# 只观测：编码中采本进程 VideoEncode 占用、记账，不挂起（最安全的入门姿势）
+fbe-queue video "D:\in" --out "D:\Encoded" --gpu-util-observe
+
+# 越线节流：占用连续两拍 ≥55% 就挂起 ffmpeg 20 秒，跑 40 秒再采
+fbe-queue video "D:\in" --out "D:\Encoded" --gpu-util-watchdog --gpu-util-max-percent 55 --gpu-util-poll-seconds 20
+
+# 越线降档：连续 1 个文件越线就把后续文件 QP 抬 4、CRF 抬 2，最多 2 档
+fbe-queue video "D:\in" --out "D:\Encoded" --gpu-util-downshift --gpu-util-downshift-after-files 1
+```
+
+九个开关与引擎参数一一对应：`--gpu-util-observe` / `--gpu-util-watchdog` / `--gpu-util-max-percent`
+（50~100）/ `--gpu-util-poll-seconds`（15~600）/ `--gpu-util-downshift` /
+`--gpu-util-downshift-after-files`（1~20）/ `--gpu-util-downshift-qp-step`（1~8）/
+`--gpu-util-downshift-crf-step`（1~8）/ `--gpu-util-downshift-max-steps`（1~4）。
+
+三条口径要记住：
+
+1. **全部是一次性**：只进这次入队建的批次，不写默认设置。要长期开，用 TUI 的 F10 第 10/11 项。
+   批次已经建好时命令仍会入队，但会明确告诉你"GPU 利用率开关未生效"。
+2. **只给降档会自动补观测**：没有占用数据就永远数不出"连续越线"，队列替你补 `--gpu-util-observe`
+   （与无人值守派发同一口径），不会出现"引擎启动即拒"。
+3. **降档只对长视频有意义**：判定要连续两拍越线，而采样流在每个文件边界重置；几秒钟就编完的短片
+   凑不出两拍。想验它，用单个文件能编几十秒以上的 4K 素材。
 
 ### 3.12 已处理文件（history）
 

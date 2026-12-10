@@ -169,7 +169,8 @@ public static class Program
                     return AddCommand(stateDir, repoRoot, logDir, parsed.Paths, parsed.ChunkSize,
                         parsed.Mode, parsed.Output, parsed.OutputMode, parsed.Overwrite, parsed.Order,
                         forceUnstable: parsed.Flags.Contains("--force-unstable"), audioFallback: parsed.AudioFallback,
-                        replaceUntracked: parsed.ReplaceUntracked, manifestDir: parsed.ManifestDir);
+                        replaceUntracked: parsed.ReplaceUntracked, manifestDir: parsed.ManifestDir,
+                        gpuUtil: parsed.GpuUtil);
 
                 case "status":
                     return StatusCommand(stateDir);
@@ -210,12 +211,21 @@ public static class Program
                         Console.Error.WriteLine("--overwrite / --replace-untracked 只作用于这一次入队建的批次：还没给路径，本次没有任何东西会被覆盖。");
                         Console.Error.WriteLine("要长期覆盖，请在 TUI 里按 F10 设置冲突策略；这里只是提示，TUI 仍会照常启动。");
                     }
+                    if (parsed.GpuUtil is { IsEmpty: false } && parsed.InitialPaths.Count == 0)
+                    {
+                        // 与上面同口径：一次性开关必须有"这一次的入队"可挂，否则只是空转。
+                        Console.Error.WriteLine("--gpu-util-* 只作用于这一次入队建的批次：还没给路径，本次没有任何东西会用到它。");
+                        Console.Error.WriteLine("要长期开，请在 TUI 里按 F10 第 10/11 项设置。");
+                    }
                     if (parsed.InitialPaths.Count > 0)
                     {
                         // V3.29.19：与 add 用同一份请求体，参数不再挑着传（以前 chunk/order/audio-fallback 会丢）。
                         var handoff = new QueueAddRequest(parsed.InitialPaths.ToArray(), parsed.Mode, parsed.Output,
                             parsed.OutputMode, parsed.ChunkSize, parsed.Overwrite, parsed.Order, parsed.AudioFallback,
-                            parsed.Flags.Contains("--force-unstable"), parsed.ReplaceUntracked);
+                            parsed.Flags.Contains("--force-unstable"), parsed.ReplaceUntracked,
+                            // V3.29.107：--gpu-util-* 也是"这一次"的，跟着信封一起交给运行中的实例
+                            // （ManifestDir 保持原样不动：它有自己的切换口径）。
+                            GpuUtil: parsed.GpuUtil);
                         if (TrySendToRunningInstance(stateDir, handoff) is { } remote)
                         {
                             Console.WriteLine(remote.Message);
@@ -257,6 +267,13 @@ public static class Program
             return 2;
         }
     }
+
+    /// <summary>
+    /// V3.29.107：`--gpu-util-*` 逐个解析时累加到同一个覆盖对象上（record 用 with 换新实例）。
+    /// 抽成小函数是因为九个开关要共用"没给就先建一个空对象"这一步。
+    /// </summary>
+    private static void SetGpuUtil(ParsedArgs parsed, Func<GpuUtilOverride, GpuUtilOverride> mutate) =>
+        parsed.GpuUtil = mutate(parsed.GpuUtil ?? GpuUtilOverride.None);
 
     /// <summary>
     /// 命令行解析（单独抽出来是为了自检能直接跑：不用起进程、不用建队列）。
@@ -361,6 +378,49 @@ public static class Program
                         return parsed.Fail($"未知音频兜底取值：{fallbackArg}；可选 off / reencode");
                     }
                     parsed.AudioFallback = fallbackArg;
+                    break;
+                }
+                // V3.29.107：GPU 利用率限载的一次性开关。范围与引擎的 ValidateRange 一一对应，
+                // 越界在命令行就拒，而不是等派发时引擎 throw 让整批失败。
+                case "--gpu-util-observe":
+                    SetGpuUtil(parsed, g => g with { Observe = true });
+                    break;
+                case "--gpu-util-watchdog":
+                    SetGpuUtil(parsed, g => g with { Watchdog = true });
+                    break;
+                case "--gpu-util-downshift":
+                    SetGpuUtil(parsed, g => g with { Downshift = true });
+                    break;
+                case "--gpu-util-max-percent":
+                case "--gpu-util-poll-seconds":
+                case "--gpu-util-downshift-after-files":
+                case "--gpu-util-downshift-qp-step":
+                case "--gpu-util-downshift-crf-step":
+                case "--gpu-util-downshift-max-steps":
+                {
+                    var (min, max, hint) = token switch
+                    {
+                        "--gpu-util-max-percent" => (50, 100, "越线阈值（百分比）"),
+                        "--gpu-util-poll-seconds" => (15, 600, "采样间隔（秒）"),
+                        "--gpu-util-downshift-after-files" => (1, 20, "连续多少个文件越线才降档"),
+                        "--gpu-util-downshift-qp-step" => (1, 8, "每档 AMF QP 步长"),
+                        "--gpu-util-downshift-crf-step" => (1, 8, "每档 x265 CRF 步长"),
+                        _ => (1, 4, "最多降几档")
+                    };
+                    if (i + 1 >= args.Length) return parsed.Fail($"{token} 需要整数（{hint}，{min}~{max}）");
+                    if (!int.TryParse(args[++i], out var gpuValue) || gpuValue < min || gpuValue > max)
+                    {
+                        return parsed.Fail($"{token} 必须是 {min}~{max} 的整数（{hint}），与引擎取值范围一致");
+                    }
+                    SetGpuUtil(parsed, g => token switch
+                    {
+                        "--gpu-util-max-percent" => g with { MaxPercent = gpuValue },
+                        "--gpu-util-poll-seconds" => g with { PollSeconds = gpuValue },
+                        "--gpu-util-downshift-after-files" => g with { AfterFiles = gpuValue },
+                        "--gpu-util-downshift-qp-step" => g with { QpStep = gpuValue },
+                        "--gpu-util-downshift-crf-step" => g with { CrfStep = gpuValue },
+                        _ => g with { MaxSteps = gpuValue }
+                    });
                     break;
                 }
                 // history 的检索条件（V3.29.50）。时间按本地时间输入、这里换算成 UTC；
@@ -641,6 +701,13 @@ public static class Program
         /// （长期覆盖请在 TUI 里按 F10 设置冲突策略）。
         /// </summary>
         public bool Overwrite { get; set; }
+
+        /// <summary>
+        /// V3.29.107：GPU 利用率限载的一次性开关（`--gpu-util-*`）。以前只有 F10 能设，
+        /// 计划任务/脚本想跑"只观测"或"越线降档"就得先有人在 TUI 里点一次。
+        /// 与 --overwrite 同一口径：只进这次入队建的批次，不写默认设置。
+        /// </summary>
+        public GpuUtilOverride? GpuUtil { get; set; }
         public List<string> Positional { get; } = new();
         public List<string> Paths { get; } = new();
         public List<string> Flags { get; } = new();
@@ -1129,6 +1196,22 @@ public static class Program
                                    只写默认设置，对已入队的批次没有影响
               --chunk-size <N>     视频/音频一次派发最多合并 N 个文件（默认 1 = 每文件一个进程）；
                                    只对之后新建的批次生效，已入队的批次设置已锁定
+              --gpu-util-observe   编码中只观测本进程 VideoEncode 占用并记账，不挂起（默认关）
+              --gpu-util-watchdog  占用连续越线时按占空比挂起/恢复 ffmpeg（默认关；挂起上限同温控）
+              --gpu-util-max-percent <N>
+                                   越线阈值百分比，50~100（默认 90，与引擎一致）
+              --gpu-util-poll-seconds <N>
+                                   采样间隔秒，15~600（默认 30；一次计数器查询本身约 2 秒）
+              --gpu-util-downshift 越线后对后续文件抬高 QP/CRF（默认关）；只给这一项会自动补 --gpu-util-observe
+              --gpu-util-downshift-after-files <N>
+                                   连续 N 个文件越线才降一档，1~20（默认 2）
+              --gpu-util-downshift-qp-step <N>
+                                   每档 AMF QP 步长，1~8（默认 4）
+              --gpu-util-downshift-crf-step <N>
+                                   每档 x265 CRF 步长，1~8（默认 2）
+              --gpu-util-downshift-max-steps <N>
+                                   最多降几档，1~4（默认 2）；降档是持久状态，越线只决定还要不要再降
+                                   以上 --gpu-util-* 全部一次性：只作用于这次建的批次，不写默认设置（长期开按 F10 第 10/11 项）
               --status <状态>      history 过滤：SUCCESS / FAILED / SKIPPED / CANCELLED / INTERRUPTED，
                                    逗号分隔多个；SKIPPED 命中所有 SKIPPED_*（大小写不敏感）
               --since <时间>       history 过滤：只看这个时刻之后（含）处理的，本地时间
@@ -1218,9 +1301,11 @@ public static class Program
         string? AudioFallback,
         bool ForceUnstable,
         bool ReplaceUntracked,
-        // V3.29.56：--manifest-dir 现在跟着信封一起过去（以前"给了它就不转发"，
+        // V3.29.56：--manifest-dir 跟着信封一起过去（以前"给了它就不转发"，
         // 因为有实例在跑时改主目录会改到队列自己的状态；现在服务端在串行车道里改）。
-        string? ManifestDir = null);
+        // V3.29.107：--gpu-util-* 同属一次性，一起过去。
+        string? ManifestDir = null,
+        GpuUtilOverride? GpuUtil = null);
 
     /// <summary>
     /// V3.29.19：服务端回执。以前只回一行自由文本，客户端"连上管道就返回 0"——
@@ -1302,17 +1387,83 @@ public static class Program
     }
 
     /// <summary>
+    /// V3.29.107：`--gpu-util-*` 的一次性覆盖。字段全可空/默认 false ——"没给"和"给了 0"必须区分开，
+    /// 数值一律 <c>null = 不传</c>，交给引擎默认（阈值 90 / 采样 30 秒 / 2 个文件 / +4 / +2 / 最多 2 档）。
+    /// 这样队列不抄引擎默认值，两边不会分叉。
+    /// </summary>
+    public sealed record GpuUtilOverride(
+        bool Observe = false,
+        bool Watchdog = false,
+        int? MaxPercent = null,
+        int? PollSeconds = null,
+        bool Downshift = false,
+        int? AfterFiles = null,
+        int? QpStep = null,
+        int? CrfStep = null,
+        int? MaxSteps = null)
+    {
+        public static readonly GpuUtilOverride None = new();
+
+        /// <summary>一个字段都没给：不必为它克隆设置、也不必往管道信封里塞东西。</summary>
+        [System.Text.Json.Serialization.JsonIgnore]
+        public bool IsEmpty => !Observe && !Watchdog && !Downshift
+                               && MaxPercent is null && PollSeconds is null && AfterFiles is null
+                               && QpStep is null && CrfStep is null && MaxSteps is null;
+
+        /// <summary>一句话描述这一次要传什么（CLI 回显、TUI 提示共用）。</summary>
+        public string Describe()
+        {
+            var parts = new List<string>();
+            if (Watchdog) parts.Add("越线节流");
+            else if (Observe) parts.Add("只观测");
+            if (Downshift)
+            {
+                // 引擎只开降档会启动即拒：没有占用数据就永远数不出"连续越线"。这里替用户补上观测，
+                // 与 EngineRunner 的无人值守口径保持一致。
+                if (!Observe && !Watchdog) parts.Add("只观测（降档需要占用数据，已自动补上）");
+                parts.Add($"降档 连续 {AfterFiles?.ToString() ?? "2"} 个文件后 QP+{QpStep?.ToString() ?? "4"} / CRF+{CrfStep?.ToString() ?? "2"}，最多 {MaxSteps?.ToString() ?? "2"} 档");
+            }
+            if (MaxPercent is { } mp) parts.Add($"阈值 {mp}%");
+            if (PollSeconds is { } ps) parts.Add($"采样 {ps} 秒");
+            return parts.Count == 0 ? "（未指定）" : string.Join(" · ", parts);
+        }
+    }
+
+    /// <summary>把 <c>--gpu-util-*</c> 落进一份设置副本；一次性覆盖走这里，不碰默认设置。</summary>
+    public static void ApplyGpuUtilOverride(BatchSettings settings, GpuUtilOverride gpu)
+    {
+        if (gpu.IsEmpty) return;
+        if (gpu.Observe) settings.GpuUtilObserve = true;
+        if (gpu.Watchdog) settings.GpuUtilWatchdog = true;
+        if (gpu.Downshift)
+        {
+            settings.GpuUtilDownshift = true;
+            if (!gpu.Observe && !gpu.Watchdog) settings.GpuUtilObserve = true;
+        }
+        if (gpu.MaxPercent is { } maxPercent) settings.GpuUtilMaxPercent = maxPercent;
+        if (gpu.PollSeconds is { } pollSeconds) settings.GpuUtilPollSeconds = pollSeconds;
+        if (gpu.AfterFiles is { } afterFiles) settings.GpuUtilDownshiftAfterFiles = afterFiles;
+        if (gpu.QpStep is { } qpStep) settings.GpuUtilDownshiftQpStep = qpStep;
+        if (gpu.CrfStep is { } crfStep) settings.GpuUtilDownshiftCrfStep = crfStep;
+        if (gpu.MaxSteps is { } maxSteps) settings.GpuUtilDownshiftMaxSteps = maxSteps;
+    }
+
+    /// <summary>
     /// V3.29.17/18：危险开关（`--overwrite` 覆盖已有产物、`--replace-untracked` 覆盖无清单产物）
     /// 都只作用于**这一次建的批次**，绝不写默认设置。默认设置里一旦粘住，之后每次运行都会
     /// 悄悄覆盖别人/自己的产物，而没有任何地方会把它清零；要长期这么跑，用 TUI 的 F10 显式设置。
     /// 返回整份默认设置的克隆（只改这几面旗），交给 <see cref="QueueService.Add"/>；null = 不改变。
+    /// V3.29.107：GPU 利用率开关同属一次性，一起并入这份克隆。
     /// </summary>
-    public static BatchSettings? OneShotOverrides(QueueService service, bool overwrite, bool replaceUntracked)
+    public static BatchSettings? OneShotOverrides(QueueService service, bool overwrite, bool replaceUntracked,
+        GpuUtilOverride? gpuUtil = null)
     {
-        if (!overwrite && !replaceUntracked) return null;
+        var gpu = gpuUtil ?? GpuUtilOverride.None;
+        if (!overwrite && !replaceUntracked && gpu.IsEmpty) return null;
         var settings = service.ViewSnapshot().Defaults.Clone();
         if (overwrite) settings.ConflictPolicy = "overwrite";
         if (replaceUntracked) settings.VideoReplaceUntracked = true;
+        ApplyGpuUtilOverride(settings, gpu);
         return settings;
     }
 
@@ -1459,7 +1610,7 @@ public static class Program
 
             // -y 已经表示"按默认答案走"，所以混合输入不再拦：等价于在 TUI 的确认卡上按 Enter。
             // V3.29.18：覆盖类开关走"一次性设置"，与上面那份快照互不干扰（它们压根不写默认设置）。
-            var outcome = service.Add(inputs, settings: OneShotOverrides(service, parsed.Overwrite, parsed.ReplaceUntracked),
+            var outcome = service.Add(inputs, settings: OneShotOverrides(service, parsed.Overwrite, parsed.ReplaceUntracked, parsed.GpuUtil),
                 forceUnstable: parsed.Flags.Contains("--force-unstable"), allowMixedKinds: true);
             if (outcome.AcceptedCount == 0)
             {
@@ -1467,6 +1618,12 @@ public static class Program
                 return 2;
             }
             Console.WriteLine($"入队 {outcome.AcceptedCount} 个文件{(outcome.BatchCreated ? "（新建批次）" : "（追加到当前批次）")}");
+            if (parsed.GpuUtil is { IsEmpty: false })
+            {
+                Console.WriteLine(outcome.BatchCreated
+                    ? $"GPU 利用率（本批）：{parsed.GpuUtil.Describe()}"
+                    : "GPU 利用率（本批）：未生效——本批设置在建批时就冻结了；要改请用 TUI 的 F10 第 10/11 项。");
+            }
 
             var batch = service.ViewSnapshot().CurrentBatch;
             if (batch is null)
@@ -1601,7 +1758,7 @@ public static class Program
     private static int AddCommand(string stateDir, string repoRoot, string logDir, List<string> paths,
         int? chunkSize, string? mode, string? output, string? outputMode, bool overwrite, string? order,
         bool forceUnstable = false, string? audioFallback = null, bool replaceUntracked = false,
-        string? manifestDir = null)
+        string? manifestDir = null, GpuUtilOverride? gpuUtil = null)
     {
         var inputs = new List<string>();
         foreach (var p in paths) inputs.AddRange(MediaKinds.SplitInputLine(p));
@@ -1615,8 +1772,9 @@ public static class Program
         // V3.29.19：回执是结构化的，退出码按"真的入队了几个"给，而不是"管道连上了"。
         // V3.29.56：--manifest-dir 跟着信封一起过去——服务端在串行车道里切主目录再入队，
         // 不再"给了它就不转发、改为抢锁"（那时有实例在跑时会直接拒绝，用户只能先关 TUI）。
+        // V3.29.107：--gpu-util-* 也一样跟着走，否则"有没有 TUI 在跑"会让同一条命令行为不同。
         var request = new QueueAddRequest(inputs.ToArray(), mode, output, outputMode, chunkSize, overwrite,
-            order, audioFallback, forceUnstable, replaceUntracked, manifestDir);
+            order, audioFallback, forceUnstable, replaceUntracked, manifestDir, gpuUtil);
         if (TrySendToRunningInstance(stateDir, request) is { } remote)
         {
             Console.WriteLine(remote.Message);
@@ -1669,10 +1827,17 @@ public static class Program
                 Console.Error.WriteLine("还没选输出方式：加 --out <目录>（镜像到指定目录）或 --here（输出到源目录、产物另起名）后重试。");
                 return 2;
             }
-            var outcome = service.Add(inputs, settings: OneShotOverrides(service, overwrite, replaceUntracked), forceUnstable: forceUnstable);
+            var outcome = service.Add(inputs, settings: OneShotOverrides(service, overwrite, replaceUntracked, gpuUtil), forceUnstable: forceUnstable);
             Console.WriteLine(outcome.Message);
             Console.WriteLine($"模式：{Modes.Describe(defaults.Mode)}");
             Console.WriteLine($"输出方式：{OutputModeText(defaults)}");
+            if (gpuUtil is { IsEmpty: false })
+            {
+                // 一次性开关只在新批生效：Add 用的是批次的设置快照，已有批次不会被改动。
+                Console.WriteLine(outcome.BatchCreated
+                    ? $"GPU 利用率（本批）：{gpuUtil.Describe()}"
+                    : $"GPU 利用率（本批）：未生效——这一批已经建好了，它的设置在建批时就冻结了。要改当前批次请用 TUI 的 F10 第 10/11 项。");
+            }
             if (overwrite || replaceUntracked)
             {
                 Console.WriteLine("覆盖：仅本批开启（" +

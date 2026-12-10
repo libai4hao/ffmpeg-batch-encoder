@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -190,10 +190,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 245;
+    public const int CoreCheckCount = 250;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 268;
+    public const int EngineCheckCount = 273;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -4190,6 +4190,56 @@ public static class SelfTest
             $"本次 conflict={oneShotSettings?.ConflictPolicy}/replace={oneShotSettings?.VideoReplaceUntracked}；" +
             $"默认 conflict={defaultsBeforeReplace.ConflictPolicy}→{defaultsAfterReplace.ConflictPolicy} " +
             $"replace={defaultsBeforeReplace.VideoReplaceUntracked}→{defaultsAfterReplace.VideoReplaceUntracked}");
+
+        // V3.29.107：--gpu-util-* 一次性开关。三件事要成立：解析出来的值与给的一致、越界在命令行就拒、
+        // 落进批次设置的那一份与默认设置互不污染（尤其"只开降档"要自动补观测，否则引擎启动即拒）。
+        var gpuParsed = Program.Parse(new[] { "add", @"D:\in", "--out", @"D:\out",
+            "--gpu-util-watchdog", "--gpu-util-downshift",
+            "--gpu-util-max-percent", "55", "--gpu-util-poll-seconds", "20",
+            "--gpu-util-downshift-after-files", "3", "--gpu-util-downshift-qp-step", "5",
+            "--gpu-util-downshift-crf-step", "3", "--gpu-util-downshift-max-steps", "4" });
+        Add("一次性覆盖", "GPU 利用率开关解析：开关与数值都落到同一个覆盖对象",
+            gpuParsed.Error is null && gpuParsed.GpuUtil is
+            {
+                Watchdog: true, Downshift: true, MaxPercent: 55, PollSeconds: 20,
+                AfterFiles: 3, QpStep: 5, CrfStep: 3, MaxSteps: 4, Observe: false
+            },
+            gpuParsed.Error ?? System.Text.Json.JsonSerializer.Serialize(gpuParsed.GpuUtil));
+
+        var gpuOutOfRange = Program.Parse(new[] { "add", @"D:\in", "--out", @"D:\out", "--gpu-util-max-percent", "40" });
+        var gpuBadStep = Program.Parse(new[] { "add", @"D:\in", "--out", @"D:\out", "--gpu-util-downshift-max-steps", "9" });
+        Add("一次性覆盖", "GPU 利用率开关越界在命令行就拒（阈值 40 / 档数 9），不留给引擎 throw",
+            gpuOutOfRange.Error is not null && gpuOutOfRange.Error.Contains("50~100")
+            && gpuBadStep.Error is not null && gpuBadStep.Error.Contains("1~4"),
+            $"阈值40={gpuOutOfRange.Error ?? "未拒"}；档数9={gpuBadStep.Error ?? "未拒"}");
+
+        var defaultsBeforeGpu = oneShotService.ViewSnapshot().Defaults.Clone();
+        var gpuSettings = Program.OneShotOverrides(oneShotService, overwrite: false, replaceUntracked: false,
+            new Program.GpuUtilOverride(Observe: true, MaxPercent: 55, Downshift: true, AfterFiles: 3));
+        var defaultsAfterGpu = oneShotService.ViewSnapshot().Defaults;
+        Add("一次性覆盖", "GPU 利用率开关只进本次批次设置，默认设置一位都不动",
+            gpuSettings is { GpuUtilObserve: true, GpuUtilDownshift: true, GpuUtilMaxPercent: 55, GpuUtilDownshiftAfterFiles: 3 }
+            && defaultsAfterGpu.GpuUtilObserve == defaultsBeforeGpu.GpuUtilObserve
+            && defaultsAfterGpu.GpuUtilDownshift == defaultsBeforeGpu.GpuUtilDownshift
+            && defaultsAfterGpu.GpuUtilMaxPercent == defaultsBeforeGpu.GpuUtilMaxPercent
+            && !defaultsBeforeGpu.GpuUtilObserve && !defaultsBeforeGpu.GpuUtilDownshift,
+            $"本次 observe={gpuSettings?.GpuUtilObserve}/downshift={gpuSettings?.GpuUtilDownshift}/max={gpuSettings?.GpuUtilMaxPercent}；" +
+            $"默认 observe={defaultsBeforeGpu.GpuUtilObserve}→{defaultsAfterGpu.GpuUtilObserve}");
+
+        var downshiftOnly = Program.OneShotOverrides(oneShotService, overwrite: false, replaceUntracked: false,
+            new Program.GpuUtilOverride(Downshift: true));
+        Add("一次性覆盖", "只给 --gpu-util-downshift 时自动补观测（否则引擎启动即拒）",
+            downshiftOnly is { GpuUtilDownshift: true, GpuUtilObserve: true, GpuUtilWatchdog: false },
+            downshiftOnly is null ? "未生成设置" : $"observe={downshiftOnly.GpuUtilObserve}/watchdog={downshiftOnly.GpuUtilWatchdog}");
+
+        var gpuEnvelope = System.Text.Json.JsonSerializer.Serialize(
+            new Program.QueueAddRequest(new[] { @"D:\in" }, "video", null, "source", null, false, null, null, false, false,
+                ManifestDir: null, GpuUtil: new Program.GpuUtilOverride(Observe: true, MaxPercent: 55)),
+            Program.PipeJson);
+        var gpuBack = System.Text.Json.JsonSerializer.Deserialize<Program.QueueAddRequest>(gpuEnvelope, Program.PipeJson);
+        Add("一次性覆盖", "GPU 利用率开关随管道请求体过一遍 JSON 不丢字段",
+            gpuBack?.GpuUtil is { Observe: true, MaxPercent: 55, Downshift: false } && !gpuBack.GpuUtil.IsEmpty,
+            gpuEnvelope);
     }
 
     // ---------------- 真实引擎端到端 ----------------

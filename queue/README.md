@@ -1,6 +1,6 @@
 ﻿# fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.106（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.107（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 定下的 TUI 单类型批次口径（单类型锁、拖放只入队、不移动源文件）。
 
@@ -28,8 +28,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history                                  # 已处理文件（当前批次 + 最近 30 个历史批次）
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history --status skipped --since 2026-12-01   # 按状态/时间检索
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 245 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 268 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 250 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 273 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -221,8 +221,28 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 **复制（V3.25.16）**：TUI 启动时不再开启鼠标捕获，Windows Terminal / conhost 里可以直接拖选、`Ctrl+C` 或右键复制；整套界面（含失败原因）也可以按 `Ctrl+Y`（或 `F11`）一次性进剪贴板，文本无 ANSI、无框线。以前开着鼠标捕获，拖选会被当成界面事件，"选中→复制"永远不生效。写剪贴板先走 Windows 自带的 `clip.exe`，Terminal.Gui 的接口只作兜底——它在部分驱动下会返回成功却没真写。注意 Windows Terminal 把 `F11` 当全屏，那里请用 `Ctrl+Y` 或直接拖选。
 
-## 4. 核心规则（与推荐方案一致）
+### GPU 利用率限载的一次性开关（V3.29.107）
 
+F10 第 10/11 项适合"设一次长期用"，计划任务和脚本则不该为此去点界面。命令行给了九个开关，
+全部**一次性**（只进这次入队建的批次，不写默认设置），取值范围与引擎 `ValidateRange` 一致，
+越界在命令行就拒，不留给引擎启动时 throw：
+
+| 开关 | 取值 | 作用 |
+|---|---|---|
+| `--gpu-util-observe` | 开关 | 只观测本进程 VideoEncode 占用并记账，不挂起 |
+| `--gpu-util-watchdog` | 开关 | 越线按占空比挂起/恢复 ffmpeg（挂起上限同温控） |
+| `--gpu-util-max-percent` | 50~100 | 越线阈值（引擎默认 90） |
+| `--gpu-util-poll-seconds` | 15~600 | 采样间隔（引擎默认 30；单次计数器查询本身约 2 秒） |
+| `--gpu-util-downshift` | 开关 | 越线后对后续文件抬 QP/CRF；只给这一项会自动补观测 |
+| `--gpu-util-downshift-after-files` | 1~20 | 连续 N 个文件越线才降一档（默认 2） |
+| `--gpu-util-downshift-qp-step` | 1~8 | 每档 AMF QP 步长（默认 4） |
+| `--gpu-util-downshift-crf-step` | 1~8 | 每档 x265 CRF 步长（默认 2） |
+| `--gpu-util-downshift-max-steps` | 1~4 | 最多降几档（默认 2） |
+
+有两处口径与引擎侧保持一致：只给降档会自动补 `--gpu-util-observe`（没占用数据就永远数不出
+"连续越线"）；批次已经建好时开关不生效，命令会明说一句而不是静默丢弃。
+
+## 4. 核心规则（与推荐方案一致）
 - **R0 模式与输出方式**（V3.25.5 / V3.25.7 / V3.25.16）：模式只决定引擎与 profile/门槛（`BatchSettings.Mode` + 对应字段），
   输出方式单独定（`OutputMode=external` + `OutputRoot`，或 `OutputMode=source` 写源文件旁）。选了模式后，
   其它类型的输入按项拒绝（`RejectReason.ModeMismatch`）并提示切模式，不会触发 R3 的「整批打回」——
@@ -350,9 +370,9 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=245 engines=268 -->
+<!-- queue-selftest: core=250 engines=273 -->
 
-`fbe-queue selftest`（245 项核心）与 `fbe-queue selftest --engines`（共 268 项）覆盖：
+`fbe-queue selftest`（250 项核心）与 `fbe-queue selftest --engines`（共 273 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、同名词文件夹在场时模式优先、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external、未知选项直接报错、`--` 之后的词当路径）、命名管道（请求体透传 `--chunk-size` / `--order` / `--audio-fallback` / 两个一次性开关、回执按 Accepted/Rejected 算退出码、参数非法时服务端整批拒绝）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

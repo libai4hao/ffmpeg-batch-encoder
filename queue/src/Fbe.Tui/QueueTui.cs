@@ -2924,7 +2924,8 @@ public static class QueueTui
         try
         {
             // 传 ct：界面关闭时这次扫描必须能被取消，否则关闭序列要白等一次完整的大目录扫描。
-            outcome = service.Add(paths, settings: Program.OneShotOverrides(service, request.Overwrite, request.ReplaceUntracked),
+            // V3.29.107：--gpu-util-* 跟着请求体过来，和 CLI 本机入队走同一条一次性覆盖。
+            outcome = service.Add(paths, settings: Program.OneShotOverrides(service, request.Overwrite, request.ReplaceUntracked, request.GpuUtil),
                 forceUnstable: request.ForceUnstable, cancellationToken: cancellationToken);
         }
         catch (OperationCanceledException)
