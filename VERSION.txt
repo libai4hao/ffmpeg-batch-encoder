@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.104
+Package version: 3.29.105
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.104): 队列侧透传"越线后对后续文件降档"——BatchSettings 增 GpuUtilDownshift 与四个档位字段（0=不传，走引擎默认 2 / +4 / +2 / 最多 2 档），EngineRunner 派发开关、观测与节流都没开时自动补 -GpuUtilObserve（引擎只开降档会启动即拒），TUI F10 第 11 项「后续文件降档」、日志保存路径顺延为第 12 项（13 项）。selftest 245 / --engines 268（各 +3），契约 140 项不变。
+Consistency (V3.29.105): 只动测试可诊断性，无行为变化。Test-Audio-Encode 的 Run N 以前把首跑写成 $null = Invoke-Engine，首跑失败时断言只会报"旁车=False"（V3.29.104 全量 Tests 出过一次这种偶发，单跑 12 次都复现不了，因此查不到原因）。现在接住返回值，断言首跑退出码为 0、失败时把错误首行写进 Actual，25 → 26 项。selftest 245 / --engines 268 与契约 140 项不变。

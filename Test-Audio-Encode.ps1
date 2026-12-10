@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 25
+# TEST-COUNT: 26
 <#
 .SYNOPSIS
     Test-Audio-Encode.ps1 — V3.23.0 音频引擎编码/验证/发布测试（Task 4）。
@@ -599,12 +599,20 @@ Test-Case 'Run N：-ManifestDirectory + -Overwrite 发布后旁车旧清单被�
     Copy-Item -LiteralPath $sineWav -Destination (Join-Path $inN 'tone.wav') -Force
     $destN = Join-Path $inN 'tone.archive.flac'
     $legacyN = "$destN.audio-batch.json"
-    $null = Invoke-Engine -InputPath $inN -OutputMode 'source' -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logN1')
+    $r1 = Invoke-Engine -InputPath $inN -OutputMode 'source' -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logN1')
     $legacyBefore = Test-Path -LiteralPath $legacyN
+    # V3.29.105：首跑的退出码与错误行必须进断言。这里原本写成 `$null = Invoke-Engine ...`，
+    # 首跑一旦失败，断言只会给出"旁车=False"——看不出是没编码、编码报错，还是清单没写。
+    # V3.29.104 的全量 Tests 里就出过一次这种偶发（单跑 12 次都复现不了），当时因此查不到原因。
+    $firstLine = @(($r1.Stderr + "`n" + $r1.Stdout) -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+    Add-Result -Area 'Run N' -Check '首跑落地产物与旁车清单（退出码 0）' `
+        -Expected 'exit=0 旁车=True' `
+        -Actual ("exit=$($r1.ExitCode) 产物=$(Test-Path -LiteralPath $destN) 旁车=$legacyBefore 首行=$firstLine") `
+        -Verdict ($(if ($r1.ExitCode -eq 0 -and $legacyBefore) { 'PASS' } else { 'FAIL' }))
     $manN = Join-Path $WorkDirectory 'manifestsN'
     $r2 = Invoke-Engine -InputPath $inN -OutputMode 'source' -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logN2') -ManifestDirectory $manN -Overwrite
     $centralN = @(Get-ChildItem -LiteralPath $manN -Filter '*.audio-batch.json' -File -ErrorAction SilentlyContinue)
-    $ok = $legacyBefore -and $r2.ExitCode -eq 0 -and $centralN.Count -eq 1 -and -not (Test-Path -LiteralPath $legacyN)
+    $ok = $legacyBefore -and $r1.ExitCode -eq 0 -and $r2.ExitCode -eq 0 -and $centralN.Count -eq 1 -and -not (Test-Path -LiteralPath $legacyN)
     Add-Result -Area 'Run N' -Check '集中发布：1 份集中清单、旁车旧清单已清' `
         -Expected '集中=1 旁车=0' `
         -Actual ("首发旁车=$legacyBefore 集中=$($centralN.Count) 旁车=$(Test-Path -LiteralPath $legacyN) exit=$($r2.ExitCode)") `
