@@ -1,4 +1,12 @@
-﻿## V3.29.119 — 便携包补齐 GPU 计数脚本、统计口径拆分、采样会话文件隔离（2026-12-11）
+﻿## V3.29.120 — TUI 日志目录改为 Ctrl+L，绕开中文输入法吞键（2026-12-12）
+
+- **问题**：日志目录入口原先只绑在汇总页的单字母 `L` 上。中文输入法会吞掉单字母，用户按 `L` 没有反应；主界面按 `L` 本来也不处理，必须等批次全部结束后汇总页自动弹出才有机会触发。
+- **修复**：新增 `Ctrl+L` 打开本批引擎日志目录（`jobs\<jobId>`，找不到退到 `jobs\`），在汇总页和主界面都生效；汇总页仍保留单字母 `L`，供英文输入环境使用。键位判断沿用 `IsHistoryShortcut` / `IsCopyShortcut` 的 KeyCode 方案，同时识别 `Ctrl+L`、`Ctrl+Shift+L` 与 Windows 驱动送来的控制字符 `0x0C`，裸 `L` 和 `Ctrl+Z` 不误触。
+- **同时修复按键实测发现的崩溃**：`Ctrl+R` 在没有任何历史记录时把 `ListView.SelectedItem` 设为 `-1`，Terminal.Gui 2.6 会抛 `ArgumentException` 并结束进程。现在空列表给 `null`、非空给 `0`，抽出 `HistorySelectionFor` 并把空列表/非空列表两种情况并入原快捷键断言。
+- **提示与文档**：F1 帮助新增 `Ctrl+L` 一行，顶部按键条、底部状态提示、汇总页页脚与 `queue/README.md` 的快捷键表同步；`docs/DESIGN-UX.md` 注明单字母 `L` 只在英文输入下可用。
+- **自检**：核心仍 **270 项**（扩展现有 `Ctrl+R` 快捷键断言，覆盖 `Ctrl+L` 的三种键形和两个负例，不新增检查项）；`--engines` 293 项、文档契约 142 项不变。
+
+## V3.29.119 — 便携包补齐 GPU 计数脚本、统计口径拆分、采样会话文件隔离（2026-12-11）
 
 - **P1 便携版漏打包 `Measure-Gpu-Counters.ps1`（已修）**：`-Bundle` 的 `$bundleFiles` 只有三引擎 + 公共库 + 两份 profile + VERSION，漏了这个脚本。后果不是"少一个可选功能"：`Compress-Video.ps1` 在 `-GpuUtilObserve` / `-GpuUtilWatchdog` 下会 `dot-source $PSScriptRoot\Measure-Gpu-Counters.ps1`，文件缺失会在编码开始前直接抛错；队列采样则退化成 `script-missing`。已加入随包清单，`Test-Publish-Bundle.ps1` 同步校验 8 个文件、SHA-256，并新增一条**用解压出来的引擎开 `-GpuUtilObserve` 真跑一版**（退出码 0 + 有产物），不再只验普通编码。
 - **P2 温度/显存/功耗被"活跃行"过滤（已修）**：原来先选 `EngineTotal>0` 的 `$activeRows`，再把同一个 `$statRows` 用于引擎、显存、温度、热点、边缘、功耗。结果是：本批只要出现过一次 GPU 活跃样本，编码结束后温度继续爬、显存维持高位的那几拍就全部被排除，汇总峰值低于 CSV。现在 `Get-GpuRunStatistics` 拆成两个口径——引擎仍只覆盖活跃行（避免空行稀释利用率），设备读数覆盖完整 `rows` 里所有有效读数（显存只取正值行，全 0 时回退全部行）；summary 用 `engineStatisticsOverRows` / `deviceStatisticsOverRows` 分别声明，替换旧的单值 `statisticsOverRows`。回归用合成行验证：活跃行 80%/60℃/2 GB，空闲行 0%/78℃/6 GB → 引擎峰值 80、温度峰值 78、显存峰值 6000。

@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.119
+Package version: 3.29.120
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.119): 修三处 GPU 采样边界：① 便携包随包清单补 Measure-Gpu-Counters.ps1（漏了它时便携版开 -GpuUtilObserve 会在编码前抛错），并加"解压后引擎真跑 GPU 观察"回归；② 引擎统计仍按活跃行，显存/温度/功耗改用全部有效读数行，summary 拆成 engineStatisticsOverRows / deviceStatisticsOverRows；③ 采样文件名加毫秒+会话标签，队列每次会话用 session-<id> 子目录，CSV/summary/stop/log 不再互相覆盖。Test-Gpu-Counters 132→144、Test-Publish-Bundle 20→23；selftest 核心 270 / --engines 293 不变；契约 142 项不变。
+Consistency (V3.29.120): TUI 日志目录快捷键从单字母 L 改为 Ctrl+L（汇总页仍保留 L 兼容英文输入），并修复 Ctrl+R 在空历史时把 ListView.SelectedItem 设成 -1 导致的崩溃。中文输入法会吞掉单字母，默认中文输入环境下按 L 没有反应；Ctrl+L 是控制键组合，不受输入法影响。F1 帮助、顶部按键条、底部状态提示、汇总页提示与 queue/README 同步；selftest 核心 270 / --engines 293 不变，契约 142 项不变。

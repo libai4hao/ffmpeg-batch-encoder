@@ -145,11 +145,11 @@ fbe  ✔ 已完成          用时 3h 12m
   ✗ 第04集.mkv   校验失败：音频 15:22 附近坏包
   ✗ IMG_0093.heic 不支持的像素格式
 ────────────────────────────────────────────────────
-F3 重试失败   L 打开日志目录   C 复制本页   Enter 返回待命
+F3 重试失败   Ctrl+L 打开日志目录   Ctrl+Y 复制本页   Enter 返回待命
 ```
 
 - 汇总数字由 `Batch.Summarize` 提供（已存在，纯函数）。
-- `L` 打开本批日志目录（`%LOCALAPPDATA%\FFmpegBatchEncoder\logs\...`），`C` 复制整页文本（沿用 `BuildSnapshotText`）。
+- `Ctrl+L` 打开本批日志目录（`%LOCALAPPDATA%\FFmpegBatchEncoder\logs\...`），`Ctrl+Y` 复制整页文本（沿用 `BuildSnapshotText`）；单字母 `L` 在英文输入下仍可用，但中文输入法会吞掉，不作为主快捷键。
 
 ### 4.5 设置页（F10）
 

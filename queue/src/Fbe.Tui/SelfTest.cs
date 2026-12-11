@@ -3965,13 +3965,20 @@ public static class SelfTest
             && line.Contains("25%", StringComparison.Ordinal),
             line);
 
-        Add("已处理", "Ctrl+R 按 KeyCode 命中（含 Shift 形态与 0x12），裸 r / Ctrl+Z 不算",
+        Add("已处理", "Ctrl+R / Ctrl+L 按 KeyCode 命中（含 Shift 形态与控制字符），裸字母不算",
             QueueTui.IsHistoryShortcut(new Key(KeyCode.R | KeyCode.CtrlMask))
             && QueueTui.IsHistoryShortcut(new Key(KeyCode.R | KeyCode.CtrlMask | KeyCode.ShiftMask))
             && QueueTui.IsHistoryShortcut(new Key((KeyCode)'\u0012' | KeyCode.CtrlMask))
             && !QueueTui.IsHistoryShortcut(new Key(KeyCode.R))
-            && !QueueTui.IsHistoryShortcut(new Key(KeyCode.Z | KeyCode.CtrlMask)),
-            "Ctrl+R / Ctrl+Shift+R / 0x12 命中，裸 r 与 Ctrl+Z 不命中");
+            && !QueueTui.IsHistoryShortcut(new Key(KeyCode.Z | KeyCode.CtrlMask))
+            && QueueTui.IsLogDirectoryShortcut(new Key(KeyCode.L | KeyCode.CtrlMask))
+            && QueueTui.IsLogDirectoryShortcut(new Key(KeyCode.L | KeyCode.CtrlMask | KeyCode.ShiftMask))
+            && QueueTui.IsLogDirectoryShortcut(new Key((KeyCode)'\u000C' | KeyCode.CtrlMask))
+            && !QueueTui.IsLogDirectoryShortcut(new Key(KeyCode.L))
+            && !QueueTui.IsLogDirectoryShortcut(new Key(KeyCode.Z | KeyCode.CtrlMask))
+            && QueueTui.HistorySelectionFor(0) is null
+            && QueueTui.HistorySelectionFor(3) == 0,
+            "Ctrl+R / Ctrl+Shift+R / 0x12 与 Ctrl+L / Ctrl+Shift+L / 0x0C 命中，裸字母不命中；空历史选中项为 null");
     }
 
     // ---------------- 预检（V3.29.0 FR-1） ----------------

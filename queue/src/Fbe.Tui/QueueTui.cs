@@ -183,7 +183,8 @@ public static class QueueTui
                 var lines = historyEntries.Select(e => BuildHistoryLine(e, width)).ToList();
                 historyList.Source = new ListWrapper<string>(
                     new System.Collections.ObjectModel.ObservableCollection<string>(lines));
-                historyList.SelectedItem = lines.Count > 0 ? 0 : -1;
+                // 空列表不能选 -1：Terminal.Gui 2.6 的 ListView 只接受 null 或 [0, Count)。
+                historyList.SelectedItem = HistorySelectionFor(lines.Count);
                 var total = service.QueryHistory(new HistoryQuery { Limit = 0 }).Count;
                 historySummary.Text =
                     $"命中 {lines.Count} 条 / 共 {total} 条（当前批次 + 最近 30 个历史批次，只含终态段）";
@@ -239,7 +240,7 @@ public static class QueueTui
                 X = 1,
                 Y = Pos.AnchorEnd(1),
                 Width = Dim.Fill(1),
-                Text = "[Enter/F2] 添加  [F6] 模式  [F10] 设置  [F5] 开始  [F7] 暂停/继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [Ctrl+R] 已处理  [Ctrl+Y] 复制视图  [F12] 退出"
+                Text = "[Enter/F2] 添加  [F6] 模式  [F10] 设置  [F5] 开始  [F7] 暂停/继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [Ctrl+R] 已处理  [Ctrl+L] 日志  [Ctrl+Y] 复制视图  [F12] 退出"
             };
 
             win.Add(status, current, bar, list, batchInfo, messageBox, inputLabel, input, pickerLabel, pickerList,
@@ -1013,6 +1014,12 @@ public static class QueueTui
                     OpenOutputPicker();
                     return true;
                 }
+                // Ctrl+L 是主快捷键：中文输入法会吞掉单字母 L，控制键不会。
+                if (IsLogDirectoryShortcut(key))
+                {
+                    OpenLogDirectory();
+                    return true;
+                }
                 if (pickerPurpose == "summary" && (key.AsRune.Value is 'l' or 'L'))
                 {
                     OpenLogDirectory();
@@ -1117,7 +1124,7 @@ public static class QueueTui
             void OpenSummaryPage(Batch batch)
             {
                 OpenPicker("summary", "批次汇总（Enter 返回待命）", BuildSummaryPage(batch, DateTime.UtcNow), 0);
-                pickerLabel.Text = "批次汇总   Enter 返回待命 · F3 重试失败 · L 日志目录 · Ctrl+Y 复制本页";
+                pickerLabel.Text = "批次汇总   Enter 返回待命 · F3 重试失败 · Ctrl+L 日志目录 · Ctrl+Y 复制本页";
             }
 
             /// <summary>批次全部终态且没被别的面板占着时，自动把汇总页摆出来（每批一次）。</summary>
@@ -1132,7 +1139,7 @@ public static class QueueTui
                 OpenSummaryPage(batch);
             }
 
-            /// <summary>L：打开本批的引擎日志目录（jobId 那层），没有就退到 jobs/ 根。</summary>
+            /// <summary>Ctrl+L（汇总页也可按 L）：打开本批的引擎日志目录（jobId 那层），没有就退到 jobs/ 根。</summary>
             void OpenLogDirectory()
             {
                 try
@@ -1690,6 +1697,14 @@ public static class QueueTui
                     return;
                 }
 
+                // Ctrl+L = 打开本批日志目录（V3.29.120）：单字母 L 只在汇总页有效，且会被中文输入法吞掉。
+                if (IsLogDirectoryShortcut(key))
+                {
+                    OpenLogDirectory();
+                    key.Handled = true;
+                    return;
+                }
+
                 // V3.29.13：预检跑着的时候 Esc = 取消预检。以前这个键只关面板/输入行，
                 // 结果"取消预检"根本办不到，只能等 -Plan 跑完或直接关窗口（留下孤儿 pwsh）。
                 if (key.Equals(Key.Esc) && !pickerList.Visible && !input.Visible && IsPreflightRunning())
@@ -1968,6 +1983,7 @@ public static class QueueTui
         "F6              选模式：实拍 / 电影 / 动漫 / 动漫归档 / MMD / 图片 / 音频 / 混合",
         "F10             设置页：输出位置 / 冲突策略 / 顺序策略 / 分块与线程超时（字母 o 仍直接开输出）",
         "Ctrl+R          已处理文件列表（当前批次 + 最近 30 个历史批次；输入关键字即过滤，Esc 关闭）",
+        "Ctrl+L          打开本批日志目录（汇总页也可按字母 L；中文输入法下请用 Ctrl+L）",
         "Ctrl+Y          复制当前视图（状态、批次、队列、最近消息）到系统剪贴板",
         "F11             同上；Windows Terminal 里 F11 是全屏，会被终端抢走",
         "F1              本帮助",
@@ -2128,6 +2144,20 @@ public static class QueueTui
         var code = key.KeyCode & ~(KeyCode.CtrlMask | KeyCode.ShiftMask | KeyCode.AltMask);
         return code == KeyCode.R || (int)code == 0x12;
     }
+
+    /// <summary>
+    /// Ctrl+L = 打开本批日志目录（V3.29.120）。汇总页的单字母 L 在中文输入法下会被吞掉，
+    /// 控制键组合可以稳定送达；与 Ctrl+R / Ctrl+Y 同理只看 KeyCode。
+    /// </summary>
+    internal static bool IsLogDirectoryShortcut(Key key)
+    {
+        if (!key.IsCtrl) return false;
+        var code = key.KeyCode & ~(KeyCode.CtrlMask | KeyCode.ShiftMask | KeyCode.AltMask);
+        return code == KeyCode.L || (int)code == 0x0C;
+    }
+
+    /// <summary>Ctrl+R 列表的选中项：空列表必须给 null；Terminal.Gui 2.6 的 ListView 不接受 -1。</summary>
+    internal static int? HistorySelectionFor(int lineCount) => lineCount > 0 ? 0 : null;
 
     /// <summary>
     /// 已处理列表的一行（V3.29.50）：时间 · 类型 · 状态 · 文件（单文件带产物/源百分比）。
@@ -2401,12 +2431,12 @@ public static class QueueTui
     /// </summary>
     internal static string BuildHintLine(bool noBatch, bool paused, bool canceling, bool hasFailed, bool running)
     {
-        if (canceling) return "取消中…再按 F8 立即终止  ·  Ctrl+R 已处理";
-        if (noBatch) return "Enter/F2 添加  ·  F6 模式  ·  F10 设置  ·  Ctrl+R 已处理  ·  F1 帮助  ·  F12 退出";
-        if (paused) return "Space 继续  ·  F9 取消整批  ·  F10 设置  ·  Ctrl+R 已处理  ·  F1 帮助  ·  F12 退出";
-        if (running) return "Space 暂停  ·  F8 停当前  ·  F9 取消整批" + (hasFailed ? "  ·  F3 重试失败" : "") + "  ·  Ctrl+R 已处理";
+        if (canceling) return "取消中…再按 F8 立即终止  ·  Ctrl+R 已处理  ·  Ctrl+L 日志";
+        if (noBatch) return "Enter/F2 添加  ·  F6 模式  ·  F10 设置  ·  Ctrl+R 已处理  ·  Ctrl+L 日志  ·  F1 帮助  ·  F12 退出";
+        if (paused) return "Space 继续  ·  F9 取消整批  ·  F10 设置  ·  Ctrl+R 已处理  ·  Ctrl+L 日志  ·  F1 帮助  ·  F12 退出";
+        if (running) return "Space 暂停  ·  F8 停当前  ·  F9 取消整批" + (hasFailed ? "  ·  F3 重试失败" : "") + "  ·  Ctrl+R 已处理  ·  Ctrl+L 日志";
         return "Enter/F2 添加  ·  F5 开始（先预检）  ·  F6 模式  ·  F10 设置  ·  F4 清理"
-               + (hasFailed ? "  ·  F3 重试失败" : "") + "  ·  Ctrl+R 已处理  ·  F12 退出";
+               + (hasFailed ? "  ·  F3 重试失败" : "") + "  ·  Ctrl+R 已处理  ·  Ctrl+L 日志  ·  F12 退出";
     }
 
     /// <summary>汇总页正文（FR-8）。数字全部来自 Batch.Summarize，失败列表按段序取前 8 条。</summary>
@@ -2446,7 +2476,7 @@ public static class QueueTui
         }
 
         lines.Add("");
-        lines.Add("Enter 返回待命 · F3 重试失败 · L 打开日志目录 · Ctrl+Y 复制本页");
+        lines.Add("Enter 返回待命 · F3 重试失败 · Ctrl+L 打开日志目录 · Ctrl+Y 复制本页");
         return lines.ToArray();
     }
 
