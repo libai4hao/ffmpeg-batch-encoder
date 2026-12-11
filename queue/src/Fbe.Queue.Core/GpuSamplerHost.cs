@@ -184,9 +184,15 @@ public sealed class GpuSamplerHost : IDisposable
             return false;
         }
 
-        var dir = string.IsNullOrWhiteSpace(outputDirectory)
+        // 会话标签在真正启动前生成；summary 里必须带回它，Stop 才认这份成绩单。
+        var sessionId = Guid.NewGuid().ToString("N")[..12];
+
+        // V3.29.119：每次会话独立子目录。--gpu-sample-dir 固定目录时，CSV/summary/sampler.log/
+        // sampler.stop 都不能和别的会话共用——两个会话同一秒启动曾会覆盖同名文件。
+        var baseDir = string.IsNullOrWhiteSpace(outputDirectory)
             ? Path.Combine(logDir, "gpu-samples")
             : outputDirectory;
+        var dir = Path.Combine(baseDir, $"session-{sessionId}");
 
         try
         {
@@ -201,9 +207,6 @@ public sealed class GpuSamplerHost : IDisposable
             _detail = $"采样目录不可写：{ex.GetType().Name}: {ex.Message}";
             return false;
         }
-
-        // 会话标签在真正启动前生成；summary 里必须带回它，Stop 才认这份成绩单。
-        var sessionId = Guid.NewGuid().ToString("N")[..12];
 
         var psi = new ProcessStartInfo
         {

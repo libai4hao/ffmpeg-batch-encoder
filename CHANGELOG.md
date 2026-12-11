@@ -1,4 +1,13 @@
-﻿## V3.29.118 — GPU 采样三处校正：跟随不参与过滤、AMD video 单独回填、成绩单不跨批（2026-12-11）
+﻿## V3.29.119 — 便携包补齐 GPU 计数脚本、统计口径拆分、采样会话文件隔离（2026-12-11）
+
+- **P1 便携版漏打包 `Measure-Gpu-Counters.ps1`（已修）**：`-Bundle` 的 `$bundleFiles` 只有三引擎 + 公共库 + 两份 profile + VERSION，漏了这个脚本。后果不是"少一个可选功能"：`Compress-Video.ps1` 在 `-GpuUtilObserve` / `-GpuUtilWatchdog` 下会 `dot-source $PSScriptRoot\Measure-Gpu-Counters.ps1`，文件缺失会在编码开始前直接抛错；队列采样则退化成 `script-missing`。已加入随包清单，`Test-Publish-Bundle.ps1` 同步校验 8 个文件、SHA-256，并新增一条**用解压出来的引擎开 `-GpuUtilObserve` 真跑一版**（退出码 0 + 有产物），不再只验普通编码。
+- **P2 温度/显存/功耗被"活跃行"过滤（已修）**：原来先选 `EngineTotal>0` 的 `$activeRows`，再把同一个 `$statRows` 用于引擎、显存、温度、热点、边缘、功耗。结果是：本批只要出现过一次 GPU 活跃样本，编码结束后温度继续爬、显存维持高位的那几拍就全部被排除，汇总峰值低于 CSV。现在 `Get-GpuRunStatistics` 拆成两个口径——引擎仍只覆盖活跃行（避免空行稀释利用率），设备读数覆盖完整 `rows` 里所有有效读数（显存只取正值行，全 0 时回退全部行）；summary 用 `engineStatisticsOverRows` / `deviceStatisticsOverRows` 分别声明，替换旧的单值 `statisticsOverRows`。回归用合成行验证：活跃行 80%/60℃/2 GB，空闲行 0%/78℃/6 GB → 引擎峰值 80、温度峰值 78、显存峰值 6000。
+- **P3 同一秒两会话覆盖文件（已修）**：文件名原来只到秒（`gpu-samples-yyyyMMdd-HHmmss.csv`），同一 `--gpu-sample-dir` 同秒启动会互相覆盖。现在 `Get-GpuRunFileNames` 用毫秒时间戳 + 运行标签（队列的 `SessionId`，手工运行生成 8 位随机）命名；队列宿主还会为每次会话建 `session-<id>` 子目录，`CSV` / `summary` / `sampler.stop` / `sampler.log` 全部隔离。真机同时起两个会话（同目录、同一秒）产出 2 个 CSV + 2 个 summary；端到端队列批次仍能正常回填（`PeakVideoPercent=89.45`）。
+- **文档**：`queue/README.md` 与 README 补充"暂停队列只停派发，当前编码和采样会持续到批次结束"，避免把暂停期间的空闲采样误读成编码活动；目录布局改为 `gpu-samples\<批次Id>\session-<id>\`。
+- **测试**：`Test-Gpu-Counters.ps1` 132 → **144**（统计口径 7 条 + 文件命名 3 条 + 真实采样口径字段 2 条）；`Test-Publish-Bundle.ps1` 20 → **23**（8 个随包文件 + 解压后脚本存在 + 便携 GPU 观察真跑 2 条）；`selftest` 核心 270 / `--engines` 293 不变；文档契约 142 项不变。
+- **仍未做**：温控与 GPU 限载同时启用时的 `NtSuspendProcess` / `NtResumeProcess` 组合行为仍需 Windows 真机长跑验证，本轮没有改编码路径。
+
+## V3.29.118 — GPU 采样三处校正：跟随不参与过滤、AMD video 单独回填、成绩单不跨批（2026-12-11）
 
 - **P1 真机复现**：AMF 1080p 实时编码（ffmpeg 进程的 `engtype_video codec 0` ≈19.7%）时同时跑两个采样器——`-FollowProcessId <空闲 shell>`（队列原来的用法）summary 里 `engines` 为空、`activeSampleCount=0`；不跟随的整卡采样在同一时刻 `video` 峰值 **19.74%**。本机 `Get-Counter` 能枚举 659 个引擎实例，所以 V3.29.117 记的"本机 GPU Engine 计数器不可用"其实是按队列 PID 过滤造成的：连桌面合成器的 3d/copy 都滤掉了，界面上只剩拍数和显存。队列的编码器是 ffmpeg 子进程，队列宿主自己几乎不碰 GPU，两者 PID 天然不同。
 - **`-EngineScope followed|all`（采样器新增）**：`-FollowProcessId` 只负责"宿主还活着吗"的停止判定，引擎统计范围独立。队列固定传 `all`（整卡）；单文件直接跟 ffmpeg 的场景仍用默认 `followed` + `-ProcessName`，行为不变。过滤逻辑抽成 `Get-GpuEnginePidFilter`，`all` 返回空集合、不产生任何 PID 过滤。

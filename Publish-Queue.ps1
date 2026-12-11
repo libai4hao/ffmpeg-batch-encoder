@@ -228,6 +228,9 @@ if ($Bundle) {
         'Compress-Video.ps1',
         'Compress-Audio.ps1',
         'Compress-Image.ps1',
+        # V3.29.119：GPU 利用率观察/看门狗和队列采样都要 dot-source 它；漏了它便携版一开
+        # -GpuUtilObserve 就在引擎入口抛错（队列采样则退化成 script-missing）。
+        'Measure-Gpu-Counters.ps1',
         'lib\Fbe.Common.ps1',
         'profiles.json',
         'image-profiles.json',

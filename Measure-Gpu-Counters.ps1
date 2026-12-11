@@ -246,6 +246,79 @@ function Get-GpuSampleStatistics {
 }
 
 
+function Get-GpuRunStatistics {
+    # V3.29.119：引擎占用与设备读数分开取样本集。
+    # - 引擎：仍只统计 EngineTotal>0 的活跃行（避免启动/收尾的空行把利用率拉成 0）。
+    # - 显存/温度/热点/边缘/功耗：用完整行里"有读数"的样本。编码结束后温度还会继续爬、
+    #   显存在引擎暂时空闲时仍可能维持高位；按活跃行过滤会把这类峰值丢掉，汇总就低于 CSV。
+    # 返回的是纯对象，测试可以喂合成行验证口径，不必真起 GPU。
+    [CmdletBinding()]
+    param(
+        $Rows = @(),
+        $KnownColumns = @{},
+        $EngineTypes = @()
+    )
+
+    $allRows = @($Rows)
+    $activeRows = @($allRows | Where-Object { [double]$_.EngineTotal -gt 0 })
+    $engineRows = if ($activeRows.Count -gt 0) { $activeRows } else { $allRows }
+
+    $engineStats = [ordered]@{}
+    foreach ($type in @($EngineTypes | Sort-Object)) {
+        if (-not $KnownColumns.ContainsKey($type)) { continue }
+        $column = $KnownColumns[$type]
+        $engineStats[$type] = Get-GpuSampleStatistics -Values @($engineRows | ForEach-Object { [double]$_.$column })
+    }
+
+    # 显存为 0 的行多半是计数器查询失败（或核显本就不报专用显存）；有正值就只统计正值行，
+    # 全为 0 时退回全部行，至少把"0 MB"如实报出来，而不是空对象。
+    $memoryRows = @($allRows | Where-Object { [double]$_.GpuMemDedicatedMB -gt 0 })
+    if ($memoryRows.Count -eq 0) { $memoryRows = $allRows }
+    $memoryStats = Get-GpuSampleStatistics -Values @($memoryRows | ForEach-Object { [double]$_.GpuMemDedicatedMB })
+    $thermalStats = Get-GpuSampleStatistics -Values @($allRows | Where-Object { $_.ThermalC -ne "" } | ForEach-Object { [double]$_.ThermalC })
+
+    # Each extra field is summarised on its own rows: a probe that only reports a hotspot must not make
+    # the CPU power average look like 0 W.
+    function Get-ColumnStats([string]$Column) {
+        return Get-GpuSampleStatistics -Values @($allRows | Where-Object { $_.$Column -ne "" } | ForEach-Object { [double]$_.$Column })
+    }
+
+    return [pscustomobject]@{
+        Engine              = $engineStats
+        Memory              = $memoryStats
+        Thermal             = $thermalStats
+        Hotspot             = Get-ColumnStats "ThermalHotspotC"
+        Edge                = Get-ColumnStats "ThermalEdgeC"
+        CpuPower            = Get-ColumnStats "CpuPowerW"
+        GpuPower            = Get-ColumnStats "GpuPowerW"
+        ActiveSampleCount   = $activeRows.Count
+        EngineOverRows      = if ($activeRows.Count -gt 0) { "active" } else { "all" }
+        DeviceOverRows      = "all"
+    }
+}
+
+
+function Get-GpuRunFileNames {
+    # V3.29.119：同一目录、同一秒起两个会话也不能互相覆盖。时间戳精确到毫秒，再拼一个运行标签：
+    # 队列传 -SessionId，手工运行没有就生成 8 位随机；文件名与 summary 的 sessionId 一一对应。
+    [CmdletBinding()]
+    param(
+        [string]$OutputDirectory,
+        [string]$RunTag = "",
+        [datetime]$Now = (Get-Date)
+    )
+    $stamp = $Now.ToString("yyyyMMdd-HHmmss-fff")
+    $tag = ($RunTag -replace '[^A-Za-z0-9_-]', '')
+    if ([string]::IsNullOrWhiteSpace($tag)) { $tag = [guid]::NewGuid().ToString('N').Substring(0, 8) }
+    return [pscustomobject]@{
+        Stamp       = $stamp
+        Tag         = $tag
+        CsvPath     = Join-Path $OutputDirectory "gpu-samples-$stamp-$tag.csv"
+        SummaryPath = Join-Path $OutputDirectory "gpu-summary-$stamp-$tag.json"
+    }
+}
+
+
 function ConvertFrom-HwInfoLabel {
     # HWiNFO publishes fixed-width NUL-terminated ANSI labels. ASCII labels (the common case, even on
     # a Chinese Windows) decode without help; anything with a byte >= 0x80 is re-decoded with the
@@ -645,9 +718,9 @@ if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     $OutputDirectory = Join-Path (Get-Location).Path ("gpu-samples-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
 }
 if (-not (Test-Path -LiteralPath $OutputDirectory)) { New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null }
-$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$csvPath = Join-Path $OutputDirectory "gpu-samples-$stamp.csv"
-$summaryPath = Join-Path $OutputDirectory "gpu-summary-$stamp.json"
+$runFiles = Get-GpuRunFileNames -OutputDirectory $OutputDirectory -RunTag $SessionId
+$csvPath = $runFiles.CsvPath
+$summaryPath = $runFiles.SummaryPath
 
 $culture = [Globalization.CultureInfo]::InvariantCulture
 # The four thermal/power columns are appended after SampleSeconds on purpose: existing readers pick
@@ -800,28 +873,17 @@ try {
     Close-HwInfoSharedMemory -Session $hwInfoSession
 }
 
-# Statistics only cover rows that actually carried GPU work: with -ProcessName the projector is idle
-# before ffmpeg spawns and after it exits, and even mid-run the first Get-Counter read of a short clip
-# can come back empty. Averaging those zero rows would report an encoder that never used the GPU.
+# V3.29.119：引擎统计只看活跃行；显存/温度/功耗看完整行（详见 Get-GpuRunStatistics）。
+$runStats = Get-GpuRunStatistics -Rows $rows.ToArray() -KnownColumns $knownColumns `
+    -EngineTypes @($script:EngineTypesSeenCache.Keys | Sort-Object)
+$engineStats = $runStats.Engine
+$memoryStats = $runStats.Memory
+$thermalStats = $runStats.Thermal
+$hotspotStats = $runStats.Hotspot
+$edgeStats = $runStats.Edge
+$cpuPowerStats = $runStats.CpuPower
+$gpuPowerStats = $runStats.GpuPower
 $activeRows = @($rows | Where-Object { [double]$_.EngineTotal -gt 0 })
-$statRows = if ($activeRows.Count -gt 0) { $activeRows } else { $rows }
-$engineStats = [ordered]@{}
-foreach ($type in @($script:EngineTypesSeenCache.Keys | Sort-Object)) {
-    if (-not $knownColumns.ContainsKey($type)) { continue }
-    $column = $knownColumns[$type]
-    $engineStats[$type] = Get-GpuSampleStatistics -Values @($statRows | ForEach-Object { [double]$_.$column })
-}
-$memoryStats = Get-GpuSampleStatistics -Values @($statRows | ForEach-Object { [double]$_.GpuMemDedicatedMB })
-$thermalStats = Get-GpuSampleStatistics -Values @($statRows | Where-Object { $_.ThermalC -ne "" } | ForEach-Object { [double]$_.ThermalC })
-# Each extra field is summarised on its own rows: a probe that only reports a hotspot must not make
-# the CPU power average look like 0 W.
-function Get-ThermalColumnStats([string]$Column) {
-    return Get-GpuSampleStatistics -Values @($statRows | Where-Object { $_.$Column -ne "" } | ForEach-Object { [double]$_.$Column })
-}
-$hotspotStats = Get-ThermalColumnStats "ThermalHotspotC"
-$edgeStats = Get-ThermalColumnStats "ThermalEdgeC"
-$cpuPowerStats = Get-ThermalColumnStats "CpuPowerW"
-$gpuPowerStats = Get-ThermalColumnStats "GpuPowerW"
 if ($thermalTried -and $thermalStats.Count -eq 0 -and [string]::IsNullOrEmpty($hwInfoInfo.error)) { $thermalNote = "已尝试探针/LHM，均无读数" }
 
 $summary = [ordered]@{
@@ -832,7 +894,9 @@ $summary = [ordered]@{
     sampleCount        = $rows.Count
     matchedSampleCount = @($rows | Where-Object { $_.ProcessMatched -eq 1 }).Count
     activeSampleCount  = $activeRows.Count
-    statisticsOverRows = if ($activeRows.Count -gt 0) { "active" } else { "all" }
+    # V3.29.119：两个口径分开写。旧 statisticsOverRows 只有引擎一个口径，设备读数被误伤。
+    engineStatisticsOverRows = $runStats.EngineOverRows
+    deviceStatisticsOverRows = $runStats.DeviceOverRows
     unmatchedSamples   = $unmatchedSamples
     processName        = $ProcessName
     # V3.29.118：引擎统计的范围（followed / all）与本次会话标签。宿主据此确认"这份成绩单是我起的"。
@@ -862,7 +926,7 @@ $summary = [ordered]@{
         engineScope    = [string]$EngineScope
     }
     csv                = $csvPath
-    interpretation     = "数值是同一引擎类型下所有实例之和（超 100 = 多引擎/跨进程叠加）。Windows 通常给 3d / videodecode / videoencode / copy 四类：videodecode 明显非 0 才说明解码在 GPU 上，3d 在软解路径上通常是帧上传的开销。AMD RX 6000 这类驱动只报一个 video 引擎（Windows 11 上实例名是 video codec / video decode，同样归到 video），编码与解码合并计数，此时只能看 video 是否被打满，无法区分编解码。单文件跟随用 -EngineScope followed（默认，配合 -ProcessName ffmpeg 排除浏览器/桌面合成）；队列级采样用 -EngineScope all 统计整卡，因为编码在 ffmpeg 子进程里、跟随的却是队列宿主。"
+    interpretation     = "数值是同一引擎类型下所有实例之和（超 100 = 多引擎/跨进程叠加）。Windows 通常给 3d / videodecode / videoencode / copy 四类：videodecode 明显非 0 才说明解码在 GPU 上，3d 在软解路径上通常是帧上传的开销。AMD RX 6000 这类驱动只报一个 video 引擎（Windows 11 上实例名是 video codec / video decode，同样归到 video），编码与解码合并计数，此时只能看 video 是否被打满，无法区分编解码。单文件跟随用 -EngineScope followed（默认，配合 -ProcessName ffmpeg 排除浏览器/桌面合成）；队列级采样用 -EngineScope all 统计整卡，因为编码在 ffmpeg 子进程里、跟随的却是队列宿主。统计口径：engines 只覆盖 EngineTotal>0 的活跃行，显存/温度/功耗覆盖全部有效读数行（engineStatisticsOverRows / deviceStatisticsOverRows 会写明）。"
 }
 [IO.File]::WriteAllText($summaryPath, ($summary | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
 

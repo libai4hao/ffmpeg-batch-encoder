@@ -27,7 +27,7 @@
 [CmdletBinding()]
 param([switch]$KeepArtifacts)
 
-# TEST-COUNT: 20
+# TEST-COUNT: 23
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -106,6 +106,7 @@ $bundleFiles = @(
     'Compress-Video.ps1'
     'Compress-Audio.ps1'
     'Compress-Image.ps1'
+    'Measure-Gpu-Counters.ps1'
     'lib\Fbe.Common.ps1'
     'profiles.json'
     'image-profiles.json'
@@ -129,7 +130,7 @@ try {
     }
 
     $missing = @($bundleFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $bundleDest "engine\$_") -PathType Leaf) })
-    Add-Result '随包发布' 'engine\ 里 7 个随包文件齐' '' ($missing -join ',')
+    Add-Result '随包发布' 'engine\ 里 8 个随包文件齐' '' ($missing -join ',')
 
     Add-Result '随包发布' 'engine\ 里没有 fbe-queue-add.cmd（分发件留在 exe 旁边）' 'False' `
         "$(Test-Path -LiteralPath (Join-Path $bundleDest 'engine\fbe-queue-add.cmd'))"
@@ -164,6 +165,8 @@ try {
     if (Test-Path -LiteralPath $zipPath) { Expand-Archive -LiteralPath $zipPath -DestinationPath $room -Force }
     Add-Result '干净目录' '解压后的目录里有 engine\Compress-Video.ps1' 'True' `
         "$(Test-Path -LiteralPath (Join-Path $room 'engine\Compress-Video.ps1'))"
+    Add-Result '干净目录' '解压后的目录里有 engine\Measure-Gpu-Counters.ps1（GPU 观察/看门狗与队列采样都靠它）' 'True' `
+        "$(Test-Path -LiteralPath (Join-Path $room 'engine\Measure-Gpu-Counters.ps1'))"
 
     $coreRun = Invoke-SelfTest -Exe (Join-Path $room 'fbe-queue.exe') -Arguments @('selftest') -WorkingDirectory $WorkRoot
     $coreSummary = Get-SelfTestSummary -Text $coreRun.Output
@@ -219,6 +222,29 @@ try {
         Add-Result '真跑批次' '队列事件流记了 segment-finish 且结果 completed' 'True' `
             "$($eventText -match 'segment-finish' -and $eventText -match '"status":\s*"completed"')"
         if ($batchCode -ne 0) { Write-Host ($batchOut | Select-Object -Last 15) -ForegroundColor DarkGray }
+
+        # ---------------- 2.6 便携版 GPU 观察：漏打包 Measure-Gpu-Counters.ps1 会在这里现形 ----------------
+        # 这条路径走的是解压出来的 engine\Compress-Video.ps1：开 -GpuUtilObserve 时它会 dot-source
+        # 同目录的 Measure-Gpu-Counters.ps1。文件缺失会在编码开始前直接抛错，所以"退出码 0 + 有产物"
+        # 就是"便携包真的能启用 GPU 功能"的最小证据。
+        $observeSrc = Join-Path $WorkRoot 'observe-src'
+        $observeOut = Join-Path $WorkRoot 'observe-out'
+        $observeLogs = Join-Path $WorkRoot 'observe-logs'
+        New-Item -ItemType Directory -Path $observeSrc, $observeLogs -Force | Out-Null
+        Copy-Item -LiteralPath $sourceFile -Destination (Join-Path $observeSrc 'tiny.mp4') -Force
+        $observeEngine = Join-Path $room 'engine\Compress-Video.ps1'
+        $observeText = (& $Pwsh -NoProfile -NonInteractive -File $observeEngine `
+                -InputPath $observeSrc -OutputPath $observeOut -LogDirectory $observeLogs `
+                -GpuUtilObserve -GpuUtilPollSeconds 15 -Encoder x265 -Preset veryfast `
+                -NoDecodeVerify -NoProgress -ExitWithCode 2>&1 |
+            ForEach-Object { [string]$_ }) -join "`n"
+        $observeCode = $LASTEXITCODE
+        $observeProducts = @(Get-ChildItem -LiteralPath $observeOut -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -eq '.mp4' })
+        Add-Result '便携 GPU 观察' '解压出来的引擎开 -GpuUtilObserve 能跑完（退出码）' '0' "$observeCode"
+        Add-Result '便携 GPU 观察' '开 GPU 观察后仍产出视频（说明计数脚本真的被加载了）' 'True' `
+            "$($observeProducts.Count -ge 1 -and $observeProducts[0].Length -gt 0)"
+        if ($observeCode -ne 0) { Write-Host ($observeText | Select-Object -Last 15) -ForegroundColor DarkGray }
     }
 
     # ---------------- 3. 负例：少了 engine 不许静默通过 ----------------

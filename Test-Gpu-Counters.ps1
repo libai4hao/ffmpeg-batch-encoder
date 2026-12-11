@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 132
+# TEST-COUNT: 144
 # GPU 采样脚本测试：解析/聚合/统计三段纯函数必须稳，否则"编码在 GPU 上"这种结论就是编的。
 # 不依赖独显：真实采样只在计数器可用时跑一次，读不到就跳过并说明原因。
 [CmdletBinding()]
@@ -107,6 +107,37 @@ $stEmpty = Get-GpuSampleStatistics -Values @()
 Assert-That ($stEmpty.Count -eq 0 -and $null -eq $stEmpty.Mean) "空输入应返回 Count 0 与 null 统计量"
 $stSingle = Get-GpuSampleStatistics -Values @(7.5)
 Assert-That ($stSingle.Mean -eq 7.5 -and $stSingle.P95 -eq 7.5 -and $stSingle.Max -eq 7.5) "单样本三个统计量都应是它自己"
+
+# --- 3.5 统计口径与文件命名（V3.29.119） ----------------------------------------
+. ([scriptblock]::Create((Get-FunctionText $sampler "Get-GpuRunStatistics")))
+. ([scriptblock]::Create((Get-FunctionText $sampler "Get-GpuRunFileNames")))
+
+# 剧本：编码时温度 60℃/显存 2 GB；编码结束后引擎空闲，但温度爬到 78℃、显存维持 6 GB。
+# 引擎峰值必须只取活跃行；温度/显存峰值必须看到全部有效行，否则汇总会低于 CSV。
+$mixRows = @(
+    [pscustomobject]@{ EngineTotal = 80; EngineVideoEncode = 80; GpuMemDedicatedMB = 2000; ThermalC = 60; ThermalHotspotC = 65; ThermalEdgeC = 58; CpuPowerW = 45; GpuPowerW = 90 }
+    [pscustomobject]@{ EngineTotal = 0; EngineVideoEncode = 0; GpuMemDedicatedMB = 6000; ThermalC = 78; ThermalHotspotC = 85; ThermalEdgeC = 74; CpuPowerW = ""; GpuPowerW = "" }
+    [pscustomobject]@{ EngineTotal = 0; EngineVideoEncode = 0; GpuMemDedicatedMB = 0; ThermalC = ""; ThermalHotspotC = ""; ThermalEdgeC = ""; CpuPowerW = ""; GpuPowerW = "" }
+)
+$mix = Get-GpuRunStatistics -Rows $mixRows -KnownColumns @{ "videoencode" = "EngineVideoEncode" } -EngineTypes @("videoencode")
+Assert-That ($mix.Engine["videoencode"].Count -eq 1 -and $mix.Engine["videoencode"].Max -eq 80) "引擎统计只覆盖活跃行（1 拍，峰值 80）"
+Assert-That ($mix.Memory.Count -eq 2 -and $mix.Memory.Max -eq 6000) "显存峰值覆盖空闲样本（2 拍，峰值 6000 MB）"
+Assert-That ($mix.Thermal.Count -eq 2 -and $mix.Thermal.Max -eq 78) "温度峰值覆盖编码后的空闲样本（2 拍，峰值 78℃）"
+Assert-That ($mix.Hotspot.Max -eq 85 -and $mix.Edge.Max -eq 74) "热点/边缘温度也按全部有效行取峰值"
+Assert-That ($mix.GpuPower.Count -eq 1 -and $mix.GpuPower.Max -eq 90) "功耗只在有读数的行上统计，不被空调行稀释"
+Assert-That ($mix.ActiveSampleCount -eq 1 -and $mix.EngineOverRows -eq "active" -and $mix.DeviceOverRows -eq "all") "汇总声明两个口径：引擎 active、设备 all"
+
+$idle = Get-GpuRunStatistics -Rows @($mixRows[1], $mixRows[2]) -KnownColumns @{ "videoencode" = "EngineVideoEncode" } -EngineTypes @("videoencode")
+Assert-That ($idle.EngineOverRows -eq "all" -and $idle.Engine["videoencode"].Count -eq 2) "一拍活跃都没有时引擎退回全部行（否则峰值是空对象）"
+
+$at = [datetime]::new(2026, 12, 11, 12, 0, 0, 123)
+$nameA = Get-GpuRunFileNames -OutputDirectory "D:\samples" -RunTag "session-aaa" -Now $at
+$nameB = Get-GpuRunFileNames -OutputDirectory "D:\samples" -RunTag "session-bbb" -Now $at
+Assert-That ($nameA.CsvPath -ne $nameB.CsvPath -and $nameA.SummaryPath -ne $nameB.SummaryPath) "同一毫秒、不同会话标签必须产生不同文件名"
+Assert-That ($nameA.CsvPath -match 'gpu-samples-20261211-120000-123-session-aaa\.csv$' -and $nameA.SummaryPath -match 'gpu-summary-20261211-120000-123-session-aaa\.json$') "文件名带毫秒与会话标签，CSV/summary 一一对应"
+$nameC = Get-GpuRunFileNames -OutputDirectory "D:\samples" -Now $at
+$nameD = Get-GpuRunFileNames -OutputDirectory "D:\samples" -Now $at
+Assert-That ($nameC.CsvPath -ne $nameD.CsvPath) "没有会话标签时也要自动生成随机标签，避免同秒覆盖"
 
 # --- 4. 温度字段回退 -------------------------------------------------------------
 . ([scriptblock]::Create((Get-FunctionText $sampler "ConvertFrom-HwInfoLabel")))
@@ -385,6 +416,8 @@ else {
             Assert-That ($null -ne $summary.gpuMemoryMb) "汇总里应有显存统计段"
             Assert-That ($summary.engineScope -eq "all") "汇总应记录引擎统计范围 all，实际 $($summary.engineScope)"
             Assert-That ($summary.sessionId -eq "test-session") "汇总应带回会话 ID，实际 $($summary.sessionId)"
+            Assert-That ($summary.engineStatisticsOverRows -eq "active" -or $summary.engineStatisticsOverRows -eq "all") "汇总应声明引擎统计口径，实际 $($summary.engineStatisticsOverRows)"
+            Assert-That ($summary.deviceStatisticsOverRows -eq "all") "设备统计口径应固定为 all，实际 $($summary.deviceStatisticsOverRows)"
             Assert-That ($summary.follow.engineScope -eq "all") "follow 段也应记录引擎统计范围"
         } finally {
             if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue }

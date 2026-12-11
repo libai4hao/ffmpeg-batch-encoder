@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.118
+Package version: 3.29.119
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.118): 修正队列旁路 GPU 采样三处：① 跟随 PID 只判队列存活，引擎统计固定 -EngineScope all（真机复现：AMF 编码 19.7% 时旧用法 engines 为空）；② GpuSampleSummary 增 PeakVideoPercent，AMD 通用 video 与编码引擎分开展示；③ 每次采样带 SessionId 并在启动时清空 Report，启动失败/目录复用不再回填旧成绩单。selftest 核心 266→270、--engines 289→293；Test-Gpu-Counters 125→132；契约 142 项不变。
+Consistency (V3.29.119): 修三处 GPU 采样边界：① 便携包随包清单补 Measure-Gpu-Counters.ps1（漏了它时便携版开 -GpuUtilObserve 会在编码前抛错），并加"解压后引擎真跑 GPU 观察"回归；② 引擎统计仍按活跃行，显存/温度/功耗改用全部有效读数行，summary 拆成 engineStatisticsOverRows / deviceStatisticsOverRows；③ 采样文件名加毫秒+会话标签，队列每次会话用 session-<id> 子目录，CSV/summary/stop/log 不再互相覆盖。Test-Gpu-Counters 132→144、Test-Publish-Bundle 20→23；selftest 核心 270 / --engines 293 不变；契约 142 项不变。

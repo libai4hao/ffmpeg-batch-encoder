@@ -4933,14 +4933,17 @@ public static class SelfTest
             """);
         var stubDir = Path.Combine(work, "gpu-stub-out");
         var started = host.EnsureStarted(stubRepo, runner.PwshPath, logs, stubDir);
-        Add("GPU 采样", "开着开关时按当前进程起一个采样器并建目录",
-            started && host.State == "running" && Directory.Exists(stubDir)
-            && File.Exists(Path.Combine(stubDir, "sampler.log")),
-            $"started={started} state={host.State} dir={host.OutputDirectory}");
+        var firstSessionDir = host.OutputDirectory;
+        Add("GPU 采样", "开着开关时按当前进程起一个采样器并建会话目录",
+            started && host.State == "running"
+            && firstSessionDir is not null && Directory.Exists(firstSessionDir)
+            && firstSessionDir.StartsWith(Path.Combine(stubDir, "session-"), StringComparison.OrdinalIgnoreCase)
+            && File.Exists(Path.Combine(firstSessionDir, "sampler.log")),
+            $"started={started} state={host.State} dir={firstSessionDir}");
 
         // V3.29.118：队列跟的是自己的 PID（判断何时停），引擎统计必须整卡（-EngineScope all），
         // 两者不能再共用一个 PID——编码在 ffmpeg 子进程里，按队列 PID 过滤会把编码负载滤光。
-        var invocationPath = Path.Combine(stubDir, "invocation.txt");
+        var invocationPath = Path.Combine(firstSessionDir ?? stubDir, "invocation.txt");
         for (var wait = 0; wait < 40 && !File.Exists(invocationPath); wait++) Thread.Sleep(50);
         var invocation = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (File.Exists(invocationPath))
@@ -5057,8 +5060,10 @@ public static class SelfTest
                 : $"编码={persisted.PeakEncodePercent?.ToString() ?? "<null>"} 视频={persisted.PeakVideoPercent} 行={videoSuffix.Trim()}");
 
         var restarted = host.EnsureStarted(stubRepo, runner.PwshPath, logs, stubDir);
-        Add("GPU 采样", "停掉之后还能为下一批重新起一个",
-            restarted && host.State == "running", $"started={restarted} state={host.State}");
+        Add("GPU 采样", "停掉之后还能为下一批重新起一个（新会话用独立子目录，不覆盖上一批文件）",
+            restarted && host.State == "running"
+            && host.OutputDirectory is not null && host.OutputDirectory != firstSessionDir,
+            $"started={restarted} state={host.State} dir1={firstSessionDir} dir2={host.OutputDirectory}");
         host.Stop("selftest-cleanup");
     }
 }
