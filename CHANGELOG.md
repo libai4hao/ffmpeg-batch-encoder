@@ -1,4 +1,13 @@
-﻿## V3.29.117 — 新增模式「视频 · 动漫归档」：高码率 1080p 番剧钉 x265（2026-12-11）
+﻿## V3.29.118 — GPU 采样三处校正：跟随不参与过滤、AMD video 单独回填、成绩单不跨批（2026-12-11）
+
+- **P1 真机复现**：AMF 1080p 实时编码（ffmpeg 进程的 `engtype_video codec 0` ≈19.7%）时同时跑两个采样器——`-FollowProcessId <空闲 shell>`（队列原来的用法）summary 里 `engines` 为空、`activeSampleCount=0`；不跟随的整卡采样在同一时刻 `video` 峰值 **19.74%**。本机 `Get-Counter` 能枚举 659 个引擎实例，所以 V3.29.117 记的"本机 GPU Engine 计数器不可用"其实是按队列 PID 过滤造成的：连桌面合成器的 3d/copy 都滤掉了，界面上只剩拍数和显存。队列的编码器是 ffmpeg 子进程，队列宿主自己几乎不碰 GPU，两者 PID 天然不同。
+- **`-EngineScope followed|all`（采样器新增）**：`-FollowProcessId` 只负责"宿主还活着吗"的停止判定，引擎统计范围独立。队列固定传 `all`（整卡）；单文件直接跟 ffmpeg 的场景仍用默认 `followed` + `-ProcessName`，行为不变。过滤逻辑抽成 `Get-GpuEnginePidFilter`，`all` 返回空集合、不产生任何 PID 过滤。
+- **AMD 通用 video 不再冒充编码**：`GpuSampleSummary` 增 `PeakVideoPercent`，`FromReport` 把编码与 video 各自保留；TUI 批次行从 `峰值 61.5%` 改为 `编码 61.5% / 视频 19.7%`，日志同口径。旧快照缺该字段按 null 处理，复用判定与编码参数一位不动。
+- **成绩单不跨批**：每次启动新会话先生成 `SessionId`、清空 `Report` 与 `OutputDirectory`；summary 带回 `sessionId`；`Stop` 没有活动进程直接返回 `null`，读 summary 只认本会话 id。`--gpu-sample-dir` 固定目录复用时，上一批或外部写的 JSON 即使更新也会被拒。新增 `HasActiveSession`，`Shutdown` 的兜底不再重复提示"没读到 summary"，也不改已回填的批次。
+- **自检**：`selftest` 核心 **266 → 270**、`--engines` **289 → 293**（新增：宿主传 `-EngineScope all` 且跟随 PID 等于自身、启动失败不回填旧成绩单、目录复用拒收外来会话、AMD video 从报告→快照→TUI 全链路）；`Test-Gpu-Counters.ps1` 实际 **125 → 132 项**（过滤范围纯函数 4 条 + 真实采样记录 `engineScope`/`sessionId` 3 条；此前文档写 117 是漏算了 8 条真实采样，本次一并改正）。契约 142 项不变。
+- **没做的事**：温控与 GPU 限载同时启用时的挂起/恢复组合行为（`NtSuspendProcess` / `NtResumeProcess`）仍需 Windows 真机长跑验证；本轮只做采样链路修复，没有据此改编码路径。`docs/ARCHITECTURE-V3.30.md` 的核对基线仍是 V3.29.20，本轮只同步了它引用的自检项数，没有把旧基线的内容当成现行缺陷。
+
+## V3.29.117 — 新增模式「视频 · 动漫归档」：高码率 1080p 番剧钉 x265（2026-12-11）
 
 - **为什么是"新模式"而不是"改默认"**：2026-12-11 的四点取样曲线（1080p 2.2–2.4 Mbps 与 720p 0.88 Mbps 各取静/动两段，8 点阶梯全真编码）显示——1080p 高码率源上 x265 同码率高 1.4–2 分、AMF 连 x265 阶梯下限都够不到；720p 低码率源上两者打平（±0.3 分）。所以"番剧一律钉 x265"不成立，改成可选档：要高码率 1080p 归档画质就选它，日常仍走 `video-anime` 的 auto（AMF，快 5–10 倍）。
 - **`video-anime-archive`（新增）**：短名 `anime-archive` / `动漫归档`；`encoder: x265`、`videoProfile: movie`（CRF 由 profile 给，不传 AMF QP）、收益门槛 5%。出现在 `queue/modes.json` 与 `Modes.BuiltIn` 两份数据里，顺序排在 `video-anime` 之后，`Modes.Next` 循环随之更新。

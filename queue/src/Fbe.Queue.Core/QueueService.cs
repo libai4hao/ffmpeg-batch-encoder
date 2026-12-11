@@ -161,6 +161,7 @@ public sealed partial class QueueService : IDisposable
     /// </summary>
     private void StopGpuSampler(string reason)
     {
+        var wasActive = _gpuSampler.HasActiveSession;
         GpuSamplerReport? report;
         try { report = _gpuSampler.Stop(reason); }
         catch (Exception ex)
@@ -172,7 +173,8 @@ public sealed partial class QueueService : IDisposable
         if (report is null)
         {
             // 停得太早（首拍还没落地）、采样器被强杀、或这轮根本没起来：一句话说清，不装成功。
-            if (_gpuSampler.State == "stopped" && _gpuSampler.OutputDirectory is { } dir)
+            // 没有活动会话时（批次已收工后的 Shutdown 兜底）不再重复提示，也不回填任何旧数据。
+            if (wasActive && _gpuSampler.State == "stopped" && _gpuSampler.OutputDirectory is { } dir)
             {
                 Raise($"GPU 采样：这次没读到 summary（{reason}），CSV 见 {dir}");
             }
@@ -185,16 +187,7 @@ public sealed partial class QueueService : IDisposable
             {
                 var batch = _snapshot.CurrentBatch;
                 if (batch is null) return;
-                batch.GpuSample = new GpuSampleSummary
-                {
-                    SampleCount = report.SampleCount,
-                    DurationSeconds = report.DurationSeconds,
-                    PeakEncodePercent = report.PeakEncodePercent,
-                    PeakMemoryMb = report.PeakMemoryMb,
-                    MaxTempC = report.MaxTempC,
-                    StopReason = report.StopReason,
-                    CsvPath = report.CsvPath
-                };
+                batch.GpuSample = GpuSampleSummary.FromReport(report);
                 SaveSnapshotSafe("gpu-sample");
             }
             NotifyChanged();

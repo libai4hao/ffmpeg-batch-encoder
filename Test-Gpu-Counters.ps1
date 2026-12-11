@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 117
+# TEST-COUNT: 132
 # GPU 采样脚本测试：解析/聚合/统计三段纯函数必须稳，否则"编码在 GPU 上"这种结论就是编的。
 # 不依赖独显：真实采样只在计数器可用时跑一次，读不到就跳过并说明原因。
 [CmdletBinding()]
@@ -82,6 +82,17 @@ Assert-That ($emptyAgg.Total -eq 0) "空样本总数应为 0"
 $memOnly = Get-GpuEngineAggregate -CounterSamples @((New-Sample $memPath "luid_0x0_0x1_phys_0" 1000))
 Assert-That (-not $memOnly.Available) "只有显存样本时不能声称引擎可用"
 Assert-That ($memOnly.MemorySeen) "只有显存样本也要记下 MemorySeen"
+
+# 引擎过滤范围与"跟随 PID"解耦（V3.29.118）：队列跟的是队列宿主，编码在 ffmpeg 子进程里。
+. ([scriptblock]::Create((Get-FunctionText $sampler "Get-GpuEnginePidFilter")))
+$filterFollowed = @(Get-GpuEnginePidFilter -Scope "followed" -ProcessIds @(25144))
+Assert-That ($filterFollowed.Count -eq 1 -and $filterFollowed[0] -eq 25144) "followed 范围应只保留跟随 PID"
+$filterAll = @(Get-GpuEnginePidFilter -Scope "all" -ProcessIds @(25144))
+Assert-That ($filterAll.Count -eq 0) "all 范围必须不按任何 PID 过滤（否则队列永远看不到 ffmpeg）"
+$filterEmpty = @(Get-GpuEnginePidFilter -Scope "followed" -ProcessIds @(0, -3))
+Assert-That ($filterEmpty.Count -eq 0) "非正 PID 不应进入过滤集合"
+$aggAll = Get-GpuEngineAggregate -CounterSamples $samples -ProcessIds (Get-GpuEnginePidFilter -Scope "all" -ProcessIds @(25144))
+Assert-That ($aggAll.Engine["videoencode"] -eq 78.0 -and $aggAll.Engine["copy"] -eq 1.5) "all 范围应统计到别的进程（ffmpeg）的编码与 Copy"
 
 # --- 3. 统计 ---------------------------------------------------------------------
 . ([scriptblock]::Create((Get-FunctionText $sampler "Get-GpuSampleStatistics")))
@@ -357,7 +368,8 @@ else {
     else {
         $outDir = Join-Path ([IO.Path]::GetTempPath()) ("gpu-live-" + [guid]::NewGuid().ToString("N"))
         try {
-            & $sampler -DurationSeconds 6 -IntervalSeconds 1 -OutputDirectory $outDir -NoThermal | Out-Null
+            & $sampler -DurationSeconds 6 -IntervalSeconds 1 -OutputDirectory $outDir -NoThermal `
+                -EngineScope all -SessionId "test-session" | Out-Null
             $csv = Get-ChildItem -LiteralPath $outDir -Filter "gpu-samples-*.csv" | Select-Object -First 1
             $json = Get-ChildItem -LiteralPath $outDir -Filter "gpu-summary-*.json" | Select-Object -First 1
             Assert-That ($null -ne $csv) "真实采样应写出 CSV"
@@ -371,6 +383,9 @@ else {
             Assert-That ($summary.sampleCount -eq $rows.Count) "汇总的 sampleCount 要与 CSV 行数一致"
             Assert-That ($rows[0].ProcessMatched -eq 1) "不带 -ProcessName 时每行都应标记进程已匹配"
             Assert-That ($null -ne $summary.gpuMemoryMb) "汇总里应有显存统计段"
+            Assert-That ($summary.engineScope -eq "all") "汇总应记录引擎统计范围 all，实际 $($summary.engineScope)"
+            Assert-That ($summary.sessionId -eq "test-session") "汇总应带回会话 ID，实际 $($summary.sessionId)"
+            Assert-That ($summary.follow.engineScope -eq "all") "follow 段也应记录引擎统计范围"
         } finally {
             if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue }
         }

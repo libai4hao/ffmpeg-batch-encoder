@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.117
+Package version: 3.29.118
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.117): 新增模式 video-anime-archive（视频 · 动漫归档，短名 anime-archive / 动漫归档）：钉 x265、沿用 movie profile、不传 AMF QP。依据 2026-12-11 四点取样曲线（1080p 2.2~2.4 Mbps 与 720p 0.88 Mbps 各取静/动两段）：1080p 高码率源上 x265 同码率高 1.4~2 分、AMF 够不到 x265 下限；720p 低码率源上两者打平。video-anime 仍是 auto。selftest 核心 265→266、--engines 288→289；契约 141 项不变。
+Consistency (V3.29.118): 修正队列旁路 GPU 采样三处：① 跟随 PID 只判队列存活，引擎统计固定 -EngineScope all（真机复现：AMF 编码 19.7% 时旧用法 engines 为空）；② GpuSampleSummary 增 PeakVideoPercent，AMD 通用 video 与编码引擎分开展示；③ 每次采样带 SessionId 并在启动时清空 Report，启动失败/目录复用不再回填旧成绩单。selftest 核心 266→270、--engines 289→293；Test-Gpu-Counters 125→132；契约 142 项不变。

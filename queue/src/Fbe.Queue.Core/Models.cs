@@ -710,11 +710,29 @@ public sealed class GpuSampleSummary
     public int SampleCount { get; set; }
     public double DurationSeconds { get; set; }
     public double? PeakEncodePercent { get; set; }
+    /// <summary>
+    /// 通用 video 引擎峰值（V3.29.118）。AMD 只报一个 video 引擎、编解码合并计数，
+    /// 不能塞进 <see cref="PeakEncodePercent"/> 冒充编码占用；两个字段各自可空、各自显示。
+    /// </summary>
+    public double? PeakVideoPercent { get; set; }
     public double? PeakMemoryMb { get; set; }
     public double? MaxTempC { get; set; }
     public string? StopReason { get; set; }
     public string? CsvPath { get; set; }
     public DateTime CapturedUtc { get; set; } = DateTime.UtcNow;
+
+    /// <summary>从一次采样的成绩单生成回填对象（V3.29.118）。编码与通用 video 各自保留，不合并。</summary>
+    public static GpuSampleSummary FromReport(GpuSamplerReport report) => new()
+    {
+        SampleCount = report.SampleCount,
+        DurationSeconds = report.DurationSeconds,
+        PeakEncodePercent = report.PeakEncodePercent,
+        PeakVideoPercent = report.PeakVideoPercent,
+        PeakMemoryMb = report.PeakMemoryMb,
+        MaxTempC = report.MaxTempC,
+        StopReason = report.StopReason,
+        CsvPath = report.CsvPath
+    };
 
     public GpuSampleSummary Clone() => (GpuSampleSummary)MemberwiseClone();
 }

@@ -2541,15 +2541,17 @@ public static class QueueTui
 
     /// <summary>底部汇总：总耗时、成功/跳过/失败/取消/待处理与总数、总节省空间。</summary>
     /// <summary>
-    /// 批次行尾的 GPU 采样摘要（V3.29.116）。没有成绩单时返回空串——这一行本来就是两行卡死的高度，
+    /// 批次行尾的 GPU 采样摘要（V3.29.116 / V3.29.118）。没有成绩单时返回空串——这一行本来就是两行卡死的高度，
     /// 不能为了"没有数据"多占位。读数缺哪个就不写哪个：AMD 常只报 video 不报 videoencode，很多机器没温度探针。
+    /// 编码引擎与通用 video 引擎分开展示：AMD 的 video 把解码也算在内，标成"编码"会误导。
     /// </summary>
     internal static string GpuSampleSuffix(GpuSampleSummary? sample)
     {
         if (sample is null || sample.SampleCount <= 0) return "";
 
         var parts = new List<string>();
-        if (sample.PeakEncodePercent is { } encode) parts.Add($"峰值 {encode:0.#}%");
+        if (sample.PeakEncodePercent is { } encode) parts.Add($"编码 {encode:0.#}%");
+        if (sample.PeakVideoPercent is { } video) parts.Add($"视频 {video:0.#}%");
         if (sample.PeakMemoryMb is { } mem) parts.Add($"显存 {mem / 1024:0.0} GB");
         if (sample.MaxTempC is { } temp) parts.Add($"{temp:0.#}℃");
 

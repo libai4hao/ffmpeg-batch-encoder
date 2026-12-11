@@ -191,10 +191,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 266;
+    public const int CoreCheckCount = 270;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 289;
+    public const int EngineCheckCount = 293;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -4899,11 +4899,16 @@ public static class SelfTest
                 [int]$IntervalSeconds = 1,
                 [int]$FollowProcessId = 0,
                 [int]$FollowGraceSeconds = 3,
+                [string]$EngineScope = 'followed',
+                [string]$SessionId = '',
                 [string]$OutputDirectory = '',
                 [string]$StopFilePath = ''
             )
             # V3.29.116 桩：跟真脚本一样看哨兵文件收尾，收尾时写一份 summary，
             # 这样自检验的是"优雅停止 → 读到成绩单"的真链路，而不是喂一段假 JSON。
+            # V3.29.118：把宿主传进来的 PID/范围/会话号落盘，自检据此确认"跟随"和"统计"已经分开。
+            Set-Content -LiteralPath (Join-Path $OutputDirectory 'invocation.txt') -Value @(
+                "pid=$FollowProcessId", "scope=$EngineScope", "session=$SessionId")
             $i = 0
             while ($i -lt $DurationSeconds) {
                 if ($StopFilePath -and (Test-Path -LiteralPath $StopFilePath)) { break }
@@ -4913,7 +4918,12 @@ public static class SelfTest
             @{
                 sampleCount = 2
                 durationSeconds = 1.2
-                engines = @{ videoencode = @{ Count = 2; Mean = 40; P95 = 60; Max = 61.5 } }
+                sessionId = $SessionId
+                engineScope = $EngineScope
+                engines = @{
+                    videoencode = @{ Count = 2; Mean = 40; P95 = 60; Max = 61.5 }
+                    video = @{ Count = 2; Mean = 12; P95 = 18; Max = 19.7 }
+                }
                 gpuMemoryMb = @{ Count = 2; Mean = 5000; P95 = 6000; Max = 6144 }
                 thermal = @{ hotspotC = @{ Count = 0; Mean = $null; P95 = $null; Max = $null } }
                 follow = @{ stopReason = 'stop-file' }
@@ -4928,35 +4938,123 @@ public static class SelfTest
             && File.Exists(Path.Combine(stubDir, "sampler.log")),
             $"started={started} state={host.State} dir={host.OutputDirectory}");
 
+        // V3.29.118：队列跟的是自己的 PID（判断何时停），引擎统计必须整卡（-EngineScope all），
+        // 两者不能再共用一个 PID——编码在 ffmpeg 子进程里，按队列 PID 过滤会把编码负载滤光。
+        var invocationPath = Path.Combine(stubDir, "invocation.txt");
+        for (var wait = 0; wait < 40 && !File.Exists(invocationPath); wait++) Thread.Sleep(50);
+        var invocation = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (File.Exists(invocationPath))
+        {
+            foreach (var line in File.ReadAllLines(invocationPath))
+            {
+                var at = line.IndexOf('=');
+                if (at > 0) invocation[line[..at].Trim()] = line[(at + 1)..].Trim();
+            }
+        }
+        invocation.TryGetValue("pid", out var pidArg);
+        invocation.TryGetValue("scope", out var scopeArg);
+        invocation.TryGetValue("session", out var sessionArg);
+        Add("GPU 采样", "跟随 PID 只用于存活判定，GPU 引擎统计按整卡（-EngineScope all + 每次会话 ID）",
+            pidArg == Environment.ProcessId.ToString()
+            && scopeArg == "all"
+            && !string.IsNullOrEmpty(sessionArg) && sessionArg.Length >= 8,
+            invocation.Count == 0 ? "<没有 invocation.txt>" :
+                $"pid={pidArg} scope={scopeArg} session={sessionArg} hostPid={Environment.ProcessId}");
+
         var stoppedReport = host.Stop("selftest");
         Add("GPU 采样", "停止后状态落 stopped 且进程已退出",
             host.State == "stopped" && !host.IsRunning,
             $"state={host.State} detail={host.Detail}");
 
-        Add("GPU 采样", "优雅停止后读回 summary（采样拍数/编码峰值/显存/停止原因），Max 为 null 也不整份作废",
+        Add("GPU 采样", "优雅停止后读回 summary（拍数/编码峰值/通用 video 峰值/显存/停止原因），Max 为 null 也不整份作废",
             stoppedReport is not null && stoppedReport.SampleCount == 2
             && Math.Abs((stoppedReport.PeakEncodePercent ?? 0) - 61.5) < 0.01
+            && Math.Abs((stoppedReport.PeakVideoPercent ?? 0) - 19.7) < 0.01
             && Math.Abs((stoppedReport.PeakMemoryMb ?? 0) - 6144) < 0.01
             && stoppedReport.MaxTempC is null
             && stoppedReport.StopReason == "stop-file",
             stoppedReport is null
                 ? "<没有成绩单>"
-                : $"拍={stoppedReport.SampleCount} 峰值={stoppedReport.PeakEncodePercent} 显存={stoppedReport.PeakMemoryMb} 温度={stoppedReport.MaxTempC?.ToString() ?? "<null>"} 原因={stoppedReport.StopReason}");
+                : $"拍={stoppedReport.SampleCount} 编码={stoppedReport.PeakEncodePercent} 视频={stoppedReport.PeakVideoPercent} 显存={stoppedReport.PeakMemoryMb} 温度={stoppedReport.MaxTempC?.ToString() ?? "<null>"} 原因={stoppedReport.StopReason}");
 
         var sampleSuffix = QueueTui.GpuSampleSuffix(new GpuSampleSummary
         {
             SampleCount = 12,
             PeakEncodePercent = 61.5,
+            PeakVideoPercent = 19.7,
             PeakMemoryMb = 6144,
             MaxTempC = 73.5
         });
-        Add("GPU 采样", "批次行摘要按拍数/峰值/显存/温度顺序拼，缺的读数不占位",
-            sampleSuffix.Contains("12 拍") && sampleSuffix.Contains("峰值 61.5%")
+        Add("GPU 采样", "批次行摘要按拍数/编码/视频/显存/温度顺序拼，缺的读数不占位",
+            sampleSuffix.Contains("12 拍") && sampleSuffix.Contains("编码 61.5%")
+            && sampleSuffix.Contains("视频 19.7%")
             && sampleSuffix.Contains("显存 6.0 GB") && sampleSuffix.Contains("73.5℃")
             && QueueTui.GpuSampleSuffix(null) == ""
             && QueueTui.GpuSampleSuffix(new GpuSampleSummary { SampleCount = 1, PeakMemoryMb = 2048 })
                 == "    GPU 1 拍 / 显存 2.0 GB",
             sampleSuffix.Trim());
+
+        // V3.29.118：第一批成功、第二批启动失败（输出路径是个文件）——第二批绝不能捡第一批的成绩单。
+        var blockedDir = Path.Combine(work, "gpu-blocked-dir");
+        File.WriteAllText(blockedDir, "not a directory");
+        var blockedStarted = host.EnsureStarted(stubRepo, runner.PwshPath, logs, blockedDir);
+        var staleReport = host.Stop("batch-2");
+        Add("GPU 采样", "上一批成功、这一批启动失败时 Stop 返回 null，不回填旧成绩单",
+            !blockedStarted && host.State == "start-failed" && staleReport is null
+            && host.Report is null,
+            $"started={blockedStarted} state={host.State} report={(staleReport is null ? "<null>" : staleReport.SampleCount.ToString())}");
+        File.Delete(blockedDir);
+
+        // V3.29.118：固定 --gpu-sample-dir 时目录会复用。别人（上一批/外部）写的 summary 即使更新，
+        // 只要 sessionId 对不上就不能当本次成绩。
+        var foreignRepo = Path.Combine(work, "gpu-foreign-repo");
+        Directory.CreateDirectory(foreignRepo);
+        File.WriteAllText(Path.Combine(foreignRepo, "Measure-Gpu-Counters.ps1"), """
+            param(
+                [int]$DurationSeconds = 10,
+                [int]$IntervalSeconds = 1,
+                [int]$FollowProcessId = 0,
+                [int]$FollowGraceSeconds = 3,
+                [string]$EngineScope = 'followed',
+                [string]$SessionId = '',
+                [string]$OutputDirectory = '',
+                [string]$StopFilePath = ''
+            )
+            while (-not ($StopFilePath -and (Test-Path -LiteralPath $StopFilePath))) { Start-Sleep -Milliseconds 200 }
+            @{
+                sampleCount = 99
+                durationSeconds = 1
+                sessionId = 'foreign-session'
+                engines = @{ video = @{ Count = 1; Mean = 99; P95 = 99; Max = 99 } }
+                follow = @{ stopReason = 'stop-file' }
+            } | ConvertTo-Json -Depth 5 |
+                Set-Content -LiteralPath (Join-Path $OutputDirectory 'gpu-summary-20260101-000001.json')
+            """);
+        var foreignDir = Path.Combine(work, "gpu-foreign-out");
+        var foreignStarted = host.EnsureStarted(foreignRepo, runner.PwshPath, logs, foreignDir);
+        var foreignReport = host.Stop("batch-3");
+        Add("GPU 采样", "目录复用时会话 ID 对不上的 summary 不被当成本批成绩",
+            foreignStarted && foreignReport is null,
+            $"started={foreignStarted} report={(foreignReport is null ? "<null>" : foreignReport.SampleCount.ToString())}");
+
+        // V3.29.118：AMD 通用 video 指标从成绩单 → 回填对象 → 快照落盘 → TUI 全链路都要在。
+        var videoReport = new GpuSamplerReport(12, 60, null, 19.7, 2.1, 6144, null, "batch-done", null, null);
+        var videoSummary = GpuSampleSummary.FromReport(videoReport);
+        var store = new QueueStore(Path.Combine(work, "gpu-persist"));
+        var persistSnapshot = new QueueSnapshot { SchemaVersion = QueueStore.CurrentSchemaVersion };
+        persistSnapshot.History.Add(new Batch { GpuSample = videoSummary });
+        store.Save(persistSnapshot);
+        var persisted = store.Load().History.Single().GpuSample;
+        var videoSuffix = QueueTui.GpuSampleSuffix(persisted);
+        Add("GPU 采样", "AMD 通用 video 从成绩单回填、落快照到 TUI 都保留为独立指标",
+            videoSummary.PeakEncodePercent is null
+            && Math.Abs((videoSummary.PeakVideoPercent ?? 0) - 19.7) < 0.01
+            && persisted is not null
+            && Math.Abs((persisted.PeakVideoPercent ?? 0) - 19.7) < 0.01
+            && videoSuffix.Contains("视频 19.7%") && !videoSuffix.Contains("编码"),
+            persisted is null
+                ? "<没有落盘>"
+                : $"编码={persisted.PeakEncodePercent?.ToString() ?? "<null>"} 视频={persisted.PeakVideoPercent} 行={videoSuffix.Trim()}");
 
         var restarted = host.EnsureStarted(stubRepo, runner.PwshPath, logs, stubDir);
         Add("GPU 采样", "停掉之后还能为下一批重新起一个",

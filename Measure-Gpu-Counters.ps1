@@ -44,6 +44,18 @@
     still written (follow.stopReason = stop-file). Used by the queue, which would otherwise have to
     kill the sampler and lose the summary.
 
+.PARAMETER EngineScope
+    Which processes the GPU Engine counters are filtered to. "followed" (default) keeps the old
+    behaviour: only the followed process(es) count, which is right when the sampler follows ffmpeg
+    itself. "all" aggregates every process (whole-GPU). The queue uses "all": it follows its own
+    process only to know when to stop, while the encoding happens in ffmpeg child processes, so
+    filtering engine rows by the queue PID would report an idle GPU during a GPU-bound encode.
+
+.PARAMETER SessionId
+    Opaque label written into the summary (top-level sessionId). The queue stamps one per batch and
+    only accepts a summary carrying the id it launched, so a reused output directory or a leftover
+    summary from an earlier batch can never be back-filled into the current batch.
+
 .PARAMETER IntervalSeconds
     Target spacing between samples. Effective spacing is max(this, ~2 s counter query).
 
@@ -90,6 +102,12 @@ param(
     [ValidateRange(0, 2147483647)][int]$FollowProcessId = 0,
     [switch]$FollowProcessName,
     [ValidateRange(0, 3600)][int]$FollowGraceSeconds = 3,
+    # V3.29.118：跟随 PID 与引擎统计 PID 分开。之前两者共用 -FollowProcessId，队列跟的是队列
+    # 自己、编码在 ffmpeg 子进程里，过滤后编码负载一条都进不来（真机实测：AMF 编码 19.7%，
+    # 跟随模式下 engines 为空）。队列级采样走 -EngineScope all。
+    [ValidateSet("followed", "all")][string]$EngineScope = "followed",
+    # V3.29.118：本次采样会话的标签，写进 summary；宿主只认自己起的那个会话，防止旧成绩单串批。
+    [string]$SessionId = "",
     # V3.29.116：优雅停止。宿主（队列）在收工写这个哨兵文件，采样器看到就跳出循环、照常写 summary；
     # 直接 Kill 的进程只剩 CSV，没有 summary，回填就无从谈起。
     [string]$StopFilePath = "",
@@ -146,6 +164,17 @@ function ConvertFrom-GpuEngineInstanceName {
     $pidValue = 0
     if ($InstanceName -match 'pid_(\d+)') { $pidValue = [int]$Matches[1] }
     return [pscustomobject]@{ Pid = $pidValue; EngType = $engType; Instance = $InstanceName }
+}
+
+
+function Get-GpuEnginePidFilter {
+    # V3.29.118：引擎统计的 PID 过滤只由 -EngineScope 决定，与"跟随谁判存活"彻底解耦。
+    # followed：只看跟随进程（单文件直接跟 ffmpeg 时仍是对的）；all：整卡，不按进程过滤。
+    # 队列级采样必须用 all——它跟的是队列宿主 PID，编码却发生在 ffmpeg 子进程里。
+    [CmdletBinding()]
+    param([string]$Scope = "followed", [int[]]$ProcessIds = @())
+    if ($Scope -eq "all") { return @() }
+    return @($ProcessIds | Where-Object { $_ -gt 0 })
 }
 
 
@@ -682,14 +711,18 @@ try {
             # desktop compositor alone shows 5-10% 3D and would be misread as the encoder's own load.
             $processMatched = $processIds.Count -gt 0
         }
-        if ($processMatched) {
+        # V3.29.118：是否采样看 EngineScope；按哪些 PID 过滤引擎只看 EngineScope。
+        # 队列场景（EngineScope=all）即使跟随的宿主 PID 已退出，宽限窗口里仍可继续看整卡。
+        $enginePidFilter = Get-GpuEnginePidFilter -Scope $EngineScope -ProcessIds $processIds
+        $shouldSample = ($EngineScope -eq "all") -or $processMatched
+        if ($shouldSample) {
             # Get-Counter intermittently throws "the data in one of the samples is not valid" when an
             # instance disappears between enumeration and read (an encoder process exiting mid-query).
             # One retry is enough; a still-failing sample is recorded as a gap instead of aborting.
             for ($attempt = 1; $attempt -le 2; $attempt++) {
                 try {
                     $counter = Get-Counter -Counter @('\GPU Engine(*)\Utilization Percentage', '\GPU Adapter Memory(*)\Dedicated Usage') -MaxSamples 1 -ErrorAction Stop
-                    $aggregate = Get-GpuEngineAggregate -CounterSamples @($counter.CounterSamples) -ProcessIds $processIds
+                    $aggregate = Get-GpuEngineAggregate -CounterSamples @($counter.CounterSamples) -ProcessIds $enginePidFilter
                     if ($aggregate.Available) { $engineSeenAny = $true }
                     break
                 } catch {
@@ -802,6 +835,9 @@ $summary = [ordered]@{
     statisticsOverRows = if ($activeRows.Count -gt 0) { "active" } else { "all" }
     unmatchedSamples   = $unmatchedSamples
     processName        = $ProcessName
+    # V3.29.118：引擎统计的范围（followed / all）与本次会话标签。宿主据此确认"这份成绩单是我起的"。
+    engineScope        = $EngineScope
+    sessionId          = $SessionId
     engineSamplesSeen  = $engineSeenAny
     countersAvailable  = $engineSeenAny
     engines            = $engineStats
@@ -823,9 +859,10 @@ $summary = [ordered]@{
         processName    = $(if ($FollowProcessName) { $ProcessName } else { "" })
         graceSeconds   = [int]$FollowGraceSeconds
         stopReason     = [string]$followReason
+        engineScope    = [string]$EngineScope
     }
     csv                = $csvPath
-    interpretation     = "数值是同一引擎类型下所有实例之和（超 100 = 多引擎/跨进程叠加）。Windows 通常给 3d / videodecode / videoencode / copy 四类：videodecode 明显非 0 才说明解码在 GPU 上，3d 在软解路径上通常是帧上传的开销。AMD RX 6000 这类驱动只报一个 video 引擎，编码与解码合并计数，此时只能看 video 是否被打满，无法区分编解码。启用 -ProcessName ffmpeg 可只看编码进程，排除浏览器/桌面合成的干扰。"
+    interpretation     = "数值是同一引擎类型下所有实例之和（超 100 = 多引擎/跨进程叠加）。Windows 通常给 3d / videodecode / videoencode / copy 四类：videodecode 明显非 0 才说明解码在 GPU 上，3d 在软解路径上通常是帧上传的开销。AMD RX 6000 这类驱动只报一个 video 引擎（Windows 11 上实例名是 video codec / video decode，同样归到 video），编码与解码合并计数，此时只能看 video 是否被打满，无法区分编解码。单文件跟随用 -EngineScope followed（默认，配合 -ProcessName ffmpeg 排除浏览器/桌面合成）；队列级采样用 -EngineScope all 统计整卡，因为编码在 ffmpeg 子进程里、跟随的却是队列宿主。"
 }
 [IO.File]::WriteAllText($summaryPath, ($summary | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
 

@@ -43,8 +43,18 @@ public sealed record GpuSamplerReport(
     public string? Describe()
     {
         var parts = new List<string> { $"{SampleCount} 拍" };
-        var peak = PeakEncodePercent ?? PeakVideoPercent;
-        if (peak is not null) parts.Add($"GPU 峰值 {peak.Value:0.#}%");
+        // V3.29.118：编码引擎与通用 video 引擎分开报。AMD 只报 video（编解码合并），
+        // 把 19.7% 写成"编码峰值"会把解码负载也算到编码头上；两个都有且不同就各写各的。
+        if (PeakEncodePercent is { } encode && PeakVideoPercent is { } video
+            && Math.Abs(encode - video) > 0.05)
+        {
+            parts.Add($"编码 {encode:0.#}%");
+            parts.Add($"视频 {video:0.#}%");
+        }
+        else if ((PeakEncodePercent ?? PeakVideoPercent) is { } peak)
+        {
+            parts.Add($"GPU 峰值 {peak:0.#}%");
+        }
         if (PeakMemoryMb is not null) parts.Add($"显存 {PeakMemoryMb.Value / 1024:0.0} GB");
         if (MaxTempC is not null) parts.Add($"{MaxTempC.Value:0.#}℃");
         return parts.Count <= 1 ? null : string.Join(" · ", parts);
@@ -84,6 +94,8 @@ public sealed class GpuSamplerHost : IDisposable
     private string _state = "disabled";
     private string? _detail;
     private string? _outputDirectory;
+    /// <summary>当前采样会话的标签（V3.29.118）：写进 summary，读回时必须对得上。</summary>
+    private string? _sessionId;
 
     public GpuSamplerHost(Action<string>? log = null)
     {
@@ -139,6 +151,10 @@ public sealed class GpuSamplerHost : IDisposable
         {
             _state = "disabled";
             _detail = null;
+            // 关掉功能也不能把上一轮的成绩单留着：Stop 一旦回填就会串批。
+            Report = null;
+            _sessionId = null;
+            _outputDirectory = null;
             return false;
         }
 
@@ -146,6 +162,12 @@ public sealed class GpuSamplerHost : IDisposable
 
         // 上一次的残骸（已退出）先收干净，避免句柄攒着。
         CleanupLocked();
+
+        // V3.29.118：新会话开始前清空旧成绩单。启动失败（目录不可写、脚本缺失）时
+        // Report 保持 null，Stop 才不会把上一批的报告写进这一批。
+        Report = null;
+        _sessionId = null;
+        _outputDirectory = null;
 
         if (!OperatingSystem.IsWindows())
         {
@@ -180,6 +202,9 @@ public sealed class GpuSamplerHost : IDisposable
             return false;
         }
 
+        // 会话标签在真正启动前生成；summary 里必须带回它，Stop 才认这份成绩单。
+        var sessionId = Guid.NewGuid().ToString("N")[..12];
+
         var psi = new ProcessStartInfo
         {
             FileName = pwshPath,
@@ -196,8 +221,12 @@ public sealed class GpuSamplerHost : IDisposable
                      "-NoProfile", "-File", script,
                      "-DurationSeconds", DurationCapSeconds.ToString(),
                      "-IntervalSeconds", IntervalSeconds.ToString(),
+                     // 这个 PID 只用于"队列还活着吗"的停止判定；不能同时拿去过滤 GPU Engine。
+                     // 编码发生在 ffmpeg 子进程里，按队列 PID 过滤会把编码负载整条丢掉（V3.29.118）。
                      "-FollowProcessId", Environment.ProcessId.ToString(),
                      "-FollowGraceSeconds", GraceSeconds.ToString(),
+                     "-EngineScope", "all",
+                     "-SessionId", sessionId,
                      "-OutputDirectory", dir,
                      "-StopFilePath", Path.Combine(dir, StopFileName)
                  })
@@ -231,6 +260,7 @@ public sealed class GpuSamplerHost : IDisposable
             _process = process;
             _sink = sink;
             _outputDirectory = dir;
+            _sessionId = sessionId;
             _state = "running";
             _detail = null;
         }
@@ -250,24 +280,35 @@ public sealed class GpuSamplerHost : IDisposable
     /// <summary>最近一次 <see cref="Stop"/> 读回来的成绩单（没读到就是 null）。</summary>
     public GpuSamplerReport? Report { get; private set; }
 
+    /// <summary>当前是否有一次采样会话在跑（进程已起、还没 Stop）。队列用它决定"没读到 summary"要不要提示。</summary>
+    public bool HasActiveSession
+    {
+        get { lock (_gate) return _process is not null; }
+    }
+
     /// <summary>
     /// 停采样器。队列还在跑但批次已收工、或者进程要退出时调用。
     /// V3.29.116 起先写哨兵文件让它**自己收尾**：强杀的进程不会写 summary，那个 JSON 是回填的唯一来源。
     /// 一次采样最长约 IntervalSeconds + 一次计数器查询，所以最多等 <see cref="StopWaitSeconds"/> 秒；
     /// 还没退才 Kill——此时只剩 CSV，成绩单为空，调用方按"这次没采样数据"处理。
+    /// V3.29.118：没有活动会话时返回 null，绝不把上一批的 <see cref="Report"/> 再交出去；
+    /// 读 summary 时还要求 sessionId 与本次启动的一致，复用的目录里旧 JSON 不会被当成这一批的。
     /// </summary>
     public GpuSamplerReport? Stop(string reason)
     {
         string? dir;
+        string? sessionId;
         lock (_gate)
         {
             if (_process is null)
             {
                 if (Options.Enabled && _state == "running") _state = "stopped";
-                return Report;
+                Report = null;
+                return null;
             }
 
             dir = _outputDirectory;
+            sessionId = _sessionId;
         }
 
         if (!string.IsNullOrWhiteSpace(dir))
@@ -308,58 +349,81 @@ public sealed class GpuSamplerHost : IDisposable
         GpuSamplerReport? report = null;
         for (var attempt = 0; attempt < 10 && report is null; attempt++)
         {
-            report = TryReadSummary(dir);
+            report = TryReadSummary(dir, sessionId);
             if (report is null) Thread.Sleep(200);
         }
 
         Report = report;
+        lock (_gate) _sessionId = null;
         return report;
     }
 
     /// <summary>
-    /// 读采样目录里最新的 summary JSON。采样器正常收尾才写这个文件，所以读不到就是 null。
+    /// 读采样目录里属于本次会话的 summary JSON。采样器正常收尾才写这个文件，所以读不到就是 null。
+    /// V3.29.118：给了 <paramref name="sessionId"/> 就只认带回同一个 id 的文件——同一目录重复使用
+    /// （<c>--gpu-sample-dir</c> 固定目录）时，上一批的 summary 不会被当成本批成绩。
     /// 字段名大小写以脚本的 <c>[ordered]@{}</c> 为准（camelCase 外壳 + Count/Mean/P95/Max 内层），
     /// 这里统一按不区分大小写取，免得脚本改一处大小写就静默失效。
     /// </summary>
-    internal static GpuSamplerReport? TryReadSummary(string directory)
+    internal static GpuSamplerReport? TryReadSummary(string directory, string? sessionId = null)
     {
         try
         {
-            var newest = new DirectoryInfo(directory)
+            var files = new DirectoryInfo(directory)
                 .GetFiles("gpu-summary-*.json")
-                .OrderByDescending(f => f.LastWriteTimeUtc)
-                .FirstOrDefault();
-            if (newest is null) return null;
+                .OrderByDescending(f => f.LastWriteTimeUtc);
 
-            using var doc = JsonDocument.Parse(File.ReadAllText(newest.FullName));
-            var root = doc.RootElement;
+            foreach (var file in files)
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(file.FullName));
+                    var root = doc.RootElement;
+                    var found = Text(Prop(root, "sessionId"));
+                    if (!string.IsNullOrEmpty(sessionId)
+                        && !string.Equals(found, sessionId, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
 
-            var engines = Prop(root, "engines");
-            double? peakEncode = StatsMax(engines, "videoencode");
-            double? peakVideo = StatsMax(engines, "video");
-            double? peak3d = StatsMax(engines, "3d");
+                    return BuildReport(file, root);
+                }
+                catch
+                {
+                    // 这一份读不动（半截文件、字段类型变了）就看下一份，不让一份坏文件废掉整次采样。
+                }
+            }
 
-            double? maxTemp = StatsMax(Prop(root, "thermal"), "hotspotC")
-                              ?? StatsMax(Prop(root, "thermal"), "edgeC")
-                              ?? StatsMax(root, "thermalC");
-
-            return new GpuSamplerReport(
-                SampleCount: Number(Prop(root, "sampleCount")) is { } n ? (int)n : 0,
-                DurationSeconds: Number(Prop(root, "durationSeconds")) ?? 0,
-                PeakEncodePercent: peakEncode,
-                PeakVideoPercent: peakVideo,
-                Peak3dPercent: peak3d,
-                PeakMemoryMb: StatsMax(root, "gpuMemoryMb"),
-                MaxTempC: maxTemp,
-                StopReason: Text(Prop(Prop(root, "follow"), "stopReason")),
-                CsvPath: Text(Prop(root, "csv")),
-                SummaryPath: newest.FullName);
+            return null;
         }
         catch
         {
-            // 读到半个文件、字段类型变了，都只当"这次没有成绩单"。
             return null;
         }
+    }
+
+    private static GpuSamplerReport BuildReport(FileInfo file, JsonElement root)
+    {
+        var engines = Prop(root, "engines");
+        double? peakEncode = StatsMax(engines, "videoencode");
+        double? peakVideo = StatsMax(engines, "video");
+        double? peak3d = StatsMax(engines, "3d");
+
+        double? maxTemp = StatsMax(Prop(root, "thermal"), "hotspotC")
+                          ?? StatsMax(Prop(root, "thermal"), "edgeC")
+                          ?? StatsMax(root, "thermalC");
+
+        return new GpuSamplerReport(
+            SampleCount: Number(Prop(root, "sampleCount")) is { } n ? (int)n : 0,
+            DurationSeconds: Number(Prop(root, "durationSeconds")) ?? 0,
+            PeakEncodePercent: peakEncode,
+            PeakVideoPercent: peakVideo,
+            Peak3dPercent: peak3d,
+            PeakMemoryMb: StatsMax(root, "gpuMemoryMb"),
+            MaxTempC: maxTemp,
+            StopReason: Text(Prop(Prop(root, "follow"), "stopReason")),
+            CsvPath: Text(Prop(root, "csv")),
+            SummaryPath: file.FullName);
     }
 
     private static JsonElement? Prop(JsonElement? parent, string name)
