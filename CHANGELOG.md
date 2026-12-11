@@ -1,4 +1,16 @@
-﻿## V3.29.115 — 队列侧旁路 GPU 采样：跑批的时候顺手记一条时间线（2026-12-11）
+﻿## V3.29.116 — 采样成绩回填批次：批次行尾直接显示峰值占用/显存/温度（2026-12-11）
+
+- **要解决的问题**：V3.29.115 只把采样器挂上去，CSV 是写出来了，但结果"在磁盘上，界面里看不见"；面板上算的那个峰值得事后去翻 CSV。而采样器只在**正常收尾**时写 `gpu-summary-*.json`，宿主此前是直接 `Kill`——summary 永远拿不到。
+- **`-StopFilePath <文件>`（采样器新增）**：每拍开头先看这个哨兵在不在，在就跳出循环、照常写 summary，`follow.stopReason` 记 `stop-file`。这是"优雅停止"的唯一通道，也是宿主拿得到成绩单的前提。
+- **`GpuSamplerHost.Stop` 改优雅停止**：先写 `sampler.stop`，最多等 12 秒让它自己走完当前这一拍；超时才 Kill 兜底（此时只剩 CSV、没有成绩单）。收尾后读最新的 `gpu-summary-*.json` 得到 `GpuSamplerReport`（拍数、编码引擎峰值、显存峰值、最高温度、停止原因、CSV 路径）。启动前顺手删掉上一轮残留的哨兵，免得新采样器一起来就收工。
+- **回填到批次**：`Batch` 新增可空 `GpuSample`（`GpuSampleSummary`），随快照一起持久化；`QueueService.StopGpuSampler` 在批次收工时写回并发一句 `GPU 采样：12 拍 · GPU 峰值 87% · 显存 6.1 GB · 73℃`。回填失败、保存失败都不动批次——这是旁路。
+- **TUI**：`QueueTui.GpuSampleSuffix` 把摘要拼在批次行第二行末尾（`GPU 12 拍 / 峰值 61.5% / 显存 6.0 GB / 73.5℃`）。仍只占两行；没成绩单就空着。读数缺哪个写哪个——AMD 老驱动只报 `video`、多数机器没有温度探针，缺的数不显示成 0。
+- **自检**：`selftest` 核心 **263 → 265 项**（新增「优雅停止后读回 summary」「批次行摘要按序拼、缺读数不占位」；桩脚本改成跟真脚本一样看哨兵再写 summary，验的是真链路），`--engines` 286 不变。`Test-Gpu-Counters.ps1` 114 → **117 项**（真起子进程、写哨兵、20 秒内自退、summary 记 `stop-file`）。契约 141 项不变。
+- **实测**（台式机）：真采样器起一个 60 秒上限的会话，3 秒后写哨兵 → 约 1 秒内退出，summary 里 `stopReason=stop-file`，CSV 与拍数不丢。
+- **踩到的坑**：`JsonElement.TryGetDouble` / `TryGetInt32` 在 `Null` 元素上不是返回 `false`，而是抛 `InvalidOperationException`——没有温度探针时 `thermal.hotspotC.Max` 就是 `null`，整份成绩单直接读不出来（真机上先是"回填永远是 null"，日志里才看到这条）。改成先判 `ValueKind == Number` 再取值；自检桩脚本也把 `Max` 写成 `$null`，把这条坑钉住。
+- 已知边界：批次跑得很短（<5 秒，首拍还没落地）时成绩单里 `sampleCount` 可能是 0，批次行不显示这一段；`sampler.stop` 是文件哨兵，同一目录重复使用时靠启动前清理保证不复用旧哨兵。
+
+## V3.29.115 — 队列侧旁路 GPU 采样：跑批的时候顺手记一条时间线（2026-12-11）
 
 - **两块拼上但不重叠**：引擎里的 `-GpuUtilObserve` / `-GpuUtilWatchdog` 是**实时保护**，只看单个文件的编码窗口；独立采样器写的是**整批时间线**（批次之间的空档、整批温升、显存爬坡）。以前要复盘就得另开一个窗口敲命令、还得猜时长或抄 PID。
 - **`--gpu-sample` / `--gpu-sample-dir <目录>`（新增，默认关）**：队列起一个 `Measure-Gpu-Counters.ps1`，用上一版的 `-FollowProcessId` 跟随**队列自己的进程**——整批收工或队列退出自动停，`-DurationSeconds 12h` 只是兜底。CSV 默认落 `<-log-dir>\gpu-samples\<批次Id>\`，`--gpu-sample-dir` 可改落点（给了它就等于打开开关）。

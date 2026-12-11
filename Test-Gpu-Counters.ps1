@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 114
+# TEST-COUNT: 117
 # GPU 采样脚本测试：解析/聚合/统计三段纯函数必须稳，否则"编码在 GPU 上"这种结论就是编的。
 # 不依赖独显：真实采样只在计数器可用时跑一次，读不到就跳过并说明原因。
 [CmdletBinding()]
@@ -325,6 +325,29 @@ try {
     if (Test-Path -LiteralPath $followDir) { Remove-Item -LiteralPath $followDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+# 停止文件（V3.29.116）：宿主写哨兵就收尾。这是队列唯一能拿到 summary 的途径——强杀不写 summary。
+$stopDir = Join-Path ([IO.Path]::GetTempPath()) ("gpu-stopfile-" + [guid]::NewGuid().ToString("N"))
+$stopProc = $null
+New-Item -ItemType Directory -Path $stopDir -Force | Out-Null
+try {
+    $stopFile = Join-Path $stopDir "sampler.stop"
+    $stopProc = Start-Process -FilePath "pwsh" -PassThru -WindowStyle Hidden -ArgumentList @(
+        "-NoProfile", "-File", $sampler, "-DurationSeconds", "60", "-IntervalSeconds", "1",
+        "-OutputDirectory", $stopDir, "-StopFilePath", $stopFile, "-NoThermal")
+    Start-Sleep -Seconds 3
+    Set-Content -LiteralPath $stopFile -Value "test" -NoNewline
+    $stopExited = $stopProc.WaitForExit(20000)
+    Assert-That ($stopExited) "写停止文件后采样器应在 20 秒内自己退出（单拍上界约 4 秒）"
+    $stopJson = Get-ChildItem -LiteralPath $stopDir -Filter "gpu-summary-*.json" | Select-Object -First 1
+    $stopSummary = if ($stopJson) { Get-Content -LiteralPath $stopJson.FullName -Raw | ConvertFrom-Json } else { $null }
+    Assert-That ($null -ne $stopSummary) "优雅停止也必须写出汇总 JSON（被强杀的进程才只留 CSV）"
+    Assert-That ($null -ne $stopSummary -and $stopSummary.follow.stopReason -eq "stop-file") `
+        "汇总里的停止原因应为 stop-file，实际 $(if ($stopSummary) { $stopSummary.follow.stopReason } else { '没有汇总' })"
+} finally {
+    if ($stopProc -and -not $stopProc.HasExited) { try { $stopProc.Kill($true) } catch { } }
+    if (Test-Path -LiteralPath $stopDir) { Remove-Item -LiteralPath $stopDir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 # --- 6. 真实采样（可选） ---------------------------------------------------------
 $liveSkipped = $false
 if ($SkipLive) { $liveSkipped = $true }
@@ -355,7 +378,7 @@ else {
 }
 
 $tail = if ($liveSkipped) { "真实采样跳过（本机没有 GPU Engine 计数器或显式 -SkipLive）" } else { "真实采样已跑一次" }
-Write-Host "GPU 采样测试通过：实例名解析（3D/解码/编码/Copy/下划线写法/非引擎行）、按引擎类型跨实例求和、未知名与 AMD 通用 video 引擎都保留、pid 过滤、显存取最大值、均值/P95/峰值、温度探针字段回退、HWiNFO 共享内存解析（头部给出的元素长度 392/460 与旧版 316/320、值区偏移自洽推导、℃ 单位、签名校验、合成映射端到端）；$tail。（$passed 项断言）" -ForegroundColor Green
+Write-Host "GPU 采样测试通过：实例名解析（3D/解码/编码/Copy/下划线写法/非引擎行）、按引擎类型跨实例求和、未知名与 AMD 通用 video 引擎都保留、pid 过滤、显存取最大值、均值/P95/峰值、温度探针字段回退、停止文件收尾写汇总、HWiNFO 共享内存解析（头部给出的元素长度 392/460 与旧版 316/320、值区偏移自洽推导、℃ 单位、签名校验、合成映射端到端）；$tail。（$passed 项断言）" -ForegroundColor Green
 
 
 

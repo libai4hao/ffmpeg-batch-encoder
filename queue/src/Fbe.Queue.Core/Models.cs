@@ -595,6 +595,11 @@ public sealed class Batch
     /// <summary>运行中追加次数（仅用于界面提示）。</summary>
     public int AppendedCount { get; set; }
 
+    /// <summary>
+    /// 本批的 GPU 采样成绩（V3.29.116，只有开了 <c>--gpu-sample</c> 且采样器正常收尾才有）。
+    /// </summary>
+    public GpuSampleSummary? GpuSample { get; set; }
+
     public int CountOf(SegmentState state) => Segments.Count(s => s.State == state);
     public bool HasActiveSegments() => Segments.Any(s => s.State.IsActive());
 
@@ -691,8 +696,27 @@ public sealed class Batch
         Settings = Settings.Clone(),
         Segments = Segments.Select(s => s.Clone()).ToList(),
         CreatedUtc = CreatedUtc,
-        AppendedCount = AppendedCount
+        AppendedCount = AppendedCount,
+        GpuSample = GpuSample?.Clone()
     };
+}
+
+/// <summary>
+/// 批次跑完后回填的 GPU 采样成绩（V3.29.116）。全部可空：驱动可能不报编码引擎、机器可能没温度探针，
+/// 那时界面就不显示那一段，而不是显示 0。它不参与编码决策，也不进 <c>encoderParamHash</c>。
+/// </summary>
+public sealed class GpuSampleSummary
+{
+    public int SampleCount { get; set; }
+    public double DurationSeconds { get; set; }
+    public double? PeakEncodePercent { get; set; }
+    public double? PeakMemoryMb { get; set; }
+    public double? MaxTempC { get; set; }
+    public string? StopReason { get; set; }
+    public string? CsvPath { get; set; }
+    public DateTime CapturedUtc { get; set; } = DateTime.UtcNow;
+
+    public GpuSampleSummary Clone() => (GpuSampleSummary)MemberwiseClone();
 }
 
 /// <summary>

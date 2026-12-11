@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -191,7 +191,7 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 263;
+    public const int CoreCheckCount = 265;
 
     /// <summary>含真实引擎端到端的项数。</summary>
     public const int EngineCheckCount = 286;
@@ -4886,9 +4886,27 @@ public static class SelfTest
                 [int]$IntervalSeconds = 1,
                 [int]$FollowProcessId = 0,
                 [int]$FollowGraceSeconds = 3,
-                [string]$OutputDirectory = ''
+                [string]$OutputDirectory = '',
+                [string]$StopFilePath = ''
             )
-            Start-Sleep -Seconds 60
+            # V3.29.116 桩：跟真脚本一样看哨兵文件收尾，收尾时写一份 summary，
+            # 这样自检验的是"优雅停止 → 读到成绩单"的真链路，而不是喂一段假 JSON。
+            $i = 0
+            while ($i -lt $DurationSeconds) {
+                if ($StopFilePath -and (Test-Path -LiteralPath $StopFilePath)) { break }
+                Start-Sleep -Milliseconds 300
+                $i++
+            }
+            @{
+                sampleCount = 2
+                durationSeconds = 1.2
+                engines = @{ videoencode = @{ Count = 2; Mean = 40; P95 = 60; Max = 61.5 } }
+                gpuMemoryMb = @{ Count = 2; Mean = 5000; P95 = 6000; Max = 6144 }
+                thermal = @{ hotspotC = @{ Count = 0; Mean = $null; P95 = $null; Max = $null } }
+                follow = @{ stopReason = 'stop-file' }
+                csv = (Join-Path $OutputDirectory 'samples.csv')
+            } | ConvertTo-Json -Depth 5 |
+                Set-Content -LiteralPath (Join-Path $OutputDirectory 'gpu-summary-20260101-000000.json')
             """);
         var stubDir = Path.Combine(work, "gpu-stub-out");
         var started = host.EnsureStarted(stubRepo, runner.PwshPath, logs, stubDir);
@@ -4897,10 +4915,35 @@ public static class SelfTest
             && File.Exists(Path.Combine(stubDir, "sampler.log")),
             $"started={started} state={host.State} dir={host.OutputDirectory}");
 
-        host.Stop("selftest");
+        var stoppedReport = host.Stop("selftest");
         Add("GPU 采样", "停止后状态落 stopped 且进程已退出",
             host.State == "stopped" && !host.IsRunning,
             $"state={host.State} detail={host.Detail}");
+
+        Add("GPU 采样", "优雅停止后读回 summary（采样拍数/编码峰值/显存/停止原因），Max 为 null 也不整份作废",
+            stoppedReport is not null && stoppedReport.SampleCount == 2
+            && Math.Abs((stoppedReport.PeakEncodePercent ?? 0) - 61.5) < 0.01
+            && Math.Abs((stoppedReport.PeakMemoryMb ?? 0) - 6144) < 0.01
+            && stoppedReport.MaxTempC is null
+            && stoppedReport.StopReason == "stop-file",
+            stoppedReport is null
+                ? "<没有成绩单>"
+                : $"拍={stoppedReport.SampleCount} 峰值={stoppedReport.PeakEncodePercent} 显存={stoppedReport.PeakMemoryMb} 温度={stoppedReport.MaxTempC?.ToString() ?? "<null>"} 原因={stoppedReport.StopReason}");
+
+        var sampleSuffix = QueueTui.GpuSampleSuffix(new GpuSampleSummary
+        {
+            SampleCount = 12,
+            PeakEncodePercent = 61.5,
+            PeakMemoryMb = 6144,
+            MaxTempC = 73.5
+        });
+        Add("GPU 采样", "批次行摘要按拍数/峰值/显存/温度顺序拼，缺的读数不占位",
+            sampleSuffix.Contains("12 拍") && sampleSuffix.Contains("峰值 61.5%")
+            && sampleSuffix.Contains("显存 6.0 GB") && sampleSuffix.Contains("73.5℃")
+            && QueueTui.GpuSampleSuffix(null) == ""
+            && QueueTui.GpuSampleSuffix(new GpuSampleSummary { SampleCount = 1, PeakMemoryMb = 2048 })
+                == "    GPU 1 拍 / 显存 2.0 GB",
+            sampleSuffix.Trim());
 
         var restarted = host.EnsureStarted(stubRepo, runner.PwshPath, logs, stubDir);
         Add("GPU 采样", "停掉之后还能为下一批重新起一个",

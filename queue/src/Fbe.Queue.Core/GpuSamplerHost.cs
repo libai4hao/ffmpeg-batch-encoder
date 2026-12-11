@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
 
 namespace Fbe.Queue.Core;
 
@@ -23,6 +24,34 @@ public sealed record GpuSamplerOptions(bool Enabled, string? OutputDirectory)
 }
 
 /// <summary>
+/// 一次采样跑完后的成绩单（V3.29.116）。字段直接取自采样器的 summary JSON，
+/// 缺失一律留 null——这台机器的驱动可能只报 video 不报 videoencode，也可能没有温度探针。
+/// </summary>
+public sealed record GpuSamplerReport(
+    int SampleCount,
+    double DurationSeconds,
+    double? PeakEncodePercent,
+    double? PeakVideoPercent,
+    double? Peak3dPercent,
+    double? PeakMemoryMb,
+    double? MaxTempC,
+    string? StopReason,
+    string? CsvPath,
+    string? SummaryPath)
+{
+    /// <summary>给 TUI/日志用的一句话；一个数都没有时返回 null（调用方就不显示）。</summary>
+    public string? Describe()
+    {
+        var parts = new List<string> { $"{SampleCount} 拍" };
+        var peak = PeakEncodePercent ?? PeakVideoPercent;
+        if (peak is not null) parts.Add($"GPU 峰值 {peak.Value:0.#}%");
+        if (PeakMemoryMb is not null) parts.Add($"显存 {PeakMemoryMb.Value / 1024:0.0} GB");
+        if (MaxTempC is not null) parts.Add($"{MaxTempC.Value:0.#}℃");
+        return parts.Count <= 1 ? null : string.Join(" · ", parts);
+    }
+}
+
+/// <summary>
 /// GPU 采样器的宿主（V3.29.115）：按开关起一个 <c>pwsh -File Measure-Gpu-Counters.ps1</c>，
 /// 让它跟随**本进程**（队列自己）——队列退出它就停，不靠猜时长。
 ///
@@ -30,7 +59,7 @@ public sealed record GpuSamplerOptions(bool Enabled, string? OutputDirectory)
 /// 1. 采样是旁路。起不来、脚本不在、这台机器没有性能计数器、写盘失败，都只记一句原因然后返回，
 ///    绝不能把编码拖下水（所有失败都收敛成 <see cref="State"/> 里的一个状态值）。
 /// 2. 只起一个。同一时刻最多一个采样器进程；换批次才换输出目录。
-/// 3. 一定收得走。停止时先 Kill 再等，等不到也只记一句；进程句柄在 Dispose 里兜底。
+/// 3. 一定收得走。停止时先写哨兵文件求它自己收尾（V3.29.116），才拿得到 summary；超时才 Kill 兜底。
 /// </summary>
 public sealed class GpuSamplerHost : IDisposable
 {
@@ -39,6 +68,12 @@ public sealed class GpuSamplerHost : IDisposable
 
     private const int IntervalSeconds = 2;
     private const int GraceSeconds = 3;
+
+    /// <summary>优雅停止的最长等待：一拍 ≈ 间隔 2 秒 + 一次计数器查询 2~4 秒，留足余量。</summary>
+    private const int StopWaitSeconds = 12;
+
+    /// <summary>优雅停止的哨兵文件名（采样器每拍开头看它在不在）。</summary>
+    private const string StopFileName = "sampler.stop";
 
     private readonly object _gate = new();
     private readonly object _sinkGate = new();
@@ -134,6 +169,9 @@ public sealed class GpuSamplerHost : IDisposable
         try
         {
             Directory.CreateDirectory(dir);
+            // 上一轮留下的哨兵会让新采样器立刻收工（空 CSV + 空 summary），起之前先清掉。
+            var staleStop = Path.Combine(dir, StopFileName);
+            if (File.Exists(staleStop)) File.Delete(staleStop);
         }
         catch (Exception ex)
         {
@@ -160,7 +198,8 @@ public sealed class GpuSamplerHost : IDisposable
                      "-IntervalSeconds", IntervalSeconds.ToString(),
                      "-FollowProcessId", Environment.ProcessId.ToString(),
                      "-FollowGraceSeconds", GraceSeconds.ToString(),
-                     "-OutputDirectory", dir
+                     "-OutputDirectory", dir,
+                     "-StopFilePath", Path.Combine(dir, StopFileName)
                  })
         {
             psi.ArgumentList.Add(arg);
@@ -208,42 +247,145 @@ public sealed class GpuSamplerHost : IDisposable
         return true;
     }
 
+    /// <summary>最近一次 <see cref="Stop"/> 读回来的成绩单（没读到就是 null）。</summary>
+    public GpuSamplerReport? Report { get; private set; }
+
     /// <summary>
     /// 停采样器。队列还在跑但批次已收工、或者进程要退出时调用。
-    /// 采样器自己也会跟着队列进程退出，这里主动收是为了"批次结束就停"，不留空转的发呆样本。
+    /// V3.29.116 起先写哨兵文件让它**自己收尾**：强杀的进程不会写 summary，那个 JSON 是回填的唯一来源。
+    /// 一次采样最长约 IntervalSeconds + 一次计数器查询，所以最多等 <see cref="StopWaitSeconds"/> 秒；
+    /// 还没退才 Kill——此时只剩 CSV，成绩单为空，调用方按"这次没采样数据"处理。
     /// </summary>
-    public void Stop(string reason)
+    public GpuSamplerReport? Stop(string reason)
     {
+        string? dir;
         lock (_gate)
         {
             if (_process is null)
             {
                 if (Options.Enabled && _state == "running") _state = "stopped";
-                return;
+                return Report;
             }
 
+            dir = _outputDirectory;
+        }
+
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            try { File.WriteAllText(Path.Combine(dir, StopFileName), reason); }
+            catch { /* 写不进去就退回超时 Kill，不影响退出 */ }
+
+            // 等它自己走完当前这一拍。HasExited 在进程刚退出、句柄已关的瞬间可能抛
+            // Win32Exception，这里绝不能让它打断收尾——抛了就直接进下面的兜底 Kill。
             try
             {
-                if (!_process.HasExited)
-                {
-                    try { _process.Kill(entireProcessTree: true); }
-                    catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or System.ComponentModel.Win32Exception)
-                    {
-                        // 已经自己退了 / 权限不够：下面统一按"已收"处理，不把异常抛给调用方。
-                        _detail = ex.Message;
-                    }
+                var deadline = DateTime.UtcNow.AddSeconds(StopWaitSeconds);
+                while (DateTime.UtcNow < deadline && IsRunning) Thread.Sleep(200);
+            }
+            catch { /* 按"已经不动了"处理 */ }
+        }
 
-                    try { _process.WaitForExit(5000); } catch { /* 忽略 */ }
-                }
-            }
-            finally
+        lock (_gate)
+        {
+            if (_process is { HasExited: false })
             {
-                CleanupLocked();
-                _state = "stopped";
-                _detail = reason;
+                try { _process.Kill(entireProcessTree: true); } catch { /* 已退出或权限不够都按已收处理 */ }
+                try { _process.WaitForExit(5000); } catch { /* 忽略 */ }
             }
+
+            CleanupLocked();
+            _state = "stopped";
+            _detail = reason;
+        }
+
+        if (string.IsNullOrWhiteSpace(dir))
+        {
+            Report = null;
+            return null;
+        }
+
+        // summary 是进程正常退出前写的；文件系统偶尔会晚一拍可见，给最多 2 秒的重试窗口。
+        GpuSamplerReport? report = null;
+        for (var attempt = 0; attempt < 10 && report is null; attempt++)
+        {
+            report = TryReadSummary(dir);
+            if (report is null) Thread.Sleep(200);
+        }
+
+        Report = report;
+        return report;
+    }
+
+    /// <summary>
+    /// 读采样目录里最新的 summary JSON。采样器正常收尾才写这个文件，所以读不到就是 null。
+    /// 字段名大小写以脚本的 <c>[ordered]@{}</c> 为准（camelCase 外壳 + Count/Mean/P95/Max 内层），
+    /// 这里统一按不区分大小写取，免得脚本改一处大小写就静默失效。
+    /// </summary>
+    internal static GpuSamplerReport? TryReadSummary(string directory)
+    {
+        try
+        {
+            var newest = new DirectoryInfo(directory)
+                .GetFiles("gpu-summary-*.json")
+                .OrderByDescending(f => f.LastWriteTimeUtc)
+                .FirstOrDefault();
+            if (newest is null) return null;
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(newest.FullName));
+            var root = doc.RootElement;
+
+            var engines = Prop(root, "engines");
+            double? peakEncode = StatsMax(engines, "videoencode");
+            double? peakVideo = StatsMax(engines, "video");
+            double? peak3d = StatsMax(engines, "3d");
+
+            double? maxTemp = StatsMax(Prop(root, "thermal"), "hotspotC")
+                              ?? StatsMax(Prop(root, "thermal"), "edgeC")
+                              ?? StatsMax(root, "thermalC");
+
+            return new GpuSamplerReport(
+                SampleCount: Number(Prop(root, "sampleCount")) is { } n ? (int)n : 0,
+                DurationSeconds: Number(Prop(root, "durationSeconds")) ?? 0,
+                PeakEncodePercent: peakEncode,
+                PeakVideoPercent: peakVideo,
+                Peak3dPercent: peak3d,
+                PeakMemoryMb: StatsMax(root, "gpuMemoryMb"),
+                MaxTempC: maxTemp,
+                StopReason: Text(Prop(Prop(root, "follow"), "stopReason")),
+                CsvPath: Text(Prop(root, "csv")),
+                SummaryPath: newest.FullName);
+        }
+        catch
+        {
+            // 读到半个文件、字段类型变了，都只当"这次没有成绩单"。
+            return null;
         }
     }
+
+    private static JsonElement? Prop(JsonElement? parent, string name)
+    {
+        if (parent is not { ValueKind: JsonValueKind.Object } obj) return null;
+        foreach (var p in obj.EnumerateObject())
+        {
+            if (string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)) return p.Value;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// 取数字。必须先看 ValueKind：JsonElement 的 TryGetDouble/TryGetInt32 在 Null/字符串上
+    /// 不是"返回 false"而是抛 InvalidOperationException——温度探针缺失时 Max 就是 null，
+    /// 直接 TryGet 会让整份成绩单读不出来（V3.29.116 首次真机验证踩到）。
+    /// </summary>
+    private static double? Number(JsonElement? node) =>
+        node is { ValueKind: JsonValueKind.Number } e && e.TryGetDouble(out var v) ? v : null;
+
+    private static string? Text(JsonElement? node) =>
+        node is { ValueKind: JsonValueKind.String } e ? e.GetString() : null;
+
+    /// <summary>统计对象里的峰值（Max）；没有该键、Max 为 null 或样本为 0 时返回 null。</summary>
+    private static double? StatsMax(JsonElement? node, string name) =>
+        Number(Prop(Prop(node, name), "max"));
 
     private void CleanupLocked()
     {

@@ -154,9 +154,55 @@ public sealed partial class QueueService : IDisposable
         }
     }
 
+    /// <summary>
+    /// 停采样器并把成绩单回填到当前批次（V3.29.116）。
+    /// 采样器是优雅收尾的（哨兵文件），所以 summary 读得到；读不到就什么都不改，只当这次没采样数据。
+    /// 回填失败、保存失败都不影响队列——这是旁路。
+    /// </summary>
     private void StopGpuSampler(string reason)
     {
-        try { _gpuSampler.Stop(reason); } catch { /* 收尾失败不影响队列 */ }
+        GpuSamplerReport? report;
+        try { report = _gpuSampler.Stop(reason); }
+        catch (Exception ex)
+        {
+            Raise($"GPU 采样收尾异常（不影响编码）：{ex.GetType().Name}: {ex.Message}");
+            return;
+        }
+
+        if (report is null)
+        {
+            // 停得太早（首拍还没落地）、采样器被强杀、或这轮根本没起来：一句话说清，不装成功。
+            if (_gpuSampler.State == "stopped" && _gpuSampler.OutputDirectory is { } dir)
+            {
+                Raise($"GPU 采样：这次没读到 summary（{reason}），CSV 见 {dir}");
+            }
+            return;
+        }
+
+        try
+        {
+            lock (_gate)
+            {
+                var batch = _snapshot.CurrentBatch;
+                if (batch is null) return;
+                batch.GpuSample = new GpuSampleSummary
+                {
+                    SampleCount = report.SampleCount,
+                    DurationSeconds = report.DurationSeconds,
+                    PeakEncodePercent = report.PeakEncodePercent,
+                    PeakMemoryMb = report.PeakMemoryMb,
+                    MaxTempC = report.MaxTempC,
+                    StopReason = report.StopReason,
+                    CsvPath = report.CsvPath
+                };
+                SaveSnapshotSafe("gpu-sample");
+            }
+            NotifyChanged();
+        }
+        catch { /* 回填是旁路，失败只当没有 */ }
+
+        var text = report.Describe();
+        if (text is not null) Raise($"GPU 采样：{text}");
     }
 
     /// <summary>

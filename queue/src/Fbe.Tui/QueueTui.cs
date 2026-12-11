@@ -353,7 +353,7 @@ public static class QueueTui
                         : (string.IsNullOrWhiteSpace(s.OutputRoot) ? "(未设置输出根)" : s.OutputRoot);
                     batchInfo.Text =
                         $"批次：{batch.KindSummary()} / {ProfileText(batch)} / 输出 {output} / 已追加 {batch.AppendedCount}\n" +
-                        BuildSummaryLine(batch.Summarize(now));
+                        BuildSummaryLine(batch.Summarize(now)) + GpuSampleSuffix(batch.GpuSample);
                     visibleLines = lines.ToArray();
                 }
                 else
@@ -2540,6 +2540,24 @@ public static class QueueTui
     }
 
     /// <summary>底部汇总：总耗时、成功/跳过/失败/取消/待处理与总数、总节省空间。</summary>
+    /// <summary>
+    /// 批次行尾的 GPU 采样摘要（V3.29.116）。没有成绩单时返回空串——这一行本来就是两行卡死的高度，
+    /// 不能为了"没有数据"多占位。读数缺哪个就不写哪个：AMD 常只报 video 不报 videoencode，很多机器没温度探针。
+    /// </summary>
+    internal static string GpuSampleSuffix(GpuSampleSummary? sample)
+    {
+        if (sample is null || sample.SampleCount <= 0) return "";
+
+        var parts = new List<string>();
+        if (sample.PeakEncodePercent is { } encode) parts.Add($"峰值 {encode:0.#}%");
+        if (sample.PeakMemoryMb is { } mem) parts.Add($"显存 {mem / 1024:0.0} GB");
+        if (sample.MaxTempC is { } temp) parts.Add($"{temp:0.#}℃");
+
+        return parts.Count == 0
+            ? $"    GPU {sample.SampleCount} 拍（无读数）"
+            : $"    GPU {sample.SampleCount} 拍 / " + string.Join(" / ", parts);
+    }
+
     internal static string BuildSummaryLine(BatchSummary summary)
     {
         var saved = summary.SavedBytes >= 0

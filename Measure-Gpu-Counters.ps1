@@ -39,6 +39,11 @@
     How many extra seconds to keep sampling after the followed process exits (default 3, so the
     last few GPU samples after the encoder drops its counters are not lost).
 
+.PARAMETER StopFilePath
+    Graceful stop sentinel. When this file appears the loop exits normally and the summary JSON is
+    still written (follow.stopReason = stop-file). Used by the queue, which would otherwise have to
+    kill the sampler and lose the summary.
+
 .PARAMETER IntervalSeconds
     Target spacing between samples. Effective spacing is max(this, ~2 s counter query).
 
@@ -85,6 +90,9 @@ param(
     [ValidateRange(0, 2147483647)][int]$FollowProcessId = 0,
     [switch]$FollowProcessName,
     [ValidateRange(0, 3600)][int]$FollowGraceSeconds = 3,
+    # V3.29.116：优雅停止。宿主（队列）在收工写这个哨兵文件，采样器看到就跳出循环、照常写 summary；
+    # 直接 Kill 的进程只剩 CSV，没有 summary，回填就无从谈起。
+    [string]$StopFilePath = "",
     # V3.29.99：点源本文件只为取函数（Compress-Video.ps1 的利用率看门狗用），不要在编码进程里
     # 顺手开一次 30 秒采样。不加这个开关时行为与以前完全一致。
     [switch]$LibraryOnly
@@ -653,6 +661,12 @@ try {
     $started = [Diagnostics.Stopwatch]::StartNew()
     $thermalTried = $false
     while ($started.Elapsed.TotalSeconds -lt $DurationSeconds) {
+        # V3.29.116：宿主收工时写这个文件。这里先看再采样，跳出后 summary 照常落盘
+        # （stopReason=stop-file），队列才有东西可回填。
+        if (-not [string]::IsNullOrWhiteSpace($StopFilePath) -and (Test-Path -LiteralPath $StopFilePath)) {
+            $followReason = "stop-file"
+            break
+        }
         $sampleWatch = [Diagnostics.Stopwatch]::StartNew()
         $aggregate = $null
         $processIds = @()
