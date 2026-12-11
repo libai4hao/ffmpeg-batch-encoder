@@ -282,7 +282,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 cd ffmpeg-batch-encoder
 .\Invoke-Pipeline.ps1                      # 环境 → 构建 → 自检 → 文档契约 → 全量测试 → 发布到仓库同级 fbe-queue-dist\
 .\Invoke-Pipeline.ps1 -SkipPublish         # CI 形状：不在 runner 上装东西、不出压缩包
-.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 286 项校验
+.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 288 项校验
 .\Invoke-Pipeline.ps1 -TestFilter 'Test-Image-*.ps1' -SkipPublish   # 只跑图片侧测试
 ```
 

@@ -194,7 +194,7 @@ public static class SelfTest
     public const int CoreCheckCount = 265;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 286;
+    public const int EngineCheckCount = 288;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
