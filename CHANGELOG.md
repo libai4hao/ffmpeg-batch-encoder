@@ -2182,7 +2182,7 @@ FR-13 / R3' 落地：空队列拖进"视频+图片+音频"，不再整次打回�
 - **拒绝时带上证据**：门禁消息里每个目录后缀系统原文（`UnauthorizedAccessException: ...`），
   同时往事件流写一条 `preflight-failed`；新增 `fbe-queue probe <目录...>`，用的就是门禁同一套探针，
   可以单独问"这个目录到底能不能写、为什么不能"。
-- **本机真因**：同一个 exe，放在仓库里只能写仓库内，挪到 `C:\Users\li\Documents\` 或 `D:\Tools\fbe\`
+- **本机真因**：同一个 exe，放在仓库里只能写仓库内，挪到 `%USERPROFILE%\Documents\` 或 `D:\Tools\fbe\`
   就能正常写媒体目录（explorer 启动、WMI 启动、终端启动三种方式都试过）。也就是说这套执行环境会给
   "跑在仓库目录里的程序"套一层写入范围限制，跟文件 ACL、跟账号权限都无关。
   因此把构建产物装到仓库外：`D:\Tools\fbe\`，旁边放 `fbe-repo.txt` 指回仓库，`Program.ResolveRepoRoot`
@@ -2276,7 +2276,7 @@ TUI 的 F6 是五个模式**盲循环**，选项看不见；而且**两边都没
 `fbe-queue --mode video --output "D:\Encoded"` 启动即抛未处理异常：
 
 ```text
-Unhandled exception. System.UnauthorizedAccessException: Access to the path 'C:\Users\li\AppData\Local\FFmpegBatchEncoder\queue' is denied.
+Unhandled exception. System.UnauthorizedAccessException: Access to the path '%LOCALAPPDATA%\FFmpegBatchEncoder\queue' is denied.
    at Fbe.Queue.Core.QueueStore..ctor(String stateDir) … QueueTui.Run … Program.Main
 ```
 

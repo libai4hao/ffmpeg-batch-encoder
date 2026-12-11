@@ -12,7 +12,7 @@
 ```text
 任务：让本机 Windows 资源管理器（以及浏览器文件选择框）为 HEVC MP4 生成缩略图。这是本机环境问题，不是视频文件损坏，不要改视频文件。
 
-机器：DESKTOP-QNJBKK8，Windows 11 专业版 26200，本地管理员权限可用。
+机器：DESKTOP-****，Windows 11 专业版 26200，本地管理员权限可用。
 
 现状与已验证证据：
 - H.264 的 06.mp4 用 IShellItemImageFactory::GetImage(SIIGBF_THUMBNAILONLY) 能取到 768x432 位图。
