@@ -917,6 +917,20 @@ Assert-That (($pinImageProfiles.Count -gt 0) -and ($pinAudioPresets.Count -gt 2)
     "模式表 / README 速选表提到的档位都真实存在" `
     ("不存在：" + ($pinBadPresets -join "、") + "（图片档 " + ($pinImageProfiles -join "/") + "；音频档 " + ($pinAudioPresets -join "/") + "）")
 
+# 9.26 CLI 帮助里的模式清单（V3.29.117）。`fbe-queue --help` 那张模式表是用户敲命令时唯一的
+# 现场索引：加了新模式却没进帮助，用户只能靠猜短名（V3.29.117 加 video-anime-archive 时就漏了一次，
+# 文档三处都齐、帮助里没有）。这里只查 id 齐不齐，短名与档位由 9.13 / 9.20 管。
+$helpCs = Get-Content -LiteralPath (Join-Path $repo "queue\src\Fbe.Tui\Program.cs") -Raw
+$helpStart = $helpCs.IndexOf('模式（Id 与短名都能敲')
+$helpEnd = if ($helpStart -ge 0) { $helpCs.IndexOf('输出方式（二选一', $helpStart) } else { -1 }
+$helpBlock = if ($helpStart -ge 0 -and $helpEnd -gt $helpStart) { $helpCs.Substring($helpStart, $helpEnd - $helpStart) } else { '' }
+$helpIds = @([regex]::Matches($helpBlock, '(?m)^\s+(?<id>[a-z][a-z0-9-]+)\s*(?:（|\r?$)') |
+        ForEach-Object { $_.Groups['id'].Value } | Sort-Object -Unique)
+$helpMissing = @($pinModeIds | Where-Object { $helpIds -notcontains $_ })
+Assert-That (($helpIds.Count -ge 5) -and ($helpMissing.Count -eq 0)) `
+    "模式表 / CLI 帮助（fbe-queue --help）列全了模式" `
+    ("解析 " + $helpIds.Count + " 个；漏掉 " + ($helpMissing -join "、"))
+
 # 9.21 README 文件名双向（V3.29.85）。
 # README §目录 是"仓库里有什么"的索引：脚本改名/删除后条目留着，用户照名字敲就是找不到文件；
 # 新加的脚本没进索引，用户根本不知道它存在。两头都查。只查脚本与 md：json 多半是运行时产物或示例

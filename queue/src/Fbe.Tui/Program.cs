@@ -1234,6 +1234,8 @@ public static class Program
               video        （live / 实拍）    视频 · 实拍，收益门槛 5%
               video-movie  （movie / 电影）   视频 · 电影，AMF QP 22/24
               video-anime  （anime / 动漫）   视频 · 动漫，沿用 movie 的 profile 与 22/24（已由 VMAF 扫描定稿）
+              video-anime-archive（anime-archive / 动漫归档）
+                                              视频 · 动漫归档，钉 x265 + movie profile（高码率 1080p 源；慢 5~10 倍）
               video-mmd    （mmd）            视频 · MMD
               image        （photo / 照片）   图片 · 照片，目标格式 Source
               audio        （archive / 音频） 音频 · 归档，收益门槛 2%
