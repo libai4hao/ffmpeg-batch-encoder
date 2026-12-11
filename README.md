@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.116
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.117
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -97,13 +97,14 @@
 
 ## 0. 模式速选（该用哪个）
 
-七种模式在 `queue/modes.json` 里是一份数据，改 JSON 就换 profile、收益门槛与 AMF QP，不必改代码。下表把"素材长什么样"直接对到模式和档位；数值取自 `modes.json`、`image-profiles.json` 与引擎默认值。
+八种模式在 `queue/modes.json` 里是一份数据，改 JSON 就换 profile、收益门槛与 AMF QP，不必改代码。下表把"素材长什么样"直接对到模式和档位；数值取自 `modes.json`、`image-profiles.json` 与引擎默认值。
 
 | 素材 / 目标 | 模式 | 要动的参数或档位 |
 |---|---|---|
 | 手机、相机实拍 | `video` | 默认即可（AMF CQP 24/26）；要压体积再加短边像素预算 |
 | 影视剧、下载片 | `video-movie` | 默认即可（AMF CQP 22/24） |
 | 动漫（常带 10-bit） | `video-anime` | 沿用 movie 的 profile 与 QP；别强制 AMF，10-bit 源会整片跳过 |
+| 动漫归档（1080p 高码率源） | `video-anime-archive` | 钉 x265 + movie profile（CRF 21）；同质量比 AMF 省四成体积，代价是慢 5–10 倍（V3.29.117） |
 | MMD、渲染动画 | `video-mmd` | 默认即可（AMF CQP 24/26） |
 | 照片 | `image` | `-Profile photo`：JPEG Q85、WebP Q82，有损换体积 |
 | 截图、UI、图表 | `image` | `-Profile graphics`：PNG compression 9、WebP 无损、JPEG 直通不重编码 |
@@ -282,7 +283,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 cd ffmpeg-batch-encoder
 .\Invoke-Pipeline.ps1                      # 环境 → 构建 → 自检 → 文档契约 → 全量测试 → 发布到仓库同级 fbe-queue-dist\
 .\Invoke-Pipeline.ps1 -SkipPublish         # CI 形状：不在 runner 上装东西、不出压缩包
-.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 288 项校验
+.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 289 项校验
 .\Invoke-Pipeline.ps1 -TestFilter 'Test-Image-*.ps1' -SkipPublish   # 只跑图片侧测试
 ```
 

@@ -356,6 +356,15 @@ public static class Modes
         },
         new()
         {
+            // 动漫归档（V3.29.117）：钉 x265。依据是 2026-12-11 的四点取样曲线——1080p 2.2~2.4 Mbps
+            // 源上 x265 同码率高 1.4~2 分、AMF 够不到 x265 下限；720p 0.88 Mbps 源上两者打平，
+            // 所以只作"高码率 1080p 归档"的可选档，不动 video-anime 的默认 auto。
+            Id = "video-anime-archive", Label = "视频 · 动漫归档", Kind = MediaKind.Video,
+            Aliases = new[] { "anime-archive", "动漫归档" },
+            VideoProfile = "movie", VideoMinGainPercent = 5, Encoder = "x265"
+        },
+        new()
+        {
             Id = "image", Label = "图片 · 照片", Kind = MediaKind.Image,
             Aliases = new[] { "photo", "照片" },
             ImageProfile = "photo", ImageTargetFormat = "Source"

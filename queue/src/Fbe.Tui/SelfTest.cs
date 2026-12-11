@@ -191,10 +191,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 265;
+    public const int CoreCheckCount = 266;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 288;
+    public const int EngineCheckCount = 289;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -402,12 +402,25 @@ public static class SelfTest
             $"video={videoSettings.Mode}/{videoSettings.VideoProfile}/{videoSettings.VideoMinGainPercent}% " +
             $"image={imageSettings.Mode}/{imageSettings.ImageProfile}/{imageSettings.ImageTargetFormat}");
 
-        Add("模式", "循环顺序与大小写容错（video → … → anime → image → audio → mixed（回绕））",
+        Add("模式", "循环顺序与大小写容错（video → … → anime → 动漫归档 → image → audio → mixed（回绕））",
             Modes.Next(null).Id == "video" && Modes.Next("video-mmd").Id == "video-anime"
-            && Modes.Next("video-anime").Id == "image"
+            && Modes.Next("video-anime").Id == "video-anime-archive"
+            && Modes.Next("video-anime-archive").Id == "image"
             && Modes.Next("image").Id == "audio" && Modes.Next("audio").Id == "mixed"
             && Modes.Next("mixed").Id == "video" && Modes.Find("VIDEO-MOVIE")?.VideoProfile == "movie",
-            $"{Modes.Next(null).Id} → {Modes.Next("video-mmd").Id} → {Modes.Next("video-anime").Id} → {Modes.Next("image").Id} → {Modes.Next("audio").Id} → {Modes.Next("mixed").Id}（回绕）");
+            $"{Modes.Next(null).Id} → {Modes.Next("video-mmd").Id} → {Modes.Next("video-anime").Id} → {Modes.Next("video-anime-archive").Id} → {Modes.Next("image").Id} → {Modes.Next("audio").Id} → {Modes.Next("mixed").Id}（回绕）");
+
+        // V3.29.117：动漫归档钉 x265（四点取样曲线：1080p 高码率源上 AMF 够不到 x265 下限）。
+        var animeArchive = Modes.Find("anime-archive");
+        var archiveSettings = new BatchSettings();
+        animeArchive?.Apply(archiveSettings);
+        Add("模式", "动漫归档钉 x265、沿用 movie profile、不写 AMF QP",
+            animeArchive is not null && animeArchive.Encoder == "x265" && animeArchive.VideoProfile == "movie"
+            && animeArchive.AmfQpI is null && animeArchive.AmfQpP is null
+            && archiveSettings.VideoEncoder == "x265" && archiveSettings.VideoProfile == "movie"
+            && archiveSettings.Mode == "video-anime-archive",
+            $"mode={archiveSettings.Mode} encoder={archiveSettings.VideoEncoder} profile={archiveSettings.VideoProfile} " +
+            $"qp={archiveSettings.VideoAmfQpI?.ToString() ?? "<null>"}/{archiveSettings.VideoAmfQpP?.ToString() ?? "<null>"}");
 
         Add("模式", "短名/别名解析（movie、电影、photo、archive）",
             Modes.Find("movie")?.Id == "video-movie" && Modes.Find("电影")?.Id == "video-movie"

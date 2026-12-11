@@ -73,6 +73,7 @@ fbe-queue audio "D:\Music\In"    --out "D:\Music\Out"      # 音频·归档
 | `video-movie` | `movie` / `电影`        | 同上                   | `-Profile movie`，收益门槛 5%，AMF QP 22/24   |
 | `video-mmd`   | `mmd`                 | 同上                   | `-Profile mmd`，收益门槛 5%，AMF QP 24/26     |
 | `video-anime` | `anime` / `动漫`        | 同上                   | **已定稿（V3.29.4）**：沿用 `-Profile movie`、AMF QP 22/24；VMAF 扫描见 `docs/2026-12-06-anime-params.md` |
+| `video-anime-archive` | `anime-archive` / `动漫归档` | 同上                   | **钉 x265（V3.29.117）**：-Profile movie、不传 AMF QP；四点取样曲线显示 1080p 高码率源上同质量省四成体积，慢 5–10 倍 |
 | `image`       | `photo` / `照片`        | `Compress-Image.ps1` | `-Profile photo -TargetFormat Source` |
 | `audio`       | `archive` / `音频`      | `Compress-Audio.ps1` | `-Preset archive`，收益门槛 2%             |
 | `mixed`       | `mix` / `混合`          | 三类各走各的               | 视频 `live` / 图片 `photo` / 音频 `archive` |
@@ -151,8 +152,8 @@ AMF QP 只在 GPU（AMF 走 CQP）路径上生效；x265 的质量由 profile �
 
 ```powershell
 .\Test-Docs-Consistency.ps1                                    # 141 项：文档/代码/版本/计数/发布流程一致性
-& 'D:\Tools\fbe\fbe-queue.exe' selftest             # 265 项核心
-& 'D:\Tools\fbe\fbe-queue.exe' selftest --engines   # 288 项，含三引擎真实端到端
+& 'D:\Tools\fbe\fbe-queue.exe' selftest             # 266 项核心
+& 'D:\Tools\fbe\fbe-queue.exe' selftest --engines   # 289 项，含三引擎真实端到端
 ```
 
 队列自检要写临时目录：`%TEMP%` 不可写时会自动退到程序目录旁的 `.fbe-queue\`（并打印一行提示），所以不用先手动改 `$env:TEMP`——自检里没有任何一处绕开这个工作目录直接写 `%TEMP%`（V3.29.6 修掉了最后一处）。

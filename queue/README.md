@@ -1,6 +1,6 @@
 ﻿# fbe-queue：媒体队列 TUI 前端（MVP）
 
-适用基线：仓库 V3.29.116（引擎层队列机器接口已交付）。
+适用基线：仓库 V3.29.117（引擎层队列机器接口已交付）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
 以及 2026-12-05 定下的 TUI 单类型批次口径（单类型锁、拖放只入队、不移动源文件）。
 
@@ -28,8 +28,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe preflight movie E:\番剧 --out D:\Encoded  # 开跑前先看分流/跳过/估时
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history                                  # 已处理文件（当前批次 + 最近 30 个历史批次）
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history --status skipped --since 2026-12-01   # 按状态/时间检索
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 265 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 288 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 266 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 289 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -43,7 +43,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--state-dir` | 队列状态目录（`queue-v1.json`、`queue-events.jsonl`、`jobs/`） | `%LOCALAPPDATA%\FFmpegBatchEncoder\queue` |
 | `--log-dir` | 队列日志目录（每任务 `queue-<jobId>.log`；引擎日志在 `<--log-dir>\jobs\<jobId>\`）。不给时读状态里记住的值（V3.29.11，TUI 按 `F10` 第 12 项也能改，改完记住），仍过一遍写探针，不可用就回落默认位置 | `%LOCALAPPDATA%\FFmpegBatchEncoder\logs` |
 | `--repo` | 引擎脚本所在仓库根目录 | 自动查找 |
-| `--mode` | 模式预设：`video` / `video-movie` / `video-anime` / `video-mmd` / `image` / `audio` / `mixed`，也认 `movie` / `电影` / `anime` / `动漫` / `mmd` / `photo` / `archive` / `mix` / `混合` 等短名 | 未设置（沿用字段默认） |
+| `--mode` | 模式预设：`video` / `video-movie` / `video-anime` / `video-anime-archive` / `video-mmd` / `image` / `audio` / `mixed`，也认 `movie` / `电影` / `anime` / `动漫` / `mmd` / `photo` / `archive` / `mix` / `混合` 等短名 | 未设置（沿用字段默认） |
 | `--json` | 只对 `preflight` 生效：输出机读报告（计数、逐文件字段、警告、阻塞） | 关 |
 | `--out` / `--output` | 输出根目录（external：产物 = 输出根 + 源相对路径） | 空 |
 | `--here` / `--same-dir` / `--source` | 输出方式改 `source`：**输出到源目录**——同目录、产物另起名 `<原名>.hevc.mp4`，源文件只读（这个参数不覆盖、也不替换源文件），不需要输出根 | external |
@@ -62,7 +62,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--list` | 从文件读路径列表（V3.29.57）：UTF-8、每行一个路径、空行与 `#` 开头的行跳过；与位置参数等价，可和 `add` / 模式名 / `-y` / `--here` 混用 | 无 |
 | `--stdin` | 从标准输入读同样的列表（`dir /b *.mkv \| fbe-queue add --stdin --here`） | 关 |
 | `--yes` | 与 `-y` 同义：预检通过就直接开跑、不开 TUI（有阻断项仍然只弹卡，不绕过） | 关 |
-| `--gpu-sample` / `--gpu-sample-dir <目录>` | 旁路 GPU 采样（V3.29.116）：整批跑的时候每 2 秒记一次占用/显存/温度/功耗，CSV 落 `gpu-samples\<批次Id>\`（或指定目录），跟随队列进程、整批跑完自动停（V3.29.116 起收工时先写 `sampler.stop` 让它自己收尾，再把峰值/显存/温度回填到批次行尾）；不写默认设置、不影响编码 | 关 |
+| `--gpu-sample` / `--gpu-sample-dir <目录>` | 旁路 GPU 采样（V3.29.117）：整批跑的时候每 2 秒记一次占用/显存/温度/功耗，CSV 落 `gpu-samples\<批次Id>\`（或指定目录），跟随队列进程、整批跑完自动停（V3.29.116 起收工时先写 `sampler.stop` 让它自己收尾，再把峰值/显存/温度回填到批次行尾）；不写默认设置、不影响编码 | 关 |
 | `--help` / `-h` | 打印用法并退出（`fbe-queue help` 同义）。`selftest` 专用开关 `--keep` / `--work` 只在 `fbe-queue selftest` 的用法行里列出 | — |
 
 **第一个位置参数可以直接是模式名**：`fbe-queue movie D:\in --out D:\Encoded` 等价于
@@ -387,9 +387,9 @@ F10 第 10/11 项适合"设一次长期用"，计划任务和脚本则不该为�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=265 engines=288 -->
+<!-- queue-selftest: core=266 engines=289 -->
 
-`fbe-queue selftest`（265 项核心）与 `fbe-queue selftest --engines`（共 288 项）覆盖：
+`fbe-queue selftest`（266 项核心）与 `fbe-queue selftest --engines`（共 289 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、同名词文件夹在场时模式优先、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external、未知选项直接报错、`--` 之后的词当路径）、命名管道（请求体透传 `--chunk-size` / `--order` / `--audio-fallback` / 两个一次性开关、回执按 Accepted/Rejected 算退出码、参数非法时服务端整批拒绝）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、
