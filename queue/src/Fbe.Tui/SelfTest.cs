@@ -191,10 +191,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 270;
+    public const int CoreCheckCount = 271;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 293;
+    public const int EngineCheckCount = 294;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -5065,6 +5065,40 @@ public static class SelfTest
             persisted is null
                 ? "<没有落盘>"
                 : $"编码={persisted.PeakEncodePercent?.ToString() ?? "<null>"} 视频={persisted.PeakVideoPercent} 行={videoSuffix.Trim()}");
+
+        // V3.29.121：成绩单必须回填到"开跑时登记的那个批次"。停止采样要等采样器自己收尾（最多十几秒），
+        // 这期间用户追加任务会先把已完成批次归档进历史、再让新批次成为 CurrentBatch；旧实现回填时读
+        // CurrentBatch，旧批次的统计就被写进了新批次（历史记录污染）。
+        var backfillStore = new QueueStore(Path.Combine(work, "gpu-backfill"));
+        var archivedBatch = new Batch { Id = "gpubackfill0001", MediaKind = MediaKind.Video };
+        archivedBatch.Segments.Add(new Segment { Inputs = { @"D:\in\a.mp4" }, State = SegmentState.Completed });
+        var freshBatch = new Batch { Id = "gpubackfill0002", MediaKind = MediaKind.Video };
+        freshBatch.Segments.Add(new Segment { Inputs = { @"D:\in\b.mp4" }, State = SegmentState.Pending });
+        backfillStore.Save(new QueueSnapshot
+        {
+            CurrentBatch = freshBatch,
+            History = new List<Batch> { archivedBatch }
+        });
+        using (var backfillService = new QueueService(backfillStore, repoRoot, logs))
+        {
+            var originWritten = backfillService.BackfillGpuSample(archivedBatch.Id,
+                new GpuSampleSummary { SampleCount = 7, PeakEncodePercent = 61.5 }, out var originDetail);
+            var unknownWritten = backfillService.BackfillGpuSample("nosuchbatch0000",
+                new GpuSampleSummary { SampleCount = 3 }, out var unknownDetail);
+            var noIdWritten = backfillService.BackfillGpuSample(null,
+                new GpuSampleSummary { SampleCount = 3 }, out _);
+            var reloaded = backfillStore.Load();
+            var reloadedArchived = reloaded.History.Single(b => b.Id == archivedBatch.Id).GpuSample;
+            Add("GPU 采样", "成绩单按开跑时登记的批次 ID 回填：归档批次拿到数据，停止期间新建的当前批次不被写",
+                originWritten && originDetail is null
+                && reloadedArchived is not null && reloadedArchived.SampleCount == 7
+                && reloaded.CurrentBatch?.GpuSample is null
+                && !unknownWritten && unknownDetail is not null
+                && !noIdWritten,
+                $"归档={(reloadedArchived is null ? "<null>" : reloadedArchived.SampleCount.ToString())}" +
+                $" 当前={(reloaded.CurrentBatch?.GpuSample is null ? "<null>" : "有数据")}" +
+                $" 未知ID={unknownDetail ?? "<null>"}");
+        }
 
         var restarted = host.EnsureStarted(stubRepo, runner.PwshPath, logs, stubDir);
         Add("GPU 采样", "停掉之后还能为下一批重新起一个（新会话用独立子目录，不覆盖上一批文件）",

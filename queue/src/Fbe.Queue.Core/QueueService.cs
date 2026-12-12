@@ -29,6 +29,13 @@ public sealed partial class QueueService : IDisposable
     private bool _released;
     private RunGroup? _runningGroup;
 
+    /// <summary>
+    /// 这次采样会话归哪个批次（V3.29.121）。开跑时固定下来，停止时按它回填——
+    /// 采样停止的那几秒里用户可能追加任务，旧批次会被归档、新批次成为 <c>CurrentBatch</c>，
+    /// 那时再读"当前批次"就会把旧批次的 GPU 统计写进新批次。
+    /// </summary>
+    private string? _gpuSampleBatchId;
+
     public event Action<string>? Message;
     public event Action? Changed;
 
@@ -146,6 +153,9 @@ public sealed partial class QueueService : IDisposable
                     Raise($"GPU 采样没起来（{_gpuSampler.State}：{_gpuSampler.Detail}）；编码照常，本批没有采样 CSV。");
                 }
             }
+            // V3.29.121：会话归属在这一刻钉住。之后不管 CurrentBatch 怎么换（追加任务、归档旧批），
+            // 停止采样时都按这个 ID 回填，而不是按"停止那一刻的当前批次"。
+            _gpuSampleBatchId = _gpuSampler.HasActiveSession ? batch.Id : null;
         }
         catch (Exception ex)
         {
@@ -155,20 +165,25 @@ public sealed partial class QueueService : IDisposable
     }
 
     /// <summary>
-    /// 停采样器并把成绩单回填到当前批次（V3.29.116）。
+    /// 停采样器并把成绩单回填到它所属的批次（V3.29.116，V3.29.121 起按批次 ID 回填）。
     /// 采样器是优雅收尾的（哨兵文件），所以 summary 读得到；读不到就什么都不改，只当这次没采样数据。
     /// 回填失败、保存失败都不影响队列——这是旁路。
     /// </summary>
     private void StopGpuSampler(string reason)
     {
         var wasActive = _gpuSampler.HasActiveSession;
+        // 归属批次在开跑时就定了（见 StartGpuSampler）。这里先取走再停：停止最多要等十几秒，
+        // 期间 CurrentBatch 完全可能已经换成新批次——那正是不能回填到"当前批次"的原因。
+        var batchId = _gpuSampleBatchId;
         GpuSamplerReport? report;
         try { report = _gpuSampler.Stop(reason); }
         catch (Exception ex)
         {
+            _gpuSampleBatchId = null;
             Raise($"GPU 采样收尾异常（不影响编码）：{ex.GetType().Name}: {ex.Message}");
             return;
         }
+        _gpuSampleBatchId = null;
 
         if (report is null)
         {
@@ -181,21 +196,67 @@ public sealed partial class QueueService : IDisposable
             return;
         }
 
+        var backfilled = false;
+        string? detail = null;
         try
         {
-            lock (_gate)
-            {
-                var batch = _snapshot.CurrentBatch;
-                if (batch is null) return;
-                batch.GpuSample = GpuSampleSummary.FromReport(report);
-                SaveSnapshotSafe("gpu-sample");
-            }
-            NotifyChanged();
+            backfilled = BackfillGpuSample(batchId, GpuSampleSummary.FromReport(report), out detail);
         }
-        catch { /* 回填是旁路，失败只当没有 */ }
+        catch (Exception ex)
+        {
+            // 回填是旁路：写快照炸了也不能把停止流程带走。
+            detail = ex.GetType().Name + ": " + ex.Message;
+        }
+        if (backfilled) NotifyChanged();
+        else if (detail is not null) Raise($"GPU 采样：成绩单没有回填（{detail}）。");
 
         var text = report.Describe();
         if (text is not null) Raise($"GPU 采样：{text}");
+    }
+
+    /// <summary>
+    /// 把成绩单写回它所属的批次（V3.29.121）。当前批次与历史批次都按 ID 找，找不到就不写。
+    /// 停止采样期间用户追加任务会先把已完成批次归档进历史、再建新的当前批次；
+    /// 如果这里退回"取当前批次"，旧批次的统计就会污染新批次的历史记录。
+    /// </summary>
+    internal bool BackfillGpuSample(string? batchId, GpuSampleSummary summary, out string? detail)
+    {
+        lock (_gate)
+        {
+            if (string.IsNullOrEmpty(batchId))
+            {
+                detail = "没有登记采样所属的批次";
+                return false;
+            }
+
+            var batch = FindBatchByIdLocked(batchId);
+            if (batch is null)
+            {
+                detail = $"找不到批次 {batchId}（可能已被保留策略淘汰）";
+                return false;
+            }
+
+            batch.GpuSample = summary;
+            SaveSnapshotSafe("gpu-sample");
+            detail = null;
+            return true;
+        }
+    }
+
+    /// <summary>按 ID 找批次：当前批次优先，其次历史（历史里存的是同一批对象的引用，改它就等于改快照）。</summary>
+    private Batch? FindBatchByIdLocked(string batchId)
+    {
+        if (_snapshot.CurrentBatch is { } current && string.Equals(current.Id, batchId, StringComparison.Ordinal))
+        {
+            return current;
+        }
+
+        foreach (var batch in _snapshot.History)
+        {
+            if (string.Equals(batch.Id, batchId, StringComparison.Ordinal)) return batch;
+        }
+
+        return null;
     }
 
     /// <summary>

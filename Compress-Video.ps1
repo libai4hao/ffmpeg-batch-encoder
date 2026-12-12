@@ -982,6 +982,23 @@ function Get-GpuUtilVerdict {
     if ($Percent -le ($MaxPercent - $Hysteresis)) { return 'clear' }
     return 'hold'
 }
+function Get-GpuSuspendResumeAction {
+    # 恢复失败后的下一步（V3.29.121）。纯函数，理由和上面的判定一样：真机上凑不出
+    # "NtResumeProcess 连续失败"的剧本，规则必须能单独验。
+    #   exited = 进程已经退出（外部杀掉了）：不必再恢复，也不必重试
+    #   retry  = 还没到重试上限：保持"仍在挂起"状态，退避一个间隔再调一次
+    #   abort  = 重试到头：进程很可能真的叫不醒，终止本文件并留下诊断——
+    #            绝不能清掉挂起状态记成"已恢复"然后干等（那正是复审 P2-2 的问题）
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][int]$Failures,
+        [int]$MaxAttempts = 5,
+        [bool]$ProcessExited = $false
+    )
+    if ($ProcessExited) { return 'exited' }
+    if ($Failures -lt [math]::Max(1, $MaxAttempts)) { return 'retry' }
+    return 'abort'
+}
 
 function Get-GpuVideoEncodePercent {
     # 本次 ffmpeg 进程在 VideoEncode（AMD 老驱动只有一个合并的 video）引擎上的占用之和。
@@ -1149,6 +1166,10 @@ function Invoke-FfmpegWithProgress {
         }
         # V3.29.99：利用率看门狗的状态。与温度那套共用挂起机制，但独立判定、独立计数——
         # 温度挂太久要判失败（散热真出问题），利用率只是节流，不该把文件搞成 FAILED。
+        # V3.29.121：恢复失败的重试预算。NtResumeProcess 失败不等于 ffmpeg 已经在跑，
+        # 所以失败后保留"仍挂起"状态、隔一段时间再试；超预算才终止本文件。
+        $GpuUtilResumeMaxAttempts = 5
+        $GpuUtilResumeRetrySeconds = 2
         $gpuWatch = $null
         if ($GpuUtilObserve -or $GpuUtilWatchdog) {
             $gpuWatch = @{
@@ -1156,6 +1177,7 @@ function Invoke-FfmpegWithProgress {
                 Stream        = 0
                 Throttling    = $false
                 ResumeAtUtc   = $null
+                ResumeFailures = 0
                 LastPercent   = 0.0
                 MissingLogged = $false
                 SuspendWarned = $false
@@ -1263,14 +1285,33 @@ function Invoke-FfmpegWithProgress {
                         if ([datetime]::UtcNow -ge $gpuWatch.ResumeAtUtc) {
                             if (Set-EncodeProcessSuspended -Process $process -Suspend $false) {
                                 $gpuWatch.Throttling = $false
+                                $gpuWatch.ResumeFailures = 0
                                 $gpuWatch.NextSampleUtc = [datetime]::UtcNow.AddSeconds($GpuUtilDutyOnSeconds)
                                 if ($script:QueueActive -and -not $Quiet) { Write-QueueProgress -Stage "gpu-util-resume" -Percent $null -Extra @{ util=[math]::Round($gpuWatch.LastPercent,1); source=$SourcePath; index=$Index; total=$Total } }
                                 Write-Log ("利用率节流：让 ffmpeg 跑 {0} 秒，之后重新采样（上一拍 {1:N1}%）| 文件 {2}/{3}" -f $GpuUtilDutyOnSeconds,$gpuWatch.LastPercent,$Index,$Total) "INFO" "gpu-util-duty-resume" @{ source=$DisplayName; index=$Index; total=$Total; dutyOnSeconds=$GpuUtilDutyOnSeconds; percent=[math]::Round($gpuWatch.LastPercent,1) }
                             }
                             else {
-                                $gpuWatch.Throttling = $false
-                                $gpuWatch.NextSampleUtc = [datetime]::UtcNow.AddSeconds($GpuUtilPollSeconds)
-                                Write-Log "利用率节流：恢复 ffmpeg 失败（NtResumeProcess 返回异常），放弃节流并继续编码" "WARN" "gpu-util-resume-failed" @{ source=$DisplayName; index=$Index; total=$Total }
+                                # V3.29.121：恢复失败 ≠ 已经恢复。旧代码在这里直接清掉 Throttling 并记
+                                # "放弃节流并继续编码"，可 ffmpeg 很可能还冻着：停摆计时器随即接管，
+                                # 无重试；默认看门狗约 600 秒后把它杀掉，关掉看门狗则可能永久卡住（复审 P2-2）。
+                                # 现在保留"仍挂起"状态（停摆计时器继续被重置），按预算退避重试；
+                                # 超过预算就明确终止本文件并留下诊断，绝不留一个叫不醒的进程等别人处理。
+                                $gpuWatch.ResumeFailures++
+                                $resumeAction = Get-GpuSuspendResumeAction -Failures $gpuWatch.ResumeFailures -MaxAttempts $GpuUtilResumeMaxAttempts -ProcessExited $process.HasExited
+                                if ($resumeAction -eq 'exited') {
+                                    $gpuWatch.Throttling = $false
+                                    Write-Log ("利用率节流：恢复 ffmpeg 时发现进程已退出（PID {0}），不再重试 | 文件 {1}/{2}" -f $process.Id,$Index,$Total) "WARN" "gpu-util-resume-process-exited" @{ source=$DisplayName; index=$Index; total=$Total; pid=$process.Id }
+                                }
+                                elseif ($resumeAction -eq 'retry') {
+                                    $gpuWatch.ResumeAtUtc = [datetime]::UtcNow.AddSeconds($GpuUtilResumeRetrySeconds)
+                                    Write-Log ("利用率节流：恢复 ffmpeg 失败（NtResumeProcess 返回异常），进程可能仍在挂起；第 {0}/{1} 次重试将于 {2} 秒后 | 文件 {3}/{4}" -f $gpuWatch.ResumeFailures,$GpuUtilResumeMaxAttempts,$GpuUtilResumeRetrySeconds,$Index,$Total) "WARN" "gpu-util-resume-retry" @{ source=$DisplayName; index=$Index; total=$Total; attempt=$gpuWatch.ResumeFailures; maxAttempts=$GpuUtilResumeMaxAttempts; retrySeconds=$GpuUtilResumeRetrySeconds; pid=$process.Id }
+                                }
+                                else {
+                                    Write-Log ("利用率节流：恢复 ffmpeg 连续失败 {0} 次（NtResumeProcess 返回异常），进程已无法确认恢复，终止本次编码 | 文件 {1}/{2} | stderr 日志：{3}" -f $gpuWatch.ResumeFailures,$Index,$Total,$StderrLog) "ERROR" "gpu-util-resume-abort" @{ source=$DisplayName; index=$Index; total=$Total; attempts=$gpuWatch.ResumeFailures; pid=$process.Id; stderrLog=$StderrLog } -Key -Tone warn
+                                    try { $process.Kill($true); [void]$process.WaitForExit(10000) } catch { try { $process.Kill() } catch { Write-SwallowedException "kill-gpu-resume-aborted-ffmpeg" $_.Exception.Message } }
+                                    $gpuWatch.Throttling = $false
+                                    throw ("利用率节流：恢复 ffmpeg 失败（NtResumeProcess 连续 {0} 次都没成功），进程可能一直停在挂起状态，已终止本次编码。该文件未发布，留待下次续跑；stderr 日志：{1}" -f $gpuWatch.ResumeFailures, $StderrLog)
+                                }
                             }
                         }
                     }
@@ -2958,21 +2999,27 @@ function Publish-Output {
                 throw "源文件在压制期间内容发生变化（大小与修改时间未变），拒绝发布可能不一致的输出：$($File.FullName)"
             }
         }
-        if (Test-Path -LiteralPath $manifestPath) {
-            Remove-Item -LiteralPath $manifestPath -Force
-        }
         # V3.29.16：读清单可能回退到产物旁的旧 sidecar（见 Get-ExistingManifestPath）。发布前两份
-        # 都要清掉，否则被替换前的旧记录会留在原地，下次续跑读到的是"上一版产物"的指纹。
+        # 都要从原位撤掉，否则被替换前的旧记录会留在原地，下次续跑读到的是"上一版产物"的指纹。
         $legacyManifest = $dest + ".ffmpeg-batch.json"
-        if ($legacyManifest -ne $manifestPath -and (Test-Path -LiteralPath $legacyManifest)) {
-            Remove-Item -LiteralPath $legacyManifest -Force
-        }
-        # V3.29.19：替换 / 回退 / 回滚统一走 lib\Fbe.Common.ps1 的 Publish-FileAtomically
-        # （音频引擎同一份实现；以前这里和音频各写一套，音频那套没有回退）。
-        Publish-FileAtomically -Source $temp -Destination $dest -Overwrite:$Overwrite -OnEvent {
+        $publishEvent = {
             param([string]$Name, [string]$Level, [string]$Message, [hashtable]$Data)
             Write-Log $Message $Level $Name $Data
-        } | Out-Null
+        }
+        # V3.29.121：旧清单不再"发布前直接删"。先挪进同目录的事务备份（旧的删除顺序在发布失败、
+        # 旧产物回滚成功时会丢掉它的来源清单，下次续跑把这份产物当成无主，指纹复用失效）：
+        # 发布失败且目标仍是旧产物就放回去，发布成功后清掉——新清单还没写的那段窗口里产物按
+        # untracked 处理，这条保护不变。
+        $manifestTx = Backup-ManifestBeforePublish -Paths @($manifestPath, $legacyManifest) -Destination $dest -OnEvent $publishEvent
+        # V3.29.19：替换 / 回退 / 回滚统一走 lib\Fbe.Common.ps1 的 Publish-FileAtomically
+        # （音频引擎同一份实现；以前这里和音频各写一套，音频那套没有回退）。
+        try {
+            Publish-FileAtomically -Source $temp -Destination $dest -Overwrite:$Overwrite -OnEvent $publishEvent | Out-Null
+        } catch {
+            Restore-ManifestBackup -Transaction $manifestTx -OnEvent $publishEvent | Out-Null
+            throw
+        }
+        Complete-ManifestPublish -Transaction $manifestTx -OnEvent $publishEvent | Out-Null
         $outMB = Get-SizeMB $dest
         $outBytes = (Get-Item -LiteralPath $dest).Length
     return [pscustomobject]@{ OutputBytes = [long]$outBytes; OutputMB = [double]$outMB }

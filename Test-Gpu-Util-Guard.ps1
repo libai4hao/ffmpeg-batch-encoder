@@ -1,6 +1,6 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 35
-# 利用率限载回归（V3.29.99，V3.29.103 增降档状态机）。
+# TEST-COUNT: 41
+# 利用率限载回归（V3.29.99，V3.29.103 增降档状态机，V3.29.121 增恢复失败重试预算）。
 #
 # 三段：
 #   A. 判定规则：越线要连续两拍（单拍 95% 只是观察），回落到 阈值-10 才算解除，中间地带保持原状。
@@ -94,6 +94,21 @@ Assert-That ($applyQpCount -eq 2 -and $applyCrfCount -eq 1) "QP i/p 与 CRF 三�
 $guardAt = $oneText.IndexOf('if ($script:GpuDownshiftSteps -gt 0)')
 $logAt = $oneText.IndexOf('if ($downshiftState.Downshifted)')
 Assert-That ($guardAt -gt 0 -and $logAt -gt $guardAt) "累计降档偏移在 Downshifted 分支之外、每个文件都施加"
+
+# ---- A3. 恢复失败的重试预算（V3.29.121） ----
+# 旧行为：NtResumeProcess 一失败就把 Throttling 清掉、记一句"放弃节流并继续编码"，可进程很可能还冻着。
+# 之后停摆计时器接管、没有任何重试：默认看门狗约 600 秒后杀掉它，关掉看门狗则可能永久卡住。
+# 现在规则是"保留仍挂起 → 退避重试 → 超预算明确终止本文件"，抽成纯函数单独验。
+. ([scriptblock]::Create((Get-FunctionText $compress "Get-GpuSuspendResumeAction")))
+Assert-That ((Get-GpuSuspendResumeAction -Failures 1 -MaxAttempts 5) -eq "retry") "恢复失败第 1 次：保留挂起状态、到点再试"
+Assert-That ((Get-GpuSuspendResumeAction -Failures 4 -MaxAttempts 5) -eq "retry") "预算内最后一次（4/5）仍继续重试"
+Assert-That ((Get-GpuSuspendResumeAction -Failures 5 -MaxAttempts 5) -eq "abort") "重试用尽（5/5）判定终止本文件"
+Assert-That ((Get-GpuSuspendResumeAction -Failures 1 -MaxAttempts 1) -eq "abort") "预算为 1 时第一次失败就终止"
+Assert-That ((Get-GpuSuspendResumeAction -Failures 1 -MaxAttempts 5 -ProcessExited $true) -eq "exited") "进程已退出：不再重试也不判失败"
+
+# 纯函数再对也得确认真接进了编码循环，而且旧分支（只记一条 failed、清掉节流状态就继续）已经拆掉。
+$encodeLoopText = Get-FunctionText $compress "Invoke-FfmpegWithProgress"
+Assert-That ($encodeLoopText.Contains("Get-GpuSuspendResumeAction") -and $encodeLoopText.Contains("gpu-util-resume-abort") -and -not $encodeLoopText.Contains('"gpu-util-resume-failed"')) "节流恢复失败走「重试/终止」而不是标记已恢复"
 
 # ---- B. 读数不抛 ----
 . ([scriptblock]::Create((Get-FunctionText $compress "Get-GpuVideoEncodePercent")))

@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.120
+Package version: 3.29.121
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.120): TUI 日志目录快捷键从单字母 L 改为 Ctrl+L（汇总页仍保留 L 兼容英文输入），并修复 Ctrl+R 在空历史时把 ListView.SelectedItem 设成 -1 导致的崩溃。中文输入法会吞掉单字母，默认中文输入环境下按 L 没有反应；Ctrl+L 是控制键组合，不受输入法影响。F1 帮助、顶部按键条、底部状态提示、汇总页提示与 queue/README 同步；selftest 核心 270 / --engines 293 不变，契约 142 项不变。
+Consistency (V3.29.121): 修 V3.29.120 复审确认的三项 P2，都属于"异常路径下的正确性"，不改正常压制产物：① GPU 采样成绩单按开跑时登记的批次 ID 回填（停止采样期间追加任务、旧批次归档不再把统计写进新批次）；② 利用率节流恢复失败不再标成"已恢复"，保留挂起状态并按预算重试，用尽才终止该文件；③ 视频/图片引擎发布前的旧清单改成事务备份，发布失败且旧产物回滚到位时放回，不再"先删后发布"。selftest 核心 271（+1）/ --engines 294（+1），Test-Publish-Atomically 11→19，Test-Gpu-Util-Guard 35→41，文档契约 142 项不变。

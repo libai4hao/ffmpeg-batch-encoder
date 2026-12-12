@@ -1,4 +1,14 @@
-﻿## V3.29.120 — TUI 日志目录改为 Ctrl+L，绕开中文输入法吞键（2026-12-12）
+﻿## V3.29.121 — 三项 P2 可靠性修复：采样归属、节流恢复、清单事务（2026-12-12）
+
+V3.29.120 复审确认的三项 P2，全部落在异常路径上：正常压制产物不变，改的是"出岔子之后状态还对不对"。
+
+- **P2 GPU 采样成绩单写错批次（已修）**：`StopGpuSampler` 原来在停止之后再读"当前批次"来回填。停止要等采样器自己收尾（最多十几秒），这期间用户追加任务会先把已完成批次归档进历史、再建新的当前批次，旧批次的 GPU 统计就写进了新批次。现在归属在 `StartGpuSampler` 开跑那一刻钉住（`_gpuSampleBatchId`），停止时按 ID 回填：`BackfillGpuSample` / `FindBatchByIdLocked` 先认当前批次、再认历史记录（历史里存的是同一批对象的引用，改它就是改快照）；找不到（已被保留策略淘汰）或没登记归属就不写，只记一句原因。`selftest` 新增一条断言：归档批次拿到成绩单、停止期间新建的当前批次不受牵连、未知 ID 与空 ID 都不写。
+- **P2 利用率节流恢复失败却标成"已恢复"（已修）**：`NtResumeProcess` 返回失败时旧代码把 `Throttling` 清成 `false` 并记"放弃节流并继续编码"，可 ffmpeg 很可能还冻着——停摆计时器随即接管、不再重试，默认看门狗约 600 秒后杀掉它，关掉看门狗则可能永久卡住。现在失败保持"仍挂起"状态（停摆计时器继续被重置），每 2 秒重试、最多 5 次；决策抽成纯函数 `Get-GpuSuspendResumeAction`（`retry` / `abort` / `exited`），用尽预算才终止本文件并抛错（该文件 `FAILED`、不发布），事件 `gpu-util-resume-retry` 逐次留次数、`gpu-util-resume-abort` 留 PID、重试次数与 stderr 日志路径。进程已退出则停止重试、不判失败。`Test-Gpu-Util-Guard` 35 → **41**（纯函数 5 条 + 接线 1 条）。
+- **P2 发布失败时旧产物的来源清单被提前删除（已修）**：视频与图片原本都是"发布前先删旧清单，再 `Publish-FileAtomically`"。发布失败、旧产物回滚成功时产物还在而清单没了，下次续跑会把它当成"无来源清单的文件"，只能人工处理。现在改成事务备份：`Backup-ManifestBeforePublish` 先把规范清单与产物旁旧 sidecar 同目录改名为 `<名>.fbe-mbak-<时间戳>`，并记下目标文件的大小与修改时间；`Restore-ManifestBackup` 只在"目标里还是发布前那个文件"时放回（目标缺失＝回滚也失败、目标被别的实例换成新文件，都不放，备份留在原处并记 `manifest-backup-kept`）；`Complete-ManifestPublish` 在发布成功后清备份。三条函数放在 `lib\Fbe.Common.ps1`，视频 `Publish-Output` 与图片发布段共用。音频没有这个顺序问题（先发布、成功后才删旁车），未改。`Test-Publish-Atomically` 11 → **19**（成功清备份、失败恢复两份清单、目标被换不恢复、目标缺失保留、无旧清单不动作、去重跳过缺失、两个引擎的接线）。
+- **测试**：`selftest` 核心 **270 → 271**、`--engines` **293 → 294**（新增 1 条采样归属断言）；`Test-Gpu-Util-Guard` 35 → **41**；`Test-Publish-Atomically` 11 → **19**；文档契约 142 项不变。本机已跑：`dotnet build`、`selftest`、两个 PowerShell 回归（真 FFmpeg 端到端编码仍正常）。
+- **仍未做**：温控与利用率节流同时启用时的挂起/恢复组合行为（两套状态机各自调用 `NtSuspendProcess` / `NtResumeProcess`）仍缺 Windows 真机长跑矩阵——需要覆盖"先温控后节流、先节流后温控、温度恢复时仍在节流、取消/异常退出"四种交错，本轮没有改这条路径。
+
+## V3.29.120 — TUI 日志目录改为 Ctrl+L，绕开中文输入法吞键（2026-12-12）
 
 - **问题**：日志目录入口原先只绑在汇总页的单字母 `L` 上。中文输入法会吞掉单字母，用户按 `L` 没有反应；主界面按 `L` 本来也不处理，必须等批次全部结束后汇总页自动弹出才有机会触发。
 - **修复**：新增 `Ctrl+L` 打开本批引擎日志目录（`jobs\<jobId>`，找不到退到 `jobs\`），在汇总页和主界面都生效；汇总页仍保留单字母 `L`，供英文输入环境使用。键位判断沿用 `IsHistoryShortcut` / `IsCopyShortcut` 的 KeyCode 方案，同时识别 `Ctrl+L`、`Ctrl+Shift+L` 与 Windows 驱动送来的控制字符 `0x0C`，裸 `L` 和 `Ctrl+Z` 不误触。

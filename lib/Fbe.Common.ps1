@@ -638,3 +638,143 @@ function Publish-FileAtomically {
     catch { & $emit 'publish-backup-orphan' 'WARN' ("旧文件备份未能删除（不影响本次产物）：{0}" -f $backup) @{ backup = $backup } }
     return [pscustomobject]@{ Fallback = $true; BackupPath = '' }
 }
+
+# ---------------------------------------------------------------------------
+# 清单事务（V3.29.121）：发布前把旧清单挪进备份区，发布成功再清、失败按"旧产物是否还在"恢复。
+# ---------------------------------------------------------------------------
+# 为什么不是"发布前直接删旧清单"：删掉之后如果发布（含回退、回滚）失败，旧产物往往还完整留在原地，
+# 但它对应的清单已经没了——下次续跑会把这份产物当成"无来源清单的文件"，只能人工处理，按指纹复用
+# 直接失效。反过来也不能"发布失败就恢复"：目标位置可能已经被别的实例/程序换成了新文件，把旧清单
+# 放回去等于用它给一份陌生产物背书。所以判据只有一个——目标里还是不是发布前那个文件（大小 + 修改时间）。
+$script:ManifestBackupSuffix = '.fbe-mbak-'
+
+function Backup-ManifestBeforePublish {
+    # 把"即将被替换的旧清单"挪到同目录的备份名（同卷改名，原子）。返回一份事务对象：
+    # 发布成功后交给 Complete-ManifestPublish 清理，失败后交给 Restore-ManifestBackup 判定恢复。
+    # 目标文件的指纹一并记下，恢复与否全看"目标里还是不是原来那个文件"。
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()][string[]]$Paths = @(),
+        [Parameter(Mandatory)][string]$Destination,
+        [scriptblock]$OnEvent
+    )
+    $emit = {
+        param([string]$Name, [string]$Level, [string]$Message, [hashtable]$Data)
+        if ($null -ne $OnEvent) { & $OnEvent $Name $Level $Message $Data }
+    }
+
+    $existed = [IO.File]::Exists($Destination)
+    $length = 0L
+    $ticks = 0L
+    if ($existed) {
+        $info = [IO.FileInfo]::new($Destination)
+        $length = $info.Length
+        $ticks = $info.LastWriteTimeUtc.Ticks
+    }
+
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    $entries = New-Object 'System.Collections.Generic.List[object]'
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    try {
+        foreach ($candidate in @($Paths)) {
+            if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+            $full = [IO.Path]::GetFullPath($candidate)
+            if (-not $seen.Add($full)) { continue }
+            if (-not [IO.File]::Exists($full)) { continue }
+            $backup = $full + $script:ManifestBackupSuffix + $stamp
+            [IO.File]::Move($full, $backup)
+            $entries.Add([pscustomobject]@{ Original = $full; Backup = $backup })
+        }
+    } catch {
+        # 挪第二份时失败：把已经挪走的那几份放回去，别让一半清单停在备份名上。
+        $moveError = $_.Exception.Message
+        foreach ($entry in $entries) {
+            try { [IO.File]::Move($entry.Backup, $entry.Original) }
+            catch {
+                & $emit 'manifest-backup-rollback-failed' 'ERROR' `
+                    ("旧清单挪进备份后无法移回原位：{0}" -f $entry.Backup) `
+                    @{ original = $entry.Original; backup = $entry.Backup; error = $_.Exception.Message }
+            }
+        }
+        throw ("旧清单挪进事务备份失败（{0}）：{1}" -f $Destination, $moveError)
+    }
+
+    return [pscustomobject]@{
+        Destination              = [IO.Path]::GetFullPath($Destination)
+        DestinationExisted       = $existed
+        DestinationLength        = $length
+        DestinationWriteUtcTicks = $ticks
+        Entries                  = $entries.ToArray()
+    }
+}
+
+function Complete-ManifestPublish {
+    # 新产物已经就位（发布返回成功）：旧清单的备份可以清了。此刻起"产物没有清单"是预期状态
+    # （新清单随后才写），中途被打断只会退化成 untracked 可重压，不会让旧清单给新产物背书。
+    # 返回没删掉的备份路径，调用方只用来记日志。
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Transaction, [scriptblock]$OnEvent)
+    $emit = {
+        param([string]$Name, [string]$Level, [string]$Message, [hashtable]$Data)
+        if ($null -ne $OnEvent) { & $OnEvent $Name $Level $Message $Data }
+    }
+
+    $kept = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($entry in @($Transaction.Entries)) {
+        try {
+            if ([IO.File]::Exists($entry.Backup)) { [IO.File]::Delete($entry.Backup) }
+        } catch {
+            $kept.Add($entry.Backup)
+            & $emit 'manifest-backup-orphan' 'WARN' `
+                ("旧清单备份未能删除（不影响本次产物）：{0}" -f $entry.Backup) @{ backup = $entry.Backup }
+        }
+    }
+    return $kept.ToArray()
+}
+
+function Restore-ManifestBackup {
+    # 发布失败后的清单处置：只有当目标位置还是发布前那个文件（大小 + 修改时间都对得上）才把旧清单放回去。
+    # 目标不存在（回滚也失败、旧文件只剩备份）或已经换成别的文件（另一个实例抢先发布）都不放——
+    # 旧清单对不上它们，放回去就是拿它给别的产物背书。返回 restored / kept / none。
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Transaction, [scriptblock]$OnEvent)
+    $emit = {
+        param([string]$Name, [string]$Level, [string]$Message, [hashtable]$Data)
+        if ($null -ne $OnEvent) { & $OnEvent $Name $Level $Message $Data }
+    }
+
+    $entries = @($Transaction.Entries)
+    if ($entries.Count -eq 0) { return 'none' }
+
+    $sameArtifact = $false
+    if ($Transaction.DestinationExisted -and [IO.File]::Exists($Transaction.Destination)) {
+        $info = [IO.FileInfo]::new($Transaction.Destination)
+        $sameArtifact = ($info.Length -eq [long]$Transaction.DestinationLength) -and
+                        ($info.LastWriteTimeUtc.Ticks -eq [long]$Transaction.DestinationWriteUtcTicks)
+    }
+    if (-not $sameArtifact) {
+        foreach ($entry in $entries) {
+            & $emit 'manifest-backup-kept' 'WARN' `
+                ("发布失败，目标已不是发布前的产物，旧清单留在备份里未恢复：{0}" -f $entry.Backup) `
+                @{ original = $entry.Original; backup = $entry.Backup }
+        }
+        return 'kept'
+    }
+
+    $restored = 0
+    foreach ($entry in $entries) {
+        try {
+            [IO.File]::Move($entry.Backup, $entry.Original)
+            $restored++
+        } catch {
+            & $emit 'manifest-restore-failed' 'ERROR' `
+                ("旧清单未能移回原位（仍在 {0}）：{1}" -f $entry.Backup, $_.Exception.Message) `
+                @{ original = $entry.Original; backup = $entry.Backup }
+        }
+    }
+    if ($restored -gt 0) {
+        & $emit 'manifest-restored' 'WARN' `
+            ("发布失败，已把 {0} 份旧清单放回原位（产物仍是旧文件）" -f $restored) @{ restored = $restored }
+    }
+    return $(if ($restored -eq $entries.Count) { 'restored' } else { 'kept' })
+}

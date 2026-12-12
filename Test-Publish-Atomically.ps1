@@ -1,6 +1,7 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 11
-# 单元回归：lib\Fbe.Common.ps1 的 Publish-FileAtomically（V3.29.19 起视频与音频共用这一份）。
+# TEST-COUNT: 19
+# 单元回归：lib\Fbe.Common.ps1 的 Publish-FileAtomically（V3.29.19 起视频与音频共用这一份）
+# 与清单事务三件套 Backup-ManifestBeforePublish / Restore-ManifestBackup / Complete-ManifestPublish（V3.29.121）。
 # 背景：音频引擎以前只有裸 [IO.File]::Replace，exFAT/FAT32 移动硬盘与部分 SMB 共享不支持 ReplaceFile，
 # 覆盖发布会直接失败；视频引擎有"备份 + 回退 + 回滚"，但两份实现各自维护。
 # 覆盖：目标不存在直接移动；目标存在且未授权 → 拒绝；NTFS 原子替换；Replace 不可用 → 备份回退；
@@ -25,6 +26,13 @@ function Check([string]$Name, [bool]$Pass, [string]$Detail) {
 
 function New-Text([string]$Path, [string]$Text) {
     [IO.File]::WriteAllText($Path, $Text, [Text.UTF8Encoding]::new($false))
+}
+function Get-FunctionText([string]$Path, [string]$Name) {
+    $tokens = $null; $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+    $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }, $true) | Select-Object -First 1
+    if ($null -eq $fn) { throw "找不到函数 $Name（$Path）" }
+    return $fn.Extent.Text
 }
 function Read-Text([string]$Path) { [IO.File]::ReadAllText($Path) }
 function Get-Backups { @(Get-ChildItem -LiteralPath $root -Filter '*.fbe-bak-*' -Force -ErrorAction SilentlyContinue) }
@@ -201,6 +209,113 @@ try {
             Remove-Item -LiteralPath $crossDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
+    # ---- 11~18. 清单事务（V3.29.121）：发布失败不该丢掉旧产物的来源清单 ----
+    # 背景：旧顺序是"先删旧清单 → 再发布"。发布失败、旧产物回滚成功时，产物还在而清单没了，
+    # 下次续跑会把这份产物当成"无来源清单的文件"，只能人工处理。反过来也不能"失败就一律恢复"：
+    # 目标位置可能已被别的实例换成新文件，把旧清单放回去就是拿它给陌生产物背书。
+    # 判据只能有一个——目标里还是不是发布前那个文件（大小 + 修改时间）。
+    $txDir = Join-Path $root 'manifest-tx'
+    New-Item -ItemType Directory -Path $txDir -Force | Out-Null
+    $txDest = Join-Path $txDir 'video.mp4'
+    $txManifest = Join-Path $txDir 'video.mp4-abc123.ffmpeg-batch.json'
+    $txLegacy = $txDest + '.ffmpeg-batch.json'
+    $mbak = { @(Get-ChildItem -LiteralPath $txDir -Filter '*.fbe-mbak-*' -File -Force -ErrorAction SilentlyContinue) }
+
+    # 11. 成功发布：旧清单先进备份、随发布成功一起清掉
+    New-Text $txDest 'OLD-11'
+    New-Text $txManifest '{"old":11}'
+    $src = Join-Path $txDir 'video.partial.mp4'
+    New-Text $src 'NEW-11'
+    $tx = Backup-ManifestBeforePublish -Paths @($txManifest, $txLegacy) -Destination $txDest
+    $movedOut = (-not (Test-Path -LiteralPath $txManifest)) -and @(& $mbak).Count -eq 1
+    Publish-FileAtomically -Source $src -Destination $txDest -Overwrite | Out-Null
+    Complete-ManifestPublish -Transaction $tx | Out-Null
+    Check '清单事务：发布成功清掉旧清单备份（发布期间旧清单不在原位，成功后不留 .fbe-mbak-）' `
+        ($movedOut -and (Read-Text $txDest) -eq 'NEW-11' -and -not (Test-Path -LiteralPath $txManifest) -and @(& $mbak).Count -eq 0) `
+        "移出=$movedOut dest=$(Read-Text $txDest) 残留备份=$(@(& $mbak).Count)"
+
+    # 12. 发布失败但旧产物回滚到位：两份旧清单都要原样回来
+    New-Text $txDest 'OLD-12'
+    New-Text $txManifest '{"old":12}'
+    New-Text $txLegacy '{"legacy":12}'
+    $src = Join-Path $txDir 'video.partial.mp4'
+    New-Text $src 'NEW-12'
+    $tx = Backup-ManifestBeforePublish -Paths @($txManifest, $txLegacy) -Destination $txDest
+    $handle = [IO.File]::Open($src, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    $threw = $false
+    try { Publish-FileAtomically -Source $src -Destination $txDest -Overwrite | Out-Null }
+    catch { $threw = $true }
+    finally { $handle.Dispose() }
+    $verdict = Restore-ManifestBackup -Transaction $tx
+    Check '清单事务：发布失败、旧产物回滚到位时两份旧清单都放回原位' `
+        ($threw -and $verdict -eq 'restored' -and (Read-Text $txDest) -eq 'OLD-12' -and
+         (Read-Text $txManifest) -eq '{"old":12}' -and (Read-Text $txLegacy) -eq '{"legacy":12}' -and @(& $mbak).Count -eq 0) `
+        "verdict=$verdict dest=$(Read-Text $txDest) 备份=$(@(& $mbak).Count)"
+
+    # 13. 目标已被别的程序换成新文件（发布竞态）：旧清单不能放回去
+    New-Text $txDest 'OLD-13'
+    New-Text $txManifest '{"old":13}'
+    $tx = Backup-ManifestBeforePublish -Paths @($txManifest) -Destination $txDest
+    New-Text $txDest 'FOREIGN-13'
+    $events = [System.Collections.Generic.List[object]]::new()
+    $verdict = Restore-ManifestBackup -Transaction $tx -OnEvent {
+        param([string]$Name, [string]$Level, [string]$Message, [hashtable]$Data)
+        $events.Add([pscustomobject]@{ Name = $Name; Level = $Level; Message = $Message; Data = $Data })
+    }
+    $keptEvent = @($events | Where-Object Name -eq 'manifest-backup-kept')
+    $keptCount = @(& $mbak).Count
+    Check '清单事务：目标已换成别的文件时不恢复旧清单，备份留原处可追查' `
+        ($verdict -eq 'kept' -and -not (Test-Path -LiteralPath $txManifest) -and $keptEvent.Count -eq 1 -and $keptCount -eq 1) `
+        "verdict=$verdict kept事件=$($keptEvent.Count) 备份=$keptCount"
+    & $mbak | Remove-Item -Force
+
+    # 14. 目标不存在（回滚也失败，旧文件只剩备份）：不恢复清单，备份保留并留事件
+    New-Text $txDest 'OLD-14'
+    New-Text $txManifest '{"old":14}'
+    $tx = Backup-ManifestBeforePublish -Paths @($txManifest) -Destination $txDest
+    Remove-Item -LiteralPath $txDest -Force
+    $verdict = Restore-ManifestBackup -Transaction $tx
+    $keptCount = @(& $mbak).Count
+    Check '清单事务：目标缺失时不恢复旧清单（它指向的文件已不在），备份保留' `
+        ($verdict -eq 'kept' -and -not (Test-Path -LiteralPath $txManifest) -and $keptCount -eq 1) `
+        "verdict=$verdict 备份=$keptCount"
+    & $mbak | Remove-Item -Force
+
+    # 15. 首次压这个产物（没有旧清单）：事务为空，成功/失败都不碰任何文件
+    $freshDest = Join-Path $txDir 'fresh.mp4'
+    $freshManifest = Join-Path $txDir 'fresh.mp4-abc123.ffmpeg-batch.json'
+    $tx = Backup-ManifestBeforePublish -Paths @($freshManifest, ($freshDest + '.ffmpeg-batch.json')) -Destination $freshDest
+    $verdict = Restore-ManifestBackup -Transaction $tx
+    Check '清单事务：没有旧清单时事务为空，恢复动作是 none' `
+        (@($tx.Entries).Count -eq 0 -and $verdict -eq 'none' -and -not $tx.DestinationExisted -and @(& $mbak).Count -eq 0) `
+        "条目=$(@($tx.Entries).Count) verdict=$verdict existed=$($tx.DestinationExisted)"
+
+    # 16. 同一份路径重复传、另一份不存在：只挪一次，不因为不存在的路径失败
+    New-Text $txManifest '{"old":16}'
+    $tx = Backup-ManifestBeforePublish -Paths @($txManifest, $txManifest, (Join-Path $txDir 'nope.json')) -Destination $txDest
+    Check '清单事务：重复路径去重、缺失路径跳过（只挪真实存在的那一份）' `
+        (@($tx.Entries).Count -eq 1 -and (Read-Text $tx.Entries[0].Backup) -eq '{"old":16}') `
+        "条目=$(@($tx.Entries).Count)"
+    & $mbak | Remove-Item -Force
+
+    # 17~18. 接线：两个引擎的发布路径必须真的走事务，而不是又退回"发布前删清单"
+    $videoText = Get-FunctionText (Join-Path $PSScriptRoot 'Compress-Video.ps1') 'Publish-Output'
+    $backupAt = $videoText.IndexOf('Backup-ManifestBeforePublish')
+    $publishAt = $videoText.IndexOf('Publish-FileAtomically')
+    Check '清单事务：视频引擎在发布前备份清单、失败恢复、成功清理，且不再发布前直接删' `
+        ($backupAt -gt 0 -and $publishAt -gt $backupAt -and
+         $videoText.Contains('Restore-ManifestBackup') -and $videoText.Contains('Complete-ManifestPublish') -and
+         -not $videoText.Contains('Remove-Item -LiteralPath $manifestPath')) `
+        "备份@$backupAt 发布@$publishAt"
+
+    $imageText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Compress-Image.ps1'))
+    $imageBackupAt = $imageText.IndexOf('Backup-ManifestBeforePublish')
+    $imagePublishAt = $imageText.IndexOf('Publish-FileAtomically -Source $target.Partial')
+    Check '清单事务：图片引擎同样在发布前备份、失败恢复、成功清理，不再发布前直接删' `
+        ($imageBackupAt -gt 0 -and $imagePublishAt -gt $imageBackupAt -and
+         $imageText.Contains('Restore-ManifestBackup') -and $imageText.Contains('Complete-ManifestPublish') -and
+         -not $imageText.Contains('Remove-Item -LiteralPath $publishedManifest')) `
+        "备份@$imageBackupAt 发布@$imagePublishAt"
 }
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

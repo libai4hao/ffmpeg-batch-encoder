@@ -2189,29 +2189,28 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
         $fileBase = (($Index - 1) / [math]::Max(1, $Total)) * 100.0
         $fileSpan = 100.0 / [math]::Max(1, $Total)
         if ($script:QueueActive) { Write-QueueProgress "publish" ($fileBase + $fileSpan * 0.75) @{ encoder = "libvips"; source = [string]$item.File.FullName; index = [int]$Index; total = [int]$Total; sourceBytes = [long]$sourceLengthBefore; outputBytes = [long]$outputLength } }
-        # V3.29.24：发布前先清两份旧清单（规范落点 + 产物旁的历史 sidecar），对齐视频引擎
+        # V3.29.24：发布前先把两份旧清单（规范落点 + 产物旁的历史 sidecar）从原位撤掉，对齐视频引擎
         # Compress-Video.ps1 的发布口径。读清单会回退到 legacy sidecar（见 Get-ExistingManifestPath），
-        # 不清的话换过 -ManifestDirectory 之后，续跑可能读到"上一版产物"的指纹，把不合格的旧件
+        # 不撤的话换过 -ManifestDirectory 之后，续跑可能读到"上一版产物"的指纹，把不合格的旧件
         # 误判成合格归档（复审 P3-7）。
         $publishedManifest = Get-ManifestPath $dest
-        # 是否允许覆盖已存在的产物：与续跑门禁同一口径。**必须在删清单之前算**——
-        # 清单一删，Test-Path 只会回答"没有清单"，把"有清单可覆盖"误判成"无主产物"。
+        # 是否允许覆盖已存在的产物：与续跑门禁同一口径。**必须在挪清单之前算**——
+        # 清单一撤，Test-Path 只会回答"没有清单"，把"有清单可覆盖"误判成"无主产物"。
         $allowReplace = $Overwrite -and -not ($OutputMode -eq "source" -and -not (Test-Path -LiteralPath $publishedManifest) -and -not $ReplaceUntracked)
-        if (Test-Path -LiteralPath $publishedManifest) {
-            Remove-Item -LiteralPath $publishedManifest -Force
-        }
         $legacyImageManifest = $dest + ".image-batch.json"
-        if ($legacyImageManifest -ne $publishedManifest -and (Test-Path -LiteralPath $legacyImageManifest)) {
-            Remove-Item -LiteralPath $legacyImageManifest -Force
-        }
+        $publishEvent = { param($name, $level, $message, $data) Write-Log $message $level $name $data }
+        # V3.29.121：旧清单挪进事务备份而不是直接删——发布失败、旧产物回滚到位时把它放回去，
+        # 旧产物的续跑指纹才不会凭空消失（与视频引擎同一份实现，见 lib\Fbe.Common.ps1）。
+        $manifestTx = Backup-ManifestBeforePublish -Paths @($publishedManifest, $legacyImageManifest) -Destination $dest -OnEvent $publishEvent
         # V3.29.28：发布改走 lib\Fbe.Common.ps1 的原子发布。以前是"Test-Path 判不存在 → Move -Force"，
         # 两步之间目标被别的实例/别的程序创建出来就会被静默覆盖，而"不覆盖无主产物"是 source 模式
         # 唯一的保命条款。现在默认只创建不覆盖（File.Move 在目标存在时直接失败），只有续跑门禁
         # 明确放行（-Overwrite 且不是无主产物）才走 Replace；目标在最后一刻出现时按竞态给结论、不覆盖。
-        $publishEvent = { param($name, $level, $message, $data) Write-Log $message $level $name $data }
         try {
             $null = Publish-FileAtomically -Source $target.Partial -Destination $dest -Overwrite:$allowReplace -OnEvent $publishEvent
         } catch {
+            # 目标还是旧产物就恢复旧清单；已经是别人的新文件（或根本没落地）就留在备份里，不拿旧记录背书。
+            Restore-ManifestBackup -Transaction $manifestTx -OnEvent $publishEvent | Out-Null
             $raceError = $_.Exception.Message
             if (-not (Test-Path -LiteralPath $dest)) { throw }
             Remove-TempArtifacts $item $target
@@ -2222,6 +2221,7 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             Write-Log "发布竞态：$($item.RelativePath) 目标已存在，未覆盖（$raceStatus）" "WARN" "file-publish-race-existing" @{ source = $item.File.FullName; dest = $dest; status = $raceStatus }
             return $row
         }
+        Complete-ManifestPublish -Transaction $manifestTx -OnEvent $publishEvent | Out-Null
         foreach ($stage in $stages) {
             if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue }
         }
