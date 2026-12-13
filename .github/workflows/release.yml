@@ -43,7 +43,8 @@ jobs:
 
       # 托管 Runner 镜像现在同时装着更高的 SDK（实测 11.0.100），没有 global.json 时
       # `dotnet --version` 会选最高那个，而 Publish-Queue 明确要求 SDK 10。
-      # 在 CI 工作区写一份临时 global.json 把它钉住（不入库，不影响本地）。
+      # 仓库现在自带 global.json（10.0.100 / latestFeature），本地与 CI 都钉在 SDK 10；
+      # 这一步保留成双保险：老 commit 或 checkout 缺这个文件时仍能锁到 SDK 10。
       - name: 锁定 .NET SDK 10
         shell: pwsh
         run: |
