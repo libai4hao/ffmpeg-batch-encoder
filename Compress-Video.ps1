@@ -338,7 +338,19 @@ if ($ThermalWatchdog -and $ThermalMaxC -le 0) {
 # 但**不能**连带跑它的 30 秒采样主流程——-LibraryOnly 只装载函数就返回。开关没开时
 # 连点源都不做，保证默认路径一个进程都不多起。
 if ($GpuUtilObserve -or $GpuUtilWatchdog) {
+    # V3.29.122：Measure-Gpu-Counters.ps1 的参数块里也声明了 ThermalProbeCommand /
+    # ThermalProbeArguments / ThermalJsonField（采样器自己记温度用）。PowerShell 点源会执行
+    # 它的 param 块，把这三个默认值写进本脚本作用域，覆盖掉刚绑定的引擎参数——温控探针
+    # 从此为空，看门狗一次都调不到探针，批次级检查直接报 thermal-sensor-missing。
+    # 点源前先快照引擎侧的值，点源后原样写回；库的参数名不动（改了会破坏采样器 CLI）。
+    $thermalProbeCommandRestore = $ThermalProbeCommand
+    $thermalProbeArgumentsRestore = $ThermalProbeArguments
+    $thermalJsonFieldRestore = $ThermalJsonField
     . (Join-Path $PSScriptRoot 'Measure-Gpu-Counters.ps1') -LibraryOnly
+    $ThermalProbeCommand = $thermalProbeCommandRestore
+    $ThermalProbeArguments = $thermalProbeArgumentsRestore
+    $ThermalJsonField = $thermalJsonFieldRestore
+    Remove-Variable -Name thermalProbeCommandRestore, thermalProbeArgumentsRestore, thermalJsonFieldRestore
 }
 # 降档要有账可算：没开观测也没开节流时，一次 GPU 计数器都不会读，连续越线文件数永远是 0，
 # -GpuUtilDownshift 会静默不生效——这种"看着开了其实没开"的设置必须启动即拒。
@@ -3080,7 +3092,7 @@ function Test-OutputMatchesPlan {
         $outHeight = [int](Get-ObjectField $outVideo[0] "height" 0)
         if ([math]::Abs($outWidth - $outputWidth) -gt 2 -or [math]::Abs($outHeight - $outputHeight) -gt 2) { throw "输出分辨率不符合预期：预期=${outputWidth}x${outputHeight} 实际=${outWidth}x${outHeight}" }
         $actualOutputCodec = [string](Get-ObjectField $outVideo[0] "codec_name" "")
-        if ($actualOutputCodec -ne "hevc") { throw "输出视频编码不是 HEVC：$actualOutputCodec" }
+        if ($actualOutputCodec -ne "hevc") { throw "输出视频编码不是 HEVC：$actualOutputCodec" }  # 本套件只归档 HEVC；若未来加 AV1/VP9 档位，这里与下面的 Profile 断言要改成按计划值比较
         $expectedProbeProfile = if ($outputProfile -eq "main10") { "Main 10" } else { "Main" }
         $actualOutputProfile = [string](Get-ObjectField $outVideo[0] "profile" "")
         if ($actualOutputProfile -ne $expectedProbeProfile) { throw "输出 HEVC Profile 不符合预期：预期=$expectedProbeProfile 实际=$actualOutputProfile" }

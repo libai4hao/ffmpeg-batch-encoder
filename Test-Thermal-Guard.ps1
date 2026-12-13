@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 36
+# TEST-COUNT: 41
 # 温控守门回归（V3.16.2；V3.29.96 补编码中实时温控）。
 #
 # 三段：
@@ -263,8 +263,45 @@ if ($n -le 1) { '{"cpu_c": 45.0}' } else { exit 3 }
     }
     Assert-That ($threw -and $threwMessage -match "ThermalMaxC") "只给 -ThermalWatchdog 不给 -ThermalMaxC：启动即拒绝并点名 ThermalMaxC"
 
+    # C5（V3.29.122）：温控与 GpuUtilWatchdog 同开。V3.29.121 及之前，引擎启用利用率看门狗会
+    # 点源 Measure-Gpu-Counters.ps1 -LibraryOnly，其参数块里的 ThermalProbeCommand /
+    # ThermalProbeArguments / ThermalJsonField 默认值把已绑定的引擎温控参数覆盖成空——探针
+    # 一次都不被调，批次级检查直接报 sensor-missing。断言修复后探针真的被调用且批次正常。
+    $counterC5 = Join-Path $stubDir "calls-c5.txt"
+    $stubC5 = Join-Path $stubDir "sensor-c5.ps1"
+    @'
+param([string]$CounterFile)
+$n = 0
+if (Test-Path -LiteralPath $CounterFile) { $n = [int](Get-Content -LiteralPath $CounterFile -Raw) }
+$n++
+Set-Content -LiteralPath $CounterFile -Value $n -Encoding ascii
+'{"cpu_c": 45.0}'
+'@ | Set-Content -LiteralPath $stubC5 -Encoding utf8BOM
+    $outC5 = Join-Path $WorkDirectory "out-thermal-plus-gpuutil"
+    $caseC5 = Invoke-Batch $outC5 @{
+        InputPath = $heavySource
+        ThermalMaxC = 85
+        ThermalJsonField = "cpu_c"
+        ThermalWatchdog = $true
+        ThermalWatchdogPollSeconds = 1
+        ThermalProbeCommand = $pwsh
+        ThermalProbeArguments = @("-NoProfile", "-File", $stubC5, $counterC5)
+        GpuUtilWatchdog = $true
+        GpuUtilMaxPercent = 99
+        GpuUtilPollSeconds = 15
+        GpuUtilDutyOffSeconds = 5
+        GpuUtilDutyOnSeconds = 5
+    }
+    $probeCallsC5 = if (Test-Path -LiteralPath $counterC5) { [int](Get-Content -LiteralPath $counterC5 -Raw) } else { 0 }
+    Assert-That ($probeCallsC5 -ge 1) "双守护同开：温控探针被真的调用（调用 $probeCallsC5 次）"
+    Assert-That ($caseC5.Rows.Count -eq 1 -and @($caseC5.Rows | Where-Object Status -eq "SUCCESS").Count -eq 1) "双守护同开：文件正常完成（修复前此组合报 thermal-sensor-missing）"
+    Assert-That ($caseC5.Summary.exitCode -eq 0) "双守护同开：退出码 0"
+    $eventsC5 = Get-Events $outC5
+    Assert-That (@($eventsC5 | Where-Object { $_ -match 'sensor-missing' }).Count -eq 0) "双守护同开：事件流里没有 sensor-missing"
+    Assert-That (@(Get-Partials $outC5).Count -eq 0) "双守护同开：无 .partial 残件"
+
     $testSucceeded = $true
-    Write-Host "温控守门回归通过：$assertions 项断言（多传感器取最热 / 热后回落继续 / 传感器缺失硬停且退出码 1 / 编码中挂起恢复、挂起超时终止且不留残件 / 缺阈值启动即拒绝）。"
+    Write-Host "温控守门回归通过：$assertions 项断言（多传感器取最热 / 热后回落继续 / 传感器缺失硬停且退出码 1 / 编码中挂起恢复、挂起超时终止且不留残件 / 缺阈值启动即拒绝 / 双守护同开探针不丢）。"
 }
 finally {
     if ($testSucceeded -and -not $KeepWorkDirectory) {

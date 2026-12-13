@@ -2,7 +2,7 @@
 
 - 日期：2026-12-07（修订版，基线 V3.29.20）
 - 依据：`ARCHITECTURE-V3.30.md`（同目录，基于 `main` @ `d423e9f` 核对）
-- 版本漂移：基线 3.29.20；之后到 3.29.26 的改动见 `CHANGELOG.md`，本文未逐条复核
+- 版本漂移：基线 3.29.20；之后到 3.29.121 的改动见 `CHANGELOG.md`，本文未逐条复核；已复核的状态更新见各条“状态”行内注记（2026-12-13 补记，只对有直接证据的条目改状态）。
 - 状态取值：**Accepted**（已实现或已决定）/ **Proposed**（待实现后转 Accepted）/ **Superseded**（被取代）
 
 ---
@@ -41,7 +41,7 @@
 - **后果：** 旧 exe 不会用旧模型读新快照再在保存时丢字段。
 
 ## ADR-006：清单位置与日志目录解耦；读取走链、写入单点
-- **状态：** Partially Accepted（`ManifestDirectory` 3.29.22 已落地；旁车回退视频 3.29.16、图片 3.29.20、音频 3.29.21；历史中央目录链随 R3）
+- **状态：** Accepted（2026-12-13 补记：读取链已落地——统一链 V3.29.53 起、矛盾判定 V3.29.59（`Test-Manifest-Chain.ps1` 60 项）；修复工具跟随历史目录 V3.29.63；图片重压清理旁车 V3.29.24；`SelfTest.cs` 断言同步未逐条复核）
 - **决定：**
   1. 新增持久化 `ManifestDirectory`（3.29.22：`ManifestPaths.Resolve` 解析一次写回快照，改日志目录不再动它）。升级首跑以"当前 `LogDirectory\manifests` 里已有清单"为种子，新装用 `%LOCALAPPDATA%`。
   2. 三引擎统一读取链：主目录 → 历史中央目录（`LegacyManifestDirectories`，待 R3）→ 产物旁 sidecar。
@@ -64,13 +64,13 @@
 - **原因：** 每天多个补丁集中在这几个文件上，大范围搬迁会与补丁冲突；没有第二个消费者需要独立程序集。
 
 ## ADR-009：引擎协议带版本，并检查队列与引擎的版本偏差
-- **状态：** Proposed
+- **状态：** Accepted（2026-12-13 补记：核心已落地——schemaVersion/engine 三引擎必带 V3.29.54、读取层按 v0 兼容 + 契约拒绝、PackVersion 主版本拒绝派发；`Test-Engine-Contract.ps1` 守住。“hello 回包带两者”未逐条复核）
 - **决定：** 三引擎 progress/result 加 `schemaVersion` 与 `engine`；读取层对缺失按 v0 兼容并记事件，未知主版本让该段失败。启动时比较 `<repo>\VERSION.txt` 与 `AppVersion`：次版本不同警告，主版本不同拒绝派发；`hello` 回包带两者。命令行参数仍是唯一真值。
 - **原因：** 队列 exe 常装在仓库外、引擎通过指针指回仓库，两者独立升级；"队列传了引擎不认的参数"已发生过（V3.29.14 → 15）。`AppVersion` 已在读 `VERSION.txt`，只差比对。
 - **与文档包差异：** 文档包要求 `request.json` 作为第二份真值，这里明确不做。
 
 ## ADR-010：发布提供 `-Bundle`，可携带引擎
-- **状态：** Proposed
+- **状态：** Accepted（2026-12-13 补记：已落地 V3.29.61 起，`Test-Publish-Bundle.ps1` 收录进 README；`Verify-Bundle-OnNewMachine.ps1` 已备好，异地另一台 Windows 的实跑仍未做）
 - **决定：** `Publish-Queue.ps1 -Bundle` 把引擎、公共库、profile 与 `VERSION.txt` 拷入 `engine\`；`ResolveRepoRoot` 在 `fbe-repo.txt` 之后、当前目录之前加入 `<exe>\engine`；不带 `-Bundle` 行为不变；`publish-info.txt` 记录哈希防两份引擎漂移。
 - **原因：** 现有 `-Zip` 不含引擎，换机器必须手工配 `--repo`。
 

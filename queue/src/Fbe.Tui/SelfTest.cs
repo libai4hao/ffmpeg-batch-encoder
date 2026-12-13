@@ -191,10 +191,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 271;
+    public const int CoreCheckCount = 272;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 294;
+    public const int EngineCheckCount = 295;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -2701,6 +2701,29 @@ public static class SelfTest
             && badEnumLoaded?.QueueId != "bad-enum"
             && Directory.GetFiles(badEnumDir, "*.corrupt-*").Length == 1,
             $"异常={badEnumError?.GetType().Name ?? "(无)"} 载入={badEnumLoaded?.QueueId ?? "(空)"} 隔离={Directory.GetFiles(badEnumDir, "*.corrupt-*").Length}");
+
+        // V3.29.122（P-004）：隔离文件名带毫秒（17 位时间戳），重名追加序号且绝不覆盖已有隔离件。
+        // 旧实现（秒级 + overwrite:true）在同一 UTC 秒内第二次隔离会覆盖第一份隔离件，丢证据。
+        // 这里连续两次隔离同一坏快照：断言两份证据都在、内容一致、时间戳部分是 17 位。
+        var twiceDir = Path.Combine(state, "schema-corrupt-twice");
+        var twiceStore = new QueueStore(twiceDir);
+        var corruptJson = "{\"SchemaVersion\": " + QueueStore.CurrentSchemaVersion + ", \"QueueId\": \"corrupt-twice\", " +
+            "\"LockedMediaKind\": \"None\", \"CurrentBatch\": {\"State\": 99, \"Segments\": null}}";
+        File.WriteAllText(twiceStore.SnapshotPath, corruptJson);
+        try { twiceStore.Load(); } catch { /* 坏快照在 Load 内部按隔离处理 */ }
+        File.WriteAllText(twiceStore.SnapshotPath, corruptJson);
+        try { twiceStore.Load(); } catch { /* 同上 */ }
+        var twiceFiles = Directory.GetFiles(twiceDir, "*.corrupt-*");
+        var twiceOk = twiceFiles.Length == 2;
+        foreach (var f in twiceFiles)
+        {
+            twiceOk = twiceOk
+                && System.Text.RegularExpressions.Regex.IsMatch(f, @"\.corrupt-\d{17}(-\d+)?$")
+                && File.ReadAllText(f) == corruptJson;
+        }
+        Add("快照健壮性", "连续两次坏快照隔离互不覆盖，文件名带毫秒时间戳（P-004）",
+            twiceOk,
+            $"隔离数={twiceFiles.Length} 名称={string.Join("|", twiceFiles.Select(Path.GetFileName))}");
     }
 
     // ---------------- 取消回退（P1-02） ----------------

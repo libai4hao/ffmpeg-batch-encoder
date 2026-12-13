@@ -1,4 +1,13 @@
-﻿## V3.29.121 — 三项 P2 可靠性修复：采样归属、节流恢复、清单事务（2026-12-12）
+﻿## V3.29.122 — P-003 真机矩阵收尾：修“双看门狗同开温控探针被吞”，P-004 隔离件防同秒覆盖（2026-12-14）
+
+上轮 review 留下的两项悬置（`docs/ISSUES.md` P-003 / P-004）本轮全部闭环：一项是真机矩阵跑出来的**真实引擎缺陷**，一项是静态 review 发现的小修。
+
+- **P1 双看门狗同开时温控探针从未被调用（已修）**：`Compress-Video.ps1` 启用 `-GpuUtilObserve` / `-GpuUtilWatchdog` 时会点源 `Measure-Gpu-Counters.ps1 -LibraryOnly` 取函数，而采样器自己的参数块也声明了 `ThermalProbeCommand` / `ThermalProbeArguments` / `ThermalJsonField`（它 CLI 记温度用）——PowerShell 点源会执行参数块，把这三个默认值写进引擎作用域，**覆盖刚绑定好的引擎温控参数**。后果：温控开关挂着但探针永远为空，一次都调不到，批次级检查直接报 `thermal-sensor-missing`（`-ThermalRequireSensor` 下整批停机）。判别实验锁死触发条件：单独温控正常、加任意 GpuUtil 参数（哪怕只传开关）必现；与参数顺序无关（绑定在前、点源在后）。修复：点源前快照三个值、点源后原样写回；采样器 CLI 参数名不动（改名会破坏既有命令行）。真机 6 场景矩阵（单开对照 A/B + 四交错场景 S1–S4，真 4K 负载、温度侧探针桩）全部通过：S2 里温控挂起 1 次 + 节流挂起 2 次同时发生、互不干扰，S4 取消路径进程树回收、无 `.partial` 发布。
+- **P2 QueueStore 坏快照隔离件同秒覆盖（已修）**：`QuarantineLocked` 原用秒级时间戳 + `File.Move(overwrite: true)`，同一 UTC 秒内第二次读到坏快照会覆盖第一份隔离件、丢证据。改毫秒时间戳 + 重名追加 `-2`/`-3` 序号、`overwrite: false`，文件名仍按时间排序友好。
+- **测试**：`Test-Thermal-Guard` 36 → **41**（新增“双守护同开”用例：探针恒返凉温 + `GpuUtilWatchdog` 开关，断言探针真被调用、文件完成、退出码 0、事件流无 sensor-missing、无 `.partial`——修复前此组合必失败）；队列 `selftest` 核心 **271 → 272**、`--engines` **294 → 295**（同秒两次隔离互不覆盖断言）。本机已跑：真机 6 场景矩阵（PASS 25 / FAIL 0，`matrix-results-run6.json`）、`Test-Thermal-Guard` 41 项全过、`dotnet build` + `selftest` 272/295、引擎语法解析。
+- **文档**：P-003 / P-004 任务书标记完成并回填结果；`PROJECT-PLAN.md` §7 第 9 条组合矩阵缺口关闭（唯一已知行为级开放风险清零）；`ARCHITECTURE-V3.30.md` §0 开放项同步；README 温控节补“双开关同开”边界说明。
+
+## V3.29.121 — 三项 P2 可靠性修复：采样归属、节流恢复、清单事务（2026-12-12）
 
 V3.29.120 复审确认的三项 P2，全部落在异常路径上：正常压制产物不变，改的是"出岔子之后状态还对不对"。
 

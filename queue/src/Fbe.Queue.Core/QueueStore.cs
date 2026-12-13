@@ -126,8 +126,20 @@ public sealed class QueueStore
     /// <summary>把读不动的快照改名留证并记一条事件；改名失败也不能盖住原始异常。</summary>
     private void QuarantineLocked(string candidate, string error)
     {
-        var quarantine = candidate + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
-        try { File.Move(candidate, quarantine, true); } catch { /* 尽力而为 */ }
+        // V3.29.122（P-004）：毫秒级时间戳，重名时追加序号，绝不覆盖已有隔离件。
+        // 秒级时间戳 + overwrite:true 会让同一 UTC 秒内的第二次隔离覆盖第一份隔离件，丢证据。
+        var stamp = DateTime.UtcNow.ToString("yyyyMMddHHmmssfff", System.Globalization.CultureInfo.InvariantCulture);
+        var baseName = candidate + ".corrupt-" + stamp;
+        var quarantine = baseName;
+        try
+        {
+            for (var n = 2; File.Exists(quarantine); n++)
+            {
+                quarantine = baseName + "-" + n.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+            File.Move(candidate, quarantine, false);
+        }
+        catch { /* 尽力而为 */ }
         AppendEventLocked("snapshot-corrupt", new { path = candidate, error });
     }
 

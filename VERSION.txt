@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.121
+Package version: 3.29.122
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.121): 修 V3.29.120 复审确认的三项 P2，都属于"异常路径下的正确性"，不改正常压制产物：① GPU 采样成绩单按开跑时登记的批次 ID 回填（停止采样期间追加任务、旧批次归档不再把统计写进新批次）；② 利用率节流恢复失败不再标成"已恢复"，保留挂起状态并按预算重试，用尽才终止该文件；③ 视频/图片引擎发布前的旧清单改成事务备份，发布失败且旧产物回滚到位时放回，不再"先删后发布"。selftest 核心 271（+1）/ --engines 294（+1），Test-Publish-Atomically 11→19，Test-Gpu-Util-Guard 35→41，文档契约 142 项不变。
+Consistency (V3.29.122): P-003 真机矩阵收尾发现并修复真实引擎缺陷——双看门狗同开（-ThermalWatchdog × -GpuUtilWatchdog/-GpuUtilObserve）时，引擎点源 Measure-Gpu-Counters.ps1 取函数，其参数块的 ThermalProbeCommand/ThermalProbeArguments/ThermalJsonField 默认值覆盖已绑定的引擎温控参数，探针一次都调不到、批次级直接报 thermal-sensor-missing；修复为点源前快照、点源后写回。真机 6 场景矩阵（对照 A/B + 四交错场景，真 4K 负载）PASS 25/FAIL 0。P-004：QueueStore 隔离件改毫秒时间戳 + 序号后缀、不再覆盖同秒第一份。Test-Thermal-Guard 36→41（新增双守护同开用例），selftest 核心 271→272 / --engines 294→295，文档契约不变。
