@@ -3,10 +3,10 @@
 - 日期：2026-12-07（修订版；上一版基线 V3.29.15）
 - 核对对象：工作区 `main` @ `d423e9f`，包版本 3.29.20（`VERSION.txt`）
 - 取代：`FBE-V3.30-Architecture-Pack` 中与代码不符的部分（见 §2）；WPF 前端与 OLE 拖放接收端作废（§1）
-- 版本漂移：本文核对于 3.29.20；之后到 3.29.125 的改动见 `CHANGELOG.md`，本文未逐条复核，引用前先对一下当前代码；截至 3.29.125 的路线图实际状态见下方 §0（只对有直接证据的条目下结论）。
+- 版本漂移：本文核对于 3.29.20；之后到 3.29.126 的改动见 `CHANGELOG.md`，本文未逐条复核，引用前先对一下当前代码；截至 3.29.126 的路线图实际状态见下方 §0（只对有直接证据的条目下结论）。
 - 方法与限制：静态阅读（`queue/src` 全部核心文件、三个引擎的清单与队列接口段、`Publish-Queue.ps1`、`Repair-ResumeManifest.ps1`、README/CHANGELOG）+ 实跑 `Test-Docs-Consistency.ps1`（PASS 38 / FAIL 0）。**未构建、未跑 `selftest` 与引擎自检**；"已验证"指读到了对应代码行。
 
-## 0. 截至 V3.29.125 的实际状态（2026-12-13 补记、2026-12-14 组合矩阵收官、2026-12-20 Phase 0 可靠性修复与 Phase 1 全部拆分后更新）
+## 0. 截至 V3.29.126 的实际状态（2026-12-13 补记、2026-12-14 组合矩阵收官、2026-12-20 Phase 0 可靠性修复与 Phase 1 全部拆分、2026-12-21 Phase 2 队列拆分后更新）
 
 补记方法：只对有直接证据（本文正文与 §6 批注、README 测试条目、CHANGELOG、代码阅读）的条目下结论，其余标“未逐条复核”。
 
@@ -19,6 +19,7 @@
 - **Phase 0 可靠性修复（2026-12-20，V3.29.123）**：按 2026-12-20 重构评估报告的 Phase 0 落地——六个 dotnet 桩测试的目标框架改为跟随项目声明 `net10.0`（新增 `TestKit.DotnetStub.ps1` 的 `Resolve-FbeStubTargetFramework`，不再看已装运行时最高主版本）；`EngineContract` 拒绝带 `schemaVersion` 但缺/空白 `engine` 的结果；`EngineRunner` 从启动进程起进入统一 try/finally 所有权边界（`Assign` 异常注入自检）；新增真实卷发布回归 `Test-Publish-RealVolume.ps1`（本机 NTFS 跨卷 + FAT32 可移动卷均通过）。Phase 1–4 结构性拆分未动，登记在 `docs/ISSUES.md` P-005 与 `docs/ENV-VERIFICATION-MATRIX.md`。
 - **Phase 1 视频引擎拆分（2026-12-20，V3.29.124）**：按 P-005 把 `Compress-Video.ps1`（5,076 行）拆成入口脚本（1,031 行，只留 `param`、环境/路径/运行态、批次主流程与顶层点源）+ `lib\video\*.ps1` 11 个职责模块（78 个函数逐字搬迁，共享脚本作用域）；外部 CLI/参数/编码参数/输出/清单/事件不变，同素材旧/新产物 SHA-256 相同。文档契约 145 项、`Test-*.ps1` 61 个（新增 `Test-Video-Module-Split.ps1` 16 项）。Phase 1 其余项随后在 V3.29.125 完成，见下条。
 - **Phase 1 其余拆分（2026-12-20，V3.29.125）**：`Compress-Image.ps1` 2,819→1,165 行、50 个函数拆到 `lib\image\*.ps1` 11 个模块；`Compress-Audio.ps1` 1,028→526 行、24 个函数拆到 `lib\audio\*.ps1` 6 个模块；`Measure-Gpu-Counters.ps1` 963→406 行、14 个顶层函数拆到 `lib\gpu\*.ps1` 2 个模块（`Get-ColumnStats` 保留 `Get-GpuRunStatistics` 体内嵌套）；`lib\Fbe.Common.ps1` 782→42 行兼容入口，25 个函数拆到 `lib\common\*.ps1` 6 个模块（点源相对 lib 的 `common`）。同素材对照音频/图片产物 SHA-256 与拆分前一致；新增 4 个模块边界测试（14/14/14/15 项）。文档契约 149 项、`Test-*.ps1` 65 个。P-005 Phase 1 全部完成；评估报告 Phase 2–4 仍未动。
+- **Phase 2 队列系统内部拆分与 3.4 收敛（2026-12-21，V3.29.126）**：`QueueService.cs` 1,494→320 行，拆出 `QueueService.Lifecycle.cs`（510 行）/ `.Gpu.cs`（121）/ `.Worker.cs`（195）/ `.Outcome.cs`（283）/ `.Progress.cs`（98）；`EngineRunner.cs` 1,421→628 行，拆出 `BatchSettingsEngineAdapter.cs`（BatchSettings→引擎参数适配层）、`EngineArgumentBuilder.cs`、`EngineProgress.cs`（不可变 `EngineProgressUpdate` 记录）、`EngineResultReader.cs`、`EngineProcessSupervisor.cs`，SelfTest/Preflight 依赖的兼容转发入口保留；`SelfTest.cs` 5,263 行拆为 6 个 `partial` 文件（入口与共享设施 / Core / Runtime / Storage / Engine / Gpu），核心 276 / `--engines` 299 计数不变。评估 3.4：公开 `CurrentBatch` / `Defaults` / `RunningSegment` / `SegmentsSnapshot` / `History` 一律返回深拷副本，新增 internal `LiveCurrentBatch` / `LiveDefaults` 仅自检注入；`EngineRunner.RunAsync` 增加 `progressSync`，`QueueService.Worker` 传 `_gate` 锁包装，引擎逐行进度解析（`EngineProgressUpdate.ApplyToGroup`）与 `OnGroupProgress` 全部收进队列锁内，不再有锁外进度写入。`Test-Docs-Consistency` 改为同时扫描 `EngineRunner.cs` 与 `EngineProgress.cs`（含 `Stage` 属性）；文档契约 149 项保持全过、`Test-*.ps1` 65 个不变。
 
 ## 1. 方向与边界
 
@@ -54,7 +55,7 @@
 - `lib\audio\AudioOutput.ps1:5-12`：`Get-AudioManifestPath` 只算集中路径（`<ManifestRoot>\<名>-<哈希16>.audio-batch.json`）。
 - `Compress-Audio.ps1:294-325`：判断"目标存在"时只 `Test-Path $target.Sidecar`，没有回退。
 - 对照：视频 `lib\video\VideoOutput.ps1:63-78`、图片 `lib\image\ImageManifest.ps1:34-43` 都有旁车回退。
-- 3.29.20 起队列对三种媒体都传 `-ManifestDirectory`（`EngineRunner.cs:362-369`；`SelfTest.cs:1385-1388`）。
+- 3.29.20 起队列对三种媒体都传 `-ManifestDirectory`（`EngineArgumentBuilder.cs:83-89`；`SelfTest.Runtime.cs:182-190`）。
 
 **触发**：升级到 3.29.20 后第一次续跑（旧 sidecar 在产物旁）；或改日志目录、清理 `manifests\`、换机器。
 
@@ -65,13 +66,13 @@
 ### P1-2　中央清单仍绑定日志目录（3.29.22 已修）
 
 **证据**
-- `EngineRunner.cs:362-369`：源目录模式传 `-ManifestDirectory <该次 job 日志目录>\manifests`。
+- `EngineArgumentBuilder.cs:83-89`：源目录模式传 `-ManifestDirectory`（V3.29.22 起取固定的清单主目录，不再按 `<日志>\manifests` 现算）。
 - 快照里有 `LogDirectory`（`Models.cs:647`），没有清单目录字段；F10 改日志目录只换日志。
 - 3.29.16 之后后果降级：`Assert-NoOutputCollision` 不再把"有产物没清单"算碰撞（`lib\video\VideoOutput.ps1:109-149`），改逐文件 `SKIPPED_UNTRACKED_EXISTING`。
 
 **后果**：无数据丢失，但改日志目录 / 清 `manifests\` / 换机器后，对应文件不能续跑，按失败计入。
 
-**修法（V3.29.22 已落地）**：§4.5。快照新增 `ManifestDirectory`，启动时用 `ManifestPaths.Resolve` 解析一次并写回；`EngineRunner` 不再按 `<日志>\manifests` 现算。`SelfTest.cs` 的两条"清单落点"断言改成"落在固定主目录、改日志目录不变"，另加一条解析优先级断言。
+**修法（V3.29.22 已落地）**：§4.5。快照新增 `ManifestDirectory`，启动时用 `ManifestPaths.Resolve` 解析一次并写回；`EngineRunner` 不再按 `<日志>\manifests` 现算。`SelfTest.Runtime.cs:182-190` 的两条"清单落点"断言改成"落在固定主目录、改日志目录不变"，另加一条解析优先级断言。
 
 ### P2-2　管道服务端：单实例、串行、无读超时、无 ACL
 
@@ -135,17 +136,17 @@
 
 ### 4.2 Queue.Core 内部边界：按需拆，不搬目录
 
-不新建 Domain/Application/Infrastructure，不拆程序集（ADR-008）。`QueueService`（1773 行）按职责拆 partial，每次只拆一块，且和该块的功能改动同一提交：
+不新建 Domain/Application/Infrastructure，不拆程序集（ADR-008）。`QueueService` 按职责拆 partial，每次只拆一块，且和该块的功能改动同一提交（V3.29.126 已完成全部拆分，主文件 320 行）：
 
 | 拆出 | 内容 | 触发时机 |
 |---|---|---|
 | `QueueService.Intake.cs` | `Add`、`ApplyAddLocked`、混合确认、`KnownPaths` | 做 IPC v1 时 |
 | `QueueService.Settings.cs` | `UpdateDefaults`、`TrySetLogDirectory`、清单目录 | 设置项再增加、需要单独测这段时 |
-| `QueueService.Dispatch.cs` | 派发、取消、重试 | 暂不动 |
+| `QueueService.Lifecycle.cs` / `.Gpu.cs` / `.Worker.cs` / `.Outcome.cs` / `.Progress.cs` | 生命周期/对账/重试、GPU 采样、Worker 循环、结果入账、进度落盘 | V3.29.126 Phase 2 已落地 |
 
 同时加反射自检：`Segment` / `Batch` / `BatchSettings` 的每个可序列化属性都被对应 `Clone` 覆盖。
 
-> **V3.29.58 已落地本节的第 1 行与反射自检**：`QueueService.Intake.cs`（`Add` / `ApplyAddLocked` / `ApplyMirrorRootLocked` / `KnownPaths(Locked)` / 四段文案），`QueueService` 主文件 1941 → 1492 行、类声明加 `partial`，调用点零改动（状态字段与 `_gate` 仍在同一个类型里，扫描在锁外、`ApplyAddLocked` 在锁内的顺序不变）。反射自检按"全部属性改成探测值 → 克隆 → 逐属性比对"做，列表/字典/嵌套设置/`List<Segment>` 按内容比且额外要求是新对象；反向验证过（删一行 `CancelRequestedUtc = CancelRequestedUtc` 立刻点名）。另两条：拆完 `Add` / `ApplyAddLocked` / `KnownPathsLocked` 仍在同一个类型上且没有另立 Intake 类型；每个 `RejectReason` 都有中文文案（当场补上漏掉的 `OutputRootLocked`）。`Settings.cs` 与 `Dispatch.cs` 两块仍等各自的触发时机。
+> **V3.29.58 已落地本节的第 1 行与反射自检**：`QueueService.Intake.cs`（`Add` / `ApplyAddLocked` / `ApplyMirrorRootLocked` / `KnownPaths(Locked)` / 四段文案），`QueueService` 主文件 1941 → 1492 行、类声明加 `partial`，调用点零改动（状态字段与 `_gate` 仍在同一个类型里，扫描在锁外、`ApplyAddLocked` 在锁内的顺序不变）。反射自检按"全部属性改成探测值 → 克隆 → 逐属性比对"做，列表/字典/嵌套设置/`List<Segment>` 按内容比且额外要求是新对象；反向验证过（删一行 `CancelRequestedUtc = CancelRequestedUtc` 立刻点名）。另两条：拆完 `Add` / `ApplyAddLocked` / `KnownPathsLocked` 仍在同一个类型上且没有另立 Intake 类型；每个 `RejectReason` 都有中文文案（当场补上漏掉的 `OutputRootLocked`）。`Settings.cs` 已落地；`Dispatch.cs` 的派发/取消/重试在 V3.29.126 按实际职责拆到 `Lifecycle` / `Worker` / `Outcome` / `Progress`，不再单设 `Dispatch.cs`。
 
 > **V3.29.62 已落地第 2 行**（触发时机就是"设置项再增加、需要单独测这段时"）：`QueueService.Settings.cs` 收 `ManifestDirectory` / `SetManifestDirectory` / `TrySetLogDirectory` / `UpdateDefaults` / `RestoreDefaults`，主文件 1492 → 1350 行。同一提交里把 `UpdateDefaults` 那段手写二十多行的字段同步换成 `BatchSettings.CopyFrom`（按属性表搬）——手写那版**已经漏了** `VideoCoverPolicy` / `VideoLowGainRetries` / `AudioFallback` / `Recursive`，F10 里改封面策略或低收益重试，正在排队的批次照旧按老设置跑，界面上完全看不出来。三个例外仍由调用方显式处理：输出方式未选时不覆盖 `OutputMode` / `OutputRoot`、`MirrorRoot` 按本批次输入重算、批次里有终态段就整批冻结。自检 +4 项（`设置同步`：整表同步 / 未选不覆盖 / 字典深拷 / 终态冻结，231 → 235），反向验证过（在 `CopyFrom` 里跳过 `VideoCoverPolicy`，用例当场点名）。`Dispatch.cs` 仍等触发时机。
 

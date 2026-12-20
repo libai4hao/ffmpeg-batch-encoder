@@ -1,4 +1,33 @@
-﻿## V3.29.125 — Phase 1：拆分图片/音频/GPU 计数器与公共库为职责模块（2026-12-20）
+﻿## V3.29.126 — Phase 2：拆分队列服务与引擎运行器，收敛可变状态与进度锁边界（2026-12-21）
+
+按 2026-12-20 评估报告 Phase 2 对 `queue/src` 做内部重构，外部命令行、TUI、引擎参数、输出与清单行为不变；同时落地评估 3.4：公开入口不再暴露内部可变对象、引擎进度写入统一收进队列锁。
+
+### 拆了什么
+
+- **QueueService partial 拆分**：`QueueService.cs` 1,494 → **320 行**（保留字段/构造/GPU 属性/Runner/LogDirectory/只读视图/`QueryHistory`/`ApplyPlan`/`StartWorker`/`IsWorkerRunning`/`Shutdown`/`Dispose`），按职责拆出 `QueueService.Lifecycle.cs`（510 行：对账/启动/写探针/取消/重试/保留/排序分组/`PickGroup`）、`QueueService.Gpu.cs`（121 行：GPU 采样启停与回填）、`QueueService.Worker.cs`（195 行：Worker 循环与迭代）、`QueueService.Outcome.cs`（283 行：组结果入账/字段回填/快照保存重试）、`QueueService.Progress.cs`（98 行：逐文件进度落盘/汇总重算/事件通知）；状态字段与 `_gate` 仍只在 `QueueService` 上，原有 `Intake` / `Settings` partial 不动。
+- **EngineRunner 拆类**：`EngineRunner.cs` 1,421 → **628 行** 编排器，拆出 `BatchSettingsEngineAdapter.cs`（`BatchSettings` → 引擎参数适配层：`IsSourceMode` / `AppendOutputArguments` / `AppendKindArguments` / `AppendPolicyArguments` 及视频/图片/音频参数块）、`EngineArgumentBuilder.cs`（输入列表、输出参数、队列四参数、日志/清单目录等命令行拼装）、`EngineProgress.cs`（不可变 `EngineProgressUpdate` 记录、纯 `TryParse`、`IsFileScopedStage`、`ApplyToGroup`、`NormalizeForCompare`）、`EngineResultReader.cs`（`ResultDto` / `ReadResult` / `ReadErrorTail` / `StripAnsi`）、`EngineProcessSupervisor.cs`（`RunningJob` 改 internal、运行登记、取消/强杀/进程树终止、临时文件清理与日志串行化）。SelfTest / Preflight 依赖的 `BuildArguments` / `ScriptResolver` / `ReadResult` / `ApplyProgressLine` / `DrainWithinAsync` 等兼容转发入口全部保留。
+- **SelfTest 纯逻辑迁出**：`SelfTest.cs` 5,263 行改为 `partial` 并拆为 6 个文件——`SelfTest.cs`（343 行：`Run` 编排、计数、`Add`/`AddSkipped`/`ProbeDeleteWorks` 与等待/建目录/哈希/探针/FFmpeg 运行共享 helper）、`SelfTest.Core.cs`（1,212 行：入队/类型锁/模式/对账/契约/schema/路径/键位/指标/视图快照等纯逻辑）、`SelfTest.Runtime.cs`（2,076 行：线程/门禁/取消回退/进度/Worker 韧性/关闭/分块/镜像根/稳定判定）、`SelfTest.Storage.cs`（998 行：跨卷/保留/历史/预检/策略）、`SelfTest.Engine.cs`（433 行：真实引擎端到端）、`SelfTest.Gpu.cs`（265 行：旁路 GPU 采样）；`Run` 的检查调用顺序与 `CoreCheckCount` / `EngineCheckCount` 不变。
+
+### 评估 3.4：可变对象与锁外进度收敛
+
+- **公开访问器只返回副本**：`QueueService.CurrentBatch` 返回 `DeepClone()`，`Defaults` 返回 `Clone()`，`RunningSegment` 返回 `Clone()`，`SegmentsSnapshot()` 与 `History` 的元素全部深拷（改返回值不再能回写队列内部）；新增 internal `LiveCurrentBatch` / `LiveDefaults` 仅供 `SelfTest` 注入"已完成段/整表同步"状态，生产与界面路径走 `ViewSnapshot()`。
+- **进度写入进锁**：`EngineRunner.RunAsync` 增加可选 `Action<Action>? progressSync`，`ReadProgress` 把逐行 `ApplyProgressLine` 与 `onProgress` 回调包进该同步包装；`QueueService.Worker.cs` 的 `WorkerIterationAsync` 传 `work => { lock (_gate) work(); }`，引擎进度解析（`EngineProgressUpdate.ApplyToGroup`）与 `OnGroupProgress` 的节流落盘/汇总重算全部在 `_gate` 内执行；`ViewSnapshot()` 注释里"进度字段来自不同时刻"的残留边界删除。`SelfTest` 中依赖活引用的几处断言改走 `LiveCurrentBatch` / `LiveDefaults`（设置同步、镜像根追加、重试清理、视图快照），其余读取仍走公开访问器。
+
+### 测试与文档适配
+
+- `Test-Docs-Consistency.ps1`：进度 stage 对账改为同时扫描 `EngineRunner.cs` 与 `EngineProgress.cs`，正则接受记录的 `Stage` 属性；文档契约保持 **149/149**。`Test-Media-Contract.ps1` 的「队列按 job 指定引擎日志目录」改为合并读取 `EngineRunner.cs` + `EngineArgumentBuilder.cs`（67/67）。`CODE-MAP.md` 补齐 15 个新源码条目并更新 QueueService / EngineRunner / SelfTest 职责行；`ARCHITECTURE-V3.30.md` 更新 §0 Phase 2 状态、§4.2 partial 拆分表与 3 处行号引用；VERSION / README 标题 / CHANGELOG / REVIEW-HISTORY / PROJECT-PLAN / ISSUES P-005 / ENV-VERIFICATION-MATRIX / CLI-AND-TUI-USAGE / queue README 版本同步到 V3.29.126。
+- `selftest` 项数保持核心 **276** / `--engines` **299**，`Test-*.ps1` 65 个不变。
+
+### 验证
+
+- `dotnet build queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release -warnaserror`：0 警告 0 错误；`fbe-queue selftest --strict-skip`：276 PASS / 0 FAIL / 0 SKIP；`fbe-queue selftest --engines`：299 PASS / 0 FAIL / 0 SKIP。
+- 定向回归：`Test-Docs-Consistency.ps1` 149/149；`Test-Queue-Machine-Interface.ps1` 38/38；`Test-Fault-Injection.ps1` 15/15（2 项标注未覆盖）；`Test-Queue-History.ps1` 14/14；`Test-Engine-Contract.ps1` 42/42；`Test-Media-Contract.ps1` 67/67；`Test-NativeArgQuoting.ps1` 10/10；`Test-Engine-PathLogic.ps1` 12 项全过；`Test-Stability-Bounds.ps1` 12/12。
+- 全量流水线：`Invoke-Pipeline.ps1 -SkipPublish -WithEngines -KeepGoing`（日志 `%TEMP%\fbe-pipeline-v329126b`）全绿——Environment / Build（0 警告 0 错误）/ SelfTest（299 PASS / 0 FAIL）/ Docs（149 PASS）/ Tests（65/65）均 OK；首次全量仅 `Test-Media-Contract.ps1` 的日志目录静态条因 `-LogDirectory` 搬进 `EngineArgumentBuilder.cs` 未扫描到，已改为合并读取两份源码（67/67），复跑全绿。
+
+### 仍未做（Phase 3–4）
+
+- Phase 3–4：RunReport / Review Bundle、真实素材基准集、资源节流 vs 主动降质、P0-08 等，见 `docs/ISSUES.md` 与 `docs/ENV-VERIFICATION-MATRIX.md`。
+## V3.29.125 — Phase 1：拆分图片/音频/GPU 计数器与公共库为职责模块（2026-12-20）
 
 按 2026-12-20 评估报告 Phase 1 / `docs/ISSUES.md` P-005，把 Phase 1 其余单体脚本全部拆成「入口 + 职责模块」，函数体逐字搬迁、外部行为不变；视频引擎已在 V3.29.124 拆分。评估报告 Phase 2–4 本轮未动。
 

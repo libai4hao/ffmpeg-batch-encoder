@@ -92,7 +92,7 @@
 ## P-005 结构性重构 Phase 1：拆分 Compress-Video.ps1（外部行为不变）
 
 '
-进度（2026-12-20，V3.29.125）：**Phase 1 全部拆分已交付**——`Compress-Video.ps1` 5,076→1,031 行 / 78 个函数到 `lib\video` 11 模块；`Compress-Image.ps1` 2,819→1,165 行 / 50 个函数到 `lib\image` 11 模块；`Compress-Audio.ps1` 1,028→526 行 / 24 个函数到 `lib\audio` 6 模块；`Measure-Gpu-Counters.ps1` 963→406 行 / 14 个顶层函数到 `lib\gpu` 2 模块；`lib\Fbe.Common.ps1` 782→42 行兼容入口 / 25 个函数到 `lib\common` 6 模块。四个入口顶层排序点源，外部 CLI/参数/输出/清单/事件不变（音频/图片同素材旧/新产物 SHA-256 相同，视频见 V3.29.124），新增 4 个模块边界测试（14/14/14/15 项），文档契约 149 项、`Test-*.ps1` 65 个、selftest 276/299 不变。**仍待办**：评估报告 Phase 2–4。
+进度（2026-12-20，V3.29.125）：**Phase 1 全部拆分已交付**——`Compress-Video.ps1` 5,076→1,031 行 / 78 个函数到 `lib\video` 11 模块；`Compress-Image.ps1` 2,819→1,165 行 / 50 个函数到 `lib\image` 11 模块；`Compress-Audio.ps1` 1,028→526 行 / 24 个函数到 `lib\audio` 6 模块；`Measure-Gpu-Counters.ps1` 963→406 行 / 14 个顶层函数到 `lib\gpu` 2 模块；`lib\Fbe.Common.ps1` 782→42 行兼容入口 / 25 个函数到 `lib\common` 6 模块。四个入口顶层排序点源，外部 CLI/参数/输出/清单/事件不变（音频/图片同素材旧/新产物 SHA-256 相同，视频见 V3.29.124），新增 4 个模块边界测试（14/14/14/15 项），文档契约 149 项、`Test-*.ps1` 65 个、selftest 276/299 不变。**Phase 2 已交付（V3.29.126）**：`QueueService` 拆出 5 个 partial（主文件 320 行），`EngineRunner` 拆出 5 个协作类（主文件 628 行），`SelfTest.cs` 拆为 6 个 partial，评估 3.4 公开可变访问器改深拷副本 + `progressSync` 将进度写入收进 `_gate`；selftest 276/299、文档契约 149、`Test-*.ps1` 65 个不变。**仍待办**：评估报告 Phase 3–4。
 '
 
 ```text

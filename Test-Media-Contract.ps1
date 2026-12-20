@@ -664,9 +664,11 @@ $fallbackOk = ($videoText -match 'ffmpeg-batch-encoder-plan-') -and ($videoText 
 Add-Result "日志落点" "建不出来时降级到临时目录并留痕" '三个引擎都有 %TEMP% 降级路径，视频写 log-dir-fallback 事件' $(if ($fallbackOk) { "齐全" } else { "缺降级或事件" }) $(if ($fallbackOk) { "PASS" } else { "FAIL" })
 
 $runnerPath = Join-Path $RepoRoot "queue\src\Fbe.Queue.Core\EngineRunner.cs"
+$argBuilderPath = Join-Path $RepoRoot "queue\src\Fbe.Queue.Core\EngineArgumentBuilder.cs"
 $runnerOk = $false
-if (Test-Path -LiteralPath $runnerPath -PathType Leaf) {
-    $runnerText = Get-Content -LiteralPath $runnerPath -Raw
+if ((Test-Path -LiteralPath $runnerPath -PathType Leaf) -and (Test-Path -LiteralPath $argBuilderPath -PathType Leaf)) {
+    # V3.29.126 Phase 2：命令行拼装（含 -LogDirectory）拆到 EngineArgumentBuilder.cs，契约按两份合并文本检查。
+    $runnerText = (Get-Content -LiteralPath $runnerPath -Raw) + "`n" + (Get-Content -LiteralPath $argBuilderPath -Raw)
     # V3.29.12：日志目录改成"派发时取一次、传进 BuildArguments"，变量名从 _logDir 变成局部 jobLogDir。
     # 契约锁的是"引擎日志落 <logDir>\jobs\<jobId>"和"调用方把这一次的目录传进去"，不锁变量名。
     $runnerOk = ($runnerText -match '"\-LogDirectory"') -and

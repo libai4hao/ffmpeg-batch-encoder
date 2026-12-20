@@ -1519,3 +1519,20 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - 全量回归：`Invoke-Pipeline.ps1 -SkipPublish -WithEngines` 全绿（Build 0 警告 0 错误、核心 276、含引擎 299、文档契约 149、`Test-*.ps1` 65/65 OK）。
 
 **仍未做**：评估报告 Phase 2–4，见 CHANGELOG V3.29.125 与 `docs/ISSUES.md` P-005 进度段。
+## V3.29.126 Phase 2 队列系统内部拆分与 3.4 并发状态收敛落地（2026-12-21）
+
+**来源**：2026-12-20 评估报告 Phase 2 / `docs/ISSUES.md` P-005；评估 3.4 原文要求"不可变 `ProgressUpdate` 与统一状态入口"。
+
+**落地**：
+- `QueueService.cs` 1,494→320 行，按职责拆出 `QueueService.Lifecycle.cs`（510）/ `.Gpu.cs`（121）/ `.Worker.cs`（195）/ `.Outcome.cs`（283）/ `.Progress.cs`（98）5 个 partial；原有 `Intake.cs` / `Settings.cs` 不动，状态字段与 `_gate` 仍只在 `QueueService`。
+- `EngineRunner.cs` 1,421→628 行，拆出 `BatchSettingsEngineAdapter.cs`、`EngineArgumentBuilder.cs`、`EngineProgress.cs`、`EngineResultReader.cs`、`EngineProcessSupervisor.cs`；SelfTest / Preflight 依赖的兼容转发入口保留。
+- `SelfTest.cs` 5,263 行拆为 6 个 `partial` 文件（入口与共享设施 / Core / Runtime / Storage / Engine / Gpu），检查调用顺序与核心 276 / `--engines` 299 计数不变。
+- 评估 3.4：`CurrentBatch` / `Defaults` / `RunningSegment` / `SegmentsSnapshot` / `History` 公开入口全部返回深拷副本，新增 internal `LiveCurrentBatch` / `LiveDefaults` 仅自检注入使用；`EngineRunner.RunAsync` 增加 `progressSync`，`QueueService.Worker` 传 `_gate` 锁包装，引擎逐行进度解析（`EngineProgressUpdate.ApplyToGroup`）与 `OnGroupProgress` 全部收进队列锁内；`SelfTest` 中设置同步、镜像根追加、重试清理、视图快照四处活引用断言改走 internal live 访问器。
+- 契约与文档适配：`Test-Docs-Consistency.ps1` 的 stage 对账同时扫描 `EngineRunner.cs` 与 `EngineProgress.cs`（接受 `Stage` 属性）；`Test-Media-Contract.ps1` 的「队列按 job 指定引擎日志目录」改为合并读取 `EngineRunner.cs` + `EngineArgumentBuilder.cs`；`CODE-MAP.md` 补齐 15 个新源码条目并更新职责表；`ARCHITECTURE-V3.30.md` 更新 §0 / §4.2 / 3 处行号引用；VERSION / README / CHANGELOG / 各适用基线同步到 V3.29.126。
+
+**验证**：
+- `dotnet build` 0 警告 0 错误；`selftest --strict-skip` 276 PASS / 0 FAIL / 0 SKIP；`selftest --engines` 299 PASS / 0 FAIL / 0 SKIP；`Test-Docs-Consistency.ps1` 149/149。
+- 定向回归全过：`Test-Queue-Machine-Interface.ps1` 38/38、`Test-Fault-Injection.ps1` 15/15（2 项标注未覆盖）、`Test-Queue-History.ps1` 14/14、`Test-Engine-Contract.ps1` 42/42、`Test-Media-Contract.ps1` 67/67、`Test-NativeArgQuoting.ps1` 10/10、`Test-Engine-PathLogic.ps1` 12 项、`Test-Stability-Bounds.ps1` 12/12。
+- 全量流水线：`Invoke-Pipeline.ps1 -SkipPublish -WithEngines -KeepGoing`（日志 `%TEMP%\fbe-pipeline-v329126b`）全绿——Environment / Build（0 警告 0 错误）/ SelfTest（299 PASS / 0 FAIL）/ Docs（149 PASS）/ Tests（65/65）均 OK；首次全量仅 `Test-Media-Contract.ps1` 的日志目录静态条因 `-LogDirectory` 搬进 `EngineArgumentBuilder.cs` 未扫描到，已改为合并读取两份源码（67/67），复跑全绿。
+
+**仍未做**：评估报告 Phase 3–4，见 CHANGELOG V3.29.126 与 `docs/ISSUES.md` P-005 进度段。

@@ -1078,9 +1078,16 @@ foreach ($engineName in $progressWriters) {
     }
     }
 }
-$runnerPath = Join-Path $repo 'queue\src\Fbe.Queue.Core\EngineRunner.cs'
-$runnerText = if (Test-Path -LiteralPath $runnerPath -PathType Leaf) { Get-Content -LiteralPath $runnerPath -Raw } else { "" }
-$stageConsumed = @([regex]::Matches($runnerText, 'string\.Equals\(\s*stage\s*,\s*"([a-z][a-z0-9-]*)"') |
+# V3.29.126：EngineRunner 按职责拆分后，进度 stage 分支搬到了 EngineProgress.cs；
+# 契约同时扫 EngineRunner.cs 与 EngineProgress.cs，避免拆分把「队列认领」扫成 0。
+$runnerPaths = @(
+    (Join-Path $repo 'queue\src\Fbe.Queue.Core\EngineRunner.cs'),
+    (Join-Path $repo 'queue\src\Fbe.Queue.Core\EngineProgress.cs')
+)
+$runnerText = (($runnerPaths | ForEach-Object {
+    if (Test-Path -LiteralPath $_ -PathType Leaf) { Get-Content -LiteralPath $_ -Raw } else { "" }
+}) -join "`n")
+$stageConsumed = @([regex]::Matches($runnerText, 'string\.Equals\(\s*[sS]tage\s*,\s*"([a-z][a-z0-9-]*)"') |
     ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
 Assert-That (($stageNames.Count -ge 6) -and ($stageConsumed.Count -ge 3)) "进度 stage / 两头都数得出来" (
     "引擎写出 $($stageNames.Count) 个（" + ($stageNames -join "、") + "）；队列认领 $($stageConsumed.Count) 个（" + ($stageConsumed -join "、") + "）")
