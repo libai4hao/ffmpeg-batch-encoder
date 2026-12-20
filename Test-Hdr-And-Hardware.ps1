@@ -18,13 +18,22 @@ $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 $ffprobe = (Get-Command ffprobe -ErrorAction Stop).Source
 
 function Get-FunctionText([string]$Path, [string]$Name) {
-    $tokens = $null; $errors = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
-    # 语法错误必须先炸：否则 ParseFile 仍会返回残缺 AST，被测函数照样能取到，测试全绿而引擎点源该文件会直接失败。
-    if ($errors.Count -gt 0) { throw "$Path 有语法错误：$($errors[0].Message)" }
-    $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }, $true) | Select-Object -First 1
-    if (-not $fn) { throw "在 $Path 里找不到函数：$Name" }
-    return $fn.Extent.Text
+    # V3.29.124：视频引擎实现按职责拆到 lib\video\*.ps1；入口脚本先找，找不到再按文件名去模块里找。
+    $candidates = @($Path)
+    if ((Split-Path -Leaf $Path) -eq 'Compress-Video.ps1') {
+        $moduleDir = Join-Path (Split-Path -Parent $Path) 'lib\video'
+        if (Test-Path -LiteralPath $moduleDir -PathType Container) {
+            $candidates += @(Get-ChildItem -LiteralPath $moduleDir -Filter '*.ps1' -File | Sort-Object Name | ForEach-Object { $_.FullName })
+        }
+    }
+    foreach ($candidate in $candidates) {
+        $tokens = $null; $parseErrors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($candidate, [ref]$tokens, [ref]$parseErrors)
+        if ($parseErrors.Count -gt 0) { throw "$candidate 有语法错误：$($parseErrors[0].Message)" }
+        $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }, $true) | Select-Object -First 1
+        if ($null -ne $fn) { return $fn.Extent.Text }
+    }
+    throw "找不到函数 $Name（$Path 与 lib\video\*.ps1）"
 }
 
 $passed = 0

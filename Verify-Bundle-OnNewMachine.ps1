@@ -164,7 +164,8 @@ $exe = Get-ChildItem -LiteralPath $zipRoom -Filter 'fbe-queue.exe' -Recurse -Fil
 Check ($null -ne $exe) '解压后找得到 fbe-queue.exe' ($(if ($exe) { $exe.FullName } else { '没找到' }))
 $appRoot = if ($exe) { $exe.DirectoryName } else { $zipRoom }
 $engineDir = Join-Path $appRoot 'engine'
-foreach ($rel in @('Compress-Video.ps1', 'Compress-Audio.ps1', 'Compress-Image.ps1', 'lib\Fbe.Common.ps1')) {
+$bundleRelFiles = @('Compress-Video.ps1', 'Compress-Audio.ps1', 'Compress-Image.ps1', 'lib\Fbe.Common.ps1') + @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'lib\video') -Filter '*.ps1' -File -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { 'lib\video\' + $_.Name })
+foreach ($rel in $bundleRelFiles) {
     Check (Test-Path -LiteralPath (Join-Path $engineDir $rel) -PathType Leaf) ("engine\{0} 在包里" -f $rel) $engineDir
 }
 

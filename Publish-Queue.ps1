@@ -236,6 +236,10 @@ if ($Bundle) {
         'image-profiles.json',
         'VERSION.txt'
     )
+    # V3.29.124：视频引擎内部职责模块（lib\video\*.ps1）由 Compress-Video.ps1 点源加载，随包必须一起带上。
+    $videoModuleDir = Join-Path $repo 'lib\video'
+    if (-not (Test-Path -LiteralPath $videoModuleDir -PathType Container)) { throw "视频模块目录缺失：lib\video（-Bundle 要求仓库里存在）" }
+    $bundleFiles += @(Get-ChildItem -LiteralPath $videoModuleDir -Filter '*.ps1' -File | Sort-Object Name | ForEach-Object { 'lib\video\' + $_.Name })
     foreach ($relative in $bundleFiles) {
         $source = Join-Path $repo $relative
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "随包文件缺失：$relative（-Bundle 要求仓库里存在）" }

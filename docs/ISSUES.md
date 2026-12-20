@@ -91,6 +91,10 @@
 
 ## P-005 结构性重构 Phase 1：拆分 Compress-Video.ps1（外部行为不变）
 
+'
+进度（2026-12-20，V3.29.124）：**视频引擎拆分已交付**——`Compress-Video.ps1` 5,076→1,031 行，78 个函数逐字拆到 `lib\video\*.ps1` 11 个模块，入口顶层点源；外部 CLI/参数/编码/输出/清单/事件不变（同素材旧/新产物 SHA-256 相同），新增 `Test-Video-Module-Split.ps1`（16 项），文档契约 145 项、`Test-*.ps1` 61 个、selftest 276/299 不变。**仍待办**：图片/音频引擎与 `Fbe.Common.ps1`/`Measure-Gpu-Counters.ps1` 模块化，以及评估报告 Phase 2–4。
+'
+
 ```text
 任务：ffmpeg-batch-encoder 的 Compress-Video.ps1 约 5,076 行，编码策略、GPU/温控、预估、文件发布等职责混在一个文件里；修改一项功能经常需要同时理解多条无关链路。按 2026-12-20 项目评估报告的 Phase 1，把它拆成清晰的内部职责模块，但外部入口、参数、配置、Manifest 与输出行为必须保持不变。
 

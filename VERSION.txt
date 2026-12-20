@@ -1,6 +1,6 @@
-﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.123
+Package: FFmpeg Multi-Resolution Batch Encoding Kit
+Package version: 3.29.124
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.123): 2026-12-20 重构评估复核 + Phase 0 可靠性修复。P0-01：六个 dotnet 桩测试改用公共函数 Resolve-FbeStubTargetFramework（TestKit.DotnetStub.ps1）跟随项目 TargetFramework（net10.0），不再用 dotnet --list-runtimes 拼 TFM（.NET 11 运行时 + SDK 10 不再生成 net11.0 桩）；新增 Test-Stub-TargetFramework.ps1（10 项）。P0-02：EngineContract 拒绝带 schemaVersion 但缺/空白 engine 的结果。P0-03/P0-05：EngineRunner 从启动进程起进入统一 try/finally 所有权边界，Assign 异常收敛为失败结果并回收进程树（新增注入自检）。P0-06：新增真实卷发布回归 Test-Publish-RealVolume.ps1（本机 NTFS 跨卷 + FAT32 可移动卷）。selftest 核心 272→276 / --engines 295→299，文档契约 142→144，Test-*.ps1 58→60 个。Phase 1–4 结构性拆分未动，见 docs/ISSUES.md P-005 与 docs/ENV-VERIFICATION-MATRIX.md。
+Consistency (V3.29.124): 2026-12-20 结构性重构 Phase 1（视频引擎拆分）。Compress-Video.ps1 从 5076 行拆到 1031 行：78 个函数逐字搬到 lib\video\*.ps1 11 个职责模块（VideoHelpers/VideoLog/VideoThermal/VideoProbe/VideoFingerprint/VideoThumbnail/VideoPolicy/VideoEncoder/VideoVerify/VideoOutput/VideoRunner），入口在 . $commonLib 之后顶层点源；外部 CLI、参数、编码参数、输出命名、Manifest 与事件不变（同素材旧/新产物 SHA-256 相同、清单除时间戳外逐字段一致）。文档契约 144→145（新增 Test-Video-Module-Split.ps1 16 项登记），Test-*.ps1 58→61（含 Phase 0 两个与本次一个），selftest 核心 276 / --engines 299 不变。随包发布清单含 lib\video\*.ps1。P-005 其余项（图片/音频/Fbe.Common/Measure-Gpu-Counters 模块化）与 Phase 2–4 仍待办，见 docs/ISSUES.md P-005 与 docs/ENV-VERIFICATION-MATRIX.md。

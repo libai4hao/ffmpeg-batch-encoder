@@ -23,7 +23,13 @@ $map = Get-Content -LiteralPath $mapPath -Raw
 $mapLines = Get-Content -LiteralPath $mapPath
 $version = Get-Content -LiteralPath $versionPath -Raw
 $changelog = Get-Content -LiteralPath $changelogPath -Raw
-$videoText = Get-Content -LiteralPath $videoPath -Raw
+$videoModuleDir = Join-Path $repo "lib\video"
+$videoModuleFiles = @()
+if (Test-Path -LiteralPath $videoModuleDir -PathType Container) {
+    $videoModuleFiles = @(Get-ChildItem -LiteralPath $videoModuleDir -Filter "*.ps1" -File | Sort-Object Name)
+}
+# V3.29.124：视频引擎按职责拆成 lib\video\*.ps1，入口脚本只负责装载与主流程；状态、事件与函数定义都在合起来的文本里找。
+$videoText = (@(Get-Content -LiteralPath $videoPath -Raw) + @($videoModuleFiles | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw })) -join "`n"
 
 $passed = 0
 $failures = New-Object System.Collections.Generic.List[string]
@@ -90,7 +96,7 @@ $ps1Files = @(Get-ChildItem -LiteralPath $repo -Filter "*.ps1" -File)
 # lib\ 下的公共库也是运行时脚本（三个引擎都点源它），缺 BOM 在某些环境下会按 ANSI 解码中文注释。
 $libDir = Join-Path $repo "lib"
 if (Test-Path -LiteralPath $libDir -PathType Container) {
-    $ps1Files += @(Get-ChildItem -LiteralPath $libDir -Filter "*.ps1" -File)
+    $ps1Files += @(Get-ChildItem -LiteralPath $libDir -Filter "*.ps1" -File -Recurse)
 }
 $noBom = @()
 foreach ($file in $ps1Files) {
@@ -203,7 +209,7 @@ $eventDocTokens = @($eventDocTokens | Sort-Object -Unique)
 # 只读真正的源：根目录与 lib 下的 .ps1、queue/src 下的 .cs、根与 queue 的 .json。
 # 整仓 -Recurse 会把 queue/bin 的构建产物和测试现场（out-probe/）一起扫进来——既慢又脏。
 $eventSourceFiles = @(@(Get-ChildItem -LiteralPath $repo -Filter *.ps1 -File) +
-    @(Get-ChildItem -LiteralPath (Join-Path $repo 'lib') -Filter *.ps1 -File) +
+    @(Get-ChildItem -LiteralPath (Join-Path $repo 'lib') -Filter *.ps1 -File -Recurse) +
     @(Get-ChildItem -LiteralPath (Join-Path $repo 'queue\src') -Recurse -Filter *.cs -File) +
     @(Get-ChildItem -LiteralPath $repo -Filter *.json -File) +
     @(Get-ChildItem -LiteralPath (Join-Path $repo 'queue') -Filter *.json -File))
@@ -241,7 +247,7 @@ foreach ($funcNameDoc in $funcNameDocs) {
 $funcNameCandidates = @($funcNameCandidates | Sort-Object -Unique)
 $definedFunctions = [System.Collections.Generic.HashSet[string]]::new()
 foreach ($funcSourceText in @(@(Get-ChildItem -LiteralPath $repo -Filter *.ps1 -File) +
-            @(Get-ChildItem -LiteralPath (Join-Path $repo 'lib') -Filter *.ps1 -File) |
+            @(Get-ChildItem -LiteralPath (Join-Path $repo 'lib') -Filter *.ps1 -File -Recurse) |
         ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw })) {
     foreach ($funcDefMatch in [regex]::Matches($funcSourceText, '(?m)^\s*function\s+([A-Za-z][\w-]+)')) {
         [void]$definedFunctions.Add($funcDefMatch.Groups[1].Value)
@@ -359,6 +365,8 @@ $countedTests = @(
     # V3.29.123：测试桩目标框架选择（10 项，Check 写法，静态行数不可靠）与真实卷发布回归（10 项，本机按卷情况可能 SKIP 部分断言）。
     @{ Name = "Test-Stub-TargetFramework.ps1"; StaticReliable = $false },
     @{ Name = "Test-Publish-RealVolume.ps1"; StaticReliable = $false },
+    # V3.29.124：视频引擎职责模块拆分边界（16 项，一条断言一行）。
+    @{ Name = "Test-Video-Module-Split.ps1"; StaticReliable = $true },
     @{ Name = "Verify-Bundle-OnNewMachine.ps1"; StaticReliable = $false }
 )
 foreach ($spec in $countedTests) {
@@ -855,7 +863,7 @@ Assert-That ($audioTableMissing.Count -eq 0) `
 # 池只收"脚本级 param 块"的参数与 [Alias] 值——函数级参数不算数，否则这类错会被内部实现洗白。
 $readmeParamPool = @{}
 $readmeParamFiles = @(Get-ChildItem -LiteralPath $repo -Filter *.ps1 -File) +
-    @(Get-ChildItem -LiteralPath (Join-Path $repo 'lib') -Filter *.ps1 -File -ErrorAction SilentlyContinue)
+    @(Get-ChildItem -LiteralPath (Join-Path $repo 'lib') -Filter *.ps1 -File -Recurse -ErrorAction SilentlyContinue)
 foreach ($paramFile in $readmeParamFiles) {
     $paramAst = [System.Management.Automation.Language.Parser]::ParseFile($paramFile.FullName, [ref]$null, [ref]$null)
     $paramBlocks = @($paramAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.ParamBlockAst] }, $true) |
@@ -1030,8 +1038,17 @@ $stageNames = New-Object System.Collections.Generic.List[string]
 foreach ($engineName in $progressWriters) {
     $enginePath = Join-Path $repo $engineName
     if (-not (Test-Path -LiteralPath $enginePath -PathType Leaf)) { continue }
+    $stageEnginePaths = @($enginePath)
+    # V3.29.124：视频引擎实现按职责拆到 lib\video\*.ps1，外部 stage 字面量在模块里，必须一起扫。
+    if ($engineName -eq 'Compress-Video.ps1') {
+        $videoStageModuleDir = Join-Path $repo 'lib\video'
+        if (Test-Path -LiteralPath $videoStageModuleDir -PathType Container) {
+            $stageEnginePaths += @(Get-ChildItem -LiteralPath $videoStageModuleDir -Filter '*.ps1' -File | Sort-Object Name | ForEach-Object { $_.FullName })
+        }
+    }
+    foreach ($stageEnginePath in $stageEnginePaths) {
     $stageTokens = $null; $stageErrors = $null
-    $engineAst = [System.Management.Automation.Language.Parser]::ParseFile($enginePath, [ref]$stageTokens, [ref]$stageErrors)
+    $engineAst = [System.Management.Automation.Language.Parser]::ParseFile($stageEnginePath, [ref]$stageTokens, [ref]$stageErrors)
     $writerCalls = $engineAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Write-QueueProgress' }, $true)
     foreach ($call in $writerCalls) {
         $stage = $null
@@ -1053,6 +1070,7 @@ foreach ($engineName in $progressWriters) {
         if (-not $stageByEngine.ContainsKey($stage)) { $stageByEngine[$stage] = New-Object System.Collections.Generic.List[string] }
         if (-not $stageByEngine[$stage].Contains($engineName)) { $stageByEngine[$stage].Add($engineName) }
         if (-not $stageNames.Contains($stage)) { $stageNames.Add($stage) }
+    }
     }
 }
 $runnerPath = Join-Path $repo 'queue\src\Fbe.Queue.Core\EngineRunner.cs'
@@ -1248,7 +1266,7 @@ foreach ($docRel in $lineRefDocs) {
     if (-not (Test-Path -LiteralPath $docPath -PathType Leaf)) { continue }
     $docLines = [IO.File]::ReadAllLines($docPath)
     for ($i = 0; $i -lt $docLines.Count; $i++) {
-        foreach ($m in [regex]::Matches($docLines[$i], '([\w.-]+\.ps1):(\d+)(?:-(\d+))?')) {
+        foreach ($m in [regex]::Matches($docLines[$i], '([\w./\\-]+\.ps1):(\d+)(?:-(\d+))?')) {
             $lineRefTotal++
             $target = $m.Groups[1].Value
             $first = [int]$m.Groups[2].Value

@@ -3,10 +3,10 @@
 - 日期：2026-12-07（修订版；上一版基线 V3.29.15）
 - 核对对象：工作区 `main` @ `d423e9f`，包版本 3.29.20（`VERSION.txt`）
 - 取代：`FBE-V3.30-Architecture-Pack` 中与代码不符的部分（见 §2）；WPF 前端与 OLE 拖放接收端作废（§1）
-- 版本漂移：本文核对于 3.29.20；之后到 3.29.123 的改动见 `CHANGELOG.md`，本文未逐条复核，引用前先对一下当前代码；截至 3.29.123 的路线图实际状态见下方 §0（只对有直接证据的条目下结论）。
+- 版本漂移：本文核对于 3.29.20；之后到 3.29.124 的改动见 `CHANGELOG.md`，本文未逐条复核，引用前先对一下当前代码；截至 3.29.124 的路线图实际状态见下方 §0（只对有直接证据的条目下结论）。
 - 方法与限制：静态阅读（`queue/src` 全部核心文件、三个引擎的清单与队列接口段、`Publish-Queue.ps1`、`Repair-ResumeManifest.ps1`、README/CHANGELOG）+ 实跑 `Test-Docs-Consistency.ps1`（PASS 38 / FAIL 0）。**未构建、未跑 `selftest` 与引擎自检**；"已验证"指读到了对应代码行。
 
-## 0. 截至 V3.29.123 的实际状态（2026-12-13 补记、2026-12-14 组合矩阵收官、2026-12-20 Phase 0 可靠性修复后更新）
+## 0. 截至 V3.29.124 的实际状态（2026-12-13 补记、2026-12-14 组合矩阵收官、2026-12-20 Phase 0 可靠性修复与 Phase 1 视频拆分后更新）
 
 补记方法：只对有直接证据（本文正文与 §6 批注、README 测试条目、CHANGELOG、代码阅读）的条目下结论，其余标“未逐条复核”。
 
@@ -17,6 +17,7 @@
 - **R5 机会性**：图片发布清理旁车旧清单已交付（V3.29.24，`Compress-Image.ps1`）；§8 文档对齐第 1–5 条已闭环（含 V3.29.64 新增的 9.10 参数对账）；Settings/Dispatch partial 未逐条复核。
 - **开放项收官（2026-12-14，V3.29.122）**：2026-12-13 review 提出的两项开放项均已解决——温控 × 利用率节流组合真机矩阵 6 场景跑完（PASS 25/0），并修复其暴露的引擎缺陷（点源覆盖温控探针参数，P-003 已解决）；QueueStore 隔离文件名同秒碰撞已修（P-004 已解决）。任务书见 `docs/ISSUES.md`。
 - **Phase 0 可靠性修复（2026-12-20，V3.29.123）**：按 2026-12-20 重构评估报告的 Phase 0 落地——六个 dotnet 桩测试的目标框架改为跟随项目声明 `net10.0`（新增 `TestKit.DotnetStub.ps1` 的 `Resolve-FbeStubTargetFramework`，不再看已装运行时最高主版本）；`EngineContract` 拒绝带 `schemaVersion` 但缺/空白 `engine` 的结果；`EngineRunner` 从启动进程起进入统一 try/finally 所有权边界（`Assign` 异常注入自检）；新增真实卷发布回归 `Test-Publish-RealVolume.ps1`（本机 NTFS 跨卷 + FAT32 可移动卷均通过）。Phase 1–4 结构性拆分未动，登记在 `docs/ISSUES.md` P-005 与 `docs/ENV-VERIFICATION-MATRIX.md`。
+- **Phase 1 视频引擎拆分（2026-12-20，V3.29.124）**：按 P-005 把 `Compress-Video.ps1`（5,076 行）拆成入口脚本（1,031 行，只留 `param`、环境/路径/运行态、批次主流程与顶层点源）+ `lib\video\*.ps1` 11 个职责模块（78 个函数逐字搬迁，共享脚本作用域）；外部 CLI/参数/编码参数/输出/清单/事件不变，同素材旧/新产物 SHA-256 相同。文档契约 145 项、`Test-*.ps1` 61 个（新增 `Test-Video-Module-Split.ps1` 16 项）。P-005 其余项（图片/音频/Fbe.Common/Gpu-Counters 模块化）与 Phase 2–4 仍未动。
 
 ## 1. 方向与边界
 
@@ -33,15 +34,15 @@
 | 2 | 输出目录排除要按路径段 | `MediaKinds.IsUnder` 已按目录 + 分隔符比较，`D:\out2` 不命中 `D:\out`（`MediaKinds.cs:82-91`） | 已满足 |
 | 3 | 稳定性采样逐文件，1000 个文件要几分钟 | 整批共用一个窗口，按 `StableSamples` 分轮采样，只采样 120 秒内写过的文件（`ImportService.cs:8-14,100-106`） | 撤回 |
 | 4 | 单实例锁未定义 | `Global\FbeQueue-<状态目录哈希>` + 无权限退 `Local\` + `Abandoned` 接管（`Program.cs:984-987,1220-1223`；`QueueTui.cs:42-46`） | 已满足 |
-| 5 | 临时文件要先登记后创建 | `Register-QueueTemp` 在创建 `.partial` 前登记（`Compress-Video.ps1:3181`），清单临时文件同样（`:4022`） | 已满足 |
+| 5 | 临时文件要先登记后创建 | `Register-QueueTemp` 在创建 `.partial` 前登记（`lib\video\VideoRunner.ps1:107`），清单临时文件同样（`lib\video\VideoRunner.ps1:977`） | 已满足 |
 | 6 | CLI 无非交互语义 | `-y` 已交付；`add` 的管道路径在 3.29.19 统一 | 已满足 |
 | 7 | 管道 `add` 静默丢设置、退出码恒 0 | 3.29.19 已改结构化请求/回执：`QueueAddRequest` 10 个字段、先校验后应用、`ExitCodeFor` 0/1/2（`Program.cs:836,852,878`） | **已修**，只剩协议层缺口（§3 P2-2） |
-| 8 | 集中清单"有 sidecar 回退" | 视频 3.29.16 已加（`Compress-Video.ps1:2233`）、图片 3.29.20 有（`Compress-Image.ps1:1455`）、**音频没有**（`Compress-Audio.ps1:246-256,740-760`） | 部分成立；音频是新缺陷（§3 P1-1） |
+| 8 | 集中清单"有 sidecar 回退" | 视频 3.29.16 已加（`lib\video\VideoOutput.ps1:63-78`）、图片 3.29.20 有（`Compress-Image.ps1:1455`）、**音频没有**（`Compress-Audio.ps1:246-256,740-760`） | 部分成立；音频是新缺陷（§3 P1-1） |
 | 9 | `Repair-ResumeManifest` 不认识集中清单 | 3.29.16 已按"源目录 + 产物路径哈希"定位，失配报 `SKIP_OUTPUT_NOT_FOUND`（`Repair-ResumeManifest.ps1:177-245`） | 已修，原文该条删除 |
 | 10 | 快照 `SchemaVersion` 只写不读 | `Models.cs:632` 唯一定义；`QueueStore.Load` 只反序列化（`QueueStore.cs:49-59`） | 成立（§3 P2-3） |
 | 11 | 应拆 Domain/Application/Infrastructure 目录 | `Fbe.Queue.Core` 10 个平铺文件，`QueueService.cs` 1773 行，每天多个补丁落在这里 | 不搬目录，按需拆 partial（§4.2） |
 | 12 | 需要 Attempt / DispatchGroup / EngineRun 实体 | `Segment` 已是"每文件一段"，`Attempt` + `RunGroupId` 够用 | 不加 |
-| 13 | 引擎协议无版本 | 三个引擎的 progress/result 都没有 `schemaVersion`（`Compress-Video.ps1:579-600,624-647`） | 成立（§3 P3-4） |
+| 13 | 引擎协议无版本 | 三个引擎的 progress/result 都没有 `schemaVersion`（`lib\video\VideoLog.ps1:50-75`、`lib\video\VideoLog.ps1:99-124`） | 成立（§3 P3-4） |
 | 14 | 队列与引擎版本偏差无检查；发布不含引擎 | 成立。但 `Program.AppVersion` 已读 `VERSION.txt`（`Program.cs:16-32`），比对只差几行 | 成立（§3 P3-6） |
 
 ## 3. 缺口（按严重度，已按 3.29.20 重排）
@@ -51,7 +52,7 @@
 **证据**
 - `Compress-Audio.ps1:246-256`：`Get-AudioManifestPath` 只算集中路径（`<ManifestRoot>\<名>-<哈希16>.audio-batch.json`）。
 - `Compress-Audio.ps1:740-760`：判断"目标存在"时只 `Test-Path $target.Sidecar`，没有回退。
-- 对照：视频 `Compress-Video.ps1:2233-2241`、图片 `Compress-Image.ps1:1455-1462` 都有旁车回退。
+- 对照：视频 `lib\video\VideoOutput.ps1:63-78`、图片 `Compress-Image.ps1:1455-1462` 都有旁车回退。
 - 3.29.20 起队列对三种媒体都传 `-ManifestDirectory`（`EngineRunner.cs:362-369`；`SelfTest.cs:1385-1388`）。
 
 **触发**：升级到 3.29.20 后第一次续跑（旧 sidecar 在产物旁）；或改日志目录、清理 `manifests\`、换机器。
@@ -65,7 +66,7 @@
 **证据**
 - `EngineRunner.cs:362-369`：源目录模式传 `-ManifestDirectory <该次 job 日志目录>\manifests`。
 - 快照里有 `LogDirectory`（`Models.cs:647`），没有清单目录字段；F10 改日志目录只换日志。
-- 3.29.16 之后后果降级：`Assert-NoOutputCollision` 不再把"有产物没清单"算碰撞（`Compress-Video.ps1:2294-2299`），改逐文件 `SKIPPED_UNTRACKED_EXISTING`。
+- 3.29.16 之后后果降级：`Assert-NoOutputCollision` 不再把"有产物没清单"算碰撞（`lib\video\VideoOutput.ps1:109-149`），改逐文件 `SKIPPED_UNTRACKED_EXISTING`。
 
 **后果**：无数据丢失，但改日志目录 / 清 `manifests\` / 换机器后，对应文件不能续跑，按失败计入。
 
@@ -87,7 +88,7 @@
 
 ### P3-4　队列 progress / result 没有版本字段
 
-`Write-QueueProgress` / `Write-QueueResult`（`Compress-Video.ps1:579,624`）的负载没有 `schemaVersion`、`engine`；`Test-Queue-Machine-Interface.ps1` 只覆盖字段齐全与原子写。
+`Write-QueueProgress` / `Write-QueueResult`（`lib\video\VideoLog.ps1:50`、`lib\video\VideoLog.ps1:99`）的负载没有 `schemaVersion`、`engine`；`Test-Queue-Machine-Interface.ps1` 只覆盖字段齐全与原子写。
 
 ### P3-5　手写深拷贝
 
@@ -99,7 +100,7 @@
 
 ### P3-7　图片发布不清理旁车旧清单
 
-视频发布前会删 `<产物>.ffmpeg-batch.json`（`Compress-Video.ps1:2569-2573`）；图片只在读时回退（`Compress-Image.ps1:1455-1462`）。集中目录被清掉时，旧旁车会被当成现行记录。
+视频发布前会删 `<产物>.ffmpeg-batch.json`（`lib\video\VideoOutput.ps1:189-198`）；图片只在读时回退（`Compress-Image.ps1:1455-1462`）。集中目录被清掉时，旧旁车会被当成现行记录。
 
 ### 文档漂移
 
@@ -196,7 +197,7 @@
   1. 主目录 `<名>-<产物路径哈希前16位>.<后缀>.json`（视频/图片/音频都已实现）
   2. 快照里记录的历史中央目录（`QueueSnapshot.LegacyManifestDirectories`：主目录每改一次就把旧值追加进去，只增不减、去重、不含当前主目录）——**V3.29.53 已落地**。队列每次启动把它写成 `<主目录>\.legacy-dirs.txt`（一行一个绝对路径，UTF-8 无 BOM），引擎只读；`--manifest-dir` 是改主目录的唯一入口，有实例在跑时拒绝
   3. 紧挨产物的 `<产物>.<后缀>.json`（视频 3.29.16、图片 3.29.20、音频 3.29.21）
-- **写入**只写主目录。命中旧位置的清单用于续跑判定；该产物下次成功发布时在主目录写新清单。视频/音频/图片在发布后都删掉该产物旁的旧 sidecar（`Compress-Video.ps1:2569-2573`、音频 3.29.21、`Compress-Image.ps1:2167-2181` 的 V3.29.24）——三引擎同口径，此项已完成。
+- **写入**只写主目录。命中旧位置的清单用于续跑判定；该产物下次成功发布时在主目录写新清单。视频/音频/图片在发布后都删掉该产物旁的旧 sidecar（`lib\video\VideoOutput.ps1:189-198`、音频 3.29.21、`Compress-Image.ps1:2167-2181` 的 V3.29.24）——三引擎同口径，此项已完成。
 - **音频先补回退**（P1-1）：与图片同形，8 行，含发布时清理旁车。**已完成（V3.29.21）**，Run M/N 盯着。
 - **冲突**（**V3.29.59 已落地**）：主目录优先；否则以"清单记录的产物大小/源指纹与现状一致"者为准；两份旧清单互相矛盾 → 按未托管处理。落地口径：读取链收进 `lib\Fbe.Common.ps1` 的 `Get-ManifestChain`（三引擎只调用这一处），主目录有清单就直接用、不看副本；主目录没有时把历史目录与旁车的副本收齐两两比对**判据字段**（`$script:ManifestSignatureFields`：产物/源字节数与源指纹、编码参数散列、模式与预设等；**刻意不含** `completedAt` / `jobId` / `kitVersion`，它们一变就整份不同，会把同一份清单的副本误判成矛盾），只比两边都有的字段，一个共同字段都没有也算矛盾。矛盾时 `State=conflict`、返回一个不存在的规范路径（调用方自然走 `SKIPPED_UNTRACKED_EXISTING`），并记 `file-skip-manifest-conflict` 事件说明差在哪个字段；给了 `-Overwrite` 也不覆盖，仍要 `-ReplaceUntracked` 显式放行。
 - **修复工具跟链**（**V3.29.63 已落地**）：`Repair-ResumeManifest.ps1 -FollowLegacyDirs`。读链落地后出现了新的不对称——引擎按 `Get-ManifestChain` 认历史目录里的清单，补写工具却只扫 `-Path` 给的目录，于是"改过清单目录"的用户手里那批最需要补指纹的清单，恰好是工具看不见的那批。开关打开后按 `<主目录>\.legacy-dirs.txt` 同一口径读列表（一行一个绝对路径、UTF-8 无 BOM、空行与 `#` 注释跳过），并继续往下跟（旧主目录自己也留着一份列表就说明改过两次目录），`visited` 防环、按绝对路径去重（大小写与尾随分隔符统一），列到的目录不存在只告警不中断。默认关闭：不加开关行为与之前逐字一致。回归 `Test-Repair-LegacyDirs.ps1` 13 项。
@@ -268,7 +269,7 @@
 
 > V3.29.54 覆盖 1、2：三引擎成功 / 跳过 / 坏输入三条路径的 result 与 progress 逐行带 `schemaVersion=1` + `engine`（`Test-Engine-Contract.ps1`；取消路径的 result 由 `SelfTest` E4 的取消用例间接覆盖）；`schemaVersion=99` 的注入断言走了真实派发链（假引擎写文件 → `EngineRunner` 读 → 段落 Failed + `engine-contract-rejected` 事件）。V3.29.123 再补 `schemaVersion=1` 但缺 `engine` 的同链路注入（同样段落失败 + `engine-contract-rejected`）。V3.29.55 覆盖 3：`PackVersion` 的四档判定各有自检项，Block 用假引擎验"marker 文件没出现"即真的没起进程。
 
-**D. 既有回归**：`selftest`（核心 276，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（299）、`Test-Docs-Consistency.ps1`（144 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、60 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
+**D. 既有回归**：`selftest`（核心 276，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（299）、`Test-Docs-Consistency.ps1`（145 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、61 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
 
 > R4 出口条件由 `Test-Publish-Bundle.ps1` 闭环：临时目录真打包 → 解 zip 到临时目录 → 清空 `FBE_REPO`、cwd 挪出仓库 → `selftest --engines` 0 FAIL 且 PASS+SKIP = 258；"挪走 `engine` 必须非 0 退出"的负例也在里面。V3.29.80 起再加一条端到端：用**解压出来的 exe** 无人值守跑一个 1 秒样片（`video <目录> -y --here --state-dir <临时>`），断言产物落盘、事件流有 `segment-finish` + `completed`——`selftest` 只证明"文件在、参数解析得动"，编码真跑通才算解压即用。2026-12-10 在笔记本（Windows 11 + .NET 10 + FFmpeg 外部依赖）实测 20 项全绿，单次约 6 分钟（含两轮 dotnet 发布）。异地另一台 Windows 仍属未验证项：本机与 CI 都覆盖不到"另一台机器的权限/路径差异"。
 

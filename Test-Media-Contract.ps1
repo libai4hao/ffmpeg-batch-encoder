@@ -113,35 +113,41 @@ function Get-ArrayLiteralValues([string]$Path, [string]$VariableName) {
     return $values.ToArray()
 }
 
-function Get-StatusLiterals([string]$Path) {
+function Get-StatusLiterals([string[]]$Path) {
     # 脚本里出现的状态字面量：SKIPPED_* / SUCCESS / FAILED / ABORTED（Ctrl+C 中断）。
-    $ast = Get-Ast $Path
+    # V3.29.124：视频引擎实现拆到 lib\video\*.ps1 后，传入入口+模块的路径数组一起扫。
     $values = New-Object System.Collections.Generic.List[string]
-    foreach ($node in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true)) {
-        if ($node.Value -cmatch '^(SUCCESS|FAILED|ABORTED|PLANNED|SKIPPED_[A-Z0-9_]+)$') { $values.Add($node.Value) }
+    foreach ($onePath in @($Path)) {
+        $ast = Get-Ast $onePath
+        foreach ($node in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true)) {
+            if ($node.Value -cmatch '^(SUCCESS|FAILED|ABORTED|PLANNED|SKIPPED_[A-Z0-9_]+)$') { $values.Add($node.Value) }
+        }
     }
     return $values.ToArray() | Select-Object -Unique
 }
 
-function Get-HashtableKeySets([string]$Path) {
+function Get-HashtableKeySets([string[]]$Path) {
     # 返回脚本里所有哈希表字面量的键名集合，用于定位结果行对象的列。
-    $ast = Get-Ast $Path
+    # V3.29.124：视频引擎实现拆到 lib\video\*.ps1，改成可接收入口+模块路径数组。
     $sets = New-Object System.Collections.ArrayList
-    foreach ($node in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] }, $true)) {
-        $keys = New-Object System.Collections.Generic.List[string]
-        foreach ($pair in $node.KeyValuePairs) {
-            $keyAst = $pair.Item1
-            if ($keyAst -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $keys.Add($keyAst.Value); continue }
-            # 数字键（如采样窗口表 @{1 = @(0.0)}）不是 BareWordAst；PowerShell 7.6 已经不再提供
-            # 该类型，直接取表达式原文即可，避免为了取键名把一个静态契约测试打成类型解析错误。
-            if ($keyAst) { $keys.Add($keyAst.Extent.Text) }
+    foreach ($onePath in @($Path)) {
+        $ast = Get-Ast $onePath
+        foreach ($node in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] }, $true)) {
+            $keys = New-Object System.Collections.Generic.List[string]
+            foreach ($pair in $node.KeyValuePairs) {
+                $keyAst = $pair.Item1
+                if ($keyAst -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $keys.Add($keyAst.Value); continue }
+                # 数字键（如采样窗口表 @{1 = @(0.0)}）不是 BareWordAst；PowerShell 7.6 已经不再提供
+                # 该类型，直接取表达式原文即可，避免为了取键名把一个静态契约测试打成类型解析错误。
+                if ($keyAst) { $keys.Add($keyAst.Extent.Text) }
+            }
+            if ($keys.Count -gt 0) { $null = $sets.Add($keys.ToArray()) }
         }
-        if ($keys.Count -gt 0) { $null = $sets.Add($keys.ToArray()) }
     }
     return $sets
 }
 
-function Find-RowColumns([string]$Path, [string[]]$RequiredHint) {
+function Find-RowColumns([string[]]$Path, [string[]]$RequiredHint) {
     # 报告列对象 = 同时含 hint 键的那个哈希表；找不到返回空数组。
     foreach ($keys in (Get-HashtableKeySets $Path)) {
         $hit = $true
@@ -178,7 +184,9 @@ foreach ($path in @($videoScript, $imageScript, $searchScript, $videoProfilesFil
 }
 
 $searchText = Get-ScriptText $searchScript
-$videoText = Get-ScriptText $videoScript
+# V3.29.124：视频引擎函数实现拆到 lib\video\*.ps1（入口先、模块按文件名排序），静态契约按合并文本/AST 检查。
+$videoSources = @($videoScript) + @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'lib\video') -Filter '*.ps1' -File | Sort-Object Name | ForEach-Object { $_.FullName })
+$videoText = (@($videoSources | ForEach-Object { Get-ScriptText $_ }) -join "`n")
 $imageText = Get-ScriptText $imageScript
 
 # ----------------------------------------------
@@ -219,7 +227,7 @@ Add-Result "日志命名" "视频四类日志名" "batch-/events-/report-/summar
 # ----------------------------------------------
 $videoWhitelist = @(Get-ArrayLiteralValues $searchScript '$script:VideoStatuses')
 $imageWhitelist = @(Get-ArrayLiteralValues $searchScript '$script:ImageStatuses')
-$videoLiterals = @(Get-StatusLiterals $videoScript)
+$videoLiterals = @(Get-StatusLiterals $videoSources)
 $imageLiterals = @(Get-StatusLiterals $imageScript)
 
 $videoDiff = Compare-Set $videoLiterals $videoWhitelist
@@ -294,7 +302,7 @@ $imageRequired = @(
     "OutputWidth","OutputHeight","SourceBytes","OutputBytes","ReductionPercent",
     "ValidationLevel","ElapsedSeconds","HasAlpha","Orientation"
 )
-$videoColumns = @(Find-RowColumns $videoScript @("Status","CompletedAt","Source"))
+$videoColumns = @(Find-RowColumns $videoSources @("Status","CompletedAt","Source"))
 $imageColumns = @(Find-RowColumns $imageScript @("Status","CompletedAt","Source"))
 
 foreach ($pair in @(
@@ -553,11 +561,13 @@ if (Test-Path -LiteralPath $sweepPath) {
 # 打印"本批净值"那一行抛 "Cannot convert argument val2 ... to type System.Int32"。
 # 原因是 [math]::Max(0, <double>) 会被 PowerShell 绑到 Int32 重载，只要省下的字节超过 2 GiB
 # 就溢出。这条契约必须覆盖"省了 2.9 GB"这个真实输入，否则补丁很容易退回原写法。
-$savingsText = Get-ScriptText $videoScript
-$savingsFn = (Get-Ast $videoScript).FindAll({
-    param($node)
-    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Get-VerifiedSavings"
-}, $true) | Select-Object -First 1
+$savingsText = $videoText
+$savingsFn = @($videoSources | ForEach-Object {
+    (Get-Ast $_).FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Get-VerifiedSavings"
+    }, $true)
+}) | Select-Object -First 1
 if ($null -ne $savingsFn) {
     try {
         . ([scriptblock]::Create($savingsFn.Extent.Text))
@@ -587,10 +597,12 @@ if ($null -ne $savingsFn) {
 # 它会覆盖后面的 -c:v:1 copy，封面被重编成 hevc，mp4 直接报
 # "Could not find tag for codec hevc in stream #2"。所以这里断言的不是"有没有封面参数"，
 # 而是"主视频专属选项一条都不许出现在不限流形态"。
-$argsFn = (Get-Ast $videoScript).FindAll({
-    param($node)
-    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "New-FfmpegArgs"
-}, $true) | Select-Object -First 1
+$argsFn = @($videoSources | ForEach-Object {
+    (Get-Ast $_).FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "New-FfmpegArgs"
+    }, $true)
+}) | Select-Object -First 1
 if ($null -ne $argsFn) {
     $argsFnText = $argsFn.Extent.Text
     $unscopedTokens = @([regex]::Matches($argsFnText, '"(?<opt>-(?:c:v|pix_fmt|profile:v|tag:v|vf|color_range|color_primaries|color_trc|colorspace|fps_mode))"') | ForEach-Object { $_.Groups['opt'].Value } | Select-Object -Unique)

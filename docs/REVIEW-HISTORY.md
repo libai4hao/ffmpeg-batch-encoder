@@ -1294,7 +1294,7 @@ V3.29.16 交付后做了一轮"代码 ↔ 文档"一致性检验并列出剩余�
 
 | 编号 | 主题 | 状态 | 落点 |
 |---|---|---|---|
-| D-111 | AMF 下 `-CRF`/`-Profile` 对产物零影响 | 已落地 | profile→QP 映射（`Compress-Video.ps1:270-280`，V3.29.40 让夜批不再盖掉它）+ CQP 下显式 `-CRF` 记 `amf-crf-ignored` WARN（V3.29.41） |
+| D-111 | AMF 下 `-CRF`/`-Profile` 对产物零影响 | 已落地 | profile→QP 映射（`Compress-Video.ps1:304-313`，V3.29.40 让夜批不再盖掉它）+ CQP 下显式 `-CRF` 记 `amf-crf-ignored` WARN（V3.29.41） |
 | D-112 | 续跑无条件比对 profile/crf/preset | 已落地 | V3.29.32：按 `actualEncoder` 分流 + `existing-amf-knob-reuse` 事件（`:2900-2950`） |
 | D-113 | 重试临时文件未登记、会被当新源 | 已落地 | 正则 `\.partial(?:\.retry\d+)?\.mp4(?:\\.estimate\\.mp4)?$` + `Register-QueueTemp` |
 | D-114 | 显式 AMF + 10-bit 整片跳过无汇总 | 已落地 | 批次汇总单列 `SKIPPED_AMF_10BIT` |
@@ -1480,3 +1480,25 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - `Test-Stub-TargetFramework.ps1` 10/10；`Test-Publish-RealVolume.ps1` 10/10（本机 NTFS 跨卷 3 段 + FAT32 5 段 + 卷探测/路径安全 2 段）。
 - `Test-Docs-Consistency.ps1` 144/144。
 - 全量 `Test-*.ps1` 60/60 OK；`Invoke-Pipeline.ps1 -SkipPublish -WithEngines` 全绿（Build 0 警告 0 错误、SelfTest 核心 276 / 引擎 299、Docs 144、Tests 60 个脚本全 OK）。
+## V3.29.124 Phase 1 视频引擎拆分落地（2026-12-20）
+
+**来源**：2026-12-20 评估报告 Phase 1 / `docs/ISSUES.md` P-005；用户在 Phase 0 验收后选择继续 Phase 1（并计划 Phase 2–4）。
+
+**设计取舍**：
+- 先用临时目录实测三种装载方式：`. psm1` 找不到命令、`Import-Module` 丢调用方 `$script:`/参数变量、普通 `.ps1` 顶层点源正常（共享脚本作用域）。选定第三种：`lib\video\*.ps1` 纯函数模块 + 入口排序点源。
+- 函数体用 AST extent 逐字复制并断言 78 个函数无漏无重、全部顶层、入口剩余 0 个函数定义；不顺手改函数体，不同时改行为。
+- 模块不放 `param()`、不放顶层可执行语句（`Test-Video-Module-Split.ps1` 钉住），规避 V3.29.122 点源覆盖引擎参数那类坑。
+
+**落地中发现的连带问题**：
+- 文档契约原先只读入口脚本文本/AST，拆分后状态/事件/函数/stage 检查看不到模块 → 合并 `lib\video` 文本与 AST、递归扫 `lib`、行号引用正则允许子目录路径，并同步 docs 里的 8+ 处行号引用。
+- 8 个 AST 抽函数测试的 `Get-FunctionText` 只解析单个文件 → 找不到时回退 `lib\video\*.ps1`。
+- `Test-Media-Contract.ps1` 的文本/AST 静态契约同样只看入口 → 改为入口+模块合并文本与多文件 AST（`Get-StatusLiterals`、`Get-HashtableKeySets` 支持路径数组），67/67。
+- `Test-NativeArgQuoting.ps1` 改合并文本后暴露其静态扫描两处潜伏缺陷（`@("x")` 单表达式数组访问 `.Elements` 在严格模式抛错；`@(..., $var, ...)` 把动态变量当裸路径）→ 一并修正。该测试 10/10。
+- 随包发布清单、解压存在性校验同步纳入 `lib\video\*.ps1`。
+
+**验证**：
+- 新增 `Test-Video-Module-Split.ps1` 16/16；`Test-Docs-Consistency.ps1` 145/145。
+- 行为对照：同一 4 秒 720p 样片，拆分前/后产物字节数 2,345,583 且 SHA-256 同为 `99CDFE50…3DB10`；清单仅两个时间戳字段不同。
+- 全量回归：`Invoke-Pipeline.ps1 -SkipPublish -WithEngines` 全绿（Build 0 警告 0 错误、核心 276、含引擎 299、文档契约 145、`Test-*.ps1` 61/61 OK）。
+
+**仍未做**：P-005 其余（图片/音频/Fbe.Common/Measure-Gpu-Counters）与 Phase 2–4，见 CHANGELOG V3.29.124 与 `docs/ISSUES.md` P-005 进度段。

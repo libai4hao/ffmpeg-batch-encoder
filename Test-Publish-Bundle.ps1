@@ -112,6 +112,8 @@ $bundleFiles = @(
     'image-profiles.json'
     'VERSION.txt'
 )
+# V3.29.124：视频引擎内部职责模块随包分发（lib\video\*.ps1），与 Publish-Queue.ps1 的清单同源。
+$bundleFiles += @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'lib\video') -Filter '*.ps1' -File | Sort-Object Name | ForEach-Object { 'lib\video\' + $_.Name })
 
 try {
     # ---------------- 1. 随包发布 ----------------
@@ -130,7 +132,7 @@ try {
     }
 
     $missing = @($bundleFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $bundleDest "engine\$_") -PathType Leaf) })
-    Add-Result '随包发布' 'engine\ 里 8 个随包文件齐' '' ($missing -join ',')
+    Add-Result '随包发布' 'engine\ 里随包文件（含 lib\video 模块）齐' '' ($missing -join ',')
 
     Add-Result '随包发布' 'engine\ 里没有 fbe-queue-add.cmd（分发件留在 exe 旁边）' 'False' `
         "$(Test-Path -LiteralPath (Join-Path $bundleDest 'engine\fbe-queue-add.cmd'))"

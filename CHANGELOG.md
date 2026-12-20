@@ -1,4 +1,34 @@
-﻿## V3.29.123 — 重构评估复核 + Phase 0 可靠性修复（2026-12-20）
+﻿## V3.29.124 — Phase 1：拆分 Compress-Video.ps1 为职责模块（2026-12-20）
+
+按 2026-12-20 评估报告 Phase 1 / `docs/ISSUES.md` P-005，把视频引擎从单体脚本拆成「入口 + 职责模块」，外部行为不变；图片/音频引擎、`Fbe.Common.ps1`/`Measure-Gpu-Counters.ps1` 模块化与 Phase 2–4 本轮未动。
+
+### 拆了什么
+
+- **入口与模块**：`Compress-Video.ps1` 从 5,076 行降到 **1,031 行**，只保留 `param`、环境/路径/运行态、批次主流程与模块装载；**78 个函数逐字搬迁**（按 AST extent 原样复制，不改函数体）到 `lib\video\*.ps1` 11 个职责模块：`VideoHelpers`（9）、`VideoLog`（8）、`VideoThermal`（10）、`VideoProbe`（11）、`VideoFingerprint`（8）、`VideoThumbnail`（11）、`VideoPolicy`（5）、`VideoEncoder`（6）、`VideoVerify`（2）、`VideoOutput`（7）、`VideoRunner`（1，`Invoke-One`）。
+- **装载方式**：普通 `.ps1` 内部模块，由入口在 `. $commonLib` 之后顶层按文件名排序点源（共享脚本作用域，`$script:` 变量与参数动态解析与拆分前一致）。实测 `.psm1` 点源找不到命令、`Import-Module` 会丢调用方 `$script:`/参数变量，故不采用。模块内无顶层可执行语句、无 `param()`（避免 V3.29.122 那类点源覆盖参数问题）。
+- **外部契约零变化**：唯一对外入口仍是 `Compress-Video.ps1`，参数表、默认值、退出码、编码参数、CRF/QP、收益门槛、输出命名、Manifest 与事件均未动。
+
+### 连带适配与修复
+
+- `Test-Docs-Consistency.ps1`：状态/事件/函数/stage 检查改为合并 `lib\video\*.ps1` 文本与 AST；BOM、函数定义、README 参数池等递归扫 `lib`；行号引用正则允许子目录路径；`ARCHITECTURE-V3.30.md` / `ADR-V3.30.md` / `REVIEW-HISTORY.md` 的 8+ 处行号引用改指模块文件。
+- 8 个 AST 抽函数测试（`Test-Encoder-Fallback`、`Test-Estimate-Sampling`、`Test-Gpu-Util-Guard`、`Test-Hdr-And-Hardware`、`Test-Interlace-Detection`、`Test-Publish-Atomically`、`Test-Thermal-Guard`、`Test-Thumbnail`）的 `Get-FunctionText` 入口找不到函数时回退搜索 `lib\video\*.ps1`。
+- `Test-Media-Contract.ps1`：原本只读 `Compress-Video.ps1` 文本与 AST 的 20 条静态契约（状态字面量、报表列、线程/AMF/预估/收益门槛/发布/温控/封面作用域）改为按入口+`lib\video\*.ps1` 合并文本与多文件 AST 检查，67/67 通过。
+- `Test-NativeArgQuoting.ps1`：全文检查合并入口与模块文本；静态扫描修掉两处潜伏缺陷——`@("x")` 这类单表达式数组的 `Expression` 不是 `ArrayLiteralAst`（没有 `.Elements`，严格模式下直接抛错），以及 `-ArgumentList @(... $变量 ...)` 里的动态变量元素不应按裸路径字面量报错。
+- 随包发布：`Publish-Queue.ps1` 的 `$bundleFiles` 追加 `lib\video\*.ps1`（缺目录抛错）；`Test-Publish-Bundle.ps1` 期望清单/哈希校验与 `Verify-Bundle-OnNewMachine.ps1` 存在性检查同步合并模块列表。
+
+### 测试与行为一致性
+
+- 新增 `Test-Video-Module-Split.ps1`（16 项）：入口零函数定义且顶层点源 `lib\video`；11 个模块文件清单、UTF-8 BOM、语法零错误、顶层只有函数定义且无 `param()`；78 个函数职责归属不丢不重；真实点源后 78 个函数全部可从 `lib\video` 解析。
+- `selftest` 核心 276 / `--engines` 299 不变；文档契约 144→**145**（`countedTests` 登记新测试）；`Test-*.ps1` 60→**61**。
+- 行为对照：同一 4 秒 720p 样片（`testsrc2` + 440Hz 正弦 AAC）分别用拆分前（`HEAD` 工作树）与拆分后入口编码，产物 `sample.hevc.mp4` 为 2,345,583 字节、**SHA-256 完全相同**；sidecar 清单逐字段比对只有 `completedAt` / `fullDecodeVerifiedAt` 两个时间戳不同。
+- 本机全量回归：`Invoke-Pipeline.ps1 -SkipPublish -WithEngines` 全绿（Build 0 警告 0 错误；核心 selftest 276 PASS；含引擎 299 PASS；文档契约 145 PASS；`Test-*.ps1` 61/61 OK）。
+
+### 仍未做（P-005 其余与 Phase 2–4）
+
+- P-005 其余：图片/音频引擎拆分、`lib\Fbe.Common.ps1` 按职责拆分（保留兼容入口）、`Measure-Gpu-Counters.ps1` 模块 + CLI 包装。
+- Phase 2：`QueueService` partial 拆分、`EngineRunner` 拆类、`BatchSettings` 适配层、`SelfTest.cs` 纯逻辑迁出、3.4 可变对象/锁外进度收敛。
+- Phase 3：RunReport / Review Bundle；Phase 4：真实素材基准集、资源节流 vs 主动降质分离；P0-08 与 `docs/ENV-VERIFICATION-MATRIX.md` 其余真机项。
+## V3.29.123 — 重构评估复核 + Phase 0 可靠性修复（2026-12-20）
 
 对照 2026-12-20《ffmpeg-batch-encoder V3.29.122 项目评估与优化重构方案》逐条复核并落地其 Phase 0（P0-01/02/03/05/06/07）；Phase 1–4 结构性拆分本轮不动，登记为 `docs/ISSUES.md` P-005 与 `docs/ENV-VERIFICATION-MATRIX.md`。
 

@@ -1,4 +1,4 @@
-# V3.30 架构决策记录（ADR）
+﻿# V3.30 架构决策记录（ADR）
 
 - 日期：2026-12-07（修订版，基线 V3.29.20）
 - 依据：`ARCHITECTURE-V3.30.md`（同目录，基于 `main` @ `d423e9f` 核对）
@@ -47,7 +47,7 @@
   2. 三引擎统一读取链：主目录 → 历史中央目录（`LegacyManifestDirectories`，待 R3）→ 产物旁 sidecar。
   3. 只写主目录；命中旧位置只用于判定。
   4. 音频补 `Get-ExistingManifestPath`（V3.29.21 已落地：`Compress-Audio.ps1` 的 `Get-ExistingAudioManifestPath`，集中目录找不到就回退旁车；此前升级后已编码音频全变 `SKIPPED_UNTRACKED_EXISTING`）。
-  5. 迁移工具只复制不删除；引擎重压单个产物时清理它旁边的旧 sidecar（视频已如此，`Compress-Video.ps1:2569-2573`；图片补上）。
+  5. 迁移工具只复制不删除；引擎重压单个产物时清理它旁边的旧 sidecar（视频已如此，`lib\video\VideoOutput.ps1:189-198`；图片补上）。
 - **原因：** 中央清单随日志目录（P1-2），加上音频无回退（P1-1），会让续跑在升级、改日志目录、换机器三种场景下失效。
 - **风险与约束：** 多份矛盾清单按未托管处理；任何路径不得因此触发 `-Overwrite` 或批量重压。自检 `SelfTest.cs:1367,1386` 必须同步改断言。
 

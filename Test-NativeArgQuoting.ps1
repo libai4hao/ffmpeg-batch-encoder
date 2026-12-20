@@ -49,7 +49,8 @@ foreach ($path in @($videoScript, $thumbScript, $uploadScript)) {
 }
 
 # ---------------------------------------------------------------- 1. 视频引擎不再有第二套转义
-$videoText = Get-Content -LiteralPath $videoScript -Raw
+# V3.29.124：视频引擎函数拆到 lib\video\*.ps1，全文检查要把入口脚本与模块合在一起。
+$videoText = (@(Get-Content -LiteralPath $videoScript -Raw) + @(Get-ChildItem -LiteralPath (Join-Path $repo 'lib\video') -Filter '*.ps1' -File | Sort-Object Name | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw })) -join "`n"
 Assert-That (($videoText -notmatch '\$psi\.Arguments\s*=') -and ($videoText -match '\$psi\.ArgumentList\.Add')) `
     '视频引擎 / 编码主路径走 ArgumentList' 'Compress-Video.ps1 里仍有 $psi.Arguments 拼串，或没有 ArgumentList.Add'
 Assert-That (($videoText -notmatch 'function\s+Quote-WindowsArgument') -and ($videoText -notmatch 'Quote-WindowsArgument\s*\(')) `
@@ -189,13 +190,19 @@ Get-ChildItem -LiteralPath $repo -Filter *.ps1 -Recurse -File |
                 if ($value -is [System.Management.Automation.Language.ArrayLiteralAst]) { $items = $value.Elements }
                 elseif ($value -is [System.Management.Automation.Language.ArrayExpressionAst]) {
                     $pipeline = $value.SubExpression.Statements[0].PipelineElements
-                    if (($pipeline.Count -eq 1) -and ($pipeline[0] -is [System.Management.Automation.Language.CommandExpressionAst])) { $items = $pipeline[0].Expression.Elements }
+                    # V3.29.124：@("x") 这类单表达式数组的 Expression 不是 ArrayLiteralAst，没有 .Elements；按单元素处理。
+                    if (($pipeline.Count -eq 1) -and ($pipeline[0] -is [System.Management.Automation.Language.CommandExpressionAst])) {
+                        $expr = $pipeline[0].Expression
+                        if ($expr -is [System.Management.Automation.Language.ArrayLiteralAst]) { $items = $expr.Elements }
+                        else { $items = @($expr) }
+                    }
                     else { $items = $pipeline }
                 }
                 else { continue }  # 整个参数表就是一个变量：已经由调用方拼好引号，静态判不了，交给下面那条行为断言
                 foreach ($item in $items) {
                     $text = $item.Extent.Text.Trim()
                     if ($item -is [System.Management.Automation.Language.StringConstantExpressionAst]) { continue }
+                    if ($item -is [System.Management.Automation.Language.VariableExpressionAst]) { continue }  # 变量由调用方运行时拼好，静态判不了
                     if ($text -match "^\(*'`"") { continue }
                     if ($text -match '^"') { continue }
                     if ($text -match '^-?\d+$') { continue }
