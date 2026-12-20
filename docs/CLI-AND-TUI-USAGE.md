@@ -1,6 +1,6 @@
 ﻿# CLI 与 TUI 使用文档
 
-适用版本：V3.29.126（2026-12-21）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
+适用版本：V3.29.127（2026-12-21）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
 
 ## 0. 先说结论：引擎脚本没有交互，队列前端是独立的 TUI
 
@@ -308,6 +308,22 @@ fbe-queue video "D:\in" --out "D:\Encoded" --gpu-sample-dir "D:\gpu-logs"
 - 旁路的意思：起不来（脚本缺失、机器没有性能计数器、目录不可写）只在消息里说一句，编码照跑，本批没有采样 CSV。
 - 两个已知特性：第一拍要 ~5 秒（首次查询性能计数器本身慢），很短的批次可能只有表头；采样器被强杀的 `sampler.log` 可能是空的，数据在 CSV 里已经逐行落盘。
 
+### 3.15 批次复盘报告与复盘包（report / bundle，V3.29.127）
+
+```powershell
+fbe-queue report                          # 当前批次（没有当前批次则最近历史批次）生成 RunReport
+fbe-queue report 7f3a --report-dir D:\Reports --json
+fbe-queue bundle --sanitize               # 先重生成报告，再导出脱敏 review-bundle-<RunId>.zip
+fbe-queue bundle 7f3a --out D:\Share\bundle.zip --report-dir D:\Reports
+```
+
+- **报告目录**：默认 `%LOCALAPPDATA%\FFmpegBatchEncoder\Reports\<RunId>`（实际是状态目录同级的 `Reports`，临时 `--state-dir` 时跟着隔离）；`--report-dir` 可改根目录（Custom）。
+- **每份报告**：`run-summary.json` 与同名 Markdown 摘要 / `jobs.csv`（规范 45 列）/ `events.jsonl`（统一信封）/ `environment.json` / `settings-snapshot.json` / `engine-versions.json` + `logs/<jobId>/` + `manifests/`；不复制媒体正文。
+- **配置快照**：`settings-snapshot.json` 记录请求设置、`configurationSignature` 与逐任务 `effectiveParameters`（从 sidecar manifest 取实际编码器 `actualEncoder` / `rateControl` / `effectiveCrf` / `amfQpI` / `amfQpP` 等）；换输出根/报告目录不改变媒体策略签名。
+- **自动生成**：批次自然收工或整批取消（无活动段）时 Worker 自动落一份，失败只记 `run-report-failed` 事件，不影响编码结果；`report` / `bundle` 随时按快照重生成。
+- **复盘包**：`bundle` 默认把 zip 放在报告目录下 `review-bundle-<RunId>.zip`；永不打包媒体扩展名；`--sanitize` 把报告/日志/清单里的绝对路径替换为 `<abs>/文件名`。TUI 侧按 `Ctrl+B` 导出（未脱敏）并在消息区显示路径。
+- **资源节流 vs 主动降质**：摘要 `resources.throttling`（温控等待/挂起、GPU 占空比节流）与 `resources.qualityReduction`（`gpu-util-downshift`、`low-gain-retry`）分开计数。
+
 ## 4. TUI：现状与自建接法
 
 ### 4.1 现状
@@ -334,6 +350,7 @@ fbe-queue video "D:\in" --out "D:\Encoded" --gpu-sample-dir "D:\gpu-logs"
   TUI 支持整屏复制：`Ctrl+Y`（或 `F11`，在 Windows Terminal 里 `F11` 会被全屏抢走）把状态/批次/队列/最近消息送进剪贴板；启动时已关闭鼠标捕获，也可以直接拖选复制。
   已处理文件（V3.29.50）：`Ctrl+R` 打开覆盖层，过滤框输入即筛（路径/批次号前缀），↑↓ 浏览、Enter 把完整路径放进消息区、Esc 关闭；
   数据与 `fbe-queue history` 同源（当前批次 + 最近 30 个历史批次的终态段），不额外落盘。
+  批次复盘（V3.29.127）：`Ctrl+B` 生成 RunReport 并导出 Review Bundle zip（`review-bundle-<RunId>.zip`，不含媒体文件），等价于 `fbe-queue bundle`。
 
 ### 4.2 队列机器接口（三个引擎共用）
 

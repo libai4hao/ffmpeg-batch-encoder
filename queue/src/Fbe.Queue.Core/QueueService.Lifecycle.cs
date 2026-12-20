@@ -299,6 +299,8 @@ public sealed partial class QueueService
 
     public void CancelBatch()
     {
+        var reportBatchId = "";
+        var reportReady = false;
         lock (_gate)
         {
             var batch = _snapshot.CurrentBatch;
@@ -317,6 +319,8 @@ public sealed partial class QueueService
             batch.State = BatchState.Cancelled;
             RecomputeLocked();
             _store.Save(_snapshot);
+            reportBatchId = batch.Id;
+            reportReady = !batch.HasActiveSegments();
         }
 
         // V3.29.25：读 _runningGroup 也进锁。写点在 _gate 内（worker 收尾置空），锁外读引用
@@ -329,6 +333,7 @@ public sealed partial class QueueService
             _runner.RequestCancel(running);
         }
         _store.AppendEvent("cancel-batch", new { });
+        if (reportReady) TryWriteRunReportBestEffort(reportBatchId);
         Raise("已取消整个批次；类型锁将在当前任务结束后释放。");
         NotifyChanged();
     }

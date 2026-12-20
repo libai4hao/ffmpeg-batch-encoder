@@ -240,7 +240,7 @@ public static class QueueTui
                 X = 1,
                 Y = Pos.AnchorEnd(1),
                 Width = Dim.Fill(1),
-                Text = "[Enter/F2] 添加  [F6] 模式  [F10] 设置  [F5] 开始  [F7] 暂停/继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [Ctrl+R] 已处理  [Ctrl+L] 日志  [Ctrl+Y] 复制视图  [F12] 退出"
+                Text = "[Enter/F2] 添加  [F6] 模式  [F10] 设置  [F5] 开始  [F7] 暂停/继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [Ctrl+R] 已处理  [Ctrl+L] 日志  [Ctrl+B] 复盘包  [Ctrl+Y] 复制视图  [F12] 退出"
             };
 
             win.Add(status, current, bar, list, batchInfo, messageBox, inputLabel, input, pickerLabel, pickerList,
@@ -1139,6 +1139,22 @@ public static class QueueTui
                 OpenSummaryPage(batch);
             }
 
+            /// <summary>Ctrl+B（V3.29.127 Phase 3）：按当前/最新批次生成 RunReport 并导出 Review Bundle。</summary>
+            void ExportReviewBundle()
+            {
+                try
+                {
+                    var result = service.ExportReviewBundle();
+                    PushMessage(result.Ok
+                        ? $"复盘包已导出：{result.ZipPath}（{result.EntryCount} 个文件）"
+                        : $"导出复盘包失败：{result.Error}");
+                }
+                catch (Exception ex)
+                {
+                    PushMessage($"导出复盘包失败：{ex.Message}");
+                }
+            }
+
             /// <summary>Ctrl+L（汇总页也可按 L）：打开本批的引擎日志目录（jobId 那层），没有就退到 jobs/ 根。</summary>
             void OpenLogDirectory()
             {
@@ -1705,6 +1721,14 @@ public static class QueueTui
                     return;
                 }
 
+                // Ctrl+B = 导出复盘包（V3.29.127 Phase 3）：生成 RunReport 并打包 zip。
+                if (IsReportBundleShortcut(key))
+                {
+                    ExportReviewBundle();
+                    key.Handled = true;
+                    return;
+                }
+
                 // V3.29.13：预检跑着的时候 Esc = 取消预检。以前这个键只关面板/输入行，
                 // 结果"取消预检"根本办不到，只能等 -Plan 跑完或直接关窗口（留下孤儿 pwsh）。
                 if (key.Equals(Key.Esc) && !pickerList.Visible && !input.Visible && IsPreflightRunning())
@@ -1928,7 +1952,7 @@ public static class QueueTui
     public static QueueService CreateService(QueueStore store, string repoRoot, string logDir, string? manifestDir = null,
         GpuSamplerOptions? gpuSampler = null)
     {
-        var service = new QueueService(store, repoRoot, logDir);
+        var service = new QueueService(store, repoRoot, logDir) { AppVersion = Program.AppVersion };
         // V3.29.115：旁路 GPU 采样是"这一次运行"的开关，落进服务就要在 StartWorker 之前定好，
         // 否则第一组派发时读到的还是默认的 Disabled。
         if (gpuSampler is { Enabled: true }) service.GpuSamplerOptions = gpuSampler;
@@ -1984,6 +2008,7 @@ public static class QueueTui
         "F10             设置页：输出位置 / 冲突策略 / 顺序策略 / 分块与线程超时（字母 o 仍直接开输出）",
         "Ctrl+R          已处理文件列表（当前批次 + 最近 30 个历史批次；输入关键字即过滤，Esc 关闭）",
         "Ctrl+L          打开本批日志目录（汇总页也可按字母 L；中文输入法下请用 Ctrl+L）",
+        "Ctrl+B          导出复盘包 Review Bundle（重生成 RunReport 后打包 zip，不含媒体文件）",
         "Ctrl+Y          复制当前视图（状态、批次、队列、最近消息）到系统剪贴板",
         "F11             同上；Windows Terminal 里 F11 是全屏，会被终端抢走",
         "F1              本帮助",
@@ -2154,6 +2179,14 @@ public static class QueueTui
         if (!key.IsCtrl) return false;
         var code = key.KeyCode & ~(KeyCode.CtrlMask | KeyCode.ShiftMask | KeyCode.AltMask);
         return code == KeyCode.L || (int)code == 0x0C;
+    }
+
+    /// <summary>Ctrl+B = 导出复盘包（V3.29.127 Phase 3）。Ctrl+B 的控制字符为 0x02。</summary>
+    internal static bool IsReportBundleShortcut(Key key)
+    {
+        if (!key.IsCtrl) return false;
+        var code = key.KeyCode & ~(KeyCode.CtrlMask | KeyCode.ShiftMask | KeyCode.AltMask);
+        return code == KeyCode.B || (int)code == 0x02;
     }
 
     /// <summary>Ctrl+R 列表的选中项：空列表必须给 null；Terminal.Gui 2.6 的 ListView 不接受 -1。</summary>

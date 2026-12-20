@@ -156,7 +156,7 @@ public static class Program
         }
         else if (packVersion.BlocksDispatch)
         {
-            var readOnly = command is "status" or "history" or "selftest" or "help" or "version";
+            var readOnly = command is "status" or "history" or "report" or "bundle" or "selftest" or "help" or "version";
             Console.Error.WriteLine(packVersion.Message);
             if (!readOnly) return 2;
         }
@@ -178,6 +178,14 @@ public static class Program
                 case "history":
                     // V3.29.50：已处理文件列表（只聚合快照里的当前批次 + 最近 30 个历史批次）。
                     return HistoryCommand(stateDir, parsed);
+
+                case "report":
+                    // V3.29.127 Phase 3：按当前/指定批次生成 RunReport（摘要/CSV/事件/配置快照/引擎版本）。
+                    return ReportCommand(stateDir, repoRoot, logDir, parsed);
+
+                case "bundle":
+                    // V3.29.127 Phase 3：导出复盘包 zip（默认不含媒体，--sanitize 脱敏绝对路径）。
+                    return BundleCommand(stateDir, repoRoot, logDir, parsed);
 
                 case "probe":
                     return ProbeCommand(parsed.Paths);
@@ -327,6 +335,14 @@ public static class Program
                     if (i + 1 >= args.Length) return parsed.Fail("--log-dir 需要目录参数");
                     parsed.LogDir = args[++i];
                     break;
+                case "--report-dir":
+                {
+                    // V3.29.127 Phase 3：RunReport 报告根（默认是状态目录同级 Reports）。
+                    if (i + 1 >= args.Length) return parsed.Fail("--report-dir 需要目录参数");
+                    try { parsed.ReportDir = Path.GetFullPath(args[++i]); }
+                    catch (Exception ex) { return parsed.Fail($"--report-dir 不是有效路径：{ex.Message}"); }
+                    break;
+                }
                 case "--manifest-dir":
                 {
                     // V3.29.53：换集中清单主目录。旧目录会进历史链（.legacy-dirs.txt），
@@ -571,6 +587,7 @@ public static class Program
                 case "--engines":
                 case "--keep":
                 case "--strict-skip":
+                case "--sanitize":
                     parsed.Flags.Add(token);
                     break;
                 case "--":
@@ -644,7 +661,11 @@ public static class Program
         }
         // 第一个词是"已经存在的文件/目录" → 路径优先（FR-11）：入队、弹预检卡，由 TUI 接手。
         // 这一支以前会落到"未知命令"，用户拖进一个文件夹只能得到一句用法错误。
-        if (modePreset is null && (File.Exists(first) || Directory.Exists(first)))
+        // V3.29.127：report / bundle 是显式命令词，优先于"同名目录在场"（发布包解压目录里
+        // 可能正好有个 bundle 目录，不能因此把 `fbe-queue bundle --sanitize` 吃成入队路径）。
+        var firstLower = first.ToLowerInvariant();
+        var explicitCommand = firstLower is "report" or "bundle";
+        if (!explicitCommand && modePreset is null && (File.Exists(first) || Directory.Exists(first)))
         {
             parsed.Command = "tui";
             parsed.InitialPaths.AddRange(parsed.Positional);
@@ -719,6 +740,9 @@ public static class Program
         public string? ManifestDir { get; set; }
         public string? Mode { get; set; }
         public string? Output { get; set; }
+
+        /// <summary>V3.29.127 Phase 3：report / bundle 的报告根；null = 状态目录同级 Reports。</summary>
+        public string? ReportDir { get; set; }
 
         /// <summary>"source" = 产物写在源文件旁；null = 未指定（沿用默认设置）。</summary>
         public string? OutputMode { get; set; }
@@ -1164,6 +1188,160 @@ public static class Program
         return 0;
     }
 
+    /// <summary>
+    /// V3.29.127 Phase 3：report 命令。只读状态快照，不跑引擎；可在批次运行中或结束后按需重生成报告。
+    /// </summary>
+    private static int ReportCommand(string stateDir, string repoRoot, string logDir, ParsedArgs parsed)
+    {
+        var store = new QueueStore(stateDir);
+        var snapshot = store.Load();
+        var key = parsed.Paths.Count > 0 ? parsed.Paths[0] : null;
+        var batch = ResolveReportBatch(snapshot, key);
+        if (batch is null)
+        {
+            Console.Error.WriteLine(string.IsNullOrWhiteSpace(key) ? "没有可生成报告的批次。" : $"找不到批次：{key}");
+            return 1;
+        }
+        var options = new RunReportOptions
+        {
+            ReportRoot = parsed.ReportDir ?? RunReportPaths.ResolveRoot(stateDir),
+            QueueId = snapshot.QueueId,
+            AppVersion = AppVersion,
+            LogDirectory = logDir,
+            EventsPath = store.EventsPath,
+            JobsDirectory = store.JobsDir,
+            StateDirectory = stateDir,
+            ProbeEngines = true
+        };
+        var result = RunReportWriter.Write(snapshot, batch, options);
+        if (!result.Ok)
+        {
+            Console.Error.WriteLine("生成报告失败：" + (result.Error ?? "未知错误"));
+            return 1;
+        }
+        if (parsed.Flags.Contains("--json"))
+        {
+            WriteReportJson(new Dictionary<string, object?>
+            {
+                ["ok"] = true,
+                ["runId"] = result.RunId,
+                ["reportDirectory"] = result.ReportDirectory,
+                ["files"] = result.Files,
+                ["warnings"] = result.Warnings
+            });
+            return 0;
+        }
+        Console.WriteLine($"报告已生成：{result.ReportDirectory}");
+        Console.WriteLine($"  RunId：{result.RunId}");
+        Console.WriteLine($"  文件：{string.Join("、", result.Files)}" + "（另含 logs/ 与 manifests/ 副本）");
+        if (result.Warnings.Count > 0)
+        {
+            Console.WriteLine($"  提示：{string.Join("；", result.Warnings)}");
+        }
+        Console.WriteLine($"  导出复盘包：fbe-queue bundle {result.RunId} --report-dir \"{parsed.ReportDir ?? RunReportPaths.ResolveRoot(stateDir)}\"");
+        return 0;
+    }
+
+    /// <summary>
+    /// V3.29.127 Phase 3：bundle 命令。先重生成报告到报告目录，再导出 Review Bundle zip；
+    /// --sanitize 将报告/日志/清单中的绝对路径替换成 &lt;abs&gt;/文件名。
+    /// </summary>
+    private static int BundleCommand(string stateDir, string repoRoot, string logDir, ParsedArgs parsed)
+    {
+        var store = new QueueStore(stateDir);
+        var snapshot = store.Load();
+        var key = parsed.Paths.Count > 0 ? parsed.Paths[0] : null;
+        var batch = ResolveReportBatch(snapshot, key);
+        if (batch is null)
+        {
+            Console.Error.WriteLine(string.IsNullOrWhiteSpace(key) ? "没有可导出复盘包的批次。" : $"找不到批次：{key}");
+            return 1;
+        }
+        var reportRoot = parsed.ReportDir ?? RunReportPaths.ResolveRoot(stateDir);
+        var options = new RunReportOptions
+        {
+            ReportRoot = reportRoot,
+            QueueId = snapshot.QueueId,
+            AppVersion = AppVersion,
+            LogDirectory = logDir,
+            EventsPath = store.EventsPath,
+            JobsDirectory = store.JobsDir,
+            StateDirectory = stateDir,
+            ProbeEngines = true
+        };
+        var report = RunReportWriter.Write(snapshot, batch, options);
+        if (!report.Ok)
+        {
+            Console.Error.WriteLine("生成报告失败：" + (report.Error ?? "未知错误"));
+            return 1;
+        }
+        var defaultName = "review-bundle-" + RunReportPaths.SafeRunId(report.RunId) + ".zip";
+        string zipPath;
+        if (string.IsNullOrWhiteSpace(parsed.Output))
+        {
+            zipPath = Path.Combine(report.ReportDirectory, defaultName);
+        }
+        else if (!string.Equals(Path.GetExtension(parsed.Output), ".zip", StringComparison.OrdinalIgnoreCase))
+        {
+            zipPath = Path.Combine(parsed.Output!, defaultName);
+        }
+        else
+        {
+            zipPath = parsed.Output!;
+        }
+        var sanitize = parsed.Flags.Contains("--sanitize");
+        var bundle = ReviewBundleExporter.Export(report.ReportDirectory, zipPath, sanitize);
+        if (!bundle.Ok)
+        {
+            Console.Error.WriteLine("导出复盘包失败：" + (bundle.Error ?? "未知错误"));
+            return 1;
+        }
+        if (parsed.Flags.Contains("--json"))
+        {
+            WriteReportJson(new Dictionary<string, object?>
+            {
+                ["ok"] = true,
+                ["runId"] = report.RunId,
+                ["reportDirectory"] = report.ReportDirectory,
+                ["zipPath"] = bundle.ZipPath,
+                ["bytes"] = bundle.Bytes,
+                ["entryCount"] = bundle.EntryCount,
+                ["sanitized"] = bundle.Sanitized,
+                ["entries"] = bundle.Entries
+            });
+            return 0;
+        }
+        Console.WriteLine($"复盘包已导出：{bundle.ZipPath}");
+        Console.WriteLine($"  RunId：{report.RunId}；条目：{bundle.EntryCount}；大小：{FormatBytes(bundle.Bytes)}；脱敏：{(bundle.Sanitized ? "是" : "否")}");
+        Console.WriteLine($"  报告目录：{report.ReportDirectory}");
+        return 0;
+    }
+
+    private static Batch? ResolveReportBatch(QueueSnapshot snapshot, string? key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return snapshot.CurrentBatch ?? snapshot.History.FirstOrDefault();
+        }
+        var trimmed = key.Trim();
+        if (snapshot.CurrentBatch is { } current && current.Id.StartsWith(trimmed, StringComparison.OrdinalIgnoreCase))
+        {
+            return current;
+        }
+        return snapshot.History.FirstOrDefault(b => b.Id.StartsWith(trimmed, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static void WriteReportJson(Dictionary<string, object?> payload)
+    {
+        var options = new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+        };
+        Console.WriteLine(JsonSerializer.Serialize(payload, options));
+    }
+
     /// <summary>紧凑体积：FormatBytes 的 "976.56 KB" → "976.56KB"，给窄表格省两列。</summary>
     private static string FormatBytesCompact(long bytes) => FormatBytes(bytes).Replace(" ", "");
 
@@ -1221,6 +1399,14 @@ public static class Program
                                                   已处理文件列表：当前批次 + 最近 30 个历史批次里的终态段，
                                                   一个段一行（图片分块会显示"首个 等 N 个文件"）；
                                                   关键字匹配输入/输出路径（不区分大小写）或批次号前缀
+              fbe-queue report [批次前缀] [--report-dir <目录>] [--json]
+                                                  生成/重生成 RunReport（摘要、jobs.csv、events.jsonl、
+                                                  配置快照、引擎版本、日志与清单副本）；默认输出到
+                                                  状态目录同级 Reports\<RunId>\；批次前缀省略=当前或最新批次
+              fbe-queue bundle [批次前缀] [--out <zip或目录>] [--sanitize]
+                                [--report-dir <目录>] [--json]
+                                                  导出 Review Bundle 复盘包 zip（先重生成报告；不含媒体文件）；
+                                                  --sanitize 把绝对路径替换成 <abs>/文件名
               fbe-queue preflight [模式] <路径...> [--out <目录> | --here] [--json]
                                                   预检：分流几个、跳过几个、源大小、预计耗时；
                                                   退出码 0 可跑 / 1 有阻塞 / 2 用法错
@@ -1738,7 +1924,7 @@ public static class Program
         try
         {
             var store = new QueueStore(stateDir);
-            service = new QueueService(store, repoRoot, logDir);
+            service = new QueueService(store, repoRoot, logDir) { AppVersion = AppVersion };
             if (parsed.ManifestDir is { Length: > 0 } && !service.SetManifestDirectory(parsed.ManifestDir, out var manifestError))
             {
                 Console.Error.WriteLine(manifestError);
@@ -1999,7 +2185,7 @@ public static class Program
         try
         {
             var store = new QueueStore(stateDir);
-            using var service = new QueueService(store, repoRoot, logDir);
+            using var service = new QueueService(store, repoRoot, logDir) { AppVersion = AppVersion };
             if (!string.IsNullOrWhiteSpace(manifestDir) && !service.SetManifestDirectory(manifestDir, out var manifestError))
             {
                 Console.Error.WriteLine(manifestError);

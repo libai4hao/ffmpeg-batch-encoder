@@ -1536,3 +1536,20 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - 全量流水线：`Invoke-Pipeline.ps1 -SkipPublish -WithEngines -KeepGoing`（日志 `%TEMP%\fbe-pipeline-v329126b`）全绿——Environment / Build（0 警告 0 错误）/ SelfTest（299 PASS / 0 FAIL）/ Docs（149 PASS）/ Tests（65/65）均 OK；首次全量仅 `Test-Media-Contract.ps1` 的日志目录静态条因 `-LogDirectory` 搬进 `EngineArgumentBuilder.cs` 未扫描到，已改为合并读取两份源码（67/67），复跑全绿。
 
 **仍未做**：评估报告 Phase 3–4，见 CHANGELOG V3.29.126 与 `docs/ISSUES.md` P-005 进度段。
+
+## V3.29.127 Phase 3 批次复盘报告 RunReport / Review Bundle / 配置快照落地（2026-12-21）
+
+**来源**：2026-12-20 评估报告 Phase 3（`docs/OUTPUT-AND-REVIEW-ARTIFACTS.md`、`docs/PRD-V3.23.0-MEDIA-QUEUE.md` §6.3–6.5）与 Phase 4 可代码化部分（资源节流 vs 主动降质分离）。
+
+**落地**：
+- 新增 `queue/src/Fbe.Queue.Core/RunReport.cs`：`RunReportWriter.Write` 原子写 `run-summary.json` / `run-summary.md` / `jobs.csv`（规范 45 列）/ `events.jsonl`（统一 `timestampUtc`/`runId`/`queueId`/`jobId`/`mediaKind`/`event`/`data` 信封，合成 job-* 生命周期事件并归一化队列事件流，丢弃非本批 job 的事件）/ `environment.json` / `settings-snapshot.json` / `engine-versions.json`，复制 `logs/<jobId>/` 与 `manifests/`；不复制媒体。摘要含计数（完成不含跳过）、按媒体类型字节/节省/压缩比、最差/最大收益、变大项、低收益跳过项、错误 Top N、视频平均/中位 FPS 与实时倍速、验证级别分布、GPU 采样摘要。
+- 配置快照：`settings-snapshot.json` 记录请求设置、`configurationSignature`（排除 `OutputMode`/`OutputRoot`/`OutputRoots`/`MirrorRoot` 后按属性名排序的 SHA-256，换报告或输出位置不改签名）与逐任务 `effectiveParameters`（从视频/图片 sidecar manifest 解析 `actualEncoder`、`rateControl`、`effectiveCrf`/`amfQuality`、`amfQpI`、`amfQpP`、`preset`、`profile`、`outputCodec`、`outputPixelFormat`、`bitDepth`、`ffmpegVersion`、`vipsVersion`、`imagePolicyVersion`、`audioPolicyVersion`、`encoderParamHash`、`validationLevel`，缺失回退段字段）。
+- Review Bundle：`ReviewBundleExporter.Export(reportDir, zipPath, sanitizePaths)` 用 `ZipArchive` 打包（排除 `.zip`/`.tmp` 与媒体扩展名）；`--sanitize` 对 JSON/JSONL 递归、对 CSV/Markdown/日志/清单做绝对路径替换（`<abs>/<文件名>`）并正则兜底，自检断言不含盘符路径与本机临时根目录。
+- 队列接入：新增 `QueueService.Reports.cs`（`GenerateReport` / `ExportReviewBundle` / `TryWriteRunReportBestEffort`）；`WorkerIterationAsync` 在 `StopGpuSampler("batch-done")` 后 best-effort 自动生成，`CancelBatch` 在无活动段时生成，失败只记 `run-report-failed` 事件；默认报告根是状态目录同级 `Reports`，`AppVersion` 由 `Program` 注入。
+- CLI/TUI：`Program` 加 `report` / `bundle` 命令、`--report-dir`、`--sanitize`（`--out` 可给 zip 或目录），`report` / `bundle` 归入只读命令；`QueueTui` 加 `Ctrl+B`（`IsReportBundleShortcut`）导出复盘包并推消息。
+- Phase 4 部分：报告扫描引擎事件日志，把温控/GPU 占空比节流事件计入 `resources.throttling`，把 `gpu-util-downshift` / `low-gain-retry` 计入 `resources.qualityReduction`；真实片源质量基准集、AMF CQP vs x265 CRF 对照、图片内存曲线仍留在 `docs/ENV-VERIFICATION-MATRIX.md` 待真实素材/真机。
+- 自检与文档：新增 `SelfTest.Report.cs` 9 项，`CoreCheckCount` 276→285、`EngineCheckCount` 299→308；`OUTPUT-AND-REVIEW-ARTIFACTS.md`、PRD §0、ARCHITECTURE §0/§4.2、CODE-MAP、queue/README、CLI-AND-TUI-USAGE、VERSION、README、CHANGELOG、ISSUES、PROJECT-PLAN、REVIEW-HISTORY、ENV-VERIFICATION-MATRIX 同步 V3.29.127。
+
+**验证**：`dotnet build` 0 警告 0 错误；`selftest --strict-skip` 285 PASS / 0 FAIL / 0 SKIP；`selftest --engines` 308 PASS / 0 FAIL / 0 SKIP；`Test-Docs-Consistency.ps1` 149/149；全量流水线（`Invoke-Pipeline.ps1 -SkipPublish -WithEngines -KeepGoing`，日志 `%TEMP%\fbe-pipeline-v329127b`）64/65 通过，唯一 `Test-Publish-Bundle.ps1` 失败是解压目录同名 `bundle` 目录把 `bundle` 命令吃成入队路径；已在 `Program.Parse` 让 `report` / `bundle` 显式命令优先于路径判定，修复后单独复跑 `Test-Publish-Bundle.ps1` 全绿（退出码 0）。
+
+**仍未做**：Phase 4 真实素材质量基准/真机矩阵项；`ReportLocation` 的 SourceRoot 模式与持久化配置。

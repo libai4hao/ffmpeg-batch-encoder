@@ -1,4 +1,26 @@
-﻿## V3.29.126 — Phase 2：拆分队列服务与引擎运行器，收敛可变状态与进度锁边界（2026-12-21）
+﻿## V3.29.127 — Phase 3：批次复盘报告 RunReport、Review Bundle 与配置快照（2026-12-21）
+
+按 2026-12-20 评估报告 Phase 3，补齐"批次跑完可复盘"的落盘链路：每个 RunId（批次 Id）生成完整报告目录与可分享的复盘包；同时把 Phase 4 里"资源节流 vs 主动降质"的记录分离落到报告统计。
+
+### 交付
+
+- **RunReport 生成器**：新增 `queue/src/Fbe.Queue.Core/RunReport.cs`。`RunReportWriter.Write(snapshot, batch, options)` 原子写出 `run-summary.json` / `run-summary.md` / `jobs.csv`（规范 45 列）/ `events.jsonl`（统一 `timestampUtc` / `runId` / `queueId` / `jobId` / `mediaKind` / `event` / `data` 信封，合成 job-* 生命周期事件并归一化队列事件流）/ `environment.json` / `settings-snapshot.json` / `engine-versions.json`，并复制 `logs/<jobId>/`（队列日志、引擎 job 日志、result.json）与 `manifests/`（不复制媒体文件）。摘要含计数、按媒体类型字节/节省/压缩比、最差/最大收益、变大项、低收益跳过项、错误 Top N、视频 FPS/实时倍速、验证级别分布与 GPU 采样摘要。
+- **配置快照**：`settings-snapshot.json` 记录请求设置、`configurationSignature`（去掉输出方式/输出根/镜像根后的媒体策略签名，换报告或输出位置不改签名）与每条任务的 `effectiveParameters`（从引擎 sidecar manifest 解析 `actualEncoder` / `rateControl` / `effectiveCrf` / `amfQpI` / `amfQpP` / `preset` / 版本 / `encoderParamHash` 等，缺失时回退段字段）。
+- **Review Bundle**：`ReviewBundleExporter.Export(reportDir, zipPath, sanitizePaths)` 把报告目录打成 zip（排除 `.zip/.tmp` 与媒体扩展名，媒体正文永不打包）；`--sanitize` / `sanitizePaths: true` 对 JSON/JSONL/CSV/Markdown/日志/清单做路径脱敏（绝对路径映射为 `<abs>/<文件名>` 并正则兜底），脱敏后不含盘符或用户名绝对路径。
+- **队列自动报告与 CLI/TUI 入口**：新增 `QueueService.Reports.cs`（`GenerateReport` / `ExportReviewBundle` / `TryWriteRunReportBestEffort`），Worker 整批收工与整批取消（无活动段）时 best-effort 自动生成，失败只记 `run-report-failed` 事件；CLI 加 `report [批次前缀] [--report-dir <目录>] [--json]` 与 `bundle [批次前缀] [--out <zip或目录>] [--sanitize] [--report-dir <目录>] [--json]`；TUI 加 `Ctrl+B` 导出复盘包并在消息区显示 zip 路径。`report` / `bundle` 归入只读命令（不受包主版本偏差阻断派发）。默认报告根为状态目录同级 `Reports`（`%LOCALAPPDATA%\FFmpegBatchEncoder\Reports`）。
+- **Phase 4 部分（资源节流 vs 主动降质分离）**：报告扫描引擎事件日志，把 `thermal-pause` / `thermal-wait` / `thermal-encode-pause` / `gpu-util-pause` / `gpu-util-wait` / `gpu-util-duty*` / `thermal-sensor-missing` 计入 `resources.throttling`，把 `gpu-util-downshift` / `low-gain-retry` 计入 `resources.qualityReduction`，两者分别计数互不混淆；真实片源质量基准集、AMF CQP vs x265 CRF 对照与图片内存曲线仍需真实素材/真机，留在 `docs/ENV-VERIFICATION-MATRIX.md`。
+- **自检与文档**：新增 `SelfTest.Report.cs` 9 项（CLI 解析、`Ctrl+B` 键位、报告文件齐全、摘要计数/字节/变大项/错误、CSV 转义与 `settings-snapshot` 实际编码器参数、配置签名不随输出/报告路径变化、引擎版本、复盘包不含媒体且脱敏无绝对路径、`QueueService` 包装按批次前缀生成/导出）；`CoreCheckCount` 276→**285**、`EngineCheckCount` 299→**308**。`OUTPUT-AND-REVIEW-ARTIFACTS.md` 状态改为 Phase 3 已实现（Central + Custom，SourceRoot 与持久化 `ReportLocation` 设置仍待后续）；PRD §0、ARCHITECTURE、CODE-MAP、queue/README、CLI-AND-TUI-USAGE、VERSION、README、CHANGELOG、ISSUES、PROJECT-PLAN、REVIEW-HISTORY、ENV-VERIFICATION-MATRIX 同步到 V3.29.127。
+
+### 验证
+
+- `dotnet build queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release -warnaserror`：0 警告 0 错误。
+- `fbe-queue selftest --strict-skip`：**285 PASS / 0 FAIL / 0 SKIP**；`fbe-queue selftest --engines`：**308 PASS / 0 FAIL / 0 SKIP**。
+- `Test-Docs-Consistency.ps1`：**149/149**；全量流水线（`Invoke-Pipeline.ps1 -SkipPublish -WithEngines -KeepGoing`，日志 `%TEMP%\fbe-pipeline-v329127b`）64/65 通过，唯一 `Test-Publish-Bundle.ps1` 失败是解压目录同名 `bundle` 目录把 `bundle` 命令吃成入队路径；已在 `Program.Parse` 让 `report` / `bundle` 显式命令优先于路径判定，修复后单独复跑 `Test-Publish-Bundle.ps1` 全绿（退出码 0）。
+
+### 仍未做（Phase 4 真机/真实素材项）
+
+- 真实片源质量基准集、AMF CQP 与 x265 CRF 真实质量/体积/速度/硬件负载对照、大图片 × 多 Worker 内存曲线、GpuUtilDownshift 真实素材质量影响评估；便携包异地 Windows（P0-08）、SMB/exFAT、XMP/IPTC/GainMap、>100MP、长路径/UNC、HDR 真素材等真机矩阵项。涉及资产/设备，当前自动化环境不能替代实测，已在 `docs/ENV-VERIFICATION-MATRIX.md` 如实标注待验。
+## V3.29.126 — Phase 2：拆分队列服务与引擎运行器，收敛可变状态与进度锁边界（2026-12-21）
 
 按 2026-12-20 评估报告 Phase 2 对 `queue/src` 做内部重构，外部命令行、TUI、引擎参数、输出与清单行为不变；同时落地评估 3.4：公开入口不再暴露内部可变对象、引擎进度写入统一收进队列锁。
 

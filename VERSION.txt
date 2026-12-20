@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.126
+Package version: 3.29.127
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.126): 2026-12-21 结构性重构 Phase 2（队列系统内部拆分 + 评估 3.4 可变对象与锁外进度收敛）。QueueService.cs 1494→320 行，拆出 Lifecycle(510)/Gpu(121)/Worker(195)/Outcome(283)/Progress(98) 5 个 partial；EngineRunner.cs 1421→628 行，拆出 BatchSettingsEngineAdapter（BatchSettings→引擎参数适配层）、EngineArgumentBuilder、EngineProgress（不可变 EngineProgressUpdate 记录）、EngineResultReader、EngineProcessSupervisor；SelfTest.cs 5263 行拆为 6 个 partial（入口与共享设施 / Core / Runtime / Storage / Engine / Gpu），核心 276 / --engines 299 计数不变。评估 3.4：公开 CurrentBatch / Defaults / RunningSegment / SegmentsSnapshot / History 一律返回深拷副本，新增 internal LiveCurrentBatch / LiveDefaults 仅自检注入；EngineRunner.RunAsync 增加 progressSync，QueueService.Worker 传 _gate 锁包装，引擎逐行进度解析（ApplyToGroup）与 OnGroupProgress 全部收进队列锁内。Test-Docs-Consistency 改为同时扫描 EngineRunner.cs 与 EngineProgress.cs（含 Stage 属性），文档契约 149 项保持全过，CODE-MAP 补齐 15 个新源码条目；Test-*.ps1 65 个；全量流水线结果见 CHANGELOG。
+Consistency (V3.29.127): 2026-12-21 评估报告 Phase 3（RunReport / Review Bundle / 配置快照）与 Phase 4 可代码化部分（资源节流 vs 主动降质分离统计）。新增 Fbe.Queue.Core/RunReport.cs（RunReportWriter / ReviewBundleExporter / EngineVersionProbe）与 QueueService.Reports.cs（批次收工/整批取消自动生成、按批次前缀按需重生成、导出复盘包），Program 加 report / bundle 命令与 --report-dir / --sanitize，TUI 加 Ctrl+B；每 RunId 输出 run-summary.json/.md、jobs.csv、events.jsonl、environment.json、settings-snapshot.json、engine-versions.json 及 logs/、manifests/ 副本，配置快照记录实际编码器与有效参数，Review Bundle 不打包媒体并支持路径脱敏；报告按引擎事件把资源节流与主动降质分开计数。selftest 核心 285 / --engines 308，文档契约 149，Test-*.ps1 65 个；真实素材质量基准与真机矩阵仍待验。全量流水线结果见 CHANGELOG。

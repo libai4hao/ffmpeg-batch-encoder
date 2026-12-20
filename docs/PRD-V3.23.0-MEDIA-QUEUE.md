@@ -7,7 +7,7 @@
 > 文档定位：本文是**总 PRD**（交互式队列与输出管理）。它之下有三个特性 PRD：`PRD-V3.26.0-MIXED-BATCH.md`（混合批次）、`PRD-V3.28.0-GUIDED-FLOW.md`（引导式流程）；`V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md` 是当初的技术方案，属历史快照。
 > 状态修订（V3.30）：**WPF 桌面端与 OLE 拖放部分作废**，前端只保留脚本 / CLI / TUI；见 `docs/ARCHITECTURE-V3.30.md` §1、`docs/ADR-V3.30.md`。
 > 需求修订（V3.26 / V3.28）：原**单类型锁**（一个批次只处理一种媒体类型）已被混合批次取代——混合输入经预检卡确认后可建一个混合批次（R3'）；只有"已有活动批次绑定具体类型"时，才按类型锁拒绝其它类型。见 §0 与 `docs/GUIDED-FLOW.md` §2。
-> 需求修订（2026-12-10）：§6 的报告/复盘**未按原设计实现**。现形态是 `queue-v1.json`（含历史批次）+ `queue-events.jsonl` + 引擎 `report-*.csv`；没有 `Reports/<RunId>/` 目录、`jobs.csv`、`settings-snapshot.json`，也没有 Review Bundle。见 §0 第 6 行。
+> 需求修订（2026-12-21，V3.29.127）：§6.3–6.5 的报告/复盘已由 Phase 3 交付——`fbe-queue report` / `bundle`、TUI `Ctrl+B`、`Reports/<RunId>/` 全套文件（`run-summary.*`、`jobs.csv`、`events.jsonl`、`environment.json`、`settings-snapshot.json`、`engine-versions.json`、`logs/`、`manifests/`）与不打包媒体、支持路径脱敏的 Review Bundle；§6.1 的 `ReportLocation` 仍为部分实现（Central + CLI `--report-dir` Custom；SourceRoot 与持久化配置未做）。见 §0。
 > 产品基线：V3.29.69（PowerShell 7 + FFmpeg + libvips；前端为 TUI）
 > 关联实现文档：`docs/CODE-MAP.md`（代码位置）、`docs/GUIDED-FLOW.md`（入口与确认）、`docs/MIXED-BATCH-FLOW.md`（建批之后）
 > 关联输出规范：`OUTPUT-AND-REVIEW-ARTIFACTS.md`
@@ -32,19 +32,19 @@
 | §5.1 三种输出模式 | **两种** | 实现是 `source` / `external`；原设计的 `CustomPerJob`（单任务自定义目录）**没做** |
 | §5.2 命名规范 | **已实现** | `.hevc.mp4` / `.optimized.*` / `.archive.flac` / `.portable.m4a` / `.compact.opus` |
 | §5.4 永不覆盖与递归排除 | **已实现** | 目标先预检、`--overwrite` 一次性（V3.29.18）、未登记产物需显式放行（V3.29.17）、发布前查源变化 |
-| §6.1 四类路径分离 | **部分实现** | 状态目录 `--state-dir`、日志目录 `--log-dir` 已实现（V3.29.11、V3.29.22）；**`ReportLocation` 三模式（Central/SourceRoot/Custom）没做** |
-| §6.2 每 Job 保留的数据 | **部分实现** | 段上有路径、类型、时间、编码器、参数与状态；没有独立的参数快照文件 |
-| §6.3 报告文件（`Reports/<RunId>/`） | **未实现** | 现形态：`queue-v1.json`（历史批次，上限 30，`Retention.HistoryLimit`）+ `queue-events.jsonl`（超限轮转为 `queue-events.1.jsonl`）+ 引擎 `report-*.csv`。没有 `run-summary.*` / `jobs.csv` / `events.jsonl` / `settings-snapshot.json` |
-| §6.5 Review Bundle | **未实现** | 无导出包功能 |
+| §6.1 四类路径分离 | **部分实现** | 状态目录 `--state-dir`、日志目录 `--log-dir` 已实现（V3.29.11、V3.29.22）；报告默认 Central（状态目录同级 `Reports`）并支持 CLI `--report-dir` 自定义（V3.29.127）；**SourceRoot 模式与持久化 `ReportLocation` 配置项没做** |
+| §6.2 每 Job 保留的数据 | **已实现（核心字段）** | 段上有路径、类型、时间、编码器、参数与状态；V3.29.127 起 `settings-snapshot.json` 记录请求值 + 每条任务 `effectiveParameters`（从 sidecar manifest 解析 `actualEncoder` / `rateControl` / `effectiveCrf` / `amfQpI` / `amfQpP` / `preset` / 版本 / `encoderParamHash` 等） |
+| §6.3 报告文件（`Reports/<RunId>/`） | **已实现** | V3.29.127：`RunReportWriter` 原子写出 `run-summary.json` / `run-summary.md` / `jobs.csv`（规范 45 列）/ `events.jsonl`（统一信封）/ `environment.json` / `settings-snapshot.json` / `engine-versions.json` + `logs/` + `manifests/`；批次收工/整批取消自动 best-effort 生成，`fbe-queue report` 可按需重生成；不复制媒体 |
+| §6.5 Review Bundle | **已实现** | V3.29.127：`bundle` / TUI `Ctrl+B` 导出 `review-bundle-<RunId>.zip`，不打包媒体扩展名，`--sanitize` 脱敏绝对路径为 `<abs>/文件名`；自检覆盖解压可读、无媒体、无盘符绝对路径 |
 | §6.6 保留策略 | **已实现** | 历史批次上限 30，淘汰时连带删除该批 jobs 文件；不触碰非本工具生成的文件 |
 | §7.1 状态机（18 个状态） | **实现 7 个段状态 + 5 个批次状态** | 段：`Pending` / `Running` / `Completed` / `Skipped` / `Failed` / `Cancelled` / `Interrupted`；批次：`Idle` / `Running` / `Paused` / `Completed` / `Cancelled`。原设计的 `Discovered/Probing/Estimating/Verifying/Publishing/OutputConflict/SourceChanged` 等**没有作为持久状态存在**，对应的信息落在事件与跳过原因里 |
 | §7.2 单 Worker、类型锁、追加 | **已实现（类型锁语义已修订）** | 同 G-01；批次结束释放锁，混合批次例外 |
-| §9 UI 信息架构（WPF 主窗口七块） | **改为 TUI 五页** | 待命页 / 预检卡 / 运行页 / 汇总页 / 设置页；键位 `[Enter/F2] 添加  [F6] 模式  [F10] 设置  [F5] 开始  [F7] 暂停继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [Ctrl+R] 已处理  [Ctrl+Y] 复制视图  [F12] 退出` |
+| §9 UI 信息架构（WPF 主窗口七块） | **改为 TUI 五页** | 待命页 / 预检卡 / 运行页 / 汇总页 / 设置页；键位 `[Enter/F2] 添加  [F6] 模式  [F10] 设置  [F5] 开始  [F7] 暂停继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [Ctrl+R] 已处理  [Ctrl+L] 日志  [Ctrl+B] 复盘包  [Ctrl+Y] 复制视图  [F12] 退出` |
 | §11 验收标准（勾选框） | **未逐条回填** | 勾选框保留原样。已交付的验收以 `queue/README.md` 的自检项数与仓库根的 `Test-*.ps1` 为准（具体数字不抄进本文，免得再漂） |
 | §12 里程碑 M0–M6 | **已完成，除 WPF** | M5 的 WPF 分支作废；TUI 分支交付 |
-| §14 产品决策记录 | **两条被推翻** | "桌面技术选 WPF"作废；"单类型锁"被混合批次修订。其余（拖放不动源文件、输出与报告分离、Central 报告默认值等）仍成立，但 Central 报告位置本身未实现 |
+| §14 产品决策记录 | **两条被推翻** | "桌面技术选 WPF"作废；"单类型锁"被混合批次修订。其余（拖放不动源文件、输出与报告分离、Central 报告默认值等）仍成立；Central 报告默认位置已于 V3.29.127 实现，SourceRoot 与持久化 ReportLocation 配置仍待后续 |
 
-**一句话总结**：队列主链路（入队 → 预检 → 确认建批 → 单 Worker 派发 → 逐文件结局 → 汇总 → 重试/取消 → 崩溃恢复）在 V3.29 系列里已完整交付并有用例；**没交付的是"报告/复盘"这一整块**（§6.3、§6.4 的落盘形态、§6.5 Review Bundle）和几个界面级便利（等待段重排、逐任务自定义输出目录、ETA 置信度）。
+**一句话总结**：队列主链路（入队 → 预检 → 确认建批 → 单 Worker 派发 → 逐文件结局 → 汇总 → 重试/取消 → 崩溃恢复）在 V3.29 系列里已完整交付并有用例；**V3.29.127 起报告/复盘也已交付**（§6.3 报告文件、§6.4 摘要口径核心、§6.5 Review Bundle）；仍未做的是 `ReportLocation` 的 SourceRoot / 持久化配置、等待段重排、逐任务自定义输出目录、ETA 置信度与 Phase 4 真实素材质量基准/真机矩阵。
 
 ---
 

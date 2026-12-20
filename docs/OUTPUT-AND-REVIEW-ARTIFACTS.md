@@ -1,7 +1,7 @@
 # 输出目录、产物清单与复盘报告规范
 
 > 版本：V3.23.0 规划
-> 状态：待实现
+> 状态：部分实现（V3.29.127）：§3 报告目录（默认 Central，CLI `--report-dir` Custom）、§4 报告文件、CSV 45 列、统一事件信封、Run Summary 与 Review Bundle（含路径脱敏、媒体永不打包）已交付并在 `fbe-queue report` / `bundle` / TUI `Ctrl+B` 可用；`SourceRoot` 模式与持久化 `ReportLocation` 配置项尚未实现，留待后续。2026-12-21 按 V3.29.127 复核。
 > 基线校准：2026-12-04 按仓库 V3.22.1 复核更新；第一阶段（引擎层）实现计划见 docs/superpowers/plans/2026-12-04-v3.23.0-phase1-engine-layer.md。
 > 关联：`PRD-V3.23.0-MEDIA-QUEUE.md`、`V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`
 
@@ -62,6 +62,8 @@ CLI 的旧行为应保持兼容：视频 `external` 仍是默认；图片目前 
 | `custom` | 用户指定路径下 `<RunId>` | 项目归档盘、NAS 或专用报告目录 |
 
 多根目录任务始终保留一个中央 RunId Summary；SourceRoot 模式可以按源根输出分组报告副本，并在中央 Summary 中列出每个子报告的位置。
+
+> **实现现状（V3.29.127）**：`central`（默认，`RunReportPaths.ResolveRoot` 取状态目录同级 `Reports`，默认状态目录下即 `%LOCALAPPDATA%\FFmpegBatchEncoder\Reports`）与 `custom`（`--report-dir` / `RunReportOptions.ReportRoot`）已交付；`source-root` 与快照/配置文件里的持久化 `reportLocation` 设置未做（见 PRD §0）。
 
 CLI 现有日志路径保持兼容。桌面端通过 Queue Core 选择中央报告目录，不应该为了同目录媒体输出而自动在每个源文件目录创建 `_logs`。
 
@@ -173,7 +175,7 @@ Summary 必须包含：
 - 图片递归输入目录包含已生成 `.optimized.*` 文件，第二次扫描不把它们当作源任务。
 - Video/Image/Audio 三类同名源文件映射到同一目标时，跨类型碰撞预检阻止运行。
 - 源目录模式 + Central 报告：媒体旁边有产物和 sidecar，报告只写 Central。
-- 源目录模式 + SourceRoot 报告：每个源根目录有 `_ffmpeg-reports/<RunId>`，递归扫描排除它。
+- [未实现 · V3.29.127] 源目录模式 + SourceRoot 报告：每个源根目录有 `_ffmpeg-reports/<RunId>`，递归扫描排除它。
 - Review Bundle 解压后能查看 summary、CSV、JSONL、参数快照、引擎版本和 manifest 副本。
 - Review Bundle 路径脱敏后不包含用户绝对路径；媒体内容不被打包。
 - 低收益跳过和输出变大结果如实反映在 report，不能计为 Completed/压缩成功。
