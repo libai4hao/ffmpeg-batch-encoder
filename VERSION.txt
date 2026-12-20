@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.124
+Package version: 3.29.125
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.124): 2026-12-20 结构性重构 Phase 1（视频引擎拆分）。Compress-Video.ps1 从 5076 行拆到 1031 行：78 个函数逐字搬到 lib\video\*.ps1 11 个职责模块（VideoHelpers/VideoLog/VideoThermal/VideoProbe/VideoFingerprint/VideoThumbnail/VideoPolicy/VideoEncoder/VideoVerify/VideoOutput/VideoRunner），入口在 . $commonLib 之后顶层点源；外部 CLI、参数、编码参数、输出命名、Manifest 与事件不变（同素材旧/新产物 SHA-256 相同、清单除时间戳外逐字段一致）。文档契约 144→145（新增 Test-Video-Module-Split.ps1 16 项登记），Test-*.ps1 58→61（含 Phase 0 两个与本次一个），selftest 核心 276 / --engines 299 不变。随包发布清单含 lib\video\*.ps1。P-005 其余项（图片/音频/Fbe.Common/Measure-Gpu-Counters 模块化）与 Phase 2–4 仍待办，见 docs/ISSUES.md P-005 与 docs/ENV-VERIFICATION-MATRIX.md。
+Consistency (V3.29.125): 2026-12-20 结构性重构 Phase 1（其余引擎/公共库拆分）。Compress-Image.ps1 2819→1165 行，50 个函数逐字拆到 lib\image\*.ps1 11 个职责模块；Compress-Audio.ps1 1028→526 行，24 个函数拆到 lib\audio\*.ps1 6 个模块；Measure-Gpu-Counters.ps1 963→406 行，14 个顶层函数拆到 lib\gpu\*.ps1 2 个模块（Get-ColumnStats 按设计留在 Get-GpuRunStatistics 体内）；lib\Fbe.Common.ps1 782→42 行，保留兼容入口与 $script:ManifestSignatureFields/$script:ManifestBackupSuffix，25 个函数拆到 lib\common\*.ps1 6 个模块。四个入口都在顶层按文件名排序点源模块，外部 CLI/参数/输出/清单/事件不变；同素材对照音频产物与图片产物 SHA-256 均与拆分前一致；修复图片并发 worker 改用入口脚本路径/目录（模块内 $PSCommandPath 指向模块文件的陷阱，Test-Image-Regression 41/41）。新增 Test-Image/Audio/Gpu/Common-Module-Split.ps1（14/14/14/15 项），文档契约 145→149、Test-*.ps1 61→65，selftest 核心 276 / --engines 299 不变；随包发布清单与校验覆盖 lib\video|image|audio|gpu|common\*.ps1。P-005 其余项已完成，评估报告 Phase 2–4 仍待办（见 docs/ISSUES.md 与 docs/ENV-VERIFICATION-MATRIX.md）。

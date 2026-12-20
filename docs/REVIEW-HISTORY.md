@@ -1502,3 +1502,20 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - 全量回归：`Invoke-Pipeline.ps1 -SkipPublish -WithEngines` 全绿（Build 0 警告 0 错误、核心 276、含引擎 299、文档契约 145、`Test-*.ps1` 61/61 OK）。
 
 **仍未做**：P-005 其余（图片/音频/Fbe.Common/Measure-Gpu-Counters）与 Phase 2–4，见 CHANGELOG V3.29.124 与 `docs/ISSUES.md` P-005 进度段。
+## V3.29.125 Phase 1 其余引擎/公共库拆分落地（2026-12-20）
+
+**来源**：2026-12-20 评估报告 Phase 1 / `docs/ISSUES.md` P-005；延续 V3.29.124 视频引擎拆分。
+
+**落地**：
+- `Compress-Image.ps1` 2,819→1,165 行，50 个函数逐字搬入 `lib\image\*.ps1` 11 个模块（原 `try` 块内 21 个嵌套函数一并移出到顶层）；`Compress-Audio.ps1` 1,028→526 行，24 个函数到 `lib\audio\*.ps1` 6 个模块；`Measure-Gpu-Counters.ps1` 963→406 行，14 个顶层函数到 `lib\gpu\*.ps1` 2 个模块（`Get-ColumnStats` 保留 `Get-GpuRunStatistics` 体内嵌套）；`lib\Fbe.Common.ps1` 782→42 行兼容入口，25 个函数到 `lib\common\*.ps1` 6 个模块。
+- 入口顶层排序点源；发现并修正公共库点源目录初版误写 `lib\common`（Fbe.Common.ps1 位于 `lib` 下，应为相对 lib 的 `common`）——由 `Test-Common-Module-Split.ps1` 钉住。
+- 测试适配：`Test-Engine-PathLogic.ps1`、`Test-Gpu-Counters.ps1`、`Test-ConvertTo-UtcTicks.ps1`、`Test-Publish-Atomically.ps1`、`Test-Thumbnail.ps1`、`Test-Hdr-And-Hardware.ps1`、`Test-Media-Contract.ps1`；`docs/ARCHITECTURE-V3.30.md` 6 处行号引用改指新模块。
+- 随包发布：`Publish-Queue.ps1` / `Test-Publish-Bundle.ps1` / `Verify-Bundle-OnNewMachine.ps1` 覆盖 `lib\video|image|audio|gpu|common\*.ps1`（目录缺失或为空抛错）。
+- 首批全量流水线只有 `Test-Image-Regression.ps1` 失败（35/41）：`Invoke-ImageWorkerBatch` 搬进 `lib\image\ImageWorker.ps1` 后 `$PSCommandPath`/`$PSScriptRoot` 指向模块文件，worker 被拉成模块脚本而非入口，并发分片全部失败。改为回推入口 `Compress-Image.ps1` 并回到入口目录为工作目录，重跑 41/41 通过。
+
+**验证**：
+- 新增 `Test-Image-Module-Split.ps1` 14/14、`Test-Audio-Module-Split.ps1` 14/14、`Test-Gpu-Module-Split.ps1` 14/14、`Test-Common-Module-Split.ps1` 15/15；`Test-Docs-Consistency.ps1` 149/149。
+- 行为对照：1 秒 440Hz WAV → `clip.archive.flac` 20,440 字节、SHA-256 `C6B44FB9…E99765` 前后相同；640×480 带噪 PNG → `noisy.png` 554,956 字节、SHA-256 `CA38AC55…6267D8` 前后相同。
+- 全量回归：`Invoke-Pipeline.ps1 -SkipPublish -WithEngines` 全绿（Build 0 警告 0 错误、核心 276、含引擎 299、文档契约 149、`Test-*.ps1` 65/65 OK）。
+
+**仍未做**：评估报告 Phase 2–4，见 CHANGELOG V3.29.125 与 `docs/ISSUES.md` P-005 进度段。

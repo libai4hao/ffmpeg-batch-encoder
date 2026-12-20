@@ -87,11 +87,18 @@ foreach ($name in @(
     # 公共函数已抽进 lib\Fbe.Common.ps1：先在引擎里找，找不到再去公共库；两个都没有才报错，并把两个路径都写出来。
     $fnText = $null
     $lastError = $null
-    foreach ($candidate in @($target, $common)) {
+    # V3.29.125 Phase 1：Fbe.Common.ps1 拆成兼容入口 + lib\common\*.ps1。
+    $commonCandidates = @($common)
+    $commonModuleDir = Join-Path $PSScriptRoot 'lib\common'
+    if (Test-Path -LiteralPath $commonModuleDir -PathType Container) {
+        $commonCandidates += @(Get-ChildItem -LiteralPath $commonModuleDir -Filter '*.ps1' -File | Sort-Object Name | ForEach-Object { $_.FullName })
+    }
+    $allCandidates = @($target) + @($commonCandidates | Select-Object -Unique)
+    foreach ($candidate in $allCandidates) {
         try { $fnText = Get-FunctionText $candidate $name; break }
         catch { $lastError = $_.Exception.Message }
     }
-    if ($null -eq $fnText) { throw "找不到函数 $name（已查 $target 与 $common）；最后一次错误：$lastError" }
+    if ($null -eq $fnText) { throw "找不到函数 $name（已查 $target、$common 与 lib\common\*.ps1）；最后一次错误：$lastError" }
     . ([scriptblock]::Create($fnText))
 }
 

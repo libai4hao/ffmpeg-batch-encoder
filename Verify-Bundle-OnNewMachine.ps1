@@ -164,7 +164,11 @@ $exe = Get-ChildItem -LiteralPath $zipRoom -Filter 'fbe-queue.exe' -Recurse -Fil
 Check ($null -ne $exe) '解压后找得到 fbe-queue.exe' ($(if ($exe) { $exe.FullName } else { '没找到' }))
 $appRoot = if ($exe) { $exe.DirectoryName } else { $zipRoom }
 $engineDir = Join-Path $appRoot 'engine'
-$bundleRelFiles = @('Compress-Video.ps1', 'Compress-Audio.ps1', 'Compress-Image.ps1', 'lib\Fbe.Common.ps1') + @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'lib\video') -Filter '*.ps1' -File -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { 'lib\video\' + $_.Name })
+$bundleRelFiles = @('Compress-Video.ps1', 'Compress-Audio.ps1', 'Compress-Image.ps1', 'lib\Fbe.Common.ps1')
+# V3.29.125 Phase 1：职责模块随包校验覆盖 video/image/audio/gpu/common。
+foreach ($moduleArea in @('video', 'image', 'audio', 'gpu', 'common')) {
+    $bundleRelFiles += @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot (Join-Path 'lib' $moduleArea)) -Filter '*.ps1' -File -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { 'lib' + '\' + $moduleArea + '\' + $_.Name })
+}
 foreach ($rel in $bundleRelFiles) {
     Check (Test-Path -LiteralPath (Join-Path $engineDir $rel) -PathType Leaf) ("engine\{0} 在包里" -f $rel) $engineDir
 }

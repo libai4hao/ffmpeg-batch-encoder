@@ -19,9 +19,11 @@ $ffprobe = (Get-Command ffprobe -ErrorAction Stop).Source
 
 function Get-FunctionText([string]$Path, [string]$Name) {
     # V3.29.124：视频引擎实现按职责拆到 lib\video\*.ps1；入口脚本先找，找不到再按文件名去模块里找。
+    # V3.29.125：公共库拆到 lib\common\*.ps1，同样回退查找。
     $candidates = @($Path)
-    if ((Split-Path -Leaf $Path) -eq 'Compress-Video.ps1') {
-        $moduleDir = Join-Path (Split-Path -Parent $Path) 'lib\video'
+    $leaf = Split-Path -Leaf $Path
+    $moduleDir = if ($leaf -eq 'Compress-Video.ps1') { Join-Path (Split-Path -Parent $Path) 'lib\video' } elseif ($leaf -eq 'Fbe.Common.ps1') { Join-Path $PSScriptRoot 'lib\common' } else { $null }
+    if ($null -ne $moduleDir) {
         if (Test-Path -LiteralPath $moduleDir -PathType Container) {
             $candidates += @(Get-ChildItem -LiteralPath $moduleDir -Filter '*.ps1' -File | Sort-Object Name | ForEach-Object { $_.FullName })
         }

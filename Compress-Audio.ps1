@@ -59,6 +59,14 @@ $commonLib = Join-Path $PSScriptRoot "lib\Fbe.Common.ps1"
 if (-not (Test-Path -LiteralPath $commonLib -PathType Leaf)) { throw "缺少公共库：$commonLib" }
 . $commonLib
 
+# 音频引擎 内部职责模块（V3.29.125 Phase 1）：函数实现按职责拆到 lib\audio\*.ps1，由入口脚本在顶层点源。
+# 外部 CLI / 参数 / 输出 / 清单 / 事件与拆分前保持一致；故障排查时按职责去对应模块找实现。
+$lib_audioDir = Join-Path $PSScriptRoot "lib\audio"
+if (-not (Test-Path -LiteralPath $lib_audioDir -PathType Container)) { throw "缺少模块目录：$lib_audioDir" }
+foreach ($lib_audioFile in @(Get-ChildItem -LiteralPath $lib_audioDir -Filter "*.ps1" -File | Sort-Object Name)) {
+    . $lib_audioFile.FullName
+}
+
 
 # ---- 参数校验（对齐视频/图片引擎先例）----
 if ($OutputMode -eq 'source' -and $OutputPath) {
@@ -116,16 +124,6 @@ $script:ListCandidates = $null
 $script:AudioExtensions = @('.mp3','.m4a','.aac','.flac','.wav','.wave','.aiff','.aif',
     '.ogg','.oga','.opus','.wma','.mka','.ape','.wv','.caf','.ac3','.eac3','.dts','.amr')
 
-function Test-AudioCandidate {
-    param([System.IO.FileInfo]$File)
-    # 本工具产物与中间文件不进候选（幂等重跑的关键）
-    if ($File.Name -match '\.partial\.') { return $false }
-    if ($File.Name -match '\.audio-batch\.json$') { return $false }
-    if ($File.Name -match '\.(archive\.flac|portable\.m4a|compact\.opus)$') { return $false }
-    if ($File.FullName -match '[\\/]_logs[\\/]') { return $false }
-    return ($script:AudioExtensions -contains $File.Extension.ToLowerInvariant())
-}
-
 if ($script:ListMode) {
     if (-not (Test-Path -LiteralPath $InputListPath -PathType Leaf)) { throw "输入列表文件不存在：$InputListPath" }
     $listSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -168,535 +166,35 @@ if ($script:ListMode) {
     $script:InputRoot = if (Test-Path -LiteralPath $InputPath -PathType Container) { $InputPath } else { Split-Path -Parent $InputPath }
 }
 
-function Get-AudioCandidates {
-    if ($script:ListMode) { return @($script:ListCandidates) }
-    if (Test-Path -LiteralPath $InputPath -PathType Container) {
-        return @(Get-ChildItem -LiteralPath $InputPath -Recurse -File | Where-Object { Test-AudioCandidate $_ })
-    }
-    $f = Get-Item -LiteralPath $InputPath
-    # 显式单文件：不按扩展名拦截（交给 ffprobe 判定），但拒绝本工具产物
-    if ($f.Name -match '\.(archive\.flac|portable\.m4a|compact\.opus)$') {
-        throw "输入文件看起来是本工具的产物（archive/portable/compact 命名），不能作为输入：$($f.FullName)"
-    }
-    return @($f)
-}
-
 # ---- 探测（技术方案 §5.1：attached_pic 不计为视频流）----
-function Get-AudioProbe {
-    param([string]$Path)
-    $probeLimit = $ProbeTimeoutSeconds
-    $result = Invoke-AudioNative -FilePath $script:FFprobe -TimeoutSeconds $probeLimit -Stage 'probe' -Arguments @(
-        '-v','error','-print_format','json','-show_streams','-show_format',$Path)
-    if ($result.TimedOut) {
-        return @{ Ok = $false; Reason = "ffprobe 探测超时（$probeLimit 秒）：源文件或所在磁盘/网络共享无响应，本文件未处理" }
-    }
-    $json = $result.Output
-    $err = $result.Error
-    if ($result.ExitCode -ne 0 -or -not $json.Trim()) {
-        return @{ Ok = $false; Reason = "无法探测（ffprobe 退出码 $($result.ExitCode)）$(if ($err) { '：' + ($err -split "`n")[0] } else { '' })" }
-    }
-    $doc = $json | ConvertFrom-Json
-    $streams = @($doc.streams)
-    $audio = @($streams | Where-Object { $_.codec_type -eq 'audio' })
-    if ($audio.Count -eq 0) {
-        return @{ Ok = $false; Reason = '无音频流' }
-    }
-    $first = $audio[0]
-    $hasPic = @($streams | Where-Object { $_.codec_type -eq 'video' -and $_.disposition -and $_.disposition.attached_pic -eq 1 }).Count -gt 0
-    $bitDepth = 0
-    foreach ($s in $audio) {
-        if ($s.PSObject.Properties['bits_per_raw_sample'] -and $s.bits_per_raw_sample) { $bitDepth = [math]::Max($bitDepth, [int]$s.bits_per_raw_sample) }
-        elseif ($s.PSObject.Properties['bits_per_sample'] -and $s.bits_per_sample) { $bitDepth = [math]::Max($bitDepth, [int]$s.bits_per_sample) }
-    }
-    return @{
-        Ok = $true
-        Codec = [string]$first.codec_name
-        SampleRate = [string]$first.sample_rate
-        Channels = [int]$first.channels
-        BitDepth = $bitDepth
-        DurationSeconds = [double]$doc.format.duration
-        AudioTracks = $audio.Count
-        HasAttachedPic = $hasPic
-    }
-}
-
 # ---- 路由（纯函数，技术方案 §9.2）----
 # V3.29.25：补 tak/als/shn——ffmpeg 的无损编码里这三种很常见（tak 尤其），漏在名单外时
 # archive 预设会把它们判成"有损源"直接 SKIPPED_ALREADY_LOSSY，等于整批不归档还不报错。
 $script:LosslessCodecs = @('alac','ape','truehd','mlp','wavpack','wmalossless','tta','tak','als','shn')
-function Get-AudioPlan {
-    param([object]$Probe, [string]$PresetName, [string]$Extension)
-    $codec = [string]$Probe.Codec
-    if ($codec -like 'dsd*') {
-        return @{ Status = 'SKIPPED_UNSUPPORTED'; Plan = ''; Reason = "DSD（$codec）暂不支持" }
-    }
-    $isLossless = ($codec -eq 'flac') -or ($script:LosslessCodecs -contains $codec) -or ($codec -like 'pcm*')
-    # shortcut: 未做解码器可用性检查——罕见编码在 Task 4 编码时以 FAILED 暴露，计划阶段不阻塞
-    switch ($PresetName) {
-        'preserve' {
-            return @{ Status = 'SKIPPED_ALREADY_OPTIMAL'; Plan = ''; Reason = 'preserve 预设只探测不产出，源即交付物' }
-        }
-        'archive' {
-            # 「已是 FLAC」只认裸 .flac 文件；MKA/WAV 等容器里的 FLAC/PCM 轨仍是归档对象
-            if ($codec -eq 'flac' -and $Extension -eq '.flac') { return @{ Status = 'SKIPPED_ALREADY_OPTIMAL'; Plan = ''; Reason = '源已是 FLAC' } }
-            if ($isLossless) { return @{ Status = 'PLANNED'; Plan = 'flac'; Reason = "无损源（$codec）→ FLAC 归档" } }
-            return @{ Status = 'SKIPPED_ALREADY_LOSSY'; Plan = ''; Reason = "有损源（$codec）不做归档转码（绝无有损→有损）" }
-        }
-        'portable-aac' {
-            return @{ Status = 'PLANNED'; Plan = 'aac'; Reason = "显式预设确认转码：$codec → AAC-LC / M4A" }
-        }
-        'compact-opus' {
-            return @{ Status = 'PLANNED'; Plan = 'opus'; Reason = "显式预设确认转码：$codec → Opus" }
-        }
-    }
-    return @{ Status = 'SKIPPED_UNSUPPORTED'; Plan = ''; Reason = "未知预设：$PresetName" }
-}
-
 # ---- 输出目标（PRD §5.1/§5.2：external 镜像目录结构，source 源文件旁）----
-function Get-AudioManifestPath([string]$Dest) {
-    # V3.29.20：与视频引擎的 Get-ManifestFilePath 同一规则——默认 <产物>.audio-batch.json；
-    # 指定 -ManifestDirectory 时集中存放，文件名 = "产物名 + 产物绝对路径哈希"，
-    # 下次运行（哪怕换了 job 目录）仍能按产物路径算回同一份清单。
-    # V3.29.53：命名规则收进 lib\Fbe.Common.ps1（三引擎共用，含长名截断）。
-    if ([string]::IsNullOrWhiteSpace($script:ManifestRoot)) { return ($Dest + ".audio-batch.json") }
-    return (Get-CentralManifestFilePath $script:ManifestRoot $Dest ".audio-batch.json")
-}
-
-function Get-ExistingAudioManifestPath([string]$Dest) {
-    # V3.29.21：读清单时的落点回退（与视频/图片同形）。
-    # V3.29.53 起顺序是：主目录 → 历史主目录（<主目录>\.legacy-dirs.txt）→ 产物旁 sidecar。
-    # 写入口径不变，仍写 Get-AudioManifestPath 算出的规范位置；回退只影响"读"，
-    # 避免已有产物被当成无主（升级后整批音频被判 SKIPPED_UNTRACKED_EXISTING）。
-    # V3.29.59：多份历史副本互相矛盾时按未托管处理（§4.5），返回规范位置（不存在）。
-    $chain = Get-ManifestChain $script:ManifestRoot $Dest ".audio-batch.json"
-    $script:ManifestChainState = $chain.State
-    $script:ManifestChainConflict = $chain.Detail
-    if ($chain.State -eq 'conflict') { return (Get-AudioManifestPath $Dest) }
-    return $chain.Path
-}
-
-function Get-AudioOutputTarget {
-    param([System.IO.FileInfo]$File, [string]$PlanName)
-    # 产物命名两种模式一致（PRD §5.2）
-    $suffix = switch ($PlanName) {
-        'flac' { '.archive.flac' }
-        'aac'  { '.portable.m4a' }
-        'opus' { '.compact.opus' }
-    }
-    $base = [IO.Path]::GetFileNameWithoutExtension($File.Name)
-    if ($OutputMode -eq 'source') {
-        $destDir = Split-Path -Parent $File.FullName
-    } else {
-        # external：镜像源目录结构（单文件输入时 InputRoot 为其父目录，destDir 即输出根）
-        $rel = $File.FullName.Substring($script:InputRoot.Length).TrimStart('\', '/')
-        $relDir = Split-Path -Parent $rel
-        $destDir = if ($relDir) { Join-Path $OutputPath $relDir } else { $OutputPath }
-    }
-    $dest = Join-Path $destDir ($base + $suffix)
-    return @{
-        DestDir = $destDir
-        Dest = $dest
-        Partial = "{0}.partial.{1}{2}" -f $dest, $script:RunId, $suffix
-        Sidecar = (Get-AudioManifestPath $dest)
-    }
-}
-
 # 输出路径冲突预检（PRD §5.4 #5、OUTPUT §6：对齐图片引擎 Assert-NoOutputCollision）
 # 不同源文件映射到同一产物路径（如 a.aiff 与 a.aif 同目录）时，整批在任何编码前终止；
 # 不自动改名，-Overwrite 也不放行——否则后一个会静默覆盖前一个的产物。
-function Assert-AudioNoOutputCollision {
-    param([System.IO.FileInfo[]]$Files, [string]$PresetName)
-    $planName = switch ($PresetName) { 'archive' { 'flac' } 'portable-aac' { 'aac' } 'compact-opus' { 'opus' } default { '' } }
-    if (-not $planName) { return }
-    $seen = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    $conflicts = [System.Collections.Generic.List[string]]::new()
-    foreach ($file in $Files) {
-        $target = Get-AudioOutputTarget -File $file -PlanName $planName
-        if ($seen.ContainsKey($target.Dest)) {
-            $conflicts.Add(("{0}  ←  {1}  /  {2}" -f $target.Dest, $seen[$target.Dest], $file.FullName))
-        } else {
-            $seen[$target.Dest] = $file.FullName
-        }
-    }
-    if ($conflicts.Count -gt 0) {
-        throw ("发现 {0} 组输出路径冲突，批次在任何编码前终止（不自动改名，-Overwrite 也不放行）：`n{1}" -f $conflicts.Count, ($conflicts -join "`n"))
-    }
-}
-
 # 发布前复核源文件未变（PRD §5.4 #7：只替换本工具产出、且基于当前源）：编码期间源被改写则丢弃 partial。
 # V3.29.19：与视频/图片引擎对齐，除了大小与 mtime 还要比内容 SHA-256——"同长度、同时间戳"的改写
 # （备份还原、同步工具回写、脚本原地覆盖后恢复 mtime）只靠前两项抓不到。
-function Test-AudioSourceUnchanged {
-    param([System.IO.FileInfo]$File, [long]$Length, [datetime]$WriteTimeUtc, [string]$Sha256 = '')
-    # V3.29.20：判定逻辑搬进 lib\Fbe.Common.ps1（三个引擎同一条），这里只保留历史签名。
-    return (Test-FileFingerprint -Path $File.FullName -Length $Length -WriteTimeUtcTicks $WriteTimeUtc.Ticks -Sha256 $Sha256)
-}
-
-function Get-AudioFileSha256 {
-    param([string]$Path)
-    return (Get-FileSha256 -Path $Path)
-}
-
 # 发布：目标已存在（-Overwrite 重编码）时原子替换，不支持 ReplaceFile 的卷（exFAT/FAT32、部分 SMB）
 # 回退到"备份旧文件 → 移动新文件"，失败回滚。实现与视频引擎共用 lib\Fbe.Common.ps1 里的同一条路径
 # （V3.29.19 前音频只有裸 File.Replace，外接盘/NAS 上的覆盖会直接失败）。
-function Publish-AudioFile {
-    param([string]$Partial, [string]$Dest)
-    Publish-FileAtomically -Source $Partial -Destination $Dest -Overwrite:$true -OnEvent {
-        param([string]$Name, [string]$Level, [string]$Message, [hashtable]$Data)
-        $extra = @{ level = $Level.ToLowerInvariant(); message = $Message }
-        foreach ($key in $Data.Keys) { $extra[$key] = $Data[$key] }
-        Write-Event -Event $Name -File ([IO.Path]::GetFileName($Dest)) -Extra $extra
-    } | Out-Null
-}
-
 # ---- sidecar（对齐图片引擎 .image-batch.json 先例）----
 # V3.29.19：source.sha256 写"编码开始前取到的基准哈希"，不再在发布后重算。
 # 发布后重算等于把"当前源"记成"本次产物对应的源"——源在编码期间被同长度改写时，
 # 产物来自旧内容而 sidecar 却为新内容背书，下次续跑会把不一致的产物判成 SKIPPED_EXISTS。
-function Write-AudioSidecar {
-    param([string]$SidecarPath, [System.IO.FileInfo]$File, [string]$Dest, [long]$DestBytes, [object]$Probe,
-          [string]$ValidationLevel, [string]$SourceSha256 = '', [long]$SourceLength = 0,
-          [long]$SourceLastWriteUtcTicks = 0, [string]$FingerprintMode = 'hash')
-    $sourceLength = if ($SourceLength -gt 0) { $SourceLength } else { $File.Length }
-    $sourceTicks = if ($SourceLastWriteUtcTicks -gt 0) { $SourceLastWriteUtcTicks } else { $File.LastWriteTimeUtc.Ticks }
-    # metadata 口径下不留哈希：一是没必要为此把整文件读一遍，二是留个空串比留"猜出来的值"诚实——
-    # 后续切回 hash 模式时，Test-SidecarMatches 会因为缺哈希判 stale 并重编码，而不是拿错的口径复用。
-    $sourceSha = if ($FingerprintMode -eq 'metadata') { '' }
-                 elseif ([string]::IsNullOrEmpty($SourceSha256)) { Get-AudioFileSha256 -Path $File.FullName }
-                 else { $SourceSha256 }
-    $record = [ordered]@{
-        schemaVersion = 1
-        outputMode = $OutputMode
-        preset = $Preset
-        fingerprintMode = $FingerprintMode
-        runId = $script:RunId
-        createdAtUtc = (Get-Date).ToUniversalTime().ToString('o')
-        source = [ordered]@{
-            fullPath = $File.FullName
-            length = $sourceLength
-            lastWriteUtcTicks = $sourceTicks
-            sha256 = $sourceSha
-        }
-        output = [ordered]@{ fileName = [IO.Path]::GetFileName($Dest); length = $DestBytes }
-        codec = [string]$Probe.Codec
-        sampleRate = [string]$Probe.SampleRate
-        channels = [int]$Probe.Channels
-        bitDepth = [int]$Probe.BitDepth
-        validationLevel = $ValidationLevel
-    }
-    # V3.29.20：sidecar 走公共原子写（临时文件 + 移动），编码中崩溃不会留下半截 JSON。
-    # BOM 保留：历史文件的编码不变，外部工具按 UTF-8 BOM 打开仍正常。
-    Write-JsonFileAtomically -Path $SidecarPath -Object $record -Depth 4 -Bom
-}
-
-function Test-SidecarMatches {
-    param([string]$SidecarPath, [System.IO.FileInfo]$File, [long]$DestBytes, [string]$FingerprintMode = 'hash')
-    # sidecar 不可读按不匹配处理（调用方归入 STALE，-Overwrite 才重编码）
-    try { $sc = Get-Content -LiteralPath $SidecarPath -Raw | ConvertFrom-Json } catch { return $false }
-    if ([string]$sc.preset -ne $Preset -or [string]$sc.outputMode -ne $OutputMode) { return $false }
-    # V3.29.34（复审）：续跑口径与视频引擎同名同义。hash 模式整文件算 SHA-256，几十 GB 的归档库
-    # 每次续跑都要从头读一遍；metadata 模式只比长度 + mtime，代价接近零，代价是抓不到
-    # "同长度、同 mtime 的内容改写"——那正是视频侧 -ResumeFingerprint metadata 的公开取舍。
-    if ([long]$sc.source.length -ne [long]$File.Length) { return $false }
-    if ([long]$sc.source.lastWriteUtcTicks -ne [long]$File.LastWriteTimeUtc.Ticks) { return $false }
-    if ($FingerprintMode -eq 'metadata') { return ([long]$sc.output.length -eq $DestBytes) }
-    $recorded = [string]$sc.source.sha256
-    # hash 模式下清单没记哈希（metadata 口径产出的 sidecar）等于无法证明是本源产物，与视频侧同样判 stale。
-    if ([string]::IsNullOrEmpty($recorded)) { return $false }
-    if ($recorded -ne (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash) { return $false }
-    return ([long]$sc.output.length -eq $DestBytes)
-}
-
 # ---- 编码（技术方案 §9.2 参数表）----
-function Invoke-AudioEncode {
-    param([System.IO.FileInfo]$File, [hashtable]$Target, [object]$Probe, [string]$PlanName)
-    $encArgs = [System.Collections.Generic.List[string]]::new()
-    $encArgs.Add('-hide_banner'); $encArgs.Add('-nostdin'); $encArgs.Add('-y'); $encArgs.Add('-v'); $encArgs.Add('error')
-    $encArgs.Add('-i'); $encArgs.Add($File.FullName)
-    switch ($PlanName) {
-        'flac' {
-            $encArgs.Add('-map'); $encArgs.Add('0:a'); $encArgs.Add('-map_metadata'); $encArgs.Add('0')
-            # 封面尽力保留（attached_pic → FLAC METADATA_BLOCK_PICTURE）
-            if ($Probe.HasAttachedPic) {
-                $encArgs.Add('-map'); $encArgs.Add('0:v'); $encArgs.Add('-c:v'); $encArgs.Add('copy')
-                $encArgs.Add('-disposition:v:0'); $encArgs.Add('attached_pic')
-            }
-            $encArgs.Add('-c:a'); $encArgs.Add('flac'); $encArgs.Add('-compression_level'); $encArgs.Add('8')
-        }
-        'aac' {
-            $encArgs.Add('-map'); $encArgs.Add('0:a'); $encArgs.Add('-map_metadata'); $encArgs.Add('0')
-            # V3.29.25：M4A/MP4 用 covr 携带封面，补 attached_pic 映射。以前只转音频流，
-            # portable-aac 出来的 M4A 静默丢封面（与文件头"封面尽力保留"的承诺不符）。
-            if ($Probe.HasAttachedPic) {
-                $encArgs.Add('-map'); $encArgs.Add('0:v'); $encArgs.Add('-c:v'); $encArgs.Add('copy')
-                $encArgs.Add('-disposition:v:0'); $encArgs.Add('attached_pic')
-            }
-            $encArgs.Add('-c:a'); $encArgs.Add('aac'); $encArgs.Add('-b:a'); $encArgs.Add('192k')
-        }
-        'opus' {
-            # Ogg 容器不接收独立视频流（attached_pic 走 METADATA_BLOCK_PICTURE，ffmpeg 的 ogg 封装
-            # 不支持从视频流搬运），所以这里刻意不映射封面——与 aac 的差异是容器能力，不是漏写。
-            $encArgs.Add('-map'); $encArgs.Add('0:a'); $encArgs.Add('-map_metadata'); $encArgs.Add('0')
-            $encArgs.Add('-c:a'); $encArgs.Add('libopus'); $encArgs.Add('-b:a'); $encArgs.Add('96k')
-        }
-    }
-    $encArgs.Add($Target.Partial)
-
-    # 编码前先登记临时产物：被强杀时引擎的 finally 不会执行，只有登记过的路径能被队列安全清掉。
-    Register-QueueTemp -Path $Target.Partial
-
-    # 6 倍实时对音频编码非常宽松（flac/opus/aac 通常远快于实时），但能兜住卡死的进程。
-    $encLimit = Resolve-StageTimeout -Configured $EncodeTimeoutSeconds -DurationSeconds ([double]$Probe.DurationSeconds) -Factor 6 -Minimum 600
-    # -PollCancel：编码期间就响应取消文件。以前只在 ffmpeg 返回后检查，卡死时按取消完全没用。
-    $result = Invoke-AudioNative -FilePath $script:FFmpeg -Arguments $encArgs -TimeoutSeconds $encLimit -Stage 'encode' -PollCancel
-
-    if ($result.Cancelled) {
-        if (Test-Path -LiteralPath $Target.Partial) { Remove-Item -LiteralPath $Target.Partial -Force -ErrorAction SilentlyContinue }
-        return @{ Ok = $false; Cancelled = $true; Reason = '编码期间收到取消' }
-    }
-    if ($result.TimedOut) {
-        if (Test-Path -LiteralPath $Target.Partial) { Remove-Item -LiteralPath $Target.Partial -Force -ErrorAction SilentlyContinue }
-        return @{ Ok = $false; Cancelled = $false; Reason = "编码超时（$encLimit 秒）：疑似坏盘、网盘断连或编码器卡死；-EncodeTimeoutSeconds 0 可关闭、-1 为按时长自动" }
-    }
-
-    $err = $result.Error
-    if ($result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $Target.Partial)) {
-        if (Test-Path -LiteralPath $Target.Partial) { Remove-Item -LiteralPath $Target.Partial -Force }
-        $first = @($err -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
-        return @{ Ok = $false; Cancelled = $false; Reason = "ffmpeg 退出码 $($result.ExitCode)$(if ($first) { '：' + $first } else { '' })" }
-    }
-    return @{ Ok = $true; Cancelled = $false; Bytes = (Get-Item -LiteralPath $Target.Partial).Length }
-}
-
 # ---- 验证（技术方案 §9.3：无损 framemd5 逐流比对，有损全解码无错）----
-function Get-FrameMd5Hash {
-    # framemd5 的数据行形如 "0, 0, 0, 1024, 4096, <32位hash>"；表头行（# 开头）返回 $null。
-    param([string]$Line)
-    if ([string]::IsNullOrWhiteSpace($Line) -or $Line.StartsWith('#')) { return $null }
-    $m = [regex]::Match($Line, '([0-9a-fA-F]{32})\s*$')
-    if (-not $m.Success) { return $null }
-    return $m.Groups[1].Value.ToLowerInvariant()
-}
-
-function Test-AudioMd5Equal {
-    # 两个 framemd5 流式逐帧比对：任何时刻只持有一行，内存不随帧数增长。
-    # 不一致立刻收工并杀两个进程；帧数不同（多帧/缺帧）也算不一致。
-    param([string]$SourcePath, [string]$OutputPath, [double]$DurationSeconds = 0)
-    $limit = Resolve-StageTimeout -Configured $VerifyTimeoutSeconds -DurationSeconds $DurationSeconds -Factor 3 -Minimum 180
-
-    # 必须统一分帧再算哈希：WAV 解码常给 4096 样本/帧，FLAC 解码按编码块大小（可能 1024），
-    # 逐帧比对前先 asetnsamples 成固定 4096，否则同一段音频会因为帧边界不同被判成不一致。
-    $args1 = @('-v', 'error', '-i', $SourcePath, '-map', '0:a', '-af', 'asetnsamples=n=4096:p=1', '-f', 'framemd5', '-')
-    $args2 = @('-v', 'error', '-i', $OutputPath, '-map', '0:a', '-af', 'asetnsamples=n=4096:p=1', '-f', 'framemd5', '-')
-
-    $p1 = [Diagnostics.Process]::new()
-    $p2 = [Diagnostics.Process]::new()
-    foreach ($pair in @(@($p1, $args1), @($p2, $args2))) {
-        $psi = [System.Diagnostics.ProcessStartInfo]::new()
-        $psi.FileName = $script:FFmpeg
-        foreach ($a in $pair[1]) { $psi.ArgumentList.Add([string]$a) }
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        try { $psi.StandardOutputEncoding = [Text.Encoding]::UTF8 } catch { }
-        $pair[0].StartInfo = $psi
-    }
-
-    $frames = 0
-    $reason = ''
-    $timedOut = $false
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    try {
-        if (-not $p1.Start()) { return @{ Ok = $false; Reason = '无法启动源文件 framemd5 校验进程'; Frames = 0 } }
-        if (-not $p2.Start()) { Stop-AudioProcessTree -Process $p1 -Context 'verify-md5-start'; return @{ Ok = $false; Reason = '无法启动输出文件 framemd5 校验进程'; Frames = 0 } }
-        try { $p1.PriorityClass = 'BelowNormal' } catch { }
-        try { $p2.PriorityClass = 'BelowNormal' } catch { }
-
-        $err1 = $p1.StandardError.ReadToEndAsync()
-        $err2 = $p2.StandardError.ReadToEndAsync()
-        $r1 = $p1.StandardOutput
-        $r2 = $p2.StandardOutput
-        $t1 = $null
-        $t2 = $null
-
-        while ($true) {
-            if ($null -eq $t1) { $t1 = $r1.ReadLineAsync() }
-            if ($null -eq $t2) { $t2 = $r2.ReadLineAsync() }
-
-            if (-not [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($t1, $t2), 250)) {
-                # 两个进程都在等 IO 时也不能无限等：超时就双双掐掉。
-                if ($sw.Elapsed.TotalSeconds -ge $limit) { $timedOut = $true; $reason = "framemd5 校验超时（$limit 秒）"; break }
-                if (Test-QueueCancelled) { $reason = '校验期间收到取消'; break }
-                continue
-            }
-
-            $line1 = $null; $line2 = $null
-            try { $line1 = $t1.GetAwaiter().GetResult(); $line2 = $t2.GetAwaiter().GetResult() } catch { $reason = "读取 framemd5 输出失败：$($_.Exception.Message)"; break }
-            $t1 = $null; $t2 = $null
-
-            if ($null -eq $line1 -and $null -eq $line2) { break }              # 两边同时结束
-            if ($null -eq $line1 -or $null -eq $line2) {
-                $reason = "帧数不一致（源=$(if ($null -eq $line1) { '已结束' } else { '还有帧' })，输出=$(if ($null -eq $line2) { '已结束' } else { '还有帧' })，第 $($frames + 1) 帧处）"
-                break
-            }
-
-            $h1 = Get-FrameMd5Hash $line1
-            $h2 = Get-FrameMd5Hash $line2
-            if ($null -eq $h1 -or $null -eq $h2) { continue }                   # 表头/空行不计帧
-
-            $frames++
-            if ($h1 -ne $h2) { $reason = "第 $frames 帧哈希不一致（源 $h1 / 输出 $h2）"; break }
-        }
-    } finally {
-        $sw.Stop()
-        foreach ($p in @($p1, $p2)) {
-            try { if (-not $p.HasExited) { $p.Kill($true) } } catch { }
-            $p.Dispose()
-        }
-    }
-
-    if ($timedOut) {
-        Write-Event -Event 'audio-verify-md5-timeout' -File $OutputPath -Extra @{ level = 'error'; timeoutSeconds = $limit }
-        return @{ Ok = $false; Reason = $reason; Frames = $frames }
-    }
-    if ($reason) {
-        Write-Event -Event 'audio-verify-md5-mismatch' -File $OutputPath -Extra @{ level = 'error'; frames = $frames; reason = $reason }
-        return @{ Ok = $false; Reason = $reason; Frames = $frames }
-    }
-    if ($frames -eq 0) { return @{ Ok = $false; Reason = 'framemd5 没有产生任何帧，无法证明无损'; Frames = 0 } }
-    return @{ Ok = $true; Reason = ''; Frames = $frames }
-}
-
-function Test-AudioDecodable {
-    param([string]$Path, [double]$DurationSeconds = 0)
-    $limit = Resolve-StageTimeout -Configured $VerifyTimeoutSeconds -DurationSeconds $DurationSeconds -Factor 3 -Minimum 180
-    $result = Invoke-AudioNative -FilePath $script:FFmpeg -TimeoutSeconds $limit -Stage 'verify-decode' -Arguments @(
-        '-v', 'error', '-i', $Path, '-map', '0:a', '-f', 'null', '-')
-    if ($result.TimedOut) {
-        Write-Event -Event 'audio-verify-decode-timeout' -File $Path -Extra @{ level = 'error'; timeoutSeconds = $limit }
-        return @{ Ok = $false; Reason = "解码验证超时（$limit 秒）：疑似坏盘、网盘断连或解码器卡死" }
-    }
-    $err = $result.Error
-    if ($result.ExitCode -ne 0 -or $err.Trim()) {
-        return @{ Ok = $false; Reason = "解码验证失败$(if ($err.Trim()) { '：' + ($err -split "`n")[0] } else { '' })" }
-    }
-    return @{ Ok = $true; Reason = '' }
-}
-
-function Test-AudioVerified {
-    param([System.IO.FileInfo]$File, [hashtable]$Target, [string]$PlanName, [double]$DurationSeconds = 0)
-    if ($PlanName -eq 'flac') {
-        $cmp = Test-AudioMd5Equal -SourcePath $File.FullName -OutputPath $Target.Partial -DurationSeconds $DurationSeconds
-        if (-not $cmp.Ok) {
-            return @{ Ok = $false; Reason = "framemd5 逐流比对未通过（输出非无损）：$($cmp.Reason)" }
-        }
-        return @{ Ok = $true; Reason = '' }
-    }
-    return Test-AudioDecodable -Path $Target.Partial -DurationSeconds $DurationSeconds
-}
-
 # ---- 事件（SPEC §4.2：JSONL，id kebab-case）----
-function Write-Event {
-    param([string]$Event, [string]$File, [hashtable]$Extra = @{})
-    $o = [ordered]@{
-        timestampUtc = (Get-Date).ToUniversalTime().ToString('o')
-        level = 'info'
-        event = $Event
-        file = $File
-    }
-    foreach ($k in $Extra.Keys) { $o.$k = $Extra[$k] }
-    ($o | ConvertTo-Json -Compress) | Add-Content -LiteralPath $script:EventsPath -Encoding utf8
-}
-
 # ---- 队列机器接口（技术方案 §8.4；三引擎各自内联，不抽公共模块）----
-function Write-QueueProgress {
-    param([string]$Stage, [double]$Percent, [hashtable]$Extra = @{})
-    if (-not ($script:QueueActive -and $QueueProgressPath -and $script:QueueProgressOk)) { return }
-    $o = [ordered]@{
-        schemaVersion = $script:QueueContractSchemaVersion; engine = $script:QueueEngineName
-        stage = $Stage; percent = [math]::Round($Percent, 2)
-        fps = $null; speed = $null; etaSeconds = $null; encoder = $null
-        sourceBytes = $null; outputBytes = $null
-        timestampUtc = (Get-Date).ToUniversalTime().ToString('o'); jobId = $QueueJobId
-    }
-    foreach ($k in $Extra.Keys) { $o.$k = $Extra[$k] }
-    try {
-        [IO.File]::AppendAllText($QueueProgressPath, (($o | ConvertTo-Json -Compress) + "`n"), [Text.UTF8Encoding]::new($false))
-    } catch {
-        # 报告失败不能拖垮编码：记一条警告后降级为不再写（Review Focus #4）
-        $script:QueueProgressOk = $false
-        Write-Event -Event 'queue-progress-write-failed' -File '' -Extra @{ level = 'warn'; reason = $_.Exception.Message }
-    }
-}
-
 # ---- 外部进程执行器（V3.29.8）----
 # 等待 / 强杀 / 双流捕获统一到 lib\Fbe.Common.ps1（Invoke-CapturedNative、Stop-NativeProcessTree），
 # 音频这里只剩两个包装，保住音频特有的两点：
 #   1) 等待期间轮询取消文件——以前只在 ffmpeg 返回之后才看一眼取消，进程卡死时按取消完全无效；
 #   2) 超时/取消杀掉后收不回来就抛错，而不是继续去读 ExitCode。
 # v3.29.6 审计指出的"每个引擎各有一套 ReadToEndAsync + 等待 + 强杀"到此只剩一份实现。
-
-function Stop-AudioProcessTree {
-    # 强杀之后必须有收敛窗口：进程处于不可中断状态时，裸 WaitForExit() 会把调用方一起挂死。
-    param([Diagnostics.Process]$Process, [string]$Context)
-    if (-not (Stop-NativeProcessTree -Process $Process -SettleMilliseconds 10000 -Context $Context)) {
-        throw "进程在强制终止后 10 秒仍未退出（$Context），疑似驱动/内核态阻塞"
-    }
-}
-
-function Invoke-AudioNative {
-    param(
-        [string]$FilePath,
-        [string[]]$Arguments,
-        [int]$TimeoutSeconds = 0,
-        [string]$Stage = 'native',
-        [switch]$PollCancel
-    )
-    # stderr 边跑边落盘：被强杀的 ffmpeg 也留下已经产生的错误行，不再因为 ReadToEndAsync 没返回而丢日志。
-    $captured = Invoke-CapturedNative -FilePath $FilePath -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds `
-        -Stage $Stage -PollCancel:$PollCancel -PollMilliseconds 250 -BelowNormal -DrainMilliseconds 5000
-    return [pscustomobject]@{
-        ExitCode = $captured.ExitCode
-        Output = $captured.Output
-        Error = $captured.Error
-        TimedOut = $captured.TimedOut
-        Cancelled = $captured.Cancelled
-        TimeoutSeconds = $TimeoutSeconds
-    }
-}
-function Get-QueueFileResults {
-    # 逐文件结果（V3.25.0）：队列把多个文件合成一次运行时，批次级 status 说不清每个文件的结局。
-    return @($rows | ForEach-Object {
-        [ordered]@{
-            path = [string]$_.FullPath
-            status = [string]$_.Status
-            output = [string]$_.OutputPath
-            skipReason = [string]$_.Reason
-            validationLevel = [string]$_.ValidationLevel
-        }
-    })
-}
-
-function Write-QueueResult {
-    param([int]$ExitCode, [string]$Status, [string]$Output, [string]$SkipReason = '', [string]$ManifestPath = '', [string]$ValidationLevel = '', [object[]]$Files = $null)
-    if (-not ($script:QueueActive -and $QueueResultPath)) { return }
-    $o = [ordered]@{
-        schemaVersion = $script:QueueContractSchemaVersion; engine = $script:QueueEngineName
-        exitCode = $ExitCode; status = $Status; output = $Output; skipReason = $SkipReason
-        manifestPath = $ManifestPath; validationLevel = $ValidationLevel; jobId = $QueueJobId; runId = $script:RunId
-    }
-    if ($null -ne $Files) { $o['files'] = @($Files) }
-    try {
-        $tmp = $QueueResultPath + '.tmp'
-        [IO.File]::WriteAllText($tmp, ($o | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
-        Move-Item -LiteralPath $tmp -Destination $QueueResultPath -Force
-    } catch {
-        # 退出码必须反映真实处理结果，不因报告写失败变成 FAILED（Review Focus #4）
-        Write-Event -Event 'queue-result-write-failed' -File '' -Extra @{ level = 'warn'; reason = $_.Exception.Message }
-    }
-}
 
 # ---- 日志目录（V3.25.15：默认不再写进输出/源目录）----
 # 空 = %LOCALAPPDATA%\FFmpegBatchEncoder\logs\audio\<runId>；显式给 -LogDir/-LogDirectory 则原样使用。

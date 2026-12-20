@@ -8,8 +8,18 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $imageScript = Join-Path $PSScriptRoot "Compress-Image.ps1"
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($imageScript, [ref]$null, [ref]$null)
-$fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq "ConvertTo-UtcTicks" }, $true) | Select-Object -First 1
+# V3.29.125 Phase 1：图片引擎函数拆到 lib\image\*.ps1，入口找不到函数时回退搜模块。
+$imageCandidates = @($imageScript)
+$imageModuleDir = Join-Path $PSScriptRoot "lib\image"
+if (Test-Path -LiteralPath $imageModuleDir -PathType Container) {
+    $imageCandidates += @(Get-ChildItem -LiteralPath $imageModuleDir -Filter "*.ps1" -File | Sort-Object Name | ForEach-Object { $_.FullName })
+}
+$fn = $null
+foreach ($imageCandidate in $imageCandidates) {
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($imageCandidate, [ref]$null, [ref]$null)
+    $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq "ConvertTo-UtcTicks" }, $true) | Select-Object -First 1
+    if ($null -ne $fn) { break }
+}
 if ($null -eq $fn) { throw "找不到 ConvertTo-UtcTicks 函数定义" }
 . ([scriptblock]::Create($fn.Extent.Text))   # 在当前作用域定义该函数
 

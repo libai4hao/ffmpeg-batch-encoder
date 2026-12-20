@@ -15,11 +15,21 @@ function Assert-That([bool]$Condition, [string]$Message) {
     $script:passed++
 }
 function Get-FunctionText([string]$Path, [string]$Name) {
-    $tokens = $null; $errors = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
-    $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }, $true) | Select-Object -First 1
-    if (-not $fn) { throw "找不到函数：$Name" }
-    return $fn.Extent.Text
+    # V3.29.125 Phase 1：GPU 采样脚本函数拆到 lib\gpu\*.ps1；入口找不到时按文件名回退到模块。
+    $candidates = @($Path)
+    if ((Split-Path -Leaf $Path) -eq 'Measure-Gpu-Counters.ps1') {
+        $gpuModuleDir = Join-Path (Split-Path -Parent $Path) 'lib\gpu'
+        if (Test-Path -LiteralPath $gpuModuleDir -PathType Container) {
+            $candidates += @(Get-ChildItem -LiteralPath $gpuModuleDir -Filter '*.ps1' -File | Sort-Object Name | ForEach-Object { $_.FullName })
+        }
+    }
+    foreach ($candidate in $candidates) {
+        $tokens = $null; $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($candidate, [ref]$tokens, [ref]$errors)
+        $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $Name }, $true) | Select-Object -First 1
+        if ($fn) { return $fn.Extent.Text }
+    }
+    throw "找不到函数：$Name"
 }
 
 # --- 1. 实例名解析 ---------------------------------------------------------------

@@ -319,7 +319,10 @@ try {
          -not $videoText.Contains('Remove-Item -LiteralPath $manifestPath')) `
         "备份@$backupAt 发布@$publishAt"
 
-    $imageText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Compress-Image.ps1'))
+    # V3.29.125 Phase 1：图片引擎函数拆到 lib\image\*.ps1，接线检查按入口+模块合并文本。
+    $imageEntry = Join-Path $PSScriptRoot 'Compress-Image.ps1'
+    $imageSources = @($imageEntry) + @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'lib\image') -Filter '*.ps1' -File -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { $_.FullName })
+    $imageText = (@($imageSources | ForEach-Object { [IO.File]::ReadAllText($_) }) -join "`n")
     $imageBackupAt = $imageText.IndexOf('Backup-ManifestBeforePublish')
     $imagePublishAt = $imageText.IndexOf('Publish-FileAtomically -Source $target.Partial')
     Check '清单事务：图片引擎同样在发布前备份、失败恢复、成功清理，不再发布前直接删' `

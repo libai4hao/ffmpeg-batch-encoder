@@ -207,19 +207,30 @@ foreach ($engine in $engines) {
     }
 
     if (-not (Test-Path -LiteralPath $commonPath -PathType Leaf)) { continue }
-    $commonTokens = $null
-    $commonErrors = $null
-    $commonAst = [System.Management.Automation.Language.Parser]::ParseFile($commonPath, [ref]$commonTokens, [ref]$commonErrors)
-    if ($commonErrors.Count -gt 0) {
-        Write-Host "[FAIL] lib\Fbe.Common.ps1 :: 解析失败：$($commonErrors[0].Message)" -ForegroundColor Red
+    # V3.29.125 Phase 1：Fbe.Common.ps1 拆成兼容入口 + lib\common\*.ps1，函数要顺着入口与模块一起找。
+    $commonSources = @($commonPath) + @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'lib\common') -Filter '*.ps1' -File -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { $_.FullName })
+    $fn = $null
+    $commonParseError = $null
+    foreach ($commonSource in $commonSources) {
+        $commonTokens = $null
+        $commonErrors = $null
+        $commonAst = [System.Management.Automation.Language.Parser]::ParseFile($commonSource, [ref]$commonTokens, [ref]$commonErrors)
+        if ($commonErrors.Count -gt 0) {
+            $commonParseError = "$commonSource：$($commonErrors[0].Message)"
+            break
+        }
+        $fn = $commonAst.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq 'Get-CommonAncestorDir'
+            }, $true)
+        if ($null -ne $fn) { break }
+    }
+    if ($null -ne $commonParseError) {
+        Write-Host "[FAIL] lib\Fbe.Common.ps1 :: 解析失败：$commonParseError" -ForegroundColor Red
         $failures++
         continue
     }
-    $fn = $commonAst.Find({
-            param($node)
-            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-            $node.Name -eq 'Get-CommonAncestorDir'
-        }, $true)
     if ($null -eq $fn) {
         Write-Host "[FAIL] lib\Fbe.Common.ps1 :: 找不到 Get-CommonAncestorDir" -ForegroundColor Red
         $failures++

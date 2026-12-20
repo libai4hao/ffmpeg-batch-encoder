@@ -1,4 +1,34 @@
-﻿## V3.29.124 — Phase 1：拆分 Compress-Video.ps1 为职责模块（2026-12-20）
+﻿## V3.29.125 — Phase 1：拆分图片/音频/GPU 计数器与公共库为职责模块（2026-12-20）
+
+按 2026-12-20 评估报告 Phase 1 / `docs/ISSUES.md` P-005，把 Phase 1 其余单体脚本全部拆成「入口 + 职责模块」，函数体逐字搬迁、外部行为不变；视频引擎已在 V3.29.124 拆分。评估报告 Phase 2–4 本轮未动。
+
+### 拆了什么
+
+- **图片引擎**：`Compress-Image.ps1` 2,819→**1,165 行**，50 个函数拆到 `lib\image\*.ps1` 11 个模块：`ImageHelpers`（5）、`ImageLog`（7）、`ImageProbe`（7）、`ImageOutput`（5）、`ImagePolicy`（2）、`ImageManifest`（8）、`ImageMutex`（3）、`ImageVips`（3）、`ImageVerify`（1）、`ImageReport`（5）、`ImageWorker`（4）。原脚本 `try` 块内嵌套的 21 个函数也一并移出到顶层模块，入口不再保留函数定义。
+- **音频引擎**：`Compress-Audio.ps1` 1,028→**526 行**，24 个函数拆到 `lib\audio\*.ps1` 6 个模块：`AudioPolicy`（3）、`AudioProbe`（1）、`AudioOutput`（9）、`AudioEncoder`（5）、`AudioLog`（4）、`AudioNative`（2）。
+- **GPU 计数器**：`Measure-Gpu-Counters.ps1` 963→**406 行**，14 个顶层函数拆到 `lib\gpu\*.ps1` 2 个模块：`GpuStats`（7）、`GpuThermal`（7）；`Get-ColumnStats` 是其调用方 `Get-GpuRunStatistics` 的体内辅助函数，按设计保留嵌套在 `GpuStats.ps1`。入口保留 `-LibraryOnly` 与 CLI 主流程。
+- **公共库**：`lib\Fbe.Common.ps1` 782→**42 行**兼容入口，保留头注释、`$script:ManifestSignatureFields` / `$script:ManifestBackupSuffix` 赋值与顶层点源；25 个函数拆到 `lib\common\*.ps1` 6 个模块：`CommonCore`（4）、`CommonHash`（3）、`CommonAtomicFile`（2）、`CommonManifest`（9）、`CommonProcess`（6）、`CommonPublish`（1）。点源目录相对 `lib` 是 `common`（不是 `lib\common`）。
+- **装载方式**：四个入口都在顶层按文件名排序点源对应 `lib\<area>\*.ps1`（共享脚本作用域）；模块内无顶层可执行语句、无 `param()`。图片/音频在 `. $commonLib` 之后点源；GPU 计数器在 `$script:EngineOrder` 之后点源；公共库由兼容入口点源 `lib\common\*.ps1`。
+
+### 连带适配与修复
+
+- `Test-Engine-PathLogic.ps1` 跨 `lib\common\*.ps1` 查找 `Get-CommonAncestorDir`；`Test-Gpu-Counters.ps1` 的 `Get-FunctionText` 回退 `lib\gpu\*.ps1`；`Test-ConvertTo-UtcTicks.ps1` 回退 `lib\image\*.ps1`；`Test-Publish-Atomically.ps1` 的图片引擎接线检查改为入口+`lib\image\*.ps1` 合并文本；`Test-Thumbnail.ps1` 与 `Test-Hdr-And-Hardware.ps1` 的公共函数查找回退 `lib\common\*.ps1`。
+- `Test-Media-Contract.ps1` 增加 `Get-MergedScriptText`，图片/公共库/音频静态契约改为入口+模块合并文本，图片列扫描传入口+模块路径数组，67/67 通过。`Test-Docs-Consistency.ps1` 仅同步 `ARCHITECTURE-V3.30.md` 中越过新文件行数的 6 处行号引用，仍 145→149 项全过。
+- 随包发布：`Publish-Queue.ps1`、`Test-Publish-Bundle.ps1`、`Verify-Bundle-OnNewMachine.ps1` 的随包清单/存在性校验覆盖 `lib\video|image|audio|gpu|common\*.ps1`，目录缺失或为空直接抛错。
+- 图片并发 worker 修复：`Invoke-ImageWorkerBatch` 搬到 `lib\image\ImageWorker.ps1` 后，`$PSCommandPath`/`$PSScriptRoot` 指向模块文件，导致 worker 拉起 `lib\image\ImageWorker.ps1` 而不是入口脚本、并发分片全部 `FAILED`（`Test-Image-Regression.ps1` 首批流水线 6 项失败暴露）。改为按模块位置回推入口 `Compress-Image.ps1` 并以其目录为工作目录，重跑 41/41 通过。
+
+### 测试与行为一致性
+
+- 新增 4 个模块边界回归：`Test-Image-Module-Split.ps1`（14 项）、`Test-Audio-Module-Split.ps1`（14 项）、`Test-Gpu-Module-Split.ps1`（14 项，允许 `Get-GpuRunStatistics` 内嵌 `Get-ColumnStats`）、`Test-Common-Module-Split.ps1`（15 项，另断言点源目录为 `common` 且保留脚本级变量）；均校验入口零函数定义、模块清单/BOM/语法/顶层结构/函数归属不丢不重与真实装载来源。
+- 行为对照：同一 1 秒 440Hz WAV 经拆分前/后 `Compress-Audio.ps1` 输出 `clip.archive.flac`，同为 20,440 字节、SHA-256 `C6B44FB9…E99765` 相同；同一 640×480 带噪 PNG 经拆分前/后 `Compress-Image.ps1` 输出 `noisy.png`，同为 554,956 字节、SHA-256 `CA38AC55…6267D8` 相同。视频引擎对照见 V3.29.124。
+- 文档契约 145→**149**（`countedTests` 登记 4 个新测试）；`Test-*.ps1` 61→**65**；`selftest` 核心 276 / `--engines` 299 不变。
+
+### 仍未做（Phase 2–4 与真机项）
+
+- Phase 2：`QueueService` partial 拆分、`EngineRunner` 拆类、`BatchSettings` 适配层、`SelfTest.cs` 纯逻辑迁出、3.4 可变对象/锁外进度收敛。
+- Phase 3：RunReport / Review Bundle；Phase 4：真实素材基准集、资源节流 vs 主动降质分离；P0-08 异地 Windows 便携包、SMB/exFAT、图片 XMP/IPTC/GainMap 与 >100MP、HDR 真素材等见 `docs/ENV-VERIFICATION-MATRIX.md`。
+
+## V3.29.124 — Phase 1：拆分 Compress-Video.ps1 为职责模块（2026-12-20）
 
 按 2026-12-20 评估报告 Phase 1 / `docs/ISSUES.md` P-005，把视频引擎从单体脚本拆成「入口 + 职责模块」，外部行为不变；图片/音频引擎、`Fbe.Common.ps1`/`Measure-Gpu-Counters.ps1` 模块化与 Phase 2–4 本轮未动。
 

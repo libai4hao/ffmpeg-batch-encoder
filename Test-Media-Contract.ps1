@@ -65,6 +65,16 @@ function Get-ScriptText([string]$Path) {
     return [IO.File]::ReadAllText($Path)
 }
 
+function Get-MergedScriptText([string]$Path, [string]$ModuleDirRelative) {
+    # V3.29.125 Phase 1：引擎/公共库实现拆到 lib\<模块>\*.ps1，静态契约按入口+模块合并文本检查。
+    $sources = @($Path)
+    $moduleDir = Join-Path $RepoRoot $ModuleDirRelative
+    if (Test-Path -LiteralPath $moduleDir -PathType Container) {
+        $sources += @(Get-ChildItem -LiteralPath $moduleDir -Filter '*.ps1' -File | Sort-Object Name | ForEach-Object { $_.FullName })
+    }
+    return (@($sources | ForEach-Object { Get-ScriptText $_ }) -join "`n")
+}
+
 function Get-Ast([string]$Path) {
     $tokens = $null
     $errors = $null
@@ -187,7 +197,8 @@ $searchText = Get-ScriptText $searchScript
 # V3.29.124：视频引擎函数实现拆到 lib\video\*.ps1（入口先、模块按文件名排序），静态契约按合并文本/AST 检查。
 $videoSources = @($videoScript) + @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'lib\video') -Filter '*.ps1' -File | Sort-Object Name | ForEach-Object { $_.FullName })
 $videoText = (@($videoSources | ForEach-Object { Get-ScriptText $_ }) -join "`n")
-$imageText = Get-ScriptText $imageScript
+$imageSources = @($imageScript) + @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'lib\image') -Filter '*.ps1' -File | Sort-Object Name | ForEach-Object { $_.FullName })
+$imageText = Get-MergedScriptText $imageScript "lib\image"
 
 # ----------------------------------------------
 # 2. 检索入口的媒体分流
@@ -303,7 +314,7 @@ $imageRequired = @(
     "ValidationLevel","ElapsedSeconds","HasAlpha","Orientation"
 )
 $videoColumns = @(Find-RowColumns $videoSources @("Status","CompletedAt","Source"))
-$imageColumns = @(Find-RowColumns $imageScript @("Status","CompletedAt","Source"))
+$imageColumns = @(Find-RowColumns $imageSources @("Status","CompletedAt","Source"))
 
 foreach ($pair in @(
     @{ Media = "视频"; Columns = $videoColumns; Required = $videoRequired },
@@ -486,8 +497,8 @@ Add-Result "发布门槛" "门槛在发布之前判定" "门槛块出现在 Publ
 # 覆盖发布的回退路径（V3.29.19 起统一）：ReplaceFile 在 exFAT/FAT32/SMB 上不可用，回退到"备份旧文件 → 移动新文件"，
 # 失败能回滚。实现只有一份（lib\Fbe.Common.ps1 的 Publish-FileAtomically），视频与音频都调用它——
 # 以前视频一份、音频只有裸 File.Replace，音频在移动硬盘/NAS 上的覆盖发布会直接失败。
-$helperText = Get-Content -LiteralPath (Join-Path $RepoRoot 'lib\Fbe.Common.ps1') -Raw
-$audioPublishText = Get-Content -LiteralPath (Join-Path $RepoRoot 'Compress-Audio.ps1') -Raw
+$helperText = Get-MergedScriptText (Join-Path $RepoRoot 'lib\Fbe.Common.ps1') "lib\common"
+$audioPublishText = Get-MergedScriptText (Join-Path $RepoRoot 'Compress-Audio.ps1') "lib\audio"
 $publishCallVideo = $videoText.Contains('Publish-FileAtomically -Source $temp -Destination $dest -Overwrite:$Overwrite')
 $publishCallAudio = $audioPublishText.Contains('Publish-FileAtomically -Source $Partial -Destination $Dest')
 $fallbackAnchor = $helperText.IndexOf("'publish-replace-fallback'")
@@ -628,9 +639,10 @@ if ($null -ne $argsFn) {
 # ----------------------------------------------
 # 日志落点契约（V3.25.15）：三个引擎都能被指定落点，默认不再写 _logs
 # ----------------------------------------------
-$imageText = Get-Content -LiteralPath $imageScript -Raw
+$imageSources = @($imageScript) + @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'lib\image') -Filter '*.ps1' -File | Sort-Object Name | ForEach-Object { $_.FullName })
+$imageText = Get-MergedScriptText $imageScript "lib\image"
 $audioScript = Join-Path $RepoRoot "Compress-Audio.ps1"
-$audioText = if (Test-Path -LiteralPath $audioScript -PathType Leaf) { Get-Content -LiteralPath $audioScript -Raw } else { "" }
+$audioText = if (Test-Path -LiteralPath $audioScript -PathType Leaf) { Get-MergedScriptText $audioScript "lib\audio" } else { "" }
 $videoHasLogDir = $videoText -match '\[string\]\$LogDirectory'
 $imageHasLogDir = $imageText -match '\[string\]\$LogDirectory'
 # 音频保留旧参数名，靠 Alias 让 -LogDirectory 也能用；老命令行因此不用改

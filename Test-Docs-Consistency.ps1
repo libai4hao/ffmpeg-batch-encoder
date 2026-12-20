@@ -367,6 +367,11 @@ $countedTests = @(
     @{ Name = "Test-Publish-RealVolume.ps1"; StaticReliable = $false },
     # V3.29.124：视频引擎职责模块拆分边界（16 项，一条断言一行）。
     @{ Name = "Test-Video-Module-Split.ps1"; StaticReliable = $true },
+    # V3.29.125 Phase 1：图片/音频/GPU/公共库职责模块拆分边界（14/14/14/15 项，一条断言一行）。
+    @{ Name = "Test-Image-Module-Split.ps1"; StaticReliable = $true },
+    @{ Name = "Test-Audio-Module-Split.ps1"; StaticReliable = $true },
+    @{ Name = "Test-Gpu-Module-Split.ps1"; StaticReliable = $true },
+    @{ Name = "Test-Common-Module-Split.ps1"; StaticReliable = $true },
     @{ Name = "Verify-Bundle-OnNewMachine.ps1"; StaticReliable = $false }
 )
 foreach ($spec in $countedTests) {

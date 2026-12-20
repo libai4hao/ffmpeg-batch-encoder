@@ -92,7 +92,7 @@
 ## P-005 结构性重构 Phase 1：拆分 Compress-Video.ps1（外部行为不变）
 
 '
-进度（2026-12-20，V3.29.124）：**视频引擎拆分已交付**——`Compress-Video.ps1` 5,076→1,031 行，78 个函数逐字拆到 `lib\video\*.ps1` 11 个模块，入口顶层点源；外部 CLI/参数/编码/输出/清单/事件不变（同素材旧/新产物 SHA-256 相同），新增 `Test-Video-Module-Split.ps1`（16 项），文档契约 145 项、`Test-*.ps1` 61 个、selftest 276/299 不变。**仍待办**：图片/音频引擎与 `Fbe.Common.ps1`/`Measure-Gpu-Counters.ps1` 模块化，以及评估报告 Phase 2–4。
+进度（2026-12-20，V3.29.125）：**Phase 1 全部拆分已交付**——`Compress-Video.ps1` 5,076→1,031 行 / 78 个函数到 `lib\video` 11 模块；`Compress-Image.ps1` 2,819→1,165 行 / 50 个函数到 `lib\image` 11 模块；`Compress-Audio.ps1` 1,028→526 行 / 24 个函数到 `lib\audio` 6 模块；`Measure-Gpu-Counters.ps1` 963→406 行 / 14 个顶层函数到 `lib\gpu` 2 模块；`lib\Fbe.Common.ps1` 782→42 行兼容入口 / 25 个函数到 `lib\common` 6 模块。四个入口顶层排序点源，外部 CLI/参数/输出/清单/事件不变（音频/图片同素材旧/新产物 SHA-256 相同，视频见 V3.29.124），新增 4 个模块边界测试（14/14/14/15 项），文档契约 149 项、`Test-*.ps1` 65 个、selftest 276/299 不变。**仍待办**：评估报告 Phase 2–4。
 '
 
 ```text
