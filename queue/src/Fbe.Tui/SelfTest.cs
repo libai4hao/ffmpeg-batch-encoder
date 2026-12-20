@@ -1,4 +1,4 @@
-using System.Reflection;
+﻿using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -191,10 +191,10 @@ public static class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 272;
+    public const int CoreCheckCount = 276;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 295;
+    public const int EngineCheckCount = 299;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });
@@ -2541,6 +2541,21 @@ public static class SelfTest
             !wrongEngine.Ok && wrongEngine.Reason is not null && wrongEngine.Reason.Contains("audio"),
             $"ok={wrongEngine.Ok} 原因={wrongEngine.Reason ?? "(空)"}");
 
+        // V3.29.123（报告 3.3）：带 schemaVersion 但缺 engine 的结果以前会从检查下面漏过去。
+        var missingEngine = EngineContract.Inspect(EngineContract.SupportedSchemaVersion, null, MediaKind.Video);
+        Add("引擎契约", "有 schemaVersion 但缺 engine：拒绝入账（协议错误，不按 legacy 放行）",
+            !missingEngine.Ok && !missingEngine.Legacy
+            && missingEngine.Reason is not null
+            && missingEngine.Reason.Contains("engine"),
+            $"ok={missingEngine.Ok} legacy={missingEngine.Legacy} 原因={missingEngine.Reason ?? "(空)"}");
+
+        var blankEngine = EngineContract.Inspect(EngineContract.SupportedSchemaVersion, "   ", MediaKind.Image);
+        Add("引擎契约", "有 schemaVersion 但 engine 为空白：拒绝入账",
+            !blankEngine.Ok && !blankEngine.Legacy
+            && blankEngine.Reason is not null
+            && blankEngine.Reason.Contains("engine"),
+            $"ok={blankEngine.Ok} legacy={blankEngine.Legacy} 原因={blankEngine.Reason ?? "(空)"}");
+
         // 判定层的作用点：哪怕 result 里 files[] 写着 SUCCESS，契约不兼容也必须判失败——
         // 一份自己认不得的结果被当成"完成"，下次续跑就会按不可信的产物跳过。
         var rejected = new Segment { Inputs = { Path.Combine(state, "contract", "a.mp4") } };
@@ -2616,6 +2631,45 @@ public static class SelfTest
             Add("引擎契约", "注入 schemaVersion=99：真实派发链上该段判失败、原因写明、事件留下 engine-contract-rejected",
                 seg?.State == SegmentState.Failed
                 && (seg.Message?.Contains("契约不兼容") ?? false)
+                && events.Contains("engine-contract-rejected"),
+                $"状态={seg?.State.ToString() ?? "(无)"} 事件={(events.Contains("engine-contract-rejected") ? "有" : "无")} 消息={seg?.Message}");
+        }
+
+        // V3.29.123（报告 3.3）：schemaVersion=1 但结果里没写 engine 的不完整头部，
+        // 以前会被当作有效结果入账。现在必须走拒绝路径并留下 engine-contract-rejected。
+        var noEngineFile = Path.Combine(work, "fake-engine-contract-noengine.ps1");
+        File.WriteAllText(noEngineFile,
+            "# 假引擎：写出 schemaVersion=1 但缺 engine 的 result.json（协议错误）" + Environment.NewLine +
+            "$result = $null; $inPath = $null" + Environment.NewLine +
+            "for ($i = 0; $i -lt ($args.Count - 1); $i++) {" + Environment.NewLine +
+            "    if ($args[$i] -eq '-QueueResultPath') { $result = $args[$i + 1] }" + Environment.NewLine +
+            "    if ($args[$i] -eq '-InputPath') { $inPath = $args[$i + 1] }" + Environment.NewLine +
+            "}" + Environment.NewLine +
+            "$o = [ordered]@{ schemaVersion = 1; exitCode = 0; status = 'completed'; files = @([ordered]@{ path = $inPath; status = 'SUCCESS' }) }" + Environment.NewLine +
+            "Set-Content -LiteralPath $result -Value ($o | ConvertTo-Json -Depth 5 -Compress) -Encoding utf8NoBOM" + Environment.NewLine +
+            "exit 0" + Environment.NewLine,
+            new UTF8Encoding(false));
+
+        var noEngineStore = new QueueStore(Path.Combine(state, "contract-inject-noengine"));
+        using (var service = QueueTui.CreateService(noEngineStore, repoRoot, logs))
+        {
+            service.Runner.ScriptResolver = _ => noEngineFile;
+            service.Add(new[] { Path.Combine(videoDir, "v1.mp4") }, new BatchSettings
+            {
+                OutputMode = "source",
+                VideoProfile = "live",
+                VideoMinGainPercent = 0
+            });
+            service.Start();
+            WaitForIdle(service, TimeSpan.FromSeconds(30));
+            var seg = service.SegmentsSnapshot().FirstOrDefault();
+            var events = File.Exists(noEngineStore.EventsPath)
+                ? File.ReadAllText(noEngineStore.EventsPath, Encoding.UTF8)
+                : "";
+            Add("引擎契约", "注入 schemaVersion=1 但缺 engine：真实派发链上该段判失败、事件留下 engine-contract-rejected",
+                seg?.State == SegmentState.Failed
+                && (seg.Message?.Contains("契约不兼容") ?? false)
+                && (seg.Message?.Contains("engine") ?? false)
                 && events.Contains("engine-contract-rejected"),
                 $"状态={seg?.State.ToString() ?? "(无)"} 事件={(events.Contains("engine-contract-rejected") ? "有" : "无")} 消息={seg?.Message}");
         }
@@ -2733,21 +2787,38 @@ public static class SelfTest
     {
         private readonly bool _assignSucceeds;
         private readonly bool _terminateSucceeds;
+        private readonly bool _assignThrows;
+        private readonly string? _waitForFile;
 
-        public FakeJobObject(bool assignSucceeds, bool terminateSucceeds)
+        public FakeJobObject(bool assignSucceeds, bool terminateSucceeds, bool assignThrows = false, string? waitForFile = null)
         {
             _assignSucceeds = assignSucceeds;
             _terminateSucceeds = terminateSucceeds;
+            _assignThrows = assignThrows;
+            _waitForFile = waitForFile;
         }
 
         public int AssignCalls { get; private set; }
         public int TerminateCalls { get; private set; }
+        public int DisposeCalls { get; private set; }
 
         public bool Available => true;
 
         public bool Assign(IntPtr processHandle)
         {
             AssignCalls++;
+            if (_waitForFile is not null)
+            {
+                // 等假引擎把 PID 写出来再抛：保证"进程已经真正跑起来"，检验的是回收而不是启动竞态。
+                var waited = System.Diagnostics.Stopwatch.StartNew();
+                while (waited.Elapsed < TimeSpan.FromSeconds(10)
+                       && !(File.Exists(_waitForFile) && new FileInfo(_waitForFile).Length > 0))
+                {
+                    System.Threading.Thread.Sleep(50);
+                }
+            }
+            // V3.29.123：模拟 AssignProcessToJobObject 抛异常（而不是返回 false）。
+            if (_assignThrows) throw new InvalidOperationException("injected: Assign failed");
             return _assignSucceeds;
         }
 
@@ -2757,7 +2828,7 @@ public static class SelfTest
             return _terminateSucceeds;
         }
 
-        public void Dispose() { }
+        public void Dispose() { DisposeCalls++; }
     }
 
     /// <summary>
@@ -2827,6 +2898,64 @@ public static class SelfTest
             Path.Combine(logs, "cancel-stray"));
         Add("取消回退", "未注册的组调用 KillTree 返回 false",
             !strayRunner.KillTree(new RunGroup { Segments = Array.Empty<Segment>() }), "返回 true 说明入口会谎报成功");
+
+        // V3.29.123（报告 3.5 / P0-03、P0-05）：Assign 抛异常时进程与资源也必须被回收。
+        // 假引擎先把 PID 写进文件再长睡；FakeJobObject.Assign 等到 PID 文件出现后抛异常，
+        // 复现"进程已启动、绑定到一半炸了"——以前这一步在主 try/finally 之外，进程会成为孤儿。
+        var throwPidFile = Path.Combine(work, "assign-throw.pid");
+        if (File.Exists(throwPidFile)) File.Delete(throwPidFile);
+        var throwEngine = Path.Combine(work, "fake-engine-assign-throw.ps1");
+        File.WriteAllText(throwEngine,
+            "# 假引擎：写下 PID 再长睡，用来验证 Assign 抛异常时进程被统一所有权边界回收" + Environment.NewLine +
+            "$PID | Set-Content -LiteralPath '" + throwPidFile.Replace("'", "''") + "' -Encoding ascii" + Environment.NewLine +
+            "Start-Sleep -Seconds 600" + Environment.NewLine +
+            "exit 0" + Environment.NewLine);
+        var throwStore = new QueueStore(Path.Combine(state, "cancel-assign-throw"));
+        var throwLogs = Path.Combine(logs, "cancel-assign-throw");
+        var throwFake = new FakeJobObject(true, true, assignThrows: true, waitForFile: throwPidFile);
+        var throwRunner = new EngineRunner(throwStore, repoRoot, throwLogs, null, () => throwFake)
+        {
+            ScriptResolver = _ => throwEngine,
+            CancelGraceSeconds = 2,
+            KillSettleSeconds = 5
+        };
+        var throwBatch = new Batch
+        {
+            MediaKind = MediaKind.Video,
+            Settings = new BatchSettings { OutputMode = "source", VideoMinGainPercent = 0 }
+        };
+        var throwSegment = new Segment { Inputs = { Path.Combine(videoDir, "v1.mp4") } };
+        throwBatch.Segments.Add(throwSegment);
+        var throwGroup = new RunGroup { Segments = new[] { throwSegment } };
+        var throwWatch = System.Diagnostics.Stopwatch.StartNew();
+        var throwTask = throwRunner.RunAsync(throwBatch, throwGroup, _ => { }, CancellationToken.None);
+        var throwFinished = throwTask.Wait(TimeSpan.FromSeconds(30));
+        throwWatch.Stop();
+        var throwOutcome = throwFinished ? throwTask.Result : new EngineOutcome();
+        var throwPid = 0;
+        var pidFileSeen = WaitUntil(() =>
+        {
+            if (!File.Exists(throwPidFile)) return false;
+            return int.TryParse(File.ReadAllText(throwPidFile).Trim(), out throwPid) && throwPid > 0;
+        }, TimeSpan.FromSeconds(3));
+        var pidStillAlive = false;
+        if (pidFileSeen)
+        {
+            try
+            {
+                using var leftover = System.Diagnostics.Process.GetProcessById(throwPid);
+                pidStillAlive = !leftover.HasExited;
+            }
+            catch (ArgumentException) { pidStillAlive = false; }
+            catch (InvalidOperationException) { pidStillAlive = false; }
+        }
+        Add("进程所有权", "Assign 抛异常：收敛为失败结果，进程被回收，作业对象释放且运行登记清空",
+            throwFinished && throwOutcome.Status == "failed" && throwOutcome.ResultMissing
+            && (throwOutcome.ErrorTail?.Contains("作业对象绑定异常") ?? false)
+            && throwFake.AssignCalls == 1 && throwFake.DisposeCalls == 1
+            && pidFileSeen && !pidStillAlive && !throwRunner.HasRunning(throwGroup.Id)
+            && throwWatch.Elapsed < TimeSpan.FromSeconds(25),
+            $"完成={throwFinished} 状态={throwOutcome.Status} 尾部={throwOutcome.ErrorTail ?? "(空)"} pid已见={pidFileSeen} pid仍活={pidStillAlive} 处置={throwFake.DisposeCalls} 耗时={throwWatch.Elapsed.TotalSeconds:0.0}s");
 
         // 强杀后的临时产物清理：只删登记过的且文件名含 .partial 的路径，用户自己的同名风格文件不能被误删
         var cleanDir = Path.Combine(work, "cancel-temps");

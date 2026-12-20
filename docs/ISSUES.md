@@ -89,6 +89,37 @@
 
 ---
 
+## P-005 结构性重构 Phase 1：拆分 Compress-Video.ps1（外部行为不变）
+
+```text
+任务：ffmpeg-batch-encoder 的 Compress-Video.ps1 约 5,076 行，编码策略、GPU/温控、预估、文件发布等职责混在一个文件里；修改一项功能经常需要同时理解多条无关链路。按 2026-12-20 项目评估报告的 Phase 1，把它拆成清晰的内部职责模块，但外部入口、参数、配置、Manifest 与输出行为必须保持不变。
+
+基线：V3.29.123（先 fetch/pull 到最新；Phase 0 已修：桩 TFM、契约缺 engine 拒绝、EngineRunner 统一所有权边界；selftest 核心 276 / --engines 299；文档契约 144）。
+
+建议抽取顺序（先视频，图片/音频与队列拆分是后续任务，不要一起拆）：
+- VideoProbe：ffprobe 调用与结果缓存、HDR、隔行扫描、尺寸。
+- VideoPolicy：模式、编码器路由、质量策略、AMF→x265 回退判定。
+- VideoEncoder：FFmpeg 参数生成（ArgumentList）与实际编码调用。
+- VideoProgress：ETA、进度解析、温控与 GPU 利用率看门狗/降档（注意点源覆盖参数的老坑，参看 V3.29.122）。
+- VideoVerify：解码验证、质量验证、收益判断。
+- VideoOutput：输出命名、临时文件、原子发布、清单事务。
+- VideoBatchRunner：批处理主循环与单文件编排。
+
+约束（必须全部遵守）：
+- 不删除旧脚本、不换新版 CLI；Compress-Video.ps1 仍是唯一对外入口，参数表、默认值、退出码不变。
+- 不改任何编码参数、CRF/QP、码率、收益门槛、输出命名或 Manifest 结构；拆分期间不同时改行为。
+- 拆出的内部模块由主脚本点源，保持 UTF-8 BOM 与 PowerShell 7 兼容；不引入新依赖。
+- 每完成一个模块立刻跑对应回归，再继续下一个；不要把所有改动塞进一个提交。
+
+验收：
+- Test-Docs-Consistency.ps1 全过（144 项）；selftest 核心 276 / --engines 299 不变（若新增断言，同步 4 处计数）。
+- Test-Regression.ps1、Test-Video-Source-Output.ps1、Test-Thermal-Guard.ps1、Test-Gpu-Util-Guard.ps1、Test-Video-MinGain.ps1、Test-Engine-Contract.ps1 等视频相关回归全过，其余全量 Test-*.ps1 通过。
+- 相同素材的编码结果与重构前一致（固定样片对比产物或清单），外部行为零变化。
+- CODE-MAP / CHANGELOG / VERSION / README 同步；新模块有独立边界测试。
+```
+
+---
+
 ## 现场备注（非任务）
 
 - 2026-12-05 批次产物已从 `③1` 移到源目录 `③`（源 `01–05.mp4` 已不在，`06.mp4` 保留），sidecar `*.ffmpeg-batch.json` 仍留在 `③1`。之后以 `③` 为输入、目标仍是 `③1` 重跑时，这些产物在目标侧没有 sidecar，会按 `SKIPPED_UNTRACKED_EXISTING` 跳过并 exit=1。

@@ -487,8 +487,10 @@ function Publish-FileAtomically {
     #
     # 目标不存在：直接移动（同目录临时文件 → 目标，同一卷，原子）。
     # 目标存在且允许覆盖：优先 [IO.File]::Replace —— 任意时刻目标都是完整文件。
-    # 但 ReplaceFile 只在 NTFS/ReFS 上可用：exFAT/FAT32 移动硬盘、部分 SMB 共享会直接拒绝，
-    # 而输出到这类卷是预期用法。此时回退到"旧文件先改名备份 → 移动新文件"：
+    # 但 ReplaceFile 并非到处可用：exFAT/部分 SMB 共享、跨卷替换会直接拒绝，
+    # 而输出到这类卷是预期用法（V3.29.123 实测：Windows 11 上 FAT32 卷的 Replace 实际会成功，
+    # 不能假设"FAT 一律拒绝"；真实回退由 Test-Publish-RealVolume 的跨卷 → FAT 用例验证）。
+    # Replace 不可用时回退到"旧文件先改名备份 → 移动新文件"：
     #   - 移动失败：删掉半截目标、把备份移回去（宁可留旧文件，也不让目录里什么都没有）；
     #   - 回滚也失败：保留备份路径并通过事件说清楚，绝不静默丢文件。
     # 事件回调（-OnEvent）拿到 (事件名, 级别, 一句话, 附加字段)，视频接 Write-Log、音频接 Write-Event。

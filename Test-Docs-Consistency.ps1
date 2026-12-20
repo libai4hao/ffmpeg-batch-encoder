@@ -356,6 +356,9 @@ $countedTests = @(
     @{ Name = "Test-Quality-Measure.ps1"; StaticReliable = $true },
     @{ Name = "Test-Fault-Injection.ps1"; StaticReliable = $false },
     @{ Name = "Test-Engine-PathLogic.ps1"; StaticReliable = $false },
+    # V3.29.123：测试桩目标框架选择（10 项，Check 写法，静态行数不可靠）与真实卷发布回归（10 项，本机按卷情况可能 SKIP 部分断言）。
+    @{ Name = "Test-Stub-TargetFramework.ps1"; StaticReliable = $false },
+    @{ Name = "Test-Publish-RealVolume.ps1"; StaticReliable = $false },
     @{ Name = "Verify-Bundle-OnNewMachine.ps1"; StaticReliable = $false }
 )
 foreach ($spec in $countedTests) {

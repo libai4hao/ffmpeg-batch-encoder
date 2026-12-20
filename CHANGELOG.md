@@ -1,4 +1,29 @@
-﻿## V3.29.122 — P-003 真机矩阵收尾：修“双看门狗同开温控探针被吞”，P-004 隔离件防同秒覆盖（2026-12-14）
+﻿## V3.29.123 — 重构评估复核 + Phase 0 可靠性修复（2026-12-20）
+
+对照 2026-12-20《ffmpeg-batch-encoder V3.29.122 项目评估与优化重构方案》逐条复核并落地其 Phase 0（P0-01/02/03/05/06/07）；Phase 1–4 结构性拆分本轮不动，登记为 `docs/ISSUES.md` P-005 与 `docs/ENV-VERIFICATION-MATRIX.md`。
+
+### 修了什么
+
+- **P0-01 六个 dotnet 桩测试的 TFM 根因**：原探测逻辑用 `dotnet --list-runtimes` 取已装运行时最高主版本拼出 `net11.0` 桩项目，而机器上只有 SDK 10.0.405 + 运行时 11.0.1，SDK 10 编译 `net11.0` 失败。新增 `TestKit.DotnetStub.ps1`（`Resolve-FbeStubTargetFramework` 读项目 `TargetFramework`，缺项目文件时回退 `global.json` 的 SDK 基线，SDK 不足或带 OS 后缀 TFM 明确报错）；`Test-Benchmark-Stall.ps1`、`Test-Probe-Timeout.ps1`、`Test-Source-Hash-Background.ps1`、`Test-Stall-Watchdog.ps1`、`Test-Stderr-Streaming.ps1`、`Test-Verify-Timeout.ps1` 全部改用该函数。
+- **P0-02 引擎契约缺 `engine` 拒绝**：`EngineContract.Inspect` 对"带了 `schemaVersion` 但 `engine` 缺失/空白/与组类型不匹配"返回协议错误（`Ok=false, Legacy=false`），不再放行；无 `schemaVersion` 仍按 v0 legacy 兼容。
+- **P0-03 / P0-05 进程所有权边界**：`EngineRunner` 从 `process.Start()` 起进入统一 try/finally；`_running` 登记与 `jobObject.Assign` 移入 try，`Assign` 抛异常收敛为 failed/ResultMissing 结果并完整回收进程树、释放 Job 对象。自检新增"Assign 抛异常：收敛为失败结果，进程被回收，作业对象释放且运行登记清空"。
+- **P0-06 真实卷发布回归**：新增 `Test-Publish-RealVolume.ps1`（不传 `-ForceFallback`）：另一块 NTFS 卷（本机 E:）验证跨卷新文件、覆盖自动回退（事件 `publish-replace-fallback`）与清单事务；FAT32 可移动卷（本机 F:）验证同卷新文件、同卷覆盖（断言结果正确且 Fallback 标志与事件一致）、强制回退、跨卷 → FAT 回退与清单事务。**实测修正**：Windows 11 上 FAT32 的 `[IO.File]::Replace` 实际可用，同卷覆盖不走回退，`lib\Fbe.Common.ps1` 注释已同步更正。
+- **P0-07 文档与基线**：版本升到 3.29.123；新增 `docs/ENV-VERIFICATION-MATRIX.md`（真实环境长期验证矩阵）；`docs/REVIEW-HISTORY.md` 补复核记录；`docs/ISSUES.md` 增 P-005（Phase 1 拆分 `Compress-Video.ps1` 任务书）；README / QUICKSTART / queue/README / ARCHITECTURE / CODE-MAP 同步计数与说明。
+
+### 测试计数
+
+- `selftest` 核心 272→276（新增 2 条契约纯断言 + 1 条派发链拒绝 + 1 条 Assign 异常注入），`selftest --engines` 295→299（本机 Windows 真机复跑：核心 276 PASS / 0 FAIL，含引擎 299 PASS / 0 FAIL）。
+- 新增 `Test-Stub-TargetFramework.ps1`（10 项，覆盖真实 net10.0、SDK 10/11/9 矩阵、六脚本静态接线、缺项目文件回退与双重缺失报错）与 `Test-Publish-RealVolume.ps1`（10 项，找不到对应卷时该节 SKIP）；`Test-*.ps1` 共 60 个。
+- 文档契约 142→144（`Test-Docs-Consistency.ps1` 计数表新增两项）。
+- 本机全量回归：`Invoke-Pipeline.ps1 -SkipPublish -WithEngines` 全绿（Build 0 警告 0 错误；核心 selftest 276 PASS；含引擎 299 PASS；文档契约 144 PASS；`Test-*.ps1` 60/60 OK，含 `Test-Publish-RealVolume.ps1` 10/10 与 `Test-Stub-TargetFramework.ps1` 10/10）。
+
+### 仍未做（评估报告 Phase 1–4 与 P0-04/P0-08）
+
+- 未拆分 `Compress-Video.ps1` 等巨型文件，未统一三引擎生命周期，未把 `QueueService` / `EngineRunner` 内部拆类，未改 `CurrentBatch` / `RunningSegment` 可变对象与锁外进度更新；未建 RunReport 与质量基准集。
+- 便携包异地 Windows 实机（P0-08）、SMB / exFAT、图片 XMP/IPTC/GainMap 与 >100MP、视频 HDR 真素材等真机验证仍待完成，逐项见 `docs/ENV-VERIFICATION-MATRIX.md`。
+- 版本标签仍停在 `v3.29.50`，后续需按"RC → 全量 Windows 流水线 → 便携包验证 → 打标签 → Release Notes"的发布闭环补齐。
+
+## V3.29.122 — P-003 真机矩阵收尾：修“双看门狗同开温控探针被吞”，P-004 隔离件防同秒覆盖（2026-12-14）
 
 上轮 review 留下的两项悬置（`docs/ISSUES.md` P-003 / P-004）本轮全部闭环：一项是真机矩阵跑出来的**真实引擎缺陷**，一项是静态 review 发现的小修。
 

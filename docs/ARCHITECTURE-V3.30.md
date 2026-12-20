@@ -3,10 +3,10 @@
 - 日期：2026-12-07（修订版；上一版基线 V3.29.15）
 - 核对对象：工作区 `main` @ `d423e9f`，包版本 3.29.20（`VERSION.txt`）
 - 取代：`FBE-V3.30-Architecture-Pack` 中与代码不符的部分（见 §2）；WPF 前端与 OLE 拖放接收端作废（§1）
-- 版本漂移：本文核对于 3.29.20；之后到 3.29.122 的改动见 `CHANGELOG.md`，本文未逐条复核，引用前先对一下当前代码；截至 3.29.122 的路线图实际状态见下方 §0（只对有直接证据的条目下结论）。
+- 版本漂移：本文核对于 3.29.20；之后到 3.29.123 的改动见 `CHANGELOG.md`，本文未逐条复核，引用前先对一下当前代码；截至 3.29.123 的路线图实际状态见下方 §0（只对有直接证据的条目下结论）。
 - 方法与限制：静态阅读（`queue/src` 全部核心文件、三个引擎的清单与队列接口段、`Publish-Queue.ps1`、`Repair-ResumeManifest.ps1`、README/CHANGELOG）+ 实跑 `Test-Docs-Consistency.ps1`（PASS 38 / FAIL 0）。**未构建、未跑 `selftest` 与引擎自检**；"已验证"指读到了对应代码行。
 
-## 0. 截至 V3.29.122 的实际状态（2026-12-13 补记、2026-12-14 组合矩阵收官后更新）
+## 0. 截至 V3.29.123 的实际状态（2026-12-13 补记、2026-12-14 组合矩阵收官、2026-12-20 Phase 0 可靠性修复后更新）
 
 补记方法：只对有直接证据（本文正文与 §6 批注、README 测试条目、CHANGELOG、代码阅读）的条目下结论，其余标“未逐条复核”。
 
@@ -16,6 +16,7 @@
 - **R4 发布**：已交付——`-Bundle`（V3.29.61 起，`Test-Publish-Bundle.ps1`），解压即用端到端 V3.29.80 起进回归，2026-12-10 笔记本实测全绿；**异地另一台 Windows 仍未验证**（`Verify-Bundle-OnNewMachine.ps1` 已备好，下次真到新机器跑一遍即闭环）。
 - **R5 机会性**：图片发布清理旁车旧清单已交付（V3.29.24，`Compress-Image.ps1`）；§8 文档对齐第 1–5 条已闭环（含 V3.29.64 新增的 9.10 参数对账）；Settings/Dispatch partial 未逐条复核。
 - **开放项收官（2026-12-14，V3.29.122）**：2026-12-13 review 提出的两项开放项均已解决——温控 × 利用率节流组合真机矩阵 6 场景跑完（PASS 25/0），并修复其暴露的引擎缺陷（点源覆盖温控探针参数，P-003 已解决）；QueueStore 隔离文件名同秒碰撞已修（P-004 已解决）。任务书见 `docs/ISSUES.md`。
+- **Phase 0 可靠性修复（2026-12-20，V3.29.123）**：按 2026-12-20 重构评估报告的 Phase 0 落地——六个 dotnet 桩测试的目标框架改为跟随项目声明 `net10.0`（新增 `TestKit.DotnetStub.ps1` 的 `Resolve-FbeStubTargetFramework`，不再看已装运行时最高主版本）；`EngineContract` 拒绝带 `schemaVersion` 但缺/空白 `engine` 的结果；`EngineRunner` 从启动进程起进入统一 try/finally 所有权边界（`Assign` 异常注入自检）；新增真实卷发布回归 `Test-Publish-RealVolume.ps1`（本机 NTFS 跨卷 + FAT32 可移动卷均通过）。Phase 1–4 结构性拆分未动，登记在 `docs/ISSUES.md` P-005 与 `docs/ENV-VERIFICATION-MATRIX.md`。
 
 ## 1. 方向与边界
 
@@ -205,7 +206,7 @@
 ### 4.6 引擎契约：带版本，参数仍是唯一真值
 
 - 三引擎 progress 每行、result 顶层加 `schemaVersion: 1`、`engine`（**V3.29.54 已落地**：`Compress-Video/Audio/Image.ps1` 的 `Write-QueueProgress` / `Write-QueueResult` 各写一次，脚本内以 `$script:QueueContractSchemaVersion` 与 `$script:QueueEngineName` 为单一来源；注意与清单里的 `schemaVersion`（视频 3.8）不是一回事）。
-- C# `EngineContract` 读取层（**V3.29.54 已落地**，`queue/src/Fbe.Queue.Core/EngineContract.cs`）：缺版本按 v0 兼容并记 `contract-legacy`；主版本未知或 `engine` 与组类型不符，让该段失败并写明原因（记 `engine-contract-rejected`，`files[]` 里写着 SUCCESS 也不采信）。
+- C# `EngineContract` 读取层（**V3.29.54 已落地**，`queue/src/Fbe.Queue.Core/EngineContract.cs`）：缺版本按 v0 兼容并记 `contract-legacy`；主版本未知、带版本号但 `engine` 缺失/空白（V3.29.123 起，以前空 engine 会漏过）、或 `engine` 与组类型不符，让该段失败并写明原因（记 `engine-contract-rejected`，`files[]` 里写着 SUCCESS 也不采信）。
 - 启动时比对 `<repo>\VERSION.txt` 与队列包版本（`AppVersion` 已存在）：次版本不同 → 状态行与预检警告；主版本不同 → 拒绝派发。`hello` 回包带这两个值。（**V3.29.55 已落地前两项**：`PackVersion.Compare` 出 Ok / Warn / Block / Unknown；Block 在 `EngineRunner` 派发前拦（TUI、CLI、无人值守同一卡点）、`Main` 对非只读命令直接退出 2、预检进 `Blocking`；Warn 进 TUI 状态行、`Main` 的 stderr 与预检 `Warnings`。`hello` 属 R2 的 IPC 信封，随 R2 一起做。）
 - 不引入 `request.json`，参数仍由 `EngineRunner.BuildArguments` 生成。
 - 图片/音频的机读预检推迟：只有能给出 GPU/CPU 分流或可信估时才有价值。
@@ -265,9 +266,9 @@
 2. 注入 `schemaVersion: 99`：该段失败并写明原因，其它段不受影响。
 3. 引擎次版本不同 → 警告；主版本不同 → 拒绝派发。
 
-> V3.29.54 覆盖 1、2：三引擎成功 / 跳过 / 坏输入三条路径的 result 与 progress 逐行带 `schemaVersion=1` + `engine`（`Test-Engine-Contract.ps1`；取消路径的 result 由 `SelfTest` E4 的取消用例间接覆盖）；`schemaVersion=99` 的注入断言走了真实派发链（假引擎写文件 → `EngineRunner` 读 → 段落 Failed + `engine-contract-rejected` 事件）。V3.29.55 覆盖 3：`PackVersion` 的四档判定各有自检项，Block 用假引擎验"marker 文件没出现"即真的没起进程。
+> V3.29.54 覆盖 1、2：三引擎成功 / 跳过 / 坏输入三条路径的 result 与 progress 逐行带 `schemaVersion=1` + `engine`（`Test-Engine-Contract.ps1`；取消路径的 result 由 `SelfTest` E4 的取消用例间接覆盖）；`schemaVersion=99` 的注入断言走了真实派发链（假引擎写文件 → `EngineRunner` 读 → 段落 Failed + `engine-contract-rejected` 事件）。V3.29.123 再补 `schemaVersion=1` 但缺 `engine` 的同链路注入（同样段落失败 + `engine-contract-rejected`）。V3.29.55 覆盖 3：`PackVersion` 的四档判定各有自检项，Block 用假引擎验"marker 文件没出现"即真的没起进程。
 
-**D. 既有回归**：`selftest`（核心 272，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（295）、`Test-Docs-Consistency.ps1`（142 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、58 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
+**D. 既有回归**：`selftest`（核心 276，`SelfTest.cs` 的 `CoreCheckCount`）、`selftest --engines`（299）、`Test-Docs-Consistency.ps1`（144 项），`Test-Queue-Machine-Interface.ps1`（项数由脚本自计）、60 个 `Test-*.ps1` 全过；新增项同步更新计数与 `queue-selftest` 标记。
 
 > R4 出口条件由 `Test-Publish-Bundle.ps1` 闭环：临时目录真打包 → 解 zip 到临时目录 → 清空 `FBE_REPO`、cwd 挪出仓库 → `selftest --engines` 0 FAIL 且 PASS+SKIP = 258；"挪走 `engine` 必须非 0 退出"的负例也在里面。V3.29.80 起再加一条端到端：用**解压出来的 exe** 无人值守跑一个 1 秒样片（`video <目录> -y --here --state-dir <临时>`），断言产物落盘、事件流有 `segment-finish` + `completed`——`selftest` 只证明"文件在、参数解析得动"，编码真跑通才算解压即用。2026-12-10 在笔记本（Windows 11 + .NET 10 + FFmpeg 外部依赖）实测 20 项全绿，单次约 6 分钟（含两轮 dotnet 发布）。异地另一台 Windows 仍属未验证项：本机与 CI 都覆盖不到"另一台机器的权限/路径差异"。
 

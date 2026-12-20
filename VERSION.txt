@@ -1,6 +1,6 @@
 ﻿Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.122
+Package version: 3.29.123
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.122): P-003 真机矩阵收尾发现并修复真实引擎缺陷——双看门狗同开（-ThermalWatchdog × -GpuUtilWatchdog/-GpuUtilObserve）时，引擎点源 Measure-Gpu-Counters.ps1 取函数，其参数块的 ThermalProbeCommand/ThermalProbeArguments/ThermalJsonField 默认值覆盖已绑定的引擎温控参数，探针一次都调不到、批次级直接报 thermal-sensor-missing；修复为点源前快照、点源后写回。真机 6 场景矩阵（对照 A/B + 四交错场景，真 4K 负载）PASS 25/FAIL 0。P-004：QueueStore 隔离件改毫秒时间戳 + 序号后缀、不再覆盖同秒第一份。Test-Thermal-Guard 36→41（新增双守护同开用例），selftest 核心 271→272 / --engines 294→295，文档契约不变。
+Consistency (V3.29.123): 2026-12-20 重构评估复核 + Phase 0 可靠性修复。P0-01：六个 dotnet 桩测试改用公共函数 Resolve-FbeStubTargetFramework（TestKit.DotnetStub.ps1）跟随项目 TargetFramework（net10.0），不再用 dotnet --list-runtimes 拼 TFM（.NET 11 运行时 + SDK 10 不再生成 net11.0 桩）；新增 Test-Stub-TargetFramework.ps1（10 项）。P0-02：EngineContract 拒绝带 schemaVersion 但缺/空白 engine 的结果。P0-03/P0-05：EngineRunner 从启动进程起进入统一 try/finally 所有权边界，Assign 异常收敛为失败结果并回收进程树（新增注入自检）。P0-06：新增真实卷发布回归 Test-Publish-RealVolume.ps1（本机 NTFS 跨卷 + FAT32 可移动卷）。selftest 核心 272→276 / --engines 295→299，文档契约 142→144，Test-*.ps1 58→60 个。Phase 1–4 结构性拆分未动，见 docs/ISSUES.md P-005 与 docs/ENV-VERIFICATION-MATRIX.md。

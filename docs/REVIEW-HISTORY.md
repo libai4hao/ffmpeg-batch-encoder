@@ -1441,3 +1441,42 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 | 温控 × 节流组合验证 | 仍开放 | 两套状态机各自调用挂起/恢复 API，代码允许挂起重叠；本轮不改编码路径，缺口仍在（需 Windows 真机矩阵），已写进 CHANGELOG 的"仍未做"。 |
 
 验证：`dotnet build` 0 错误；`selftest` 271/271；`Test-Gpu-Util-Guard.ps1` 41/41（含真 FFmpeg 端到端）；`Test-Publish-Atomically.ps1` 19/19。
+
+## V3.29.123 重构评估复核与 Phase 0 落地（2026-12-20）
+
+**审查来源**：用户转来的 2026-12-20 报告“ffmpeg-batch-encoder V3.29.122 项目评估与优化重构方案”（基于当天上传的项目快照，静态代码 + 项目记录审查；报告明确声明未在本地重编译复跑）。
+
+**复核方式**：对快照即 HEAD（V3.29.122 工作区）逐条核对行数、测试数、git 提交/标签距离，并在本机（Windows 11 + pwsh 7.6.4 + SDK 10.0.405 + 运行时 11.0.1）复现六个失败测试的 `dotnet build` 失败。
+
+### 逐条核对
+
+| 报告论断 | 核对结果 | 本轮处理 |
+|---|---|---|
+| 3.1 九个核心文件 1,028–5,134 行、职责混杂 | 成立：`Compress-Video.ps1` 5,076、`Compress-Image.ps1` 2,819、`Compress-Audio.ps1` 1,028、`lib\Fbe.Common.ps1` 780、`QueueService.cs` 1,494、`EngineRunner.cs` 1,421、`Program.cs` 2,201、`QueueTui.cs` 3,015、`SelfTest.cs` 5,134 | Phase 1 方向采纳；视频引擎拆分立任务书 P-005，本轮未动代码结构 |
+| 3.2 三引擎未统一生命周期（Plan/Execute/Verify/Publish/Record） | 方向成立；三引擎确有相似但差异明显的发布/验证/清单链 | 采纳"统一契约、保留各自策略、不强行合并"的方向；未动 |
+| 3.3 `schemaVersion` 有值但 `engine` 为空仍通过验证 | 成立（`EngineContract.Inspect` 只查版本、不校验 engine） | **已修**（P0-02）：带版本缺/空白/错型 engine → 协议错误；无版本仍走 legacy |
+| 3.4 `CurrentBatch` / `RunningSegment` / `SegmentsSnapshot` 暴露可变对象、进度字段在队列锁外更新 | 成立：公开属性直接返回可变实体，`EngineRunner` 在 worker 线程写 `Segment` 字段 | 记录在案，本轮未改（Phase 2）；需配合不可变 `ProgressUpdate` 与统一状态入口 |
+| 3.5 `jobObject.Assign` 在 try/finally 之外，异常会漏清理 | 成立 | **已修**（P0-03/P0-05）：启动即进入统一所有权范围，注入 `Assign` 异常自检 |
+| 3.6 `Fbe.Common.ps1` 无节制增长、`Measure-Gpu-Counters.ps1` 双用点源污染 | 方向成立（V3.29.122 的 P-003 正是点源默认值吞参数的实例） | 采纳拆 `.psm1` + CLI 包装的方向；Phase 1 一并排期，未动 |
+| 4.1 六个测试失败根因是 TFM 由运行时决定 | 成立并复现：`dotnet --list-runtimes` 最高 11.0.1 → 生成 `net11.0` 桩，SDK 10 拒绝编译 | **已修**（P0-01）：公共函数读项目 TFM（net10.0），SDK 不足明确报错；六脚本真正跑到断言，另加 TFM 回归矩阵测试 |
+| 4.2 多项真实环境未验证（跨卷/FAT/SMB、HDR、大图、便携包等） | 部分成立：逻辑层与回退缝已有测试；真实卷跨卷与 FAT 此前无真机回归 | **部分关闭**（P0-06）：新增真实卷发布回归，本机 NTFS 跨卷 + FAT32 可移动卷通过；其余全部登记 `docs/ENV-VERIFICATION-MATRIX.md`。实测显示 Win11 FAT32 上 `File.Replace` 实际可用，报告的"FAT 一律回退"假设不成立 |
+| 4.3 版本号 3.29.122 与最新标签 v3.29.50 之间有 78 个提交、72 个版本未打标签 | 成立（`git rev-list --count v3.29.50..HEAD` = 78） | 本轮不自动打标签；发布闭环（RC → 流水线 → 便携包验证 → 标签）写入 CHANGELOG"仍未做" |
+| 5.1 建议的目录结构（拆 C# 类、拆 `.psm1`、独立测试项目） | 方向采纳 | 作为 Phase 1/2 参考，不一次性搬目录；外部入口/参数/JSON 契约保持兼容 |
+| "不从已装 Runtime 推 TFM 而是跟项目/兼容基线"（4.1 建议） | 采纳且验证可行 | 实现为 `Get-FbeProjectTargetFramework` + `Resolve-FbeStubTargetFramework` |
+
+### 仍未做（明确留待后续）
+
+- Phase 1：拆分 `Compress-Video.ps1`（P-005）、图片/音频引擎、`Fbe.Common.ps1` 模块化、`Measure-Gpu-Counters.ps1` 模块 + CLI 包装。
+- Phase 2：`QueueService` / `EngineRunner` 内部拆类，`BatchSettings` 适配层，`SelfTest.cs` 纯逻辑迁出；3.4 的并发状态收敛。
+- Phase 3：RunReport / Review Bundle 与配置快照（记录最终实际编码器与参数）。
+- Phase 4：真实片源质量基准集、AMF CQP 与 x265 CRF 对比、图片内存曲线；资源节流与主动降质分离。
+- 真机矩阵：便携包异地 Windows（P0-08）、SMB / exFAT、图片 XMP/IPTC/GainMap、>100MP、长路径/UNC、视频 HDR 真素材、历史目录迁移。
+
+### 验证
+
+- `dotnet build -c Release` 0 警告 0 错误。
+- `fbe-queue selftest` 276 PASS / 0 FAIL（原 272 + 4 条新增）；`selftest --engines` 299 PASS / 0 FAIL。
+- 原六个失败测试全部通过并运行到断言（日志在 `%TEMP%\fbe-six-tests`；本轮实测耗时仅作记录、不构成耗时承诺：Probe-Timeout 11s、Benchmark-Stall 7s、Source-Hash-Background 11s、Stall-Watchdog 27s、Stderr-Streaming 9s、Verify-Timeout 31s）。
+- `Test-Stub-TargetFramework.ps1` 10/10；`Test-Publish-RealVolume.ps1` 10/10（本机 NTFS 跨卷 3 段 + FAT32 5 段 + 卷探测/路径安全 2 段）。
+- `Test-Docs-Consistency.ps1` 144/144。
+- 全量 `Test-*.ps1` 60/60 OK；`Invoke-Pipeline.ps1 -SkipPublish -WithEngines` 全绿（Build 0 警告 0 错误、SelfTest 核心 276 / 引擎 299、Docs 144、Tests 60 个脚本全 OK）。

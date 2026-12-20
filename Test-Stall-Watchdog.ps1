@@ -29,9 +29,9 @@ if ($sdks.Count -eq 0) {
     Write-Warning "dotnet 仅有运行时、没有 SDK，跳过挂起看门狗测试。"
     exit 0
 }
-$runtimes = @(& dotnet --list-runtimes 2>$null | Where-Object { $_ -match '^Microsoft\.NETCore\.App (\d+)\.' } | ForEach-Object { [int]$Matches[1] })
-if ($runtimes.Count -eq 0) { throw "无法解析 dotnet 运行时版本" }
-$tfm = "net$(($runtimes | Measure-Object -Maximum).Maximum).0"
+# V3.29.123（P0-01）：目标框架跟随项目声明（net10.0），不看已装运行时最高主版本。
+. (Join-Path $PSScriptRoot "TestKit.DotnetStub.ps1")
+$tfm = Resolve-FbeStubTargetFramework -RepoRoot $PSScriptRoot
 
 if (Test-Path -LiteralPath $WorkDirectory) {
     $checks++

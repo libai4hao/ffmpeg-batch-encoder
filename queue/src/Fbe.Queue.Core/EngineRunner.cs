@@ -736,55 +736,7 @@ public sealed class EngineRunner
             };
         }
 
-        bool started;
-        try
-        {
-            started = process.Start();
-        }
-        catch (Exception ex)
-        {
-            // Start() 抛异常（pwsh 被删/路径不可执行/句柄不足）时，作业对象与 Process 都还没人管：
-            // 只处理"返回 false"会把这两份句柄漏在这里（V3.29.7 前）。
-            jobObject.Dispose();
-            process.Dispose();
-            LogLine(logPath, $"[queue] 无法启动引擎进程：{ex.GetType().Name}: {ex.Message}");
-            return new EngineOutcome
-            {
-                ExitCode = -1,
-                Status = "failed",
-                ResultMissing = true,
-                LogPath = logPath,
-                ErrorTail = $"无法启动引擎进程：{ex.Message}"
-            };
-        }
-
-        if (!started)
-        {
-            jobObject.Dispose();
-            process.Dispose();
-            return new EngineOutcome { ExitCode = -1, Status = "failed", ResultMissing = true, LogPath = logPath };
-        }
-
         var job = new RunningJob { Process = process, Job = jobObject, CancelPath = cancelPath, LogPath = logPath };
-        _running[group.Id] = job;
-
-        // 取消可能在进程启动前就已写入取消文件（QueueService 直接写文件）：
-        // 这里补记取消时间，宽限超时后仍能终止进程树。
-        if (File.Exists(cancelPath)) job.MarkCancelRequested(DateTime.UtcNow);
-
-        // 绑定结果要留下来：取消回退靠它选路。之前只写一行警告，等于把事实丢了。
-        job.JobAssigned = jobObject.Assign(process.Handle);
-        if (!job.JobAssigned)
-        {
-            // 嵌套作业不可用时降级：仍可取消，但强杀只能杀直接子进程
-            LogLine(logPath, "[queue] 警告：AssignProcessToJobObject 失败，进程树保护降级（取消回退将用 process.Kill）。");
-        }
-
-        LogLine(logPath, $"[queue] 启动 {batch.KindOf(group.Segments[0])} job={jobId}");
-        LogLine(logPath, "[queue] 参数：" + string.Join(" ", args.Select(QuoteForLog)));
-
-        var outTask = DrainAsync(process.StandardOutput, logPath);
-        var errTask = DrainAsync(process.StandardError, logPath);
 
         long progressOffset = 0;
         var remainder = new List<byte>();
@@ -803,8 +755,74 @@ public sealed class EngineRunner
             catch { /* 事件写失败不影响收尾 */ }
         }
 
+        // V3.29.123（P0-03）：从启动进程起就进入统一的 try/finally 所有权边界。
+        // 以前 process.Start() 之后到主循环 try 之前（登记 _running、Assign、写日志、起排空任务）
+        // 不在任何 finally 里：Assign 一旦抛异常，刚启动的进程、作业对象和 Process 句柄都没人回收。
         try
         {
+            bool started;
+            try
+            {
+                started = process.Start();
+            }
+            catch (Exception ex)
+            {
+                // Start() 抛异常（pwsh 被删/路径不可执行/句柄不足）时，作业对象与 Process 都还没人管：
+                // 只处理"返回 false"会把这两份句柄漏在这里（V3.29.7 前）；现在 finally 也会兜底。
+                LogLine(logPath, $"[queue] 无法启动引擎进程：{ex.GetType().Name}: {ex.Message}");
+                return new EngineOutcome
+                {
+                    ExitCode = -1,
+                    Status = "failed",
+                    ResultMissing = true,
+                    LogPath = logPath,
+                    ErrorTail = $"无法启动引擎进程：{ex.Message}"
+                };
+            }
+
+            if (!started)
+            {
+                return new EngineOutcome { ExitCode = -1, Status = "failed", ResultMissing = true, LogPath = logPath };
+            }
+
+            _running[group.Id] = job;
+
+            // 取消可能在进程启动前就已写入取消文件（QueueService 直接写文件）：
+            // 这里补记取消时间，宽限超时后仍能终止进程树。
+            if (File.Exists(cancelPath)) job.MarkCancelRequested(DateTime.UtcNow);
+
+            // 绑定结果要留下来：取消回退靠它选路。之前只写一行警告，等于把事实丢了。
+            // V3.29.123：Assign 本身也可能抛（假作业对象/系统异常）。异常按"绑定失败"收敛成失败结果，
+            // 由 finally 回收进程树——不能让它绕过所有权边界留下活进程。
+            try
+            {
+                job.JobAssigned = jobObject.Assign(process.Handle);
+                if (!job.JobAssigned)
+                {
+                    // 嵌套作业不可用时降级：仍可取消，但强杀只能杀直接子进程
+                    LogLine(logPath, "[queue] 警告：AssignProcessToJobObject 失败，进程树保护降级（取消回退将用 process.Kill）。");
+                }
+            }
+            catch (Exception ex)
+            {
+                job.JobAssigned = false;
+                LogLine(logPath, $"[queue] 作业对象绑定异常：{ex.GetType().Name}: {ex.Message}，按绑定失败处理并回收进程。");
+                return new EngineOutcome
+                {
+                    ExitCode = -1,
+                    Status = "failed",
+                    ResultMissing = true,
+                    LogPath = logPath,
+                    ErrorTail = $"作业对象绑定异常：{ex.Message}"
+                };
+            }
+
+            LogLine(logPath, $"[queue] 启动 {batch.KindOf(group.Segments[0])} job={jobId}");
+            LogLine(logPath, "[queue] 参数：" + string.Join(" ", args.Select(QuoteForLog)));
+
+            var outTask = DrainAsync(process.StandardOutput, logPath);
+            var errTask = DrainAsync(process.StandardError, logPath);
+
             while (true)
             {
                 // ct 取消：只有第一次记到取消时间时才写取消文件（MarkCancelRequested 返回 false
