@@ -5,7 +5,7 @@
 ### 交付
 
 - **脱敏加固（P1-1）**：`ReviewBundleExporter` 路径候选扫描扩到正斜杠盘符路径 `C:/...` 与 `file:///C:/...`，JSON 字符串内嵌绝对路径也纳入替换；脱敏末尾再按本机 `Environment.MachineName`（边界匹配）替换为 `<host>`，并把 `\Users\<本机用户名>\` 路径段中的用户名替换为 `<user>`。
-- **未完成批次事件（P2-1）**：`BuildEventsJsonl` 对无 `finish` 的批次不再计算 `DateTime.MaxValue.AddSeconds(5)`（溢出），窗口上界改为 `DateTime.MaxValue`；修复此前运行中批次生成报告时队列事件被整段吞掉的问题。
+- **未完成批次事件（P2-1）**：`BuildEventsJsonl` 只要批次还有活动段（Pending/Running，`HasActiveSegments()`）就不设事件窗口上界；仅全部段到终态时按最后 `FinishedUtc + 5s` 收口。既修复无 `finish` 时 `DateTime.MaxValue.AddSeconds(5)` 溢出被逐行 catch 吞掉全部队列事件，也修复"部分段已完成、后续段仍在跑/仍可追加"时按已完成段提前收口丢掉后续 `add` / `segment-finish` 事件（2026-12-23 复核修正）；自检未完成批次用例补"一段已完成 + 一段 Pending + 晚到 add 事件"覆盖。
 - **质量列口径（P2-2 / P2-3）**：`jobs.csv` 与 `settings-snapshot.json` 的 `QpI/QpP` 仅在实际 `rateControl == CQP`（AMF CQP）时取 `amfQpI/amfQpP`，其余行留空；`QualityTarget` 在 AMF CQP 下取 `amfQpI`，非 CQP 走 `effectiveCrf/quality/...`。视频清单验证级别改按顶层扁平字段 `structureVerified` / `fullDecodeVerified` / `decodeVerifySkipped` 解析，不再把数字型 `validationVersion` 当字符串读。
 - **统计口径（P2-4）**：跳过项（`SKIPPED_*` / `IsSkipped` / `State=Skipped`）不再计入 `bytes` 汇总、`bestGain` / `worstGain` / `largerThanSource` 及逐行 `SavedBytes/ReductionPercent/CompressionRatio`；`bytesByKind.<kind>` 增加 `skipped` 单列；Markdown 体积段写明口径并显示 `跳过 N`，表格数值按 invariant 格式化并转义 `|` 与换行。
 - **CSV BOM（P2-5）**：`jobs.csv` 写 UTF-8 BOM（与引擎侧 `utf8BOM` 输出一致），其余报告文件仍无 BOM；`WriteFile` 临时文件名加 GUID 后缀，避免并发/重入撞名。

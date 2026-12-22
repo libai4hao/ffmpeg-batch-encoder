@@ -1560,7 +1560,7 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 
 **落地**：
 - **P1-1 脱敏**：`ReviewBundleExporter` 扫描正则覆盖 `C:/...` 正斜杠盘符路径（带字母数字前界）与 `file:///C:/...`，JSON 字符串内嵌绝对路径同样收集替换；`SanitizeString` 末尾新增 `RedactHostAndUser`：本机 `Environment.MachineName`（长度 ≥3，字母数字边界）→ `<host>`，`\Users\<本机用户名>\` 路径段 → `\Users\<user>\`。
-- **P2-1 未完成批次事件**：`BuildEventsJsonl` 无 `finish` 时不再 `DateTime.MaxValue.AddSeconds(5)` 溢出，窗口上界直接取 `DateTime.MaxValue`，运行中/挂起批次生成报告不再吞掉队列事件。
+- **P2-1 未完成批次事件**：`BuildEventsJsonl` 只要批次还有活动段（Pending/Running，`HasActiveSegments()`）就不设事件窗口上界；仅全部段到终态时取最后 `FinishedUtc + 5s`。同时修复无 `finish` 时 `DateTime.MaxValue.AddSeconds(5)` 溢出吞事件，以及"部分段已完成、后续段仍在跑/仍可追加"时按已完成段提前收口丢掉后续 `add`/`segment-finish` 事件（2026-12-23 对本次提交复核时补修）；自检未完成批次用例扩为"一段 Completed + 一段 Pending + 晚到 add 事件"。
 - **P2-2 / P2-3 质量列与验证级别**：`ReadManifest` 仅在 `rateControl` 为 `CQP`（忽略大小写）时读 `amfQpI/amfQpP` 为 `QpI/QpP` 并让 `QualityTarget` 取 `amfQpI`，非 CQP 行 `QpI/QpP` 留空、`QualityTarget` 走 `effectiveCrf/quality/...`；`BuildJobRow` 删除 QpI/QpP 向批次设置的回退；视频清单验证级别改按顶层 `structureVerified/fullDecodeVerified/decodeVerifySkipped` 推导 `STRUCTURE_ONLY/FULL_DECODE`（`validationVersion` 是数字，不再走 String 分支）。
 - **P2-4 统计口径**：`BuildJobRow` 统一 `isSkipped`（`segment.IsSkipped` / `SKIPPED*` / `State=Skipped`），跳过或缺字节时 `SavedBytes/ReductionPercent/CompressionRatio` 为空；`bytes` 汇总、`bestGain`/`worstGain`/`largerThanSource` 排除跳过项；`bytesByKind[kind]` 增 `skipped` 计数；Markdown 体积段写明口径、显示 `跳过 N`，新增 `Mdy` 用 invariant 格式化并转义 `|`/换行。
 - **P2-5 CSV BOM**：`WriteFile` 对 `.csv` 使用 `UTF8Encoding(true)`（带 BOM），其余文件保持无 BOM；临时文件名加 GUID 后缀。

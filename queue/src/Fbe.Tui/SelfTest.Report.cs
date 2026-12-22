@@ -381,7 +381,9 @@ public static partial class SelfTest
         Directory.CreateDirectory(Path.Combine(edgeReportDir, "logs", "stale-old-job"));
         File.WriteAllText(Path.Combine(edgeReportDir, "logs", "stale-old-job", "events.jsonl"), "{\"event\":\"thermal-pause\",\"jobId\":\"stale\"}\n");
         var edgeEvents = Path.Combine(edgeDir, "queue-events.jsonl");
-        File.WriteAllText(edgeEvents, "{\"timestampUtc\":\"" + edgeCreated.AddSeconds(1).ToString("O") + "\",\"type\":\"add\",\"payload\":{\"count\":2}}\n");
+        File.WriteAllText(edgeEvents,
+            "{\"timestampUtc\":\"" + edgeCreated.AddSeconds(1).ToString("O") + "\",\"type\":\"add\",\"payload\":{\"count\":2}}\n"
+            + "{\"timestampUtc\":\"" + edgeCreated.AddSeconds(90).ToString("O") + "\",\"type\":\"add\",\"payload\":{\"count\":1}}\n");
         var edgeOptions = new RunReportOptions
         {
             ReportRoot = edgeReportRoot, QueueId = "queue-edge", AppVersion = "V-selftest",
@@ -458,6 +460,15 @@ public static partial class SelfTest
             CreatedUtc = edgeCreated,
             Settings = new BatchSettings { Mode = "video", OutputMode = "external", OutputRoot = Path.Combine(edgeDir, "out-open") }
         };
+        // 部分段已完成、还有 Pending 段：按旧口径会拿已完成段的 FinishedUtc 当上界，丢掉之后的 add 事件；
+        // 现在只要有活动段就无上界，+1s 与 +90s 两条 add 都应保留。
+        openBatch.Segments.Add(new Segment
+        {
+            Id = "open-done", Kind = MediaKind.Video, State = SegmentState.Completed, JobId = "open-done",
+            Inputs = { Path.Combine(edgeDir, "in", "open-done.mp4") }, OutputPath = Path.Combine(edgeDir, "out", "open-done.hevc.mp4"),
+            SourceBytes = 100, OutputBytes = 80, FileStatus = "COMPLETED",
+            StartedUtc = edgeCreated.AddSeconds(2), FinishedUtc = edgeCreated.AddSeconds(5)
+        });
         openBatch.Segments.Add(new Segment
         {
             Id = "open-1", Kind = MediaKind.Video, State = SegmentState.Pending, Attempt = 1,
@@ -470,9 +481,10 @@ public static partial class SelfTest
             ProbeEngines = false, EngineVersions = Array.Empty<EngineVersionInfo>()
         });
         var openEventsText = openReport.Ok ? File.ReadAllText(Path.Combine(openReport.ReportDirectory, "events.jsonl")) : "";
-        Add("报告", "未完成批次生成报告时队列事件仍保留（finish 无上界，不再 AddSeconds 溢出吞事件）",
-            openReport.Ok && openEventsText.Contains("\"event\":\"job-enqueued\"") && openEventsText.Contains("\"event\":\"add\""),
-            openReport.Ok ? $"events={openEventsText.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length} hasAdd={openEventsText.Contains("\"event\":\"add\"")}" : openReport.Error ?? "fail");
+        var openAddCount = Regex.Matches(openEventsText, "\"event\":\"add\"").Count;
+        Add("报告", "未完成批次生成报告时队列事件仍保留（finish 无上界，不再 AddSeconds 溢出或按已完成段提前收口丢事件）",
+            openReport.Ok && openEventsText.Contains("\"event\":\"job-enqueued\"") && openAddCount == 2,
+            openReport.Ok ? $"events={openEventsText.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length} adds={openAddCount}" : openReport.Error ?? "fail");
 
         // QueueService 包装：按批次前缀定位并生成报告，再导出复盘包。
         var svcState = Path.Combine(baseDir, "svc-state");

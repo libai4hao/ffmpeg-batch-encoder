@@ -694,9 +694,13 @@ public static class RunReportWriter
         if (!string.IsNullOrWhiteSpace(options.EventsPath) && File.Exists(options.EventsPath))
         {
             var start = batch.CreatedUtc.AddSeconds(-5);
-            var finish = batch.Segments.Select(s => s.FinishedUtc).Where(t => t is not null).Max();
-            // V3.29.128：没有已完成段（批次未收工）时不设上界；以前 ?? DateTime.MaxValue 再 AddSeconds(5) 会溢出，
-            // 异常被逐行 catch 吞掉，导致运行中生成的报告悄悄丢掉全部队列事件。
+            // V3.29.128：批次只要还有活动段（Pending/Running）就不设上界——既避免以前无已完成段时
+            // ?? DateTime.MaxValue 再 AddSeconds(5) 溢出被逐行 catch 吞掉全部队列事件，也避免"已有段完成、
+            // 后续段仍在跑/仍可追加"时按最后 FinishedUtc 提前收口丢掉后面的 add / segment-finish 事件。
+            // 只有全部段都到终态（或本就没有活动段）才按最后 FinishedUtc + 5s 收口。
+            var finish = batch.HasActiveSegments()
+                ? (DateTime?)null
+                : batch.Segments.Select(s => s.FinishedUtc).Where(t => t is not null).Max();
             var finishLimit = finish is { } finishedAt ? finishedAt.AddSeconds(5) : DateTime.MaxValue;
             var queueLevelTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
