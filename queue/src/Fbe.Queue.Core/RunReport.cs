@@ -128,6 +128,15 @@ public static class RunReportWriter
         try
         {
             Directory.CreateDirectory(reportDir);
+            // V3.29.128：logs/ 与 manifests/ 是生成物，每次重生成先重建；旧尝试/旧 job 的残留日志既不进包，
+            // 也不能参与资源事件统计（重试后旧 job 目录还在，会把 thermal-pause 之类重复计数）。
+            foreach (var sub in new[] { "logs", "manifests" })
+            {
+                var staleDir = Path.Combine(reportDir, sub);
+                if (!Directory.Exists(staleDir)) continue;
+                try { Directory.Delete(staleDir, recursive: true); }
+                catch (Exception ex) { result.Warnings.Add($"清理旧 {sub} 失败（{ex.GetType().Name}）；旧文件可能残留在报告目录"); }
+            }
             Directory.CreateDirectory(Path.Combine(reportDir, "logs"));
             Directory.CreateDirectory(Path.Combine(reportDir, "manifests"));
 
@@ -140,11 +149,12 @@ public static class RunReportWriter
             }
 
             var rows = cloned.Segments
-                .Select((segment, index) => BuildJobRow(cloned, segment, index, queueId, reportDir, manifestBySegment[segment.Id], signature, options))
+                .Select(segment => BuildJobRow(cloned, segment, queueId, reportDir, manifestBySegment[segment.Id], signature, options))
                 .ToList();
 
             // 日志与清单副本：同一个 jobId 只拷一次；日志写进 logs\<jobId>\，清单写进 manifests\。
-            var logPathByJob = CopyLogs(cloned, options, reportDir, result.Warnings);
+            var copiedLogFiles = new List<string>();
+            var logPathByJob = CopyLogs(cloned, options, reportDir, result.Warnings, copiedLogFiles);
             CopyManifests(cloned, reportDir, result.Warnings);
             foreach (var row in rows)
             {
@@ -161,10 +171,8 @@ public static class RunReportWriter
                 }
             }
 
-            var logFiles = Directory.Exists(Path.Combine(reportDir, "logs"))
-                ? Directory.EnumerateFiles(Path.Combine(reportDir, "logs"), "*", SearchOption.AllDirectories).ToList()
-                : new List<string>();
-            var resourceEvents = ClassifyResourceEvents(logFiles);
+            // 只统计本次实际拷进来的日志文件，不扫报告目录里可能存在的任何旧文件。
+            var resourceEvents = ClassifyResourceEvents(copiedLogFiles);
             var summary = BuildSummary(cloned, queueId, rows, resourceEvents, signature, options);
             var written = new List<string>();
 
@@ -199,7 +207,7 @@ public static class RunReportWriter
             var settingsDoc = BuildSettingsDocument(cloned, queueId, signature, manifestBySegment, rows);
             WriteFile(reportDir, "settings-snapshot.json", JsonSerializer.Serialize(settingsDoc, PrettyJson), written);
 
-            var versionsDoc = BuildEngineVersionsDocument(cloned, queueId, options, manifestBySegment, manifestBySegment.Values.Where(v => v is not null).Select(v => v!).ToList());
+            var versionsDoc = BuildEngineVersionsDocument(cloned, queueId, options, manifestBySegment.Values.Where(v => v is not null).Select(v => v!).ToList());
             WriteFile(reportDir, "engine-versions.json", JsonSerializer.Serialize(versionsDoc, PrettyJson), written);
 
             result.Files = written;
@@ -228,7 +236,7 @@ public static class RunReportWriter
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(json))).ToLowerInvariant();
     }
 
-    private static Dictionary<string, object?> BuildJobRow(Batch batch, Segment segment, int index, string queueId,
+    private static Dictionary<string, object?> BuildJobRow(Batch batch, Segment segment, string queueId,
         string reportDir, ManifestData? manifest, string signature, RunReportOptions options)
     {
         var kind = batch.KindOf(segment);
@@ -237,14 +245,15 @@ public static class RunReportWriter
         var output = segment.OutputPath ?? "";
         var sourceBytes = segment.SourceBytes;
         var outputBytes = segment.OutputBytes;
-        var saved = sourceBytes is > 0 && outputBytes is > 0 ? sourceBytes.Value - outputBytes.Value : (long?)null;
-        double? reduction = sourceBytes is > 0 && outputBytes is > 0
-            ? Math.Round((1.0 - (double)outputBytes.Value / sourceBytes.Value) * 100.0, 2)
-            : null;
-        double? ratio = sourceBytes is > 0 && outputBytes is > 0
-            ? Math.Round((double)sourceBytes.Value / outputBytes.Value, 3)
-            : null;
         var status = HistoryIndex.NormalizeStatus(segment);
+        // V3.29.128：跳过项的产物没有发布，不能算“节省”。逐行收益/体积列留空，汇总口径与之一致（见 AggregateBytes / gainRows）。
+        var isSkipped = segment.IsSkipped || status.StartsWith("SKIPPED", StringComparison.OrdinalIgnoreCase) || segment.State == SegmentState.Skipped;
+        var hasBytes = !isSkipped && sourceBytes is > 0 && outputBytes is > 0;
+        var saved = hasBytes ? sourceBytes!.Value - outputBytes!.Value : (long?)null;
+        double? reduction = hasBytes
+            ? Math.Round((1.0 - (double)outputBytes!.Value / sourceBytes!.Value) * 100.0, 2)
+            : null;
+        double? ratio = hasBytes ? Math.Round((double)sourceBytes!.Value / outputBytes!.Value, 3) : null;
         var profile = kind switch
         {
             MediaKind.Video => batch.Settings.VideoProfile,
@@ -282,7 +291,7 @@ public static class RunReportWriter
             ["RunId"] = batch.Id,
             ["SegmentId"] = segment.Id,
             ["State"] = segment.State.ToString(),
-            ["IsSkipped"] = segment.IsSkipped,
+            ["IsSkipped"] = isSkipped,
             ["QueueId"] = queueId,
             ["JobId"] = segment.JobId ?? "",
             ["Attempt"] = segment.Attempt,
@@ -305,8 +314,9 @@ public static class RunReportWriter
             ["ActualEncoder"] = actualEncoder ?? "",
             ["RateControl"] = manifest?.RateControl ?? "",
             ["QualityTarget"] = quality ?? "",
-            ["QpI"] = manifest?.QpI ?? (kind == MediaKind.Video ? batch.Settings.VideoAmfQpI : null),
-            ["QpP"] = manifest?.QpP ?? (kind == MediaKind.Video ? batch.Settings.VideoAmfQpP : null),
+            // V3.29.128：QpI/QpP 只记实际 AMF CQP 产物（ReadManifest 已按 rateControl 门控）；不再对任意视频行回填请求值。
+            ["QpI"] = manifest?.QpI,
+            ["QpP"] = manifest?.QpP,
             ["Preset"] = manifest?.Preset ?? "",
             ["TargetFormat"] = targetFormat ?? "",
             ["OutputMode"] = batch.Settings.OutputMode,
@@ -364,6 +374,7 @@ public static class RunReportWriter
             byKind[kind] = new Dictionary<string, object?>
             {
                 ["count"] = kindRows.Count,
+                ["skipped"] = kindRows.Count(IsSkippedRow),
                 ["bytes"] = AggregateBytes(kindRows)
             };
         }
@@ -376,7 +387,7 @@ public static class RunReportWriter
             ["averageFps"] = fps.Count > 0 ? Math.Round(fps.Average(), 2) : null,
             ["medianFps"] = fps.Count > 0 ? Math.Round(Median(fps), 2) : null,
             ["averageRealtimeFactor"] = speeds.Count > 0 ? Math.Round(speeds.Average(), 3) : null,
-            ["queueElapsedSeconds"] = QueueElapsedSeconds(batch, rows)
+            ["queueElapsedSeconds"] = QueueElapsedSeconds(batch)
         };
 
         var validationCounts = new SortedDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -387,7 +398,8 @@ public static class RunReportWriter
             validationCounts[level] = validationCounts.TryGetValue(level, out var c) ? c + 1 : 1;
         }
 
-        var gainRows = rows.Where(r => r["ReductionPercent"] is not null).ToList();
+        // V3.29.128：最差/最大收益与变大项只统计已发布产物（与 bytes 口径一致）；跳过项在最下方 lowGainSkipped 单列。
+        var gainRows = rows.Where(r => r["ReductionPercent"] is not null && !IsSkippedRow(r)).ToList();
         var worst = gainRows.OrderBy(r => ToDouble(r["ReductionPercent"]) ?? double.MaxValue).FirstOrDefault();
         var best = gainRows.OrderByDescending(r => ToDouble(r["ReductionPercent"]) ?? double.MinValue).FirstOrDefault();
         var larger = gainRows.Where(r => (ToDouble(r["ReductionPercent"]) ?? 0) < 0)
@@ -489,7 +501,7 @@ public static class RunReportWriter
         };
     }
 
-    private static double? QueueElapsedSeconds(Batch batch, List<Dictionary<string, object?>> rows)
+    private static double? QueueElapsedSeconds(Batch batch)
     {
         var starts = batch.Segments.Select(s => s.StartedUtc).Where(t => t is not null).ToList();
         var ends = batch.Segments.Select(s => s.FinishedUtc).Where(t => t is not null).ToList();
@@ -565,9 +577,11 @@ public static class RunReportWriter
         md.AppendLine();
         md.AppendLine("## 体积（已发布产物口径）");
         md.AppendLine();
+        md.AppendLine("> 口径（V3.29.128）：跳过项（`SKIPPED*`）的产物未发布，不计入体积、收益极值、变大项与逐行收益列，仅在 `counts.skipped` / `bytesByKind.*.skipped` / `lowGainSkipped` 单列。");
+        md.AppendLine();
         md.AppendLine("| 源字节 | 产物体积 | 节省字节 | 收益率 | 压缩比 |");
         md.AppendLine("|---:|---:|---:|---:|---:|");
-        md.AppendLine($"| {bytes["sourceBytes"]} | {bytes["outputBytes"]} | {bytes["savedBytes"]} | {bytes["reductionPercent"]}% | {bytes["compressionRatio"]} |");
+        md.AppendLine($"| {Mdy(bytes["sourceBytes"])} | {Mdy(bytes["outputBytes"])} | {Mdy(bytes["savedBytes"])} | {Mdy(bytes["reductionPercent"])}% | {Mdy(bytes["compressionRatio"])} |");
         md.AppendLine();
         if (summary["bytesByKind"] is Dictionary<string, object?> byKind && byKind.Count > 0)
         {
@@ -576,7 +590,7 @@ public static class RunReportWriter
             {
                 var item = (Dictionary<string, object?>)kv.Value!;
                 var b = (Dictionary<string, object?>)item["bytes"]!;
-                md.AppendLine($"- {kv.Key}：{item["count"]} 项，源 {b["sourceBytes"]} → 产物 {b["outputBytes"]}，节省 {b["savedBytes"]}（{b["reductionPercent"]}%）");
+                md.AppendLine($"- {kv.Key}：{Mdy(item["count"])} 项（跳过 {Mdy(item["skipped"])}，不进体积/收益汇总），源 {Mdy(b["sourceBytes"])} → 产物 {Mdy(b["outputBytes"])}，节省 {Mdy(b["savedBytes"])}（{Mdy(b["reductionPercent"])}%）");
             }
             md.AppendLine();
         }
@@ -591,8 +605,8 @@ public static class RunReportWriter
         md.AppendLine();
         var worst = summary["worstGain"] as Dictionary<string, object?>;
         var best = summary["bestGain"] as Dictionary<string, object?>;
-        md.AppendLine(worst is null ? "- 最差收益：—" : $"- 最差收益：{worst["sourcePath"]} → {worst["reductionPercent"]}%（{worst["status"]}）");
-        md.AppendLine(best is null ? "- 最大收益：—" : $"- 最大收益：{best["sourcePath"]} → {best["reductionPercent"]}%（{best["status"]}）");
+        md.AppendLine(worst is null ? "- 最差收益：—" : $"- 最差收益：{Mdy(worst["sourcePath"])} → {Mdy(worst["reductionPercent"])}%（{Mdy(worst["status"])}）");
+        md.AppendLine(best is null ? "- 最大收益：—" : $"- 最大收益：{Mdy(best["sourcePath"])} → {Mdy(best["reductionPercent"])}%（{Mdy(best["status"])}）");
         if (summary["errors"] is List<Dictionary<string, object?>> errors && errors.Count > 0)
         {
             md.AppendLine("- 错误 Top N：" + string.Join("；", errors.Select(e => $"{e["errorCode"]} × {e["count"]}")));
@@ -604,7 +618,7 @@ public static class RunReportWriter
         md.AppendLine("|---|---|---|---|---:|---|---|");
         foreach (var row in rows)
         {
-            md.AppendLine($"| {row["MediaKind"]} | {row["Status"]} | {row["SourcePath"]} | {row["OutputPath"]} | {row["ReductionPercent"]}% | {row["ActualEncoder"]} | {row["JobId"]} |");
+            md.AppendLine($"| {Mdy(row["MediaKind"])} | {Mdy(row["Status"])} | {Mdy(row["SourcePath"])} | {Mdy(row["OutputPath"])} | {Mdy(row["ReductionPercent"])}% | {Mdy(row["ActualEncoder"])} | {Mdy(row["JobId"])} |");
         }
         md.AppendLine();
         md.AppendLine("## 报告文件");
@@ -613,6 +627,9 @@ public static class RunReportWriter
         md.AppendLine("- `logs/`：队列与引擎诊断日志副本；`manifests/`：产物 sidecar 清单副本（不含媒体正文）");
         return md.ToString();
     }
+
+    private static string Mdy(object? value) => (value is IFormattable f ? f.ToString(null, CultureInfo.InvariantCulture) : value?.ToString() ?? "")
+        .Replace("|", "\\|").Replace("\r", " ").Replace("\n", " ");
 
     private static string BuildEventsJsonl(Batch batch, string queueId, RunReportOptions options, List<Dictionary<string, object?>> rows)
     {
@@ -677,7 +694,10 @@ public static class RunReportWriter
         if (!string.IsNullOrWhiteSpace(options.EventsPath) && File.Exists(options.EventsPath))
         {
             var start = batch.CreatedUtc.AddSeconds(-5);
-            var finish = batch.Segments.Select(s => s.FinishedUtc).Where(t => t is not null).Max() ?? DateTime.MaxValue;
+            var finish = batch.Segments.Select(s => s.FinishedUtc).Where(t => t is not null).Max();
+            // V3.29.128：没有已完成段（批次未收工）时不设上界；以前 ?? DateTime.MaxValue 再 AddSeconds(5) 会溢出，
+            // 异常被逐行 catch 吞掉，导致运行中生成的报告悄悄丢掉全部队列事件。
+            var finishLimit = finish is { } finishedAt ? finishedAt.AddSeconds(5) : DateTime.MaxValue;
             var queueLevelTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
                 "add", "add-unstable-accepted", "cancel-batch", "retry", "clear-finished",
@@ -695,7 +715,7 @@ public static class RunReportWriter
                     if (type.Length == 0) continue;
                     var tsText = root.TryGetProperty("timestampUtc", out var tsEl) && tsEl.ValueKind == JsonValueKind.String ? tsEl.GetString() : null;
                     var ts = DateTime.TryParse(tsText, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed) ? parsed.ToUniversalTime() : start;
-                    if (ts < start || ts > finish.AddSeconds(5)) continue;
+                    if (ts < start || ts > finishLimit) continue;
                     string? jobId = null;
                     if (root.TryGetProperty("payload", out var payloadEl) && payloadEl.ValueKind == JsonValueKind.Object
                         && payloadEl.TryGetProperty("jobId", out var jobEl) && jobEl.ValueKind == JsonValueKind.String)
@@ -807,7 +827,7 @@ public static class RunReportWriter
     }
 
     private static Dictionary<string, object?> BuildEngineVersionsDocument(Batch batch, string queueId, RunReportOptions options,
-        Dictionary<string, ManifestData?> manifestBySegment, List<ManifestData> manifests)
+        List<ManifestData> manifests)
     {
         var tools = new List<EngineVersionInfo>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -851,7 +871,7 @@ public static class RunReportWriter
         };
     }
 
-    private static Dictionary<string, string> CopyLogs(Batch batch, RunReportOptions options, string reportDir, List<string> warnings)
+    private static Dictionary<string, string> CopyLogs(Batch batch, RunReportOptions options, string reportDir, List<string> warnings, List<string> copiedFiles)
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (string.IsNullOrWhiteSpace(options.LogDirectory)) return result;
@@ -864,6 +884,7 @@ public static class RunReportWriter
             var queueLog = Path.Combine(logDir, "queue-" + job + ".log");
             if (CopyFileIfExists(queueLog, Path.Combine(targetDir, Path.GetFileName(queueLog)), warnings))
             {
+                copiedFiles.Add(Path.Combine(targetDir, Path.GetFileName(queueLog)));
                 copied.Add("logs/" + RunReportPaths.SafeRunId(job) + "/" + Path.GetFileName(queueLog));
             }
             var engineDir = Path.Combine(logDir, "jobs", job);
@@ -874,6 +895,7 @@ public static class RunReportWriter
                     var target = Path.Combine(targetDir, Path.GetFileName(file));
                     if (CopyFileIfExists(file, target, warnings))
                     {
+                        copiedFiles.Add(target);
                         copied.Add("logs/" + RunReportPaths.SafeRunId(job) + "/" + Path.GetFileName(file));
                     }
                 }
@@ -881,8 +903,10 @@ public static class RunReportWriter
             if (!string.IsNullOrWhiteSpace(options.JobsDirectory))
             {
                 var resultFile = Path.Combine(options.JobsDirectory!, job + ".result.json");
-                if (CopyFileIfExists(resultFile, Path.Combine(targetDir, "job", Path.GetFileName(resultFile)), warnings))
+                var resultTarget = Path.Combine(targetDir, "job", Path.GetFileName(resultFile));
+                if (CopyFileIfExists(resultFile, resultTarget, warnings))
                 {
+                    copiedFiles.Add(resultTarget);
                     copied.Add("logs/" + RunReportPaths.SafeRunId(job) + "/job/" + Path.GetFileName(resultFile));
                 }
             }
@@ -895,6 +919,7 @@ public static class RunReportWriter
     {
         var copiedTargets = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var segment in batch.Segments)
         {
             var source = segment.ManifestPath;
@@ -902,7 +927,13 @@ public static class RunReportWriter
             var full = Path.GetFullPath(source);
             if (!seen.Add(full)) continue;
             var prefix = !string.IsNullOrWhiteSpace(segment.JobId) ? segment.JobId! : segment.Id;
-            var name = RunReportPaths.SafeRunId(prefix) + "__" + Path.GetFileName(full);
+            var baseName = RunReportPaths.SafeRunId(prefix) + "__" + Path.GetFileName(full);
+            // V3.29.128：分块组里多个产物同 JobId、清单同文件名时不再互相覆盖（追加 -2 / -3）。
+            var name = baseName;
+            for (var suffix = 2; !usedNames.Add(name); suffix++)
+            {
+                name = Path.GetFileNameWithoutExtension(baseName) + "-" + suffix + Path.GetExtension(baseName);
+            }
             var target = Path.Combine(reportDir, "manifests", name);
             if (CopyFileIfExists(full, target, warnings)) copiedTargets.Add(target);
         }
@@ -993,26 +1024,30 @@ public static class RunReportWriter
 
             // 三个引擎的 sidecar 字段层级不同：视频扁平、图片把策略放 policy / 尺寸放 output /
             // 版本放 tool / 验证放 verification、音频把编码结果放 codec/bitDepth，这里统一读。
+            // 视频清单是扁平验证字段（validationVersion=数字 + 顶层 structureVerified/fullDecodeVerified/decodeVerifySkipped）。
             string? validation = Str(root, "validationLevel");
-            if (validation is null && verification is { } ver)
+            if (validation is null)
             {
-                var full = Bool(ver, "fullDecodeVerified");
-                var structure = Bool(ver, "structureVerified");
+                var verObj = verification;
+                var full = Bool(verObj is { } ver2 ? ver2 : root, "fullDecodeVerified");
+                var structure = Bool(verObj is { } ver3 ? ver3 : root, "structureVerified");
+                var skipNode = verObj is { } ver4
+                    ? (ver4.TryGetProperty("decodeVerifySkipped", out var s1) ? s1 : (JsonElement?)null)
+                    : (root.TryGetProperty("decodeVerifySkipped", out var s2) ? s2 : (JsonElement?)null);
                 if (full == true) validation = "FULL_DECODE";
                 else if (structure == true) validation = "STRUCTURE_ONLY";
-                else if (ver.TryGetProperty("decodeVerifySkipped", out var skipped) && skipped.ValueKind == JsonValueKind.True) validation = "STRUCTURE_ONLY";
-            }
-            else if (validation is null && root.TryGetProperty("validationVersion", out var verEl) && verEl.ValueKind == JsonValueKind.String)
-            {
-                validation = verEl.GetString();
+                else if (skipNode is { ValueKind: JsonValueKind.True }) validation = "STRUCTURE_ONLY";
             }
 
+            var rateControl = Str(root, "rateControl");
+            // 与 VideoRunner 报表契约（V3.10.1）对齐：只有 AMF CQP 才把 QP 当质量目标并填 QpI/QpP，其余行留空。
+            var isAmfCqp = string.Equals(rateControl, "CQP", StringComparison.OrdinalIgnoreCase);
             var outputFormat = Str(root, "targetFormat") ?? Str(policy, "targetFormat") ?? Str(output, "format") ?? Str(root, "codec") ?? Str(output, "codec");
             return new ManifestData
             {
                 RequestedEncoder = Str(root, "encoder"),
                 ActualEncoder = Str(root, "actualEncoder"),
-                RateControl = Str(root, "rateControl"),
+                RateControl = rateControl,
                 Preset = Str(root, "preset"),
                 Profile = Str(root, "profile") ?? Str(policy, "profile"),
                 OutputCodec = Str(root, "outputCodec") ?? Str(root, "codec") ?? Str(output, "codec"),
@@ -1026,13 +1061,15 @@ public static class RunReportWriter
                 AudioPolicyVersion = Str(root, "audioPolicyVersion"),
                 ValidationLevel = validation,
                 EffectiveCrf = Int(root, "effectiveCrf"),
-                QpI = Int(root, "amfQpI"),
-                QpP = Int(root, "amfQpP"),
+                QpI = isAmfCqp ? Int(root, "amfQpI") : null,
+                QpP = isAmfCqp ? Int(root, "amfQpP") : null,
                 Width = Int(root, "outputWidth") ?? Int(root, "width") ?? Int(output, "width"),
                 Height = Int(root, "outputHeight") ?? Int(root, "height") ?? Int(output, "height"),
                 DurationSeconds = Num(root, "outputDurationSeconds") ?? Num(root, "durationSeconds"),
                 FrameRate = Num(root, "fps") ?? Num(root, "frameRate"),
-                QualityTarget = Str(root, "effectiveCrf") ?? Str(root, "quality") ?? Str(policy, "quality") ?? Str(root, "amfQuality") ?? Str(root, "crf")
+                QualityTarget = isAmfCqp
+                    ? (Str(root, "amfQpI") ?? Str(root, "amfQuality") ?? Str(root, "effectiveCrf") ?? Str(root, "crf"))
+                    : (Str(root, "effectiveCrf") ?? Str(root, "quality") ?? Str(policy, "quality") ?? Str(root, "amfQuality") ?? Str(root, "crf"))
             };
         }
         catch
@@ -1135,8 +1172,11 @@ public static class RunReportWriter
     private static void WriteFile(string dir, string name, string content, List<string> written)
     {
         var path = Path.Combine(dir, name);
-        var temp = path + ".tmp";
-        File.WriteAllText(temp, content, new UTF8Encoding(false));
+        // V3.29.128：临时文件名带随机后缀，避免并发生成同一 RunId 时互相覆盖/抢同一个 .tmp。
+        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        // V3.29.128：CSV 带 UTF-8 BOM（与引擎侧 utf8BOM 报表一致，Excel 打开中文路径不乱码）；JSON/JSONL/MD 不带。
+        var encoding = name.EndsWith(".csv", StringComparison.OrdinalIgnoreCase) ? new UTF8Encoding(true) : new UTF8Encoding(false);
+        File.WriteAllText(temp, content, encoding);
         File.Move(temp, path, overwrite: true);
         written.Add(name);
     }
@@ -1271,7 +1311,8 @@ public static class ReviewBundleExporter
         ".mp3", ".aac", ".flac", ".wav", ".m4a", ".ogg", ".opus", ".wma", ".aiff", ".alac"
     };
 
-    private static readonly Regex DrivePathRegex = new(@"(?<![A-Za-z0-9])[A-Za-z]:\\[^\r\n""`,;|)\]]+", RegexOptions.Compiled);
+    // V3.29.128：同时匹配反斜杠与正斜杠盘符路径（C:\... 与 C:/...、file:///C:/... 里的 C:/...）。
+    private static readonly Regex DrivePathRegex = new(@"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\r\n""`,;|)\]]+", RegexOptions.Compiled);
     private static readonly Regex UncPathRegex = new(@"\\\\[^\s""`,;|)\]]+", RegexOptions.Compiled);
 
     public static ReviewBundleResult Export(string reportDirectory, string outputZipPath, bool sanitizePaths = false)
@@ -1515,6 +1556,25 @@ public static class ReviewBundleExporter
         }
         text = DrivePathRegex.Replace(text, "<abs>");
         text = UncPathRegex.Replace(text, "<abs>");
+        return RedactHostAndUser(text);
+    }
+
+    /// <summary>
+    /// V3.29.128：脱敏不只去盘符路径——机器名替换为 &lt;host&gt;，用户目录段里的用户名替换为 &lt;user&gt;。
+    /// 用户名只按路径段匹配（[\\/]Users[\\/]&lt;name&gt;[\\/]），不做全局子串替换，避免短用户名误伤正文。
+    /// </summary>
+    private static string RedactHostAndUser(string text)
+    {
+        var host = Environment.MachineName;
+        if (!string.IsNullOrWhiteSpace(host) && host.Length >= 3)
+        {
+            text = Regex.Replace(text, "(?<![A-Za-z0-9])" + Regex.Escape(host) + "(?![A-Za-z0-9])", "<host>", RegexOptions.IgnoreCase);
+        }
+        var user = Environment.UserName;
+        if (!string.IsNullOrWhiteSpace(user))
+        {
+            text = Regex.Replace(text, @"([\\/]Users[\\/])" + Regex.Escape(user) + @"(?=[\\/])", "$1<user>", RegexOptions.IgnoreCase);
+        }
         return text;
     }
 

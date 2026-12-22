@@ -1,4 +1,31 @@
-﻿## V3.29.127 — Phase 3：批次复盘报告 RunReport、Review Bundle 与配置快照（2026-12-21）
+﻿## V3.29.128 — 批次 1：RunReport / Review Bundle 评审批次 1 修复（2026-12-23）
+
+按 2026-12-22 代码评审与 2026-12-23 复核结论落地第一批修复（P1-1、P2-1~P2-5、P2-7 与顺手的 P3-1 等），保持报告目录结构、`jobs.csv` 45 列与事件信封不变。
+
+### 交付
+
+- **脱敏加固（P1-1）**：`ReviewBundleExporter` 路径候选扫描扩到正斜杠盘符路径 `C:/...` 与 `file:///C:/...`，JSON 字符串内嵌绝对路径也纳入替换；脱敏末尾再按本机 `Environment.MachineName`（边界匹配）替换为 `<host>`，并把 `\Users\<本机用户名>\` 路径段中的用户名替换为 `<user>`。
+- **未完成批次事件（P2-1）**：`BuildEventsJsonl` 对无 `finish` 的批次不再计算 `DateTime.MaxValue.AddSeconds(5)`（溢出），窗口上界改为 `DateTime.MaxValue`；修复此前运行中批次生成报告时队列事件被整段吞掉的问题。
+- **质量列口径（P2-2 / P2-3）**：`jobs.csv` 与 `settings-snapshot.json` 的 `QpI/QpP` 仅在实际 `rateControl == CQP`（AMF CQP）时取 `amfQpI/amfQpP`，其余行留空；`QualityTarget` 在 AMF CQP 下取 `amfQpI`，非 CQP 走 `effectiveCrf/quality/...`。视频清单验证级别改按顶层扁平字段 `structureVerified` / `fullDecodeVerified` / `decodeVerifySkipped` 解析，不再把数字型 `validationVersion` 当字符串读。
+- **统计口径（P2-4）**：跳过项（`SKIPPED_*` / `IsSkipped` / `State=Skipped`）不再计入 `bytes` 汇总、`bestGain` / `worstGain` / `largerThanSource` 及逐行 `SavedBytes/ReductionPercent/CompressionRatio`；`bytesByKind.<kind>` 增加 `skipped` 单列；Markdown 体积段写明口径并显示 `跳过 N`，表格数值按 invariant 格式化并转义 `|` 与换行。
+- **CSV BOM（P2-5）**：`jobs.csv` 写 UTF-8 BOM（与引擎侧 `utf8BOM` 输出一致），其余报告文件仍无 BOM；`WriteFile` 临时文件名加 GUID 后缀，避免并发/重入撞名。
+- **重生成清理与日志作用域（P2-7）**：`RunReportWriter.Write` 重生成前清空 `reportDir/logs` 与 `reportDir/manifests`（失败只加 warning），`manifests/` 同名副本冲突时自动加 `-2/-3` 后缀；`ClassifyResourceEvents` 只扫描本次实际拷贝的日志文件，旧尝试残留日志不再污染 `resources.throttling` / `resources.qualityReduction`。
+- **顺手项**：Worker 自动报告移到 `segment-finish` 事件之后（P3-1），保证报告包含本批最后一条队列事件；`BuildEngineVersionsDocument` / `QueueElapsedSeconds` / `BuildJobRow` 清理未用参数。
+- **自检与文档**：`SelfTest.Report.cs` 夹具改用真实视频清单字段（CQP 视频清单、CRF 视频清单），新增 4 项断言（CRF 清单质量列与验证级别、跳过高收益项不进极值/体积且 `byKind.skipped` 计数、重生成清旧日志且 `jobs.csv` 带 BOM、未完成批次仍保留队列事件），脱敏断言扩到正斜杠、`file:///`、机器名与用户名段；`CoreCheckCount` 285→**289**、`EngineCheckCount` 308→**312**。`OUTPUT-AND-REVIEW-ARTIFACTS.md`、`CLI-AND-TUI-USAGE.md`、`queue/README.md`、`CODE-MAP.md`、`ARCHITECTURE-V3.30.md`、`QUICKSTART.md`、`README.md`、`VERSION.txt`、`REVIEW-HISTORY.md`、`PROJECT-PLAN.md`、`ENV-VERIFICATION-MATRIX.md`、`PRD-V3.23.0-MEDIA-QUEUE.md`、`ISSUES.md` 同步到 V3.29.128。
+
+### 验证
+
+- `dotnet build queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release -warnaserror`：0 警告 0 错误。
+- `fbe-queue selftest --strict-skip`：**289 PASS / 0 FAIL / 0 SKIP**；`fbe-queue selftest --engines`：**312 PASS / 0 FAIL / 0 SKIP**。
+- `Test-Docs-Consistency.ps1`：**149/149**。
+
+### 仍未做（批次 2/3 与历史遗留）
+
+- 批次 2：P2-6 报告导出/生成阻塞内存与 UI 线程（`Export` 全量 `ReadAllBytes`、`SafeReadLines`、TUI/Worker 同步写报告、引擎版本探测 3×3s）。
+- 批次 3：P3-3~P3-15（`conflict` 计数恒 0、cancelled 进 errors、events 乱序且不读轮转事件、CSV 公式注入、`SafeRunId` 允许 `.`/`..`、签名含 `VipsPath`、`--sanitize/--report-dir` 全局静默接受、`LogPath` 绝对路径回退、测试缺口、`FrameRate` 与音频 `EngineVersion` 恒空、质量列三套口径）。
+- `ReportLocation` 的 SourceRoot 模式与持久化配置；Phase 4 真实素材质量基准与真机矩阵项（见 `docs/ENV-VERIFICATION-MATRIX.md`）。
+
+## V3.29.127 — Phase 3：批次复盘报告 RunReport、Review Bundle 与配置快照（2026-12-21）
 
 按 2026-12-20 评估报告 Phase 3，补齐"批次跑完可复盘"的落盘链路：每个 RunId（批次 Id）生成完整报告目录与可分享的复盘包；同时把 Phase 4 里"资源节流 vs 主动降质"的记录分离落到报告统计。
 

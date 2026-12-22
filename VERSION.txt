@@ -1,6 +1,6 @@
 Package: FFmpeg Multi-Resolution Batch Encoding Kit
-Package version: 3.29.127
+Package version: 3.29.128
 
 本文件只放版本信息。每个版本的完整发布说明在 CHANGELOG.md，逐版评审与取舍记录在 docs/REVIEW-HISTORY.md。
 
-Consistency (V3.29.127): 2026-12-21 评估报告 Phase 3（RunReport / Review Bundle / 配置快照）与 Phase 4 可代码化部分（资源节流 vs 主动降质分离统计）。新增 Fbe.Queue.Core/RunReport.cs（RunReportWriter / ReviewBundleExporter / EngineVersionProbe）与 QueueService.Reports.cs（批次收工/整批取消自动生成、按批次前缀按需重生成、导出复盘包），Program 加 report / bundle 命令与 --report-dir / --sanitize，TUI 加 Ctrl+B；每 RunId 输出 run-summary.json/.md、jobs.csv、events.jsonl、environment.json、settings-snapshot.json、engine-versions.json 及 logs/、manifests/ 副本，配置快照记录实际编码器与有效参数，Review Bundle 不打包媒体并支持路径脱敏；报告按引擎事件把资源节流与主动降质分开计数。selftest 核心 285 / --engines 308，文档契约 149，Test-*.ps1 65 个；真实素材质量基准与真机矩阵仍待验。全量流水线结果见 CHANGELOG。
+Consistency (V3.29.128): 2026-12-23 RunReport / Review Bundle / 配置快照代码评审批次 1 修复（P1-1 脱敏补齐正斜杠、file:///、JSON 内嵌路径与 machineName/userName；P2-1 未完成批次事件上界溢出；P2-2/P2-3 质量列口径与视频清单 validationVersion 数字字段解析；P2-4 跳过项不计入体积/收益汇总并单列 skipped；P2-5 jobs.csv 带 UTF-8 BOM；P2-7 重生成清理 logs/manifests 且只统计本次拷贝日志；顺带 P3-1 自动报告移到 segment-finish 之后）。selftest 核心 289 / --engines 312，文档契约 149，Test-*.ps1 65 个。批次 2/3 与 Phase 4 真机项仍待后续，见 CHANGELOG。

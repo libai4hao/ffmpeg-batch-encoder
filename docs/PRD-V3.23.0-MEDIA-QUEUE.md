@@ -7,7 +7,7 @@
 > 文档定位：本文是**总 PRD**（交互式队列与输出管理）。它之下有三个特性 PRD：`PRD-V3.26.0-MIXED-BATCH.md`（混合批次）、`PRD-V3.28.0-GUIDED-FLOW.md`（引导式流程）；`V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md` 是当初的技术方案，属历史快照。
 > 状态修订（V3.30）：**WPF 桌面端与 OLE 拖放部分作废**，前端只保留脚本 / CLI / TUI；见 `docs/ARCHITECTURE-V3.30.md` §1、`docs/ADR-V3.30.md`。
 > 需求修订（V3.26 / V3.28）：原**单类型锁**（一个批次只处理一种媒体类型）已被混合批次取代——混合输入经预检卡确认后可建一个混合批次（R3'）；只有"已有活动批次绑定具体类型"时，才按类型锁拒绝其它类型。见 §0 与 `docs/GUIDED-FLOW.md` §2。
-> 需求修订（2026-12-21，V3.29.127）：§6.3–6.5 的报告/复盘已由 Phase 3 交付——`fbe-queue report` / `bundle`、TUI `Ctrl+B`、`Reports/<RunId>/` 全套文件（`run-summary.*`、`jobs.csv`、`events.jsonl`、`environment.json`、`settings-snapshot.json`、`engine-versions.json`、`logs/`、`manifests/`）与不打包媒体、支持路径脱敏的 Review Bundle；§6.1 的 `ReportLocation` 仍为部分实现（Central + CLI `--report-dir` Custom；SourceRoot 与持久化配置未做）。见 §0。
+> 需求修订（2026-12-21，V3.29.127）：§6.3–6.5 的报告/复盘已由 Phase 3 交付——`fbe-queue report` / `bundle`、TUI `Ctrl+B`、`Reports/<RunId>/` 全套文件（`run-summary.*`、`jobs.csv`、`events.jsonl`、`environment.json`、`settings-snapshot.json`、`engine-versions.json`、`logs/`、`manifests/`）与不打包媒体、支持路径脱敏的 Review Bundle；§6.1 的 `ReportLocation` 仍为部分实现（Central + CLI `--report-dir` Custom；SourceRoot 与持久化配置未做）。见 §0。V3.29.128（2026-12-23）按代码评审批次 1 加固报告链路：脱敏覆盖正斜杠/`file:///`/机器名/用户名段、未完成批次保留队列事件、质量列按实际速率控制、跳过项单列统计、`jobs.csv` 带 BOM、重生成清理 `logs/` 与 `manifests/`。
 > 产品基线：V3.29.69（PowerShell 7 + FFmpeg + libvips；前端为 TUI）
 > 关联实现文档：`docs/CODE-MAP.md`（代码位置）、`docs/GUIDED-FLOW.md`（入口与确认）、`docs/MIXED-BATCH-FLOW.md`（建批之后）
 > 关联输出规范：`OUTPUT-AND-REVIEW-ARTIFACTS.md`
@@ -35,7 +35,7 @@
 | §6.1 四类路径分离 | **部分实现** | 状态目录 `--state-dir`、日志目录 `--log-dir` 已实现（V3.29.11、V3.29.22）；报告默认 Central（状态目录同级 `Reports`）并支持 CLI `--report-dir` 自定义（V3.29.127）；**SourceRoot 模式与持久化 `ReportLocation` 配置项没做** |
 | §6.2 每 Job 保留的数据 | **已实现（核心字段）** | 段上有路径、类型、时间、编码器、参数与状态；V3.29.127 起 `settings-snapshot.json` 记录请求值 + 每条任务 `effectiveParameters`（从 sidecar manifest 解析 `actualEncoder` / `rateControl` / `effectiveCrf` / `amfQpI` / `amfQpP` / `preset` / 版本 / `encoderParamHash` 等） |
 | §6.3 报告文件（`Reports/<RunId>/`） | **已实现** | V3.29.127：`RunReportWriter` 原子写出 `run-summary.json` / `run-summary.md` / `jobs.csv`（规范 45 列）/ `events.jsonl`（统一信封）/ `environment.json` / `settings-snapshot.json` / `engine-versions.json` + `logs/` + `manifests/`；批次收工/整批取消自动 best-effort 生成，`fbe-queue report` 可按需重生成；不复制媒体 |
-| §6.5 Review Bundle | **已实现** | V3.29.127：`bundle` / TUI `Ctrl+B` 导出 `review-bundle-<RunId>.zip`，不打包媒体扩展名，`--sanitize` 脱敏绝对路径为 `<abs>/文件名`；自检覆盖解压可读、无媒体、无盘符绝对路径 |
+| §6.5 Review Bundle | **已实现** | V3.29.127：`bundle` / TUI `Ctrl+B` 导出 `review-bundle-<RunId>.zip`，不打包媒体扩展名，`--sanitize` 脱敏绝对路径为 `<abs>/文件名`；V3.29.128 补齐正斜杠、`file:///` 内嵌路径、机器名 `<host>` 与用户名路径段 `<user>`；自检覆盖解压可读、无媒体、无盘符绝对路径（正反斜杠）、无机器名与用户名段 |
 | §6.6 保留策略 | **已实现** | 历史批次上限 30，淘汰时连带删除该批 jobs 文件；不触碰非本工具生成的文件 |
 | §7.1 状态机（18 个状态） | **实现 7 个段状态 + 5 个批次状态** | 段：`Pending` / `Running` / `Completed` / `Skipped` / `Failed` / `Cancelled` / `Interrupted`；批次：`Idle` / `Running` / `Paused` / `Completed` / `Cancelled`。原设计的 `Discovered/Probing/Estimating/Verifying/Publishing/OutputConflict/SourceChanged` 等**没有作为持久状态存在**，对应的信息落在事件与跳过原因里 |
 | §7.2 单 Worker、类型锁、追加 | **已实现（类型锁语义已修订）** | 同 G-01；批次结束释放锁，混合批次例外 |

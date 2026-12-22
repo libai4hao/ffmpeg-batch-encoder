@@ -1,7 +1,7 @@
 # 输出目录、产物清单与复盘报告规范
 
 > 版本：V3.23.0 规划
-> 状态：部分实现（V3.29.127）：§3 报告目录（默认 Central，CLI `--report-dir` Custom）、§4 报告文件、CSV 45 列、统一事件信封、Run Summary 与 Review Bundle（含路径脱敏、媒体永不打包）已交付并在 `fbe-queue report` / `bundle` / TUI `Ctrl+B` 可用；`SourceRoot` 模式与持久化 `ReportLocation` 配置项尚未实现，留待后续。2026-12-21 按 V3.29.127 复核。
+> 状态：部分实现（V3.29.128）：§3 报告目录（默认 Central，CLI `--report-dir` Custom）、§4 报告文件、CSV 45 列、统一事件信封、Run Summary 与 Review Bundle（含路径脱敏、媒体永不打包）已交付并在 `fbe-queue report` / `bundle` / TUI `Ctrl+B` 可用；`SourceRoot` 模式与持久化 `ReportLocation` 配置项尚未实现，留待后续。2026-12-23 按 V3.29.128 复核（评审批次 1：脱敏覆盖正斜杠与 `file:///` 内嵌路径、机器名、用户名路径段；重生成清理 `logs/` 与 `manifests/`；`jobs.csv` 带 UTF-8 BOM；跳过项不计入体积与收益并单列 `skipped`；质量列按实际速率控制取值；视频清单验证级别按扁平布尔字段解析）。
 > 基线校准：2026-12-04 按仓库 V3.22.1 复核更新；第一阶段（引擎层）实现计划见 docs/superpowers/plans/2026-12-04-v3.23.0-phase1-engine-layer.md。
 > 关联：`PRD-V3.23.0-MEDIA-QUEUE.md`、`V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`
 
@@ -63,7 +63,7 @@ CLI 的旧行为应保持兼容：视频 `external` 仍是默认；图片目前 
 
 多根目录任务始终保留一个中央 RunId Summary；SourceRoot 模式可以按源根输出分组报告副本，并在中央 Summary 中列出每个子报告的位置。
 
-> **实现现状（V3.29.127）**：`central`（默认，`RunReportPaths.ResolveRoot` 取状态目录同级 `Reports`，默认状态目录下即 `%LOCALAPPDATA%\FFmpegBatchEncoder\Reports`）与 `custom`（`--report-dir` / `RunReportOptions.ReportRoot`）已交付；`source-root` 与快照/配置文件里的持久化 `reportLocation` 设置未做（见 PRD §0）。
+> **实现现状（V3.29.128）**：`central`（默认，`RunReportPaths.ResolveRoot` 取状态目录同级 `Reports`，默认状态目录下即 `%LOCALAPPDATA%\FFmpegBatchEncoder\Reports`）与 `custom`（`--report-dir` / `RunReportOptions.ReportRoot`）已交付；`source-root` 与快照/配置文件里的持久化 `reportLocation` 设置未做（见 PRD §0）。
 
 CLI 现有日志路径保持兼容。桌面端通过 Queue Core 选择中央报告目录，不应该为了同目录媒体输出而自动在每个源文件目录创建 `_logs`。
 
@@ -107,6 +107,8 @@ StartedUtc,CompletedUtc,EngineVersion,ConfigurationSignature,ManifestPath,LogPat
 
 不同媒介不适用的列留空；不把图片的 PSNR/SSIM 填进视频字段或把音频 bitrate 与视频 bitrate 直接汇总。可另有按媒体类型拆分的质量表。
 
+> **实现现状（V3.29.128）**：`jobs.csv` 为上述 45 列、UTF-8 带 BOM。`QpI/QpP` 仅在实际 `rateControl == CQP`（AMF CQP）时填写，`QualityTarget` 在 CQP 下取 `amfQpI`、其余取 `effectiveCrf/quality`；跳过行（`SKIPPED_*` / `IsSkipped` / `State=Skipped`）的 `SavedBytes` / `ReductionPercent` / `CompressionRatio` 留空；`ValidationLevel` 对视频清单按顶层 `structureVerified` / `fullDecodeVerified` / `decodeVerifySkipped` 解析。仍未实现：`EstimatedSeconds` / `EstimateErrorPercent` / `EstimatedOutputBytes` 恒为空、`FrameRate` 视频源与音频 `EngineVersion` 目前恒为空（P3 批次待办）。
+
 ### 4.2 JSONL 事件
 
 每条事件都包含 `timestampUtc`、`runId`、`queueId`、`jobId`、`mediaKind`、`event` 和结构化 `data`。至少记录：
@@ -120,6 +122,8 @@ StartedUtc,CompletedUtc,EngineVersion,ConfigurationSignature,ManifestPath,LogPat
 - `job-complete` / `job-skipped` / `job-failed` / `job-interrupted`
 - `queue-snapshot-saved` / `queue-restored`
 
+> **实现现状（V3.29.128）**：当前 `events.jsonl` 由报告侧合成 `job-*` 生命周期事件（`job-enqueued` / `job-start` / `job-complete` / `job-skipped` / `job-failed` / `job-interrupted` 等），并归一化读取 `queue-events.jsonl` 的队列级事件（如 `add`、`segment-finish`）；引擎过程中的中间阶段事件只保存在 `logs/` 的诊断副本里，不进入 `events.jsonl`。未完成批次（无 `finish`）生成报告时队列事件窗口上界为 `DateTime.MaxValue`，不会吞事件。仍未实现：事件全局乱序整理与读取轮转文件 `queue-events.1.jsonl`（P3 批次待办）。
+
 ### 4.3 Run Summary
 
 Summary 必须包含：
@@ -131,6 +135,8 @@ Summary 必须包含：
 - ETA 预估与实际耗时偏差、平均/中位 FPS、实时倍速（仅视频）。
 - 完整性验证级别和质量指标的覆盖情况。
 - 最差收益、最大收益、文件变大项、低收益跳过项及错误 Top N。
+
+> **实现现状（V3.29.128）**：已实现计数、按媒体类型与全量体积/节省/压缩比、最差/最大收益、变大项、低收益跳过项、错误 Top N、视频平均/中位 FPS 与实时倍速、验证级别分布、GPU 采样摘要与资源节流/主动降质分开计数；V3.29.128 起跳过项不计入 `bytes`、收益极值与变大项（只在 `counts.skipped` / `bytesByKind.*.skipped` / `lowGainSkipped` 单列）。与规范仍有差距：ETA 预估与实际偏差未实现；质量指标覆盖仅到验证级别与编码器参数；`conflict` 计数目前恒为 0；`errors` 会收进取消批次（以消息兜底 `ErrorCode`）；正文之外缺少独立的「运行时间/工具版本」顶层区块（分散在 `environment.json` / `engine-versions.json` / `settings-snapshot.json`）。
 
 ## 5. Sidecar 与 Queue 数据边界
 
@@ -177,6 +183,6 @@ Summary 必须包含：
 - 源目录模式 + Central 报告：媒体旁边有产物和 sidecar，报告只写 Central。
 - [未实现 · V3.29.127] 源目录模式 + SourceRoot 报告：每个源根目录有 `_ffmpeg-reports/<RunId>`，递归扫描排除它。
 - Review Bundle 解压后能查看 summary、CSV、JSONL、参数快照、引擎版本和 manifest 副本。
-- Review Bundle 路径脱敏后不包含用户绝对路径；媒体内容不被打包。
+- Review Bundle 路径脱敏后不包含用户绝对路径（含正斜杠）、`file:///` 内嵌路径、本机机器名与用户名路径段；媒体内容不被打包。
 - 低收益跳过和输出变大结果如实反映在 report，不能计为 Completed/压缩成功。
 - 切换报告路径不改变媒体策略签名，不导致已有视频/图片重新编码。

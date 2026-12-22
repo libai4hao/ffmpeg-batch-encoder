@@ -179,8 +179,6 @@ public sealed partial class QueueService
         }
 
         if (batchDone) StopGpuSampler("batch-done");
-        // V3.29.127 Phase 3：整批收工（含 GPU 成绩回填之后）自动落一份 RunReport；失败只记事件，不回滚编码结果。
-        if (batchDone) TryWriteRunReportBestEffort(batch.Id);
 
         _store.AppendEvent("segment-finish", new
         {
@@ -190,6 +188,10 @@ public sealed partial class QueueService
             status = outcome.Status,
             states = group.Segments.Select(s => s.State.ToString()).ToList()
         });
+
+        // V3.29.127 Phase 3；V3.29.128 移到 segment-finish 之后：自动报告要能包含本批最后一条队列事件。
+        // 整批收工（含 GPU 成绩回填之后）自动落一份 RunReport；失败只记事件，不回滚编码结果。
+        if (batchDone) TryWriteRunReportBestEffort(batch.Id);
 
         Raise($"{DescribeGroup(group)} → {string.Join("/", group.Segments.Select(s => s.State.ToString()).Distinct())}（exit={outcome.ExitCode}）。");
         NotifyChanged();

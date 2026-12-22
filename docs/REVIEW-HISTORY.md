@@ -1553,3 +1553,21 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 **验证**：`dotnet build` 0 警告 0 错误；`selftest --strict-skip` 285 PASS / 0 FAIL / 0 SKIP；`selftest --engines` 308 PASS / 0 FAIL / 0 SKIP；`Test-Docs-Consistency.ps1` 149/149；全量流水线（`Invoke-Pipeline.ps1 -SkipPublish -WithEngines -KeepGoing`，日志 `%TEMP%\fbe-pipeline-v329127b`）64/65 通过，唯一 `Test-Publish-Bundle.ps1` 失败是解压目录同名 `bundle` 目录把 `bundle` 命令吃成入队路径；已在 `Program.Parse` 让 `report` / `bundle` 显式命令优先于路径判定，修复后单独复跑 `Test-Publish-Bundle.ps1` 全绿（退出码 0）。
 
 **仍未做**：Phase 4 真实素材质量基准/真机矩阵项；`ReportLocation` 的 SourceRoot 模式与持久化配置。
+
+## V3.29.128 评审批次 1：RunReport / Review Bundle 加固（2026-12-23）
+
+**来源**：2026-12-22 对 V3.29.127 报告链路的代码评审（1 P1 / 6 P2 / 12 P3）与 2026-12-23 复核（全部成立、零撤回；原 P3-2 报告目录不清理升级为 P2-7，P2-2 扩展到非 AMF 行也填 QpI/QpP，新增 P3-13~P3-15）。本次执行批次 1（V3.29.128）。
+
+**落地**：
+- **P1-1 脱敏**：`ReviewBundleExporter` 扫描正则覆盖 `C:/...` 正斜杠盘符路径（带字母数字前界）与 `file:///C:/...`，JSON 字符串内嵌绝对路径同样收集替换；`SanitizeString` 末尾新增 `RedactHostAndUser`：本机 `Environment.MachineName`（长度 ≥3，字母数字边界）→ `<host>`，`\Users\<本机用户名>\` 路径段 → `\Users\<user>\`。
+- **P2-1 未完成批次事件**：`BuildEventsJsonl` 无 `finish` 时不再 `DateTime.MaxValue.AddSeconds(5)` 溢出，窗口上界直接取 `DateTime.MaxValue`，运行中/挂起批次生成报告不再吞掉队列事件。
+- **P2-2 / P2-3 质量列与验证级别**：`ReadManifest` 仅在 `rateControl` 为 `CQP`（忽略大小写）时读 `amfQpI/amfQpP` 为 `QpI/QpP` 并让 `QualityTarget` 取 `amfQpI`，非 CQP 行 `QpI/QpP` 留空、`QualityTarget` 走 `effectiveCrf/quality/...`；`BuildJobRow` 删除 QpI/QpP 向批次设置的回退；视频清单验证级别改按顶层 `structureVerified/fullDecodeVerified/decodeVerifySkipped` 推导 `STRUCTURE_ONLY/FULL_DECODE`（`validationVersion` 是数字，不再走 String 分支）。
+- **P2-4 统计口径**：`BuildJobRow` 统一 `isSkipped`（`segment.IsSkipped` / `SKIPPED*` / `State=Skipped`），跳过或缺字节时 `SavedBytes/ReductionPercent/CompressionRatio` 为空；`bytes` 汇总、`bestGain`/`worstGain`/`largerThanSource` 排除跳过项；`bytesByKind[kind]` 增 `skipped` 计数；Markdown 体积段写明口径、显示 `跳过 N`，新增 `Mdy` 用 invariant 格式化并转义 `|`/换行。
+- **P2-5 CSV BOM**：`WriteFile` 对 `.csv` 使用 `UTF8Encoding(true)`（带 BOM），其余文件保持无 BOM；临时文件名加 GUID 后缀。
+- **P2-7 重生成清理与日志作用域**：`Write` 开头重建 `reportDir/logs`、`reportDir/manifests`（删除失败仅 warning）；`CopyLogs` 收集本次实际拷贝文件，`ClassifyResourceEvents` 只扫这些文件；`CopyManifests` 同名副本冲突时按 `-2/-3` 加后缀。
+- **P3-1 顺手项**：`QueueService.Worker` 的自动报告移到 `AppendEvent("segment-finish", ...)` 之后；`BuildEngineVersionsDocument`、`QueueElapsedSeconds`、`BuildJobRow` 去掉未用参数。
+- **自检与文档**：`SelfTest.Report.cs` 9→13 项（夹具换真实视频清单字段；新增 CRF 质量列/验证级别、跳过项统计、重生成清理与 BOM、未完成批次事件 4 项；脱敏断言扩到正斜杠/`file:///`/机器名/用户名段）；`CoreCheckCount` 285→289、`EngineCheckCount` 308→312；`OUTPUT-AND-REVIEW-ARTIFACTS.md`、`CLI-AND-TUI-USAGE.md`、`queue/README.md`、`CODE-MAP.md`、`ARCHITECTURE-V3.30.md`、`QUICKSTART.md`、`README.md`、`VERSION.txt`、`PROJECT-PLAN.md`、`ENV-VERIFICATION-MATRIX.md`、`PRD-V3.23.0-MEDIA-QUEUE.md`、`ISSUES.md` 同步 V3.29.128。
+
+**验证**：`dotnet build` 0 警告 0 错误；`selftest --strict-skip` 289 PASS / 0 FAIL / 0 SKIP；`selftest --engines` 312 PASS / 0 FAIL / 0 SKIP；`Test-Docs-Consistency.ps1` 149/149。
+
+**仍未做**：批次 2（P2-6 内存/UI 线程阻塞）、批次 3（P3-3~P3-15）；`ReportLocation` 的 SourceRoot/持久化配置；Phase 4 真实素材/真机项。
