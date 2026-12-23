@@ -2,8 +2,7 @@
 
 > V3.29.2 已解决并移入 CHANGELOG：P-001（复制音频流归因 + `-AudioFallback`）。
 
-本文件存放**自包含任务书**：每条都是完整上下文 + 目标 + 约束 + 验收，复制代码块整段粘贴给 Agent 即可执行，不需要额外解释。
-解决问题后把条目移到 `CHANGELOG.md`，此文件只保留未解决的。
+本文件存放**自包含任务书**：未解决任务，以及少量因被其他文档引用为历史出处而留档的已解决任务（标题旁标注「已解决」）。解决问题后以 `CHANGELOG.md` 为准，本文件只保留未解决项；留档项不再承接新工作。
 
 ---
 
@@ -43,7 +42,7 @@
 
 ---
 
-## P-003 温控守护 × GPU 利用率节流组合真机矩阵
+## P-003 温控守护 × GPU 利用率节流组合真机矩阵（已解决，留档）
 
 **状态：已解决（V3.29.122，2026-12-14）。** 真机矩阵 6 场景收官（对照 A/B + 四交错场景，真 4K 负载、温度侧探针桩），断言 25/25 全过：S2 先温控后节流双守护同时动作（thermalPause=1、gpuPause=2）、两侧上限互不重置；S3 温度恢复后照常走占空比；S4 取消路径 result.json/CSV 记账完整、无 `.partial` 发布、进程树回收。过程中发现并修复引擎缺陷：引擎启用 GpuUtil 时点源 `Measure-Gpu-Counters.ps1 -LibraryOnly`，其参数块默认值覆盖引擎侧 `ThermalProbeCommand`/`ThermalProbeArguments`/`ThermalJsonField`，探针被静默清空、温度保护失效（修复前该组合必报 `thermal-sensor-missing`）；修复为点源前快照、点源后写回。自动化断言沉淀进 `Test-Thermal-Guard.ps1`（36→41 项），详见 CHANGELOG V3.29.122。
 
@@ -77,7 +76,7 @@
 
 ---
 
-## P-004 QueueStore 坏快照隔离文件名防同秒碰撞
+## P-004 QueueStore 坏快照隔离文件名防同秒碰撞（已解决，留档）
 
 **状态：已解决（V3.29.122）。** `QuarantineLocked` 改毫秒时间戳（`yyyyMMddHHmmssfff`）、重名追加 `-2`/`-3` 序号、`File.Move` 改 `overwrite: false` 不再覆盖同秒第一份；文件名仍按时间排序友好。selftest 新增“同秒两次隔离互不覆盖”断言，核心 271→272 / `--engines` 294→295。
 
@@ -89,10 +88,10 @@
 
 ---
 
-## P-005 结构性重构 Phase 1：拆分 Compress-Video.ps1（外部行为不变）
+## P-005 结构性重构 Phase 1：拆分 Compress-Video.ps1（外部行为不变）（已解决，留档）
 
 '
-进度（2026-12-20，V3.29.125）：**Phase 1 全部拆分已交付**——`Compress-Video.ps1` 5,076→1,031 行 / 78 个函数到 `lib\video` 11 模块；`Compress-Image.ps1` 2,819→1,165 行 / 50 个函数到 `lib\image` 11 模块；`Compress-Audio.ps1` 1,028→526 行 / 24 个函数到 `lib\audio` 6 模块；`Measure-Gpu-Counters.ps1` 963→406 行 / 14 个顶层函数到 `lib\gpu` 2 模块；`lib\Fbe.Common.ps1` 782→42 行兼容入口 / 25 个函数到 `lib\common` 6 模块。四个入口顶层排序点源，外部 CLI/参数/输出/清单/事件不变（音频/图片同素材旧/新产物 SHA-256 相同，视频见 V3.29.124），新增 4 个模块边界测试（14/14/14/15 项），文档契约 149 项、`Test-*.ps1` 65 个、selftest 276/299 不变。**Phase 2 已交付（V3.29.126）**：`QueueService` 拆出 5 个 partial（主文件 320 行），`EngineRunner` 拆出 5 个协作类（主文件 628 行），`SelfTest.cs` 拆为 6 个 partial，评估 3.4 公开可变访问器改深拷副本 + `progressSync` 将进度写入收进 `_gate`；selftest 276/299、文档契约 149、`Test-*.ps1` 65 个不变。**Phase 3 已交付（V3.29.127）**：`RunReport`（`run-summary.json/.md`、`jobs.csv`、`events.jsonl`、`environment.json`、`settings-snapshot.json`、`engine-versions.json`、`logs/`、`manifests/`）、`ReviewBundleExporter`（媒体永不打包 + `--sanitize` 路径脱敏）、Worker 批次收工/整批取消自动生成、CLI `report`/`bundle`、TUI `Ctrl+B`；selftest 285/308。**Phase 4 部分**：报告把资源节流（`thermal-*` / `gpu-util-pause|wait|duty*`）与主动降质（`gpu-util-downshift` / `low-gain-retry`）分开计数；真实素材质量基准集、AMF CQP vs x265 CRF 对照、图片内存曲线与真机矩阵仍待真实素材/另一台 Windows，见 `docs/ENV-VERIFICATION-MATRIX.md`。**仍待办**：Phase 4 真实素材/真机项与 `ReportLocation` 的 SourceRoot/持久化配置。**V3.29.128（2026-12-23）评审批次 1 修复**：脱敏扩到正斜杠/`file:///`/机器名/用户名段；未完成批次队列事件上界修复；`QpI/QpP` 仅 AMF CQP、`QualityTarget` 按速率控制、视频清单验证级别按扁平布尔字段；跳过项单列统计；`jobs.csv` 带 BOM；重生成清理 `logs/`、`manifests/` 并只统计本次拷贝日志；Worker 自动报告移到 `segment-finish` 之后；selftest 289/312。批次 2（P2-6 阻塞内存/UI 线程）与批次 3（P3-3~P3-15）待办。
+进度（2026-12-20，V3.29.125）：**Phase 1 全部拆分已交付**——`Compress-Video.ps1` 5,076→1,031 行 / 78 个函数到 `lib\video` 11 模块；`Compress-Image.ps1` 2,819→1,165 行 / 50 个函数到 `lib\image` 11 模块；`Compress-Audio.ps1` 1,028→526 行 / 24 个函数到 `lib\audio` 6 模块；`Measure-Gpu-Counters.ps1` 963→406 行 / 14 个顶层函数到 `lib\gpu` 2 模块；`lib\Fbe.Common.ps1` 782→42 行兼容入口 / 25 个函数到 `lib\common` 6 模块。四个入口顶层排序点源，外部 CLI/参数/输出/清单/事件不变（音频/图片同素材旧/新产物 SHA-256 相同，视频见 V3.29.124），新增 4 个模块边界测试（14/14/14/15 项），文档契约 149 项、`Test-*.ps1` 65 个、selftest 276/299 不变。**Phase 2 已交付（V3.29.126）**：`QueueService` 拆出 5 个 partial（主文件 320 行），`EngineRunner` 拆出 5 个协作类（主文件 628 行），`SelfTest.cs` 拆为 6 个 partial，评估 3.4 公开可变访问器改深拷副本 + `progressSync` 将进度写入收进 `_gate`；selftest 276/299、文档契约 149、`Test-*.ps1` 65 个不变。**Phase 3 已交付（V3.29.127）**：`RunReport`（`run-summary.json/.md`、`jobs.csv`、`events.jsonl`、`environment.json`、`settings-snapshot.json`、`engine-versions.json`、`logs/`、`manifests/`）、`ReviewBundleExporter`（媒体永不打包 + `--sanitize` 路径脱敏）、Worker 批次收工/整批取消自动生成、CLI `report`/`bundle`、TUI `Ctrl+B`；selftest 285/308。**Phase 4 部分**：报告把资源节流（`thermal-*` / `gpu-util-pause|wait|duty*`）与主动降质（`gpu-util-downshift` / `low-gain-retry`）分开计数；真实素材质量基准集、AMF CQP vs x265 CRF 对照、图片内存曲线与真机矩阵仍待真实素材/另一台 Windows，见 `docs/ENV-VERIFICATION-MATRIX.md`。**仍待办**：Phase 4 真实素材/真机项与 `ReportLocation` 的 SourceRoot/持久化配置。**V3.29.128（2026-12-23）评审批次 1 修复**：脱敏扩到正斜杠/`file:///`/机器名/用户名段；未完成批次事件窗口修复（有活动段不设上界，全部段终态才按最后 FinishedUtc + 5s 收口）；`QpI/QpP` 仅 AMF CQP、`QualityTarget` 按速率控制、视频清单验证级别按扁平布尔字段；跳过项单列统计；`jobs.csv` 带 BOM；重生成清理 `logs/`、`manifests/` 并只统计本次拷贝日志；Worker 自动报告移到 `segment-finish` 之后；selftest 289/312。批次 2（P2-6 阻塞内存/UI 线程）与批次 3（P3-3~P3-15）待办。
 '
 
 ```text

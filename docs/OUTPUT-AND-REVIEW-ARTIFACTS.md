@@ -122,7 +122,7 @@ StartedUtc,CompletedUtc,EngineVersion,ConfigurationSignature,ManifestPath,LogPat
 - `job-complete` / `job-skipped` / `job-failed` / `job-interrupted`
 - `queue-snapshot-saved` / `queue-restored`
 
-> **实现现状（V3.29.128）**：当前 `events.jsonl` 由报告侧合成 `job-*` 生命周期事件（`job-enqueued` / `job-start` / `job-complete` / `job-skipped` / `job-failed` / `job-interrupted` 等），并归一化读取 `queue-events.jsonl` 的队列级事件（如 `add`、`segment-finish`）；引擎过程中的中间阶段事件只保存在 `logs/` 的诊断副本里，不进入 `events.jsonl`。未完成批次（无 `finish`）生成报告时队列事件窗口上界为 `DateTime.MaxValue`，不会吞事件。仍未实现：事件全局乱序整理与读取轮转文件 `queue-events.1.jsonl`（P3 批次待办）。
+> **实现现状（V3.29.128）**：当前 `events.jsonl` 由报告侧合成 `job-*` 生命周期事件（`job-enqueued` / `job-start` / `job-complete` / `job-skipped` / `job-failed` / `job-interrupted` 等），并归一化读取 `queue-events.jsonl` 的队列级事件（如 `add`、`segment-finish`）；引擎过程中的中间阶段事件只保存在 `logs/` 的诊断副本里，不进入 `events.jsonl`。未完成批次（仍有 Pending/Running 活动段，`HasActiveSegments()` 为真）生成报告时不设队列事件窗口上界，不会吞事件；全部段到终态后才按最后 `FinishedUtc + 5s` 收口。仍未实现：事件全局乱序整理与读取轮转文件 `queue-events.1.jsonl`（P3 批次待办）。
 
 ### 4.3 Run Summary
 
