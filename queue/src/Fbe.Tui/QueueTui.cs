@@ -1140,19 +1140,30 @@ public static class QueueTui
             }
 
             /// <summary>Ctrl+B（V3.29.127 Phase 3）：按当前/最新批次生成 RunReport 并导出 Review Bundle。</summary>
+            /// <remarks>V3.29.129：生成报告 + 打包 zip 放到线程池，不阻塞 TUI 输入线程；完成后把结果写进消息区。</remarks>
+            Task? exportBundleTask = null;
             void ExportReviewBundle()
             {
-                try
+                if (exportBundleTask is { IsCompleted: false })
                 {
-                    var result = service.ExportReviewBundle();
-                    PushMessage(result.Ok
-                        ? $"复盘包已导出：{result.ZipPath}（{result.EntryCount} 个文件）"
-                        : $"导出复盘包失败：{result.Error}");
+                    PushMessage("复盘包还在生成中，请稍候…");
+                    return;
                 }
-                catch (Exception ex)
+                PushMessage("正在生成复盘报告并导出复盘包…");
+                exportBundleTask = Task.Run(() =>
                 {
-                    PushMessage($"导出复盘包失败：{ex.Message}");
-                }
+                    try
+                    {
+                        var result = service.ExportReviewBundle();
+                        PushMessage(result.Ok
+                            ? $"复盘包已导出：{result.ZipPath}（{result.EntryCount} 个文件）"
+                            : $"导出复盘包失败：{result.Error}");
+                    }
+                    catch (Exception ex)
+                    {
+                        PushMessage($"导出复盘包失败：{ex.Message}");
+                    }
+                });
             }
 
             /// <summary>Ctrl+L（汇总页也可按 L）：打开本批的引擎日志目录（jobId 那层），没有就退到 jobs/ 根。</summary>

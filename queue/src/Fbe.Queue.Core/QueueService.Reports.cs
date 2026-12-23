@@ -64,6 +64,13 @@ public sealed partial class QueueService
     /// <summary>Worker 收尾/整批取消时后台生成报告；任何异常只记事件，不影响队列主流程。</summary>
     internal void TryWriteRunReportBestEffort(string batchId)
     {
+        // V3.29.129：报告要读日志、探测引擎版本（最坏 3s）并落盘，不在 worker / UI 线程上同步做，
+        // 丢到线程池后立刻返回；异常仍只记 run-report-failed 事件。
+        _ = Task.Run(() => WriteRunReportBestEffortNow(batchId));
+    }
+
+    private void WriteRunReportBestEffortNow(string batchId)
+    {
         try
         {
             var result = GenerateReport(batchId, null, probeEngines: true);

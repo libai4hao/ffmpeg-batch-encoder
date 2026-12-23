@@ -1187,13 +1187,28 @@ public static class RunReportWriter
 
     private static IEnumerable<string> SafeReadLines(string path)
     {
+        FileStream stream;
         try
         {
-            return File.ReadLines(path, Encoding.UTF8).ToArray();
+            // V3.29.129：流式逐行读（原先 File.ReadLines().ToArray() 会把整份文件先读进内存）；
+            // 共享读避免队列进程正在写事件文件时整份读空。
+            stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         }
         catch
         {
-            return Array.Empty<string>();
+            yield break;
+        }
+        using (stream)
+        using (var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+        {
+            while (true)
+            {
+                string? line;
+                try { line = reader.ReadLine(); }
+                catch { yield break; }
+                if (line is null) yield break;
+                yield return line;
+            }
         }
     }
 
@@ -1233,26 +1248,36 @@ internal static class EngineVersionProbe
 
     private static IReadOnlyList<EngineVersionInfo> Detect()
     {
-        var list = new List<EngineVersionInfo>();
-        foreach (var (name, file, args) in new[]
-                 {
-                     ("ffmpeg", "ffmpeg", "-version"),
-                     ("ffprobe", "ffprobe", "-version"),
-                     ("libvips", "vips", "--version")
-                 })
+        // V3.29.129：三个探测并发跑，最坏等待从 3×3s 降到 1×3s；结果仍按固定顺序输出。
+        var probes = new[]
         {
-            var version = TryRun(file, args, out var resolvedPath);
-            if (!string.IsNullOrWhiteSpace(version))
+            ("ffmpeg", "ffmpeg", "-version"),
+            ("ffprobe", "ffprobe", "-version"),
+            ("libvips", "vips", "--version")
+        };
+        var tasks = probes.Select(p => Task.Run(() =>
+        {
+            var (version, resolvedPath) = TryRun(p.Item2, p.Item3);
+            return string.IsNullOrWhiteSpace(version)
+                ? null
+                : new EngineVersionInfo { Name = p.Item1, Version = version, Path = resolvedPath ?? p.Item2, Source = "probe" };
+        })).ToArray();
+        try { Task.WaitAll(tasks); } catch { /* 单个探测异常不影响其余 */ }
+        var list = new List<EngineVersionInfo>();
+        foreach (var task in tasks)
+        {
+            try
             {
-                list.Add(new EngineVersionInfo { Name = name, Version = version, Path = resolvedPath ?? file, Source = "probe" });
+                if (task.IsCompletedSuccessfully && task.Result is { } info) list.Add(info);
             }
+            catch { /* 忽略单个探测失败 */ }
         }
         return list;
     }
 
-    private static string? TryRun(string file, string args, out string? resolvedPath)
+    private static (string? Version, string? Path) TryRun(string file, string args)
     {
-        resolvedPath = null;
+        string? resolvedPath = null;
         try
         {
             var psi = new ProcessStartInfo(file, args)
@@ -1263,23 +1288,23 @@ internal static class EngineVersionProbe
                 CreateNoWindow = true
             };
             using var process = Process.Start(psi);
-            if (process is null) return null;
+            if (process is null) return (null, null);
             try { resolvedPath = process.MainModule?.FileName; } catch { /* 尽力而为 */ }
             var stdout = process.StandardOutput.ReadToEndAsync();
             var stderr = process.StandardError.ReadToEndAsync();
             if (!process.WaitForExit(3000))
             {
                 try { process.Kill(true); } catch { /* 尽力而为 */ }
-                return null;
+                return (null, null);
             }
             var text = stdout.GetAwaiter().GetResult();
             if (string.IsNullOrWhiteSpace(text)) text = stderr.GetAwaiter().GetResult();
             var first = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
-            return first is { Length: > 200 } ? first[..200] : first;
+            return (first is { Length: > 200 } ? first[..200] : first, resolvedPath);
         }
         catch
         {
-            return null;
+            return (null, null);
         }
     }
 }
@@ -1340,28 +1365,22 @@ public static class ReviewBundleExporter
                 .OrderBy(f => f.Relative, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            var contents = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (full, relative) in files)
-            {
-                contents[relative] = File.ReadAllBytes(full);
-            }
-
+            // V3.29.129：不再把所有文件一次 ReadAllBytes 进内存（大日志/大量日志时内存随报告体积线性涨）。
+            // 脱敏要先扫全部文本拿路径集合，所以分两遍按文件流式处理：第一遍逐个文本文件读入扫描后丢弃，
+            // 第二遍打包时再逐个读/改写/流式拷贝，峰值内存只与最大单文件相当。
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (sanitizePaths)
             {
-                var paths = CollectAbsolutePaths(contents);
-                var map = paths.ToDictionary(p => p, SanitizePathValue, StringComparer.OrdinalIgnoreCase);
-                foreach (var key in contents.Keys.ToList())
+                var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (full, relative) in files)
                 {
-                    var ext = Path.GetExtension(key);
-                    if (!TextExtensions.Contains(ext)) continue;
-                    var text = Encoding.UTF8.GetString(contents[key]);
-                    text = ext.Equals(".json", StringComparison.OrdinalIgnoreCase)
-                        ? SanitizeJson(text, map)
-                        : ext.Equals(".jsonl", StringComparison.OrdinalIgnoreCase)
-                            ? SanitizeJsonLines(text, map)
-                            : SanitizePlainText(text, map);
-                    contents[key] = new UTF8Encoding(false).GetBytes(text);
+                    if (!TextExtensions.Contains(Path.GetExtension(relative))) continue;
+                    string text;
+                    try { text = File.ReadAllText(full, Encoding.UTF8); }
+                    catch { continue; }
+                    CollectAbsolutePathsFromText(relative, text, paths);
                 }
+                foreach (var p in paths) map[p] = SanitizePathValue(p);
             }
 
             var temp = zipPath + ".tmp";
@@ -1369,12 +1388,34 @@ public static class ReviewBundleExporter
             using (var stream = new FileStream(temp, FileMode.Create, FileAccess.ReadWrite))
             using (var archive = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: false))
             {
-                foreach (var kv in contents)
+                foreach (var (full, relative) in files)
                 {
-                    var entry = archive.CreateEntry(kv.Key, CompressionLevel.Optimal);
+                    var ext = Path.GetExtension(relative);
+                    byte[]? sanitizedBytes = null;
+                    if (sanitizePaths && TextExtensions.Contains(ext))
+                    {
+                        string text;
+                        try { text = File.ReadAllText(full, Encoding.UTF8); }
+                        catch { continue; }
+                        text = ext.Equals(".json", StringComparison.OrdinalIgnoreCase)
+                            ? SanitizeJson(text, map)
+                            : ext.Equals(".jsonl", StringComparison.OrdinalIgnoreCase)
+                                ? SanitizeJsonLines(text, map)
+                                : SanitizePlainText(text, map);
+                        sanitizedBytes = new UTF8Encoding(false).GetBytes(text);
+                    }
+                    var entry = archive.CreateEntry(relative, CompressionLevel.Optimal);
                     using var entryStream = entry.Open();
-                    entryStream.Write(kv.Value, 0, kv.Value.Length);
-                    result.Entries.Add(kv.Key);
+                    if (sanitizedBytes is not null)
+                    {
+                        entryStream.Write(sanitizedBytes, 0, sanitizedBytes.Length);
+                    }
+                    else
+                    {
+                        using var source = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        source.CopyTo(entryStream, 81920);
+                    }
+                    result.Entries.Add(relative);
                 }
             }
             File.Move(temp, zipPath, overwrite: true);
@@ -1391,55 +1432,48 @@ public static class ReviewBundleExporter
         }
     }
 
-    private static HashSet<string> CollectAbsolutePaths(Dictionary<string, byte[]> contents)
+    private static void CollectAbsolutePathsFromText(string relative, string text, HashSet<string> paths)
     {
-        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        void ScanText(string text)
+        void ScanText(string content)
         {
-            foreach (Match match in DrivePathRegex.Matches(text))
+            foreach (Match match in DrivePathRegex.Matches(content))
             {
                 var candidate = StripTrailingPunctuation(match.Value);
                 if (LooksAbsolute(candidate)) paths.Add(candidate);
             }
-            foreach (Match match in UncPathRegex.Matches(text))
+            foreach (Match match in UncPathRegex.Matches(content))
             {
                 var candidate = StripTrailingPunctuation(match.Value);
                 if (LooksAbsolute(candidate)) paths.Add(candidate);
             }
         }
 
-        foreach (var kv in contents)
+        var ext = Path.GetExtension(relative);
+        if (ext.Equals(".json", StringComparison.OrdinalIgnoreCase))
         {
-            var ext = Path.GetExtension(kv.Key);
-            if (!TextExtensions.Contains(ext)) continue;
-            var text = Encoding.UTF8.GetString(kv.Value);
-            if (ext.Equals(".json", StringComparison.OrdinalIgnoreCase))
+            try
             {
-                try
-                {
-                    var node = JsonNode.Parse(text);
-                    CollectFromNode(node, paths);
-                }
-                catch
-                {
-                    ScanText(text);
-                }
+                var node = JsonNode.Parse(text);
+                CollectFromNode(node, paths);
             }
-            else if (ext.Equals(".jsonl", StringComparison.OrdinalIgnoreCase))
-            {
-                foreach (var line in text.Split('\n'))
-                {
-                    if (string.IsNullOrWhiteSpace(line)) continue;
-                    try { CollectFromNode(JsonNode.Parse(line), paths); }
-                    catch { ScanText(line); }
-                }
-            }
-            else
+            catch
             {
                 ScanText(text);
             }
         }
-        return paths;
+        else if (ext.Equals(".jsonl", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var line in text.Split('\n'))
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                try { CollectFromNode(JsonNode.Parse(line), paths); }
+                catch { ScanText(line); }
+            }
+        }
+        else
+        {
+            ScanText(text);
+        }
     }
 
     private static void CollectFromNode(JsonNode? node, HashSet<string> paths)
