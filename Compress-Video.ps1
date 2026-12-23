@@ -303,7 +303,12 @@ if ($VerifyThreads -eq -1) {
 }
 
 # 日志里要一眼看出"是自动推导出来的还是人手填的"，以及 0 表示交给 ffmpeg 而不是 0 个线程。
-$threadBudgetNote = if ($null -ne $script:ThreadBudgetPlan) { "（自动:预算$($script:ThreadBudgetPlan.Budget)=$($script:ThreadBudgetPlan.DecoderThreads)+$($script:ThreadBudgetPlan.FilterThreads)）" } else { '' }
+# V3.29.130（复核 P3-2）：只有一侧是自动时不能把整份预算推导值（d+f）当成实际值——未自动的那一侧可能是显式固定值
+# 或 0（交 FFmpeg 全核）；此时只报预算 N 与本侧推导值，并注明另一侧是显式值。双侧都自动才写「预算N=d+f」。
+$threadBudgetNote = if ($null -eq $script:ThreadBudgetPlan) { '' }
+elseif ($script:DecoderThreadsAuto -and $script:FilterThreadsAuto) { "（自动:预算$($script:ThreadBudgetPlan.Budget)=$($script:ThreadBudgetPlan.DecoderThreads)+$($script:ThreadBudgetPlan.FilterThreads)）" }
+elseif ($script:DecoderThreadsAuto) { "（自动:预算$($script:ThreadBudgetPlan.Budget)，仅解码=$($script:ThreadBudgetPlan.DecoderThreads)；滤镜为显式值）" }
+else { "（自动:预算$($script:ThreadBudgetPlan.Budget)，仅滤镜=$($script:ThreadBudgetPlan.FilterThreads)；解码为显式值）" }
 $threadText = @{
     Decoder = if ($DecoderThreads -gt 0) { "$DecoderThreads" + $(if ($script:DecoderThreadsAuto) { $threadBudgetNote } else { '' }) } else { 'ffmpeg 默认(全部核)' }
     Filter  = if ($FilterThreads -gt 0) { "$FilterThreads" + $(if ($script:FilterThreadsAuto) { $threadBudgetNote } else { '' }) } else { 'ffmpeg 默认(全部核)' }

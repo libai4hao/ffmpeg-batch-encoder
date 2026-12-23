@@ -1607,3 +1607,9 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - **仍未做**：图片 anchor top-K 探测（留到 100MP / 多 Worker 真机测量）；真实素材的 `-LowGainRetries 0` 收益损失评估。
 
 **仍未做**：图片 anchor top-K 与 -LowGainRetries 0 真实素材评估；真实 100MP 图片与多 Worker 峰值曲线；`-LowGainRetries 0` 的真实素材收益损失评估；`X265Pools` 若未来要进预算须先解耦指纹（改默认值或版本化指纹）。
+
+**复核待办收尾（P3-2 / P3-3，2026-12-24 追加）**：
+
+- **P3-2 线程日志单侧自动文案**：`Compress-Video.ps1` 的 `$threadBudgetNote` 按自动侧分三种：双侧自动「（自动:预算N=d+f）」；仅解码自动「（自动:预算N，仅解码=d；滤镜为显式值）」；仅滤镜自动「（自动:预算N，仅滤镜=f；解码为显式值）」。未自动一侧可能是固定值或 0（交给 FFmpeg 全核），不再被预算推导值冒充实测口径；不改任何传给 FFmpeg 的参数。`Test-Media-Contract.ps1` 的 `$threadAutoLog` 断言同步要求「仅解码=/仅滤镜=」标注存在（69 项不变），`docs/CODE-MAP.md` 参数表备注同步。
+- **P3-3 F10 低收益重试补 3 次档**：`QueueTui.cs` 的 `set-retry` 选择器由 3 项扩为 4 项（0 / 1 / 2 / 3 次），回显 `Math.Clamp(..., 0, 3)`，`set-retry` 接受 `index 0..3`；与引擎 `-LowGainRetries` `ValidateRange(0,3)` 及 README/queue README「0~3」一致。
+- **验证**：Release 构建 0 警告 0 错误；`selftest --strict-skip` 294 PASS；`Test-Docs-Consistency.ps1` 149/149；`Test-Media-Contract.ps1` 69/69；`Test-Queue-Machine-Interface.ps1` 38/38；`Test-Queue-History.ps1` 14/14；`Test-Video-Module-Split.ps1` 16/16。

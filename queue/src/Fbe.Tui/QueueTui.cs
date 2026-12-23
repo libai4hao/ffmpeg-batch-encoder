@@ -809,12 +809,15 @@ public static class QueueTui
                             }, string.Equals(service.ViewSnapshot().Defaults.VideoCoverPolicy, "overwrite", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
                             return;
                         case 7:
+                            // V3.29.130（复核 P3-3）：引擎 -LowGainRetries 是 ValidateRange(0,3)，README 与队列说明也写 0~3，
+                            // 这里此前只给到 2 次，配置成 3 的用户在 F10 里看不到、也选不到第 4 项。
                             OpenPicker("set-retry", "收益不足时自动更激进重试几次：", new[]
                             {
                                 "1. 0 次（关闭：编完不达标直接丢弃）",
                                 "2. 1 次",
-                                "3. 2 次（默认：AMF QP +4 / x265 CRF +3）"
-                            }, Math.Clamp(service.ViewSnapshot().Defaults.VideoLowGainRetries, 0, 2));
+                                "3. 2 次（默认：AMF QP +4 / x265 CRF +3）",
+                                "4. 3 次"
+                            }, Math.Clamp(service.ViewSnapshot().Defaults.VideoLowGainRetries, 0, 3));
                             return;
                         case 8:
                             OpenPicker("set-thermal", "温度保护（长批次过热时暂停，而不是硬跑到底）：", new[]
@@ -1029,9 +1032,9 @@ public static class QueueTui
 
                 if (purpose == "set-retry")
                 {
-                    if (index is >= 0 and <= 2)
+                    if (index is >= 0 and <= 3)
                     {
-                        // 选项顺序就是次数本身（0 / 1 / 2），省掉一张对照表。
+                        // 选项顺序就是次数本身（0 / 1 / 2 / 3），省掉一张对照表。
                         service.UpdateDefaults(d => d.VideoLowGainRetries = index);
                         ReopenSettings($"低收益重试 → {RetryText(index)}");
                         return;
