@@ -25,6 +25,7 @@ function Test-OutputMatchesPlan {
         [int]$SubtitleCount,
         [bool]$NoDecodeVerify,
         [int]$VerifyTimeoutSeconds,
+        [int]$VerifyThreads = 0,
         [bool]$NoProgress,
         [int]$Index,
         [int]$Total,
@@ -43,6 +44,7 @@ function Test-OutputMatchesPlan {
     $colorSpace = $ColorSpace; $transferTagDropped = $TransferTagDropped
     $duration = $Duration; $fps = $Fps; $audioCount = $AudioCount; $subtitleCount = $SubtitleCount
     $NoDecodeVerify = $NoDecodeVerify; $VerifyTimeoutSeconds = $VerifyTimeoutSeconds
+    $VerifyThreads = $VerifyThreads
     $NoProgress = $NoProgress; $Index = $Index; $Total = $Total; $base = $Base
         $outProbe = Get-Probe $temp
         $outProbeStreams = @(Get-ObjectField $outProbe "streams" @())
@@ -140,9 +142,12 @@ function Test-OutputMatchesPlan {
             # 全解码验证的合理上限随媒体时长走：1.5 倍实时足够宽松（解码通常快于实时），
             # 但坏盘/断开的网络共享不会因为"视频很长"就该等一小时。
             $verifyLimit = Resolve-StageTimeout -Configured $VerifyTimeoutSeconds -DurationSeconds ([double]$Duration) -Factor 1.5 -Minimum 120
-            Write-Log "执行完整视频/音频解码回归检查：$base" "INFO" "decode-verify-start" @{ source=$File.FullName; temp=$temp; verifyTimeoutSeconds=$verifyLimit; configured=$VerifyTimeoutSeconds }
+            # V3.29.130：验证解码限线程（-threads 在 -i 之前；0/自动推导为 0 时不传 = ffmpeg 默认全核）。
+            $verifyThreadArgs = @(Get-DecodeVerifyThreadArgs -Threads $VerifyThreads)
+            $verifyThreadsEffective = if ($verifyThreadArgs.Count -gt 0) { [int]$verifyThreadArgs[1] } else { 0 }
+            Write-Log "执行完整视频/音频解码回归检查：$base" "INFO" "decode-verify-start" @{ source=$File.FullName; temp=$temp; verifyTimeoutSeconds=$verifyLimit; configured=$VerifyTimeoutSeconds; verifyThreads=$verifyThreadsEffective }
             if (-not $NoProgress) { Write-Progress -Id 2 -ParentId 1 -Activity "完整解码验证" -Status "正在完整读取视频和音频流；大文件可能需要较长时间" -PercentComplete 0 }
-            $decodeCheck = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$temp,"-map","0:v:0","-map","0:a?","-f","null","NUL") $script:LogFile -TimeoutSeconds $verifyLimit
+            $decodeCheck = Invoke-LoggedNative $script:FFmpeg (@("-nostdin","-v","error","-xerror") + $verifyThreadArgs + @("-i",$temp,"-map","0:v:0","-map","0:a?","-f","null","NUL")) $script:LogFile -TimeoutSeconds $verifyLimit
             if ($decodeCheck.TimedOut) {
                 Write-Log "完整解码检查超时（$verifyLimit 秒），输出未提交：$($File.FullName)" "ERROR" "decode-verify-timeout" @{ source=$File.FullName; temp=$temp; verifyTimeoutSeconds=$verifyLimit; configured=$VerifyTimeoutSeconds }
                 throw "完整解码检查超时（$verifyLimit 秒）：疑似坏盘、网盘断连或解码器卡死，输出未提交；-VerifyTimeoutSeconds 0 可关闭、-1 为按时长自动"
@@ -420,9 +425,14 @@ function Test-ExistingOutput {
                     $existingDecodePassed = $true
                     $existingDecodeTimeout = $false
                     if ($VerifyExistingDecode) {
-                        $existingVerifyLimit = Resolve-StageTimeout -Configured $VerifyTimeoutSeconds -DurationSeconds ([double]$duration) -Factor 1.5 -Minimum 120
-                        Write-Log "对已存在的匹配输出执行完整解码验证：$dest" "INFO" "existing-decode-verify-start" @{ source=$File.FullName; output=$dest; verifyTimeoutSeconds=$existingVerifyLimit; configured=$VerifyTimeoutSeconds }
-                        $existingDecode = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$dest,"-map","0:v:0","-map","0:a?","-f","null","NUL") $script:LogFile -TimeoutSeconds $existingVerifyLimit
+                        # V3.29.130 修：这里原来用 [double]$duration，而 $duration 到 :444 才被赋值，此处恒为 $null → 0，
+                        # Resolve-StageTimeout 永远返回下限 120 秒：长片（≥2 小时按 1.5 倍应给 ≥180 分钟）的既有产物
+                        # 验证只有 2 分钟预算，慢机/软解 4K 会超时误判 SKIPPED_INVALID_EXISTING。改用 $existingDuration。
+                        $existingVerifyLimit = Resolve-StageTimeout -Configured $VerifyTimeoutSeconds -DurationSeconds ([double]$existingDuration) -Factor 1.5 -Minimum 120
+                        $existingVerifyThreadArgs = @(Get-DecodeVerifyThreadArgs)
+                        $existingVerifyThreads = if ($existingVerifyThreadArgs.Count -gt 0) { [int]$existingVerifyThreadArgs[1] } else { 0 }
+                        Write-Log "对已存在的匹配输出执行完整解码验证：$dest" "INFO" "existing-decode-verify-start" @{ source=$File.FullName; output=$dest; verifyTimeoutSeconds=$existingVerifyLimit; configured=$VerifyTimeoutSeconds; verifyThreads=$existingVerifyThreads }
+                        $existingDecode = Invoke-LoggedNative $script:FFmpeg (@("-nostdin","-v","error","-xerror") + $existingVerifyThreadArgs + @("-i",$dest,"-map","0:v:0","-map","0:a?","-f","null","NUL")) $script:LogFile -TimeoutSeconds $existingVerifyLimit
                         if ($existingDecode.TimedOut) {
                             $existingDecodePassed = $false
                             $existingDecodeTimeout = $true

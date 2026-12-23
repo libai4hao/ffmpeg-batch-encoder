@@ -30,8 +30,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history --status skipped --since 2026-12-01   # 按状态/时间检索
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe report                                 # 生成/重生成 RunReport（默认状态目录同级 Reports）
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe bundle --sanitize                    # 导出脱敏 Review Bundle zip
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 289 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 312 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 293 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 316 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -43,7 +43,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | 选项 | 含义 | 默认 |
 |---|---|---|
 | `--state-dir` | 队列状态目录（`queue-v1.json`、`queue-events.jsonl`、`jobs/`） | `%LOCALAPPDATA%\FFmpegBatchEncoder\queue` |
-| `--log-dir` | 队列日志目录（每任务 `queue-<jobId>.log`；引擎日志在 `<--log-dir>\jobs\<jobId>\`）。不给时读状态里记住的值（V3.29.11，TUI 按 `F10` 第 12 项也能改，改完记住），仍过一遍写探针，不可用就回落默认位置 | `%LOCALAPPDATA%\FFmpegBatchEncoder\logs` |
+| `--log-dir` | 队列日志目录（每任务 `queue-<jobId>.log`；引擎日志在 `<--log-dir>\jobs\<jobId>\`）。不给时读状态里记住的值（V3.29.11，TUI 按 `F10` 第 13 项也能改，改完记住），仍过一遍写探针，不可用就回落默认位置 | `%LOCALAPPDATA%\FFmpegBatchEncoder\logs` |
 | `--repo` | 引擎脚本所在仓库根目录 | 自动查找 |
 | `--mode` | 模式预设：`video` / `video-movie` / `video-anime` / `video-anime-archive` / `video-mmd` / `image` / `audio` / `mixed`，也认 `movie` / `电影` / `anime` / `动漫` / `mmd` / `photo` / `archive` / `mix` / `混合` 等短名 | 未设置（沿用字段默认） |
 | `--json` | 对 `preflight` / `report` / `bundle` 生效：输出机读 JSON（preflight 计数/逐文件字段/警告/阻塞；report/bundle 的路径与文件清单） | 关 |
@@ -64,7 +64,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--list` | 从文件读路径列表（V3.29.57）：UTF-8、每行一个路径、空行与 `#` 开头的行跳过；与位置参数等价，可和 `add` / 模式名 / `-y` / `--here` 混用 | 无 |
 | `--stdin` | 从标准输入读同样的列表（`dir /b *.mkv \| fbe-queue add --stdin --here`） | 关 |
 | `--yes` | 与 `-y` 同义：预检通过就直接开跑、不开 TUI（有阻断项仍然只弹卡，不绕过） | 关 |
-| `--gpu-sample` / `--gpu-sample-dir <目录>` | 旁路 GPU 采样（V3.29.119）：整批跑的时候每 2 秒记一次占用/显存/温度/功耗，每次会话落独立子目录 `gpu-samples\<批次Id>\session-<会话Id>\`（或指定根目录下按会话分）。跟随队列进程只用于"整批跑完自动停"，引擎占用按**整卡**统计（`-EngineScope all`）——编码在 ffmpeg 子进程里，按队列 PID 过滤会得到一条空曲线；引擎统计只覆盖活跃行，显存/温度/功耗覆盖全部有效读数行。收工时先写 `sampler.stop` 让它自己收尾，再按会话 ID 认领 summary，把编码峰值/通用 video 峰值/显存/温度回填到批次行尾；不写默认设置、不影响编码 | 关 |
+| `--gpu-sample` / `--gpu-sample-dir <目录>` | 旁路 GPU 采样（V3.29.119）：整批跑的时候每 5 秒记一次占用/显存/温度/功耗（V3.29.130 起；2 秒间隔时查询完没有空档，采样器变成满速轮询），每次会话落独立子目录 `gpu-samples\<批次Id>\session-<会话Id>\`（或指定根目录下按会话分）。跟随队列进程只用于"整批跑完自动停"，引擎占用按**整卡**统计（`-EngineScope all`）——编码在 ffmpeg 子进程里，按队列 PID 过滤会得到一条空曲线；引擎统计只覆盖活跃行，显存/温度/功耗覆盖全部有效读数行。收工时先写 `sampler.stop` 让它自己收尾，再按会话 ID 认领 summary，把编码峰值/通用 video 峰值/显存/温度回填到批次行尾；不写默认设置、不影响编码 | 关 |
 | `--report-dir` | `report` / `bundle` 的报告根目录（V3.29.129 起用于配置 `reportLocation=custom` 或省略 `--report-location` 时隐含 custom）；不给时用状态目录同级的 `Reports`（默认 `%LOCALAPPDATA%\FFmpegBatchEncoder\Reports`） | 状态目录同级 `Reports` |
 | `--report-location` | 报告位置模式 `central` / `source-root` / `custom`，只用于 `report` / `bundle`（V3.29.129）；`source-root` 在中央报告之外再往源根 `_ffmpeg-reports\<RunId>` 拷一份完整副本；用 `<stateDir>\report-location.json`（`reportLocation`/`reportDirectory`）作持久化报告位置配置，显式 CLI 优先并写回该文件；`custom` 缺目录或非法时告警回退 Central。 | `central` |
 | `--sanitize` | 只对 `bundle` 生效（其他命令接受但忽略）：复盘包路径脱敏，把报告/日志/清单中的绝对路径（含正斜杠与 `file:///` 内嵌）替换为 `<abs>/文件名`，机器名替换为 `<host>`、`Users\<用户名>` 段替换为 `<user>` | 关 |
@@ -209,7 +209,7 @@ TUI 正在运行时，`add --mode … --out …` 通过命名管道把这些值�
 |---|---|---|
 | `Enter` / `F2` | `a` | 添加文件/文件夹（入队） |
 | `F6` | `m` | 选模式（列表按 `modes.json` 生成：实拍 / 电影 / 动漫 / 动漫归档 / MMD / 图片 / 音频 / 混合；↑↓ + Enter，数字键直选，Esc 取消） |
-| `F10` | `o` | 设置页（V3.28.5，V3.29.11 扩到 9 项，V3.29.98 扩到 11 项，V3.29.100 扩到 12 项，V3.29.104 扩到 13 项）：输出位置 / 冲突策略 / 顺序策略 / 分块大小 / 解码·滤镜线程 / 验证超时 / **封面策略（保留原有 `keep` / 覆盖 `overwrite`）** / **低收益重试次数（0~3，默认 2）** / **温度保护（关闭 / 85℃ 仅文件之间 / 85℃ 加编码中挂起）** / **GPU 利用率（关闭 / 只观测 ≥90% / 越线节流）** / **后续文件降档（关 / 开：连续 2 个文件越线后 QP+4 / CRF+2，最多 2 档）** / **日志保存路径**。改动落在默认值，**未开跑的当前批次一起同步**；当前批次已开跑则只影响之后新建的批次。日志保存路径写进状态文件记住，之后不给 `--log-dir` 也按它走。字母 `o` 仍直接打开输出方式 |
+| `F10` | `o` | 设置页（V3.28.5，V3.29.11 扩到 9 项，V3.29.98 扩到 11 项，V3.29.100 扩到 12 项，V3.29.104 扩到 13 项，V3.29.130 扩到 14 项）：输出位置 / 冲突策略 / 顺序策略 / 分块大小 / 解码·滤镜线程（自动 = 引擎按预算函数推导：16 核 = 解码 4 / 滤镜 3） / 验证超时 / **封面策略（保留原有 `keep` / 覆盖 `overwrite`）** / **低收益重试次数（0~3，默认 2）** / **温度保护（关闭 / 85℃ 仅文件之间 / 85℃ 加编码中挂起）** / **GPU 利用率（关闭 / 只观测 ≥90% / 越线节流）** / **后续文件降档（关 / 开：连续 2 个文件越线后 QP+4 / CRF+2，最多 2 档）** / **预估采样（关 / 快 8 秒×1 点 / 准 8 秒×3 点，V3.29.130）** / **日志保存路径**。改动落在默认值，**未开跑的当前批次一起同步**；当前批次已开跑则只影响之后新建的批次。日志保存路径写进状态文件记住，之后不给 `--log-dir` 也按它走。字母 `o` 仍直接打开输出方式 |
 | `F5` | `s` | 预检本批并弹卡（V3.28.4：卡上 `Enter` 才派发、`Esc` 返回；输入行开着也有效：先提交框里的路径再预检；空队列/已跑完会给提示；有阻塞项或目标目录不可写会拦住并给出改法） |
 | F7 / Space | p | 暂停 / 继续（只停止派发下一段，当前 FFmpeg 不受影响）。Space 只在输入行与面板都没开时生效。**开了 `--gpu-sample` 时暂停也会继续采样**：采样器跟整批时间线走，直到批次没有活动段才收尾，暂停期间的空闲读数别当成编码活动 |
 | `F8` | `c` | 取消当前段：按一次=文件边界停（写取消文件，引擎做完当前文件退出 90）；3 秒内再按=立即强杀（当前文件不完成，见下方「三种取消」） |
@@ -310,7 +310,7 @@ F10 第 10/11 项适合"设一次长期用"，计划任务和脚本则不该为�
   绑定失败（嵌套作业、受限环境）会记一条降级警告，并把 `JobAssigned=false` 留在 `RunningJob` 上——
   取消回退靠这个状态选路，不靠 `TerminateJobObject` 的返回值（作业为空时它同样返回 TRUE）。
 - **进度**：增量 tail progress JSONL，只更新内存，不每次重写快照。
-- **线程口径**：视频任务显式带 `-DecoderThreads` / `-FilterThreads`（`BatchSettings`，默认 -1 = 引擎取半数核），不再让引擎吃满全部核。
+- **线程口径**：视频任务显式带 `-DecoderThreads` / `-FilterThreads`（`BatchSettings`，默认 -1 = 引擎自动；V3.29.130 起自动由引擎的预算函数推导：解码 + 滤镜 ≤ 核数 − `X265Pools` − 1，16 核且 pools=8 时 = 解码 4 / 滤镜 3），不再让引擎吃满全部核。完整解码验证由引擎 `-VerifyThreads` 自动档限线程（核数 1/4 钳 2..4），队列不单独透传。
 - **清单落点（V3.29.14 起，V3.29.20 覆盖三类媒体，V3.29.22 与日志目录解耦）**：`OutputMode=source`（源文件旁）时，队列对所有媒体类型都传
   `-ManifestDirectory <清单主目录>`：视频 `.ffmpeg-batch.json`、音频 `.audio-batch.json`、图片 `.image-batch.json`
   都不再散进素材目录；引擎按"产物绝对路径哈希"命名并查找，续跑判定与以前一致。**混合批次同一条规则**——
@@ -387,8 +387,9 @@ F10 第 10/11 项适合"设一次长期用"，计划任务和脚本则不该为�
   `*.partial.*` 不会被前端删除（partial 不带 jobId，前端不做猜测性删除），只记日志。
 - 图片转 JPEG 时前端自动传 `-AlphaBackground "255 255 255"`（引擎要求，否则启动即报错）。
 - 图片任务由队列强制 `-MaxWorkers 1`。
-- 引擎日志由队列按 job 指定落点：`<--log-dir>\jobs\<jobId>\`（V3.25.15 起，引擎不再往输出目录写 `_logs`）；队列自己的 `queue-<jobId>.log` 在 `<--log-dir>` 根下。V3.29.11 起落点可在 TUI 的 `F10` 第 12 项里改并记住（写进状态文件），命令行不给 `--log-dir` 时就读这份记住的值。
+- 引擎日志由队列按 job 指定落点：`<--log-dir>\jobs\<jobId>\`（V3.25.15 起，引擎不再往输出目录写 `_logs`）；队列自己的 `queue-<jobId>.log` 在 `<--log-dir>` 根下。V3.29.11 起落点可在 TUI 的 `F10` 第 13 项里改并记住（写进状态文件），命令行不给 `--log-dir` 时就读这份记住的值。
 - 视频侧两项新设置（V3.29.11）：**封面策略** `keep`（默认，源有封面就沿用）/ `overwrite`（源有封面也抽帧替换）与**低收益重试** `0~3`（默认 2：压完比源大或省不到门槛时，自动把 AMF QP +4 / x265 CRF +3 再编，仍不达标才跳过并写明重试次数）。只在偏离引擎默认时才会往引擎命令行里加 `-CoverPolicy` / `-LowGainRetries`，所以默认命令行与 V3.29.10 逐字相同。
+- **预估采样**（V3.29.130）：`BatchSettings.VideoEstimateSampleSeconds`（默认 8，0 = 关）与 `VideoEstimateSamplePoints`（默认 3，1 = 单点快速）；只影响 ETA 与输出体积预估，不改编码质量参数。只在偏离默认（8 / 3）时才往引擎命令行加 `-EstimateSampleSeconds` / `-EstimateSamplePoints`（0 秒时不带点数；越界钳到 60 / 1..3），默认命令行逐字不变。TUI `F10` 第 12 项「预估采样」：关（0 秒）/ 快（8 秒 × 1 点，误差带 0.5–1.5 倍）/ 准（默认 8 秒 × 3 点，误差带 0.8–1.25 倍）。
 - Terminal.Gui 仍用静态 `Application` API：当前锁的 2.6.0 编译 0 警告，但升级到把该 API 标记过时的版本会冒出 CS0618，迁移到 `IApplication` 属后续重构（V3.29.16 复核：这句话以前的"6 条警告"已不符合现状）。
 - 自检里「淘汰批次的 jobs 文件删除」这一条：受管沙箱/安全软件可能把 `File.Delete` 变成"返回成功但文件仍在"
   （重命名、复制正常），此时该项改按事件里 `deletedJobFiles` 计数对账，并在详情里标 `删除生效=False`。
@@ -396,9 +397,9 @@ F10 第 10/11 项适合"设一次长期用"，计划任务和脚本则不该为�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=289 engines=312 -->
+<!-- queue-selftest: core=293 engines=316 -->
 
-`fbe-queue selftest`（289 项核心）与 `fbe-queue selftest --engines`（共 312 项）覆盖：
+`fbe-queue selftest`（293 项核心）与 `fbe-queue selftest --engines`（共 316 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、同名词文件夹在场时模式优先、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external、未知选项直接报错、`--` 之后的词当路径）、命名管道（请求体透传 `--chunk-size` / `--order` / `--audio-fallback` / 两个一次性开关、回执按 Accepted/Rejected 算退出码、参数非法时服务端整批拒绝）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、
@@ -407,7 +408,7 @@ F10 第 10/11 项适合"设一次长期用"，计划任务和脚本则不该为�
 运行中拒绝其它类型、取消当前段（exit 90 / Cancelled）、取消后无 partial 残留、
 取消回退（作业对象绑定失败仍能强杀、绑定成功但 Terminate 失败时回退进程树、强杀只执行一次、未注册组不谎报成功、
 强杀清理只删登记的 `*.partial*` 而不碰真实产物与未登记文件）、
-`ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定（整批只等一个窗口 + 多次采样抓住仍在写入的文件 + ForceUnstable 收下并单独记账）、展示口径（完成行比率/耗时、失败行关键原因、跳过单独计数、汇总行总耗时与成功/跳过/失败/待处理/共 N/总节省、输出变大写体积增加、字节按 MB 或 GB 格式化、收益不足的跳过行说人话——给体积变化与重试次数而不甩状态码原文）、已处理文件（只收终态、当前批次与历史去重、状态前缀语义、四维过滤、上限截断与列表行口径）、批次报告（report/bundle CLI 解析与 Ctrl+B、RunReport 文件齐全、摘要计数/字节/变大项/错误、CSV 转义与 settings-snapshot 实际编码器参数、配置签名不随输出/报告路径变化、引擎版本、复盘包不含媒体且脱敏无绝对路径/正斜杠/机器名/用户名段、质量列口径（AMF CQP vs CRF）与视频清单验证级别、跳过项不进收益极值与体积且单列 skipped、重生成清旧 logs/manifests 且 jobs.csv 带 BOM、未完成批次仍保留队列事件、QueueService 按批次前缀生成/导出）、线程口径（默认 -1 自动半核、队列显式透传、自定义值不改写）、保留策略（裁到 30 个批次 / 只删已知后缀的陈旧 jobs 文件 / 启动收敛 / `history-pruned` 留痕）、
+`ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定（整批只等一个窗口 + 多次采样抓住仍在写入的文件 + ForceUnstable 收下并单独记账）、展示口径（完成行比率/耗时、失败行关键原因、跳过单独计数、汇总行总耗时与成功/跳过/失败/待处理/共 N/总节省、输出变大写体积增加、字节按 MB 或 GB 格式化、收益不足的跳过行说人话——给体积变化与重试次数而不甩状态码原文）、已处理文件（只收终态、当前批次与历史去重、状态前缀语义、四维过滤、上限截断与列表行口径）、批次报告（report/bundle CLI 解析与 Ctrl+B、RunReport 文件齐全、摘要计数/字节/变大项/错误、CSV 转义与 settings-snapshot 实际编码器参数、配置签名不随输出/报告路径变化、引擎版本、复盘包不含媒体且脱敏无绝对路径/正斜杠/机器名/用户名段、质量列口径（AMF CQP vs CRF）与视频清单验证级别、跳过项不进收益极值与体积且单列 skipped、重生成清旧 logs/manifests 且 jobs.csv 带 BOM、未完成批次仍保留队列事件、QueueService 按批次前缀生成/导出）、线程口径（默认 -1 自动预算推导、队列显式透传、自定义值不改写）与预估采样透传（默认 8/3 不派发、0 = 关、点数偏离 3 才传、越界钳到 60 / 1..3，V3.29.130）、保留策略（裁到 30 个批次 / 只删已知后缀的陈旧 jobs 文件 / 启动收敛 / `history-pruned` 留痕）、
 多行粘贴（每行一个、路径带空格、带不带引号）、无人值守覆盖只作用于本次、全程源文件 SHA-256 不变、
 队列快照不写入源目录。
 
@@ -422,5 +423,5 @@ F10 第 10/11 项适合"设一次长期用"，计划任务和脚本则不该为�
 运行中拒绝其它类型、取消当前段（exit 90 / Cancelled）、取消后无 partial 残留、
 取消回退（作业对象绑定失败仍能强杀、绑定成功但 Terminate 失败时回退进程树、强杀只执行一次、未注册组不谎报成功、
 强杀清理只删登记的 `*.partial*` 而不碰真实产物与未登记文件）、
-`ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定（整批只等一个窗口 + 多次采样抓住仍在写入的文件 + ForceUnstable 收下并单独记账）、展示口径（完成行比率/耗时、失败行关键原因、跳过单独计数、汇总行总耗时与成功/跳过/失败/待处理/共 N/总节省、输出变大写体积增加、字节按 MB 或 GB 格式化、收益不足的跳过行说人话——给体积变化与重试次数而不甩状态码原文）、已处理文件（只收终态、当前批次与历史去重、状态前缀语义、四维过滤、上限截断与列表行口径）、批次报告（report/bundle CLI 解析与 Ctrl+B、RunReport 文件齐全、摘要计数/字节/变大项/错误、CSV 转义与 settings-snapshot 实际编码器参数、配置签名不随输出/报告路径变化、引擎版本、复盘包不含媒体且脱敏无绝对路径/正斜杠/机器名/用户名段、质量列口径（AMF CQP vs CRF）与视频清单验证级别、跳过项不进收益极值与体积且单列 skipped、重生成清旧 logs/manifests 且 jobs.csv 带 BOM、未完成批次仍保留队列事件、QueueService 按批次前缀生成/导出）、线程口径（默认 -1 自动半核、队列显式透传、自定义值不改写）、保留策略（裁到 30 个批次 / 只删已知后缀的陈旧 jobs 文件 / 启动收敛 / `history-pruned` 留痕）、全程源文件 SHA-256 不变、
+`ChunkSize=2` 合成一次调用并把逐文件结果映射回各段、镜像根（建批固定、单文件与合并派发同根、批次开始后追加根外文件时根扩展）、同名图合成一个 `-InputListPath`、稳定判定（整批只等一个窗口 + 多次采样抓住仍在写入的文件 + ForceUnstable 收下并单独记账）、展示口径（完成行比率/耗时、失败行关键原因、跳过单独计数、汇总行总耗时与成功/跳过/失败/待处理/共 N/总节省、输出变大写体积增加、字节按 MB 或 GB 格式化、收益不足的跳过行说人话——给体积变化与重试次数而不甩状态码原文）、已处理文件（只收终态、当前批次与历史去重、状态前缀语义、四维过滤、上限截断与列表行口径）、批次报告（report/bundle CLI 解析与 Ctrl+B、RunReport 文件齐全、摘要计数/字节/变大项/错误、CSV 转义与 settings-snapshot 实际编码器参数、配置签名不随输出/报告路径变化、引擎版本、复盘包不含媒体且脱敏无绝对路径/正斜杠/机器名/用户名段、质量列口径（AMF CQP vs CRF）与视频清单验证级别、跳过项不进收益极值与体积且单列 skipped、重生成清旧 logs/manifests 且 jobs.csv 带 BOM、未完成批次仍保留队列事件、QueueService 按批次前缀生成/导出）、线程口径（默认 -1 自动预算推导、队列显式透传、自定义值不改写）与预估采样透传（默认 8/3 不派发、0 = 关、点数偏离 3 才传、越界钳到 60 / 1..3，V3.29.130）、保留策略（裁到 30 个批次 / 只删已知后缀的陈旧 jobs 文件 / 启动收敛 / `history-pruned` 留痕）、全程源文件 SHA-256 不变、
 队列快照不写入源目录。

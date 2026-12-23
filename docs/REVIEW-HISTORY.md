@@ -32,6 +32,7 @@
 | V3.30（方案复核） | 外部架构方案包（基于 V3.29.15）+ 本机静态复核（V3.29.20） | 方向成立；方案里有 3 条已被 3.29.16–20 修掉或过时；新发现音频集中清单没有读回退 | 按 V3.29.20 重写并落 `docs/ARCHITECTURE-V3.30.md` / `docs/ADR-V3.30.md`；文档契约 38→40，见文末 §V3.30 |
 | V3.29.119 | 外部静态审计（v3.29.118）+ 本机编译/真机复核 | 三项成立：便携包漏 `Measure-Gpu-Counters.ps1`（开 GPU 观察会在编码前抛错）、显存/温度/功耗误用引擎活跃行、采样文件只到秒会互相覆盖 | 全部修复：随包清单、统计口径拆分、毫秒+会话标签+会话子目录；补便携 GPU 观察与统计口径回归，见 CHANGELOG V3.29.119 |
 | V3.29.121 | 外部静态复审（v3.29.120）+ 本机 pwsh 7 / .NET 10 复核 | 三项 P2 成立：采样成绩单可能写进停止期间新建的批次、`NtResumeProcess` 失败后状态被标成已恢复、发布失败时旧产物的来源清单已被提前删除；另有一条温控×节流的组合验证缺口 | 三项全部修复（批次 ID 归属、重试预算 + 用尽终止、清单事务备份），采样归属新增 1 条自检、两个 PowerShell 回归补 6 与 8 项，见 CHANGELOG V3.29.121 |
+| V3.29.130 | 外部性能评审（V3.29.128 源码静态审阅）+ 本机 pwsh 7 / .NET 10 / 真实 ffmpeg 复核 | 10 条全部成立；3 条建议修正（档位表超出 16 核且 `X265Pools` 进指纹会致存量归档判 stale；预估采样三档用现有参数即可、真缺口是队列不透传；hash-cache 与同大小同 mtime 威胁模型冲突等价 metadata），另补 5 条遗漏（N-2 既有产物验证超时误用未赋值 `$duration` 恒 120s、N-3 GPU 采样器整段休眠拖死停止哨兵等） | S1~S4 全部落地（验证线程 + 超时修复、线程预算函数、队列采样透传、GPU 采样器 5s + 分片休眠），S5 留观察，见文末 §V3.29.130 |
 
 ## 2. 仍开放的问题（截至 V3.22.1）
 
@@ -1571,3 +1572,31 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 **验证**：`dotnet build` 0 警告 0 错误；`selftest --strict-skip` 289 PASS / 0 FAIL / 0 SKIP；`selftest --engines` 312 PASS / 0 FAIL / 0 SKIP；`Test-Docs-Consistency.ps1` 149/149。
 
 **待办更新**：批次 2（P2-6）与批次 3（P3-3~P3-15）已在 V3.29.128 内处理（流式导出/后台报告/并发探测；conflict 计数、cancelled 不进 errors、events 排序+轮转、CSV 防注入、SafeRunId、签名去 VipsPath、CLI 选项按命令校验、LogPath 去绝对回退、sourceFps/音频 ffmpegVersion、质量列统一）；`ReportLocation` 的 SourceRoot/持久化配置已于 V3.29.129 交付；仍未做：Phase 4 真实素材/真机项。
+
+## V3.29.130 性能优化与资源预算：外部性能评审复核与落地（2026-12-24）
+
+**来源**：2026-12-24 外部性能评审报告 FFmpeg Batch Encoder V3.29.128 性能优化与 Code Review（2026-12-24）（P1 三条：CPU 线程预算分散、完整解码验证无线程上限、预估采样默认开启；P2 四条：GPU 监控轮询、默认 SHA-256 指纹、图片多阶段中间文件、低收益自动重试；P3 两条：队列默认 ChunkSize、进度轮询与队列锁耦合）。
+
+**复核结论**：在仓库 main `d13d07a`（V3.29.128 + V3.29.129）逐条对源码核实——原报告 10 条问题全部成立，但 3 条建议需修正、并补 5 条遗漏：
+
+- 修正 1（F-01 档位表）：原表 Quiet 8+4+2=14、Balanced 8+6+4=18、Throughput 12+6+4=22 超出 16 核，不是预算；验证与编码互斥不应相加；`X265Pools` 进了 `encoderParamHash`（`VideoFingerprint.ps1`、`VideoVerify.ps1`），默认 8→12 会让存量 x265 归档判 `SKIPPED_STALE_EXISTING`。故只推导不进指纹的解码/滤镜/验证线程，`X265Pools` 默认保持 8。
+- 修正 2（F-03 预估采样）：引擎已有 `-EstimateSampleSeconds`（0 = 关）与 `-EstimateSamplePoints`（1..3），无需新枚举三档；真缺口是队列配置与命令行完全不透传这两个参数。
+- 修正 3（F-05 哈希缓存）：path + size + mtime 键抓不到同大小同 mtime 替换，与哈希模式威胁模型冲突（等价退回 metadata 判定），且 manifest 本身已承担缓存职责——不实现，只保留"不要直接取消 SHA-256"的结论。
+- 遗漏 N-1：同 pools 指纹（并入修正 1）。N-2（真 bug）：`VideoVerify.ps1` 的 `Test-ExistingOutput` 用了尚未赋值的 `$duration`，既有产物解码验证超时恒 120s。N-3：GPU 采样器只在循环顶部看哨兵、整段 `Start-Sleep`，只把间隔 2→5s 不改休眠会让 `StopWaitSeconds=12` 超时转 Kill 丢 summary。N-4：队列无采样字段（并入修正 2）。N-5：采样另有每编码器每批 2 次启动开销探针且每窗走完整后缀，本批不动，只在文档与报告写明成本上限。
+
+**落地（S1~S4）**：
+
+- **S4 GPU 旁路采样器降载**：`GpuSamplerHost.IntervalSeconds` 2→5（源码文档载明通配计数器单次查询约 2s，原间隔等于无休眠连打）；`StopWaitSeconds` 保持 12；`Measure-Gpu-Counters.ps1` 的 `Start-Sleep` 改为 ≤250ms 分片循环，每片检查 `$StopFilePath`，命中即 `followReason="stop-file"` 收尾写汇总；帮助与 docs 文案"每 2 秒"→"每 5 秒"。
+- **S2 线程预算**：`lib/video/VideoPolicy.ps1` 新增纯函数 `Get-VideoThreadBudgetPlan`（`$budget = clamp(cores - pools - 1, 4, 16)`；`decoder = clamp(round(budget*0.6), 2, 8)`；`filter = clamp(budget - decoder, 2, 8)`）。16 核 pools=8 → budget 7 → 解码 4 / 滤镜 3；8 核 2/2、12 核 2/2、24 核 8/7、32 核 8/8。
+- **S1 验证线程上限 + 超时修复**：`Compress-Video.ps1` 新增 `-VerifyThreads`（默认 -1 → max(2, min(4, ⌈核数/4⌉))；≤0 → 不传参交 FFmpeg 默认）；`lib/video/VideoProbe.ps1` 新增 `Get-DecodeVerifyThreadArgs`，接线到 `Test-StrictDecode`、`VideoVerify.ps1` 的 `Test-OutputMatchesPlan` / `Test-ExistingOutput`、`VideoThumbnail.ps1` 的 `Test-ThumbnailImage`（`-threads` 在 `-i` 之前）；清单 `verifyThreads`、summary、`batch-start` 事件、`Run-NightBatch.ps1` 透传同步；`Test-ExistingOutput` 的 `-DurationSeconds` 改用 `$existingDuration`，修复既有产物验证超时恒 120s。
+- **S3 队列透传预估采样**：`Models.cs` 新增 `VideoEstimateSampleSeconds`（默认 8）与 `VideoEstimateSamplePoints`（默认 3）；`BatchSettingsEngineAdapter.AppendVideoArguments` 仅在偏离默认时派发（秒钳 0..60，点数钳 1..3，0 秒不派发点数）；TUI `F10` 新增第 12 项「预估采样」（关 / 快 8s×1 / 准 8s×3），日志目录、关闭项顺延 13 / 14；`SelfTest.Runtime.cs` 新增 5 条断言（默认不派发、0 秒只派发 0、8/1 只派发点数 1、越界 99/9 钳成 60/3）。
+- **S5 观察项（本批不做）**：图片阶段中间文件早删合并、低收益重试策略论证（`-LowGainRetries 0` 会改变低收益文件的最终处置，不是无副作用性能开关）、哈希缓存（不实现）、图片 anchor top-K、进度轮询与队列锁拆分；低收益自动重试默认行为不变。
+
+**验证（本机 pwsh 7.6.4 / .NET SDK 10.0.405 / ffmpeg + vips）**：
+
+- `dotnet build queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release -warnaserror`：0 警告 0 错误。
+- `fbe-queue selftest --strict-skip`：**293 PASS / 0 FAIL / 0 SKIP**；`fbe-queue selftest --engines --strict-skip`：**316 PASS / 0 FAIL / 0 SKIP**。
+- `Test-Docs-Consistency.ps1`：**149/149**；`Test-Media-Contract.ps1`：**69/69**（WARN 0）；`Test-Video-Module-Split.ps1`：16/16；`Test-Verify-Timeout.ps1`：10 断言 exit 0；`Test-Estimate-Sampling.ps1`：42 断言 exit 0；`Test-Gpu-Counters.ps1`：144 断言 exit 0；`Test-Queue-Machine-Interface.ps1`：38/38；`Test-Regression.ps1`（真实 ffmpeg 端到端）：137 断言全通过。
+- 未重跑：其余 `Test-*.ps1`（图片/音频/发布包类，本批未触及对应源码路径）；真实素材质量/功耗/GPU 负载 A/B 需目标机 16 核以上素材验证，见复核报告验证矩阵。
+
+**仍未做**：S5 观察项；真实 100MP 图片与多 Worker 峰值曲线；`-LowGainRetries 0` 的真实素材收益损失评估；`X265Pools` 若未来要进预算须先解耦指纹（改默认值或版本化指纹）。

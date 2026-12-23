@@ -217,7 +217,8 @@ function Test-ThumbnailImage([string]$Path, [int]$MaxEdge, [string]$LogPath = ""
     $timeout = 10
     $opTimeoutVar = Get-Variable -Name ThumbnailOpTimeoutSeconds -Scope Script -ErrorAction SilentlyContinue
     if ($null -ne $opTimeoutVar -and [int]$opTimeoutVar.Value -gt 0) { $timeout = [int]$opTimeoutVar.Value }
-    $decode = Invoke-LoggedNative $script:FFmpeg @("-nostdin","-v","error","-xerror","-i",$Path,"-frames:v","1","-f","null","NUL") $LogPath -TimeoutSeconds $timeout
+    # V3.29.130：封面解码也走同一个验证线程上限（只解 1 帧；读不到脚本作用域的 -VerifyThreads 时不传）。
+    $decode = Invoke-LoggedNative $script:FFmpeg (@("-nostdin","-v","error","-xerror") + @(Get-DecodeVerifyThreadArgs) + @("-i",$Path,"-frames:v","1","-f","null","NUL")) $LogPath -TimeoutSeconds $timeout
     if ($decode.TimedOut -or $decode.ExitCode -ne 0) { return (& $failed "DECODE_FAILED") }
     return [pscustomobject]@{ Ok = $true; Reason = "OK"; Width = $width; Height = $height; Bytes = [long]$bytes; Codec = $codec }
 }

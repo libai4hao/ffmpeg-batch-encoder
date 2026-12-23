@@ -824,7 +824,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
         $script:DecodeDefect = ""
         $script:DecodeAudioFallbackUsed = $false
-        $verify = Test-OutputMatchesPlan -File $File -Temp $temp -OutputWidth $outputWidth -OutputHeight $outputHeight -OutputProfile $outputProfile -BitDepth $bitDepth -Encoder $actualEncoder -SourceColorRange $sourceColorRange -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -TransferTagDropped ([bool]$transferTagDropped) -Duration ([double]$duration) -Fps ([double]$fps) -AudioCount ([int]$audioCount) -SubtitleCount ([int]$subtitleCount) -ExpectThumbnail ([bool]($thumbStatus -eq "created")) -ThumbnailMaxEdge ([int]$ThumbnailMaxEdge) -ThumbnailRequireAspect ([bool]($thumbSource -eq "frame")) -ThumbnailSource ([string]$thumbSource) -NoDecodeVerify ([bool]$NoDecodeVerify) -VerifyTimeoutSeconds ([int]$VerifyTimeoutSeconds) -NoProgress ([bool]$NoProgress) -Index $Index -Total $Total -Base $base
+        $verify = Test-OutputMatchesPlan -File $File -Temp $temp -OutputWidth $outputWidth -OutputHeight $outputHeight -OutputProfile $outputProfile -BitDepth $bitDepth -Encoder $actualEncoder -SourceColorRange $sourceColorRange -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -TransferTagDropped ([bool]$transferTagDropped) -Duration ([double]$duration) -Fps ([double]$fps) -AudioCount ([int]$audioCount) -SubtitleCount ([int]$subtitleCount) -ExpectThumbnail ([bool]($thumbStatus -eq "created")) -ThumbnailMaxEdge ([int]$ThumbnailMaxEdge) -ThumbnailRequireAspect ([bool]($thumbSource -eq "frame")) -ThumbnailSource ([string]$thumbSource) -NoDecodeVerify ([bool]$NoDecodeVerify) -VerifyTimeoutSeconds ([int]$VerifyTimeoutSeconds) -VerifyThreads ([int]$VerifyThreads) -NoProgress ([bool]$NoProgress) -Index $Index -Total $Total -Base $base
         $outProbe = $verify.Probe
         $outVideo = $verify.Video
         $outDuration = $verify.Duration
@@ -943,6 +943,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             amfPreAnalysis = [bool]$AmfPreAnalysis
             decoderThreads = $DecoderThreads
             filterThreads = $FilterThreads
+            verifyThreads = $VerifyThreads
             encoderParamHash = $manifestEncoderParamHash
             audioPolicyVersion = [string]$script:AudioPolicyVersion
             sourceWidth = $width

@@ -76,10 +76,16 @@ public sealed class GpuSamplerHost : IDisposable
     /// <summary>硬上限：跟随队列进程，这个值只是"跟丢了也别跑到天荒地老"的兜底（12 小时）。</summary>
     private const int DurationCapSeconds = 12 * 60 * 60;
 
-    private const int IntervalSeconds = 2;
+    // V3.29.130：2 → 5 秒。一次通配计数器查询本身约 2 秒（\GPU Engine(*)\Utilization Percentage
+    // 枚举约 700 个实例），间隔 2 秒时每拍查询完 remaining ≤ 0，实际是"打完立刻再打"的满速轮询，
+    // 旁路采样自己成了持续负载。5 秒一拍把采样占空降到约 40%，时间线精度对"整批 GPU 怎么被用"仍足够。
+    private const int IntervalSeconds = 5;
     private const int GraceSeconds = 3;
 
-    /// <summary>优雅停止的最长等待：一拍 ≈ 间隔 2 秒 + 一次计数器查询 2~4 秒，留足余量。</summary>
+    /// <summary>
+    /// 优雅停止的最长等待。一拍 ≈ 间隔 5 秒 + 一次计数器查询 2~4 秒；采样器休眠按 250 ms 分片检查哨兵，
+    /// 停止延迟主要剩当前这一次查询的尾巴（约 2~4 秒），12 秒留足了余量。
+    /// </summary>
     private const int StopWaitSeconds = 12;
 
     /// <summary>优雅停止的哨兵文件名（采样器每拍开头看它在不在）。</summary>

@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-# TEST-COUNT: 67
+# TEST-COUNT: 69
 
 <#
 .SYNOPSIS
@@ -388,15 +388,26 @@ Add-Result "并发" "policy 参数随作业下发" "settings 含 quality + minGa
 # ----------------------------------------------
 # 这三组都有同一个风险：参数加了、默认值变了，就会在无人察觉的情况下改变既有批次的产出或
 # 运行方式。所以断言分两半——"开关存在"和"默认值等于历史行为"。
-# V3.25.14 起默认 -1（自动：逻辑核数一半，落在 2..8）。默认 0 是"交给 FFmpeg = 全部核"，解码+滤镜+
-# 硬件编码同时吃满会把长批次推过温控；0 仍保留为"显式交给 FFmpeg"，>0 固定值。
+# V3.25.14 起默认 -1（自动）。V3.29.130 起自动不再是"各自半核"：Decoder/Filter 由
+# Get-VideoThreadBudgetPlan 从同一份预算推导（解码+滤镜 ≤ 核数 - pools - 1），新增 -VerifyThreads
+# 默认 -1（自动：核数 1/4，2..4）约束完整解码验证（验证与编码互斥，单独推导）。0 仍保留为
+# "显式交给 FFmpeg = 全部核"，>0 固定值。
 $decoderDefault = [regex]::Match($videoText, '\[ValidateRange\(-1,64\)\]\[int\]\$DecoderThreads = (?<default>-?\d+)')
 $filterDefault = [regex]::Match($videoText, '\[ValidateRange\(-1,64\)\]\[int\]\$FilterThreads = (?<default>-?\d+)')
-$threadDefaultsOk = $decoderDefault.Success -and $decoderDefault.Groups['default'].Value -eq '-1' -and $filterDefault.Success -and $filterDefault.Groups['default'].Value -eq '-1'
-Add-Result "线程" "解码/滤镜线程默认自动半核" "两参数默认 -1（自动：核数一半，2..8）；0 = FFmpeg 默认" $(if ($decoderDefault.Success -and $filterDefault.Success) { "DecoderThreads=$($decoderDefault.Groups['default'].Value)；FilterThreads=$($filterDefault.Groups['default'].Value)" } else { "未找到参数声明" }) $(if ($threadDefaultsOk) { "PASS" } else { "FAIL" })
-$threadAutoHelper = ($videoText -match '\$DecoderThreads -eq -1') -and ($videoText -match '\[Environment\]::ProcessorCount')
-$threadAutoLog = $videoText.Contains('（自动:半核）')
-Add-Result "线程" "自动档真的解析成半数核并写进日志" 'ProcessorCount ÷ 2（2..8）+ batch-start 标注（自动:半核）' $(if ($threadAutoHelper -and $threadAutoLog) { "解析与日志都在" } else { "解析 $(if ($threadAutoHelper) { "有" } else { "缺" })/日志 $(if ($threadAutoLog) { "有" } else { "缺" })" }) $(if ($threadAutoHelper -and $threadAutoLog) { "PASS" } else { "FAIL" })
+$verifyDefault = [regex]::Match($videoText, '\[ValidateRange\(-1,64\)\]\[int\]\$VerifyThreads = (?<default>-?\d+)')
+$threadDefaultsOk = $decoderDefault.Success -and $decoderDefault.Groups['default'].Value -eq '-1' -and $filterDefault.Success -and $filterDefault.Groups['default'].Value -eq '-1' -and $verifyDefault.Success -and $verifyDefault.Groups['default'].Value -eq '-1'
+Add-Result "线程" "解码/滤镜/验证线程默认自动" "三参数默认 -1（自动：预算推导 / 核数 1/4）；0 = FFmpeg 默认" $(if ($decoderDefault.Success -and $filterDefault.Success -and $verifyDefault.Success) { "DecoderThreads=$($decoderDefault.Groups['default'].Value)；FilterThreads=$($filterDefault.Groups['default'].Value)；VerifyThreads=$($verifyDefault.Groups['default'].Value)" } else { "未找到参数声明" }) $(if ($threadDefaultsOk) { "PASS" } else { "FAIL" })
+$threadAutoHelper = ($videoText -match '\$DecoderThreads -eq -1') -and ($videoText -match 'Get-VideoThreadBudgetPlan -LogicalCores \(\[Environment\]::ProcessorCount\)')
+$threadAutoLog = $videoText.Contains('（自动:预算')
+Add-Result "线程" "自动档真的按预算函数推导并写进日志" 'Get-VideoThreadBudgetPlan(ProcessorCount, X265Pools) + batch-start 标注（自动:预算N=d+f）' $(if ($threadAutoHelper -and $threadAutoLog) { "解析与日志都在" } else { "解析 $(if ($threadAutoHelper) { "有" } else { "缺" })/日志 $(if ($threadAutoLog) { "有" } else { "缺" })" }) $(if ($threadAutoHelper -and $threadAutoLog) { "PASS" } else { "FAIL" })
+$threadBudgetFn = $videoText -match 'function Get-VideoThreadBudgetPlan' -and $videoText -match '\$LogicalCores - \$EncoderPoolThreads - 1'
+$verifyThreadDefault = $videoText -match '\$VerifyThreads -eq -1' -and $videoText -match 'ProcessorCount / 4\.0'
+$decodeHelperCalls = [regex]::Matches($videoText, [regex]::Escape('@(Get-DecodeVerifyThreadArgs)')).Count
+$verifyThreadHelper = ($videoText -match 'function Get-DecodeVerifyThreadArgs') -and ($videoText -match 'Get-DecodeVerifyThreadArgs -Threads \$VerifyThreads') -and ($decodeHelperCalls -ge 3)
+Add-Result "线程" "验证线程：预算函数存在、自动推导 1/4 核、4 处解码验证统一走 helper" 'Get-VideoThreadBudgetPlan + VerifyThreads=ceil(核数/4)钳 2..4 + Get-DecodeVerifyThreadArgs' $(if ($threadBudgetFn -and $verifyThreadDefault -and $verifyThreadHelper) { "预算函数=$threadBudgetFn；自动推导=$verifyThreadDefault；helper 接线=$verifyThreadHelper" } else { "预算函数=$threadBudgetFn；自动推导=$verifyThreadDefault；helper 接线=$verifyThreadHelper" }) $(if ($threadBudgetFn -and $verifyThreadDefault -and $verifyThreadHelper) { "PASS" } else { "FAIL" })
+# 既有产物验证的超时预算必须按时长算：V3.29.130 修掉"用尚未赋值的 $duration → 恒 0 → 永远 120 秒"的 bug。
+$existingTimeoutFixed = ($videoText -notmatch '-DurationSeconds \(\[double\]\$duration\) -Factor 1\.5 -Minimum 120[\s\S]{0,80}existingDecode') -and ($videoText -match 'existing-decode-verify-start') -and ($videoText -match '\$existingVerifyLimit = Resolve-StageTimeout -Configured \$VerifyTimeoutSeconds -DurationSeconds \(\[double\]\$existingDuration\)')
+Add-Result "线程" "既有产物验证超时按存储时长计算（不再恒为 120 秒）" 'Resolve-StageTimeout(..., [double]$existingDuration) + existing-decode-verify-start 带 verifyThreads' $(if ($existingTimeoutFixed) { "已修" } else { "仍用未赋值的 `$duration" }) $(if ($existingTimeoutFixed) { "PASS" } else { "FAIL" })
 
 $hasFilterThreadsArg = $videoText -match '\$ffArgs\.Add\("-filter_threads"\)'
 $hasDecoderThreadsArg = $videoText -match '\$ffArgs\.Add\("-threads"\)'

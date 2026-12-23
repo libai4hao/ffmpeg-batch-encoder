@@ -58,6 +58,8 @@
 
 .PARAMETER IntervalSeconds
     Target spacing between samples. Effective spacing is max(this, ~2 s counter query).
+    The queue host (GpuSamplerHost) passes 5 s since V3.29.130: a 2 s target left no idle time
+    behind the ~2 s query and turned the sidecar sampler into continuous polling.
 
 .PARAMETER OutputDirectory
     Where the CSV and summary JSON go. Default: .\gpu-samples-<timestamp> next to the current folder.
@@ -305,7 +307,22 @@ try {
             elseif ($followSeen -and $null -eq $followExitAt) { $followExitAt = Get-Date }
             if ($verdict.Stop) { break }
         }
-        if ($remaining -gt 0) { Start-Sleep -Milliseconds ([int]($remaining * 1000)) }
+        # V3.29.130：整段 Start-Sleep 会让停止延迟随 IntervalSeconds 线性增长（间隔 5 秒时最长要等
+        # 一整拍才看到哨兵，宿主 Stop 的 12 秒等待被吃紧甚至转 Kill → 丢 summary）。改为 ≤ 250 ms
+        # 分片、每片检查哨兵：停止延迟只剩当前这一次计数器查询的尾巴，与间隔大小无关。
+        if ($remaining -gt 0) {
+            $sleepWatch = [Diagnostics.Stopwatch]::StartNew()
+            $sleepMs = [int]($remaining * 1000)
+            while ($sleepWatch.ElapsedMilliseconds -lt $sleepMs) {
+                if (-not [string]::IsNullOrWhiteSpace($StopFilePath) -and (Test-Path -LiteralPath $StopFilePath)) {
+                    $followReason = "stop-file"
+                    break
+                }
+                $sliceMs = [Math]::Min(250, $sleepMs - $sleepWatch.ElapsedMilliseconds)
+                if ($sliceMs -gt 0) { Start-Sleep -Milliseconds ([int]$sliceMs) }
+            }
+            if ($followReason -eq "stop-file") { break }
+        }
     }
     $started.Stop()
     if ($followArmed -and $followReason -eq "running") { $followReason = "duration-limit" }

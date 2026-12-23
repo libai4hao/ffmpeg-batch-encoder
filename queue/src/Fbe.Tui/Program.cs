@@ -1556,7 +1556,7 @@ public static class Program
               --thermal-require-sensor
                                    读不到温度就不跑（默认只告警继续）；同样要求有阈值
                                    以上 --thermal-* 也是一次性：只作用于这次建的批次，不写默认设置
-              --gpu-sample         旁路采样：整批跑的时候每 2 秒记一次 GPU 利用率/显存/温度/功耗，
+              --gpu-sample         旁路采样：整批跑的时候每 5 秒记一次 GPU 利用率/显存/温度/功耗，
                                    CSV 落在日志目录 gpu-samples\<批次Id>\（默认关，不影响编码）
               --gpu-sample-dir <目录>
                                    采样 CSV 落到指定目录；给了这个就等于打开了 --gpu-sample

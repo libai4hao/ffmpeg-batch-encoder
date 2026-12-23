@@ -260,6 +260,21 @@ public sealed class BatchSettings
     public int VideoLowGainRetries { get; set; } = 2;
 
     /// <summary>
+    /// 编码前预估采样的秒数（V3.29.130）。引擎默认 8 秒、每个视频最多 3 个窗口——在正式编码前先跑
+    /// 一遍采样编码，只用于 ETA 与输出体积预估（默认 SkipIfEstimatedGainBelowThreshold 关闭时不跳过正式编码）。
+    /// 以前队列一个采样参数都不传，队列/TUI 批次关不掉这笔额外开销。8 = 引擎默认（不传，命令行逐字不变）；
+    /// 0 = 关闭采样，ETA 由正式编码的实时进度接管（不改编码质量参数）。
+    /// </summary>
+    public int VideoEstimateSampleSeconds { get; set; } = 8;
+
+    /// <summary>
+    /// 预估采样的窗口数（V3.29.130）：3 = 引擎默认（三点，体积误差带 0.8–1.25 倍）；
+    /// 1 = 单点快速（误差带自动放宽到 0.5–1.5 倍）。只在 <see cref="VideoEstimateSampleSeconds"/> &gt; 0 时有意义；
+    /// 默认 3 不传，偏离默认才派发 -EstimateSamplePoints（合法范围 1..3）。
+    /// </summary>
+    public int VideoEstimateSamplePoints { get; set; } = 3;
+
+    /// <summary>
     /// P-001：全解码校验失败且归因是"复制音频流不可解"时的兜底。off（默认）保持历史行为；
     /// reencode 会把音频重编码一次再校验，代价是音轨不再流复制。建批时冻结，改默认值不影响已入队批次。
     /// </summary>

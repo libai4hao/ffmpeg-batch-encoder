@@ -304,3 +304,31 @@ function New-FfmpegArgs {
     }
 }
 
+function Get-VideoThreadBudgetPlan {
+    # V3.29.130：解码 / 滤镜两个分项上限的唯一推导入口（纯函数，不读进程状态、不写日志）。
+    # 此前两者各自取"逻辑核数一半，落在 2..8"，16 核上各得 8：解码 8 + 滤镜 8 + x265 pools 8 = 24 项上限 > 16 核，
+    # 没有任何一处对"整条编码流水线最多用多少核"负责。
+    # 预算口径：解码 + 滤镜 ≤ 核数 - 编码器线程池 - 1（给系统留 1 核），下限 4、上限 16；解码占 60%、滤镜占余量，
+    # 两者各自落在 2..8。X265Pools 默认 8 不在本函数里改：它进了 encoderParamHash，改默认会让存量 x265 归档
+    # 判 SKIPPED_STALE_EXISTING，所以只把它当作已占用的固定额扣掉（显式 -X265Pools 仍会改变预算）。
+    # 完整解码验证与编码阶段互斥（编码进程退出后才跑），不在这里相加，单独由 -VerifyThreads 推导（核数 1/4，2..4）。
+    # 返回的是分项上限的起始假设，不是实测最优：0.6 / 0.4 的切分需要用真实素材 A/B 校准。
+    [CmdletBinding()]
+    param(
+        [ValidateRange(1, 1024)][int]$LogicalCores,
+        [ValidateRange(1, 32)][int]$EncoderPoolThreads = 8,
+        [ValidateRange(0.2, 0.8)][double]$DecoderShare = 0.6
+    )
+    # 预算 = 钳制到 [4, 16] 的 (核数 - pools - 1)。低核机器（8 核、pools 8）扣完是负数，钳到下限 4。
+    $budget = [Math]::Max(4, [Math]::Min(16, $LogicalCores - $EncoderPoolThreads - 1))
+    $decoder = [Math]::Max(2, [Math]::Min(8, [int][Math]::Round($budget * $DecoderShare)))
+    $filter = [Math]::Max(2, [Math]::Min(8, $budget - $decoder))
+    return [pscustomobject]@{
+        LogicalCores = $LogicalCores
+        EncoderPoolThreads = $EncoderPoolThreads
+        Budget = $budget
+        DecoderThreads = $decoder
+        FilterThreads = $filter
+    }
+}
+

@@ -23,7 +23,7 @@ public static partial class SelfTest
         }
 
         var defaults = new BatchSettings();
-        Add("线程预算", "解码/滤镜线程默认 -1（自动半核，不默认吃满全部核）",
+        Add("线程预算", "解码/滤镜线程默认 -1（自动：引擎按预算函数推导，不默认吃满全部核）",
             defaults.DecoderThreads == -1 && defaults.FilterThreads == -1,
             $"decoder={defaults.DecoderThreads} filter={defaults.FilterThreads}");
 
@@ -59,6 +59,34 @@ public static partial class SelfTest
         var setFilter = ValueOf(setArgs, "-FilterThreads");
         Add("线程预算", "自定义线程数原样透传（不缩放、不改写）",
             setDecoder == "3" && setFilter == "2", $"decoder={setDecoder} filter={setFilter}");
+
+        // V3.29.130：预估采样透传。默认（8 秒 / 3 点 = 引擎默认）必须一个参数都不多；0 = 关闭；
+        // 只有点数偏离 3 才派发 -EstimateSamplePoints，且 0 秒时不再派发点数。范围越界钳到引擎合法区间。
+        Add("预估采样", "默认 8 秒 / 3 点，且默认命令行不带任何采样参数（逐字不变）",
+            defaults.VideoEstimateSampleSeconds == 8 && defaults.VideoEstimateSamplePoints == 3
+            && ValueOf(defArgs, "-EstimateSampleSeconds") == "<missing>"
+            && ValueOf(defArgs, "-EstimateSamplePoints") == "<missing>",
+            $"seconds={defaults.VideoEstimateSampleSeconds} points={defaults.VideoEstimateSamplePoints} arg={ValueOf(defArgs, "-EstimateSampleSeconds")}");
+        batch.Settings.VideoEstimateSampleSeconds = 0;
+        batch.Settings.VideoEstimateSamplePoints = 1;
+        var estOffArgs = runner.BuildArguments(batch, group, "job-est-1", "p.json", "r.json", "c.flag");
+        Add("预估采样", "关（0 秒）派发 -EstimateSampleSeconds 0，且不再派发点数",
+            ValueOf(estOffArgs, "-EstimateSampleSeconds") == "0" && ValueOf(estOffArgs, "-EstimateSamplePoints") == "<missing>",
+            $"seconds={ValueOf(estOffArgs, "-EstimateSampleSeconds")} points={ValueOf(estOffArgs, "-EstimateSamplePoints")}");
+        batch.Settings.VideoEstimateSampleSeconds = 8;
+        batch.Settings.VideoEstimateSamplePoints = 1;
+        var estFastArgs = runner.BuildArguments(batch, group, "job-est-2", "p.json", "r.json", "c.flag");
+        Add("预估采样", "快（8 秒 / 1 点）只派发 -EstimateSamplePoints 1（秒数等于默认不传）",
+            ValueOf(estFastArgs, "-EstimateSamplePoints") == "1" && ValueOf(estFastArgs, "-EstimateSampleSeconds") == "<missing>",
+            $"seconds={ValueOf(estFastArgs, "-EstimateSampleSeconds")} points={ValueOf(estFastArgs, "-EstimateSamplePoints")}");
+        batch.Settings.VideoEstimateSampleSeconds = 99;
+        batch.Settings.VideoEstimateSamplePoints = 9;
+        var estClampArgs = runner.BuildArguments(batch, group, "job-est-3", "p.json", "r.json", "c.flag");
+        Add("预估采样", "越界值钳到引擎合法区间（秒 ≤60，点 ≤3）",
+            ValueOf(estClampArgs, "-EstimateSampleSeconds") == "60" && ValueOf(estClampArgs, "-EstimateSamplePoints") == "3",
+            $"seconds={ValueOf(estClampArgs, "-EstimateSampleSeconds")} points={ValueOf(estClampArgs, "-EstimateSamplePoints")}");
+        batch.Settings.VideoEstimateSampleSeconds = 8;
+        batch.Settings.VideoEstimateSamplePoints = 3;
         // V3.29.98：温度保护透传。默认 0 时必须一个参数都不多（对照旧日志逐字不变），
         // 开了就必须把阈值/硬保护/编码中挂起都带上——否则队列里的长批次还是"看着有温控、其实没开"。
         var thermalOff = ValueOf(defArgs, "-ThermalMaxC");

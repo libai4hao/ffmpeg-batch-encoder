@@ -302,7 +302,7 @@ fbe-queue video "D:\in" --out "D:\Encoded" --gpu-sample-dir "D:\gpu-logs"
 ```
 
 - 默认落 `<-log-dir>\gpu-samples\<批次Id>\`；`--gpu-sample-dir` 指定目录（给了它等于同时打开了开关）。
-- 每 2 秒一拍，写 `gpu-samples-*.csv` + `gpu-summary-*.json`：按引擎聚合的占用、专用显存、温度/功耗（有 HWiNFO 或探针时）。
+- 每 5 秒一拍（V3.29.130 起；一次通配计数器查询本身约 2 秒，2 秒间隔等于查询完立刻再查），写 `gpu-samples-*.csv` + `gpu-summary-*.json`：按引擎聚合的占用、专用显存、温度/功耗（有 HWiNFO 或探针时）。
 - **跟随队列进程**：整批跑完自动停，不用猜时长；`--gpu-sample` 不写默认设置，也不影响任何编码参数。
 - **批次收工会回填成绩（V3.29.116）**：停止时先写哨兵文件 `sampler.stop` 让采样器自己收尾（summary 只在正常收尾时写），再读回 JSON；TUI 的批次行尾随之显示 `GPU 12 拍 / 峰值 87% / 显存 6.1 GB / 73℃`，缺哪个读数就不写哪个。超时才 Kill，那种情况下没有 summary，批次行也不显示这一段。
 - 旁路的意思：起不来（脚本缺失、机器没有性能计数器、目录不可写）只在消息里说一句，编码照跑，本批没有采样 CSV。

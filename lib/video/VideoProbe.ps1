@@ -123,13 +123,31 @@ function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$L
     }
 }
 
+function Get-DecodeVerifyThreadArgs {
+    # V3.29.130：完整解码验证 / 单流严格解码的线程上限参数，插在 -i 之前（与编码侧 -threads 同一写法，
+    # 只约束解码器，不改像素）。验证在编码进程退出之后才跑，上限单独推导，不和编码期预算相加。
+    # -Threads 显式给出时用给定值；不给时读入口脚本归一化后的 $script:VerifyThreads。
+    # ≤0 返回空数组 = 交给 FFmpeg 默认（全部逻辑核），保持旧命令行的逃生口。
+    # 单元测试只 dot-source 单个模块、不执行脚本头部，所以读脚本作用域必须带回退（同 Test-ThumbnailImage 的写法）。
+    [CmdletBinding()]
+    param([int]$Threads = -1)
+    $effective = $Threads
+    if (-not $PSBoundParameters.ContainsKey('Threads')) {
+        $verifyVar = Get-Variable -Name VerifyThreads -Scope Script -ErrorAction SilentlyContinue
+        $effective = if ($null -ne $verifyVar) { [int]$verifyVar.Value } else { 0 }
+    }
+    if ($effective -gt 0) { return @("-threads", [string]$effective) }
+    return @()
+}
+
 function Test-StrictDecode([string]$Path, [string]$StreamSelector, [int]$TimeoutSeconds = 0) {
     # 单条流的严格解码（P-001）。三条约束：
     # - -xerror：第一个解码错误就结束，不必等整片解完；
     # - -progress pipe:1：拿到"错到哪儿了"的时间点（ffmpeg 的 error 行里没有时间，只有进度行有）；
     # - 只解指定的流：音频坏了不该让视频那一遍白跑，反之亦然。
-    $arguments = @(
-        "-nostdin","-v","error","-xerror","-i",$Path,
+    # V3.29.130：-threads 放在 -i 之前限制解码线程（同 Get-DecodeVerifyThreadArgs）。
+    $arguments = @("-nostdin","-v","error","-xerror") + @(Get-DecodeVerifyThreadArgs) + @(
+        "-i",$Path,
         "-map",$StreamSelector,"-f","null","NUL",
         "-nostats","-progress","pipe:1"
     )

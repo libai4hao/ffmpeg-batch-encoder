@@ -50,7 +50,7 @@
 - `docs/IMAGE-FORMAT-POLICY.md`：libvips 8.18.8 能力矩阵与保存契约实测记录（丢 alpha、APNG 不可见、`--vips-fatal` 退出码等）
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
 - `Test-Fault-Injection.ps1`：故障注入回归（V3.25.15）——输出目录 ACL 拒写、UNC 断链、目标文件被独占锁定后加 `-Overwrite`：断言引擎快速失败、退出码非 0、旧文件字节不变、不留 `.partial` 与 `.fbe-bak-*`、批次不挂死；脚本头显式列出"未覆盖"项，避免看起来全测过了。
-- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛，以及批次净值超过 2 GiB 不溢出），67 项、秒级完成、不调用 ffmpeg/libvips
+- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛、线程预算/验证线程与既有产物超时、以及批次净值超过 2 GiB 不溢出），69 项、秒级完成、不调用 ffmpeg/libvips
 - `Test-Video-Source-Output.ps1`：源目录输出与编码前 ETA 端到端回归（原文件 SHA-256 不变、sidecar、二次扫描排除、CSV/JSONL 估时），198 项断言
 - `Test-Interlace-Policy.ps1`：隔行策略回归（tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED`、逐行源不加滤镜、unknown 场序按逐行处理），13 项断言
 - `Test-Interlace-Detection.ps1`：unknown 场序的 `idet` 探测单测——判据边界（19% 逐行 / 21% 隔行、<20 帧证据不足、TFF/BFF 悬殊定 `tt`/`bb`、接近定 `tb`）、三点取样位置递增且不越界、1 秒片窗口夹到 0、退化输入返回空，另有合成隔行/逐行样片跑真实 `idet` 验证计数可解析、方向正确、读不到源安静返回 `$null`，24 项断言
@@ -296,7 +296,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 cd ffmpeg-batch-encoder
 .\Invoke-Pipeline.ps1                      # 环境 → 构建 → 自检 → 文档契约 → 全量测试 → 发布到仓库同级 fbe-queue-dist\
 .\Invoke-Pipeline.ps1 -SkipPublish         # CI 形状：不在 runner 上装东西、不出压缩包
-.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 312 项校验
+.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 316 项校验
 .\Invoke-Pipeline.ps1 -TestFilter 'Test-Image-*.ps1' -SkipPublish   # 只跑图片侧测试
 ```
 
@@ -418,15 +418,17 @@ cd ffmpeg-batch-encoder
 
 `-X265FrameThreads 1` 在同样条件下掉到约 40 FPS（比 2 低 25% 以上），`3` 与 `2` 无差别——详细数据见 `Performance-Estimates.md` 第 9 节。默认仍是 8：多这 12% 吞吐的代价是全核长期满载，这台机器有过高负载断电史，要不要换由使用场景决定。
 
-### 可选：把解码与滤镜也限制住（V3.16.0）
+### 解码、滤镜与验证的线程上限（V3.16.0；V3.29.130 起自动档按预算推导）
 
-`pools` / `frame-threads` 只约束编码器。4K HEVC 源的解码和 Lanczos 缩放默认仍用满逻辑核，所以"8 线程档"的真实负载比名字高。要给一整档划出确定的核数，两个上限一起给：
+`pools` / `frame-threads` 只约束编码器。4K HEVC 源的解码和 Lanczos 缩放默认仍用满逻辑核，所以"8 线程档"的真实负载比名字高。要用一档参数划出确定的核数：
 
 ```powershell
--X265Pools 8 -X265FrameThreads 2 -DecoderThreads 6 -FilterThreads 4
+-X265Pools 8 -X265FrameThreads 2 -DecoderThreads 6 -FilterThreads 4 -VerifyThreads 4
 ```
 
-两者默认都是 0（不限制，与 V3.15 行为一致）。它们**不进** `encoderParamHash`：切片线程数不改变像素结果，加上限不会让已验收的产物被判 `SKIPPED_STALE_EXISTING` 重压。
+- `-DecoderThreads` / `-FilterThreads`：`-1`（默认，自动）由 `Get-VideoThreadBudgetPlan` 从同一份预算推导——解码 + 滤镜 ≤ 逻辑核数 − `X265Pools` − 1（下限 4、上限 16），解码占 60%，两者各自钳在 2..8；16 核且 pools=8 时自动 = 解码 4 / 滤镜 3（旧版是各自取半核 = 8/8，再加 pools 8 共 24 项上限 > 16 核）。`0` 交给 FFmpeg（全部核），`>0` 固定。`X265Pools` 默认 8 不动：它在 `encoderParamHash` 里，改默认会让存量 x265 归档判 `SKIPPED_STALE_EXISTING`。
+- `-VerifyThreads`（V3.29.130）：完整解码验证与单流严格解码（`-VerifyExistingDecode`、解码失败归因、音频兜底复核、封面解码）的 `-threads` 上限。`-1`（默认，自动）= 逻辑核数 1/4 钳在 2..4（16 核 = 4），`0` = FFmpeg 全部核，`>0` 固定。验证在编码进程退出后才跑，与编码阶段互斥，不占编码期预算。
+- 三个参数都**不进** `encoderParamHash`：切片线程数不改变像素结果，加上限不会让已验收的产物被判 `SKIPPED_STALE_EXISTING` 重压。
 
 ### 可选：AMF 质量档（V3.16.0）
 
@@ -510,7 +512,7 @@ cd ffmpeg-batch-encoder
 
 每个任务必须有 `name`、`input`、`profile`；可选 `output` 覆盖该批次的输出目录（缺省是 `<outputRoot>\<name>`）。用 `-ConfigPath` 指向别的配置文件；配置文件不存在、又没有给 `-LiveInput/-MovieInput/-MmdInput` 时会直接报错，不会静默跑空批次。
 
-该脚本按配置顺序串行处理，不会同时启动多个 x265 任务争抢 CPU；任一批次失败会在最后返回非零退出码。`-Preset`、`-CRF`、`-SkipExistingHEVC`、`-ExcludeAmbiguousExtensions`、`-MaxHeight`/`-MaxShortEdge`、`-X265Pools`/`-X265FrameThreads`、`-DecoderThreads`/`-FilterThreads`、`-AmfRateControl`/`-AmfVbaq`/`-AmfPreAnalysis`、`-MinGainPercent`、七个温控参数以及三个超时（`-StallTimeoutSeconds`/`-VerifyTimeoutSeconds`/`-ProbeTimeoutSeconds`）都会透传给每个子批次（例如 `-Preset medium -CRF 23 -SkipExistingHEVC`）；某个输入目录里没有视频文件时只记为空批次警告，不计为失败。计划任务必须调用 `pwsh.exe`（PowerShell 7），不要用 `powershell.exe`。
+该脚本按配置顺序串行处理，不会同时启动多个 x265 任务争抢 CPU；任一批次失败会在最后返回非零退出码。`-Preset`、`-CRF`、`-SkipExistingHEVC`、`-ExcludeAmbiguousExtensions`、`-MaxHeight`/`-MaxShortEdge`、`-X265Pools`/`-X265FrameThreads`、`-DecoderThreads`/`-FilterThreads`/`-VerifyThreads`、`-AmfRateControl`/`-AmfVbaq`/`-AmfPreAnalysis`、`-EstimateSampleSeconds`/`-EstimateSamplePoints`、`-MinGainPercent`、七个温控参数以及三个超时（`-StallTimeoutSeconds`/`-VerifyTimeoutSeconds`/`-ProbeTimeoutSeconds`）都会透传给每个子批次（例如 `-Preset medium -CRF 23 -SkipExistingHEVC`）；某个输入目录里没有视频文件时只记为空批次警告，不计为失败。计划任务必须调用 `pwsh.exe`（PowerShell 7），不要用 `powershell.exe`。
 
 整批运行期间，主脚本会请求 `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)` 阻止系统空闲睡眠（只挡睡眠，不挡关屏），批次结束或进程退出时自动恢复；被系统拒绝时记 `keep-awake-failed` 警告。Windows 的空闲睡眠不看 CPU 负载，所以这一步对无人值守的整夜批次是必需的。图片流水线（`Compress-Image.ps1`）从 V3.15.2 起是同一实现、同一组事件名，worker 子进程不重复请求。
 
@@ -579,7 +581,7 @@ cd ffmpeg-batch-encoder
 - **与温控互不干扰**：事件与计数分开（`gpu-util-*` / `thermal-encode-*`），挂起上限不共用——温度挂太久判该文件失败（散热真出问题），利用率只是节流，不该把文件搞成 FAILED。节流期间同样重置停摆计时器，`finally` 里也会解冻，异常路径不留在冻住的进程上。
 - 采样间隔 `-GpuUtilPollSeconds` 默认 30 秒（单次 `\GPU Engine(*)\Utilization Percentage` 查询在这台机器上约 2 秒、近 700 个实例，间隔压到 15 秒以下自身就成了负载）。计数器偶发返回"样本数据无效"（实例表随进程起落变动，实测约 5%）时，`Get-GpuVideoEncodePercent` 会就地重试 3 次（V3.29.108），不让一个抖动拍废掉整文件的判定。计数进 summary：`gpuUtilObserve`、`gpuUtilWatchdog`、`gpuUtilMaxPercent`、`gpuUtilPollSeconds`、`gpuUtilHighCount`、`gpuUtilPauseCount`、`gpuUtilSampleCount`、`gpuUtilDownshift`、`gpuUtilDownshiftSteps`、`gpuUtilDownshiftCount`。
 - 队列侧透传已补（V3.29.100）：`BatchSettings` 增四个字段、`EngineRunner` 按需派发、TUI F10 第 10 项「GPU 利用率」（关 / 只观测 / 越线节流）。降档（V3.29.104）也进了队列：`BatchSettings` 增 `GpuUtilDownshift` 与四个档位字段（留 0 = 引擎默认 2 / +4 / +2 / 最多 2 档），TUI F10 第 11 项「后续文件降档」；开它时若利用率是关的，界面与 `EngineRunner` 都会把「只观测」补上——降档没有占用数据就没有依据。
-- **旁路时间线（V3.29.119）**：上面那套是实时保护，只看单文件编码窗口。想知道"整批跑下来 GPU 怎么被用"——批次之间的空档、整批温升、显存爬坡——用 `--gpu-sample`：队列起一个 `Measure-Gpu-Counters.ps1` 跟随自己的进程决定何时停，每 2 秒一拍，每次会话落独立子目录 `<-log-dir>\gpu-samples\<批次Id>\session-<会话Id>\`（`--gpu-sample-dir` 指定的根目录下同样按会话分）。**引擎占用按整卡统计**（`-EngineScope all`）：编码在 ffmpeg 子进程里，按队列 PID 过滤只会得到空曲线；**统计口径分开**：`engines` 只覆盖有引擎负载的活跃行，显存/温度/功耗取全部有效读数行，所以编码结束后的温度回落/爬升不会被丢掉。收工时先写 `sampler.stop` 让它自己收尾，再按会话 ID 认领 `gpu-summary-*.json`，把编码峰值/通用 video 峰值/显存/温度回填到批次（TUI 批次行尾显示 `GPU 12 拍 / 编码 61.5% / 视频 19.7% / 显存 6.1 GB / 73℃`）；回填按**开跑时登记的批次 ID** 落（V3.29.121，当前批次或已归档的历史批次都认），停止采样要等采样器收尾的那十几秒里追加任务不会把旧批次的统计写进新批次。默认关、不写默认设置、不参与任何编码决策；起不来只记一句，编码照跑。
+- **旁路时间线（V3.29.119）**：上面那套是实时保护，只看单文件编码窗口。想知道"整批跑下来 GPU 怎么被用"——批次之间的空档、整批温升、显存爬坡——用 `--gpu-sample`：队列起一个 `Measure-Gpu-Counters.ps1` 跟随自己的进程决定何时停，每 5 秒一拍（V3.29.130 起；一次通配查询本身约 2 秒，2 秒间隔等于查询完立刻再查、采样器成了持续负载），每次会话落独立子目录 `<-log-dir>\gpu-samples\<批次Id>\session-<会话Id>\`（`--gpu-sample-dir` 指定的根目录下同样按会话分）。**引擎占用按整卡统计**（`-EngineScope all`）：编码在 ffmpeg 子进程里，按队列 PID 过滤只会得到空曲线；**统计口径分开**：`engines` 只覆盖有引擎负载的活跃行，显存/温度/功耗取全部有效读数行，所以编码结束后的温度回落/爬升不会被丢掉。收工时先写 `sampler.stop` 让它自己收尾，再按会话 ID 认领 `gpu-summary-*.json`，把编码峰值/通用 video 峰值/显存/温度回填到批次（TUI 批次行尾显示 `GPU 12 拍 / 编码 61.5% / 视频 19.7% / 显存 6.1 GB / 73℃`）；回填按**开跑时登记的批次 ID** 落（V3.29.121，当前批次或已归档的历史批次都认），停止采样要等采样器收尾的那十几秒里追加任务不会把旧批次的统计写进新批次。默认关、不写默认设置、不参与任何编码决策；起不来只记一句，编码照跑。
 ### 基准矩阵
 
 `Invoke-Benchmark-Sweep.ps1` 把 pools × frame-threads（以及 AMF 档位）一次跑完，每组独立子进程、`-Repeat` 取中位数、可选 `-Vmaf`：

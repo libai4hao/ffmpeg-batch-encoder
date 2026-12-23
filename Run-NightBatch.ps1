@@ -31,6 +31,8 @@ param(
     # and their effect on the manifest signature (see Compress-Video.ps1 param block).
     [ValidateRange(0,64)][int]$DecoderThreads = 0,
     [ValidateRange(0,64)][int]$FilterThreads = 0,
+    # V3.29.130：完整解码验证的线程上限，-1=自动（核数 1/4，2..4），0=交给 ffmpeg（全部核）。
+    [ValidateRange(-1,64)][int]$VerifyThreads = -1,
     [ValidateSet("cqp","qvbr")][string]$AmfRateControl = "cqp",
     [ValidateSet("speed","balanced","quality")][string]$AmfQuality = "balanced",
     [ValidateRange(0,51)][int]$AmfQpI = 24,
@@ -125,7 +127,7 @@ foreach ($job in $jobs) {
     # banner 只在该批次真的收到显式 QP 时才印数字；否则印"按 profile 映射"，
     # 免得把 24/26 这个默认值当成电影档的实际参数（V3.29.40）。
     $qpText = if ($PSBoundParameters.ContainsKey("AmfQpI") -or $PSBoundParameters.ContainsKey("AmfQpP")) { "QP $AmfQpI/$AmfQpP" } else { "QP=按 profile 映射" }
-    Write-Host "`n===== $($job.Name) / $($job.Profile) | Encoder=$Encoder$(if ($Encoder -ne "x265") { "($AmfRateControl/$AmfQuality $qpText)" }) | CRF=$(if ($CRF -gt 0) { $CRF } else { 'profile-default' }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { $DecoderThreads } else { '默认' }) | 温控=$(if ($ThermalMaxC -gt 0) { "$ThermalMaxC℃" } else { '关闭' }) ====="
+    Write-Host "`n===== $($job.Name) / $($job.Profile) | Encoder=$Encoder$(if ($Encoder -ne "x265") { "($AmfRateControl/$AmfQuality $qpText)" }) | CRF=$(if ($CRF -gt 0) { $CRF } else { 'profile-default' }) | Preset=$Preset | MaxHeight=$MaxHeight | MaxShortEdge=$MaxShortEdge | pools=$X265Pools frameThreads=$X265FrameThreads | 解码线程=$(if ($DecoderThreads -gt 0) { $DecoderThreads } else { '默认' }) | 验证线程=$(if ($VerifyThreads -gt 0) { $VerifyThreads } elseif ($VerifyThreads -eq -1) { '自动' } else { '默认' }) | 温控=$(if ($ThermalMaxC -gt 0) { "$ThermalMaxC℃" } else { '关闭' }) ====="
     $params = @{
         InputPath = $job.Input
         Profile = $job.Profile
@@ -142,6 +144,7 @@ foreach ($job in $jobs) {
         MinGainPercent = $MinGainPercent
         DecoderThreads = $DecoderThreads
         FilterThreads = $FilterThreads
+        VerifyThreads = $VerifyThreads
         AmfRateControl = $AmfRateControl
         AmfQuality = $AmfQuality
         InterlacePolicy = $InterlacePolicy

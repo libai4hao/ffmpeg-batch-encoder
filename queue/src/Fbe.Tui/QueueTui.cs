@@ -534,10 +534,22 @@ public static class QueueTui
 
             static string ThreadText(int threads) => threads switch
             {
-                < 0 => "自动（半个核，2..8）",
+                // V3.29.130：自动不再是"各自半核"，改为引擎按同一份预算函数推导（16 核 = 解码 4 / 滤镜 3）。
+                < 0 => "自动（预算推导：16 核 = 解码 4 / 滤镜 3；编码池不在内）",
                 0 => "交给 ffmpeg（全部核）",
                 _ => $"固定 {threads}"
             };
+
+            // V3.29.130：F10 里"预估采样"这一项的当前档位。0 关 / 1 快（单点）/ 2 准（三点，默认）。
+            static int EstimatePresetIndex(BatchSettings s) =>
+                s.VideoEstimateSampleSeconds <= 0 ? 0 : (s.VideoEstimateSamplePoints == 1 ? 1 : 2);
+            static string EstimateText(BatchSettings s)
+            {
+                if (s.VideoEstimateSampleSeconds <= 0) { return "关（正式编码前不跑采样编码，ETA 由实时进度接管）"; }
+                return s.VideoEstimateSamplePoints == 1
+                    ? $"快（{s.VideoEstimateSampleSeconds} 秒 × 1 点，体积误差带 0.5–1.5 倍）"
+                    : $"准（{s.VideoEstimateSampleSeconds} 秒 × {Math.Clamp(s.VideoEstimateSamplePoints, 1, 3)} 点，体积误差带 0.8–1.25 倍）";
+            }
 
             static string TimeoutText(int seconds) => seconds switch
             {
@@ -614,8 +626,9 @@ public static class QueueTui
                     $"9. 温度保护：{ThermalText(d)}",
                     $"10. GPU 利用率：{GpuUtilText(d)}",
                     $"11. 后续文件降档：{DownshiftText(d)}",
-                    $"12. 日志保存路径：{service.LogDirectory}",
-                    "13. 关闭"
+                    $"12. 预估采样：{EstimateText(d)}",
+                    $"13. 日志保存路径：{service.LogDirectory}",
+                    "14. 关闭"
                 };
                 OpenPicker("settings", $"设置（{scope}）：", items, 0);
             }
@@ -771,9 +784,9 @@ public static class QueueTui
                             }, 0);
                             return;
                         case 4:
-                            OpenPicker("set-threads", "解码线程：", new[]
+                            OpenPicker("set-threads", "解码线程（自动 = 引擎按预算推导，解码 + 滤镜 ≤ 核数 - pools - 1）：", new[]
                             {
-                                "1. 自动（半个核，2..8）",
+                                "1. 自动（预算推导：16 核 = 解码 4 / 滤镜 3）",
                                 "2. 交给 ffmpeg（全部核，满载更烫）",
                                 "3. 固定 4",
                                 "4. 固定 8"
@@ -827,6 +840,14 @@ public static class QueueTui
                             }, service.ViewSnapshot().Defaults.GpuUtilDownshift ? 1 : 0);
                             return;
                         case 11:
+                            OpenPicker("set-estimate", "编码前预估采样（只影响 ETA 与输出体积预估，不改编码质量参数）：", new[]
+                            {
+                                "1. 关（0 秒：正式编码前不跑采样编码，ETA 由实时进度接管）",
+                                "2. 快（8 秒 × 1 点，体积误差带 0.5–1.5 倍）",
+                                "3. 准（默认：8 秒 × 3 点，体积误差带 0.8–1.25 倍）"
+                            }, EstimatePresetIndex(service.ViewSnapshot().Defaults));
+                            return;
+                        case 12:
                             ClosePicker();
                             PushMessage("日志保存路径：填目录后回车确认，Esc 取消。改完会记住，下次启动沿用。");
                             ShowInput("logdir");
@@ -939,6 +960,24 @@ public static class QueueTui
                         });
                         ReopenSettings($"后续文件降档 → {DownshiftText(service.ViewSnapshot().Defaults)}" +
                                        (forcedObserve ? "（利用率同时置为只观测：降档要看占用才知道该不该降）" : ""));
+                        return;
+                    }
+                    ClosePicker();
+                    return;
+                }
+
+                if (purpose == "set-estimate")
+                {
+                    // 0 = 关（0 秒）；1 = 快（8 秒 × 1 点）；2 = 准（8 秒 × 3 点，引擎默认）。
+                    // 秒数固定 8，只有关的时候才写 0——引擎默认就是 8，不另设别的数字。
+                    if (index is 0 or 1 or 2)
+                    {
+                        service.UpdateDefaults(d =>
+                        {
+                            d.VideoEstimateSampleSeconds = index == 0 ? 0 : 8;
+                            d.VideoEstimateSamplePoints = index == 1 ? 1 : 3;
+                        });
+                        ReopenSettings($"预估采样 → {EstimateText(service.ViewSnapshot().Defaults)}");
                         return;
                     }
                     ClosePicker();
