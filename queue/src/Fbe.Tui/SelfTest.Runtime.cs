@@ -82,8 +82,8 @@ public static partial class SelfTest
         batch.Settings.VideoEstimateSampleSeconds = 99;
         batch.Settings.VideoEstimateSamplePoints = 9;
         var estClampArgs = runner.BuildArguments(batch, group, "job-est-3", "p.json", "r.json", "c.flag");
-        Add("预估采样", "越界值钳到引擎合法区间（秒 ≤60，点 ≤3）",
-            ValueOf(estClampArgs, "-EstimateSampleSeconds") == "60" && ValueOf(estClampArgs, "-EstimateSamplePoints") == "3",
+        Add("预估采样", "越界值钳到引擎合法区间（秒 ≤60，点 ≤5）",
+            ValueOf(estClampArgs, "-EstimateSampleSeconds") == "60" && ValueOf(estClampArgs, "-EstimateSamplePoints") == "5",
             $"seconds={ValueOf(estClampArgs, "-EstimateSampleSeconds")} points={ValueOf(estClampArgs, "-EstimateSamplePoints")}");
         batch.Settings.VideoEstimateSampleSeconds = 8;
         batch.Settings.VideoEstimateSamplePoints = 3;

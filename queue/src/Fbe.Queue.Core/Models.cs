@@ -270,7 +270,7 @@ public sealed class BatchSettings
     /// <summary>
     /// 预估采样的窗口数（V3.29.130）：3 = 引擎默认（三点，体积误差带 0.8–1.25 倍）；
     /// 1 = 单点快速（误差带自动放宽到 0.5–1.5 倍）。只在 <see cref="VideoEstimateSampleSeconds"/> &gt; 0 时有意义；
-    /// 默认 3 不传，偏离默认才派发 -EstimateSamplePoints（合法范围 1..3）。
+    /// 默认 3 不传，偏离默认才派发 -EstimateSamplePoints（合法范围 1..5，与引擎 ValidateRange(1,5) 一致；1 = 单点快速，2..5 取多点中位数）。
     /// </summary>
     public int VideoEstimateSamplePoints { get; set; } = 3;
 

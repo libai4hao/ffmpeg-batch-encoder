@@ -1580,7 +1580,7 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 **复核结论**：在仓库 main `d13d07a`（V3.29.128 + V3.29.129）逐条对源码核实——原报告 10 条问题全部成立，但 3 条建议需修正、并补 5 条遗漏：
 
 - 修正 1（F-01 档位表）：原表 Quiet 8+4+2=14、Balanced 8+6+4=18、Throughput 12+6+4=22 超出 16 核，不是预算；验证与编码互斥不应相加；`X265Pools` 进了 `encoderParamHash`（`VideoFingerprint.ps1`、`VideoVerify.ps1`），默认 8→12 会让存量 x265 归档判 `SKIPPED_STALE_EXISTING`。故只推导不进指纹的解码/滤镜/验证线程，`X265Pools` 默认保持 8。
-- 修正 2（F-03 预估采样）：引擎已有 `-EstimateSampleSeconds`（0 = 关）与 `-EstimateSamplePoints`（1..3），无需新枚举三档；真缺口是队列配置与命令行完全不透传这两个参数。
+- 修正 2（F-03 预估采样）：引擎已有 `-EstimateSampleSeconds`（0 = 关）与 `-EstimateSamplePoints`（1..5），无需新枚举三档；真缺口是队列配置与命令行完全不透传这两个参数。
 - 修正 3（F-05 哈希缓存）：path + size + mtime 键抓不到同大小同 mtime 替换，与哈希模式威胁模型冲突（等价退回 metadata 判定），且 manifest 本身已承担缓存职责——不实现，只保留"不要直接取消 SHA-256"的结论。
 - 遗漏 N-1：同 pools 指纹（并入修正 1）。N-2（真 bug）：`VideoVerify.ps1` 的 `Test-ExistingOutput` 用了尚未赋值的 `$duration`，既有产物解码验证超时恒 120s。N-3：GPU 采样器只在循环顶部看哨兵、整段 `Start-Sleep`，只把间隔 2→5s 不改休眠会让 `StopWaitSeconds=12` 超时转 Kill 丢 summary。N-4：队列无采样字段（并入修正 2）。N-5：采样另有每编码器每批 2 次启动开销探针且每窗走完整后缀，本批不动，只在文档与报告写明成本上限。
 
@@ -1589,7 +1589,7 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - **S4 GPU 旁路采样器降载**：`GpuSamplerHost.IntervalSeconds` 2→5（源码文档载明通配计数器单次查询约 2s，原间隔等于无休眠连打）；`StopWaitSeconds` 保持 12；`Measure-Gpu-Counters.ps1` 的 `Start-Sleep` 改为 ≤250ms 分片循环，每片检查 `$StopFilePath`，命中即 `followReason="stop-file"` 收尾写汇总；帮助与 docs 文案"每 2 秒"→"每 5 秒"。
 - **S2 线程预算**：`lib/video/VideoPolicy.ps1` 新增纯函数 `Get-VideoThreadBudgetPlan`（`$budget = clamp(cores - pools - 1, 4, 16)`；`decoder = clamp(round(budget*0.6), 2, 8)`；`filter = clamp(budget - decoder, 2, 8)`）。16 核 pools=8 → budget 7 → 解码 4 / 滤镜 3；8 核 2/2、12 核 2/2、24 核 8/7、32 核 8/8。
 - **S1 验证线程上限 + 超时修复**：`Compress-Video.ps1` 新增 `-VerifyThreads`（默认 -1 → max(2, min(4, ⌈核数/4⌉))；≤0 → 不传参交 FFmpeg 默认）；`lib/video/VideoProbe.ps1` 新增 `Get-DecodeVerifyThreadArgs`，接线到 `Test-StrictDecode`、`VideoVerify.ps1` 的 `Test-OutputMatchesPlan` / `Test-ExistingOutput`、`VideoThumbnail.ps1` 的 `Test-ThumbnailImage`（`-threads` 在 `-i` 之前）；清单 `verifyThreads`、summary、`batch-start` 事件、`Run-NightBatch.ps1` 透传同步；`Test-ExistingOutput` 的 `-DurationSeconds` 改用 `$existingDuration`，修复既有产物验证超时恒 120s。
-- **S3 队列透传预估采样**：`Models.cs` 新增 `VideoEstimateSampleSeconds`（默认 8）与 `VideoEstimateSamplePoints`（默认 3）；`BatchSettingsEngineAdapter.AppendVideoArguments` 仅在偏离默认时派发（秒钳 0..60，点数钳 1..3，0 秒不派发点数）；TUI `F10` 新增第 12 项「预估采样」（关 / 快 8s×1 / 准 8s×3），日志目录、关闭项顺延 13 / 14；`SelfTest.Runtime.cs` 新增 5 条断言（默认不派发、0 秒只派发 0、8/1 只派发点数 1、越界 99/9 钳成 60/3）。
+- **S3 队列透传预估采样**：`Models.cs` 新增 `VideoEstimateSampleSeconds`（默认 8）与 `VideoEstimateSamplePoints`（默认 3）；`BatchSettingsEngineAdapter.AppendVideoArguments` 仅在偏离默认时派发（秒钳 0..60，点数钳 1..5，0 秒不派发点数）；TUI `F10` 新增第 12 项「预估采样」（关 / 快 8s×1 / 准 8s×3），日志目录、关闭项顺延 13 / 14；`SelfTest.Runtime.cs` 新增 5 条断言（默认不派发、0 秒只派发 0、8/1 只派发点数 1、越界 99/9 钳成 60/3）。
 - **S5 观察项**：图片阶段中间文件早删、低收益重试文档配方、队列进度锁拆分与轮询降频于同日追加落地（见下「S5 追加」）；哈希缓存不实现；图片 anchor top-K 与 `-LowGainRetries 0` 真实素材评估留待后续；低收益自动重试默认行为不变。
 
 **验证（本机 pwsh 7.6.4 / .NET SDK 10.0.405 / ffmpeg + vips）**：

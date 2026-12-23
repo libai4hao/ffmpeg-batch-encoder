@@ -548,7 +548,7 @@ public static class QueueTui
                 if (s.VideoEstimateSampleSeconds <= 0) { return "关（正式编码前不跑采样编码，ETA 由实时进度接管）"; }
                 return s.VideoEstimateSamplePoints == 1
                     ? $"快（{s.VideoEstimateSampleSeconds} 秒 × 1 点，体积误差带 0.5–1.5 倍）"
-                    : $"准（{s.VideoEstimateSampleSeconds} 秒 × {Math.Clamp(s.VideoEstimateSamplePoints, 1, 3)} 点，体积误差带 0.8–1.25 倍）";
+                    : $"准（{s.VideoEstimateSampleSeconds} 秒 × {Math.Clamp(s.VideoEstimateSamplePoints, 1, 5)} 点，体积误差带 0.8–1.25 倍）";
             }
 
             static string TimeoutText(int seconds) => seconds switch

@@ -127,7 +127,7 @@ internal static class BatchSettingsEngineAdapter
         }
         // V3.29.130：预估采样透传。此前队列一个采样参数都不传，引擎默认 8 秒 × 最多 3 窗对每个视频
         // 都要先跑采样编码（外加每批每编码器 2 次启动开销探针），队列/TUI 批次根本关不掉。
-        // 默认值（8 / 3）不传，命令行逐字不变；0 = 关闭；点数 1 = 单点时引擎把体积误差带自动放宽到 0.5–1.5 倍。
+        // 默认值（8 / 3）不传，命令行逐字不变；0 = 关闭；点数 1 = 单点时引擎把体积误差带自动放宽到 0.5–1.5 倍。范围以引擎为准：秒 0..60（Compress-Video ValidateRange(0,60)）、点 1..5（ValidateRange(1,5)，Get-EstimateSampleOffsets 有 2..5 点表）。
         if (settings.VideoEstimateSampleSeconds != 8)
         {
             args.Add("-EstimateSampleSeconds");
@@ -136,7 +136,7 @@ internal static class BatchSettingsEngineAdapter
         if (settings.VideoEstimateSampleSeconds > 0 && settings.VideoEstimateSamplePoints != 3)
         {
             args.Add("-EstimateSamplePoints");
-            args.Add(Math.Clamp(settings.VideoEstimateSamplePoints, 1, 3).ToString());
+            args.Add(Math.Clamp(settings.VideoEstimateSamplePoints, 1, 5).ToString());
         }
         // 超时必须显式传：引擎默认 -VerifyTimeoutSeconds=0（不限时），队列不传就等于把
         // "验证阶段无期限等待"这条缺陷留在生产路径上。-1 让引擎按媒体时长推导上限。
