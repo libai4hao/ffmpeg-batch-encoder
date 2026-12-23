@@ -313,11 +313,12 @@ fbe-queue video "D:\in" --out "D:\Encoded" --gpu-sample-dir "D:\gpu-logs"
 ```powershell
 fbe-queue report                          # 当前批次（没有当前批次则最近历史批次）生成 RunReport
 fbe-queue report 7f3a --report-dir D:\Reports --json
+fbe-queue report --report-location source-root --json
 fbe-queue bundle --sanitize               # 先重生成报告，再导出脱敏 review-bundle-<RunId>.zip
 fbe-queue bundle 7f3a --out D:\Share\bundle.zip --report-dir D:\Reports
 ```
 
-- **报告目录**：默认 `%LOCALAPPDATA%\FFmpegBatchEncoder\Reports\<RunId>`（实际是状态目录同级的 `Reports`，临时 `--state-dir` 时跟着隔离）；`--report-dir` 可改根目录（Custom）。重生成会清空该 RunId 下的 `logs/` 与 `manifests/` 后重新拷贝，旧尝试残留不会混进本次报告。
+- **报告目录**：默认 `%LOCALAPPDATA%\FFmpegBatchEncoder\Reports\<RunId>`（实际是状态目录同级的 `Reports`，临时 `--state-dir` 时跟着隔离）；`--report-location central|source-root|custom` 选择位置模式（V3.29.129），`--report-dir` 改 custom 根目录；显式给的模式/目录存于状态目录的 `report-location.json`（不改 `queue-v1.json`）；`source-root` 另在源根 `_ffmpeg-reports\<RunId>` 放一份完整副本，中央 `run-summary.json` 的 `reportLocations` 列出所有位置。重生成会清空该 RunId 下的 `logs/` 与 `manifests/` 后重新拷贝，旧尝试残留不会混进本次报告。
 - **每份报告**：`run-summary.json` 与同名 Markdown 摘要 / `jobs.csv`（规范 45 列，UTF-8 带 BOM）/ `events.jsonl`（统一信封）/ `environment.json` / `settings-snapshot.json` / `engine-versions.json` + `logs/<jobId>/` + `manifests/`（同名副本冲突时加 `-2/-3` 后缀）；不复制媒体正文。跳过项不计入体积与收益汇总（`counts.skipped`、`bytesByKind.*.skipped`、`lowGainSkipped` 单列，逐行收益列留空）。
 - **配置快照**：`settings-snapshot.json` 记录请求设置、`configurationSignature` 与逐任务 `effectiveParameters`（从 sidecar manifest 取实际编码器 `actualEncoder` / `rateControl` / `effectiveCrf` / `amfQpI` / `amfQpP` 等）；`QpI/QpP` 仅 AMF CQP 行填写，`QualityTarget` 在 CQP 下取 `amfQpI`、其余取 `effectiveCrf/quality`；视频清单的验证级别按 `structureVerified` / `fullDecodeVerified` / `decodeVerifySkipped` 解析；换输出根/报告目录不改变媒体策略签名。
 - **自动生成**：批次自然收工或整批取消（无活动段）时 Worker 自动落一份（放在 `segment-finish` 事件之后），失败只记 `run-report-failed` 事件，不影响编码结果；`report` / `bundle` 随时按快照重生成（未完成批次也会保留队列事件）。

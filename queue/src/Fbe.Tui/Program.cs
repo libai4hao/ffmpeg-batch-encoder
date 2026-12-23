@@ -343,6 +343,16 @@ public static class Program
                     catch (Exception ex) { return parsed.Fail($"--report-dir 不是有效路径：{ex.Message}"); }
                     break;
                 }
+                case "--report-location":
+                {
+                    // V3.29.129：报告位置模式 Central / SourceRoot / Custom（仅 report / bundle）。
+                    if (i + 1 >= args.Length) return parsed.Fail("--report-location 需要模式参数：central / source-root / custom");
+                    var locArg = args[++i];
+                    var normalized = RunReportPaths.NormalizeLocation(locArg);
+                    if (normalized is null) return parsed.Fail($"未知报告位置模式：{locArg}；可选 central / source-root / custom");
+                    parsed.ReportLocation = normalized;
+                    break;
+                }
                 case "--manifest-dir":
                 {
                     // V3.29.53：换集中清单主目录。旧目录会进历史链（.legacy-dirs.txt），
@@ -647,6 +657,14 @@ public static class Program
             {
                 return parsed.Fail("--report-dir 只用于 report / bundle 命令");
             }
+            if (parsed.ReportLocation is not null && parsed.Command is not ("report" or "bundle"))
+            {
+                return parsed.Fail("--report-location 只用于 report / bundle 命令");
+            }
+            if (parsed.ReportDir is not null && parsed.ReportLocation is not null and not "custom")
+            {
+                return parsed.Fail("--report-dir 只用于 --report-location custom");
+            }
             if (parsed.Flags.Contains("--sanitize") && parsed.Command != "bundle")
             {
                 return parsed.Fail("--sanitize 只用于 bundle 命令");
@@ -759,6 +777,9 @@ public static class Program
 
         /// <summary>V3.29.127 Phase 3：report / bundle 的报告根；null = 状态目录同级 Reports。</summary>
         public string? ReportDir { get; set; }
+
+        /// <summary>V3.29.129：报告位置模式 central / source-root / custom；null = 用 report-location.json 持久化值或默认 central。</summary>
+        public string? ReportLocation { get; set; }
 
         /// <summary>"source" = 产物写在源文件旁；null = 未指定（沿用默认设置）。</summary>
         public string? OutputMode { get; set; }
@@ -1218,9 +1239,12 @@ public static class Program
             Console.Error.WriteLine(string.IsNullOrWhiteSpace(key) ? "没有可生成报告的批次。" : $"找不到批次：{key}");
             return 1;
         }
+        var (reportMode, reportRoot, reportWarning) = ResolveAndPersistReportLocation(store, snapshot, stateDir, parsed);
+        if (reportWarning is not null) Console.Error.WriteLine("提示：" + reportWarning);
         var options = new RunReportOptions
         {
-            ReportRoot = parsed.ReportDir ?? RunReportPaths.ResolveRoot(stateDir),
+            ReportRoot = reportRoot,
+            ReportLocation = reportMode,
             QueueId = snapshot.QueueId,
             AppVersion = AppVersion,
             LogDirectory = logDir,
@@ -1254,7 +1278,7 @@ public static class Program
         {
             Console.WriteLine($"  提示：{string.Join("；", result.Warnings)}");
         }
-        Console.WriteLine($"  导出复盘包：fbe-queue bundle {result.RunId} --report-dir \"{parsed.ReportDir ?? RunReportPaths.ResolveRoot(stateDir)}\"");
+        Console.WriteLine($"  导出复盘包：fbe-queue bundle {result.RunId} --report-dir \"{reportRoot}\"");
         return 0;
     }
 
@@ -1273,10 +1297,12 @@ public static class Program
             Console.Error.WriteLine(string.IsNullOrWhiteSpace(key) ? "没有可导出复盘包的批次。" : $"找不到批次：{key}");
             return 1;
         }
-        var reportRoot = parsed.ReportDir ?? RunReportPaths.ResolveRoot(stateDir);
+        var (reportMode, reportRoot, reportWarning) = ResolveAndPersistReportLocation(store, snapshot, stateDir, parsed);
+        if (reportWarning is not null) Console.Error.WriteLine("提示：" + reportWarning);
         var options = new RunReportOptions
         {
             ReportRoot = reportRoot,
+            ReportLocation = reportMode,
             QueueId = snapshot.QueueId,
             AppVersion = AppVersion,
             LogDirectory = logDir,
@@ -1331,6 +1357,31 @@ public static class Program
         Console.WriteLine($"  RunId：{report.RunId}；条目：{bundle.EntryCount}；大小：{FormatBytes(bundle.Bytes)}；脱敏：{(bundle.Sanitized ? "是" : "否")}");
         Console.WriteLine($"  报告目录：{report.ReportDirectory}");
         return 0;
+    }
+
+    /// <summary>V3.29.129：解析 report/bundle 的报告位置；命令行显式给了 --report-location / --report-dir 时写入 report-location.json 持久化（不碰 queue-v1.json，避免与运行中实例抢写快照）。</summary>
+    private static (string Mode, string Root, string? Warning) ResolveAndPersistReportLocation(
+        QueueStore store, QueueSnapshot snapshot, string stateDir, ParsedArgs parsed)
+    {
+        var resolved = RunReportPaths.Resolve(stateDir, parsed.ReportLocation, parsed.ReportDir);
+        if (parsed.ReportLocation is not null || parsed.ReportDir is not null)
+        {
+            var persisted = RunReportPaths.LoadConfig(stateDir);
+            var changed = !string.Equals(persisted.ReportLocation, resolved.Mode, StringComparison.OrdinalIgnoreCase)
+                || (resolved.Mode == "custom" && !string.Equals(persisted.ReportDirectory, resolved.Root, StringComparison.OrdinalIgnoreCase));
+            if (changed)
+            {
+                try
+                {
+                    RunReportPaths.SaveConfig(stateDir, resolved.Mode, resolved.Mode == "custom" ? resolved.Root : persisted.ReportDirectory);
+                }
+                catch (Exception ex)
+                {
+                    resolved.Warning = $"保存报告位置设置失败（{ex.Message}）；本次仍按所选位置生成";
+                }
+            }
+        }
+        return resolved;
     }
 
     private static Batch? ResolveReportBatch(QueueSnapshot snapshot, string? key)
@@ -1415,12 +1466,16 @@ public static class Program
                                                   已处理文件列表：当前批次 + 最近 30 个历史批次里的终态段，
                                                   一个段一行（图片分块会显示"首个 等 N 个文件"）；
                                                   关键字匹配输入/输出路径（不区分大小写）或批次号前缀
-              fbe-queue report [批次前缀] [--report-dir <目录>] [--json]
+              fbe-queue report [批次前缀] [--report-location central|source-root|custom]
+                                [--report-dir <目录>] [--json]
                                                   生成/重生成 RunReport（摘要、jobs.csv、events.jsonl、
                                                   配置快照、引擎版本、日志与清单副本）；默认输出到
-                                                  状态目录同级 Reports\<RunId>\；批次前缀省略=当前或最新批次
+                                                  状态目录同级 Reports\<RunId>\；--report-location
+                                                  source-root 另在源根 _ffmpeg-reports\<RunId>\ 拷一份副本，
+                                                  custom 用 --report-dir 作报告根；显式给的模式/目录会写回
+                                                  写回 report-location.json 持久化；批次前缀省略=当前或最新批次
               fbe-queue bundle [批次前缀] [--out <zip或目录>] [--sanitize]
-                                [--report-dir <目录>] [--json]
+                                [--report-location central|source-root|custom] [--report-dir <目录>] [--json]
                                                   导出 Review Bundle 复盘包 zip（先重生成报告；不含媒体文件）；
                                                   --sanitize 把绝对路径替换成 <abs>/文件名
               fbe-queue preflight [模式] <路径...> [--out <目录> | --here] [--json]

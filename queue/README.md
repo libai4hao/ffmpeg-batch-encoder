@@ -65,7 +65,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--stdin` | 从标准输入读同样的列表（`dir /b *.mkv \| fbe-queue add --stdin --here`） | 关 |
 | `--yes` | 与 `-y` 同义：预检通过就直接开跑、不开 TUI（有阻断项仍然只弹卡，不绕过） | 关 |
 | `--gpu-sample` / `--gpu-sample-dir <目录>` | 旁路 GPU 采样（V3.29.119）：整批跑的时候每 2 秒记一次占用/显存/温度/功耗，每次会话落独立子目录 `gpu-samples\<批次Id>\session-<会话Id>\`（或指定根目录下按会话分）。跟随队列进程只用于"整批跑完自动停"，引擎占用按**整卡**统计（`-EngineScope all`）——编码在 ffmpeg 子进程里，按队列 PID 过滤会得到一条空曲线；引擎统计只覆盖活跃行，显存/温度/功耗覆盖全部有效读数行。收工时先写 `sampler.stop` 让它自己收尾，再按会话 ID 认领 summary，把编码峰值/通用 video 峰值/显存/温度回填到批次行尾；不写默认设置、不影响编码 | 关 |
-| `--report-dir` | `report` / `bundle` 的报告根目录（V3.29.127）；不给时用状态目录同级的 `Reports`（默认 `%LOCALAPPDATA%\FFmpegBatchEncoder\Reports`） | 状态目录同级 `Reports` |
+| `--report-dir` | `report` / `bundle` 的报告根目录（V3.29.129 起用于快照 `reportLocation=custom` 或省略 `--report-location` 时隐含 custom）；不给时用状态目录同级的 `Reports`（默认 `%LOCALAPPDATA%\FFmpegBatchEncoder\Reports`） | 状态目录同级 `Reports` |
+| `--report-location` | 报告位置模式 `central` / `source-root` / `custom`，只用于 `report` / `bundle`（V3.29.129）；`source-root` 在中央报告之外再往源根 `_ffmpeg-reports\<RunId>` 拷一份完整副本；用 `<stateDir>\report-location.json`（`reportLocation`/`reportDirectory`）作持久化报告位置配置，显式 CLI 优先并写回该文件；`custom` 缺目录或非法时告警回退 Central。 | `central` |
 | `--sanitize` | 只对 `bundle` 生效（其他命令接受但忽略）：复盘包路径脱敏，把报告/日志/清单中的绝对路径（含正斜杠与 `file:///` 内嵌）替换为 `<abs>/文件名`，机器名替换为 `<host>`、`Users\<用户名>` 段替换为 `<user>` | 关 |
 | `--help` / `-h` | 打印用法并退出（`fbe-queue help` 同义）。`selftest` 专用开关 `--keep` / `--work` 只在 `fbe-queue selftest` 的用法行里列出 | — |
 
@@ -163,7 +164,7 @@ V3.29.51 起这种不一致在入队前就报错退出 `2`，并同时打印"现
 `--since` / `--until`（本地时间换算 UTC）、`--batch` / `--kind` / `--mode`。`--json` 给机读（camelCase、ISO-8601 UTC、
 缺字节数给 null 而不是 0）。TUI 侧是 `Ctrl+R` 面板，同一份数据、输入即过滤。超过 30 个批次要追溯，用引擎按批次写的 `report-*.csv`。
 
-**批次复盘报告（V3.29.127 Phase 3）**：`fbe-queue report [批次前缀] [--report-dir <目录>] [--json]` 按当前批次（或指定 Id 前缀/最近历史批次）生成 RunReport 目录；`fbe-queue bundle [批次前缀] [--out <zip或目录>] [--sanitize] [--report-dir <目录>] [--json]` 先重生成报告再导出 Review Bundle zip。每份报告含 `run-summary.json` / `run-summary.md` / `jobs.csv`（45 列）/ `events.jsonl`（统一信封）/ `environment.json` / `settings-snapshot.json`（请求设置 + 配置签名 + 每条任务实际编码器与有效参数）/ `engine-versions.json`，以及 `logs/`（队列与引擎诊断副本）和 `manifests/`（sidecar 副本）；不复制媒体正文。批次自然收工或整批取消（无活动段）时 Worker 自动 best-effort 生成，失败只记 `run-report-failed` 事件。Review Bundle 永不打包媒体扩展名，`--sanitize` 后不含盘符绝对路径（含正斜杠）、`file:///` 内嵌路径、本机机器名与用户名路径段；摘要里的 `resources.throttling`（温控/GPU 节流挂起）与 `resources.qualityReduction`（`gpu-util-downshift` / `low-gain-retry`）分开统计，用于把资源节流与主动降质分开复盘。V3.29.128 加固：重生成会重建 `logs/` 与 `manifests/`（旧尝试残留不再污染资源计数；manifest 同名副本自动加 `-2/-3` 后缀）；`jobs.csv` 带 UTF-8 BOM；跳过项不计入体积/收益最值与逐行收益列，只在 `counts.skipped` / `bytesByKind.*.skipped` / `lowGainSkipped` 单列；`QpI/QpP` 仅 AMF CQP 行填写，`QualityTarget` 对 CQP 取 `amfQpI`、对 CRF 取 `effectiveCrf`；未完成批次（仍有活动段时）生成报告不设事件窗口上界、同样保留队列事件（全部段终态才按最后 FinishedUtc + 5s 收口）。
+**批次复盘报告（V3.29.127 Phase 3，ReportLocation V3.29.129 补齐）**：`fbe-queue report [批次前缀] [--report-location central|source-root|custom] [--report-dir <目录>] [--json]` 按当前批次（或指定 Id 前缀/最近历史批次）生成 RunReport 目录；`fbe-queue bundle [批次前缀] [--out <zip或目录>] [--sanitize] [--report-location central|source-root|custom] [--report-dir <目录>] [--json]` 先重生成报告再导出 Review Bundle zip。`ReportLocation` 三模式：`central`（默认，状态目录同级 `Reports\<RunId>`）、`custom`（`--report-dir` / 配置 `reportDirectory` 作报告根）、`source-root`（中央报告照常生成，另把完整副本拷到源根 `_ffmpeg-reports\<RunId>`；源根取批次 `MirrorRoot`，空则取输入公共祖先；`run-summary.json` 的 `reportLocation`/`reportLocations` 列出模式与全部位置）。显式 `--report-location`/`--report-dir` 写入 `<stateDir>\report-location.json` 持久化 `reportLocation`/`reportDirectory`（独立配置文件，不改 `queue-v1.json`；Worker 自动报告与 TUI `Ctrl+B` 沿用）；`custom` 缺目录或非法时告警回退 Central，写源根副本失败只记 warning 不阻断中央报告。每份报告含 `run-summary.json` / `run-summary.md` / `jobs.csv`（45 列）/ `events.jsonl`（统一信封）/ `environment.json` / `settings-snapshot.json`（请求设置 + 配置签名 + 每条任务实际编码器与有效参数）/ `engine-versions.json`，以及 `logs/`（队列与引擎诊断副本）和 `manifests/`（sidecar 副本）；不复制媒体正文。批次自然收工或整批取消（无活动段）时 Worker 自动 best-effort 生成，失败只记 `run-report-failed` 事件。Review Bundle 永不打包媒体扩展名，`--sanitize` 后不含盘符绝对路径（含正斜杠）、`file:///` 内嵌路径、本机机器名与用户名路径段；摘要里的 `resources.throttling`（温控/GPU 节流挂起）与 `resources.qualityReduction`（`gpu-util-downshift` / `low-gain-retry`）分开统计，用于把资源节流与主动降质分开复盘。V3.29.128 加固：重生成会重建 `logs/` 与 `manifests/`（旧尝试残留不再污染资源计数；manifest 同名副本自动加 `-2/-3` 后缀）；`jobs.csv` 带 UTF-8 BOM；跳过项不计入体积/收益最值与逐行收益列，只在 `counts.skipped` / `bytesByKind.*.skipped` / `lowGainSkipped` 单列；`QpI/QpP` 仅 AMF CQP 行填写，`QualityTarget` 对 CQP 取 `amfQpI`、对 CRF 取 `effectiveCrf`；未完成批次（仍有活动段时）生成报告不设事件窗口上界、同样保留队列事件（全部段终态才按最后 FinishedUtc + 5s 收口）。
 
 **动漫参数已定稿（V3.29.4，此前 V3.28.2–V3.29.3 标临时）**：`video-anime`（别名 `anime` / `动漫`）沿用 `movie` 的 profile 与 AMF QP 22/24。
 0.46 Mbps 与 3.47 Mbps 两档码率、各两轮带 VMAF 的扫描都指向 movie 是平衡档，所以 `temporary` 已摘，
@@ -360,7 +361,7 @@ F10 第 10/11 项适合"设一次长期用"，计划任务和脚本则不该为�
 原子快照、事件日志、崩溃恢复、源文件只读。
 
 不做：真 OLE 拖放（没有接收端，改用 §2 的命令行入口）、跨类型排队（按决策直接拒绝）。
-未做（后续）：多 Worker 并发、SourceRoot 报告位置与持久化 ReportLocation 设置、精确 ETA。
+未做（后续）：多 Worker 并发、精确 ETA。
 
 分块派发（V3.25.0，V3.26.2 调整图片）：`--chunk-size N`（或 `BatchSettings.ChunkSize`）>1 时，视频/音频把连续的 Pending 段
 合成一次引擎调用——列表写到队列自己的 `jobs/<jobId>.inputlist.txt`（UTF-8 无 BOM，不写源目录）并传

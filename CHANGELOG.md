@@ -11,6 +11,7 @@
 - **CSV BOM（P2-5）**：`jobs.csv` 写 UTF-8 BOM（与引擎侧 `utf8BOM` 输出一致），其余报告文件仍无 BOM；`WriteFile` 临时文件名加 GUID 后缀，避免并发/重入撞名。
 - **重生成清理与日志作用域（P2-7）**：`RunReportWriter.Write` 重生成前清空 `reportDir/logs` 与 `reportDir/manifests`（失败只加 warning），`manifests/` 同名副本冲突时自动加 `-2/-3` 后缀；`ClassifyResourceEvents` 只扫描本次实际拷贝的日志文件，旧尝试残留日志不再污染 `resources.throttling` / `resources.qualityReduction`。
 - **顺手项**：Worker 自动报告移到 `segment-finish` 事件之后（P3-1），保证报告包含本批最后一条队列事件；`BuildEngineVersionsDocument` / `QueueElapsedSeconds` / `BuildJobRow` 清理未用参数。
+- **ReportLocation 完整落地（V3.29.129）**：`ReportLocation` 三模式齐全——`central`（默认，状态目录同级 `Reports`）、`custom`（`--report-dir` / 配置 `reportDirectory`）、`source-root`（中央报告照常生成，另把完整副本拷到源根 `_ffmpeg-reports\<RunId>`；源根取批次 `MirrorRoot`，空则取输入公共祖先；`run-summary.json` 的 `reportLocation`/`reportLocations` 列出模式与全部位置）；`--report-location central|source-root|custom` 仅 `report`/`bundle` 可用；独立配置文件 `<stateDir>\report-location.json`（`reportLocation` / `reportDirectory`，不动 `queue-v1.json`，避免只读命令与运行中实例抢写快照）；显式 CLI 参数优先并写回该配置；Worker 自动报告与 TUI `Ctrl+B` 按持久化值解析；`custom` 无目录或路径非法时告警回退 Central；`--report-dir` 与显式非 custom 模式同时给出时直接报错。
 - **评审批次 3（P3-3~P3-15，V3.29.128 内处理）**：`conflict` 计数改按 `Status`/`SkipReason`/`ErrorCode` 中的 `CONFLICT` 统计（此前只看 status 列恒 0）；取消段不再填 `ErrorCode`，不再进汇总 `errors`；`events.jsonl` 合并合成事件与队列事件后按时间戳排序，并同时读轮转的 `queue-events.1.jsonl`（不再漏前半段事件）；`jobs.csv` 文本单元格以 `= + - @` 或制表符开头加 `'` 前缀防公式注入；`RunReportPaths.SafeRunId` 拒绝 `.`/`..` 与尾部点（防跳出报告根）；配置签名排除 `VipsPath`；`--sanitize` 仅 `bundle` 可用、`--report-dir` 仅 `report`/`bundle` 可用（其它命令报错而非静默忽略）；拷贝失败时 `LogPath` 不再回退成日志目录绝对路径；视频清单补 `sourceFps`、`ReadManifest` 兼容读取，音频清单与 `Compress-Audio.ps1` 补记 `ffmpegVersion`（`FrameRate` 与音频 `EngineVersion` 不再恒空）；`jobs.csv` 与 `settings-snapshot.json` 的质量目标统一走 `QualityTargetFor`（含 CRF 回退），不再各算一套。
 - **报告生成/导出非阻塞（P2-6，批次 2）**：`ReviewBundleExporter.Export` 去掉“全量 `File.ReadAllBytes` 进字典”的做法，改为两遍流式：脱敏时逐文本文件读入收集路径后丢弃，打包时逐文件读/改写或 `CopyTo` 流式写 zip，峰值内存只与最大单文件相当；`RunReportWriter.SafeReadLines` 改为 `FileShare.ReadWrite | Delete` 的流式逐行读（不再 `ReadLines().ToArray()` 整份进内存）；`EngineVersionProbe` 三个工具并发探测（最坏等待 3×3s → 1×3s，输出顺序不变）；Worker/取消批次的自动报告改到线程池后台执行（`Task.Run`，异常仍只记 `run-report-failed`），TUI `Ctrl+B` 导出复盘包改后台执行并在完成后写消息区（生成中重复按会提示稍候）。
 - **自检稳定性**：`CoreGpuSamplerChecks` 等桩脚本写 `invocation.txt` 改为以 `FileShare.ReadWrite` 读并短重试，消除桩写入与自检读取撞车时的共享冲突异常（此前在托管 runner 上偶发把 289 项自检截断成 267 项）。
@@ -25,8 +26,8 @@
 ### 仍未做（批次 2/3 与历史遗留）
 
 - 批次 2 其余：无（P2-6 已在 V3.29.128 内处理）。
-- 批次 3：无（P3-3~P3-15 已在 V3.29.128 内处理；剩余为 `ReportLocation` 与 Phase 4 真机/真实素材项）。
-- `ReportLocation` 的 SourceRoot 模式与持久化配置；Phase 4 真实素材质量基准与真机矩阵项（见 `docs/ENV-VERIFICATION-MATRIX.md`）。
+- 批次 3：无（P3-3~P3-15 已在 V3.29.128 内处理）。
+- Phase 4 真实素材质量基准与真机矩阵项（见 `docs/ENV-VERIFICATION-MATRIX.md`）。
 
 ## V3.29.127 — Phase 3：批次复盘报告 RunReport、Review Bundle 与配置快照（2026-12-21）
 

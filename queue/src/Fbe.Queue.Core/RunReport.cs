@@ -20,6 +20,8 @@ namespace Fbe.Queue.Core;
 public sealed class RunReportOptions
 {
     public string? ReportRoot { get; set; }
+    /// <summary>报告位置模式："central"（默认）/ "source-root"（中央报告 + 源根副本）/ "custom"。</summary>
+    public string ReportLocation { get; set; } = "central";
     public string? QueueId { get; set; }
     public string? AppVersion { get; set; }
     public string? LogDirectory { get; set; }
@@ -71,6 +73,89 @@ public static class RunReportPaths
         var safe = builder.ToString().Trim().TrimEnd('.', ' ');
         // V3.29.129：只保留字母数字/-/_/.，但 "." 与 ".." 仍能穿过 —— 拼进报告根就会跳到上级目录。
         return safe.Length == 0 || safe is "." or ".." ? "run" : safe;
+    }
+
+    /// <summary>规范化报告位置模式；无法识别返回 null。</summary>
+    public static string? NormalizeLocation(string? value)
+    {
+        var text = (value ?? "").Trim().ToLowerInvariant().Replace('_', '-');
+        return text switch
+        {
+            "" => null,
+            "central" or "default" => "central",
+            "sourceroot" or "source-root" => "source-root",
+            "custom" => "custom",
+            _ => null
+        };
+    }
+
+    /// <summary>持久化的报告位置配置（V3.29.129，存 &lt;stateDir&gt;\report-location.json，不动 queue-v1.json）。</summary>
+    public sealed class ReportLocationConfig
+    {
+        public string ReportLocation { get; set; } = "central";
+        public string ReportDirectory { get; set; } = "";
+    }
+
+    private static readonly JsonSerializerOptions ConfigJson = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    public static string ConfigPath(string stateDir) => Path.Combine(Path.GetFullPath(stateDir), "report-location.json");
+
+    public static ReportLocationConfig LoadConfig(string stateDir)
+    {
+        try
+        {
+            var path = ConfigPath(stateDir);
+            if (!File.Exists(path)) return new ReportLocationConfig();
+            var cfg = JsonSerializer.Deserialize<ReportLocationConfig>(File.ReadAllText(path, Encoding.UTF8), ConfigJson)
+                ?? new ReportLocationConfig();
+            cfg.ReportLocation = NormalizeLocation(cfg.ReportLocation) ?? "central";
+            return cfg;
+        }
+        catch
+        {
+            return new ReportLocationConfig();
+        }
+    }
+
+    public static void SaveConfig(string stateDir, string mode, string directory)
+    {
+        Directory.CreateDirectory(Path.GetFullPath(stateDir));
+        var path = ConfigPath(stateDir);
+        var tmp = path + ".tmp";
+        var json = JsonSerializer.Serialize(new ReportLocationConfig { ReportLocation = mode, ReportDirectory = directory }, ConfigJson);
+        File.WriteAllText(tmp, json, new UTF8Encoding(false));
+        File.Move(tmp, path, overwrite: true);
+    }
+
+    /// <summary>
+    /// 解析生效的报告位置（V3.29.129）：CLI 显式参数 &gt; 持久化配置 &gt; central。
+    /// 返回的 Root 永远是中央报告根（source-root 也先写中央，再往源根拷副本）。
+    /// </summary>
+    public static (string Mode, string Root, string? Warning) Resolve(string stateDir,
+        string? cliLocation = null, string? cliReportDir = null)
+    {
+        var persisted = LoadConfig(stateDir);
+        var mode = NormalizeLocation(cliLocation);
+        if (mode is null && !string.IsNullOrWhiteSpace(cliReportDir)) mode = "custom";
+        mode ??= persisted.ReportLocation;
+        var central = ResolveRoot(stateDir);
+        if (mode == "custom")
+        {
+            var custom = !string.IsNullOrWhiteSpace(cliReportDir) ? cliReportDir : persisted.ReportDirectory;
+            if (!string.IsNullOrWhiteSpace(custom))
+            {
+                try { return ("custom", Path.GetFullPath(custom!), null); }
+                catch (Exception ex) { return ("central", central, $"自定义报告目录无效（{ex.Message}），已回退默认 Central"); }
+            }
+            return ("central", central, "reportLocation=custom 但没有设置 reportDir，已回退默认 Central");
+        }
+        return (mode, central, null);
     }
 
     public static string ReportDirectory(string root, string runId) =>
@@ -171,7 +256,10 @@ public static class RunReportWriter
 
             // 只统计本次实际拷进来的日志文件，不扫报告目录里可能存在的任何旧文件。
             var resourceEvents = ClassifyResourceEvents(copiedLogFiles);
+            var copyDirs = ResolveSourceRootCopies(cloned, reportDir, options);
             var summary = BuildSummary(cloned, queueId, rows, resourceEvents, signature, options);
+            summary["reportLocation"] = string.IsNullOrWhiteSpace(options.ReportLocation) ? "central" : options.ReportLocation;
+            summary["reportLocations"] = new List<string> { reportDir }.Concat(copyDirs).ToList();
             var written = new List<string>();
 
             WriteFile(reportDir, "run-summary.json", JsonSerializer.Serialize(summary, PrettyJson), written);
@@ -207,6 +295,19 @@ public static class RunReportWriter
 
             var versionsDoc = BuildEngineVersionsDocument(cloned, queueId, options, manifestBySegment.Values.Where(v => v is not null).Select(v => v!).ToList());
             WriteFile(reportDir, "engine-versions.json", JsonSerializer.Serialize(versionsDoc, PrettyJson), written);
+
+            // source-root 模式：中央报告已落盘后，再往源根 `_ffmpeg-reports\<RunId>` 拷一份完整副本。
+            foreach (var copyDir in copyDirs)
+            {
+                try
+                {
+                    CopyReportTree(reportDir, copyDir);
+                }
+                catch (Exception ex)
+                {
+                    result.Warnings.Add($"写入源根报告副本失败（{copyDir}）：{ex.GetType().Name}: {ex.Message}");
+                }
+            }
 
             result.Files = written;
             result.Ok = true;
@@ -531,6 +632,52 @@ public static class RunReportWriter
             ["errorCode"] = row["ErrorCode"],
             ["actualEncoder"] = row["ActualEncoder"]
         };
+    }
+
+    /// <summary>source-root 模式的副本目录：源根取批次 MirrorRoot，否则取所有输入文件的公共祖先目录。</summary>
+    private static List<string> ResolveSourceRootCopies(Batch batch, string centralReportDir, RunReportOptions options)
+    {
+        var copies = new List<string>();
+        if (!string.Equals(options.ReportLocation, "source-root", StringComparison.OrdinalIgnoreCase)) return copies;
+        var sourceRoot = batch.Settings.MirrorRoot;
+        if (string.IsNullOrWhiteSpace(sourceRoot))
+        {
+            var inputs = batch.Segments.SelectMany(s => s.Inputs).Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+            if (inputs.Count > 0) sourceRoot = MediaKinds.CommonAncestor(inputs);
+        }
+        if (string.IsNullOrWhiteSpace(sourceRoot)) return copies;
+        try
+        {
+            var copyDir = Path.Combine(Path.GetFullPath(sourceRoot), "_ffmpeg-reports", RunReportPaths.SafeRunId(batch.Id));
+            if (!string.Equals(Path.GetFullPath(copyDir), Path.GetFullPath(centralReportDir), StringComparison.OrdinalIgnoreCase))
+            {
+                copies.Add(copyDir);
+            }
+        }
+        catch
+        {
+            // 源根路径非法：不阻断中央报告，只放弃副本。
+        }
+        return copies;
+    }
+
+    private static void CopyReportTree(string sourceDir, string targetDir)
+    {
+        Directory.CreateDirectory(targetDir);
+        foreach (var dir in Directory.GetDirectories(sourceDir, "*", SearchOption.AllDirectories))
+        {
+            if (dir.StartsWith(Path.Combine(targetDir, ""), StringComparison.OrdinalIgnoreCase)) continue;
+            var relative = Path.GetRelativePath(sourceDir, dir);
+            Directory.CreateDirectory(Path.Combine(targetDir, relative));
+        }
+        foreach (var file in Directory.GetFiles(sourceDir, "*", SearchOption.AllDirectories))
+        {
+            if (file.StartsWith(Path.Combine(targetDir, ""), StringComparison.OrdinalIgnoreCase)) continue;
+            var relative = Path.GetRelativePath(sourceDir, file);
+            var dest = Path.Combine(targetDir, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            File.Copy(file, dest, overwrite: true);
+        }
     }
 
     /// <summary>jobs.csv 与 settings-snapshot 共用的质量目标口径（V3.29.129 统一，避免两处各算一套）。</summary>

@@ -17,11 +17,24 @@ public sealed partial class QueueService
     {
         string queueId;
         Batch? clone = null;
+        string? resolvedRoot = reportRoot;
+        string resolvedLocation = "central";
         lock (_gate)
         {
             var batch = ResolveReportBatchLocked(batchId);
             if (batch is not null) clone = batch.DeepClone();
             queueId = _snapshot.QueueId;
+            if (string.IsNullOrWhiteSpace(reportRoot))
+            {
+                // V3.29.129：未显式指定报告根时沿用持久化报告位置配置（report-location.json）。
+                var (mode, root, _) = RunReportPaths.Resolve(_store.StateDir);
+                resolvedRoot = root;
+                resolvedLocation = mode;
+            }
+            else
+            {
+                resolvedLocation = "custom";
+            }
         }
         if (clone is null)
         {
@@ -34,7 +47,8 @@ public sealed partial class QueueService
 
         var options = new RunReportOptions
         {
-            ReportRoot = reportRoot,
+            ReportRoot = resolvedRoot,
+            ReportLocation = resolvedLocation,
             QueueId = queueId,
             AppVersion = ResolveReportAppVersion(),
             LogDirectory = _runner.LogDir,

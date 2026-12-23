@@ -7,7 +7,7 @@
 > 文档定位：本文是**总 PRD**（交互式队列与输出管理）。它之下有三个特性 PRD：`PRD-V3.26.0-MIXED-BATCH.md`（混合批次）、`PRD-V3.28.0-GUIDED-FLOW.md`（引导式流程）；`V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md` 是当初的技术方案，属历史快照。
 > 状态修订（V3.30）：**WPF 桌面端与 OLE 拖放部分作废**，前端只保留脚本 / CLI / TUI；见 `docs/ARCHITECTURE-V3.30.md` §1、`docs/ADR-V3.30.md`。
 > 需求修订（V3.26 / V3.28）：原**单类型锁**（一个批次只处理一种媒体类型）已被混合批次取代——混合输入经预检卡确认后可建一个混合批次（R3'）；只有"已有活动批次绑定具体类型"时，才按类型锁拒绝其它类型。见 §0 与 `docs/GUIDED-FLOW.md` §2。
-> 需求修订（2026-12-21，V3.29.127）：§6.3–6.5 的报告/复盘已由 Phase 3 交付——`fbe-queue report` / `bundle`、TUI `Ctrl+B`、`Reports/<RunId>/` 全套文件（`run-summary.*`、`jobs.csv`、`events.jsonl`、`environment.json`、`settings-snapshot.json`、`engine-versions.json`、`logs/`、`manifests/`）与不打包媒体、支持路径脱敏的 Review Bundle；§6.1 的 `ReportLocation` 仍为部分实现（Central + CLI `--report-dir` Custom；SourceRoot 与持久化配置未做）。见 §0。V3.29.128（2026-12-23）按代码评审批次 1 加固报告链路：脱敏覆盖正斜杠/`file:///`/机器名/用户名段、未完成批次保留队列事件、质量列按实际速率控制、跳过项单列统计、`jobs.csv` 带 BOM、重生成清理 `logs/` 与 `manifests/`。
+> 需求修订（2026-12-21，V3.29.127）：§6.3–6.5 的报告/复盘已由 Phase 3 交付——`fbe-queue report` / `bundle`、TUI `Ctrl+B`、`Reports/<RunId>/` 全套文件（`run-summary.*`、`jobs.csv`、`events.jsonl`、`environment.json`、`settings-snapshot.json`、`engine-versions.json`、`logs/`、`manifests/`）与不打包媒体、支持路径脱敏的 Review Bundle；§6.1 的 `ReportLocation` 已于 V3.29.129 补齐 SourceRoot 与持久化配置（Central + CLI `--report-dir`/`--report-location` Custom + 快照 `reportLocation`/`reportDirectory`）。见 §0。V3.29.128（2026-12-23）按代码评审批次 1 加固报告链路：脱敏覆盖正斜杠/`file:///`/机器名/用户名段、未完成批次保留队列事件、质量列按实际速率控制、跳过项单列统计、`jobs.csv` 带 BOM、重生成清理 `logs/` 与 `manifests/`。
 > 产品基线：V3.29.69（PowerShell 7 + FFmpeg + libvips；前端为 TUI）
 > 关联实现文档：`docs/CODE-MAP.md`（代码位置）、`docs/GUIDED-FLOW.md`（入口与确认）、`docs/MIXED-BATCH-FLOW.md`（建批之后）
 > 关联输出规范：`OUTPUT-AND-REVIEW-ARTIFACTS.md`
@@ -32,7 +32,7 @@
 | §5.1 三种输出模式 | **两种** | 实现是 `source` / `external`；原设计的 `CustomPerJob`（单任务自定义目录）**没做** |
 | §5.2 命名规范 | **已实现** | `.hevc.mp4` / `.optimized.*` / `.archive.flac` / `.portable.m4a` / `.compact.opus` |
 | §5.4 永不覆盖与递归排除 | **已实现** | 目标先预检、`--overwrite` 一次性（V3.29.18）、未登记产物需显式放行（V3.29.17）、发布前查源变化 |
-| §6.1 四类路径分离 | **部分实现** | 状态目录 `--state-dir`、日志目录 `--log-dir` 已实现（V3.29.11、V3.29.22）；报告默认 Central（状态目录同级 `Reports`）并支持 CLI `--report-dir` 自定义（V3.29.127）；**SourceRoot 模式与持久化 `ReportLocation` 配置项没做** |
+| §6.1 四类路径分离 | **已实现** | 状态目录 `--state-dir`、日志目录 `--log-dir` 已实现（V3.29.11、V3.29.22）；报告 Central（默认）/ Custom / SourceRoot 三种模式与 `report-location.json` 持久化 `reportLocation`/`reportDirectory` 于 V3.29.129 全部交付（CLI `--report-location`、`--report-dir`） |
 | §6.2 每 Job 保留的数据 | **已实现（核心字段）** | 段上有路径、类型、时间、编码器、参数与状态；V3.29.127 起 `settings-snapshot.json` 记录请求值 + 每条任务 `effectiveParameters`（从 sidecar manifest 解析 `actualEncoder` / `rateControl` / `effectiveCrf` / `amfQpI` / `amfQpP` / `preset` / 版本 / `encoderParamHash` 等） |
 | §6.3 报告文件（`Reports/<RunId>/`） | **已实现** | V3.29.127：`RunReportWriter` 原子写出 `run-summary.json` / `run-summary.md` / `jobs.csv`（规范 45 列）/ `events.jsonl`（统一信封）/ `environment.json` / `settings-snapshot.json` / `engine-versions.json` + `logs/` + `manifests/`；批次收工/整批取消自动 best-effort 生成，`fbe-queue report` 可按需重生成；不复制媒体 |
 | §6.5 Review Bundle | **已实现** | V3.29.127：`bundle` / TUI `Ctrl+B` 导出 `review-bundle-<RunId>.zip`，不打包媒体扩展名，`--sanitize` 脱敏绝对路径为 `<abs>/文件名`；V3.29.128 补齐正斜杠、`file:///` 内嵌路径、机器名 `<host>` 与用户名路径段 `<user>`；自检覆盖解压可读、无媒体、无盘符绝对路径（正反斜杠）、无机器名与用户名段 |
@@ -42,9 +42,9 @@
 | §9 UI 信息架构（WPF 主窗口七块） | **改为 TUI 五页** | 待命页 / 预检卡 / 运行页 / 汇总页 / 设置页；键位 `[Enter/F2] 添加  [F6] 模式  [F10] 设置  [F5] 开始  [F7] 暂停继续  [F8] 取消当前  [F9] 取消整批  [F3] 重试  [F4] 清理  [Ctrl+R] 已处理  [Ctrl+L] 日志  [Ctrl+B] 复盘包  [Ctrl+Y] 复制视图  [F12] 退出` |
 | §11 验收标准（勾选框） | **未逐条回填** | 勾选框保留原样。已交付的验收以 `queue/README.md` 的自检项数与仓库根的 `Test-*.ps1` 为准（具体数字不抄进本文，免得再漂） |
 | §12 里程碑 M0–M6 | **已完成，除 WPF** | M5 的 WPF 分支作废；TUI 分支交付 |
-| §14 产品决策记录 | **两条被推翻** | "桌面技术选 WPF"作废；"单类型锁"被混合批次修订。其余（拖放不动源文件、输出与报告分离、Central 报告默认值等）仍成立；Central 报告默认位置已于 V3.29.127 实现，SourceRoot 与持久化 ReportLocation 配置仍待后续 |
+| §14 产品决策记录 | **两条被推翻** | "桌面技术选 WPF"作废；"单类型锁"被混合批次修订。其余（拖放不动源文件、输出与报告分离、Central 报告默认值等）仍成立；Central 报告默认位置于 V3.29.127 实现，SourceRoot 与持久化 ReportLocation 配置于 V3.29.129 实现 |
 
-**一句话总结**：队列主链路（入队 → 预检 → 确认建批 → 单 Worker 派发 → 逐文件结局 → 汇总 → 重试/取消 → 崩溃恢复）在 V3.29 系列里已完整交付并有用例；**V3.29.127 起报告/复盘也已交付**（§6.3 报告文件、§6.4 摘要口径核心、§6.5 Review Bundle）；仍未做的是 `ReportLocation` 的 SourceRoot / 持久化配置、等待段重排、逐任务自定义输出目录、ETA 置信度与 Phase 4 真实素材质量基准/真机矩阵。
+**一句话总结**：队列主链路（入队 → 预检 → 确认建批 → 单 Worker 派发 → 逐文件结局 → 汇总 → 重试/取消 → 崩溃恢复）在 V3.29 系列里已完整交付并有用例；**V3.29.127 起报告/复盘也已交付**（§6.3 报告文件、§6.4 摘要口径核心、§6.5 Review Bundle）；仍未做的是等待段重排、逐任务自定义输出目录、ETA 置信度与 Phase 4 真实素材质量基准/真机矩阵。
 
 ---
 
