@@ -65,7 +65,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--stdin` | 从标准输入读同样的列表（`dir /b *.mkv \| fbe-queue add --stdin --here`） | 关 |
 | `--yes` | 与 `-y` 同义：预检通过就直接开跑、不开 TUI（有阻断项仍然只弹卡，不绕过） | 关 |
 | `--gpu-sample` / `--gpu-sample-dir <目录>` | 旁路 GPU 采样（V3.29.119）：整批跑的时候每 2 秒记一次占用/显存/温度/功耗，每次会话落独立子目录 `gpu-samples\<批次Id>\session-<会话Id>\`（或指定根目录下按会话分）。跟随队列进程只用于"整批跑完自动停"，引擎占用按**整卡**统计（`-EngineScope all`）——编码在 ffmpeg 子进程里，按队列 PID 过滤会得到一条空曲线；引擎统计只覆盖活跃行，显存/温度/功耗覆盖全部有效读数行。收工时先写 `sampler.stop` 让它自己收尾，再按会话 ID 认领 summary，把编码峰值/通用 video 峰值/显存/温度回填到批次行尾；不写默认设置、不影响编码 | 关 |
-| `--report-dir` | `report` / `bundle` 的报告根目录（V3.29.129 起用于快照 `reportLocation=custom` 或省略 `--report-location` 时隐含 custom）；不给时用状态目录同级的 `Reports`（默认 `%LOCALAPPDATA%\FFmpegBatchEncoder\Reports`） | 状态目录同级 `Reports` |
+| `--report-dir` | `report` / `bundle` 的报告根目录（V3.29.129 起用于配置 `reportLocation=custom` 或省略 `--report-location` 时隐含 custom）；不给时用状态目录同级的 `Reports`（默认 `%LOCALAPPDATA%\FFmpegBatchEncoder\Reports`） | 状态目录同级 `Reports` |
 | `--report-location` | 报告位置模式 `central` / `source-root` / `custom`，只用于 `report` / `bundle`（V3.29.129）；`source-root` 在中央报告之外再往源根 `_ffmpeg-reports\<RunId>` 拷一份完整副本；用 `<stateDir>\report-location.json`（`reportLocation`/`reportDirectory`）作持久化报告位置配置，显式 CLI 优先并写回该文件；`custom` 缺目录或非法时告警回退 Central。 | `central` |
 | `--sanitize` | 只对 `bundle` 生效（其他命令接受但忽略）：复盘包路径脱敏，把报告/日志/清单中的绝对路径（含正斜杠与 `file:///` 内嵌）替换为 `<abs>/文件名`，机器名替换为 `<host>`、`Users\<用户名>` 段替换为 `<user>` | 关 |
 | `--help` / `-h` | 打印用法并退出（`fbe-queue help` 同义）。`selftest` 专用开关 `--keep` / `--work` 只在 `fbe-queue selftest` 的用法行里列出 | — |
