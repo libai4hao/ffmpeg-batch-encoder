@@ -1570,4 +1570,4 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 
 **验证**：`dotnet build` 0 警告 0 错误；`selftest --strict-skip` 289 PASS / 0 FAIL / 0 SKIP；`selftest --engines` 312 PASS / 0 FAIL / 0 SKIP；`Test-Docs-Consistency.ps1` 149/149。
 
-**仍未做**：批次 2（P2-6 内存/UI 线程阻塞）、批次 3（P3-3~P3-15）；`ReportLocation` 的 SourceRoot/持久化配置；Phase 4 真实素材/真机项。
+**待办更新**：批次 2（P2-6）与批次 3（P3-3~P3-15）已在 V3.29.128 内处理（流式导出/后台报告/并发探测；conflict 计数、cancelled 不进 errors、events 排序+轮转、CSV 防注入、SafeRunId、签名去 VipsPath、CLI 选项按命令校验、LogPath 去绝对回退、sourceFps/音频 ffmpegVersion、质量列统一）；仍未做：`ReportLocation` 的 SourceRoot/持久化配置；Phase 4 真实素材/真机项。

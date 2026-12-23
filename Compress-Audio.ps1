@@ -109,6 +109,8 @@ $script:QueueEngineName = "audio"
 # ---- 工具解析 ----
 $script:FFprobe = (Get-Command ffprobe -ErrorAction Stop).Source
 $script:FFmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
+# V3.29.129：音频清单补记 ffmpeg 版本（报告 jobs.csv EngineVersion / engine-versions.json 需要）。
+$script:FFmpegVersion = try { [string]((& $script:FFmpeg -version 2>$null | Select-Object -First 1)) } catch { "" }
 
 # ---- 输入解析（互斥校验在此；列表装载放在 Test-AudioCandidate 定义之后）----
 $hasInputPath = -not [string]::IsNullOrWhiteSpace($InputPath)

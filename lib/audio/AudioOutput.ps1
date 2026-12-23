@@ -120,6 +120,8 @@ function Write-AudioSidecar {
         channels = [int]$Probe.Channels
         bitDepth = [int]$Probe.BitDepth
         validationLevel = $ValidationLevel
+        # V3.29.129：补记 ffmpeg 版本，供复盘报告 EngineVersion 列与 engine-versions.json 读取。
+        ffmpegVersion = [string]$script:FFmpegVersion
     }
     # V3.29.20：sidecar 走公共原子写（临时文件 + 移动），编码中崩溃不会留下半截 JSON。
     # BOM 保留：历史文件的编码不变，外部工具按 UTF-8 BOM 打开仍正常。

@@ -908,6 +908,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             preset = $Preset
             maxHeight = $MaxHeight
             maxShortEdge = $MaxShortEdge
+            # V3.29.129：报告 FrameRate 列读清单；以前清单不写帧率，jobs.csv 的 FrameRate 恒空。
+            sourceFps = [math]::Round($fps, 3)
             outputDurationSeconds = [double]$outDuration
             outputCodec = [string](Get-ObjectField $outVideo[0] "codec_name" "")
             outputProfile = [string](Get-ObjectField $outVideo[0] "profile" "")

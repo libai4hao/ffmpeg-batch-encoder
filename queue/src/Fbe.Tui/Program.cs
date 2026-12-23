@@ -638,6 +638,22 @@ public static class Program
             parsed.ExtraPaths.AddRange(ReadPathLines(Console.In));
         }
 
+        // V3.29.129：--report-dir / --sanitize 只属于 report / bundle；以前解析层全局接受，
+// 其它命令会静默忽略它们（拼错命令也零提示）。在这里按最终命令拒绝。
+        ParsedArgs ValidateReportOptions()
+        {
+            if (parsed.Error is not null) return parsed;
+            if (parsed.ReportDir is not null && parsed.Command is not ("report" or "bundle"))
+            {
+                return parsed.Fail("--report-dir 只用于 report / bundle 命令");
+            }
+            if (parsed.Flags.Contains("--sanitize") && parsed.Command != "bundle")
+            {
+                return parsed.Fail("--sanitize 只用于 bundle 命令");
+            }
+            return parsed;
+        }
+
         if (parsed.Positional.Count == 0)
         {
             parsed.Command = "tui";
@@ -645,7 +661,7 @@ public static class Program
             {
                 parsed.InitialPaths.AddRange(parsed.ExtraPaths.Select(QuoteListPath));
             }
-            return parsed;
+            return ValidateReportOptions();
         }
 
         var first = parsed.Positional[0];
@@ -670,7 +686,7 @@ public static class Program
             parsed.Command = "tui";
             parsed.InitialPaths.AddRange(parsed.Positional);
             parsed.InitialPaths.AddRange(parsed.ExtraPaths.Select(QuoteListPath));
-            return parsed;
+            return ValidateReportOptions();
         }
 
         if (modePreset is { } preset)
@@ -685,7 +701,7 @@ public static class Program
                 parsed.Command = "tui";
                 parsed.InitialPaths.AddRange(parsed.Positional.Skip(1));
                 parsed.InitialPaths.AddRange(parsed.ExtraPaths.Select(QuoteListPath));
-                return parsed;
+                return ValidateReportOptions();
             }
             parsed.Command = "add";
             parsed.Paths.AddRange(parsed.Positional.Skip(1));
@@ -696,7 +712,7 @@ public static class Program
         parsed.Command = first.ToLowerInvariant();
         parsed.Paths.AddRange(parsed.Positional.Skip(1));
         parsed.Paths.AddRange(parsed.ExtraPaths.Select(QuoteListPath));
-        return parsed;
+        return ValidateReportOptions();
     }
 
     /// <summary>
