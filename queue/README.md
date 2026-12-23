@@ -30,8 +30,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history --status skipped --since 2026-12-01   # 按状态/时间检索
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe report                                 # 生成/重生成 RunReport（默认状态目录同级 Reports）
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe bundle --sanitize                    # 导出脱敏 Review Bundle zip
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 293 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 316 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 294 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 317 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -389,6 +389,7 @@ F10 第 10/11 项适合"设一次长期用"，计划任务和脚本则不该为�
 - 图片任务由队列强制 `-MaxWorkers 1`。
 - 引擎日志由队列按 job 指定落点：`<--log-dir>\jobs\<jobId>\`（V3.25.15 起，引擎不再往输出目录写 `_logs`）；队列自己的 `queue-<jobId>.log` 在 `<--log-dir>` 根下。V3.29.11 起落点可在 TUI 的 `F10` 第 13 项里改并记住（写进状态文件），命令行不给 `--log-dir` 时就读这份记住的值。
 - 视频侧两项新设置（V3.29.11）：**封面策略** `keep`（默认，源有封面就沿用）/ `overwrite`（源有封面也抽帧替换）与**低收益重试** `0~3`（默认 2：压完比源大或省不到门槛时，自动把 AMF QP +4 / x265 CRF +3 再编，仍不达标才跳过并写明重试次数）。只在偏离引擎默认时才会往引擎命令行里加 `-CoverPolicy` / `-LowGainRetries`，所以默认命令行与 V3.29.10 逐字相同。
+- **资源优先配方**（V3.29.130）：`VideoEstimateSampleSeconds = 0`（或 TUI `F10` 第 12 项「关」）关掉视频预估采样；`VideoLowGainRetries = 0` 关掉低收益自动重试（原本可能靠更激进参数重试救回来的文件现在直接 `SKIPPED_NOT_SMALLER`，属语义变化，不是无副作用开关）。队列进度轮询间隔为 400 ms（V3.29.130 由 200 ms 放宽），文件读取与 JSON 解析在队列锁外完成。
 - **预估采样**（V3.29.130）：`BatchSettings.VideoEstimateSampleSeconds`（默认 8，0 = 关）与 `VideoEstimateSamplePoints`（默认 3，1 = 单点快速）；只影响 ETA 与输出体积预估，不改编码质量参数。只在偏离默认（8 / 3）时才往引擎命令行加 `-EstimateSampleSeconds` / `-EstimateSamplePoints`（0 秒时不带点数；越界钳到 60 / 1..3），默认命令行逐字不变。TUI `F10` 第 12 项「预估采样」：关（0 秒）/ 快（8 秒 × 1 点，误差带 0.5–1.5 倍）/ 准（默认 8 秒 × 3 点，误差带 0.8–1.25 倍）。
 - Terminal.Gui 仍用静态 `Application` API：当前锁的 2.6.0 编译 0 警告，但升级到把该 API 标记过时的版本会冒出 CS0618，迁移到 `IApplication` 属后续重构（V3.29.16 复核：这句话以前的"6 条警告"已不符合现状）。
 - 自检里「淘汰批次的 jobs 文件删除」这一条：受管沙箱/安全软件可能把 `File.Delete` 变成"返回成功但文件仍在"
@@ -397,9 +398,9 @@ F10 第 10/11 项适合"设一次长期用"，计划任务和脚本则不该为�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=293 engines=316 -->
+<!-- queue-selftest: core=294 engines=317 -->
 
-`fbe-queue selftest`（293 项核心）与 `fbe-queue selftest --engines`（共 316 项）覆盖：
+`fbe-queue selftest`（294 项核心）与 `fbe-queue selftest --engines`（共 317 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、同名词文件夹在场时模式优先、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external、未知选项直接报错、`--` 之后的词当路径）、命名管道（请求体透传 `--chunk-size` / `--order` / `--audio-fallback` / 两个一次性开关、回执按 Accepted/Rejected 算退出码、参数非法时服务端整批拒绝）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

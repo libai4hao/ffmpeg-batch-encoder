@@ -377,6 +377,35 @@ public static partial class SelfTest
             stageAfterPartial.Length == 0 && progressSegment.Stage == "编码"
             && Math.Abs(progressSegment.Percent - 42) < 0.001,
             $"截断时 stage=「{stageAfterPartial}」→ 补全后 stage=「{progressSegment.Stage}」 percent={progressSegment.Percent}");
+
+        // V3.29.130（S5-4）：ReadProgress 把文件读取/切行/EngineProgressUpdate.TryParse 挪到队列锁外，
+        // sync 只在应用阶段（ApplyToGroup + onProgress）进入一次——一次读到多行也只进一次锁；
+        // 坏行照旧跳过；进入 sync 时段字段已被本批全部进度更新。
+        var lockPath = Path.Combine(work, $"fbe-progress-lock-{Guid.NewGuid():N}.jsonl");
+        var lockSegment = new Segment { Kind = MediaKind.Video, Inputs = { @"D:\a\y.mp4" } };
+        var lockGroup = new RunGroup { Segments = new[] { lockSegment } };
+        var syncCalls = 0;
+        var percentInSync = -1.0;
+        var stageInSync = "";
+        try
+        {
+            File.WriteAllText(lockPath,
+                "{\"stage\":\"probe\",\"percent\":10}\nnot-json\n{\"stage\":\"encode\",\"percent\":55}\n{\"stage\":\"verify\",\"percent\":72,\"source\":\"D:\\\\a\\\\y.mp4\"}\n");
+            EngineRunner.ReadProgress(lockPath, 0, new List<byte>(), lockGroup, _ => { }, null, work =>
+            {
+                syncCalls++;
+                work();
+                percentInSync = lockSegment.Percent;
+                stageInSync = lockSegment.Stage;
+            });
+        }
+        finally
+        {
+            if (File.Exists(lockPath)) File.Delete(lockPath);
+        }
+        Add("进度锁", "ReadProgress 锁外读取/切行/解析：多行只进一次 sync，进锁时本批进度已应用到段",
+            syncCalls == 1 && Math.Abs(percentInSync - 72) < 0.001 && stageInSync == "verify",
+            $"sync={syncCalls} stage=「{stageInSync}」 percent={percentInSync}");
     }
 
     /// <summary>

@@ -296,7 +296,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 cd ffmpeg-batch-encoder
 .\Invoke-Pipeline.ps1                      # 环境 → 构建 → 自检 → 文档契约 → 全量测试 → 发布到仓库同级 fbe-queue-dist\
 .\Invoke-Pipeline.ps1 -SkipPublish         # CI 形状：不在 runner 上装东西、不出压缩包
-.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 316 项校验
+.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 317 项校验
 .\Invoke-Pipeline.ps1 -TestFilter 'Test-Image-*.ps1' -SkipPublish   # 只跑图片侧测试
 ```
 
@@ -429,6 +429,21 @@ cd ffmpeg-batch-encoder
 - `-DecoderThreads` / `-FilterThreads`：`-1`（默认，自动）由 `Get-VideoThreadBudgetPlan` 从同一份预算推导——解码 + 滤镜 ≤ 逻辑核数 − `X265Pools` − 1（下限 4、上限 16），解码占 60%，两者各自钳在 2..8；16 核且 pools=8 时自动 = 解码 4 / 滤镜 3（旧版是各自取半核 = 8/8，再加 pools 8 共 24 项上限 > 16 核）。`0` 交给 FFmpeg（全部核），`>0` 固定。`X265Pools` 默认 8 不动：它在 `encoderParamHash` 里，改默认会让存量 x265 归档判 `SKIPPED_STALE_EXISTING`。
 - `-VerifyThreads`（V3.29.130）：完整解码验证与单流严格解码（`-VerifyExistingDecode`、解码失败归因、音频兜底复核、封面解码）的 `-threads` 上限。`-1`（默认，自动）= 逻辑核数 1/4 钳在 2..4（16 核 = 4），`0` = FFmpeg 全部核，`>0` 固定。验证在编码进程退出后才跑，与编码阶段互斥，不占编码期预算。
 - 三个参数都**不进** `encoderParamHash`：切片线程数不改变像素结果，加上限不会让已验收的产物被判 `SKIPPED_STALE_EXISTING` 重压。
+
+### 可选：资源优先配方（V3.29.130）
+
+想把一次批次的额外编码与读盘压到最低、且能接受"预估变粗 / 低收益文件不再重试"：
+
+```powershell
+# 直调：关预估采样（不跑启动开销探针与采样编码），关低收益重试
+.\Compress-Video.ps1 -InputPath "D:\Videos\In" -OutputPath "D:\Out" -EstimateSampleSeconds 0 -LowGainRetries 0 -Recursive
+```
+
+队列侧对应设置：`VideoEstimateSampleSeconds = 0`（TUI `F10` 第 12 项选「关」）、`VideoLowGainRetries = 0`（`F10` 低收益重试项）。
+
+- `-EstimateSampleSeconds 0` 几乎无副作用：只影响 ETA 与输出体积预估的准确度，不改任何编码质量参数；折中是 `-EstimateSamplePoints 1`（8 秒单点，误差带从 0.5–1.5 收窄为 0.8–1.25）。
+- `-LowGainRetries 0` 会改变低收益文件的最终处置：默认 2 时，压完比源大或省不到门槛会换更激进参数重试 1~2 次；关掉后首轮不达标直接 `SKIPPED_NOT_SMALLER` 跳过、不重试。它不是无副作用的性能开关，要保留重试机会就别动这一项。
+- 长视频单任务本身已能占满资源，不建议为此再加并发 Worker；短视频/音频批次可加大分块（队列 `ChunkSize` 4/8）以减少引擎启动开销。
 
 ### 可选：AMF 质量档（V3.16.0）
 

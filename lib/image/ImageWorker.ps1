@@ -146,23 +146,37 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
         $current = $item.File.FullName
         $stageIndex = 0
 
+        # V3.29.130（S5-1）：每个阶段成功后，确认新阶段文件存在，就删掉上一阶段的中间文件（源文件永不删），
+        # 不必等发布；$stages 仍保留全部阶段名供异常路径与收尾清理（删过的文件 Test-Path 为假自然跳过）。
+        $dropPreviousStage = {
+            param([string]$Previous, [string]$Next)
+            # 源文件（第一阶段前的 $current）永远不删：只有上一阶段是 .v 中间文件时才清理。
+            if ($Next -ne $item.File.FullName -and $Previous -ne $item.File.FullName -and (Test-Path -LiteralPath $Next) -and (Test-Path -LiteralPath $Previous)) {
+                Remove-Item -LiteralPath $Previous -Force -ErrorAction SilentlyContinue
+            }
+        }
+
         if ($needsRotate) {
             $stageIndex++
             $rotated = "$($target.TempPrefix).$stageIndex.v"
             $stages.Add($rotated)
+            $previous = $current
             $result = Invoke-VipsNative @("autorot", $current, $rotated) $fileLog $FileTimeoutSeconds
             if ($result.TimedOut) { throw "autorot 超时（$FileTimeoutSeconds 秒），已终止进程" }
             if ($result.ExitCode -ne 0) { throw "autorot 失败（exit=$($result.ExitCode)）：$(($result.Error -split "`n")[0])" }
             $current = $rotated
+            & $dropPreviousStage $previous $rotated
         }
         if ($needsFlatten) {
             $stageIndex++
             $flattened = "$($target.TempPrefix).$stageIndex.v"
             $stages.Add($flattened)
+            $previous = $current
             $result = Invoke-VipsNative @("flatten", $current, $flattened, "--background", $AlphaBackground.Trim()) $fileLog $FileTimeoutSeconds
             if ($result.TimedOut) { throw "flatten 超时（$FileTimeoutSeconds 秒），已终止进程" }
             if ($result.ExitCode -ne 0) { throw "flatten 失败（exit=$($result.ExitCode)）：$(($result.Error -split "`n")[0])" }
             $current = $flattened
+            & $dropPreviousStage $previous $flattened
         }
         if ($null -ne $resize) {
             $stageIndex++
@@ -170,10 +184,12 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             $stages.Add($resized)
             # 已经 autorot 过，禁止 thumbnail 再按 EXIF 自转一次（--no-rotate）；
             # size=force 才能保证回读尺寸与这里算的像素完全一致。
+            $previous = $current
             $result = Invoke-VipsNative @("thumbnail", $current, $resized, [string]$resize.Width, "--height", [string]$resize.Height, "--size", "force", "--no-rotate") $fileLog $FileTimeoutSeconds
             if ($result.TimedOut) { throw "thumbnail 超时（$FileTimeoutSeconds 秒），已终止进程" }
             if ($result.ExitCode -ne 0) { throw "thumbnail 失败（exit=$($result.ExitCode)）：$(($result.Error -split "`n")[0])" }
             $current = $resized
+            & $dropPreviousStage $previous $resized
         }
 
         $saveArguments = Get-SaveArguments $Entry.TargetFormat $current $target.Partial

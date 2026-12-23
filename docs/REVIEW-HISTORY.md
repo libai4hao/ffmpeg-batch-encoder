@@ -1590,13 +1590,20 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - **S2 线程预算**：`lib/video/VideoPolicy.ps1` 新增纯函数 `Get-VideoThreadBudgetPlan`（`$budget = clamp(cores - pools - 1, 4, 16)`；`decoder = clamp(round(budget*0.6), 2, 8)`；`filter = clamp(budget - decoder, 2, 8)`）。16 核 pools=8 → budget 7 → 解码 4 / 滤镜 3；8 核 2/2、12 核 2/2、24 核 8/7、32 核 8/8。
 - **S1 验证线程上限 + 超时修复**：`Compress-Video.ps1` 新增 `-VerifyThreads`（默认 -1 → max(2, min(4, ⌈核数/4⌉))；≤0 → 不传参交 FFmpeg 默认）；`lib/video/VideoProbe.ps1` 新增 `Get-DecodeVerifyThreadArgs`，接线到 `Test-StrictDecode`、`VideoVerify.ps1` 的 `Test-OutputMatchesPlan` / `Test-ExistingOutput`、`VideoThumbnail.ps1` 的 `Test-ThumbnailImage`（`-threads` 在 `-i` 之前）；清单 `verifyThreads`、summary、`batch-start` 事件、`Run-NightBatch.ps1` 透传同步；`Test-ExistingOutput` 的 `-DurationSeconds` 改用 `$existingDuration`，修复既有产物验证超时恒 120s。
 - **S3 队列透传预估采样**：`Models.cs` 新增 `VideoEstimateSampleSeconds`（默认 8）与 `VideoEstimateSamplePoints`（默认 3）；`BatchSettingsEngineAdapter.AppendVideoArguments` 仅在偏离默认时派发（秒钳 0..60，点数钳 1..3，0 秒不派发点数）；TUI `F10` 新增第 12 项「预估采样」（关 / 快 8s×1 / 准 8s×3），日志目录、关闭项顺延 13 / 14；`SelfTest.Runtime.cs` 新增 5 条断言（默认不派发、0 秒只派发 0、8/1 只派发点数 1、越界 99/9 钳成 60/3）。
-- **S5 观察项（本批不做）**：图片阶段中间文件早删合并、低收益重试策略论证（`-LowGainRetries 0` 会改变低收益文件的最终处置，不是无副作用性能开关）、哈希缓存（不实现）、图片 anchor top-K、进度轮询与队列锁拆分；低收益自动重试默认行为不变。
+- **S5 观察项**：图片阶段中间文件早删、低收益重试文档配方、队列进度锁拆分与轮询降频于同日追加落地（见下「S5 追加」）；哈希缓存不实现；图片 anchor top-K 与 `-LowGainRetries 0` 真实素材评估留待后续；低收益自动重试默认行为不变。
 
 **验证（本机 pwsh 7.6.4 / .NET SDK 10.0.405 / ffmpeg + vips）**：
 
 - `dotnet build queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release -warnaserror`：0 警告 0 错误。
-- `fbe-queue selftest --strict-skip`：**293 PASS / 0 FAIL / 0 SKIP**；`fbe-queue selftest --engines --strict-skip`：**316 PASS / 0 FAIL / 0 SKIP**。
+- `fbe-queue selftest --strict-skip`：**294 PASS / 0 FAIL / 0 SKIP**；`fbe-queue selftest --engines --strict-skip`：**317 PASS / 0 FAIL / 0 SKIP**。
 - `Test-Docs-Consistency.ps1`：**149/149**；`Test-Media-Contract.ps1`：**69/69**（WARN 0）；`Test-Video-Module-Split.ps1`：16/16；`Test-Verify-Timeout.ps1`：10 断言 exit 0；`Test-Estimate-Sampling.ps1`：42 断言 exit 0；`Test-Gpu-Counters.ps1`：144 断言 exit 0；`Test-Queue-Machine-Interface.ps1`：38/38；`Test-Regression.ps1`（真实 ffmpeg 端到端）：137 断言全通过。
 - 未重跑：其余 `Test-*.ps1`（图片/音频/发布包类，本批未触及对应源码路径）；真实素材质量/功耗/GPU 负载 A/B 需目标机 16 核以上素材验证，见复核报告验证矩阵。
 
-**仍未做**：S5 观察项；真实 100MP 图片与多 Worker 峰值曲线；`-LowGainRetries 0` 的真实素材收益损失评估；`X265Pools` 若未来要进预算须先解耦指纹（改默认值或版本化指纹）。
+**S5 追加（同日）**：
+
+- **图片阶段文件早删**：`lib/image/ImageWorker.ps1` 的 autorot / flatten / thumbnail 成功后，确认新 `.v` 存在且上一阶段不是源文件再删上一阶段文件；`$stages` 保留供异常/收尾清理。`Test-Image-Module-Split.ps1` 14/14、`Test-Image-Timeout.ps1` 8/8、`Test-Image-Metadata.ps1` 11/11、`Test-Image-Regression.ps1` 41/41。
+- **队列进度锁拆分 + 降频**：`EngineRunner.ReadProgress` 文件读取 / 切行 / `EngineProgressUpdate.TryParse` 移出锁外，`progressSync` 锁内只做 `ApplyToGroup` + `onProgress`；`internal static` 重载签名与截断重读 / 半行 remainder / 协议错误语义不变；轮询 200ms→400ms；`SelfTest.Storage.cs` 新增「进度锁」断言（`CoreCheckCount` 293→294、`EngineCheckCount` 316→317）。
+- **文档配方**：`README.md` 新增「可选：资源优先配方（V3.29.130）」；`queue/README.md` 知识库条目补 `VideoLowGainRetries=0` / `VideoEstimateSampleSeconds=0` 与 400 ms 轮询说明。
+- **仍未做**：图片 anchor top-K 探测（留到 100MP / 多 Worker 真机测量）；真实素材的 `-LowGainRetries 0` 收益损失评估。
+
+**仍未做**：图片 anchor top-K 与 -LowGainRetries 0 真实素材评估；真实 100MP 图片与多 Worker 峰值曲线；`-LowGainRetries 0` 的真实素材收益损失评估；`X265Pools` 若未来要进预算须先解耦指纹（改默认值或版本化指纹）。

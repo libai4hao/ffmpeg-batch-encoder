@@ -455,10 +455,11 @@ public sealed class EngineRunner
                 if (process.HasExited) break;
                 // 取消后 ct 已废弃，Task.Delay(200, ct) 会立刻抛异常，循环退化成"读进度文件 +
                 // 查进程"的满负荷空转（最长 CancelGraceSeconds 秒）。给退避用一个永远不取消的 token。
+                // V3.29.130（S5-4）：轮询间隔 200ms → 400ms，降低读进度文件与抢队列锁的频率。
                 try
                 {
                     var waitToken = ct.IsCancellationRequested ? CancellationToken.None : ct;
-                    await Task.Delay(200, waitToken).ConfigureAwait(false);
+                    await Task.Delay(400, waitToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) { /* 下一轮写取消文件 */ }
             }
@@ -572,40 +573,49 @@ public sealed class EngineRunner
 
         try
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            // progress 被截断/轮转（长度反而变短）时从头重读；否则 offset 会永远卡在旧长度之后，
-            // 后续所有进度都读不到。残留的半行也要丢掉，避免和新文件拼成坏行。
-            if (stream.Length < offset)
+            long nextOffset;
+            var updates = new List<EngineProgressUpdate>();
+            // V3.29.130（S5-4）：文件读取、切行与 JSON 解析（EngineProgressUpdate.TryParse）全部挪到队列锁外，
+            // sync 锁内只剩 ApplyToGroup + onProgress，缩短高频轮询时的锁持有时间。
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
-                offset = 0;
-                remainder.Clear();
+                // progress 被截断/轮转（长度反而变短）时从头重读；否则 offset 会永远卡在旧长度之后，
+                // 后续所有进度都读不到。残留的半行也要丢掉，避免和新文件拼成坏行。
+                if (stream.Length < offset)
+                {
+                    offset = 0;
+                    remainder.Clear();
+                }
+                if (stream.Length == offset) return offset;
+                stream.Seek(offset, SeekOrigin.Begin);
+
+                var buffer = new byte[stream.Length - offset];
+                var read = stream.Read(buffer, 0, buffer.Length);
+                if (read <= 0) return offset;
+
+                for (var i = 0; i < read; i++) remainder.Add(buffer[i]);
+                var lastNewline = remainder.LastIndexOf((byte)'\n');
+                if (lastNewline < 0) return offset + read;
+
+                var complete = Encoding.UTF8.GetString(remainder.GetRange(0, lastNewline).ToArray());
+                remainder.RemoveRange(0, lastNewline + 1);
+                nextOffset = offset + read;
+
+                foreach (var line in complete.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var update = EngineProgressUpdate.TryParse(line.Trim());
+                    if (update is not null) updates.Add(update);
+                }
             }
-            if (stream.Length == offset) return offset;
-            stream.Seek(offset, SeekOrigin.Begin);
-
-            var buffer = new byte[stream.Length - offset];
-            var read = stream.Read(buffer, 0, buffer.Length);
-            if (read <= 0) return offset;
-
-            for (var i = 0; i < read; i++) remainder.Add(buffer[i]);
-            var lastNewline = remainder.LastIndexOf((byte)'\n');
-            if (lastNewline < 0) return offset + read;
-
-            var complete = Encoding.UTF8.GetString(remainder.GetRange(0, lastNewline).ToArray());
-            remainder.RemoveRange(0, lastNewline + 1);
 
             void ApplyAll()
             {
-                foreach (var line in complete.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    ApplyProgressLine(line.Trim(), group, onProtocolError);
-                }
-
+                foreach (var update in updates) update.ApplyToGroup(group, onProtocolError);
                 foreach (var segment in group.Segments) onProgress(segment);
             }
 
             if (sync is null) ApplyAll(); else sync(ApplyAll);
-            return offset + read;
+            return nextOffset;
         }
         catch
         {
