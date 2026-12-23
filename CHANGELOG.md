@@ -11,6 +11,7 @@
 - **CSV BOM（P2-5）**：`jobs.csv` 写 UTF-8 BOM（与引擎侧 `utf8BOM` 输出一致），其余报告文件仍无 BOM；`WriteFile` 临时文件名加 GUID 后缀，避免并发/重入撞名。
 - **重生成清理与日志作用域（P2-7）**：`RunReportWriter.Write` 重生成前清空 `reportDir/logs` 与 `reportDir/manifests`（失败只加 warning），`manifests/` 同名副本冲突时自动加 `-2/-3` 后缀；`ClassifyResourceEvents` 只扫描本次实际拷贝的日志文件，旧尝试残留日志不再污染 `resources.throttling` / `resources.qualityReduction`。
 - **顺手项**：Worker 自动报告移到 `segment-finish` 事件之后（P3-1），保证报告包含本批最后一条队列事件；`BuildEngineVersionsDocument` / `QueueElapsedSeconds` / `BuildJobRow` 清理未用参数。
+- **自检稳定性**：`CoreGpuSamplerChecks` 等桩脚本写 `invocation.txt` 改为以 `FileShare.ReadWrite` 读并短重试，消除桩写入与自检读取撞车时的共享冲突异常（此前在托管 runner 上偶发把 289 项自检截断成 267 项）。
 - **自检与文档**：`SelfTest.Report.cs` 夹具改用真实视频清单字段（CQP 视频清单、CRF 视频清单），新增 4 项断言（CRF 清单质量列与验证级别、跳过高收益项不进极值/体积且 `byKind.skipped` 计数、重生成清旧日志且 `jobs.csv` 带 BOM、未完成批次仍保留队列事件），脱敏断言扩到正斜杠、`file:///`、机器名与用户名段；`CoreCheckCount` 285→**289**、`EngineCheckCount` 308→**312**。`OUTPUT-AND-REVIEW-ARTIFACTS.md`、`CLI-AND-TUI-USAGE.md`、`queue/README.md`、`CODE-MAP.md`、`ARCHITECTURE-V3.30.md`、`QUICKSTART.md`、`README.md`、`VERSION.txt`、`REVIEW-HISTORY.md`、`PROJECT-PLAN.md`、`ENV-VERIFICATION-MATRIX.md`、`PRD-V3.23.0-MEDIA-QUEUE.md`、`ISSUES.md` 同步到 V3.29.128。
 
 ### 验证

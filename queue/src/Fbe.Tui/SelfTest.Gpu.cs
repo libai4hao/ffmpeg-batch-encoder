@@ -105,15 +105,39 @@ public static partial class SelfTest
         // V3.29.118：队列跟的是自己的 PID（判断何时停），引擎统计必须整卡（-EngineScope all），
         // 两者不能再共用一个 PID——编码在 ffmpeg 子进程里，按队列 PID 过滤会把编码负载滤光。
         var invocationPath = Path.Combine(firstSessionDir ?? stubDir, "invocation.txt");
-        for (var wait = 0; wait < 40 && !File.Exists(invocationPath); wait++) Thread.Sleep(50);
+        // 桩脚本用 Set-Content 写 invocation.txt，写入时持有句柄；直接 ReadAllLines 会在两者撞上时
+        // 抛共享冲突 IOException（GitHub 托管 runner 上已偶发两次：289 项自检中途异常收敛成 267 项）。
+        // 改用 FileShare.ReadWrite 读并短重试，等到 pid/scope/session 三行都齐再判定。
         var invocation = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (File.Exists(invocationPath))
+        for (var wait = 0; wait < 40; wait++)
         {
-            foreach (var line in File.ReadAllLines(invocationPath))
+            if (File.Exists(invocationPath))
             {
-                var at = line.IndexOf('=');
-                if (at > 0) invocation[line[..at].Trim()] = line[(at + 1)..].Trim();
+                try
+                {
+                    var parsed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    using (var stream = new FileStream(invocationPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (var reader = new StreamReader(stream))
+                    {
+                        string? line;
+                        while ((line = reader.ReadLine()) is not null)
+                        {
+                            var at = line.IndexOf('=');
+                            if (at > 0) parsed[line[..at].Trim()] = line[(at + 1)..].Trim();
+                        }
+                    }
+                    if (parsed.ContainsKey("pid") && parsed.ContainsKey("scope") && parsed.ContainsKey("session"))
+                    {
+                        invocation = parsed;
+                        break;
+                    }
+                }
+                catch (IOException)
+                {
+                    // 桩还在写，下一轮再读
+                }
             }
+            Thread.Sleep(50);
         }
         invocation.TryGetValue("pid", out var pidArg);
         invocation.TryGetValue("scope", out var scopeArg);
