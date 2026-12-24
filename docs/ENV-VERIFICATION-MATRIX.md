@@ -37,7 +37,22 @@
 | 真实 HDR 素材验证 | 待验 | x265 HDR10 直通与 SEI 重写有合成样片端到端，缺真实 HDR 片源 |
 | 多片源质量统计曲线（实拍/电影/动漫/MMD/HDR） | 待验 | `Compare-Quality-Curve.ps1` 单条源可用；AMF CQP 与 x265 CRF 不做数字映射，按真实质量指标、体积、速度与硬件负载比较 |
 | GpuUtilDownshift 对输出质量的影响评估 | 部分 | V3.29.127 起 RunReport 已把资源节流（`thermal-*` / `gpu-util-pause|wait|duty*`）与主动降质（`gpu-util-downshift` / `low-gain-retry`）分开计数并落 `settings-snapshot.json`；用真实片源量化降档前后 VMAF/SSIM/体积/速度仍待验 |
+| 完整解码校验线程三档对比（固定 4 / 固定 8 / 自动） | 已验（V3.29.132） | 见 §3.1：i5-13400F（16 逻辑核）上自动档归一化为 4 线程，峰值工作集 377.6 MB、耗时 13.38 s；固定 8 线程 554.0 MB / 9.82 s；FFmpeg 默认全核 849.6 MB / 9.06 s。默认保持资源优先，速度优先可显式 `-VerifyThreads 8` |
 
+### 3.1 完整解码校验线程三档实测（V3.29.132，2026-12-24）
+
+**环境**：DESKTOP-QNJBKK8（Intel i5-13400F，16 逻辑核 / 10 物理核），Windows 11，`ffmpeg 2026-11-11-git-23c4540053-full_build`。验证命令与 `lib/video/VideoVerify.ps1` 完整解码校验一致：`ffmpeg -nostdin -v error -xerror [-threads N] -i <sample> -map 0:v:0 -map 0:a? -f null NUL`。
+
+**样本**：60 秒 3840×2160 HEVC Main10 30 fps（`testsrc2` 合成画面 + AAC，CRF 28 / medium，约 126 MB）；合成样片用于可控放大分辨率与帧数，不代表实拍码流分布。每档 3 轮交错执行取中位数，进程工作集每 20 ms 采样一次并用 `PeakWorkingSet64` 复核。
+
+| 模式 | `-VerifyThreads` 生效值 | 耗时中位数 | 进程 CPU 总时间 | 峰值工作集中位数 | 并行度（CPU/墙钟） |
+|---|---:|---:|---:|---:|---:|
+| 固定 4 线程 | 4 | 13.45 s | 48.30 s | 377.7 MB | 3.59 |
+| 固定 8 线程 | 8 | 9.82 s | 61.91 s | 554.0 MB | 6.20 |
+| 自动（默认） | 4（`-1` 在 16 逻辑核上归一化） | 13.38 s | 47.67 s | 377.6 MB | 3.58 |
+| FFmpeg 默认（对照） | 0（不传 `-threads`） | 9.06 s | 70.53 s | 849.6 MB | 7.76 |
+
+**结论**：当前默认自动档在 13400F 上等于 4 线程，峰值工作集比 8 线程低约 47%、比 FFmpeg 全核低约 56%，进程 CPU 总时间少约 28% / 46%，代价是耗时多约 37% / 48%。默认保持 4 线程符合资源优先定位；需要缩短校验停顿时可显式 `-VerifyThreads 8` 作折中，不建议默认使用 `-VerifyThreads 0`（全核）。
 ## 4. 清单、历史目录与队列
 
 | 验证项 | 状态 | 证据 / 备注 |

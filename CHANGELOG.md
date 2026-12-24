@@ -7,6 +7,7 @@
   - **P2-2 校验耗时占比统计（重叠流水前置观测）**：`VideoRunner.ps1` 用 `Stopwatch` 包住 `Test-OutputMatchesPlan`，写 DEBUG 事件 `validation-timing`（`verifySeconds`/`encodeSeconds`/`verifySharePercent`），manifest 补 `verifySeconds`/`verifySharePercent`，`file-success` 事件同步；`Compress-Video.ps1` 汇总 `totalVerifySeconds`/`verifySharePercent` 进 summary 与 `batch-finish`，不新增 CSV 列。
   - **P2-3 队列/引擎 GPU 采样互斥**：`BatchSettingsEngineAdapter` 新增 `IsPureGpuObserve` / `RequiresEngineGpuControlSampling`，`EngineArgumentBuilder` / `EngineRunner` 支持 `suppressPureGpuObserve`（纯观测且队列采样活跃时不派发 `-GpuUtilObserve`）；`QueueService.Gpu.cs` 在控制采样批次跳过队列侧采样器并提示，纯观测队列采样时提示引擎不再派发 observe。
   - **测试与文档**：`Test-Estimate-Sampling.ps1` 42→43 项（短片降档/599 秒边界/阈值覆盖/600 秒不降）；`Test-Media-Contract.ps1` 69→70 项（校验耗时统计链路静态契约）；`selftest` 核心 294→296（GPU 采样互斥 2 项）、含引擎 317→319；README / queue README / CODE-MAP / QUICKSTART / ARCHITECTURE / CLI 文档 / VERSION / REVIEW-HISTORY 同步。
+  - **校验线程实测回填**：13400F（16 逻辑核）上以 60 秒 4K HEVC Main10 样片实测完整解码校验三档，自动（`-1` → 4 线程）13.38 s / 峰值工作集 377.6 MB，固定 4 线程 13.45 s / 377.7 MB，固定 8 线程 9.82 s / 554.0 MB，FFmpeg 默认全核（`-VerifyThreads 0`）9.06 s / 849.6 MB；默认保持 4 线程，速度优先可显式 8 线程，结果回填 `docs/ENV-VERIFICATION-MATRIX.md` §3.1。
 
 ### 交付
 

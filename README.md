@@ -428,7 +428,7 @@ cd ffmpeg-batch-encoder
 ```
 
 - `-DecoderThreads` / `-FilterThreads`：`-1`（默认，自动）由 `Get-VideoThreadBudgetPlan` 从同一份预算推导——解码 + 滤镜 ≤ 逻辑核数 − `X265Pools` − 1（下限 4、上限 16），解码占 60%，两者各自钳在 2..8；16 核且 pools=8 时自动 = 解码 4 / 滤镜 3（旧版是各自取半核 = 8/8，再加 pools 8 共 24 项上限 > 16 核）。`0` 交给 FFmpeg（全部核），`>0` 固定。`X265Pools` 默认 8 不动：它在 `encoderParamHash` 里，改默认会让存量 x265 归档判 `SKIPPED_STALE_EXISTING`。
-- `-VerifyThreads`（V3.29.130）：完整解码验证与单流严格解码（`-VerifyExistingDecode`、解码失败归因、音频兜底复核、封面解码）的 `-threads` 上限。`-1`（默认，自动）= 逻辑核数 1/4 钳在 2..4（16 核 = 4），`0` = FFmpeg 全部核，`>0` 固定。验证在编码进程退出后才跑，与编码阶段互斥，不占编码期预算。
+- `-VerifyThreads`（V3.29.130）：完整解码验证与单流严格解码（`-VerifyExistingDecode`、解码失败归因、音频兜底复核、封面解码）的 `-threads` 上限。`-1`（默认，自动）= 逻辑核数 1/4 钳在 2..4（16 核 = 4），`0` = FFmpeg 全部核，`>0` 固定。验证在编码进程退出后才跑，与编码阶段互斥，不占编码期预算。 13400F 上 60 秒 4K HEVC 样片实测见 `docs/ENV-VERIFICATION-MATRIX.md` §3.1：自动档（4 线程）比 8 线程峰值工作集低约 47%、耗时多约 37%，默认保持资源优先。
 - 三个参数都**不进** `encoderParamHash`：切片线程数不改变像素结果，加上限不会让已验收的产物被判 `SKIPPED_STALE_EXISTING` 重压。
 
 ### 可选：资源优先配方（V3.29.130）
