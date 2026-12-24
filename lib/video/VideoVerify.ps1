@@ -612,4 +612,120 @@ function Test-ExistingOutput {
     }
     return [pscustomobject]@{ Status = $status; SkipReason = $skipReason; Metrics = $metrics; Cancelled = $false }
 }
+function Start-VideoVerifyAsync {
+    # V3.29.134：编码/校验重叠流水线的异步校验端。在独立 runspace 里执行与同步路径相同的
+    # Test-OutputMatchesPlan；同一进程内共享 .NET 对象，日志/事件改写到每任务临时文件，
+    # 等主线程 join 时按序回放，避免两个线程同时 Add-Content 同一条日志。
+    param([hashtable]$VerifyParams)
+    $autoNames = @(
+        '?','args','input','MyInvocation','PSBoundParameters','PSCmdlet','PSCommandPath','PSScriptRoot',
+        'this','foreach','switch','Matches','Error','ExecutionContext','Host','HOME','PID','PSVersionTable',
+        'IsWindows','IsLinux','IsMacOS','IsCoreCLR','LASTEXITCODE','OFS','PWD','ShellId','StackTrace',
+        'NestedPromptLevel','ConfirmPreference','WhatIfPreference','VerbosePreference','DebugPreference',
+        'ErrorActionPreference','WarningActionPreference','InformationActionPreference','ProgressActionPreference',
+        'PSDefaultParameterValues','MaximumHistoryCount','EnabledExperimentalFeatures','Event','EventArgs',
+        'EventSubscriber','Sender','Remoting','ConsoleFileName','GitCommitId','PSCulture','PSEdition','PSHOME',
+        'PSUICulture','true','false','null','Profile','PSItem','PSStyle','ConsoleHost','PSNativeCommandArgumentPassing','PSNativeCommandUseErrorActionPreference','RepoRoot','ScriptVars','VerifyParams','Shared','TempLog','TempEvents'
+    )
+    $scriptVars = @{}
+    foreach ($v in @(Get-Variable -Scope Script)) {
+        if ($autoNames -contains $v.Name) { continue }
+        if ($v.Name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
+        if ([bool]($v.Options -band ([System.Management.Automation.ScopedItemOptions]::ReadOnly -bor [System.Management.Automation.ScopedItemOptions]::Constant -bor [System.Management.Automation.ScopedItemOptions]::AllScope))) { continue }
+        $scriptVars[$v.Name] = $v.Value
+    }
+    # 顶层 -Profile 参数名与自动 $Profile 同名；显式从当前脚本作用域取参数值。
+    try { $scriptVars['Profile'] = [string](Get-Variable -Name Profile -Scope Script -ValueOnly -ErrorAction Stop) } catch {}
+    $logDir = Split-Path -Parent ([string]$script:LogFile)
+    if ([string]::IsNullOrWhiteSpace($logDir)) { $logDir = [IO.Path]::GetTempPath() }
+    $tag = [guid]::NewGuid().ToString("N")
+    $tempLog = Join-Path $logDir ("verify-async-{0}.log" -f $tag)
+    $tempEvents = Join-Path $logDir ("verify-async-{0}.jsonl" -f $tag)
+    $shared = [hashtable]::Synchronized(@{
+        Done = $false; Ok = $false; Error = ""; Seconds = 0.0
+        Verify = $null; DecodeDefect = ""; AudioFallbackUsed = $false
+    })
+    $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    $worker = @'
+param($RepoRoot, $ScriptVars, $VerifyParams, $Shared, $TempLog, $TempEvents)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+foreach ($kv in @($ScriptVars.GetEnumerator())) {
+    try { Set-Variable -Name $kv.Key -Value $kv.Value -Scope Script -ErrorAction Stop } catch { }
+}
+$script:LogFile = $TempLog
+$script:EventsFile = $TempEvents
+$script:UseAnsi = $false
+$script:SuppressLogConsole = $true
+$script:QueueProgressOk = $false
+$sw = [Diagnostics.Stopwatch]::StartNew()
+try {
+    . (Join-Path $RepoRoot 'lib\Fbe.Common.ps1')
+    $videoDir = Join-Path $RepoRoot 'lib\video'
+    foreach ($f in @(Get-ChildItem -LiteralPath $videoDir -Filter '*.ps1' -File | Sort-Object Name)) {
+        . $f.FullName
+    }
+    $script:DecodeDefect = ""
+    $script:DecodeAudioFallbackUsed = $false
+    $verify = Test-OutputMatchesPlan @VerifyParams
+    $Shared.Verify = $verify
+    $Shared.DecodeDefect = [string]$script:DecodeDefect
+    $Shared.AudioFallbackUsed = [bool]$script:DecodeAudioFallbackUsed
+    $Shared.Ok = $true
+} catch {
+    $Shared.Ok = $false
+    $Shared.Error = $_.Exception.Message
+}
+$sw.Stop()
+$Shared.Seconds = $sw.Elapsed.TotalSeconds
+$Shared.Done = $true
+'@
+    $runspace = [runspacefactory]::CreateRunspace()
+    $runspace.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $runspace
+    [void]$ps.AddScript($worker).AddArgument($repoRoot).AddArgument($scriptVars).AddArgument($VerifyParams).AddArgument($shared).AddArgument($tempLog).AddArgument($tempEvents)
+    $async = $ps.BeginInvoke()
+    return @{ PowerShell = $ps; Runspace = $runspace; AsyncResult = $async; Shared = $shared; TempLog = $tempLog; TempEvents = $tempEvents }
+}
 
+function Wait-VideoVerifyAsync {
+    # 等待异步校验完成，回收 runspace，并把临时日志/事件按完成顺序追加回主日志；
+    # 任何异常都返回 Ok=$false，由调用方按普通校验失败路径记 FAILED 并清理临时产物。
+    param([hashtable]$Handle)
+    $result = @{ Ok = $false; Error = ""; Seconds = 0.0; Verify = $null; DecodeDefect = ""; AudioFallbackUsed = $false }
+    try {
+        try { [void]$Handle.PowerShell.EndInvoke($Handle.AsyncResult) } catch { $result.Error = $_.Exception.Message }
+        $shared = $Handle.Shared
+        if ($shared -and $shared.Ok) {
+            $result.Ok = $true
+            $result.Seconds = [double]$shared.Seconds
+            $result.Verify = $shared.Verify
+            $result.DecodeDefect = [string]$shared.DecodeDefect
+            $result.AudioFallbackUsed = [bool]$shared.AudioFallbackUsed
+        } elseif ([string]::IsNullOrWhiteSpace($result.Error)) {
+            $result.Seconds = if ($shared) { [double]$shared.Seconds } else { 0.0 }
+            $result.Error = if ($shared -and -not [string]::IsNullOrWhiteSpace([string]$shared.Error)) { [string]$shared.Error } else { "异步校验未返回结果" }
+        }
+    } finally {
+        try { if ($Handle.PowerShell) { $Handle.PowerShell.Dispose() } } catch {}
+        try { if ($Handle.Runspace) { $Handle.Runspace.Close(); $Handle.Runspace.Dispose() } } catch {}
+        foreach ($pair in @(@($Handle.TempLog, $script:LogFile), @($Handle.TempEvents, $script:EventsFile))) {
+            $tmp = [string]$pair[0]; $dst = [string]$pair[1]
+            try {
+                if ($tmp -and $dst -and [IO.File]::Exists($tmp)) {
+                    $bytes = [IO.File]::ReadAllBytes($tmp)
+                    if ($bytes.Length -gt 0) {
+                        $dstDir = Split-Path -Parent $dst
+                        if ($dstDir -and -not [IO.Directory]::Exists($dstDir)) { [void][IO.Directory]::CreateDirectory($dstDir) }
+                        $fs = [IO.File]::Open($dst, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+                        try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+                    }
+                }
+            } catch {} finally {
+                try { if ($tmp -and [IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } } catch {}
+            }
+        }
+    }
+    return $result
+}

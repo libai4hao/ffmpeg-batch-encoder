@@ -83,6 +83,11 @@ param(
     # 但 FFmpeg 解码线程默认 = 逻辑核数，长片/4K 验证会再出现一次满核峰值。同口径：-1=自动（核数 1/4，
     # 落在 2..4），0=交给 ffmpeg 默认（全部核），>0=固定。只约束解码器，不改像素，不进 encoderParamHash。
     [ValidateRange(-1,64)][int]$VerifyThreads = -1,
+    # V3.29.134：编码/校验重叠流水线（可选，默认关闭）。开启后，实际编码器为 amf-hevc、启用完整
+    # 解码校验且还有下一个文件时，本文件编码结束后立即在后台 runspace 启动校验，主线程继续编码下一个
+    # 文件；单待校验槽位：下一个文件编码结束后先 join 并发布上一个文件，再启动自己的校验。
+    # x265/CPU、auto 回退 x265、-NoDecodeVerify、最后一个文件仍走同步校验；不改变输出与清单。
+    [switch]$OverlapVerify,
     # AMF rate control. CQP uses independent QP I/P controls (defaults 24/26); these are not x265
     # CRF values. QVBR uses -CRF as its quality-level input. Quality/QP values are included in the
     # encoder signature so a changed AMF tier cannot silently reuse an output encoded with other settings.
@@ -237,6 +242,9 @@ try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
 # Color is a console affordance, never part of the record: the log file and every JSONL event keep
 # plain text, so grep/Search-Logs and the contract tests stay unaffected. A scheduled task or
 # `> out.txt` gets plain text too, because redirecting is exactly when escape codes become noise.
+$script:SuppressLogConsole = $false
+$script:OverlapVerifyRequested = [bool]$OverlapVerify
+$script:PendingOverlap = $null
 $script:UseAnsi = $false
 try {
     $script:UseAnsi = (-not $NoColor) -and (-not [Console]::IsOutputRedirected) -and ($PSVersionTable.PSVersion.Major -ge 7)
@@ -782,6 +790,8 @@ try {
         if (-not $NoProgress) { Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status ("准备文件 {0}/{1}：{2}" -f ($i+1),$files.Count,$file.Name) -PercentComplete (($i / [double]$files.Count) * 100) }
         if ($script:QueueActive) { Write-QueueProgress -Stage "file-start" -Percent 0 -Extra @{ source = $file.FullName; index = ($i + 1); total = $files.Count } }
         Invoke-One -File $file -Index ($i+1) -Total $files.Count
+        # 当前文件若提前返回（跳过/取消/非 AMF 回退等）而没有消费上一个待校验槽位，这里补收口。
+        if ($null -ne $script:PendingOverlap -and [int]$script:PendingOverlap.Index -ne ($i + 1)) { Complete-PendingOverlap }
         $done = $i + 1
         if (-not $NoProgress) {
             Write-Progress -Id 2 -ParentId 1 -Activity "当前文件" -Completed -ErrorAction SilentlyContinue
@@ -790,6 +800,8 @@ try {
             Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Status ("已处理 {0}/{1} | 成功 {2} | 失败/需处理 {3} | 跳过 {4}" -f $done,$files.Count,@($script:Rows | Where-Object Status -eq "SUCCESS").Count,$displayFailed,$displaySkipped) -PercentComplete (($done / [double]$files.Count) * 100)
         }
     }
+    # 最后一个已编码文件的待校验槽位（若存在）在汇总前收口；非重叠运行此处是空操作。
+    if ($null -ne $script:PendingOverlap) { Complete-PendingOverlap }
     if (-not $NoProgress) {
         Write-Progress -Id 2 -Activity "当前文件" -Completed -ErrorAction SilentlyContinue
         Write-Progress -Id 1 -Activity "FFmpeg 批量压制" -Completed -ErrorAction SilentlyContinue

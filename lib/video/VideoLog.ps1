@@ -9,12 +9,16 @@ function Write-Log([string]$Message, [string]$Level = "INFO", [string]$Event = "
     $now = Get-Date
     $text = if ($Key) { "◆ " + $Message } else { $Message }
     $plain = "{0} [{1}] {2}" -f $now.ToString("yyyy-MM-dd HH:mm:ss.fff"), $Level, $text
-    if ($Key -and $script:UseAnsi) {
-        $code = if ($Tone -and $script:ToneColor.ContainsKey($Tone)) { $script:ToneColor[$Tone] } else { "97" }
-        Write-Host ("{0} [{1}] " -f $now.ToString("yyyy-MM-dd HH:mm:ss.fff"), $Level) -NoNewline
-        Write-Host ("$([char]27)[{0}m{1}$([char]27)[0m" -f $code, $text)
-    } else {
-        Write-Host $plain
+    $suppressLogConsole = $false
+    try { $suppressLogConsole = [bool](Get-Variable -Name SuppressLogConsole -Scope Script -ValueOnly -ErrorAction Stop) } catch { $suppressLogConsole = $false }
+    if (-not $suppressLogConsole) {
+        if ($Key -and $script:UseAnsi) {
+            $code = if ($Tone -and $script:ToneColor.ContainsKey($Tone)) { $script:ToneColor[$Tone] } else { "97" }
+            Write-Host ("{0} [{1}] " -f $now.ToString("yyyy-MM-dd HH:mm:ss.fff"), $Level) -NoNewline
+            Write-Host ("$([char]27)[{0}m{1}$([char]27)[0m" -f $code, $text)
+        } else {
+            Write-Host $plain
+        }
     }
     Add-Content -LiteralPath $script:LogFile -Value $plain -Encoding UTF8
     $record = [ordered]@{

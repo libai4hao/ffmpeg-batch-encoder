@@ -26,10 +26,10 @@ $expectedModules = [ordered]@{
     VideoOutput      = @('Get-VideoFiles', 'Get-RelativeFilePath', 'Get-ManifestFilePath', 'Get-ExistingManifestPath', 'Get-OutputTarget', 'Assert-NoOutputCollision', 'Publish-Output')
     VideoPolicy      = @('Test-VideoFileName', 'Get-FallbackAudioBitrate', 'Get-VideoNameInfo', 'Get-EncoderFallbackVerdict', 'New-FfmpegArgs', 'Get-VideoThreadBudgetPlan')
     VideoProbe       = @('Get-InterlaceVerdict', 'Get-InterlaceProbeOffsets', 'Get-InterlaceReading', 'Invoke-LoggedNative', 'Get-DecodeVerifyThreadArgs', 'Test-StrictDecode', 'Format-ApproxTimestamp', 'Resolve-DecodeDefect', 'Get-Probe', 'ConvertTo-X265DisplayCoordinate', 'Get-HdrSideDataSummary', 'Get-HdrSideData')
-    VideoRunner      = @('Invoke-One')
+    VideoRunner      = @('Get-OneContext', 'Invoke-OneEpilogue', 'Complete-OneVerify', 'Complete-PendingOverlap', 'Invoke-One')
     VideoThermal     = @('Find-LhmTemperature', 'Get-HottestTemperatureField', 'Get-ThermalReading', 'Wait-ThermalHeadroom', 'Initialize-ProcessSuspendSupport', 'Set-EncodeProcessSuspended', 'Get-GpuUtilVerdict', 'Get-GpuSuspendResumeAction', 'Get-GpuVideoEncodePercent', 'Get-GpuDownshiftUpdate')
     VideoThumbnail   = @('Get-PrimaryVideoStreams', 'Get-PrimaryVideoStream', 'Get-CoverStream', 'Get-EvenEdge', 'Get-ThumbnailTargetSize', 'Get-CoverSeekSeconds', 'Test-CoverHdrSource', 'Get-ThumbnailParamSignature', 'Export-SourceCover', 'New-ThumbnailImage', 'Test-ThumbnailImage')
-    VideoVerify      = @('Test-OutputMatchesPlan', 'Test-ExistingOutput')
+    VideoVerify      = @('Test-OutputMatchesPlan', 'Test-ExistingOutput', 'Start-VideoVerifyAsync', 'Wait-VideoVerifyAsync')
 }
 $allExpected = @($expectedModules.Values | ForEach-Object { $_ })
 
@@ -101,7 +101,7 @@ Assert-That ($moduleMappingIssues.Count -eq 0) '模块 / 每个函数的职责�
 $dupes = @($allDefined | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
 $missing = @($allExpected | Where-Object { $allDefined -notcontains $_ })
 $extra = @($allDefined | Where-Object { $allExpected -notcontains $_ } | Sort-Object -Unique)
-Assert-That ($dupes.Count -eq 0 -and $missing.Count -eq 0 -and $extra.Count -eq 0 -and $allDefined.Count -eq $allExpected.Count -and $allExpected.Count -eq 80) '函数 / 80 个不丢不重（无跨模块重复定义）' ("重复：" + ($dupes -join ',') + "；缺失：" + ($missing -join ',') + "；多余：" + ($extra -join ',') + "；定义数=$($allDefined.Count)")
+Assert-That ($dupes.Count -eq 0 -and $missing.Count -eq 0 -and $extra.Count -eq 0 -and $allDefined.Count -eq $allExpected.Count -and $allExpected.Count -eq 86) '函数 / 86 个不丢不重（无跨模块重复定义）' ("重复：" + ($dupes -join ',') + "；缺失：" + ($missing -join ',') + "；多余：" + ($extra -join ',') + "；定义数=$($allDefined.Count)")
 
 $entryParsed = if ($entryExists) { Get-ParsedFile $entryPath } else { $null }
 Assert-That ($entryExists -and $entryParsed.Errors.Count -eq 0) '入口 / 语法解析零错误' ($entryParsed.Errors | Select-Object -First 1 | ForEach-Object { $_.Message })
@@ -120,7 +120,7 @@ $commonIdx = $entryText.IndexOf('. $commonLib')
 $moduleIdx = $entryText.IndexOf($dotLine)
 Assert-That ($commonIdx -ge 0 -and $moduleIdx -gt $commonIdx) '入口 / 模块点源位于公共库点源之后' ("commonIdx=$commonIdx moduleIdx=$moduleIdx")
 
-# 真实装载：按入口同样的顺序点源公共库与全部模块，确认 80 个函数都能解析到真实实现。
+# 真实装载：按入口同样的顺序点源公共库与全部模块，确认 86 个函数都能解析到真实实现。
 $loadIssues = @()
 try {
     . (Join-Path $repo 'lib\Fbe.Common.ps1')
@@ -136,7 +136,7 @@ foreach ($name in $allExpected) {
     $filePath = $cmd.ScriptBlock.File
     if (-not $filePath -or ($filePath -notlike '*\lib\video\*')) { $resolvedWrongFile += ("{0}={1}" -f $name, $filePath) }
 }
-Assert-That ($loadIssues.Count -eq 0 -and $resolvedMissing.Count -eq 0 -and $resolvedWrongFile.Count -eq 0) '装载 / 点源后 80 个函数全部可用且来自 lib\video' ("异常：" + ($loadIssues -join '；') + "；缺失：" + ($resolvedMissing -join ',') + "；来源异常：" + ($resolvedWrongFile -join ','))
+Assert-That ($loadIssues.Count -eq 0 -and $resolvedMissing.Count -eq 0 -and $resolvedWrongFile.Count -eq 0) '装载 / 点源后 86 个函数全部可用且来自 lib\video' ("异常：" + ($loadIssues -join '；') + "；缺失：" + ($resolvedMissing -join ',') + "；来源异常：" + ($resolvedWrongFile -join ','))
 
 $total = $passed + $failures.Count
 Write-Host ""

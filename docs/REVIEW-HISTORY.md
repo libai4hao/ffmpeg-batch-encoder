@@ -37,6 +37,7 @@
 | V3.29.132 | V3.29.131 复核 P2 可代码化项（用户选定范围） | P2-1 短片采样降档与历史吞吐量、P2-2 校验耗时占比统计前置、P2-3 队列/引擎 GPU 采样互斥；重叠流水线本身与真机实测仍待后续 | 三项代码化项全部落地，`Test-Estimate-Sampling` 43 项、`Test-Media-Contract` 70 项、`selftest` 核心 296 / 含引擎 319，见文末 §V3.29.132 |
 | V3.29.132 复核实测 | 近期代码改动审阅（`557ac78` / `86302c5` / `eacbfd2`）+ 本机真实 ffmpeg 校验耗时统计 | 取消边界 3 处竞态/多余派发、纯 GPU 观测仍下发调参参数；AMF 校验占比 52.8% 远超 15% 阈值、x265 9.7% | 4 项修复 + 回归 45→48 项；实测写入 `docs/ENV-VERIFICATION-MATRIX.md` §3.4，重叠流水线留待按新证据立项 |
 | V3.29.133 待办收尾 | 按评审推荐执行低成本项：图片峰值锚点 top-8、文档一致性修正 | 图片 anchor 只探字节最大一张可能低估大像素文件峰值；`OUTPUT-AND-REVIEW-ARTIFACTS` §2.3 仍称未实现 source 输出 | anchor 改探体积前 8 候选取最大峰值；`Test-Image-Regression` 41→44 项；文档陈旧/空行/BOM 修正，重叠流水线等后续项未动 |
+| V3.29.134 | 按推荐落地“编码/校验重叠流水线”（AMF 52.8% 校验占比已过 15% 阈值） | 单待校验槽位、可选开关、AMF 快编码优先；x265/CPU、回退、`-NoDecodeVerify`、末文件仍同步；输出/清单/CSV 契约不变 | `VideoRunner` 拆出延迟完成链路 + `VideoVerify` 异步 runspace + 入口参数/收口；新增 `Test-Overlap-Verify.ps1` 20 项，模块函数 80→86；本机 AMF 双文件冒烟通过，见文末 §V3.29.134 |
 
 ## 2. 仍开放的问题（截至 V3.22.1）
 
@@ -1675,3 +1676,23 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - **文档一致性修正**：`docs/OUTPUT-AND-REVIEW-ARTIFACTS.md` §2.3 状态改为已实现 `-OutputMode external|source` 并保留原设计要求对照；`docs/ENV-VERIFICATION-MATRIX.md` §3.3 补锚点说明、标题空行、§3.2 45 项标注为当时值（现 48）；`docs/REVIEW-HISTORY.md` 标题空行；`VERSION.txt` 去掉上一轮误加的 UTF-8 BOM；README/CODE-MAP 同步图片回归计数与锚点描述。
 
 **仍未做**：编码/校验重叠流水线实现（AMF 52.8% 已过阈值，待按单校验槽位做完整设计/实现）；超过 100MP 非 JPEG 路径补测与图片内存公式校准；真实远端 SMB 断链、exFAT、便携包异地 Windows 等真机矩阵项；真实素材质量基准与 `-LowGainRetries 0` 评估；`X265Pools` 线程预算指纹解耦；ISSUES P-002 本机 HEVC 缩略图。
+## V3.29.134 编码/校验重叠流水线（2026-12-25）
+
+按 V3.29.132 复核实测（AMF 编码批次 `verifySharePercent=52.8%` 超过 15% 阈值）与推荐方案落地可选的编码/校验重叠流水线。
+
+**设计**：
+
+- **可选开关**：`Compress-Video.ps1` 新增 `[switch]$OverlapVerify`（默认关），初始化 `$script:OverlapVerifyRequested = [bool]$OverlapVerify`、`$script:PendingOverlap = $null`、`$script:SuppressLogConsole = $false`。
+- **单待校验槽位**：`Invoke-One` 编码（含回退 x265 与低收益重试）结束后先排空上一文件 `PendingOverlap`，再判是否 defer：仅当显式开关、实际编码器为 `amf-hevc`、未启用 `-NoDecodeVerify` 且 `Index < Total` 时，用 `Get-OneContext` 快照局部变量、`Start-VideoVerifyAsync` 在独立 PowerShell runspace 执行 `Test-OutputMatchesPlan` 并提前返回；编码前仍在主线程完成源指纹/读锁/预估。下一文件编码结束后 `Complete-PendingOverlap` join 异步校验，把 `Verify`/`Seconds`/`DecodeDefect`/`AudioFallbackUsed` 或错误注入上下文，再交给 `Complete-OneVerify` 走原校验后段（收益门、取消检查、发布、清单/CSV、失败清理）；主循环在跳过/失败提前返回与批次末尾补收口。
+- **同步路径不变**：`Invoke-One` 拆出 `Get-OneContext`/`Invoke-OneEpilogue`/`Complete-OneVerify`/`Complete-PendingOverlap`，默认关闭时仍走原同步校验与同一收尾函数；x265/CPU、auto 回退 x265、`-NoDecodeVerify`、最后一个文件不 defer。
+- **后台隔离**：`Start-VideoVerifyAsync` 把脚本级变量快照到 worker（排除只读/Constant/AllScope 自动变量与 worker 参数名），日志/事件写到每任务临时文件，`$script:SuppressLogConsole` 抑制后台 `Write-Host`；`Wait-VideoVerifyAsync` 回收 runspace 后按字节追加主日志/事件并清理临时文件；异常返回 `Ok=$false`，由 `Complete-OneVerify` 记 FAILED，不残留临时产物。
+- **未改范围**：队列/引擎设置未暴露该开关（仅引擎 CLI 可选）；不做多待校验槽位；不改变 CSV 列、manifest 字段、输出路径与默认行为。
+
+**回归**：
+
+- 新增 `Test-Overlap-Verify.ps1` 20 项：真实 ffmpeg 合成 HEVC 临时产物跑异步校验成功（结果/耗时/日志与事件回放/临时文件清理）、缺失产物失败路径、`Complete-PendingOverlap` 结果与错误注入/槽位清理/空操作，以及入口参数与门禁静态接线；本机 20/20 PASS。
+- `Test-Video-Module-Split.ps1` 预期模块函数清单同步 5→8 个函数（`VideoRunner` 5 + `VideoVerify` 4），总函数 80→86，16/16 PASS。
+- 本机 AMF 双文件端到端冒烟：`-Encoder auto -OverlapVerify` 两文件均 `SUCCESS`；事件顺序 `v1 overlap-verify-start` → 编码 `v2` → `v1 overlap-verify-joined (ok)` → `validation-timing` → `file-success v1` → `v2 validation-start` → `file-success v2`，无临时文件残留。
+- 文档契约 `Test-Docs-Consistency.ps1` 151 项、模块拆分与既有视频回归通过；`Test-*.ps1` 66→67 个。
+
+**未做/后续**：x265 高质量归档路径仍以同步校验为主；多槽位/队列侧开关暂不开放；真实长片重叠收益与峰值负载/临时盘占用需用真实素材继续测量。

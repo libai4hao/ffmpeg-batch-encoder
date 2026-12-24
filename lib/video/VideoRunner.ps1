@@ -2,6 +2,446 @@
 # 视频引擎内部模块：VideoRunner.ps1（V3.29.124 Phase 1，自 Compress-Video.ps1 按职责拆出）。
 # 由 Compress-Video.ps1 在顶层点源加载（共享入口脚本作用域与 $script: 变量）；函数实现与拆分前一致，不单独执行。
 
+
+function Get-OneContext {
+    # V3.29.134：把调用者局部变量快照成哈希表，供编码/校验重叠时延迟到 join 阶段继续完成发布；
+    # 只收合法标识符，自动变量（$args/$input/$Error 等）由 Set-Variable 的调用方跳过。
+    $autoNames = @(
+        '?','args','input','MyInvocation','PSBoundParameters','PSCmdlet','PSCommandPath','PSScriptRoot',
+        'this','foreach','switch','Matches','Error','ExecutionContext','Host','HOME','PID','PSVersionTable',
+        'IsWindows','IsLinux','IsMacOS','IsCoreCLR','LASTEXITCODE','OFS','PWD','ShellId','StackTrace',
+        'NestedPromptLevel','ConfirmPreference','WhatIfPreference','VerbosePreference','DebugPreference',
+        'ErrorActionPreference','WarningActionPreference','InformationActionPreference','ProgressActionPreference',
+        'PSDefaultParameterValues','MaximumHistoryCount','EnabledExperimentalFeatures','Event','EventArgs',
+        'EventSubscriber','Sender','Remoting','ConsoleFileName','GitCommitId','PSCulture','PSEdition','PSHOME',
+        'PSUICulture','true','false','null','PSItem','PSStyle','ConsoleHost','PSNativeCommandArgumentPassing','PSNativeCommandUseErrorActionPreference'
+    )
+    $ctx = @{}
+    foreach ($v in @(Get-Variable -Scope 1)) {
+        if ($autoNames -contains $v.Name) { continue }
+        if ($v.Name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
+        if ([bool]($v.Options -band ([System.Management.Automation.ScopedItemOptions]::ReadOnly -bor [System.Management.Automation.ScopedItemOptions]::Constant -bor [System.Management.Automation.ScopedItemOptions]::AllScope))) { continue }
+        $ctx[$v.Name] = $v.Value
+    }
+    return $ctx
+}
+
+function Invoke-OneEpilogue([hashtable]$Ctx) {
+    # 逐文件收尾：源哈希/读锁/互斥量清理、晚补探分辨率、CSV 行、队列 file-done、Save-Report、file-finish 日志。
+    # 同步路径与延迟完成路径都从这里走，保证字段与清理行为只有一份。
+    foreach ($kv in @($Ctx.GetEnumerator())) {
+        if ($kv.Key -eq 'Ctx' -or $kv.Key.StartsWith('__')) { continue }
+        try { Set-Variable -Name $kv.Key -Value $kv.Value -Scope Local -ErrorAction Stop } catch { }
+    }
+        # 后台源哈希必须在所有退出路径上收口：提前 return（取消）或 throw 都会跳过发布前的 join，
+        # 任务还握着源文件的读句柄、异常也没人观察。等不到就记一条告警——硬等会把一次取消拖成几分钟。
+        if ($null -ne $sourceShaTask) {
+            try {
+                if (-not $sourceShaTask.Wait(5000)) {
+                    Write-Log "源哈希后台任务在本文件结束时仍未完成，已放弃等待：$($File.FullName)" "WARN" "source-hash-abandoned" @{ source=$File.FullName; index=$Index; total=$Total }
+                }
+            } catch { Write-SwallowedException "abandon-source-hash" $_.Exception.Message }
+            $sourceShaTask = $null
+        }
+        # 源文件读锁在所有退出路径上释放（成功、取消、失败都一样）；它只挡写入/改名，不挡读取。
+        if ($null -ne $sourceReadLock) {
+            try { $sourceReadLock.Dispose() } catch { Write-SwallowedException "release-source-read-lock" $_.Exception.Message }
+            $sourceReadLock = $null
+        }
+        $timer.Stop()
+        $script:CompletedFileElapsedSeconds += $timer.Elapsed.TotalSeconds
+        # Ctrl+C stops the pipeline: the catch body never runs, but this finally does. Only a status
+        # that is still the initial FAILED (skip paths assign their own SKIPPED_*, success assigns
+        # SUCCESS, and a real failure always went through catch) can be an interruption. Without this
+        # branch such a file was recorded as FAILED with an empty Error and left its .partial behind.
+        if ($status -eq "FAILED" -and -not $catchRan) {
+            $status = "ABORTED"
+            $skipReason = "interrupted"
+        }
+        # Temp cleanup lives here, not in catch: it must also cover the ABORTED path. -KeepFailedTemp
+        # still keeps the artifact for post-mortem, and a published SUCCESS has already moved it.
+        if ($status -ne "SUCCESS" -and -not $KeepFailedTemp -and $temp) {
+            if ([IO.File]::Exists($temp)) {
+                try { [IO.File]::Delete($temp) } catch { Write-SwallowedException "delete-partial-temp" $_.Exception.Message }
+            }
+        }
+        # 封面临时文件跟着临时视频一起清：SUCCESS 时它已被编码消费完、也没有进容器以外的地方；
+        # -KeepFailedTemp 保留它以复现"封面把编码搞挂"的现场。它不在 $temp 路径上，必须单列一条。
+        if ($thumbCoverPath -and -not ($status -ne "SUCCESS" -and $KeepFailedTemp)) {
+            if ([IO.File]::Exists($thumbCoverPath)) {
+                try { [IO.File]::Delete($thumbCoverPath) } catch { Write-SwallowedException "delete-cover-temp" $_.Exception.Message }
+            }
+        }
+        # V3.29.11：低收益重试的临时产物（$temp.retryN）不能靠上面的 $temp 那一条兜住——重试中途
+        # 抛异常时它会留在盘上。无条件清掉：能走到这里说明本次重试已经收口，产物要么已并入 $temp，
+        # 要么已被判定无用。
+        if ($temp) {
+            try {
+                # 与重试时的命名同口径：<无扩展名>.retryN<原扩展名>，所以通配符要落在扩展名之前。
+                $retryLeftovers = @([IO.Directory]::GetFiles([IO.Path]::GetDirectoryName($temp), ([IO.Path]::GetFileNameWithoutExtension($temp) + ".retry*")))
+            } catch {
+                $retryLeftovers = @()
+                Write-SwallowedException "enumerate-retry-temp" $_.Exception.Message
+            }
+            foreach ($retryLeftover in $retryLeftovers) {
+                try { [IO.File]::Delete($retryLeftover) } catch { Write-SwallowedException "delete-retry-temp" $_.Exception.Message }
+            }
+        }
+        if ($status -eq "SUCCESS" -and $encodeSeconds -gt 0 -and $sourceBytes -gt 0) {
+            $script:EncodedSourceBytesTotal += $sourceBytes
+            $script:EncodedSecondsTotal += $encodeSeconds
+        }
+        if ($ownsOutputMutex -and $null -ne $outputMutex) {
+            try { $outputMutex.ReleaseMutex() } catch {}
+        }
+        if ($null -ne $outputMutex) { $outputMutex.Dispose() }
+        if ([string]::IsNullOrWhiteSpace($resolutionClass) -and $File.Exists -and -not $probeTimedOut -and $status -notin @("ABORTED","SKIPPED_NOT_MEDIA")) {
+            # Untracked / old-manifest / invalid / locked outputs return before the source is
+            # probed. Classify them here so the CSV row, summary.resolutionBreakdown.found and
+            # Search-Logs -ResolutionClass do not silently miss these files.
+            try {
+                $lateProbe = Get-Probe $File.FullName
+                $lateVideo = @((Get-ObjectField $lateProbe "streams" @()) | Where-Object {
+                    [string](Get-ObjectField $_ "codec_type" "") -eq "video" -and
+                    [int](Get-ObjectField (Get-ObjectField $_ "disposition") "attached_pic" 0) -ne 1
+                } | Select-Object -First 1)
+                if ($lateVideo.Count -gt 0) {
+                    $lateGeometry = Get-DisplayGeometry $lateVideo[0]
+                    $width = [int]$lateGeometry.Width
+                    $height = [int]$lateGeometry.Height
+                    $displayWidth = [int]$lateGeometry.DisplayWidth
+                    $displayHeight = [int]$lateGeometry.DisplayHeight
+                    $resolutionClass = [string]$lateGeometry.ResolutionClass
+                    if ($duration -le 0) { $duration = Convert-ToInvariantDouble (Get-ObjectField (Get-ObjectField $lateProbe "format") "duration") }
+                    if ($duration -le 0) { $duration = Convert-ToInvariantDouble (Get-ObjectField $lateVideo[0] "duration") }
+                    if ($fps -le 0) {
+                        $fps = Convert-Fraction ([string](Get-ObjectField $lateVideo[0] "avg_frame_rate"))
+                        if ($fps -le 0) { $fps = Convert-Fraction ([string](Get-ObjectField $lateVideo[0] "r_frame_rate")) }
+                    }
+                }
+            } catch {
+                # 补分辨率归类失败只影响报表一列，但不能静默：CSV 里 ResolutionClass 空着时，
+                # 运维至少能在日志里看到是哪一步没探出来（复审 D-116）。
+                Write-SwallowedException "late-geometry-probe" $_.Exception.Message
+            }
+        }
+        # -CRF is x265's CRF / AMF QVBR quality-level compatibility input. AMF CQP uses the
+        # independent -AmfQpI/-AmfQpP controls; keep the CRF column for compatibility but report
+        # actual QP columns separately so cross-encoder reports are not misinterpreted.
+        $isAmfRateControl = ($actualEncoder -eq "amf-hevc")
+        $rateControl = if ($isAmfRateControl) { if ($AmfRateControl -eq "qvbr") { "QVBR" } else { "CQP" } } else { "CRF" }
+        $qpI = if ($isAmfRateControl -and $AmfRateControl -ne "qvbr") { $AmfQpI } else { "" }
+        $qpP = if ($isAmfRateControl -and $AmfRateControl -ne "qvbr") { $AmfQpP } else { "" }
+        $row = [pscustomobject]@{
+            CompletedAt = (Get-Date).ToString("o")
+            Source = $File.FullName
+            Output = if ($status -in @("SUCCESS","SKIPPED_EXISTS")) { $dest } else { "" }
+            Profile = $Profile; Encoder = $actualEncoder; RequestedEncoder = $requestedEncoder; OutputMode = $OutputMode; CRF = $CRF; Preset = $Preset
+            RateControl = $rateControl; QualityTarget = if ($isAmfRateControl -and $AmfRateControl -eq "cqp") { $AmfQpI } else { $CRF }; QpI = if ($isAmfRateControl -and $AmfRateControl -eq "cqp") { $AmfQpI } else { "" }; QpP = if ($isAmfRateControl -and $AmfRateControl -eq "cqp") { $AmfQpP } else { "" }
+            SourceCodec = $sourceCodec; SourcePixelFormat = $pixelFormat; BitDepth = $bitDepth; ChromaSubsampling = $chromaSubsampling
+            Width = $width; Height = $height; DisplayWidth = $displayWidth; DisplayHeight = $displayHeight
+            OutputWidth = $outputWidth; OutputHeight = $outputHeight; ResolutionClass = $resolutionClass; OutputResolutionClass = $outputResolutionClass
+            MaxHeight = $MaxHeight; MaxShortEdge = $MaxShortEdge; ScaleFilter = $scaleFilter; FPS = [math]::Round($fps,3)
+            DurationSeconds = [math]::Round($duration,2); AudioTracks = $audioCount; TextSubtitleTracks = $subtitleCount
+            SourceReportedBitrateMbps = $sourceVideoBitrateMbps; SourceBitrateBasis = $sourceBitrateBasis
+            SourceBytes = $sourceBytes; OutputBytes = $outBytes
+            FingerprintMode = $ResumeFingerprint
+            SourceMB = $srcMB; OutputMB = $outMB; OutputVideoBitrateMbps = $outVideoBitrateMbps
+            OutputTotalBitrateMbps = $outBitrateMbps; ReductionPercent = $reduction; CompressionRatio = $ratio
+            LargerThanSource = [bool]$largerThanSource
+            FramesEncoded = $encodedFrameCount; EncodeFPS = $encodeFPS; RealTimeFactor = $realTimeFactor
+            EncodeSeconds = $encodeSeconds; TotalElapsedSeconds = [math]::Round($timer.Elapsed.TotalSeconds,1)
+            EstimateSampleSeconds = $EstimateSampleSeconds; EstimateSampleElapsedSeconds = $estimateSampleElapsedSeconds
+            EstimateRealtimeFactor = $estimateRealtimeFactor; EstimatedEncodeSeconds = $estimatedEncodeSeconds
+            EstimatedBatchRemainingSeconds = $estimatedBatchRemainingSeconds; EstimatedBatchFinishAt = $estimatedBatchFinishAt
+            EstimatedOutputMB = [math]::Round($estimatedOutputBytes/1MB,2); EstimatedReductionPercent = $estimatedReductionPercent
+            ProjectedMinutesPerSourceHour = if ($realTimeFactor -gt 0) { [math]::Round(60 / $realTimeFactor,1) } else { 0 }
+            Status = $status; SkipReason = $skipReason; Error = $errorText; ValidationLevel = $validationLevel
+            FFmpegLog = if ($fileLogPath -and (Test-Path -LiteralPath $fileLogPath)) { $fileLogPath } else { "" }
+            # V3.24.0 追加列（放末尾，既有列序不变，旧的 SPSS/Excel 视图仍能按列名读取）。
+            ThumbnailMode = [string]$thumbMode
+            ThumbnailSource = [string]$thumbSource
+            ThumbnailBytes = if ($null -ne $thumbBytes) { [long]$thumbBytes } else { 0 }
+            # P-001 追加列（放末尾，既有列序不变）：解码故障归因 source|output|unknown，空=没有失败。
+            DecodeDefect = [string]$script:DecodeDefect
+            AudioFallbackUsed = [bool]$script:DecodeAudioFallbackUsed
+            # V3.29.112 追加列（放末尾）：HDR 只读标注，不改画面；SDR 记 sdr、HDR 记类型与峰值亮度。
+            HdrKind = [string]$hdrKind
+            HdrMasterDisplay = [string]$hdrMasterDisplay
+            HdrMaxCll = [string]$hdrMaxCll
+        }
+        $script:Rows.Add($row)
+        # V3.27.0：逐文件结局事件。分块组里先完成的文件不必等整组结束；组中途崩溃时，
+        # 队列按这条事件保留它的真实状态，而不是把整组都改判中断。
+        if ($script:QueueActive -and $status -ne "ABORTED") {
+            Write-QueueProgress -Stage "file-done" -Percent 100 -Extra @{
+                source = $File.FullName; index = $Index; total = $Total
+                status = $status; skipReason = $skipReason
+                output = $(if ($status -in @("SUCCESS","SKIPPED_EXISTS")) { $dest } else { "" })
+                validationLevel = $validationLevel
+            }
+        }
+        Save-Report
+        if ($status -eq "ABORTED") {
+            Write-Log "文件处理被中断（未提交输出）：$($File.FullName)" "WARN" "file-aborted" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; reason="interrupted" }
+        } elseif ($status -ne "SUCCESS" -and $status -notlike "SKIPPED*" -and $status -ne "PLANNED") {
+            Write-Log "文件结束状态：$status | $($File.FullName)" "ERROR" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; error=$errorText }
+        } elseif ($status -like "SKIPPED*" -or $status -eq "PLANNED") {
+            Write-Log ("文件结束状态：{0} | {1} | 原因：{2}" -f $status,(Split-Path -Leaf $File.FullName),$skipReason) "INFO" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; reason=$skipReason }
+        } else {
+            Write-Log "文件处理完成：$($File.FullName)" "INFO" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total }
+        }
+}
+
+function Complete-OneVerify([hashtable]$Ctx) {
+    # V3.29.134：从校验开始到发布完成的尾部流程。同步路径直接调用；重叠路径由
+    # Complete-PendingOverlap 在下一个文件编码结束后把异步校验结果注入 $Ctx 再调用。
+    foreach ($kv in @($Ctx.GetEnumerator())) {
+        if ($kv.Key -eq 'Ctx' -or $kv.Key.StartsWith('__')) { continue }
+        try { Set-Variable -Name $kv.Key -Value $kv.Value -Scope Local -ErrorAction Stop } catch { }
+    }
+    try {
+        if ($Ctx.ContainsKey('__OverlapVerifyError') -and -not [string]::IsNullOrWhiteSpace([string]$Ctx['__OverlapVerifyError'])) {
+            throw ("异步校验失败：{0}" -f [string]$Ctx['__OverlapVerifyError'])
+        }
+        if ($Ctx.ContainsKey('__OverlapVerifyResult')) {
+            $script:DecodeDefect = [string]$Ctx['__OverlapDecodeDefect']
+            $script:DecodeAudioFallbackUsed = [bool]$Ctx['__OverlapAudioFallbackUsed']
+            $verify = $Ctx['__OverlapVerifyResult']
+            $verifySeconds = [math]::Round([double]$Ctx['__OverlapVerifySeconds'], 2)
+            $verifySharePercent = if (($encodeSeconds + $verifySeconds) -gt 0) { [math]::Round(($verifySeconds / ($encodeSeconds + $verifySeconds)) * 100, 1) } else { 0.0 }
+            $script:VerifySecondsTotal += $verifySeconds
+            Write-Log ("校验耗时 {0:N2}s（占编码+校验 {1:N1}%；重叠异步）" -f $verifySeconds,$verifySharePercent) "DEBUG" "validation-timing" @{ source=$File.FullName; index=$Index; total=$Total; verifySeconds=$verifySeconds; encodeSeconds=$encodeSeconds; verifySharePercent=$verifySharePercent }
+        } else {
+            $script:DecodeDefect = ""
+            $script:DecodeAudioFallbackUsed = $false
+            $verifyWatch = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                $verify = Test-OutputMatchesPlan -File $File -Temp $temp -OutputWidth $outputWidth -OutputHeight $outputHeight -OutputProfile $outputProfile -BitDepth $bitDepth -Encoder $actualEncoder -SourceColorRange $sourceColorRange -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -TransferTagDropped ([bool]$transferTagDropped) -Duration ([double]$duration) -Fps ([double]$fps) -AudioCount ([int]$audioCount) -SubtitleCount ([int]$subtitleCount) -ExpectThumbnail ([bool]($thumbStatus -eq "created")) -ThumbnailMaxEdge ([int]$ThumbnailMaxEdge) -ThumbnailRequireAspect ([bool]($thumbSource -eq "frame")) -ThumbnailSource ([string]$thumbSource) -NoDecodeVerify ([bool]$NoDecodeVerify) -VerifyTimeoutSeconds ([int]$VerifyTimeoutSeconds) -VerifyThreads ([int]$VerifyThreads) -NoProgress ([bool]$NoProgress) -Index $Index -Total $Total -Base $base
+            } finally {
+                $verifyWatch.Stop()
+                $verifySeconds = [math]::Round($verifyWatch.Elapsed.TotalSeconds, 2)
+                $verifySharePercent = if (($encodeSeconds + $verifySeconds) -gt 0) { [math]::Round(($verifySeconds / ($encodeSeconds + $verifySeconds)) * 100, 1) } else { 0.0 }
+                $script:VerifySecondsTotal += $verifySeconds
+                Write-Log ("校验耗时 {0:N2}s（占编码+校验 {1:N1}%）" -f $verifySeconds,$verifySharePercent) "DEBUG" "validation-timing" @{ source=$File.FullName; index=$Index; total=$Total; verifySeconds=$verifySeconds; encodeSeconds=$encodeSeconds; verifySharePercent=$verifySharePercent }
+            }
+        }
+        if ($verify.PSObject.Properties['Cancelled'] -and $verify.Cancelled) {
+            # V3.29.131：完整解码验证被取消单独返回，不进入收益判定/发布，也不记 FAILED。
+            $script:QueueCancelRequested = $true
+            try { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } } catch { Write-SwallowedException "delete-cancelled-temp" $_.Exception.Message }
+            Write-Log "队列请求取消，丢弃本文件已完成但未通过校验的编码产物：$($File.Name)" "WARN" "queue-cancelled" @{ source=$File.FullName; index=$Index; total=$Total; phase="decode-verify" } -Key -Tone warn
+            return
+        }
+        $outProbe = $verify.Probe
+        $outVideo = $verify.Video
+        $outDuration = $verify.Duration
+        $outAudioCount = $verify.AudioCount
+        $outSubtitleCount = $verify.SubtitleCount
+
+        # Gain gate, checked on the finished temp file and *before* publish: once Publish-Output has
+        # moved the file and written a manifest, the only way back is -Overwrite. The temp size is the
+        # real result (publish does not re-encode), so this is the same number the CSV would report.
+        $tempBytes = [long](Get-Item -LiteralPath $temp).Length
+        $gainPercent = if ($sourceBytes -gt 0) { [math]::Round((1 - ($tempBytes / [double]$sourceBytes)) * 100, 2) } else { 0.0 }
+        if ($MinGainPercent -gt 0 -and $gainPercent -lt $MinGainPercent) {
+            # The row keeps the measured size so the CSV still shows "would have been X MB", while
+            # Output stays empty (nothing was published) and the temp file is removed by the finally.
+            $outBytes = $tempBytes
+            $outMB = [math]::Round($tempBytes / 1MB, 2)
+            $reduction = $gainPercent
+            $largerThanSource = $tempBytes -gt $sourceBytes
+            $status = "SKIPPED_NOT_SMALLER"
+            $retryNote = if ($lowGainRetryCount -le 0) { "" } elseif ($lowGainRetryTrail.Count -gt 0) { "；已自动更激进重试 $lowGainRetryCount 次（$($lowGainRetryTrail -join '；')）仍不达标" } else { "；已自动更激进重试 $lowGainRetryCount 次但没产出更小的产物，仍不达标" }
+            $skipReason = "GAIN_BELOW_THRESHOLD: source=$sourceBytes output=$tempBytes gain=$gainPercent% threshold=$MinGainPercent% retries=$lowGainRetryCount"
+            $gainWord = if ($largerThanSource) { "压完反而比源大" } else { "只省了 $gainPercent%" }
+            Write-Log ("跳过（收益不足）：{0} | 原因：{1}（源 {2:N2} MB → 产物 {3:N2} MB，{4:N2}%，门槛 {5}%）{6} | 不发布，源文件保持原样" -f $File.Name,$gainWord,$srcMB,$outMB,$gainPercent,$MinGainPercent,$retryNote) "WARN" "file-skipped-low-gain" @{ source=$File.FullName; output=$dest; sourceBytes=$sourceBytes; outputBytes=$tempBytes; gainPercent=$gainPercent; minGainPercent=$MinGainPercent; lowGainRetries=$lowGainRetryCount; status=$status } -Key -Tone warn
+            return
+        }
+
+        if (Test-QueueCancelled) {
+            $script:QueueCancelRequested = $true
+            try { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } } catch { Write-SwallowedException "delete-cancelled-temp" $_.Exception.Message }
+            Write-Log "队列请求取消，丢弃本文件已验证但未发布的编码产物：$($File.Name)" "WARN" "queue-cancelled" @{ source=$File.FullName; index=$Index; total=$Total; phase="pre-publish" } -Key -Tone warn
+            return
+        }
+        if ($null -ne $sourceShaTask) {
+            # 编码前开始的后台哈希在这里收口：清单与发布前的复核都要这个值。
+            $sourceSha256 = Complete-SourceHashAsync $sourceShaTask $File.FullName
+            $sourceShaTask = $null
+        }
+        # publish and completed share the file-boundary percentage: the reader's last encode tick is
+        # already (Index-1)+99.9%, so any value below Index would make the queue's progress bar go backwards.
+        if ($script:QueueActive) { Write-QueueProgress -Stage "publish" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes; source=$File.FullName; index=$Index; total=$Total } }
+        $published = Publish-Output -File $File -Temp $temp -Dest $dest -ManifestPath $manifestPath -Overwrite ([bool]$overwriteThisFile) -SourceBytes ([long]$sourceBytes) -SourceLastWriteUtcTicks ([long]$sourceLastWriteUtcTicks) -SourceSha256 $sourceSha256 -SourceLockHeld ([bool]($sourceLockCanSkipRehash -and $null -ne $sourceReadLock))
+        $outBytes = $published.OutputBytes
+        $outMB = $published.OutputMB
+        if ($script:QueueActive) { Write-QueueProgress -Stage "completed" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes; outputBytes=[long]$outBytes; source=$File.FullName; index=$Index; total=$Total; thumbnail=$(if ($thumbStatus -eq "created") { @{ source=[string]$thumbSource; width=[int]$thumbWidth; height=[int]$thumbHeight; bytes=[long]$thumbBytes } } else { $null }) } }
+        if ($outBytes -gt 0 -and $sourceBytes -gt 0) {
+            $ratio = [math]::Round($sourceBytes / $outBytes, 3)
+            $reduction = [math]::Round((1 - ($outBytes / $sourceBytes)) * 100, 2)
+            $largerThanSource = $outBytes -gt $sourceBytes
+        }
+        if ($largerThanSource) {
+            # CRF is a quality target, not a size guarantee: already-efficient sources (low-bitrate
+            # H.264, animation) can grow. Keep SUCCESS (the output is valid) but make it visible.
+            Write-Log ("输出比源文件大：{0} | {1:N2} MB -> {2:N2} MB（{3:N2}%）；该文件白压，考虑跳过此内容或换更高 CRF" -f $dest,$srcMB,$outMB,$reduction) "WARN" "output-larger-than-source" @{ source=$File.FullName; output=$dest; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction }
+        }
+        if ($encodeResult.LastProgress -and $encodeResult.LastProgress.ContainsKey("frame")) {
+            [void][long]::TryParse([string]$encodeResult.LastProgress["frame"], [ref]$encodedFrameCount)
+        }
+        if ($encodeSeconds -gt 0) {
+            $realTimeFactor = [math]::Round($duration / $encodeSeconds, 3)
+            if ($encodedFrameCount -gt 0) { $encodeFPS = [math]::Round($encodedFrameCount / $encodeSeconds, 2) }
+            elseif ($fps -gt 0) { $encodeFPS = [math]::Round(($duration * $fps) / $encodeSeconds, 2) }
+        }
+        if ($duration -gt 0) { $outBitrateMbps = [math]::Round(($outBytes * 8 / $duration) / 1000000, 3) }
+        $manifestEncoderParamHash = if ($requestedEncoder -eq "auto") {
+            Get-StringSha256 (Get-EncoderParamSignature $actualEncoder $X265Pools $X265FrameThreads $requestedCrf $Profile $AmfRateControl ([bool]$AmfVbaq) ([bool]$AmfPreAnalysis) $AmfQuality $requestedAmfQpI $requestedAmfQpP)
+        } else { $currentEncoderParamHash }
+        $manifest = [ordered]@{
+            kitVersion = $script:ManifestSchemaVersion
+            source = $File.FullName
+            sourceBytes = [long]$sourceBytes
+            sourceLastWriteUtcTicks = [long]$sourceLastWriteUtcTicks
+            # Empty in -ResumeFingerprint metadata mode: the manifest then says so through
+            # fingerprintMode, and a later hash-mode run treats the output as unverifiable.
+            sourceSha256 = [string]$sourceSha256
+            fingerprintMode = [string]$ResumeFingerprint
+            profile = $Profile
+            encoder = $requestedEncoder
+            actualEncoder = $actualEncoder
+            outputMode = $OutputMode
+            crf = $requestedCrf   # 请求值（续跑比对用）；重试后实际用的值在 effectiveCrf / amfQpI / amfQpP
+            preset = $Preset
+            maxHeight = $MaxHeight
+            maxShortEdge = $MaxShortEdge
+            # V3.29.129：报告 FrameRate 列读清单；以前清单不写帧率，jobs.csv 的 FrameRate 恒空。
+            sourceFps = [math]::Round($fps, 3)
+            outputDurationSeconds = [double]$outDuration
+            outputCodec = [string](Get-ObjectField $outVideo[0] "codec_name" "")
+            outputProfile = [string](Get-ObjectField $outVideo[0] "profile" "")
+            outputPixelFormat = [string](Get-ObjectField $outVideo[0] "pix_fmt" "")
+            outputAudioCount = [int]$outAudioCount
+            outputSubtitleCount = [int]$outSubtitleCount
+            # V3.24.0：视频流总数（含 attached_pic 封面）。旧清单没有这个字段，读取方必须按缺省处理，
+            # 因此它只是记录，不参与复用判定。
+            outputVideoStreamCount = [int]$verify.VideoStreamCount
+            # 封面决策全部可选，旧清单缺失即"没有封面信息"（D1：不升 kitVersion，靠字段存在性判断）。
+            thumbnailMode = [string]$effectiveThumbnail
+            thumbnailSource = [string]$thumbSource
+            thumbnailStatus = [string]$thumbStatus
+            thumbnailWidth = [int]$thumbWidth
+            thumbnailHeight = [int]$thumbHeight
+            thumbnailBytes = [long]$thumbBytes
+            thumbnailParamHash = [string]$currentThumbnailParamHash
+            x265Pools = $X265Pools
+            x265FrameThreads = $X265FrameThreads
+            # Rate control is recorded separately from crf: for AMF, crf is a QP baseline (cqp) or the
+            # qvbr quality level, and a reader must not compare it to an x265 CRF.
+            rateControl = if ($actualEncoder -eq "amf-hevc") { if ($AmfRateControl -eq "qvbr") { "QVBR" } else { "CQP" } } else { "CRF" }
+            amfRateControl = $AmfRateControl
+            amfQuality = $AmfQuality
+            amfQpI = $AmfQpI
+            amfQpP = $AmfQpP
+            effectiveCrf = [int]$CRF
+            lowGainRetriesAdopted = [int]$lowGainRetryTrail.Count
+            interlacePolicy = $InterlacePolicy
+            amfVbaq = [bool]$AmfVbaq
+            amfPreAnalysis = [bool]$AmfPreAnalysis
+            decoderThreads = $DecoderThreads
+            filterThreads = $FilterThreads
+            verifyThreads = $VerifyThreads
+            encoderParamHash = $manifestEncoderParamHash
+            audioPolicyVersion = [string]$script:AudioPolicyVersion
+            sourceWidth = $width
+            sourceHeight = $height
+            # Display geometry is stored explicitly: coded dimensions alone cannot reproduce the
+            # resolution class of an anamorphic or rotated source (1280x720 SAR 2:1 is a 2560x720
+            # clip). Resume reads these back so run N and run N+1 report the same numbers.
+            sourceSar = [string](Get-ObjectField $v "sample_aspect_ratio" "1:1")
+            sourceRotation = [double][math]::Round([double]$rotation, 3)
+            sourceDisplayWidth = [int]$displayWidth
+            sourceDisplayHeight = [int]$displayHeight
+            sourceResolutionClass = [string]$resolutionClass
+            outputWidth = $outputWidth
+            outputHeight = $outputHeight
+            bitDepth = $bitDepth
+            # V3.29.112：HDR 只读标注（kind= hdr10|hlg|dolby-vision|hdr-side-data-only|sdr）。旧清单没有这三个
+            # 字段，读取方按缺省处理即可；它们不进 encoderParamHash，不会让存量产物被判成需要重压。
+            hdrKind = [string]$hdrKind
+            hdrMasterDisplay = [string]$hdrMasterDisplay
+            hdrMaxCll = [string]$hdrMaxCll
+            outputBytes = [long]$outBytes
+            ffmpegVersion = [string]$script:FFmpegVersion
+            completedAt = (Get-Date).ToString("o")
+            # Verification tier. Older manifests have no such keys and are reported as UNKNOWN,
+            # never as "full decode passed": -NoDecodeVerify skips the full read by design, and the
+            # resume path must not upgrade that skip into a claim it cannot back.
+            validationVersion = 1
+            structureVerified = $true
+            fullDecodeVerified = (-not $NoDecodeVerify)
+            fullDecodeVerifiedAt = if ($NoDecodeVerify) { $null } else { (Get-Date).ToString("o") }
+            decodeVerifySkipped = [bool]$NoDecodeVerify
+            verifySeconds = $verifySeconds
+            verifySharePercent = $verifySharePercent
+        }
+        $manifestTemp = $manifestPath + ".partial"
+        Register-QueueTemp -Path $manifestTemp
+        $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestTemp -Encoding UTF8
+        Move-Item -LiteralPath $manifestTemp -Destination $manifestPath -Force
+        $outputVideoBitrate = Convert-ToInvariantDouble (Get-ObjectField $outVideo[0] "bit_rate")
+        if ($outputVideoBitrate -gt 0) { $outVideoBitrateMbps = [math]::Round(($outputVideoBitrate / 1000000), 3) }
+        $status = "SUCCESS"
+        # SUCCESS with -NoDecodeVerify is a structured-only archive: the row and the manifest both
+        # say so, and the summary counts it apart from full-decode-verified outputs.
+        $validationLevel = if ($NoDecodeVerify) { "STRUCTURE_ONLY" } else { "FULL_DECODE" }
+        $estimateNote = if ($estimateCountedInBatchTotal -and $estimatedEncodeSeconds -gt 0) { " | 估时 {0}（实际 {1}，偏差 {2:N0}%）" -f (Format-Clock $estimatedEncodeSeconds),(Format-Clock ($encodeSeconds + $estimateSampleElapsedSeconds)),((($encodeSeconds + $estimateSampleElapsedSeconds) - $estimatedEncodeSeconds) / $estimatedEncodeSeconds * 100) } else { "" }
+        $thumbNote = if ($thumbStatus -eq "created") { " | 封面={0}x{1}/{2}KB" -f $thumbWidth,$thumbHeight,[math]::Round($thumbBytes / 1KB, 0) } else { "" }
+        Write-Log ("成功：{0} | 压缩率 {1:N2}%（{2:N2} MB → {3:N2} MB，压缩比 {4}:1）| 编码器={5} | {6:N2} FPS | 实时倍速 {7:N2}x | 验证={8}{9}{10} | 输出={11}" -f (Split-Path -Leaf $dest),$reduction,$srcMB,$outMB,$ratio,$actualEncoder,$encodeFPS,$realTimeFactor,$validationLevel,$estimateNote,$thumbNote,$dest) "INFO" "file-success" @{ source=$File.FullName; output=$dest; status="SUCCESS"; index=$Index; total=$Total; resolutionClass=$resolutionClass; outputResolutionClass=$outputResolutionClass; width=$width; height=$height; displayWidth=$displayWidth; displayHeight=$displayHeight; outputWidth=$outputWidth; outputHeight=$outputHeight; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; framesEncoded=$encodedFrameCount; encodeFPS=$encodeFPS; realtimeFactor=$realTimeFactor; encodeSeconds=$encodeSeconds; verifySeconds=$verifySeconds; verifySharePercent=$verifySharePercent; validationLevel=$validationLevel; actualEncoder=$actualEncoder; thumbnailMode=[string]$thumbMode; thumbnailSource=[string]$thumbSource; thumbnailStatus=[string]$thumbStatus; thumbnailWidth=[int]$thumbWidth; thumbnailHeight=[int]$thumbHeight; thumbnailBytes=[long]$thumbBytes; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimateDeviationPercent=$(if ($estimateCountedInBatchTotal -and $estimatedEncodeSeconds -gt 0) { [math]::Round((($encodeSeconds + $estimateSampleElapsedSeconds) - $estimatedEncodeSeconds) / $estimatedEncodeSeconds * 100,0) } else { $null }); ffmpegLog=$fileLogPath } -Key -Tone ok
+    }
+    catch {
+        $catchRan = $true
+        $errorText = $_.Exception.Message
+        # A probe that timed out means the medium itself is not answering; re-probing it in the
+        # finally block for a resolution class would double the stall per file for nothing.
+        if ($errorText -match "ffprobe 探测超时") { $probeTimedOut = $true }
+        if ($errorText -like "ffprobe 不是媒体文件*") {
+            # Ambiguous extensions (.ts/.mpe) and broken downloads land here: it is a skip, not a
+            # failure, so the batch exit code stays 0 for a directory that merely contains non-media.
+            $status = "SKIPPED_NOT_MEDIA"
+            $skipReason = "not-media"
+            Write-Log "跳过（不是媒体文件）：$($File.FullName)" "WARN" "file-skip-not-media" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; error=$errorText }
+        } else {
+            Write-Log ("失败：{0} | 原因：{1} | 日志：{2}" -f $File.Name,$errorText,$fileLogPath) "ERROR" "file-failed" @{ source=$File.FullName; output=$dest; status="FAILED"; index=$Index; total=$Total; error=$errorText; ffmpegLog=$fileLogPath }
+        }
+    }
+    finally {
+        Invoke-OneEpilogue (Get-OneContext)
+    }
+}
+
+function Complete-PendingOverlap {
+    # 单待校验槽位：join 上一个文件的异步校验并把结果交给 Complete-OneVerify 发布；
+    # 没有待校验文件时是空操作。
+    if ($null -eq $script:PendingOverlap) { return }
+    $pending = $script:PendingOverlap
+    $script:PendingOverlap = $null
+    try { $joined = Wait-VideoVerifyAsync -Handle $pending.Handle }
+    catch { $joined = @{ Ok = $false; Error = $_.Exception.Message; Seconds = 0.0; Verify = $null; DecodeDefect = ""; AudioFallbackUsed = $false } }
+    $ctx = $pending.Context
+    if ($joined.Ok) {
+        $ctx['__OverlapVerifyResult'] = $joined.Verify
+        $ctx['__OverlapVerifySeconds'] = [double]$joined.Seconds
+        $ctx['__OverlapDecodeDefect'] = [string]$joined.DecodeDefect
+        $ctx['__OverlapAudioFallbackUsed'] = [bool]$joined.AudioFallbackUsed
+    } else {
+        $ctx['__OverlapVerifyError'] = [string]$joined.Error
+    }
+    Write-Log ("重叠校验加入：{0} | 结果={1} | 异步耗时 {2:N2}s" -f (Split-Path -Leaf ([string]$pending.Source)), $(if ($joined.Ok) { "ok" } else { "failed" }), [double]$joined.Seconds) "DEBUG" "overlap-verify-joined" @{ source=$pending.Source; index=$pending.Index; ok=[bool]$joined.Ok; verifySeconds=[double]$joined.Seconds; error=[string]$joined.Error }
+    Complete-OneVerify $ctx
+}
+
 function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $encodeTimer = $null
@@ -88,6 +528,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
     $currentThumbnailParamHash = Get-StringSha256 (Get-ThumbnailParamSignature $effectiveThumbnail $ThumbnailPercent $ThumbnailMaxEdge $ThumbnailQuality)
 
 
+    $handedOffToPipeline = $false
     try {
         # Snapshot the source before creating the matching output subtree. This keeps source-size
         # statistics available even when a destination subdirectory cannot be created.
@@ -843,12 +1284,28 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 break
             }
         }
-
+        # 单待校验槽位：上一个文件的异步校验在本文件编码期间已经跑完/仍在跑，
+        # 在进入本文件校验前先 join 并发布它，避免两个文件同时占校验槽。
+        if ($null -ne $script:PendingOverlap) { Complete-PendingOverlap }
         # V3.29.12：重试期间被取消，别再跑完整解码校验（按分钟算）才发现该丢弃。
         if (Test-QueueCancelled) {
             $script:QueueCancelRequested = $true
             try { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } } catch { Write-SwallowedException "delete-cancelled-temp" $_.Exception.Message }
             Write-Log "队列请求取消，丢弃本文件已完成但未发布的编码产物：$($File.Name)" "WARN" "queue-cancelled" @{ source=$File.FullName; index=$Index; total=$Total; phase="post-retry" } -Key -Tone warn
+            return
+        }
+        # V3.29.134：编码/校验重叠开关。只在显式 -OverlapVerify、实际编码器为 AMF 硬件编码、
+        # 启用了完整解码校验且不是最后一个文件时走异步校验；x265/CPU、-NoDecodeVerify 与末文件保持同步。
+        $canOverlapVerify = $script:OverlapVerifyRequested -and $actualEncoder -eq "amf-hevc" -and -not $NoDecodeVerify -and $Index -lt $Total
+        if ($canOverlapVerify) {
+            $overlapParams = @{
+                File = $File; Temp = $temp; OutputWidth = $outputWidth; OutputHeight = $outputHeight; OutputProfile = $outputProfile; BitDepth = $bitDepth; Encoder = $actualEncoder; SourceColorRange = $sourceColorRange; Primaries = $primaries; Transfer = $transfer; ColorSpace = $colorSpace; TransferTagDropped = [bool]$transferTagDropped; Duration = [double]$duration; Fps = [double]$fps; AudioCount = [int]$audioCount; SubtitleCount = [int]$subtitleCount; ExpectThumbnail = [bool]($thumbStatus -eq "created"); ThumbnailMaxEdge = [int]$ThumbnailMaxEdge; ThumbnailRequireAspect = [bool]($thumbSource -eq "frame"); ThumbnailSource = [string]$thumbSource; NoDecodeVerify = [bool]$NoDecodeVerify; VerifyTimeoutSeconds = [int]$VerifyTimeoutSeconds; VerifyThreads = [int]$VerifyThreads; NoProgress = [bool]$NoProgress; Index = $Index; Total = $Total; Base = $base
+            }
+            $overlapContext = Get-OneContext
+            $overlapHandle = Start-VideoVerifyAsync -VerifyParams $overlapParams
+            $script:PendingOverlap = @{ Index = $Index; Source = $File.FullName; Context = $overlapContext; Handle = $overlapHandle }
+            Write-Log ("重叠校验已启动：{0}（后台校验，同时继续下一个文件）" -f $File.Name) "INFO" "overlap-verify-start" @{ source=$File.FullName; index=$Index; total=$Total; encoder=$actualEncoder }
+            $handedOffToPipeline = $true
             return
         }
         Write-Log "编码结束，开始输出容器/流信息校验：$($File.Name)" "INFO" "validation-start" @{ source=$File.FullName; temp=$temp }
@@ -858,191 +1315,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         }
 
 
-        $script:DecodeDefect = ""
-        $script:DecodeAudioFallbackUsed = $false
-        $verifyWatch = [Diagnostics.Stopwatch]::StartNew()
-        try {
-            $verify = Test-OutputMatchesPlan -File $File -Temp $temp -OutputWidth $outputWidth -OutputHeight $outputHeight -OutputProfile $outputProfile -BitDepth $bitDepth -Encoder $actualEncoder -SourceColorRange $sourceColorRange -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -TransferTagDropped ([bool]$transferTagDropped) -Duration ([double]$duration) -Fps ([double]$fps) -AudioCount ([int]$audioCount) -SubtitleCount ([int]$subtitleCount) -ExpectThumbnail ([bool]($thumbStatus -eq "created")) -ThumbnailMaxEdge ([int]$ThumbnailMaxEdge) -ThumbnailRequireAspect ([bool]($thumbSource -eq "frame")) -ThumbnailSource ([string]$thumbSource) -NoDecodeVerify ([bool]$NoDecodeVerify) -VerifyTimeoutSeconds ([int]$VerifyTimeoutSeconds) -VerifyThreads ([int]$VerifyThreads) -NoProgress ([bool]$NoProgress) -Index $Index -Total $Total -Base $base
-        } finally {
-            $verifyWatch.Stop()
-            $verifySeconds = [math]::Round($verifyWatch.Elapsed.TotalSeconds, 2)
-            $verifySharePercent = if (($encodeSeconds + $verifySeconds) -gt 0) { [math]::Round(($verifySeconds / ($encodeSeconds + $verifySeconds)) * 100, 1) } else { 0.0 }
-            $script:VerifySecondsTotal += $verifySeconds
-            Write-Log ("校验耗时 {0:N2}s（占编码+校验 {1:N1}%）" -f $verifySeconds,$verifySharePercent) "DEBUG" "validation-timing" @{ source=$File.FullName; index=$Index; total=$Total; verifySeconds=$verifySeconds; encodeSeconds=$encodeSeconds; verifySharePercent=$verifySharePercent }
-        }
-        if ($verify.PSObject.Properties['Cancelled'] -and $verify.Cancelled) {
-            # V3.29.131：完整解码验证被取消单独返回，不进入收益判定/发布，也不记 FAILED。
-            $script:QueueCancelRequested = $true
-            try { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } } catch { Write-SwallowedException "delete-cancelled-temp" $_.Exception.Message }
-            Write-Log "队列请求取消，丢弃本文件已完成但未通过校验的编码产物：$($File.Name)" "WARN" "queue-cancelled" @{ source=$File.FullName; index=$Index; total=$Total; phase="decode-verify" } -Key -Tone warn
-            return
-        }
-        $outProbe = $verify.Probe
-        $outVideo = $verify.Video
-        $outDuration = $verify.Duration
-        $outAudioCount = $verify.AudioCount
-        $outSubtitleCount = $verify.SubtitleCount
-
-        # Gain gate, checked on the finished temp file and *before* publish: once Publish-Output has
-        # moved the file and written a manifest, the only way back is -Overwrite. The temp size is the
-        # real result (publish does not re-encode), so this is the same number the CSV would report.
-        $tempBytes = [long](Get-Item -LiteralPath $temp).Length
-        $gainPercent = if ($sourceBytes -gt 0) { [math]::Round((1 - ($tempBytes / [double]$sourceBytes)) * 100, 2) } else { 0.0 }
-        if ($MinGainPercent -gt 0 -and $gainPercent -lt $MinGainPercent) {
-            # The row keeps the measured size so the CSV still shows "would have been X MB", while
-            # Output stays empty (nothing was published) and the temp file is removed by the finally.
-            $outBytes = $tempBytes
-            $outMB = [math]::Round($tempBytes / 1MB, 2)
-            $reduction = $gainPercent
-            $largerThanSource = $tempBytes -gt $sourceBytes
-            $status = "SKIPPED_NOT_SMALLER"
-            $retryNote = if ($lowGainRetryCount -le 0) { "" } elseif ($lowGainRetryTrail.Count -gt 0) { "；已自动更激进重试 $lowGainRetryCount 次（$($lowGainRetryTrail -join '；')）仍不达标" } else { "；已自动更激进重试 $lowGainRetryCount 次但没产出更小的产物，仍不达标" }
-            $skipReason = "GAIN_BELOW_THRESHOLD: source=$sourceBytes output=$tempBytes gain=$gainPercent% threshold=$MinGainPercent% retries=$lowGainRetryCount"
-            $gainWord = if ($largerThanSource) { "压完反而比源大" } else { "只省了 $gainPercent%" }
-            Write-Log ("跳过（收益不足）：{0} | 原因：{1}（源 {2:N2} MB → 产物 {3:N2} MB，{4:N2}%，门槛 {5}%）{6} | 不发布，源文件保持原样" -f $File.Name,$gainWord,$srcMB,$outMB,$gainPercent,$MinGainPercent,$retryNote) "WARN" "file-skipped-low-gain" @{ source=$File.FullName; output=$dest; sourceBytes=$sourceBytes; outputBytes=$tempBytes; gainPercent=$gainPercent; minGainPercent=$MinGainPercent; lowGainRetries=$lowGainRetryCount; status=$status } -Key -Tone warn
-            return
-        }
-
-        if (Test-QueueCancelled) {
-            $script:QueueCancelRequested = $true
-            try { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } } catch { Write-SwallowedException "delete-cancelled-temp" $_.Exception.Message }
-            Write-Log "队列请求取消，丢弃本文件已验证但未发布的编码产物：$($File.Name)" "WARN" "queue-cancelled" @{ source=$File.FullName; index=$Index; total=$Total; phase="pre-publish" } -Key -Tone warn
-            return
-        }
-        if ($null -ne $sourceShaTask) {
-            # 编码前开始的后台哈希在这里收口：清单与发布前的复核都要这个值。
-            $sourceSha256 = Complete-SourceHashAsync $sourceShaTask $File.FullName
-            $sourceShaTask = $null
-        }
-        # publish and completed share the file-boundary percentage: the reader's last encode tick is
-        # already (Index-1)+99.9%, so any value below Index would make the queue's progress bar go backwards.
-        if ($script:QueueActive) { Write-QueueProgress -Stage "publish" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes; source=$File.FullName; index=$Index; total=$Total } }
-        $published = Publish-Output -File $File -Temp $temp -Dest $dest -ManifestPath $manifestPath -Overwrite ([bool]$overwriteThisFile) -SourceBytes ([long]$sourceBytes) -SourceLastWriteUtcTicks ([long]$sourceLastWriteUtcTicks) -SourceSha256 $sourceSha256 -SourceLockHeld ([bool]($sourceLockCanSkipRehash -and $null -ne $sourceReadLock))
-        $outBytes = $published.OutputBytes
-        $outMB = $published.OutputMB
-        if ($script:QueueActive) { Write-QueueProgress -Stage "completed" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes; outputBytes=[long]$outBytes; source=$File.FullName; index=$Index; total=$Total; thumbnail=$(if ($thumbStatus -eq "created") { @{ source=[string]$thumbSource; width=[int]$thumbWidth; height=[int]$thumbHeight; bytes=[long]$thumbBytes } } else { $null }) } }
-        if ($outBytes -gt 0 -and $sourceBytes -gt 0) {
-            $ratio = [math]::Round($sourceBytes / $outBytes, 3)
-            $reduction = [math]::Round((1 - ($outBytes / $sourceBytes)) * 100, 2)
-            $largerThanSource = $outBytes -gt $sourceBytes
-        }
-        if ($largerThanSource) {
-            # CRF is a quality target, not a size guarantee: already-efficient sources (low-bitrate
-            # H.264, animation) can grow. Keep SUCCESS (the output is valid) but make it visible.
-            Write-Log ("输出比源文件大：{0} | {1:N2} MB -> {2:N2} MB（{3:N2}%）；该文件白压，考虑跳过此内容或换更高 CRF" -f $dest,$srcMB,$outMB,$reduction) "WARN" "output-larger-than-source" @{ source=$File.FullName; output=$dest; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction }
-        }
-        if ($encodeResult.LastProgress -and $encodeResult.LastProgress.ContainsKey("frame")) {
-            [void][long]::TryParse([string]$encodeResult.LastProgress["frame"], [ref]$encodedFrameCount)
-        }
-        if ($encodeSeconds -gt 0) {
-            $realTimeFactor = [math]::Round($duration / $encodeSeconds, 3)
-            if ($encodedFrameCount -gt 0) { $encodeFPS = [math]::Round($encodedFrameCount / $encodeSeconds, 2) }
-            elseif ($fps -gt 0) { $encodeFPS = [math]::Round(($duration * $fps) / $encodeSeconds, 2) }
-        }
-        if ($duration -gt 0) { $outBitrateMbps = [math]::Round(($outBytes * 8 / $duration) / 1000000, 3) }
-        $manifestEncoderParamHash = if ($requestedEncoder -eq "auto") {
-            Get-StringSha256 (Get-EncoderParamSignature $actualEncoder $X265Pools $X265FrameThreads $requestedCrf $Profile $AmfRateControl ([bool]$AmfVbaq) ([bool]$AmfPreAnalysis) $AmfQuality $requestedAmfQpI $requestedAmfQpP)
-        } else { $currentEncoderParamHash }
-        $manifest = [ordered]@{
-            kitVersion = $script:ManifestSchemaVersion
-            source = $File.FullName
-            sourceBytes = [long]$sourceBytes
-            sourceLastWriteUtcTicks = [long]$sourceLastWriteUtcTicks
-            # Empty in -ResumeFingerprint metadata mode: the manifest then says so through
-            # fingerprintMode, and a later hash-mode run treats the output as unverifiable.
-            sourceSha256 = [string]$sourceSha256
-            fingerprintMode = [string]$ResumeFingerprint
-            profile = $Profile
-            encoder = $requestedEncoder
-            actualEncoder = $actualEncoder
-            outputMode = $OutputMode
-            crf = $requestedCrf   # 请求值（续跑比对用）；重试后实际用的值在 effectiveCrf / amfQpI / amfQpP
-            preset = $Preset
-            maxHeight = $MaxHeight
-            maxShortEdge = $MaxShortEdge
-            # V3.29.129：报告 FrameRate 列读清单；以前清单不写帧率，jobs.csv 的 FrameRate 恒空。
-            sourceFps = [math]::Round($fps, 3)
-            outputDurationSeconds = [double]$outDuration
-            outputCodec = [string](Get-ObjectField $outVideo[0] "codec_name" "")
-            outputProfile = [string](Get-ObjectField $outVideo[0] "profile" "")
-            outputPixelFormat = [string](Get-ObjectField $outVideo[0] "pix_fmt" "")
-            outputAudioCount = [int]$outAudioCount
-            outputSubtitleCount = [int]$outSubtitleCount
-            # V3.24.0：视频流总数（含 attached_pic 封面）。旧清单没有这个字段，读取方必须按缺省处理，
-            # 因此它只是记录，不参与复用判定。
-            outputVideoStreamCount = [int]$verify.VideoStreamCount
-            # 封面决策全部可选，旧清单缺失即"没有封面信息"（D1：不升 kitVersion，靠字段存在性判断）。
-            thumbnailMode = [string]$effectiveThumbnail
-            thumbnailSource = [string]$thumbSource
-            thumbnailStatus = [string]$thumbStatus
-            thumbnailWidth = [int]$thumbWidth
-            thumbnailHeight = [int]$thumbHeight
-            thumbnailBytes = [long]$thumbBytes
-            thumbnailParamHash = [string]$currentThumbnailParamHash
-            x265Pools = $X265Pools
-            x265FrameThreads = $X265FrameThreads
-            # Rate control is recorded separately from crf: for AMF, crf is a QP baseline (cqp) or the
-            # qvbr quality level, and a reader must not compare it to an x265 CRF.
-            rateControl = if ($actualEncoder -eq "amf-hevc") { if ($AmfRateControl -eq "qvbr") { "QVBR" } else { "CQP" } } else { "CRF" }
-            amfRateControl = $AmfRateControl
-            amfQuality = $AmfQuality
-            amfQpI = $AmfQpI
-            amfQpP = $AmfQpP
-            effectiveCrf = [int]$CRF
-            lowGainRetriesAdopted = [int]$lowGainRetryTrail.Count
-            interlacePolicy = $InterlacePolicy
-            amfVbaq = [bool]$AmfVbaq
-            amfPreAnalysis = [bool]$AmfPreAnalysis
-            decoderThreads = $DecoderThreads
-            filterThreads = $FilterThreads
-            verifyThreads = $VerifyThreads
-            encoderParamHash = $manifestEncoderParamHash
-            audioPolicyVersion = [string]$script:AudioPolicyVersion
-            sourceWidth = $width
-            sourceHeight = $height
-            # Display geometry is stored explicitly: coded dimensions alone cannot reproduce the
-            # resolution class of an anamorphic or rotated source (1280x720 SAR 2:1 is a 2560x720
-            # clip). Resume reads these back so run N and run N+1 report the same numbers.
-            sourceSar = [string](Get-ObjectField $v "sample_aspect_ratio" "1:1")
-            sourceRotation = [double][math]::Round([double]$rotation, 3)
-            sourceDisplayWidth = [int]$displayWidth
-            sourceDisplayHeight = [int]$displayHeight
-            sourceResolutionClass = [string]$resolutionClass
-            outputWidth = $outputWidth
-            outputHeight = $outputHeight
-            bitDepth = $bitDepth
-            # V3.29.112：HDR 只读标注（kind= hdr10|hlg|dolby-vision|hdr-side-data-only|sdr）。旧清单没有这三个
-            # 字段，读取方按缺省处理即可；它们不进 encoderParamHash，不会让存量产物被判成需要重压。
-            hdrKind = [string]$hdrKind
-            hdrMasterDisplay = [string]$hdrMasterDisplay
-            hdrMaxCll = [string]$hdrMaxCll
-            outputBytes = [long]$outBytes
-            ffmpegVersion = [string]$script:FFmpegVersion
-            completedAt = (Get-Date).ToString("o")
-            # Verification tier. Older manifests have no such keys and are reported as UNKNOWN,
-            # never as "full decode passed": -NoDecodeVerify skips the full read by design, and the
-            # resume path must not upgrade that skip into a claim it cannot back.
-            validationVersion = 1
-            structureVerified = $true
-            fullDecodeVerified = (-not $NoDecodeVerify)
-            fullDecodeVerifiedAt = if ($NoDecodeVerify) { $null } else { (Get-Date).ToString("o") }
-            decodeVerifySkipped = [bool]$NoDecodeVerify
-            verifySeconds = $verifySeconds
-            verifySharePercent = $verifySharePercent
-        }
-        $manifestTemp = $manifestPath + ".partial"
-        Register-QueueTemp -Path $manifestTemp
-        $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestTemp -Encoding UTF8
-        Move-Item -LiteralPath $manifestTemp -Destination $manifestPath -Force
-        $outputVideoBitrate = Convert-ToInvariantDouble (Get-ObjectField $outVideo[0] "bit_rate")
-        if ($outputVideoBitrate -gt 0) { $outVideoBitrateMbps = [math]::Round(($outputVideoBitrate / 1000000), 3) }
-        $status = "SUCCESS"
-        # SUCCESS with -NoDecodeVerify is a structured-only archive: the row and the manifest both
-        # say so, and the summary counts it apart from full-decode-verified outputs.
-        $validationLevel = if ($NoDecodeVerify) { "STRUCTURE_ONLY" } else { "FULL_DECODE" }
-        $estimateNote = if ($estimateCountedInBatchTotal -and $estimatedEncodeSeconds -gt 0) { " | 估时 {0}（实际 {1}，偏差 {2:N0}%）" -f (Format-Clock $estimatedEncodeSeconds),(Format-Clock ($encodeSeconds + $estimateSampleElapsedSeconds)),((($encodeSeconds + $estimateSampleElapsedSeconds) - $estimatedEncodeSeconds) / $estimatedEncodeSeconds * 100) } else { "" }
-        $thumbNote = if ($thumbStatus -eq "created") { " | 封面={0}x{1}/{2}KB" -f $thumbWidth,$thumbHeight,[math]::Round($thumbBytes / 1KB, 0) } else { "" }
-        Write-Log ("成功：{0} | 压缩率 {1:N2}%（{2:N2} MB → {3:N2} MB，压缩比 {4}:1）| 编码器={5} | {6:N2} FPS | 实时倍速 {7:N2}x | 验证={8}{9}{10} | 输出={11}" -f (Split-Path -Leaf $dest),$reduction,$srcMB,$outMB,$ratio,$actualEncoder,$encodeFPS,$realTimeFactor,$validationLevel,$estimateNote,$thumbNote,$dest) "INFO" "file-success" @{ source=$File.FullName; output=$dest; status="SUCCESS"; index=$Index; total=$Total; resolutionClass=$resolutionClass; outputResolutionClass=$outputResolutionClass; width=$width; height=$height; displayWidth=$displayWidth; displayHeight=$displayHeight; outputWidth=$outputWidth; outputHeight=$outputHeight; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; framesEncoded=$encodedFrameCount; encodeFPS=$encodeFPS; realtimeFactor=$realTimeFactor; encodeSeconds=$encodeSeconds; verifySeconds=$verifySeconds; verifySharePercent=$verifySharePercent; validationLevel=$validationLevel; actualEncoder=$actualEncoder; thumbnailMode=[string]$thumbMode; thumbnailSource=[string]$thumbSource; thumbnailStatus=[string]$thumbStatus; thumbnailWidth=[int]$thumbWidth; thumbnailHeight=[int]$thumbHeight; thumbnailBytes=[long]$thumbBytes; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimateDeviationPercent=$(if ($estimateCountedInBatchTotal -and $estimatedEncodeSeconds -gt 0) { [math]::Round((($encodeSeconds + $estimateSampleElapsedSeconds) - $estimatedEncodeSeconds) / $estimatedEncodeSeconds * 100,0) } else { $null }); ffmpegLog=$fileLogPath } -Key -Tone ok
+        Complete-OneVerify (Get-OneContext)
+        $handedOffToPipeline = $true
     }
     catch {
         $catchRan = $true
@@ -1061,164 +1335,6 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         }
     }
     finally {
-        # 后台源哈希必须在所有退出路径上收口：提前 return（取消）或 throw 都会跳过发布前的 join，
-        # 任务还握着源文件的读句柄、异常也没人观察。等不到就记一条告警——硬等会把一次取消拖成几分钟。
-        if ($null -ne $sourceShaTask) {
-            try {
-                if (-not $sourceShaTask.Wait(5000)) {
-                    Write-Log "源哈希后台任务在本文件结束时仍未完成，已放弃等待：$($File.FullName)" "WARN" "source-hash-abandoned" @{ source=$File.FullName; index=$Index; total=$Total }
-                }
-            } catch { Write-SwallowedException "abandon-source-hash" $_.Exception.Message }
-            $sourceShaTask = $null
-        }
-        # 源文件读锁在所有退出路径上释放（成功、取消、失败都一样）；它只挡写入/改名，不挡读取。
-        if ($null -ne $sourceReadLock) {
-            try { $sourceReadLock.Dispose() } catch { Write-SwallowedException "release-source-read-lock" $_.Exception.Message }
-            $sourceReadLock = $null
-        }
-        $timer.Stop()
-        $script:CompletedFileElapsedSeconds += $timer.Elapsed.TotalSeconds
-        # Ctrl+C stops the pipeline: the catch body never runs, but this finally does. Only a status
-        # that is still the initial FAILED (skip paths assign their own SKIPPED_*, success assigns
-        # SUCCESS, and a real failure always went through catch) can be an interruption. Without this
-        # branch such a file was recorded as FAILED with an empty Error and left its .partial behind.
-        if ($status -eq "FAILED" -and -not $catchRan) {
-            $status = "ABORTED"
-            $skipReason = "interrupted"
-        }
-        # Temp cleanup lives here, not in catch: it must also cover the ABORTED path. -KeepFailedTemp
-        # still keeps the artifact for post-mortem, and a published SUCCESS has already moved it.
-        if ($status -ne "SUCCESS" -and -not $KeepFailedTemp -and $temp) {
-            if ([IO.File]::Exists($temp)) {
-                try { [IO.File]::Delete($temp) } catch { Write-SwallowedException "delete-partial-temp" $_.Exception.Message }
-            }
-        }
-        # 封面临时文件跟着临时视频一起清：SUCCESS 时它已被编码消费完、也没有进容器以外的地方；
-        # -KeepFailedTemp 保留它以复现"封面把编码搞挂"的现场。它不在 $temp 路径上，必须单列一条。
-        if ($thumbCoverPath -and -not ($status -ne "SUCCESS" -and $KeepFailedTemp)) {
-            if ([IO.File]::Exists($thumbCoverPath)) {
-                try { [IO.File]::Delete($thumbCoverPath) } catch { Write-SwallowedException "delete-cover-temp" $_.Exception.Message }
-            }
-        }
-        # V3.29.11：低收益重试的临时产物（$temp.retryN）不能靠上面的 $temp 那一条兜住——重试中途
-        # 抛异常时它会留在盘上。无条件清掉：能走到这里说明本次重试已经收口，产物要么已并入 $temp，
-        # 要么已被判定无用。
-        if ($temp) {
-            try {
-                # 与重试时的命名同口径：<无扩展名>.retryN<原扩展名>，所以通配符要落在扩展名之前。
-                $retryLeftovers = @([IO.Directory]::GetFiles([IO.Path]::GetDirectoryName($temp), ([IO.Path]::GetFileNameWithoutExtension($temp) + ".retry*")))
-            } catch {
-                $retryLeftovers = @()
-                Write-SwallowedException "enumerate-retry-temp" $_.Exception.Message
-            }
-            foreach ($retryLeftover in $retryLeftovers) {
-                try { [IO.File]::Delete($retryLeftover) } catch { Write-SwallowedException "delete-retry-temp" $_.Exception.Message }
-            }
-        }
-        if ($status -eq "SUCCESS" -and $encodeSeconds -gt 0 -and $sourceBytes -gt 0) {
-            $script:EncodedSourceBytesTotal += $sourceBytes
-            $script:EncodedSecondsTotal += $encodeSeconds
-        }
-        if ($ownsOutputMutex -and $null -ne $outputMutex) {
-            try { $outputMutex.ReleaseMutex() } catch {}
-        }
-        if ($null -ne $outputMutex) { $outputMutex.Dispose() }
-        if ([string]::IsNullOrWhiteSpace($resolutionClass) -and $File.Exists -and -not $probeTimedOut -and $status -notin @("ABORTED","SKIPPED_NOT_MEDIA")) {
-            # Untracked / old-manifest / invalid / locked outputs return before the source is
-            # probed. Classify them here so the CSV row, summary.resolutionBreakdown.found and
-            # Search-Logs -ResolutionClass do not silently miss these files.
-            try {
-                $lateProbe = Get-Probe $File.FullName
-                $lateVideo = @((Get-ObjectField $lateProbe "streams" @()) | Where-Object {
-                    [string](Get-ObjectField $_ "codec_type" "") -eq "video" -and
-                    [int](Get-ObjectField (Get-ObjectField $_ "disposition") "attached_pic" 0) -ne 1
-                } | Select-Object -First 1)
-                if ($lateVideo.Count -gt 0) {
-                    $lateGeometry = Get-DisplayGeometry $lateVideo[0]
-                    $width = [int]$lateGeometry.Width
-                    $height = [int]$lateGeometry.Height
-                    $displayWidth = [int]$lateGeometry.DisplayWidth
-                    $displayHeight = [int]$lateGeometry.DisplayHeight
-                    $resolutionClass = [string]$lateGeometry.ResolutionClass
-                    if ($duration -le 0) { $duration = Convert-ToInvariantDouble (Get-ObjectField (Get-ObjectField $lateProbe "format") "duration") }
-                    if ($duration -le 0) { $duration = Convert-ToInvariantDouble (Get-ObjectField $lateVideo[0] "duration") }
-                    if ($fps -le 0) {
-                        $fps = Convert-Fraction ([string](Get-ObjectField $lateVideo[0] "avg_frame_rate"))
-                        if ($fps -le 0) { $fps = Convert-Fraction ([string](Get-ObjectField $lateVideo[0] "r_frame_rate")) }
-                    }
-                }
-            } catch {
-                # 补分辨率归类失败只影响报表一列，但不能静默：CSV 里 ResolutionClass 空着时，
-                # 运维至少能在日志里看到是哪一步没探出来（复审 D-116）。
-                Write-SwallowedException "late-geometry-probe" $_.Exception.Message
-            }
-        }
-        # -CRF is x265's CRF / AMF QVBR quality-level compatibility input. AMF CQP uses the
-        # independent -AmfQpI/-AmfQpP controls; keep the CRF column for compatibility but report
-        # actual QP columns separately so cross-encoder reports are not misinterpreted.
-        $isAmfRateControl = ($actualEncoder -eq "amf-hevc")
-        $rateControl = if ($isAmfRateControl) { if ($AmfRateControl -eq "qvbr") { "QVBR" } else { "CQP" } } else { "CRF" }
-        $qpI = if ($isAmfRateControl -and $AmfRateControl -ne "qvbr") { $AmfQpI } else { "" }
-        $qpP = if ($isAmfRateControl -and $AmfRateControl -ne "qvbr") { $AmfQpP } else { "" }
-        $row = [pscustomobject]@{
-            CompletedAt = (Get-Date).ToString("o")
-            Source = $File.FullName
-            Output = if ($status -in @("SUCCESS","SKIPPED_EXISTS")) { $dest } else { "" }
-            Profile = $Profile; Encoder = $actualEncoder; RequestedEncoder = $requestedEncoder; OutputMode = $OutputMode; CRF = $CRF; Preset = $Preset
-            RateControl = $rateControl; QualityTarget = if ($isAmfRateControl -and $AmfRateControl -eq "cqp") { $AmfQpI } else { $CRF }; QpI = if ($isAmfRateControl -and $AmfRateControl -eq "cqp") { $AmfQpI } else { "" }; QpP = if ($isAmfRateControl -and $AmfRateControl -eq "cqp") { $AmfQpP } else { "" }
-            SourceCodec = $sourceCodec; SourcePixelFormat = $pixelFormat; BitDepth = $bitDepth; ChromaSubsampling = $chromaSubsampling
-            Width = $width; Height = $height; DisplayWidth = $displayWidth; DisplayHeight = $displayHeight
-            OutputWidth = $outputWidth; OutputHeight = $outputHeight; ResolutionClass = $resolutionClass; OutputResolutionClass = $outputResolutionClass
-            MaxHeight = $MaxHeight; MaxShortEdge = $MaxShortEdge; ScaleFilter = $scaleFilter; FPS = [math]::Round($fps,3)
-            DurationSeconds = [math]::Round($duration,2); AudioTracks = $audioCount; TextSubtitleTracks = $subtitleCount
-            SourceReportedBitrateMbps = $sourceVideoBitrateMbps; SourceBitrateBasis = $sourceBitrateBasis
-            SourceBytes = $sourceBytes; OutputBytes = $outBytes
-            FingerprintMode = $ResumeFingerprint
-            SourceMB = $srcMB; OutputMB = $outMB; OutputVideoBitrateMbps = $outVideoBitrateMbps
-            OutputTotalBitrateMbps = $outBitrateMbps; ReductionPercent = $reduction; CompressionRatio = $ratio
-            LargerThanSource = [bool]$largerThanSource
-            FramesEncoded = $encodedFrameCount; EncodeFPS = $encodeFPS; RealTimeFactor = $realTimeFactor
-            EncodeSeconds = $encodeSeconds; TotalElapsedSeconds = [math]::Round($timer.Elapsed.TotalSeconds,1)
-            EstimateSampleSeconds = $EstimateSampleSeconds; EstimateSampleElapsedSeconds = $estimateSampleElapsedSeconds
-            EstimateRealtimeFactor = $estimateRealtimeFactor; EstimatedEncodeSeconds = $estimatedEncodeSeconds
-            EstimatedBatchRemainingSeconds = $estimatedBatchRemainingSeconds; EstimatedBatchFinishAt = $estimatedBatchFinishAt
-            EstimatedOutputMB = [math]::Round($estimatedOutputBytes/1MB,2); EstimatedReductionPercent = $estimatedReductionPercent
-            ProjectedMinutesPerSourceHour = if ($realTimeFactor -gt 0) { [math]::Round(60 / $realTimeFactor,1) } else { 0 }
-            Status = $status; SkipReason = $skipReason; Error = $errorText; ValidationLevel = $validationLevel
-            FFmpegLog = if ($fileLogPath -and (Test-Path -LiteralPath $fileLogPath)) { $fileLogPath } else { "" }
-            # V3.24.0 追加列（放末尾，既有列序不变，旧的 SPSS/Excel 视图仍能按列名读取）。
-            ThumbnailMode = [string]$thumbMode
-            ThumbnailSource = [string]$thumbSource
-            ThumbnailBytes = if ($null -ne $thumbBytes) { [long]$thumbBytes } else { 0 }
-            # P-001 追加列（放末尾，既有列序不变）：解码故障归因 source|output|unknown，空=没有失败。
-            DecodeDefect = [string]$script:DecodeDefect
-            AudioFallbackUsed = [bool]$script:DecodeAudioFallbackUsed
-            # V3.29.112 追加列（放末尾）：HDR 只读标注，不改画面；SDR 记 sdr、HDR 记类型与峰值亮度。
-            HdrKind = [string]$hdrKind
-            HdrMasterDisplay = [string]$hdrMasterDisplay
-            HdrMaxCll = [string]$hdrMaxCll
-        }
-        $script:Rows.Add($row)
-        # V3.27.0：逐文件结局事件。分块组里先完成的文件不必等整组结束；组中途崩溃时，
-        # 队列按这条事件保留它的真实状态，而不是把整组都改判中断。
-        if ($script:QueueActive -and $status -ne "ABORTED") {
-            Write-QueueProgress -Stage "file-done" -Percent 100 -Extra @{
-                source = $File.FullName; index = $Index; total = $Total
-                status = $status; skipReason = $skipReason
-                output = $(if ($status -in @("SUCCESS","SKIPPED_EXISTS")) { $dest } else { "" })
-                validationLevel = $validationLevel
-            }
-        }
-        Save-Report
-        if ($status -eq "ABORTED") {
-            Write-Log "文件处理被中断（未提交输出）：$($File.FullName)" "WARN" "file-aborted" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; reason="interrupted" }
-        } elseif ($status -ne "SUCCESS" -and $status -notlike "SKIPPED*" -and $status -ne "PLANNED") {
-            Write-Log "文件结束状态：$status | $($File.FullName)" "ERROR" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; error=$errorText }
-        } elseif ($status -like "SKIPPED*" -or $status -eq "PLANNED") {
-            Write-Log ("文件结束状态：{0} | {1} | 原因：{2}" -f $status,(Split-Path -Leaf $File.FullName),$skipReason) "INFO" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total; reason=$skipReason }
-        } else {
-            Write-Log "文件处理完成：$($File.FullName)" "INFO" "file-finish" @{ source=$File.FullName; status=$status; index=$Index; total=$Total }
-        }
+        if (-not $handedOffToPipeline) { Invoke-OneEpilogue (Get-OneContext) }
     }
 }
-
