@@ -1,4 +1,4 @@
-﻿# fbe-queue：媒体队列 TUI 前端（MVP）
+# fbe-queue：媒体队列 TUI 前端（MVP）
 
 适用基线：仓库 V3.29.128（引擎层队列机器接口 + Phase 3 RunReport/Review Bundle 已交付，评审批次 1 加固）。
 设计依据：`docs/PRD-V3.23.0-MEDIA-QUEUE.md`、`docs/V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`，
@@ -30,8 +30,8 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe history --status skipped --since 2026-12-01   # 按状态/时间检索
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe report                                 # 生成/重生成 RunReport（默认状态目录同级 Reports）
 .\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe bundle --sanitize                    # 导出脱敏 Review Bundle zip
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 294 项核心
-.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 317 项）
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest          # 296 项核心
+.\queue\src\Fbe.Tui\bin\Release\net10.0\fbe-queue.exe selftest --engines  # 追加真实引擎端到端（共 319 项）
 ```
 
 需要：.NET SDK 10、PowerShell 7（`pwsh` 在 PATH）、FFmpeg/FFprobe；图片任务需要 libvips。
@@ -64,7 +64,7 @@ dotnet build .\queue\src\Fbe.Tui\Fbe.Tui.csproj -c Release
 | `--list` | 从文件读路径列表（V3.29.57）：UTF-8、每行一个路径、空行与 `#` 开头的行跳过；与位置参数等价，可和 `add` / 模式名 / `-y` / `--here` 混用 | 无 |
 | `--stdin` | 从标准输入读同样的列表（`dir /b *.mkv \| fbe-queue add --stdin --here`） | 关 |
 | `--yes` | 与 `-y` 同义：预检通过就直接开跑、不开 TUI（有阻断项仍然只弹卡，不绕过） | 关 |
-| `--gpu-sample` / `--gpu-sample-dir <目录>` | 旁路 GPU 采样（V3.29.119）：整批跑的时候每 5 秒记一次占用/显存/温度/功耗（V3.29.130 起；2 秒间隔时查询完没有空档，采样器变成满速轮询），每次会话落独立子目录 `gpu-samples\<批次Id>\session-<会话Id>\`（或指定根目录下按会话分）。跟随队列进程只用于"整批跑完自动停"，引擎占用按**整卡**统计（`-EngineScope all`）——编码在 ffmpeg 子进程里，按队列 PID 过滤会得到一条空曲线；引擎统计只覆盖活跃行，显存/温度/功耗覆盖全部有效读数行。收工时先写 `sampler.stop` 让它自己收尾，再按会话 ID 认领 summary，把编码峰值/通用 video 峰值/显存/温度回填到批次行尾；不写默认设置、不影响编码 | 关 |
+| `--gpu-sample` / `--gpu-sample-dir <目录>` | 旁路 GPU 采样（V3.29.119）：整批跑的时候每 5 秒记一次占用/显存/温度/功耗（V3.29.130 起；2 秒间隔时查询完没有空档，采样器变成满速轮询），每次会话落独立子目录 `gpu-samples\<批次Id>\session-<会话Id>\`（或指定根目录下按会话分）。跟随队列进程只用于"整批跑完自动停"，引擎占用按**整卡**统计（`-EngineScope all`）——编码在 ffmpeg 子进程里，按队列 PID 过滤会得到一条空曲线；引擎统计只覆盖活跃行，显存/温度/功耗覆盖全部有效读数行。收工时先写 `sampler.stop` 让它自己收尾，再按会话 ID 认领 summary，把编码峰值/通用 video 峰值/显存/温度回填到批次行尾；不写默认设置、不影响编码；V3.29.132 起与引擎侧采样互斥：纯观测时引擎不再带 `-GpuUtilObserve`，启用看门狗/降档时跳过队列侧采样器（引擎侧优先） | 关 |
 | `--report-dir` | `report` / `bundle` 的报告根目录（V3.29.129 起用于配置 `reportLocation=custom` 或省略 `--report-location` 时隐含 custom）；不给时用状态目录同级的 `Reports`（默认 `%LOCALAPPDATA%\FFmpegBatchEncoder\Reports`） | 状态目录同级 `Reports` |
 | `--report-location` | 报告位置模式 `central` / `source-root` / `custom`，只用于 `report` / `bundle`（V3.29.129）；`source-root` 在中央报告之外再往源根 `_ffmpeg-reports\<RunId>` 拷一份完整副本；用 `<stateDir>\report-location.json`（`reportLocation`/`reportDirectory`）作持久化报告位置配置，显式 CLI 优先并写回该文件；`custom` 缺目录或非法时告警回退 Central。 | `central` |
 | `--sanitize` | 只对 `bundle` 生效（其他命令接受但忽略）：复盘包路径脱敏，把报告/日志/清单中的绝对路径（含正斜杠与 `file:///` 内嵌）替换为 `<abs>/文件名`，机器名替换为 `<host>`、`Users\<用户名>` 段替换为 `<user>` | 关 |
@@ -390,7 +390,9 @@ F10 第 10/11 项适合"设一次长期用"，计划任务和脚本则不该为�
 - 引擎日志由队列按 job 指定落点：`<--log-dir>\jobs\<jobId>\`（V3.25.15 起，引擎不再往输出目录写 `_logs`）；队列自己的 `queue-<jobId>.log` 在 `<--log-dir>` 根下。V3.29.11 起落点可在 TUI 的 `F10` 第 13 项里改并记住（写进状态文件），命令行不给 `--log-dir` 时就读这份记住的值。
 - 视频侧两项新设置（V3.29.11）：**封面策略** `keep`（默认，源有封面就沿用）/ `overwrite`（源有封面也抽帧替换）与**低收益重试** `0~3`（默认 2：压完比源大或省不到门槛时，自动把 AMF QP +4 / x265 CRF +3 再编，仍不达标才跳过并写明重试次数）。只在偏离引擎默认时才会往引擎命令行里加 `-CoverPolicy` / `-LowGainRetries`，所以默认命令行与 V3.29.10 逐字相同。
 - **资源优先配方**（V3.29.130）：`VideoEstimateSampleSeconds = 0`（或 TUI `F10` 第 12 项「关」）关掉视频预估采样；`VideoLowGainRetries = 0` 关掉低收益自动重试（原本可能靠更激进参数重试救回来的文件现在直接 `SKIPPED_NOT_SMALLER`，属语义变化，不是无副作用开关）。队列进度轮询间隔为 400 ms（V3.29.130 由 200 ms 放宽），文件读取与 JSON 解析在队列锁外完成。
-- **预估采样**（V3.29.130）：`BatchSettings.VideoEstimateSampleSeconds`（默认 8，0 = 关）与 `VideoEstimateSamplePoints`（默认 3，1 = 单点快速）；只影响 ETA 与输出体积预估，不改编码质量参数。只在偏离默认（8 / 3）时才往引擎命令行加 `-EstimateSampleSeconds` / `-EstimateSamplePoints`（0 秒时不带点数；越界钳到 60 / 1..5），默认命令行逐字不变。TUI `F10` 第 12 项「预估采样」：关（0 秒）/ 快（8 秒 × 1 点，误差带 0.5–1.5 倍）/ 准（默认 8 秒 × 3 点，误差带 0.8–1.25 倍）。
+- **预估采样**（V3.29.130）：`BatchSettings.VideoEstimateSampleSeconds`（默认 8，0 = 关）与 `VideoEstimateSamplePoints`（默认 3，1 = 单点快速）；只影响 ETA 与输出体积预估，不改编码质量参数。只在偏离默认（8 / 3）时才往引擎命令行加 `-EstimateSampleSeconds` / `-EstimateSamplePoints`（0 秒时不带点数；越界钳到 60 / 1..5），默认命令行逐字不变。TUI `F10` 第 12 项「预估采样」：关（0 秒）/ 快（8 秒 × 1 点，误差带 0.5–1.5 倍）/ 准（默认 8 秒 × 3 点，误差带 0.8–1.25 倍）。 V3.29.132 起引擎在 10 分钟以下短片自动降为 1 点（`ShortClipCapped`，误差带 0.5–1.5 倍）；本批已有完成文件后 ETA 改用历史吞吐量（`throughputSource=history`）。
+- **校验耗时占比统计**（V3.29.132，P2-2 前置）：每个文件校验结束记 `validation-timing`（`verifySeconds` / `encodeSeconds` / `verifySharePercent`），清单补 `verifySeconds` / `verifySharePercent`，批次 summary 与 `batch-finish` 事件补 `totalVerifySeconds` / `verifySharePercent`；编码/校验重叠流水线先以日志占比（是否超过 15%）为决策依据。
+- **队列侧与引擎侧 GPU 采样互斥**（V3.29.132，P2-3）：`--gpu-sample` 与引擎 `-GpuUtilObserve` 不再同时枚举 `\GPU Engine(*)`；纯观测时队列采样优先、引擎命令行不派发 `-GpuUtilObserve`，启用 `-GpuUtilWatchdog` / `-GpuUtilDownshift` 时引擎控制采样优先、本批不启动队列采样器。
 - Terminal.Gui 仍用静态 `Application` API：当前锁的 2.6.0 编译 0 警告，但升级到把该 API 标记过时的版本会冒出 CS0618，迁移到 `IApplication` 属后续重构（V3.29.16 复核：这句话以前的"6 条警告"已不符合现状）。
 - 自检里「淘汰批次的 jobs 文件删除」这一条：受管沙箱/安全软件可能把 `File.Delete` 变成"返回成功但文件仍在"
   （重命名、复制正常），此时该项改按事件里 `deletedJobFiles` 计数对账，并在详情里标 `删除生效=False`。
@@ -398,9 +400,9 @@ F10 第 10/11 项适合"设一次长期用"，计划任务和脚本则不该为�
 
 ## 7. 自检覆盖
 
-<!-- queue-selftest: core=294 engines=317 -->
+<!-- queue-selftest: core=296 engines=319 -->
 
-`fbe-queue selftest`（294 项核心）与 `fbe-queue selftest --engines`（共 317 项）覆盖：
+`fbe-queue selftest`（296 项核心）与 `fbe-queue selftest --engines`（共 319 项）覆盖：
 导入分类与产物排除、空队列混合拒绝、类型锁与切换、去重、快照重载、取消整批释放锁、
 崩溃对账、路径解析、混合批次（一批三类、追加任意类型、派发分组不跨类型、按段选引擎、快照往返）、模式预设（只写自己那类参数、短名/别名解析、混合目录按项拒绝、未选输出方式时拒绝入队并给出设置办法、模式随默认设置持久化）、
 命令行三步化（第一个词是模式即 add、同名词文件夹在场时模式优先、`--out` / `--here` 决定输出方式、二者互斥、`--here` 落 source / `--out` 落 external、未知选项直接报错、`--` 之后的词当路径）、命名管道（请求体透传 `--chunk-size` / `--order` / `--audio-fallback` / 两个一次性开关、回执按 Accepted/Rejected 算退出码、参数非法时服务端整批拒绝）、按键映射（Enter/F1–F12 全表、字母回退且 `c`/`C` 不同义、未绑定键不动作）、

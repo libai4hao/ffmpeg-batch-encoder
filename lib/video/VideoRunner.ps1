@@ -42,6 +42,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
     $actualEncoder = $Encoder
     $estimatedEncodeSeconds = 0.0; $estimateRealtimeFactor = 0.0; $estimateSampleElapsedSeconds = 0.0; $estimatedOutputBytes = 0.0; $estimatedReductionPercent = 0.0
     $estimatedBatchRemainingSeconds = 0.0; $estimatedBatchFinishAt = ""; $estimateCountedInBatchTotal = $false
+    # V3.29.132（P2-2）：本文件完整校验（结构比对 + 完整解码/音频兜底）耗时与占编码+校验的比例；
+    # 供"编码与校验重叠"决策前从日志/summary 统计校验时间占比，不改 CSV 列契约。
+    $verifySeconds = 0.0; $verifySharePercent = 0.0
     # V3.29.103：按上一个文件的越线情况决定本文件要不要降档。必须在 $currentEncoderParamHash
     # 与 $requested* 之前落定——清单里的 crf/QP、CSV、ffmpeg 参数三处必须读同一个值，否则续跑判定
     # 与产物参数会对不上。降档值的语义是"请求参数"：这份产物就是按这个质量做的。
@@ -642,10 +645,15 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 # The per-file total estimate separately includes sample overhead for accurate
                 # end-to-end accounting.
                 $script:EstimatedThroughputBytesPerSecond = if ($estimatedEncodeSeconds -gt 0) { $sourceBytes / $estimatedEncodeSeconds } else { 0.0 }
+                $historyThroughputBytesPerSecond = if ($script:EncodedSecondsTotal -gt 0 -and $script:EncodedSourceBytesTotal -gt 0) { $script:EncodedSourceBytesTotal / $script:EncodedSecondsTotal } else { 0.0 }
+                $queueThroughputBytesPerSecond = if ($historyThroughputBytesPerSecond -gt 0) { $historyThroughputBytesPerSecond } else { $script:EstimatedThroughputBytesPerSecond }
+                $throughputSource = if ($historyThroughputBytesPerSecond -gt 0) { "history" } else { "sample" }
                 $script:EstimatedEncodeSecondsTotal += $estimatedEncodeSeconds
                 $estimateCountedInBatchTotal = $true
                 $currentEncodeRemaining = if ($estimate.Speed -gt 0) { $duration / $estimate.Speed } else { 0.0 }
-                $futureQueueEstimate = if ($script:EstimatedThroughputBytesPerSecond -gt 0) { [double]$script:PendingSourceBytes / $script:EstimatedThroughputBytesPerSecond } else { 0.0 }
+                # V3.29.132（P2-1）：同一批已完成过文件时，后续队列估时优先用本批实测吞吐量
+                # （EncodedSourceBytesTotal / EncodedSecondsTotal），不再拿当前单文件样本外推整批。
+                $futureQueueEstimate = if ($queueThroughputBytesPerSecond -gt 0) { [double]$script:PendingSourceBytes / $queueThroughputBytesPerSecond } else { 0.0 }
                 $estimatedBatchRemainingSeconds = $currentEncodeRemaining + $futureQueueEstimate
                 $estimatedBatchFinishAt = (Get-Date).AddSeconds($estimatedBatchRemainingSeconds).ToString("yyyy-MM-dd HH:mm:ss")
                 $batchElapsedNow = ((Get-Date) - $script:RunStarted).TotalSeconds
@@ -654,7 +662,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 $overheadText = "已扣除采样启动开销 {0:N2}s/次" -f [double]$estimate.OverheadSeconds
                 $stoppedText = if ($estimate.StoppedEarly) { "；采样成本已占预计编码耗时一半，按预算提前收手" } else { "" }
                 $estimateReductionText = if ($estimatedReductionPercent -lt 0) { "预计增大 {0:N2}%" -f (-$estimatedReductionPercent) } else { "预计缩减 {0:N2}%" -f $estimatedReductionPercent }
-                Write-Log (("处理前预估：{0} | 编码器={1} | 采样 {2:N1}s 媒体 × {3} 点 / {4:N1}s 实耗 | 预计本文件总耗时（含采样）{5} | 实时倍速 {6:N2}x | 预计输出 {7:N2} MB | {8} | 本批次预计剩余 {9} | 预计完成 {10}（{11}：体积误差实测 {12}；{13}{14}；执行中按真实进度修正）" -f $File.Name,$actualEncoder,$estimate.SampleSeconds,$estimate.Points,$estimate.ElapsedSeconds,(Format-Clock $estimatedEncodeSeconds),$estimateRealtimeFactor,($estimatedOutputBytes/1MB),$estimateReductionText,(Format-Clock $estimatedBatchRemainingSeconds),$estimatedBatchFinishAt,$sampleBasisText,$sizeBandText,$overheadText,$stoppedText)) "INFO" "encode-time-estimate" @{ source=$File.FullName; encoder=$actualEncoder; sampleMediaSeconds=$estimate.SampleSeconds; samplePoints=$estimate.Points; sampleOffsetsPercent=@($estimate.Percents | ForEach-Object { [int]($_ * 100) }); sampleSpeeds=@($estimate.Speeds); sampleElapsedSeconds=$estimate.ElapsedSeconds; sampleOverheadSeconds=[double]$estimate.OverheadSeconds; sampleStoppedEarly=[bool]$estimate.StoppedEarly; estimateRealtimeFactor=$estimateRealtimeFactor; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimatedBatchRemainingSeconds=$estimatedBatchRemainingSeconds; estimatedBatchFinishAt=$estimatedBatchFinishAt; elapsedBeforeEncodeSeconds=[math]::Round($batchElapsedNow,1); pendingSourceBytes=[long]$script:PendingSourceBytes; estimatedOutputBytes=[long]$estimatedOutputBytes; estimatedReductionPercent=$estimatedReductionPercent; estimateSampleSeconds=$EstimateSampleSeconds; sampleBasis=$(if ($estimate.Points -gt 1) { "median-of-$($estimate.Points)" } else { "single" }); sizeErrorBand=$sizeBandText } -Key -Tone decision
+                Write-Log (("处理前预估：{0} | 编码器={1} | 采样 {2:N1}s 媒体 × {3} 点 / {4:N1}s 实耗 | 预计本文件总耗时（含采样）{5} | 实时倍速 {6:N2}x | 预计输出 {7:N2} MB | {8} | 本批次预计剩余 {9} | 预计完成 {10}（{11}：体积误差实测 {12}；{13}{14}；执行中按真实进度修正）" -f $File.Name,$actualEncoder,$estimate.SampleSeconds,$estimate.Points,$estimate.ElapsedSeconds,(Format-Clock $estimatedEncodeSeconds),$estimateRealtimeFactor,($estimatedOutputBytes/1MB),$estimateReductionText,(Format-Clock $estimatedBatchRemainingSeconds),$estimatedBatchFinishAt,$sampleBasisText,$sizeBandText,$overheadText,$stoppedText)) "INFO" "encode-time-estimate" @{ source=$File.FullName; encoder=$actualEncoder; sampleMediaSeconds=$estimate.SampleSeconds; samplePoints=$estimate.Points; sampleOffsetsPercent=@($estimate.Percents | ForEach-Object { [int]($_ * 100) }); sampleSpeeds=@($estimate.Speeds); sampleElapsedSeconds=$estimate.ElapsedSeconds; sampleOverheadSeconds=[double]$estimate.OverheadSeconds; sampleStoppedEarly=[bool]$estimate.StoppedEarly; estimateRealtimeFactor=$estimateRealtimeFactor; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimatedBatchRemainingSeconds=$estimatedBatchRemainingSeconds; estimatedBatchFinishAt=$estimatedBatchFinishAt; elapsedBeforeEncodeSeconds=[math]::Round($batchElapsedNow,1); pendingSourceBytes=[long]$script:PendingSourceBytes; estimatedOutputBytes=[long]$estimatedOutputBytes; estimatedReductionPercent=$estimatedReductionPercent; estimateSampleSeconds=$EstimateSampleSeconds; sampleBasis=$(if ($estimate.Points -gt 1) { "median-of-$($estimate.Points)" } else { "single" }); sizeErrorBand=$sizeBandText; shortClipCapped=[bool]$estimate.ShortClipCapped; throughputSource=$throughputSource; queueThroughputBytesPerSecond=[math]::Round($queueThroughputBytesPerSecond,1) } -Key -Tone decision
                 # 预检只做"提示"，判定口径必须是门槛本身还开着：-MinGainPercent 0 的语义是
                 # "关闭门槛，变大也发布"，此时把预计 -36% 说成"低于门槛 0%"再跳过，等于把
                 # "变大也发布"偷偷改成"变大就跳过"（V3.25.4 修）。门槛开着时才比较，并且
@@ -735,11 +743,14 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                         $estimatedReductionPercent = if ($sourceBytes -gt 0) { [math]::Round((1 - ($estimatedOutputBytes / $sourceBytes))*100,2) } else { 0.0 }
                     }
                     $script:EstimatedThroughputBytesPerSecond = if ($estimatedEncodeSeconds -gt 0) { $sourceBytes / $estimatedEncodeSeconds } else { 0.0 }
+                    $historyThroughputBytesPerSecond = if ($script:EncodedSecondsTotal -gt 0 -and $script:EncodedSourceBytesTotal -gt 0) { $script:EncodedSourceBytesTotal / $script:EncodedSecondsTotal } else { 0.0 }
+                    $queueThroughputBytesPerSecond = if ($historyThroughputBytesPerSecond -gt 0) { $historyThroughputBytesPerSecond } else { $script:EstimatedThroughputBytesPerSecond }
+                    $throughputSource = if ($historyThroughputBytesPerSecond -gt 0) { "history" } else { "sample" }
                     $script:EstimatedEncodeSecondsTotal += $estimatedEncodeSeconds
                     $estimateCountedInBatchTotal = $true
-                    $estimatedBatchRemainingSeconds = ($duration / $estimate.Speed) + $(if ($script:EstimatedThroughputBytesPerSecond -gt 0) { [double]$script:PendingSourceBytes / $script:EstimatedThroughputBytesPerSecond } else { 0.0 })
+                    $estimatedBatchRemainingSeconds = ($duration / $estimate.Speed) + $(if ($queueThroughputBytesPerSecond -gt 0) { [double]$script:PendingSourceBytes / $queueThroughputBytesPerSecond } else { 0.0 })
                     $estimatedBatchFinishAt = (Get-Date).AddSeconds($estimatedBatchRemainingSeconds).ToString("yyyy-MM-dd HH:mm:ss")
-                    Write-Log ("回退 x265 后重新预估：{0} | 实时倍速 {1:N2}x | 本文件总耗时 {2} | 预计输出 {3:N2} MB | 预计缩减 {4:N2}% | 本批次预计剩余 {5} | 预计完成 {6}" -f $File.Name,$estimateRealtimeFactor,(Format-Clock $estimatedEncodeSeconds),($estimatedOutputBytes/1MB),$estimatedReductionPercent,(Format-Clock $estimatedBatchRemainingSeconds),$estimatedBatchFinishAt) "INFO" "encode-time-estimate" @{ source=$File.FullName; encoder=$actualEncoder; estimateRealtimeFactor=$estimateRealtimeFactor; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimatedOutputBytes=[long]$estimatedOutputBytes; estimatedReductionPercent=$estimatedReductionPercent; estimatedBatchRemainingSeconds=$estimatedBatchRemainingSeconds; estimatedBatchFinishAt=$estimatedBatchFinishAt; fallback=$true } -Key -Tone warn
+                    Write-Log ("回退 x265 后重新预估：{0} | 实时倍速 {1:N2}x | 本文件总耗时 {2} | 预计输出 {3:N2} MB | 预计缩减 {4:N2}% | 本批次预计剩余 {5} | 预计完成 {6}" -f $File.Name,$estimateRealtimeFactor,(Format-Clock $estimatedEncodeSeconds),($estimatedOutputBytes/1MB),$estimatedReductionPercent,(Format-Clock $estimatedBatchRemainingSeconds),$estimatedBatchFinishAt) "INFO" "encode-time-estimate" @{ source=$File.FullName; encoder=$actualEncoder; estimateRealtimeFactor=$estimateRealtimeFactor; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimatedOutputBytes=[long]$estimatedOutputBytes; estimatedReductionPercent=$estimatedReductionPercent; estimatedBatchRemainingSeconds=$estimatedBatchRemainingSeconds; estimatedBatchFinishAt=$estimatedBatchFinishAt; fallback=$true; shortClipCapped=[bool]$estimate.ShortClipCapped; throughputSource=$throughputSource } -Key -Tone warn
                 }
             }
             $encodeResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -Index $Index -Total $Total -DisplayName ($File.Name + " [x265 fallback]") -SourcePath $File.FullName -StderrLog $fileLogPath
@@ -849,7 +860,16 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
         $script:DecodeDefect = ""
         $script:DecodeAudioFallbackUsed = $false
-        $verify = Test-OutputMatchesPlan -File $File -Temp $temp -OutputWidth $outputWidth -OutputHeight $outputHeight -OutputProfile $outputProfile -BitDepth $bitDepth -Encoder $actualEncoder -SourceColorRange $sourceColorRange -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -TransferTagDropped ([bool]$transferTagDropped) -Duration ([double]$duration) -Fps ([double]$fps) -AudioCount ([int]$audioCount) -SubtitleCount ([int]$subtitleCount) -ExpectThumbnail ([bool]($thumbStatus -eq "created")) -ThumbnailMaxEdge ([int]$ThumbnailMaxEdge) -ThumbnailRequireAspect ([bool]($thumbSource -eq "frame")) -ThumbnailSource ([string]$thumbSource) -NoDecodeVerify ([bool]$NoDecodeVerify) -VerifyTimeoutSeconds ([int]$VerifyTimeoutSeconds) -VerifyThreads ([int]$VerifyThreads) -NoProgress ([bool]$NoProgress) -Index $Index -Total $Total -Base $base
+        $verifyWatch = [Diagnostics.Stopwatch]::StartNew()
+        try {
+            $verify = Test-OutputMatchesPlan -File $File -Temp $temp -OutputWidth $outputWidth -OutputHeight $outputHeight -OutputProfile $outputProfile -BitDepth $bitDepth -Encoder $actualEncoder -SourceColorRange $sourceColorRange -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -TransferTagDropped ([bool]$transferTagDropped) -Duration ([double]$duration) -Fps ([double]$fps) -AudioCount ([int]$audioCount) -SubtitleCount ([int]$subtitleCount) -ExpectThumbnail ([bool]($thumbStatus -eq "created")) -ThumbnailMaxEdge ([int]$ThumbnailMaxEdge) -ThumbnailRequireAspect ([bool]($thumbSource -eq "frame")) -ThumbnailSource ([string]$thumbSource) -NoDecodeVerify ([bool]$NoDecodeVerify) -VerifyTimeoutSeconds ([int]$VerifyTimeoutSeconds) -VerifyThreads ([int]$VerifyThreads) -NoProgress ([bool]$NoProgress) -Index $Index -Total $Total -Base $base
+        } finally {
+            $verifyWatch.Stop()
+            $verifySeconds = [math]::Round($verifyWatch.Elapsed.TotalSeconds, 2)
+            $verifySharePercent = if (($encodeSeconds + $verifySeconds) -gt 0) { [math]::Round(($verifySeconds / ($encodeSeconds + $verifySeconds)) * 100, 1) } else { 0.0 }
+            $script:VerifySecondsTotal += $verifySeconds
+            Write-Log ("校验耗时 {0:N2}s（占编码+校验 {1:N1}%）" -f $verifySeconds,$verifySharePercent) "DEBUG" "validation-timing" @{ source=$File.FullName; index=$Index; total=$Total; verifySeconds=$verifySeconds; encodeSeconds=$encodeSeconds; verifySharePercent=$verifySharePercent }
+        }
         if ($verify.PSObject.Properties['Cancelled'] -and $verify.Cancelled) {
             # V3.29.131：完整解码验证被取消单独返回，不进入收益判定/发布，也不记 FAILED。
             $script:QueueCancelRequested = $true
@@ -1007,6 +1027,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             fullDecodeVerified = (-not $NoDecodeVerify)
             fullDecodeVerifiedAt = if ($NoDecodeVerify) { $null } else { (Get-Date).ToString("o") }
             decodeVerifySkipped = [bool]$NoDecodeVerify
+            verifySeconds = $verifySeconds
+            verifySharePercent = $verifySharePercent
         }
         $manifestTemp = $manifestPath + ".partial"
         Register-QueueTemp -Path $manifestTemp
@@ -1020,7 +1042,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $validationLevel = if ($NoDecodeVerify) { "STRUCTURE_ONLY" } else { "FULL_DECODE" }
         $estimateNote = if ($estimateCountedInBatchTotal -and $estimatedEncodeSeconds -gt 0) { " | 估时 {0}（实际 {1}，偏差 {2:N0}%）" -f (Format-Clock $estimatedEncodeSeconds),(Format-Clock ($encodeSeconds + $estimateSampleElapsedSeconds)),((($encodeSeconds + $estimateSampleElapsedSeconds) - $estimatedEncodeSeconds) / $estimatedEncodeSeconds * 100) } else { "" }
         $thumbNote = if ($thumbStatus -eq "created") { " | 封面={0}x{1}/{2}KB" -f $thumbWidth,$thumbHeight,[math]::Round($thumbBytes / 1KB, 0) } else { "" }
-        Write-Log ("成功：{0} | 压缩率 {1:N2}%（{2:N2} MB → {3:N2} MB，压缩比 {4}:1）| 编码器={5} | {6:N2} FPS | 实时倍速 {7:N2}x | 验证={8}{9}{10} | 输出={11}" -f (Split-Path -Leaf $dest),$reduction,$srcMB,$outMB,$ratio,$actualEncoder,$encodeFPS,$realTimeFactor,$validationLevel,$estimateNote,$thumbNote,$dest) "INFO" "file-success" @{ source=$File.FullName; output=$dest; status="SUCCESS"; index=$Index; total=$Total; resolutionClass=$resolutionClass; outputResolutionClass=$outputResolutionClass; width=$width; height=$height; displayWidth=$displayWidth; displayHeight=$displayHeight; outputWidth=$outputWidth; outputHeight=$outputHeight; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; framesEncoded=$encodedFrameCount; encodeFPS=$encodeFPS; realtimeFactor=$realTimeFactor; encodeSeconds=$encodeSeconds; validationLevel=$validationLevel; actualEncoder=$actualEncoder; thumbnailMode=[string]$thumbMode; thumbnailSource=[string]$thumbSource; thumbnailStatus=[string]$thumbStatus; thumbnailWidth=[int]$thumbWidth; thumbnailHeight=[int]$thumbHeight; thumbnailBytes=[long]$thumbBytes; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimateDeviationPercent=$(if ($estimateCountedInBatchTotal -and $estimatedEncodeSeconds -gt 0) { [math]::Round((($encodeSeconds + $estimateSampleElapsedSeconds) - $estimatedEncodeSeconds) / $estimatedEncodeSeconds * 100,0) } else { $null }); ffmpegLog=$fileLogPath } -Key -Tone ok
+        Write-Log ("成功：{0} | 压缩率 {1:N2}%（{2:N2} MB → {3:N2} MB，压缩比 {4}:1）| 编码器={5} | {6:N2} FPS | 实时倍速 {7:N2}x | 验证={8}{9}{10} | 输出={11}" -f (Split-Path -Leaf $dest),$reduction,$srcMB,$outMB,$ratio,$actualEncoder,$encodeFPS,$realTimeFactor,$validationLevel,$estimateNote,$thumbNote,$dest) "INFO" "file-success" @{ source=$File.FullName; output=$dest; status="SUCCESS"; index=$Index; total=$Total; resolutionClass=$resolutionClass; outputResolutionClass=$outputResolutionClass; width=$width; height=$height; displayWidth=$displayWidth; displayHeight=$displayHeight; outputWidth=$outputWidth; outputHeight=$outputHeight; bitDepth=$bitDepth; pixelFormat=$pixelFormat; sourceBytes=$sourceBytes; outputBytes=$outBytes; reductionPercent=$reduction; compressionRatio=$ratio; framesEncoded=$encodedFrameCount; encodeFPS=$encodeFPS; realtimeFactor=$realTimeFactor; encodeSeconds=$encodeSeconds; verifySeconds=$verifySeconds; verifySharePercent=$verifySharePercent; validationLevel=$validationLevel; actualEncoder=$actualEncoder; thumbnailMode=[string]$thumbMode; thumbnailSource=[string]$thumbSource; thumbnailStatus=[string]$thumbStatus; thumbnailWidth=[int]$thumbWidth; thumbnailHeight=[int]$thumbHeight; thumbnailBytes=[long]$thumbBytes; estimatedEncodeSeconds=$estimatedEncodeSeconds; estimateDeviationPercent=$(if ($estimateCountedInBatchTotal -and $estimatedEncodeSeconds -gt 0) { [math]::Round((($encodeSeconds + $estimateSampleElapsedSeconds) - $estimatedEncodeSeconds) / $estimatedEncodeSeconds * 100,0) } else { $null }); ffmpegLog=$fileLogPath } -Key -Tone ok
     }
     catch {
         $catchRan = $true

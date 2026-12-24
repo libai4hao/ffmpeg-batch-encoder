@@ -568,6 +568,7 @@ $script:DecodeDefect = ""
 $script:DecodeAudioFallbackUsed = $false
 $script:SavedRowCount = 0
 $script:CompletedFileElapsedSeconds = 0.0
+$script:VerifySecondsTotal = 0.0
 # Batch ETA is byte-throughput based: only files that really encoded contribute throughput,
 # and files already verified/skipped are no longer counted as pending work.
 $script:PendingSourceBytes = 0.0
@@ -814,6 +815,8 @@ try {
     $verifiedSourceBytes = [double](Get-SafeSum -Items $verifiedRows -Property "SourceBytes")
     $verifiedOutputBytes = [double](Get-SafeSum -Items $verifiedRows -Property "OutputBytes")
     $totalEncodeSeconds = [double](Get-SafeSum -Items @($script:Rows.ToArray()) -Property "EncodeSeconds")
+    $totalVerifySeconds = [double]$script:VerifySecondsTotal
+    $verifySharePercent = if (($totalEncodeSeconds + $totalVerifySeconds) -gt 0) { [math]::Round(($totalVerifySeconds / ($totalEncodeSeconds + $totalVerifySeconds)) * 100, 1) } else { 0.0 }
     $batchElapsed = (Get-Date) - $script:RunStarted
     $resolutionSummary = @{}
     foreach ($className in @("SD_BELOW_720P","HD_720P_CLASS","FHD_1080P_CLASS","QHD_1440P_CLASS","UHD_4K_PLUS_CLASS")) {
@@ -930,6 +933,8 @@ try {
         outputTotalMB = [math]::Round($outputBytesAll / 1MB,2)
         reductionPercentSuccessfulOnly = if ($successfulSourceBytes -gt 0) { [math]::Round((1 - ($outputBytesAll / $successfulSourceBytes))*100,2) } else { 0 }
         totalEncodeSeconds = [math]::Round($totalEncodeSeconds,2)
+        totalVerifySeconds = [math]::Round($totalVerifySeconds,2)
+        verifySharePercent = $verifySharePercent
         report = $script:CsvFile
         log = $script:LogFile
         events = $script:EventsFile
@@ -941,7 +946,7 @@ try {
     }
     $verifiedSavingsBytes = Get-VerifiedSavings -SourceBytes $verifiedSourceBytes -OutputBytes $verifiedOutputBytes
     Write-Log ("本批净值：源 {0} → 已验证产物 {1}，减少 {2}（{3:N2}%）| 耗时 {4} | 平均 {5:N2} 倍速" -f (Format-ByteSize $verifiedSourceBytes),(Format-ByteSize $verifiedOutputBytes),(Format-ByteSize $verifiedSavingsBytes),$verifiedReductionPercent,(Format-Clock $batchElapsed.TotalSeconds),$(if ($batchElapsed.TotalSeconds -gt 0) { [double](Get-SafeSum -Items $verifiedRows -Property "DurationSeconds") / $batchElapsed.TotalSeconds } else { 0 })) "INFO" "batch-net" @{ verifiedSourceBytes=$verifiedSourceBytes; verifiedOutputBytes=$verifiedOutputBytes; savedBytes=$verifiedSavingsBytes; verifiedReductionPercent=$verifiedReductionPercent; elapsedSeconds=[math]::Round($batchElapsed.TotalSeconds,1) } -Key -Tone ok
-    Write-Log "批次结束 | 发现=$($files.Count) 成功=$success 失败=$failed 跳过=$skipped | 新编码输出=$(Format-ByteSize $outputBytesAll) | 已验证输出=$(Format-ByteSize $verifiedOutputBytes) | 已验证压缩率=$verifiedReductionPercent% | 完整解码验证=$($fullDecodeVerifiedRows.Count)/$($verifiedRows.Count)（仅结构 $($structureOnlyRows.Count)，等级未知 $($unknownValidationRows.Count)） | 报告=$script:CsvFile" "INFO" "batch-finish" @{ filesFound=$files.Count; success=$success; failed=$failed; skipped=$skipped; encodedOutputBytes=$outputBytesAll; verifiedOutputBytes=$verifiedOutputBytes; verifiedSourceBytes=$verifiedSourceBytes; verifiedFileCount=$verifiedRows.Count; fullDecodeVerifiedFileCount=$fullDecodeVerifiedRows.Count; structureOnlyFileCount=$structureOnlyRows.Count; unknownValidationFileCount=$unknownValidationRows.Count; summary=$script:SummaryFile; report=$script:CsvFile } -Key -Tone batch
+    Write-Log "批次结束 | 发现=$($files.Count) 成功=$success 失败=$failed 跳过=$skipped | 新编码输出=$(Format-ByteSize $outputBytesAll) | 已验证输出=$(Format-ByteSize $verifiedOutputBytes) | 已验证压缩率=$verifiedReductionPercent% | 完整解码验证=$($fullDecodeVerifiedRows.Count)/$($verifiedRows.Count)（仅结构 $($structureOnlyRows.Count)，等级未知 $($unknownValidationRows.Count)） | 报告=$script:CsvFile" "INFO" "batch-finish" @{ filesFound=$files.Count; success=$success; failed=$failed; skipped=$skipped; encodedOutputBytes=$outputBytesAll; verifiedOutputBytes=$verifiedOutputBytes; verifiedSourceBytes=$verifiedSourceBytes; verifiedFileCount=$verifiedRows.Count; fullDecodeVerifiedFileCount=$fullDecodeVerifiedRows.Count; structureOnlyFileCount=$structureOnlyRows.Count; unknownValidationFileCount=$unknownValidationRows.Count; totalVerifySeconds=$summary.totalVerifySeconds; verifySharePercent=$summary.verifySharePercent; summary=$script:SummaryFile; report=$script:CsvFile } -Key -Tone batch
 } finally {
     # Single restore point: normal end, empty input, collision pre-check, Ctrl+C and terminating
     # errors all pass through here. Exit-KeepAwake is idempotent, so nothing double-restores.

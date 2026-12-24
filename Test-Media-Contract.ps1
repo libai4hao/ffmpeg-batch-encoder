@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-# TEST-COUNT: 69
+# TEST-COUNT: 70
 
 <#
 .SYNOPSIS
@@ -495,6 +495,8 @@ $estimateMedianHelpers = ($videoText -match 'function Get-MedianValue') -and ($v
 $estimateUsesMedian = ($videoText -match 'Get-MedianValue -Values \$rates\.ToArray\(\)') -and ($videoText -match '-Points \$EstimateSamplePoints')
 $estimatePointsOk = $estimatePointsParam -and $estimateMedianHelpers -and $estimateUsesMedian
 Add-Result "处理时间预估" "体积预估取多点中位数" '-EstimateSamplePoints 默认 3；Get-EstimateSampleOffsets + Get-MedianValue 参与投影' $(if ($estimatePointsOk) { "三点中位数链路完整" } else { "参数 $(if ($estimatePointsParam) { "有" } else { "缺" })/纯函数 $(if ($estimateMedianHelpers) { "有" } else { "缺" })/调用 $(if ($estimateUsesMedian) { "有" } else { "缺" })" }) $(if ($estimatePointsOk) { "PASS" } else { "FAIL" })
+$verifyTimingOk = ($videoText -match 'validation-timing') -and ($videoText -match 'verifySeconds') -and ($videoText -match 'verifySharePercent') -and ($videoText -match 'totalVerifySeconds')
+Add-Result "处理时间预估" "校验耗时占比可统计（事件/清单/批次汇总）" 'validation-timing 事件 + 清单 verifySeconds + summary totalVerifySeconds/verifySharePercent' $(if ($verifyTimingOk) { "校验耗时统计链路完整" } else { "校验耗时统计缺字段" }) $(if ($verifyTimingOk) { "PASS" } else { "FAIL" })
 $videoGainParam = [regex]::Match($videoText, '\[ValidateRange\(0,100\)\]\[int\]\$MinGainPercent = (?<default>\d+)')
 $videoGainDefaultOk = $videoGainParam.Success -and $videoGainParam.Groups['default'].Value -eq '5'
 Add-Result "发布门槛" "视频侧默认至少缩减 5%" "MinGainPercent 默认 5；显式 0 可关闭" $(if ($videoGainParam.Success) { "默认 $($videoGainParam.Groups['default'].Value)" } else { "未找到参数声明" }) $(if ($videoGainDefaultOk) { "PASS" } else { "FAIL" })

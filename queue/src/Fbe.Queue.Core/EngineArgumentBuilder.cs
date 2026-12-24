@@ -21,7 +21,7 @@ internal sealed class EngineArgumentBuilder
     }
 
     public List<string> Build(Batch batch, RunGroup group, string jobId, string progressPath, string resultPath,
-        string cancelPath, string jobLogDir)
+        string cancelPath, string jobLogDir, bool suppressPureGpuObserve = false)
     {
         var settings = batch.Settings;
         // 引擎按"这一组的类型"选（V3.26.0）：混合批次里组内段全是同一类型，
@@ -61,7 +61,7 @@ internal sealed class EngineArgumentBuilder
         }
 
         BatchSettingsEngineAdapter.AppendOutputArguments(args, settings, useInputList);
-        BatchSettingsEngineAdapter.AppendKindArguments(args, settings, kind);
+        BatchSettingsEngineAdapter.AppendKindArguments(args, settings, kind, suppressPureGpuObserve);
         BatchSettingsEngineAdapter.AppendPolicyArguments(args, batch);
 
         args.Add("-ExitWithCode");

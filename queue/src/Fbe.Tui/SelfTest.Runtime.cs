@@ -165,6 +165,35 @@ public static partial class SelfTest
             $"downshift={gpuShiftOnlyArgs.Contains("-GpuUtilDownshift")} observe={gpuShiftOnlyArgs.Contains("-GpuUtilObserve")}");
         batch.Settings.GpuUtilDownshift = false;
 
+        // V3.29.132（P2-3）：队列侧 --gpu-sample 与引擎侧 GPU 采样同一时间只留一个来源。
+        // 纯观测：队列侧采样开启时不再向引擎传 -GpuUtilObserve，关掉队列侧后恢复；
+        // 节流/降档：必须由引擎自己采样，判定为控制采样（队列侧让位），不能当纯观测抑制。
+        batch.Settings.GpuUtilObserve = true;
+        runner.QueueGpuSamplerActive = true;
+        var gpuQueueOnlyArgs = runner.BuildArguments(batch, group, "job-gpu-5", "p.json", "r.json", "c.flag");
+        runner.QueueGpuSamplerActive = false;
+        var gpuEngineOnlyArgs = runner.BuildArguments(batch, group, "job-gpu-6", "p.json", "r.json", "c.flag");
+        Add("GPU 采样互斥", "队列侧采样开启时纯观测不再向引擎派发 -GpuUtilObserve；队列侧关闭后恢复",
+            !gpuQueueOnlyArgs.Contains("-GpuUtilObserve")
+            && gpuEngineOnlyArgs.Contains("-GpuUtilObserve")
+            && BatchSettingsEngineAdapter.IsPureGpuObserve(batch.Settings)
+            && !BatchSettingsEngineAdapter.RequiresEngineGpuControlSampling(batch.Settings),
+            $"queueOnlyObserve={gpuQueueOnlyArgs.Contains("-GpuUtilObserve")} engineOnlyObserve={gpuEngineOnlyArgs.Contains("-GpuUtilObserve")}");
+        batch.Settings.GpuUtilWatchdog = true;
+        var gpuControlArgs = runner.BuildArguments(batch, group, "job-gpu-7", "p.json", "r.json", "c.flag");
+        var watchdogNeedsEngine = BatchSettingsEngineAdapter.RequiresEngineGpuControlSampling(batch.Settings)
+            && !BatchSettingsEngineAdapter.IsPureGpuObserve(batch.Settings)
+            && gpuControlArgs.Contains("-GpuUtilWatchdog");
+        batch.Settings.GpuUtilWatchdog = false;
+        batch.Settings.GpuUtilDownshift = true;
+        var downshiftNeedsEngine = BatchSettingsEngineAdapter.RequiresEngineGpuControlSampling(batch.Settings)
+            && !BatchSettingsEngineAdapter.IsPureGpuObserve(batch.Settings);
+        batch.Settings.GpuUtilDownshift = false;
+        batch.Settings.GpuUtilObserve = false;
+        Add("GPU 采样互斥", "引擎侧节流/降档判定为控制采样（队列侧采样器让位），不当作纯观测抑制",
+            watchdogNeedsEngine && downshiftNeedsEngine,
+            $"watchdogNeedsEngine={watchdogNeedsEngine} downshiftNeedsEngine={downshiftNeedsEngine}");
+
         // V3.29.14：F10 改日志目录之后，新派发要走新目录；显式传入的目录优先（一次派发内只读一次，
         // 不会把同一个 job 的 -LogDirectory 与 queue-<jobId>.log 劈到两个目录）。
         var originalLogDir = runner.LogDir;

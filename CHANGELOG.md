@@ -1,6 +1,12 @@
-﻿## V3.29.128 — 批次 1：RunReport / Review Bundle 评审批次 1 修复（2026-12-23）
+## V3.29.128 — 批次 1：RunReport / Review Bundle 评审批次 1 修复（2026-12-23）
 
 按 2026-12-22 代码评审与 2026-12-23 复核结论落地第一批修复（P1-1、P2-1~P2-5、P2-7 与顺手的 P3-1 等），保持报告目录结构、`jobs.csv` 45 列与事件信封不变。
+
+- **V3.29.132（2026-12-24，P2 可代码化项）**：
+  - **P2-1 短片预估采样降档 + 历史吞吐量**：`Get-EstimateSampleOffsets` 新增 `-ShortClipThresholdSeconds`（默认 600 秒），时长不足 600 秒且有效点数 >1 时固定降为 1 点并返回 `ShortClipCapped`；`Invoke-FfmpegSampleEstimate` 各返回对象补该字段；`VideoRunner.ps1` 首批完成后用 `EncodedSecondsTotal / EncodedSourceBytesTotal` 算历史吞吐量，`queueThroughputBytesPerSecond` 优先历史值（`throughputSource=history|sample`），`encode-time-estimate` 事件补 `shortClipCapped`/`throughputSource`/`queueThroughputBytesPerSecond`。
+  - **P2-2 校验耗时占比统计（重叠流水前置观测）**：`VideoRunner.ps1` 用 `Stopwatch` 包住 `Test-OutputMatchesPlan`，写 DEBUG 事件 `validation-timing`（`verifySeconds`/`encodeSeconds`/`verifySharePercent`），manifest 补 `verifySeconds`/`verifySharePercent`，`file-success` 事件同步；`Compress-Video.ps1` 汇总 `totalVerifySeconds`/`verifySharePercent` 进 summary 与 `batch-finish`，不新增 CSV 列。
+  - **P2-3 队列/引擎 GPU 采样互斥**：`BatchSettingsEngineAdapter` 新增 `IsPureGpuObserve` / `RequiresEngineGpuControlSampling`，`EngineArgumentBuilder` / `EngineRunner` 支持 `suppressPureGpuObserve`（纯观测且队列采样活跃时不派发 `-GpuUtilObserve`）；`QueueService.Gpu.cs` 在控制采样批次跳过队列侧采样器并提示，纯观测队列采样时提示引擎不再派发 observe。
+  - **测试与文档**：`Test-Estimate-Sampling.ps1` 42→43 项（短片降档/599 秒边界/阈值覆盖/600 秒不降）；`Test-Media-Contract.ps1` 69→70 项（校验耗时统计链路静态契约）；`selftest` 核心 294→296（GPU 采样互斥 2 项）、含引擎 317→319；README / queue README / CODE-MAP / QUICKSTART / ARCHITECTURE / CLI 文档 / VERSION / REVIEW-HISTORY 同步。
 
 ### 交付
 

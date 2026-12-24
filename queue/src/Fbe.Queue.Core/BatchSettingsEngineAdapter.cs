@@ -42,13 +42,25 @@ internal static class BatchSettingsEngineAdapter
         }
     }
 
+    /// <summary>
+    /// V3.29.132（P2-3）：队列侧 --gpu-sample 与引擎侧 GPU 采样同一时间只保留一个来源。
+    /// 纯观测（没有节流/降档）时让队列采样器优先，跳过引擎的 -GpuUtilObserve；
+    /// 节流或降档必须由引擎自己采样才能工作，此时队列采样器让位（见 QueueService.StartGpuSampler）。
+    /// </summary>
+    public static bool IsPureGpuObserve(BatchSettings settings) =>
+        settings.GpuUtilObserve && !settings.GpuUtilWatchdog && !settings.GpuUtilDownshift;
+
+    /// <summary>引擎侧是否有必须自己采样的控制功能（节流/降档）；有则队列侧采样器不启动。</summary>
+    public static bool RequiresEngineGpuControlSampling(BatchSettings settings) =>
+        settings.GpuUtilWatchdog || settings.GpuUtilDownshift;
+
     /// <summary>按媒体类型追加该引擎自己的设置参数。</summary>
-    public static void AppendKindArguments(List<string> args, BatchSettings settings, MediaKind kind)
+    public static void AppendKindArguments(List<string> args, BatchSettings settings, MediaKind kind, bool suppressPureGpuObserve = false)
     {
         switch (kind)
         {
             case MediaKind.Video:
-                AppendVideoArguments(args, settings);
+                AppendVideoArguments(args, settings, suppressPureGpuObserve);
                 break;
             case MediaKind.Image:
                 AppendImageArguments(args, settings);
@@ -82,7 +94,7 @@ internal static class BatchSettingsEngineAdapter
         }
     }
 
-    private static void AppendVideoArguments(List<string> args, BatchSettings settings)
+    private static void AppendVideoArguments(List<string> args, BatchSettings settings, bool suppressPureGpuObserve = false)
     {
         args.Add("-Profile");
         args.Add(settings.VideoProfile);
@@ -176,7 +188,8 @@ internal static class BatchSettingsEngineAdapter
         }
         // V3.29.100：利用率限载同样要能排队跑。两个开关各自独立派发——只观测不节流是
         // 正当用法（先量清楚这台机器），所以不能写成"开了 watchdog 才传 observe"。
-        if (settings.GpuUtilObserve)
+        // V3.29.132（P2-3）：队列侧采样器已经负责采集时，纯观测不再重复派发 -GpuUtilObserve。
+        if (settings.GpuUtilObserve && !suppressPureGpuObserve)
         {
             args.Add("-GpuUtilObserve");
         }

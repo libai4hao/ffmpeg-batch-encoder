@@ -4,10 +4,11 @@
 # 1) one window can land on an intro card (flat, tiny output) or an action scene (huge output),
 #    so the projection must come from a median, not from whichever scene happened to be at 0:00;
 # 2) sampling must not cost more than the encode it is estimating; the budget is measured in expected
-#    encode time (startup overhead included), not in clip duration, so short clips still get a median.
+#    encode time (startup overhead included), not in clip duration;
+# 3) V3.29.132（P2-1）：10 分钟以下短片固定降为 1 点（含 30 秒、5/8 分钟），长片才开多点中位数。
 [CmdletBinding()]
 param()
-# TEST-COUNT: 42
+# TEST-COUNT: 43
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $compress = Join-Path $PSScriptRoot "Compress-Video.ps1"
@@ -56,6 +57,7 @@ Assert-That ($long.Points -eq 3) "600 秒片段应采样 3 点，实际 $($long.
 Assert-That (($long.Percents -join ",") -eq "0.1,0.5,0.9") "3 点位置应为 10%/50%/90%，实际 $($long.Percents -join ",")"
 Assert-That (($long.Offsets -join ",") -eq "56,296,536") "600 秒/8 秒窗口的偏移应为 56,296,536，实际 $($long.Offsets -join ",")"
 Assert-That (-not $long.Reduced) "长片不应触发降级"
+Assert-That (-not $long.ShortClipCapped) "600 秒及以上不触发短片降档"
 
 $two = Get-EstimateSampleOffsets -DurationSeconds 600 -SampleSeconds 8 -Points 2
 Assert-That (($two.Percents -join ",") -eq "0.2,0.8") "2 点位置应为 20%/80%，实际 $($two.Percents -join ",")"
@@ -78,19 +80,23 @@ foreach ($duration in @(600.0, 1200.0, 180.0)) {
     Assert-That (($sorted -join ",") -eq ($plan.Offsets -join ",")) "$duration 秒片段的偏移应递增"
 }
 
-# --- 短片段：媒体预算按 15% 放宽，真正的成本闸门交给下面的耗时占比断言 ---
+# --- 短片：V3.29.132 起 10 分钟以下固定降为 1 点（媒体预算与成本闸门仍兜底） ---
 $short = Get-EstimateSampleOffsets -DurationSeconds 30 -SampleSeconds 2 -Points 3
-Assert-That ($short.Points -eq 2) "30 秒短片按 15% 媒体预算应允许 2 点（4.5/2），实际 $($short.Points)"
-Assert-That ($short.Reduced) "降级时应标记 Reduced，日志才能解释为什么没采满"
-Assert-That (($short.Offsets[-1] + 2) -le 30.001) "短片最后一个窗口仍须落在片内"
+Assert-That ($short.Points -eq 1) "30 秒短片应降为 1 点，实际 $($short.Points)"
+Assert-That ($short.Reduced -and $short.ShortClipCapped) "短片降级应同时标记 Reduced 与 ShortClipCapped"
+Assert-That (($short.Offsets[-1] + 2) -le 30.001) "短片窗口仍须落在片内"
 $fiveMin = Get-EstimateSampleOffsets -DurationSeconds 300 -SampleSeconds 8 -Points 3
-Assert-That ($fiveMin.Points -eq 3) "5 分钟片段的 3 点不应再被降级（旧 5% 预算的错杀），实际 $($fiveMin.Points)"
+Assert-That ($fiveMin.Points -eq 1) "5 分钟片段应降为 1 点，实际 $($fiveMin.Points)"
 $eightMin = Get-EstimateSampleOffsets -DurationSeconds 480 -SampleSeconds 8 -Points 3
-Assert-That ($eightMin.Points -eq 3) "8 分钟片段应给满 3 点，实际 $($eightMin.Points)"
+Assert-That ($eightMin.Points -eq 1) "8 分钟片段应降为 1 点，实际 $($eightMin.Points)"
+$justUnderTenMin = Get-EstimateSampleOffsets -DurationSeconds 599 -SampleSeconds 8 -Points 5
+Assert-That ($justUnderTenMin.Points -eq 1 -and $justUnderTenMin.ShortClipCapped) "599 秒即使请求 5 点也应降为 1 点并标记 ShortClipCapped，实际 $($justUnderTenMin.Points)"
+$overrideShort = Get-EstimateSampleOffsets -DurationSeconds 300 -SampleSeconds 8 -Points 3 -ShortClipThresholdSeconds 0
+Assert-That ($overrideShort.Points -eq 3 -and -not $overrideShort.ShortClipCapped) "阈值设 0 可关闭短片降档，实际 $($overrideShort.Points)"
 $tenSeconds = Get-EstimateSampleOffsets -DurationSeconds 10 -SampleSeconds 8 -Points 3
 Assert-That ($tenSeconds.Points -eq 1) "10 秒片段 8 秒窗口超过 15% 预算，仍应降为 1 点，实际 $($tenSeconds.Points)"
-$fraction = Get-EstimateSampleOffsets -DurationSeconds 300 -SampleSeconds 8 -Points 3 -MaxSampleFraction 0.05
-Assert-That ($fraction.Points -eq 1) "显式收紧到 5% 预算时应回到单点，实际 $($fraction.Points)"
+$fraction = Get-EstimateSampleOffsets -DurationSeconds 900 -SampleSeconds 8 -Points 3 -MaxSampleFraction 0.01
+Assert-That ($fraction.Points -eq 1 -and -not $fraction.ShortClipCapped) "长片显式收紧到 1% 预算时仍应回到单点，实际 $($fraction.Points)"
 
 # --- 成本闸门：按"预计编码耗时占比"而不是"片长占比"决定要不要再采一点 ---
 . ([scriptblock]::Create((Get-FunctionText $compress "Test-EstimateSampleCostBudget")))
@@ -111,5 +117,5 @@ Assert-That ((Get-EstimateSampleOffsets -DurationSeconds 0 -SampleSeconds 8 -Poi
 Assert-That ((Get-EstimateSampleOffsets -DurationSeconds 600 -SampleSeconds 0 -Points 3).Points -eq 0) "采样秒数 0 应返回 0 点"
 
 if ($failures.Count -gt 0) { throw ("断言失败：`n - " + ($failures -join "`n - ")) }
-Write-Host "多点采样单测通过：中位数抗单点异常，长片三点分布到 10/50/90%，短片按编码耗时占比给点并受窗口边界约束。（$passed 项断言）" -ForegroundColor Green
+Write-Host "多点采样单测通过：中位数抗单点异常，长片三点分布到 10/50/90%，10 分钟以下短片固定降为 1 点，长片按编码耗时占比给点并受窗口边界约束。（$passed 项断言）" -ForegroundColor Green
 

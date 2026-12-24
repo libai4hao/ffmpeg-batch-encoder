@@ -8,7 +8,15 @@ public sealed partial class QueueService
     /// </summary>
     private void StartGpuSampler(Batch batch)
     {
+        _runner.QueueGpuSamplerActive = false;
         if (!_gpuSampler.Options.Enabled) return;
+        // V3.29.132（P2-3）：同一时间只保留一个 GPU 采集来源。节流/降档必须由引擎自己采样，
+        // 否则队列侧采样器与引擎侧会同时枚举 \GPU Engine(*)；这种批次跳过队列采样并提示。
+        if (BatchSettingsEngineAdapter.RequiresEngineGpuControlSampling(batch.Settings))
+        {
+            Raise("本批启用引擎侧 GPU 限载/降档采样，跳过队列侧 --gpu-sample 采样（避免双份枚举 \\GPU Engine(*)）；本批 GPU 数据见引擎日志与 summary。");
+            return;
+        }
 
         string dir;
         if (string.IsNullOrWhiteSpace(_gpuSampler.Options.OutputDirectory))
@@ -32,6 +40,11 @@ public sealed partial class QueueService
             // V3.29.121：会话归属在这一刻钉住。之后不管 CurrentBatch 怎么换（追加任务、归档旧批），
             // 停止采样时都按这个 ID 回填，而不是按"停止那一刻的当前批次"。
             _gpuSampleBatchId = _gpuSampler.HasActiveSession ? batch.Id : null;
+            _runner.QueueGpuSamplerActive = _gpuSampler.HasActiveSession;
+            if (_runner.QueueGpuSamplerActive && BatchSettingsEngineAdapter.IsPureGpuObserve(batch.Settings))
+            {
+                Raise("队列侧 GPU 采样已开启，本批引擎侧不再派发 -GpuUtilObserve（同一时间只保留一个采集来源）。");
+            }
         }
         catch (Exception ex)
         {
@@ -47,6 +60,7 @@ public sealed partial class QueueService
     /// </summary>
     private void StopGpuSampler(string reason)
     {
+        _runner.QueueGpuSamplerActive = false;
         var wasActive = _gpuSampler.HasActiveSession;
         // 归属批次在开跑时就定了（见 StartGpuSampler）。这里先取走再停：停止最多要等十几秒，
         // 期间 CurrentBatch 完全可能已经换成新批次——那正是不能回填到"当前批次"的原因。

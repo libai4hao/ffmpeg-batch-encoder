@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.128
+# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.128
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -51,13 +51,13 @@
 - `docs/IMAGE-FORMAT-POLICY.md`：libvips 8.18.8 能力矩阵与保存契约实测记录（丢 alpha、APNG 不可见、`--vips-fatal` 退出码等）
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
 - `Test-Fault-Injection.ps1`：故障注入回归（V3.25.15）——输出目录 ACL 拒写、UNC 断链、目标文件被独占锁定后加 `-Overwrite`：断言引擎快速失败、退出码非 0、旧文件字节不变、不留 `.partial` 与 `.fbe-bak-*`、批次不挂死；脚本头显式列出"未覆盖"项，避免看起来全测过了。
-- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛、线程预算/验证线程与既有产物超时、以及批次净值超过 2 GiB 不溢出），69 项、秒级完成、不调用 ffmpeg/libvips
+- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛、线程预算/验证线程与既有产物超时、校验耗时统计链路、以及批次净值超过 2 GiB 不溢出），70 项、秒级完成、不调用 ffmpeg/libvips
 - `Test-Video-Source-Output.ps1`：源目录输出与编码前 ETA 端到端回归（原文件 SHA-256 不变、sidecar、二次扫描排除、CSV/JSONL 估时），198 项断言
 - `Test-Interlace-Policy.ps1`：隔行策略回归（tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED`、逐行源不加滤镜、unknown 场序按逐行处理），13 项断言
 - `Test-Interlace-Detection.ps1`：unknown 场序的 `idet` 探测单测——判据边界（19% 逐行 / 21% 隔行、<20 帧证据不足、TFF/BFF 悬殊定 `tt`/`bb`、接近定 `tb`）、三点取样位置递增且不越界、1 秒片窗口夹到 0、退化输入返回空，另有合成隔行/逐行样片跑真实 `idet` 验证计数可解析、方向正确、读不到源安静返回 `$null`，24 项断言
 - `Test-Hdr-And-Hardware.ps1`：HDR10 直通与硬解参数——ffprobe 分数到 x265 整数（色度 1/50000、亮度 1/10000）的换算与 master-display/max-cll 拼装、`-hwaccel` 必须位于 `-i` 之前、AMF 零拷贝用 `-pix_fmt d3d11`、`vpp_amf` 路径不写 `-pix_fmt`，并用真实 x265 样片端到端验证输出 VUI 与 mastering/CLL SEI 逐值还原，并在 V3.29.112 追加 CSV/清单/事件三处只读标注（`HdrKind`/`HdrMasterDisplay`/`HdrMaxCll` 与 `hdr-detected`）的断言，35 项断言
 - `Test-Encoder-Fallback.ps1`：AMF→x265 回退分类单测（磁盘满/写权限/源文件损坏不回退，编码器初始化失败与未知原因回退，IO 与编码器特征同时出现时以 IO 为准），22 项断言，不需要 FFmpeg
-- `Test-Estimate-Sampling.ps1`：多点采样体积预估单测——中位数在单点异常（片头标题卡/动作戏）下不被带偏、1–5 点的取样百分比与偏移、窗口不越界、15% 媒体预算可收紧、按编码耗时占比的成本闸门、退化输入，42 项断言，纯函数、不需要 FFmpeg
+- `Test-Estimate-Sampling.ps1`：多点采样体积预估单测——中位数在单点异常（片头标题卡/动作戏）下不被带偏、1–5 点的取样百分比与偏移、窗口不越界、15% 媒体预算可收紧、10 分钟以下短片固定降为 1 点（含 599 秒边界与阈值可覆盖）、按编码耗时占比的成本闸门、退化输入，43 项断言，纯函数、不需要 FFmpeg
 - `Test-Engine-PathLogic.ps1`：公共路径逻辑与装载契约回归——用 AST 取出真实实现（不执行引擎主体；实现只在 `lib\Fbe.Common.ps1`），先验三个引擎都在顶层把公共库赋给变量并点源它、且点源早于任何顶层公共函数调用（只认"文本里出现过文件名"会被引擎自己的注释骗过，所以解析赋值语句与点源语句本身），再验三个引擎解析到的是同一份实现，最后对这份实现跑同目录/兄弟目录/卷根/跨卷/同与不同 UNC 共享/单文件/大小写 8 个用例，共 12 项（3 装载契约 + 1 同一实现 + 8 用例），pwsh 7 与 5.1 均可跑
 - `Test-Docs-Consistency.ps1`：文档与代码的一致性契约——根目录与 `lib\` 下的每个 `.ps1` 是否都带 UTF-8 BOM、`Compress-Video.ps1` 的每个参数是否都进了 `CODE-MAP` §6 参数表（且表里没有幽灵参数）、状态枚举与 §5 状态表双向对齐、每个 `Test-*.ps1` 是否都出现在 README 与 `CODE-MAP`、VERSION/README 标题/CHANGELOG 三处版本号是否一致、`Write-Log` 的事件名是否都是 kebab-case、文档里写成代码的事件标识是否真在源码里出现过（V3.29.76 起）、`CODE-MAP` / `ARCHITECTURE` 点名的 PowerShell 函数、C# 类型与成员是否都真有（V3.29.77 / 78 起）、图片侧 37 个参数是否都在 `CODE-MAP` §10.8 落点表里（V3.29.81 起）、测试脚本的 `# TEST-COUNT` 与 README/`CODE-MAP` 写的"N 项"是否一致（防止计数漂移），以及 `queue/` 那头：`SelfTest.cs` 的项数声明 ↔ `queue/README.md` 与 `CODE-MAP` §11 的 `queue-selftest` 标记 ↔ 正文数字、`queue/src` 的每个 `.cs` 都在 `CODE-MAP`、根 README 指向 `queue/README.md`、`queue/README` 的适用基线是否等于 VERSION，以及 `docs/QUICKSTART.md` 那头（V3.29.6 起）：三入口文档里的自检项数是否等于 `SelfTest` 声明、`video-anime` 的定性是否与 README 一致、文档一致性自身的项数是否与实际断言数一致、`Publish-Queue.ps1` 是否存在且被 README 收录、发布脚本的自检项数是否来自 `SelfTest`（不许写死）、`CODE-MAP` 的项数是否与 README 一致（V3.29.7 起），以及文档版本声明与结构那头（V3.29.19 起）：任何 `.md` 里以"适用版本 / 适用基线 / 行号基准"开头的版本是否等于 VERSION、关键文档里有没有"选项说明被误粘进正文"的缩进行与未闭合代码围栏、`queue/README` 选项表是否有解析器不认识的幽灵选项、解析器每个长选项是否都出现在 `fbe-queue help`、解析器每个长选项是否都在用户文档里出现过（V3.29.75 起，selftest 专用开关走白名单），以及（V3.30 起）`docs/PROJECT-PLAN.md` 的"当前代码版本"是否等于 VERSION、正文里《…》点名的文档是否真的在 `docs/` 下、`docs/CLI-AND-TUI-USAGE.md` 脚本参数表里写出的每个参数是否真能传（V3.29.64 起，认 `[Alias]`）、三个引擎的每个参数是否至少在现行文档里出现过一次（V3.29.66 起）、`ARCHITECTURE` §6-D 的测试脚本总数是否等于磁盘实数（V3.29.65 起）；文档里写死的耗时承诺（约 N 秒 / ≈ N 秒）统一登记在 `perf-claims.json`，由 9.23 双向校验，150 项断言、秒级完成
 - `Test-Gpu-Counters.ps1`：GPU 采样器单测——计数器实例名解析（含下划线写法）、按引擎类型跨实例求和、未知引擎与 AMD 通用 `video` 引擎都保留、`-ProcessIds` 过滤、PID 不存在判为不可用、均值/P95/峰值、温度字段回退、HWiNFO 共享内存解析（头部给出的元素长度 392/460 与旧版 316/320、值区偏移自洽推导、℃ 单位、签名校验）与合成映射端到端，并覆盖 `-FollowProcessId` 跟随（纯判定七个分支 + 起一个 `cmd` 子进程看它退出后能否自动停）与 `-StopFilePath` 优雅停止（写哨兵后 20 秒内自己退、summary 里记 `stop-file`），另跑一次 6 秒真实采样（无计数器或 `-SkipLive` 时跳过），144 项断言（含真实采样；新增统计口径与采样文件命名两组）
@@ -157,8 +157,8 @@ AMF 默认 `balanced + CQP QP I/P=24/26`，这是速度/质量的初始配置，
 ### 估时与输出位置
 
 - `-EstimateSampleSeconds 8`（默认）会在正式编码前用当前编码器/画面滤镜/流策略做短样本试编码，记录 `EstimatedEncodeSeconds`、预计文件大小、预计缩减比例、批次剩余时间与预计完成时间。
-- `-EstimateSamplePoints 3`（默认）决定取几个窗口：3 点分别落在 10% / 50% / 90% 处，体积取**中位数**外推，避免片头第一帧的静态标题卡（体积很小）或片头动作戏（体积很大）单独决定整部片的预估。实测同一批素材，单点预估是实测值的 0.50–1.49 倍，三点中位数把体积误差压到 −6.4% / +10.9%；5 分钟以内的短片仍可能偏 20% 以上，因为 6 秒窗口之间本身能差 5 倍（见 `Performance-Estimates.md` 第 15 节）。
-- 采样不会比编码还贵：媒体预算按片长的 15% 封顶，真正的闸门是**采样成本不超过本片预计编码耗时的一半**——用已测速度与启动开销判断，不够就提前收手（事件 `sampleStoppedEarly`）。8 分钟以下的片子因此也能采多点（5 分钟片从单点变成 3 点），而 30 秒片在极快编码器上仍只采 1–2 点。设 `-EstimateSamplePoints 1` 即强制单点，`-EstimateSampleSeconds 0` 关闭采样。
+- `-EstimateSamplePoints 3`（默认）决定取几个窗口：600 秒及以上长片才用 3 点，分别落在 10% / 50% / 90% 处，体积取**中位数**外推，避免片头第一帧的静态标题卡（体积很小）或片头动作戏（体积很大）单独决定整部片的预估。实测同一批素材，单点预估是实测值的 0.50–1.49 倍，三点中位数把体积误差压到 −6.4% / +10.9%；5 分钟以内的短片仍可能偏 20% 以上，因为 6 秒窗口之间本身能差 5 倍（见 `Performance-Estimates.md` 第 15 节）。**V3.29.132 起 10 分钟（600 秒）以下短片固定降为 1 点**：几分钟的片子做 3 点 × 8 秒的固定开销占比仍可观，单点 + 0.5–1.5 倍体积误差带更划算；`event encode-time-estimate` 带 `shortClipCapped` 标明是否触发。
+- 采样不会比编码还贵：媒体预算按片长的 15% 封顶，真正的闸门是**采样成本不超过本片预计编码耗时的一半**——用已测速度与启动开销判断，不够就提前收手（事件 `sampleStoppedEarly`）。长片因此能采多点，10 分钟以下短片固定单点；设 `-EstimateSamplePoints 1` 即单点，`-EstimateSampleSeconds 0` 关闭采样。同一批已有完成文件时，后续队列 ETA 优先采用本批实测吞吐量（`encode-time-estimate` 事件 `throughputSource=history`），只有首批文件才用当前样本外推。
 - 耗时预估扣除启动开销：每个窗口是一次独立进程，固定成本（进程启动、解复用、编码器初始化）先用两次极短探针量出来（按编码器缓存，整批只量一次），再从耗时里扣掉。实测 AMF 路径偏差从 −31%～−44%（估得比实际慢）收敛到 +11%～+12%；x265 slow 仍偏乐观约 35%，按 ±40% 看待。
 - `-OutputMode external`（默认）维持原有外部 `-OutputPath`；`-OutputMode source` 将每个输出写到源文件所在目录，统一命名为 `原名.hevc.mp4`，清单为 `原名.hevc.mp4.ffmpeg-batch.json`，日志/CSV/JSONL/summary 默认落在 `%LOCALAPPDATA%\FFmpegBatchEncoder\logs\video\<runId>`（V3.25.15 起，`-LogDirectory` 可改）。两种模式不能同时传 `-OutputPath`。
 - 源目录模式默认排除 `*.hevc.mp4` 与残留的 `*.partial.mp4(.estimate.mp4)`，避免递归重跑时把自己的产物再次当成源；真实源文件若确实以 `.hevc.mp4` 结尾，可用 `-IncludeHevcNamedSources`。这条名字过滤只作用于源目录模式：外部输出模式里一个恰好叫 `xxx.partial.mp4` 的用户文件仍是正常源，不会被静默丢掉。两种模式下被排除的数量都会写一条 `已排除 N 个本工具产物或残留文件` 的关键行，避免"为什么扫到 0 个文件"没有答案。
@@ -297,7 +297,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 cd ffmpeg-batch-encoder
 .\Invoke-Pipeline.ps1                      # 环境 → 构建 → 自检 → 文档契约 → 全量测试 → 发布到仓库同级 fbe-queue-dist\
 .\Invoke-Pipeline.ps1 -SkipPublish         # CI 形状：不在 runner 上装东西、不出压缩包
-.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 317 项校验
+.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 319 项校验
 .\Invoke-Pipeline.ps1 -TestFilter 'Test-Image-*.ps1' -SkipPublish   # 只跑图片侧测试
 ```
 
@@ -442,7 +442,10 @@ cd ffmpeg-batch-encoder
 
 队列侧对应设置：`VideoEstimateSampleSeconds = 0`（TUI `F10` 第 12 项选「关」）、`VideoLowGainRetries = 0`（`F10` 低收益重试项）。
 
-- `-EstimateSampleSeconds 0` 几乎无副作用：只影响 ETA 与输出体积预估的准确度，不改任何编码质量参数；折中是 `-EstimateSamplePoints 1`（8 秒单点，误差带从 0.5–1.5 收窄为 0.8–1.25）。
+- **校验耗时占比可统计（V3.29.132，P2-2 前置）**：每个文件校验结束记 `validation-timing`（`verifySeconds` / `encodeSeconds` / `verifySharePercent`），清单补 `verifySeconds` / `verifySharePercent`，批次 summary 与 `batch-finish` 事件补 `totalVerifySeconds` / `verifySharePercent`；编码与校验是否值得重叠，先看真实批次日志里的占比再定（无新增 CSV 列，45 列契约不变）。
+- **队列/引擎 GPU 采样互斥（V3.29.132，P2-3）**：开启 `--gpu-sample` 且批次只是纯观测（`-GpuUtilObserve`，未开看门狗/降档）时，引擎不再派发 `-GpuUtilObserve`，只保留队列侧采样；若批次启用了 `-GpuUtilWatchdog` / `-GpuUtilDownshift`，则本批不启动队列侧采样器、由引擎侧采样负责（控制优先）。
+
+- `-EstimateSampleSeconds 0` 几乎无副作用：只影响 ETA 与输出体积预估的准确度，不改任何编码质量参数；折中是 `-EstimateSamplePoints 1`（单点，体积误差带 0.5–1.5 倍），默认 3 点中位数才把误差带收窄到 0.8–1.25 倍（V3.29.132 起 10 分钟以下短片引擎自动按单点，误差带同样为 0.5–1.5 倍）。
 - `-LowGainRetries 0` 会改变低收益文件的最终处置：默认 2 时，压完比源大或省不到门槛会换更激进参数重试 1~2 次；关掉后首轮不达标直接 `SKIPPED_NOT_SMALLER` 跳过、不重试。它不是无副作用的性能开关，要保留重试机会就别动这一项。
 - 长视频单任务本身已能占满资源，不建议为此再加并发 Worker；短视频/音频批次可加大分块（队列 `ChunkSize` 4/8）以减少引擎启动开销。
 
@@ -597,7 +600,7 @@ cd ffmpeg-batch-encoder
 - **与温控互不干扰**：事件与计数分开（`gpu-util-*` / `thermal-encode-*`），挂起上限不共用——温度挂太久判该文件失败（散热真出问题），利用率只是节流，不该把文件搞成 FAILED。节流期间同样重置停摆计时器，`finally` 里也会解冻，异常路径不留在冻住的进程上。
 - 采样间隔 `-GpuUtilPollSeconds` 默认 30 秒（单次 `\GPU Engine(*)\Utilization Percentage` 查询在这台机器上约 2 秒、近 700 个实例，间隔压到 15 秒以下自身就成了负载）。计数器偶发返回"样本数据无效"（实例表随进程起落变动，实测约 5%）时，`Get-GpuVideoEncodePercent` 会就地重试 3 次（V3.29.108），不让一个抖动拍废掉整文件的判定。计数进 summary：`gpuUtilObserve`、`gpuUtilWatchdog`、`gpuUtilMaxPercent`、`gpuUtilPollSeconds`、`gpuUtilHighCount`、`gpuUtilPauseCount`、`gpuUtilSampleCount`、`gpuUtilDownshift`、`gpuUtilDownshiftSteps`、`gpuUtilDownshiftCount`。
 - 队列侧透传已补（V3.29.100）：`BatchSettings` 增四个字段、`EngineRunner` 按需派发、TUI F10 第 10 项「GPU 利用率」（关 / 只观测 / 越线节流）。降档（V3.29.104）也进了队列：`BatchSettings` 增 `GpuUtilDownshift` 与四个档位字段（留 0 = 引擎默认 2 / +4 / +2 / 最多 2 档），TUI F10 第 11 项「后续文件降档」；开它时若利用率是关的，界面与 `EngineRunner` 都会把「只观测」补上——降档没有占用数据就没有依据。
-- **旁路时间线（V3.29.119）**：上面那套是实时保护，只看单文件编码窗口。想知道"整批跑下来 GPU 怎么被用"——批次之间的空档、整批温升、显存爬坡——用 `--gpu-sample`：队列起一个 `Measure-Gpu-Counters.ps1` 跟随自己的进程决定何时停，每 5 秒一拍（V3.29.130 起；一次通配查询本身约 2 秒，2 秒间隔等于查询完立刻再查、采样器成了持续负载），每次会话落独立子目录 `<-log-dir>\gpu-samples\<批次Id>\session-<会话Id>\`（`--gpu-sample-dir` 指定的根目录下同样按会话分）。**引擎占用按整卡统计**（`-EngineScope all`）：编码在 ffmpeg 子进程里，按队列 PID 过滤只会得到空曲线；**统计口径分开**：`engines` 只覆盖有引擎负载的活跃行，显存/温度/功耗取全部有效读数行，所以编码结束后的温度回落/爬升不会被丢掉。收工时先写 `sampler.stop` 让它自己收尾，再按会话 ID 认领 `gpu-summary-*.json`，把编码峰值/通用 video 峰值/显存/温度回填到批次（TUI 批次行尾显示 `GPU 12 拍 / 编码 61.5% / 视频 19.7% / 显存 6.1 GB / 73℃`）；回填按**开跑时登记的批次 ID** 落（V3.29.121，当前批次或已归档的历史批次都认），停止采样要等采样器收尾的那十几秒里追加任务不会把旧批次的统计写进新批次。默认关、不写默认设置、不参与任何编码决策；起不来只记一句，编码照跑。
+- **旁路时间线（V3.29.119）**：上面那套是实时保护，只看单文件编码窗口。想知道"整批跑下来 GPU 怎么被用"——批次之间的空档、整批温升、显存爬坡——用 `--gpu-sample`：队列起一个 `Measure-Gpu-Counters.ps1` 跟随自己的进程决定何时停，每 5 秒一拍（V3.29.130 起；一次通配查询本身约 2 秒，2 秒间隔等于查询完立刻再查、采样器成了持续负载），每次会话落独立子目录 `<-log-dir>\gpu-samples\<批次Id>\session-<会话Id>\`（`--gpu-sample-dir` 指定的根目录下同样按会话分）。**与引擎侧 GPU 采样互斥（V3.29.132）**：队列侧采样开启且批次只是纯观测时，引擎命令行不再带 `-GpuUtilObserve`；若批次启用 `-GpuUtilWatchdog` / `-GpuUtilDownshift`，则本批不启动队列侧采样器（引擎采样优先）。**引擎占用按整卡统计**（`-EngineScope all`）：编码在 ffmpeg 子进程里，按队列 PID 过滤只会得到空曲线；**统计口径分开**：`engines` 只覆盖有引擎负载的活跃行，显存/温度/功耗取全部有效读数行，所以编码结束后的温度回落/爬升不会被丢掉。收工时先写 `sampler.stop` 让它自己收尾，再按会话 ID 认领 `gpu-summary-*.json`，把编码峰值/通用 video 峰值/显存/温度回填到批次（TUI 批次行尾显示 `GPU 12 拍 / 编码 61.5% / 视频 19.7% / 显存 6.1 GB / 73℃`）；回填按**开跑时登记的批次 ID** 落（V3.29.121，当前批次或已归档的历史批次都认），停止采样要等采样器收尾的那十几秒里追加任务不会把旧批次的统计写进新批次。默认关、不写默认设置、不参与任何编码决策；起不来只记一句，编码照跑。
 ### 基准矩阵
 
 `Invoke-Benchmark-Sweep.ps1` 把 pools × frame-threads（以及 AMF 档位）一次跑完，每组独立子进程、`-Repeat` 取中位数、可选 `-Vmaf`：
@@ -1209,7 +1212,7 @@ D:\Encoded\Movies\
 - **`-vbaq` / `-preanalysis` 在本机是空操作**：两种 `-rc` 模式下输出逐字节相同（见 Performance-Estimates.md 第 8 节）。这不是本工程的 bug，是这套 FFmpeg + 6650 XT 的行为；换驱动或换 FFmpeg 版本后需要重测再用。
 - **AMF 的 qvbr 与 cqp 不能互比**：`-qvbr_quality_level` 与 `qp_i` 不是同一刻度，22 对 22 不代表同一质量；换档会让 `encoderParamHash` 变化，存量产物判 `SKIPPED_STALE_EXISTING` 属预期。
 - **AMF 编码不等于全程 GPU**：自动路由把 SDR 8-bit 4:2:0 交给 `hevc_amf`，但解码、`scale` 与 `bwdif` 默认仍走 CPU——V3.19.0 起可以显式开 `-HardwareDecode d3d11va`（AMF 零拷贝）并加 `-HardwareScale` 用 `vpp_amf` 缩放，但**本机实测更慢**（1080p 9.6x vs 软解 13.3x），所以默认关闭。需要 `bwdif` 的文件和 h264/hevc/av1/vp9 之外的编码会逐文件退回软解。
-- **体积预估仍是外推**：三点中位数（10%/50%/90%）把长片误差压到 ±11%，但短片的 6 秒窗口彼此能差 5 倍（同一段番剧最静 0.23 MB、最动 1.16 MB），5 分钟以内仍可能偏 20% 以上。`-SkipIfEstimatedGainBelowThreshold` 因此保持默认关闭，最终以实测收益门槛为准。
+- **体积预估仍是外推**：三点中位数（10%/50%/90%）把长片误差压到 ±11%（V3.29.132 起 10 分钟以下短片固定单点，误差带 0.5–1.5 倍），但短片的 6 秒窗口彼此能差 5 倍（同一段番剧最静 0.23 MB、最动 1.16 MB），5 分钟以内仍可能偏 20% 以上。`-SkipIfEstimatedGainBelowThreshold` 因此保持默认关闭，最终以实测收益门槛为准。
 - **耗时预估已扣启动开销，但 x265 slow 仍偏乐观**：每个采样窗口先量出并扣除固定开销（AMF 端口径实测偏差已收敛到 +11%～+12%），x265 slow 由于短窗口线程池表现好于整片，仍会低估约 35%，按 ±40% 看待。正式编码进度会持续修正。
 - **`-Encoder auto` 不会重压已有的 x265 归档**：`auto` 是路由策略而不是强制重压策略，已按 x265 校验过的产物在 auto 下仍判 `SKIPPED_EXISTS`（否则 10-bit AMF 库会被反向重压）。要让整库改走 GPU，需要对该目录使用 `-Overwrite`；首次跨编码器复用时日志会写一条 `encoder-policy-reuse` 警告。
 - **`-OutputMode source` 的"无清单产物"是逐文件跳过的（V3.29.16/17）**：源目录里若已有同名 `*.hevc.mp4` 且找不到本工具清单，就跳过这一个文件（`SKIPPED_UNTRACKED_EXISTING`，整批其它文件照常编），因为无法判断那是真源文件还是别处来的产物——`-Overwrite` 也不覆盖它。确认那不是源时，用 `-ReplaceUntracked` 显式放行（替换走临时文件 + 原子替换，失败回滚，源文件不动）。

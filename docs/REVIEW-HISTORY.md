@@ -34,6 +34,7 @@
 | V3.29.121 | 外部静态复审（v3.29.120）+ 本机 pwsh 7 / .NET 10 复核 | 三项 P2 成立：采样成绩单可能写进停止期间新建的批次、`NtResumeProcess` 失败后状态被标成已恢复、发布失败时旧产物的来源清单已被提前删除；另有一条温控×节流的组合验证缺口 | 三项全部修复（批次 ID 归属、重试预算 + 用尽终止、清单事务备份），采样归属新增 1 条自检、两个 PowerShell 回归补 6 与 8 项，见 CHANGELOG V3.29.121 |
 | V3.29.130 | 外部性能评审（V3.29.128 源码静态审阅）+ 本机 pwsh 7 / .NET 10 / 真实 ffmpeg 复核 | 10 条全部成立；3 条建议修正（档位表超出 16 核且 `X265Pools` 进指纹会致存量归档判 stale；预估采样三档用现有参数即可、真缺口是队列不透传；hash-cache 与同大小同 mtime 威胁模型冲突等价 metadata），另补 5 条遗漏（N-2 既有产物验证超时误用未赋值 `$duration` 恒 120s、N-3 GPU 采样器整段休眠拖死停止哨兵等） | S1~S4 全部落地（验证线程 + 超时修复、线程预算函数、队列采样透传、GPU 采样器 5s + 分片休眠），S5 留观察，见文末 §V3.29.130 |
 | V3.29.131 | 外部性能评审（V3.29.128 源码；6.1.1 单核复刻进度读取循环）+ 本机复核 | P0 成立：编码中温控/GPU 看门狗写在 `Wait(1000)` 无进度分支，`-stats_period` 默认 1 秒时依赖毫秒级时序才触发；P1 取消缺口（校验无 `-PollCancel`、预估采样带 `-Quiet` 不受检查）、默认 hash 双读成立；P1 校验线程已由 V3.29.130 落地；P2 三项留观察 | P0、P1-1、P1-3 落地（时间片读循环与 `-Quiet` 武装、校验/采样取消收口、源文件读锁省二次哈希），新增 `Test-Watchdog-Cancel-Lock.ps1` 45 项；P2 留待统计，见文末 §V3.29.131 |
+| V3.29.132 | V3.29.131 复核 P2 可代码化项（用户选定范围） | P2-1 短片采样降档与历史吞吐量、P2-2 校验耗时占比统计前置、P2-3 队列/引擎 GPU 采样互斥；重叠流水线本身与真机实测仍待后续 | 三项代码化项全部落地，`Test-Estimate-Sampling` 43 项、`Test-Media-Contract` 70 项、`selftest` 核心 296 / 含引擎 319，见文末 §V3.29.132 |
 
 ## 2. 仍开放的问题（截至 V3.22.1）
 
@@ -1629,3 +1630,16 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - **测试与文档**：新增 `Test-Watchdog-Cancel-Lock.ps1` 45 项（慢进度桩探针计数 ≥5、`-Quiet` 武装、结构断言、三类取消 0.5 秒收口/exit 90/ABORTED/无残留、源读锁生效与写占用回退）；`Test-Thumbnail.ps1` 补 `Get-DecodeVerifyThreadArgs` 装载；`Test-Docs-Consistency.ps1` 登记新测试；README / CODE-MAP / ARCHITECTURE（65→66 个测试脚本） / CHANGELOG / VERSION / 本文同步。既有 `Test-Verify-Timeout`、`Test-Source-Hash-Background`、`Test-Thermal-Guard`、`Test-Gpu-Util-Guard`、`Test-Publish-Atomically`、`Test-Estimate-Sampling`、`Test-Media-Contract` 等回归通过。
 
 **仍未做**：P2-1 短片预估采样降档/历史吞吐量估时、P2-2 编码与校验重叠（需先统计校验耗时占比）、P2-3 队列与引擎 GPU 采样二选一；校验线程 4/8/自动三档在 13400F 的实测对比；本次未新增 Windows 真机矩阵项。
+
+## V3.29.132 P2 可代码化项：短片采样降档、校验耗时统计与 GPU 采样互斥（2026-12-24）
+
+**来源**：用户要求处理 V3.29.131 复核对留下的 P2 项，并在范围澄清中选择「本轮 P2 可代码化项」。
+
+**落地**：
+
+- **P2-1 短片预估采样降档 + 历史吞吐量**：`lib/video/VideoEncoder.ps1` 的 `Get-EstimateSampleOffsets` 增加 `-ShortClipThresholdSeconds`（默认 600 秒），时长低于 600 秒且有效点数大于 1 时固定降为 1 点并返回 `ShortClipCapped`；`Invoke-FfmpegSampleEstimate` 的 empty/cancelled/failed/success 返回对象补齐该字段。`lib/video/VideoRunner.ps1` 在首批完成有 `EncodedSecondsTotal / EncodedSourceBytesTotal` 后改用历史吞吐量估算队列 ETA（`throughputSource=history|sample`），`encode-time-estimate` 事件与 AMF 回退事件补 `shortClipCapped` / `throughputSource` / `queueThroughputBytesPerSecond`。
+- **P2-2 校验耗时占比统计（重叠流水前置）**：`VideoRunner.ps1` 用 `Stopwatch` 包住 `Test-OutputMatchesPlan`，写 DEBUG 事件 `validation-timing`（`verifySeconds` / `encodeSeconds` / `verifySharePercent`），manifest 补 `verifySeconds` / `verifySharePercent`，`file-success` 事件同步；`Compress-Video.ps1` 汇总 `totalVerifySeconds` / `verifySharePercent` 到 summary 与 `batch-finish`，不新增 CSV 列（保持 45 列契约）。
+- **P2-3 队列/引擎 GPU 采样互斥**：`BatchSettingsEngineAdapter` 新增 `IsPureGpuObserve` / `RequiresEngineGpuControlSampling`；`EngineArgumentBuilder` 与 `EngineRunner` 支持 `suppressPureGpuObserve`（队列侧采样活跃且仅纯观测时不派发 `-GpuUtilObserve`）；`QueueService.Gpu.cs` 在引擎控制采样（watchdog/downshift）批次跳过队列侧采样器、纯观测队列采样时提示引擎不再派发 observe，`StopGpuSampler` 复位状态。
+- **测试与文档**：`Test-Estimate-Sampling.ps1` 改短片断言并扩到 43 项；`Test-Media-Contract.ps1` 增加校验耗时统计链路静态契约到 70 项；`SelfTest.Runtime.cs` 新增 GPU 采样互斥 2 项，`SelfTest.cs` 计数核心 296 / 含引擎 319；README、queue README、CODE-MAP、QUICKSTART、ARCHITECTURE、CLI 文档、VERSION、CHANGELOG 同步。
+
+**仍未做**：编码与校验重叠流水线本身（先看 `validation-timing` / `verifySharePercent` 的真实批次占比是否超过约 15% 再决策）；校验解码线程 4/8/自动三档在 13400F 上的对比实测；源文件读锁在本地 NTFS 与 SMB 共享的实测；V3.29.130 图片 anchor top-K 等遗留项。

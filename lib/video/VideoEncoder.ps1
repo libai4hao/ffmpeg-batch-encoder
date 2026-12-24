@@ -411,9 +411,11 @@ function Get-EstimateSampleOffsets {
     # The fraction is only a crude bound on media time, not on cost: sampling a fast encoder's short
     # clip is cheap in wall time, so the real budget is enforced in Invoke-FfmpegSampleEstimate, where
     # measured speed and startup overhead make the cost comparable to the encode it estimates.
+    # V3.29.132（P2-1）：10 分钟以下短片固定降为 1 点——对几分钟的片子 3 点 × 8 秒的固定开销仍占
+    # 可观比例，单点 + 较宽的 0.5–1.5 倍体积误差带更划算；长片才用多点中位数抗单点异常。
     [CmdletBinding()]
-    param([double]$DurationSeconds, [double]$SampleSeconds, [int]$Points = 3, [double]$MaxSampleFraction = 0.15)
-    $emptyResult = [pscustomobject]@{ Points = 0; Offsets = @(); Percents = @(); Reduced = $false }
+    param([double]$DurationSeconds, [double]$SampleSeconds, [int]$Points = 3, [double]$MaxSampleFraction = 0.15, [double]$ShortClipThresholdSeconds = 600.0)
+    $emptyResult = [pscustomobject]@{ Points = 0; Offsets = @(); Percents = @(); Reduced = $false; ShortClipCapped = $false }
     if ($DurationSeconds -le 0 -or $SampleSeconds -le 0) { return $emptyResult }
     # PowerShell variable names are case-insensitive: naming the effective count $points would
     # silently overwrite the $Points parameter and make "was it reduced?" always false.
@@ -423,6 +425,11 @@ function Get-EstimateSampleOffsets {
     $budget = $DurationSeconds * $fraction
     $maxPoints = [int][math]::Max([double]1.0, [math]::Floor($budget / $window))
     $effectivePoints = [int][math]::Min([math]::Max(1, $requestedPoints), [math]::Max(1, $maxPoints))
+    $shortClipCapped = $false
+    if ($ShortClipThresholdSeconds -gt 0 -and $DurationSeconds -lt $ShortClipThresholdSeconds -and $effectivePoints -gt 1) {
+        $effectivePoints = 1
+        $shortClipCapped = $true
+    }
     $table = @{
         1 = @(0.0)
         2 = @(0.2, 0.8)
@@ -437,7 +444,7 @@ function Get-EstimateSampleOffsets {
         $offset = [math]::Max(0.0, [math]::Min($center - ($window / 2.0), $DurationSeconds - $window))
         $offsets.Add([math]::Round($offset, 3))
     }
-    return [pscustomobject]@{ Points = $effectivePoints; Offsets = @($offsets.ToArray()); Percents = $percents; Reduced = ($effectivePoints -lt $requestedPoints) }
+    return [pscustomobject]@{ Points = $effectivePoints; Offsets = @($offsets.ToArray()); Percents = $percents; Reduced = ($effectivePoints -lt $requestedPoints); ShortClipCapped = $shortClipCapped }
 }
 
 function Measure-EstimateStartupOverhead {
@@ -515,7 +522,7 @@ function Invoke-FfmpegSampleEstimate {
         [int]$Points = 1
     )
     $culture = [Globalization.CultureInfo]::InvariantCulture
-    $empty = [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=0.0; SampleSeconds=0.0; SampleBytes=0L; BytesPerSecond=0.0; Points=0; Percents=@(); Reason="sampling-disabled-or-short-file"; OverheadSeconds=0.0; StoppedEarly=$false }
+    $empty = [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=0.0; SampleSeconds=0.0; SampleBytes=0L; BytesPerSecond=0.0; Points=0; Percents=@(); Reason="sampling-disabled-or-short-file"; OverheadSeconds=0.0; StoppedEarly=$false; ShortClipCapped=$false }
     # 采样只在主输入上做：带封面的参数里还有第二个 -i 与 -map 1:0 / -c:v:1 copy，直接复用会让
     # 每个窗口都额外 mux 一张 30~40 KB 的封面，样本体积与码率系统性偏高，ETA 跟着偏大。
     # 这里对参数做一次净化（而不是靠调用方记得传干净参数），调用方将来怎么传都不影响估算口径。
@@ -568,7 +575,7 @@ function Invoke-FfmpegSampleEstimate {
     }
     $overhead = Measure-EstimateStartupOverhead -Arguments $Arguments -EncoderKey $encoderKey -Index $Index -Total $Total -DisplayName $DisplayName -StderrLog $StderrLog -TempPath $TempPath
     if (Test-QueueCancelled) {
-        return [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=0.0; SampleSeconds=$window; SampleBytes=0L; BytesPerSecond=0.0; Points=0; Percents=@(); Reason="cancelled"; OverheadSeconds=$overhead; StoppedEarly=$false }
+        return [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=0.0; SampleSeconds=$window; SampleBytes=0L; BytesPerSecond=0.0; Points=0; Percents=@(); Reason="cancelled"; OverheadSeconds=$overhead; StoppedEarly=$false; ShortClipCapped=$false }
     }
     # Sampling may cost at most half of the encode it is estimating. Below that the extra points buy
     # a real median; above it (tiny clip, very fast encoder) one window already tells us enough.
@@ -631,7 +638,7 @@ function Invoke-FfmpegSampleEstimate {
         }
     }
     if ($succeeded -eq 0) {
-        return [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=[math]::Round($elapsedTotal,2); SampleSeconds=$window; SampleBytes=0L; BytesPerSecond=0.0; Points=$plan.Points; Percents=@($plan.Percents); Reason=($failures -join "; "); OverheadSeconds=$overhead; StoppedEarly=$false }
+        return [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=[math]::Round($elapsedTotal,2); SampleSeconds=$window; SampleBytes=0L; BytesPerSecond=0.0; Points=$plan.Points; Percents=@($plan.Percents); Reason=($failures -join "; "); OverheadSeconds=$overhead; StoppedEarly=$false; ShortClipCapped=[bool]$plan.ShortClipCapped }
     }
     $medianRate = Get-MedianValue -Values $rates.ToArray()
     $medianSpeed = Get-MedianValue -Values $speeds.ToArray()
@@ -640,6 +647,6 @@ function Invoke-FfmpegSampleEstimate {
     $reason = "measured-$succeeded-of-$($plan.Points)-points"
     if ($stoppedEarly) { $reason += "; stopped-early-by-cost-guard" }
     if ($failures.Count -gt 0) { $reason += "; failed=" + ($failures -join "; ") }
-    return [pscustomobject]@{ Success=$true; Speed=[math]::Round($medianSpeed,3); ElapsedSeconds=[math]::Round($elapsedTotal,2); SampleSeconds=$window; SampleBytes=[long][math]::Round($medianRate * $window); BytesPerSecond=[math]::Round($medianRate,1); Points=$succeeded; Percents=@($executedPercents.ToArray()); Speeds=@($speeds.ToArray()); Reason=$reason; OverheadSeconds=$overhead; StoppedEarly=$stoppedEarly }
+    return [pscustomobject]@{ Success=$true; Speed=[math]::Round($medianSpeed,3); ElapsedSeconds=[math]::Round($elapsedTotal,2); SampleSeconds=$window; SampleBytes=[long][math]::Round($medianRate * $window); BytesPerSecond=[math]::Round($medianRate,1); Points=$succeeded; Percents=@($executedPercents.ToArray()); Speeds=@($speeds.ToArray()); Reason=$reason; OverheadSeconds=$overhead; StoppedEarly=$stoppedEarly; ShortClipCapped=[bool]$plan.ShortClipCapped }
 }
 

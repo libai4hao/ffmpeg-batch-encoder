@@ -97,6 +97,13 @@ public sealed class EngineRunner
     private readonly EngineProcessSupervisor _supervisor = new();
     private readonly EngineArgumentBuilder _argumentBuilder;
 
+    /// <summary>
+    /// 队列侧 GPU 采样器（--gpu-sample）当前是否在为本批采集。V3.29.132（P2-3）：开启时纯观测
+    /// 不再向引擎派发 -GpuUtilObserve，避免两边同时枚举 \GPU Engine(*)；节流/降档时采样器不会启动，
+    /// 这里保持 false，引擎侧照常采样。
+    /// </summary>
+    public bool QueueGpuSamplerActive { get; set; }
+
     /// <summary>写取消文件后等待引擎在阶段边界退出的宽限秒数，超时则终止进程树。</summary>
     public int CancelGraceSeconds { get; set; } = 30;
 
@@ -203,7 +210,8 @@ public sealed class EngineRunner
         // V3.29.12：日志目录由调用方在派发时取一次传进来；TUI 中途改目录时，同一个 job 的引擎日志与
         // queue-<jobId>.log 不会各写各的。不传就用当前值（预检与测试沿用旧行为）。
         var jobLogDir = logDir ?? _logDir;
-        return _argumentBuilder.Build(batch, group, jobId, progressPath, resultPath, cancelPath, jobLogDir);
+        var suppressPureGpuObserve = QueueGpuSamplerActive && BatchSettingsEngineAdapter.IsPureGpuObserve(batch.Settings);
+        return _argumentBuilder.Build(batch, group, jobId, progressPath, resultPath, cancelPath, jobLogDir, suppressPureGpuObserve);
     }
 
     /// <summary>该组是否已注册到调度器（自检与 UI 用来区分"还没起来"和"已经在跑"）。</summary>
