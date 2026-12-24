@@ -1,7 +1,7 @@
 # 输出目录、产物清单与复盘报告规范
 
 > 版本：V3.23.0 规划
-> 状态：已实现（V3.29.129）：§3 报告目录（Central / SourceRoot / Custom 三模式 + `report-location.json` 持久化 `reportLocation`/`reportDirectory`）、§4 报告文件、CSV 45 列、统一事件信封、Run Summary 与 Review Bundle（含路径脱敏、媒体永不打包）已交付并在 `fbe-queue report` / `bundle` / TUI `Ctrl+B` 可用。2026-12-23 按 V3.29.128 复核（评审批次 1：脱敏覆盖正斜杠与 `file:///` 内嵌路径、机器名、用户名路径段；重生成清理 `logs/` 与 `manifests/`；`jobs.csv` 带 UTF-8 BOM；跳过项不计入体积与收益并单列 `skipped`；质量列按实际速率控制取值；视频清单验证级别按扁平布尔字段解析）。
+> 状态：已实现（V3.29.129）：§2.3 图片 `-OutputMode external|source`（源目录输出、`<base>.optimized.<ext>`、冲突预检与扫描排除，`Test-Image-Source-Output.ps1` 27 项回归）、§3 报告目录（Central / SourceRoot / Custom 三模式 + `report-location.json` 持久化 `reportLocation`/`reportDirectory`）、§4 报告文件、CSV 45 列、统一事件信封、Run Summary 与 Review Bundle（含路径脱敏、媒体永不打包）已交付并在 `fbe-queue report` / `bundle` / TUI `Ctrl+B` 可用。2026-12-23 按 V3.29.128 复核（评审批次 1：脱敏覆盖正斜杠与 `file:///` 内嵌路径、机器名、用户名路径段；重生成清理 `logs/` 与 `manifests/`；`jobs.csv` 带 UTF-8 BOM；跳过项不计入体积与收益并单列 `skipped`；质量列按实际速率控制取值；视频清单验证级别按扁平布尔字段解析）。
 > 基线校准：2026-12-04 按仓库 V3.22.1 复核更新；第一阶段（引擎层）实现计划见 docs/superpowers/plans/2026-12-04-v3.23.0-phase1-engine-layer.md。
 > 关联：`PRD-V3.23.0-MEDIA-QUEUE.md`、`V3.23.0-MEDIA-QUEUE-DESKTOP-PLAN.md`
 
@@ -41,7 +41,7 @@ CLI 的旧行为应保持兼容：视频 `external` 仍是默认；图片目前 
 
 ### 2.3 图片源目录输出的特殊要求
 
-当前 `Compress-Image.ps1` 使用单独 `OutputPath` 根目录，并禁止输出根与输入根相同或位于输入目录内。它尚未实现同目录输出。因此 V3.23 必须：
+**实现现状（V3.29.133 核对）**：该能力已落地——`Compress-Image.ps1` 支持 `-OutputMode external|source`（默认 external 保持兼容），`Get-ImageOutputTarget` 作为唯一输出路径 resolver，source 模式按每个源文件父目录生成 `<base>.optimized.<ext>`，扫描排除 `.optimized.*` / `*.image-batch.json` / partial 与报告目录，跨输入根冲突预检、按 JobId 清理 partial 与清单字段 `outputMode/source/output/runId/jobId` 均由 `Test-Image-Source-Output.ps1`（27 项）覆盖。以下保留原设计要求供对照：
 
 - 新增 `-OutputMode external|source`，默认 external 保持兼容。
 - 将 `Get-ImageOutputTarget` 改为唯一输出路径 resolver：在 source 模式按每个文件的父目录生成 `<base>.optimized.<ext>`，在 external 模式继续镜像相对目录。

@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 41
+# TEST-COUNT: 44
 
 <#
 .SYNOPSIS
@@ -672,6 +672,41 @@ try {
         $whatIf = Invoke-Compress @("-InputPath", $src, "-OutputPath", $outWhatIf, "-LogDirectory", (Join-Path $outWhatIf "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-WhatIf")
         $previewed = ($whatIf.Output -match 'anim\.gif\s+SKIPPED_ANIMATED_OR_MULTIPAGE')
         Add-Result "探测下放" "-WhatIf 预览仍在父进程探" "anim.gif=SKIPPED_ANIMATED_OR_MULTIPAGE" $(if ($previewed) { "预览已标出" } else { "预览未见该状态" }) $(if ($previewed) { "PASS" } else { "FAIL" })
+    }
+
+    # =======================================================================
+    # 用例 14：峰值锚点 top-K（V3.29.133）
+    #   字节最大不等于像素最多：噪声 900x900 Q100 约 1.3 MB 但只有 0.81 MP，
+    #   纯黑 3000x3000 Q75 只有约 106 KB 却有 9 MP。旧实现只探字节最大的噪声图，
+    #   峰值被低估；新实现按体积取前 8 个候选全部探测，必须选中 9 MP 的 big.jpg。
+    # =======================================================================
+    Test-Case "峰值锚点" {
+        $dir = New-CaseDir "peak-anchor"
+        $src = Join-Path $dir "src"
+        [void][IO.Directory]::CreateDirectory($src)
+        New-NoiseJpeg (Join-Path $src "noise.jpg") 900 900 80
+        $big = Join-Path $src "big.jpg"
+        Invoke-Vips @("black", ((ConvertTo-VipsPath $big) + "[Q=75]"), "3000", "3000") | Out-Null
+        $sizeNoise = (Get-Item -LiteralPath (Join-Path $src "noise.jpg")).Length
+        $sizeBig = (Get-Item -LiteralPath $big).Length
+        Add-Result "峰值锚点" "样本构造：噪声文件字节更大但像素更少" "noise 字节 > big 且 big 像素更大" ("noise={0:N0} B / big={1:N0} B" -f $sizeNoise, $sizeBig) $(if ($sizeNoise -gt $sizeBig) { "PASS" } else { "FAIL" })
+
+        $out = Join-Path $dir "out"
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-Quality", "70", "-MinGainPercent", "0", "-VipsPath", $script:Vips, "-MaxWorkers", "2", "-ExitWithCode")
+        $eventsFile = @(Get-ChildItem -LiteralPath (Join-Path $out "_logs") -Filter "events-image-*.jsonl" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1)
+        $anchorEvent = $null
+        if ($eventsFile.Count -eq 1) {
+            foreach ($line in @(Get-Content -LiteralPath $eventsFile[0].FullName -Encoding UTF8)) {
+                if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                $evt = $line | ConvertFrom-Json
+                if ([string]$evt.event -eq "workers-peak-anchored") { $anchorEvent = $evt; break }
+            }
+        }
+        $anchorName = if ($null -eq $anchorEvent) { "(无事件)" } else { [IO.Path]::GetFileName([string]$anchorEvent.anchor) }
+        $anchorCount = if ($null -eq $anchorEvent) { -1 } else { [int]$anchorEvent.anchorCount }
+        $anchorPeak = if ($null -eq $anchorEvent) { 0L } else { [long]$anchorEvent.peakBytes }
+        Add-Result "峰值锚点" "前 8 候选取最大像素峰值" "anchor=big.jpg 且 anchorCount=2" ("anchor={0} anchorCount={1} peak={2:N0} B" -f $anchorName, $anchorCount, $anchorPeak) $(if ($anchorName -eq "big.jpg" -and $anchorCount -eq 2 -and $run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
+        Add-Result "峰值锚点" "峰值覆盖 9 MP 而非只探 0.81 MP 噪声图" "peakBytes ≥ 160 MB" ("{0:N1} MB" -f ($anchorPeak / 1MB)) $(if ($anchorPeak -ge 160MB) { "PASS" } else { "FAIL" })
     }
 } finally {
     $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count

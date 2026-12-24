@@ -476,18 +476,27 @@ function Get-EffectiveWorkerCount([int]$Requested, [object[]]$Entries) {
     if ($maxPeak -le 0 -and $Entries.Count -gt 0) {
         # V3.29.29：探测已下放到处理环节，整批都还没有 Probe，上面这轮算不出峰值。
         # 直接退回 512MB 定值会让"整批大图"被明显高估并发（一个 1 亿像素的 TIFF 峰值远超定值）。
-        # 折中：只探"源文件最大"的那一个当锚点——一次 vipsheader 换一个真实量级的上限。
-        # 文件最大不等于像素最多，但比定值接近得多；上界仍由"空闲内存 45%"兜住。
-        $anchor = $null
-        foreach ($entry in $Entries) {
-            if ($null -eq $entry.Item -or $null -eq $entry.Item.File) { continue }
-            if ($null -eq $anchor -or [long]$entry.Item.File.Length -gt [long]$anchor.Item.File.Length) { $anchor = $entry }
-        }
-        if ($null -ne $anchor) {
-            $maxPeak = Get-ImagePeakBytes (Get-ImageProbe $anchor.Item.File.FullName)
-            if ($maxPeak -gt 0) {
-                Write-Log ("单 worker 峰值按最大源文件探测：{0}（{1}）" -f $anchor.Item.RelativePath, (Format-ByteSize $maxPeak)) "INFO" "workers-peak-anchored" @{ anchor = $anchor.Item.File.FullName; peakBytes = $maxPeak }
+        # 折中：按源文件体积取前 8 个候选全部探一次，取其中最大的单 worker 峰值当上界
+        # （V3.29.133）。只探体积最大的一张不够稳：无损/低压缩格式与高压缩 JPEG 混批时，
+        # 字节最大的未必是像素最多的那一张；多探几次 vipsheader 只花毫秒级，上界仍由
+        # "空闲内存 45%"兜住。
+        $anchorLimit = 8
+        $anchorCandidates = @($Entries | Where-Object { $null -ne $_.Item -and $null -ne $_.Item.File } | Sort-Object @{ Expression = { [long]$_.Item.File.Length }; Descending = $true } | Select-Object -First $anchorLimit)
+        $anchorCount = 0
+        $anchorPeak = $null
+        $anchorPeakBytes = 0L
+        foreach ($candidate in $anchorCandidates) {
+            $anchorCount++
+            $candidateProbe = Get-ImageProbe $candidate.Item.File.FullName
+            $candidatePeak = Get-ImagePeakBytes $candidateProbe
+            if ($candidatePeak -gt $anchorPeakBytes) {
+                $anchorPeakBytes = $candidatePeak
+                $anchorPeak = $candidate
             }
+        }
+        if ($anchorPeakBytes -gt 0 -and $null -ne $anchorPeak) {
+            $maxPeak = $anchorPeakBytes
+            Write-Log ("单 worker 峰值按体积前 {0} 候选探测：{1}（{2}）" -f $anchorCount, $anchorPeak.Item.RelativePath, (Format-ByteSize $maxPeak)) "INFO" "workers-peak-anchored" @{ anchor = $anchorPeak.Item.File.FullName; peakBytes = $maxPeak; anchorCount = $anchorCount; anchorLimit = $anchorLimit }
         }
     }
     if ($maxPeak -le 0) { $maxPeak = [long]$script:PeakFloorBytes }

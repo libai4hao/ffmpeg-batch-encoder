@@ -38,7 +38,7 @@
 | 多片源质量统计曲线（实拍/电影/动漫/MMD/HDR） | 待验 | `Compare-Quality-Curve.ps1` 单条源可用；AMF CQP 与 x265 CRF 不做数字映射，按真实质量指标、体积、速度与硬件负载比较 |
 | GpuUtilDownshift 对输出质量的影响评估 | 部分 | V3.29.127 起 RunReport 已把资源节流（`thermal-*` / `gpu-util-pause|wait|duty*`）与主动降质（`gpu-util-downshift` / `low-gain-retry`）分开计数并落 `settings-snapshot.json`；用真实片源量化降档前后 VMAF/SSIM/体积/速度仍待验 |
 | 完整解码校验线程三档对比（固定 4 / 固定 8 / 自动） | 已验（V3.29.132） | 见 §3.1：i5-13400F（16 逻辑核）上自动档归一化为 4 线程，峰值工作集 377.6 MB、耗时 13.38 s；固定 8 线程 554.0 MB / 9.82 s；FFmpeg 默认全核 849.6 MB / 9.06 s。默认保持资源优先，速度优先可显式 `-VerifyThreads 8` |
-| 源文件读锁本地 NTFS 与 SMB 共享实测 | 已验（V3.29.132） | 见 §3.2：`Test-Watchdog-Cancel-Lock.ps1` 45 项在本地 NTFS 与 `\\127.0.0.1\C$` 映射的 SMB 共享均全过；编码期写/删/改名被共享冲突挡住、读取正常，发布跳过二次哈希，结束后释放；源被写占用时记 `source-lock-unavailable` 并走既有失败/回退路径 |
+| 源文件读锁本地 NTFS 与 SMB 共享实测 | 已验（V3.29.132） | 见 §3.2：`Test-Watchdog-Cancel-Lock.ps1`（当时 45 项，现 48 项）在本地 NTFS 与 `\\127.0.0.1\C$` 映射的 SMB 共享均全过；编码期写/删/改名被共享冲突挡住、读取正常，发布跳过二次哈希，结束后释放；源被写占用时记 `source-lock-unavailable` 并走既有失败/回退路径 |
 
 ### 3.1 完整解码校验线程三档实测（V3.29.132，2026-12-24）
 
@@ -90,7 +90,8 @@
 | 108MP 灰度 | 4 | 4 | 741.4 MB | 4.50 s | 8/8 SUCCESS |
 | 108MP 灰度 | 8 | 5（内存上限 0.90 GB/worker） | 967.3 MB | 4.45 s | 8/8 SUCCESS |
 
-**结论**：超过 100MP 的 108MP JPEG 在 16 逻辑核 / 32 GB 机器上可正常完成完整解码验证；多 worker 时整树峰值近似线性，扣除父进程约 180 MB 后单 worker 约 150–185 MB。当前 `Get-ImagePeakBytes`（像素×通道×样本字节×8 + 96 MB）对 JPEG 流式路径明显保守：公式给 48MP 1.17 GB、108MP RGB 2.51 GB、108MP 灰度 0.90 GB，实际整树峰值最高不到 1 GB；因此本机 108MP RGB 请求 4 worker 会被内存上限钳到 1。合成 sines 图只覆盖 JPEG 流式读写，不能代表 TIFF/PNG 全图、随机访问或其它解码器的最坏峰值；本轮不调整公式，后续若需放宽大图并发，应先按格式/访问路径补测后再校准。
+**结论**：超过 100MP 的 108MP JPEG 在 16 逻辑核 / 32 GB 机器上可正常完成完整解码验证；多 worker 时整树峰值近似线性，扣除父进程约 180 MB 后单 worker 约 150–185 MB。当前 `Get-ImagePeakBytes`（像素×通道×样本字节×8 + 96 MB）对 JPEG 流式路径明显保守：公式给 48MP 1.17 GB、108MP RGB 2.51 GB、108MP 灰度 0.90 GB，实际整树峰值最高不到 1 GB；因此本机 108MP RGB 请求 4 worker 会被内存上限钳到 1。合成 sines 图只覆盖 JPEG 流式读写，不能代表 TIFF/PNG 全图、随机访问或其它解码器的最坏峰值；本轮不调整公式，后续若需放宽大图并发，应先按格式/访问路径补测后再校准。V3.29.133 起并发峰值锚点改为按源文件体积取前 8 个候选全部探测、取最大单 worker 峰值（`workers-peak-anchored` 事件补 `anchorCount`/`anchorLimit`），避免"字节最大不等于像素最多"造成内存上界低估。
+
 ### 3.4 校验耗时占比实测（V3.29.132，2026-12-24）
 
 **环境**：DESKTOP-QNJBKK8（i5-13400F / 16 逻辑核 / 32 GB），Windows 11，FFmpeg 2026-11-11 full build，`-VerifyThreads` 默认自动（4 线程）。**样本**：`testsrc2` + `sine` 合成 H.264/AAC（`-preset veryfast -crf 18`），4 个文件：1080p30 30 s（32.9 MB）、60 s（65.9 MB）、120 s（131.7 MB）、2160p30 20 s（79.2 MB）。**命令**：`Compress-Video.ps1 -InputPath <src> -OutputPath <out> -Profile movie -Encoder <x265|auto> -Preset medium -MinGainPercent 0 -LowGainRetries 0 -Thumbnail none -NoProgress -NoColor -ExitWithCode`；默认预估采样（8 s × 最多 3 点，<10 分钟短片按 V3.29.132 降为 1 点），完整解码校验开启。
@@ -101,6 +102,7 @@
 | auto → amf-hevc | 4/4 SUCCESS | 51.0 s | 22.0 s | 24.6 s | 52.8% | 53.1 / 53.4 / 55.8 / 46.1% |
 
 **结论**：CPU x265 慢编码时校验占比 9.7%（低于 15% 决策阈值）；硬件 AMF 快编码时校验 24.6 s 已超过编码 22.0 s，占比 52.8%（逐文件 46.1–55.8%），明显超过阈值。编码/校验重叠流水线（单待校验槽位）对 `auto/amf-hevc` 快编码批次的收益明确（粗略估算纯编码+校验墙钟可从 46.5 s 降到约 27 s，另加探针/哈希开销），对纯 x265 归档批次收益有限。建议下一步按“可选开关，快编码路径优先启用，或在观察到 verifySharePercent 持续 >15% 后开启”设计；峰值负载、临时盘占用和状态复杂度会上升，本轮不直接实现重叠。口径说明：`verifySharePercent` 只统计新编码文件的结构 + 完整解码验证，不含 `-VerifyExistingDecode` 对既有产物的复验时间。
+
 ## 4. 清单、历史目录与队列
 
 | 验证项 | 状态 | 证据 / 备注 |

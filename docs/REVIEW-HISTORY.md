@@ -36,6 +36,7 @@
 | V3.29.131 | 外部性能评审（V3.29.128 源码；6.1.1 单核复刻进度读取循环）+ 本机复核 | P0 成立：编码中温控/GPU 看门狗写在 `Wait(1000)` 无进度分支，`-stats_period` 默认 1 秒时依赖毫秒级时序才触发；P1 取消缺口（校验无 `-PollCancel`、预估采样带 `-Quiet` 不受检查）、默认 hash 双读成立；P1 校验线程已由 V3.29.130 落地；P2 三项留观察 | P0、P1-1、P1-3 落地（时间片读循环与 `-Quiet` 武装、校验/采样取消收口、源文件读锁省二次哈希），新增 `Test-Watchdog-Cancel-Lock.ps1` 45 项；P2 留待统计，见文末 §V3.29.131 |
 | V3.29.132 | V3.29.131 复核 P2 可代码化项（用户选定范围） | P2-1 短片采样降档与历史吞吐量、P2-2 校验耗时占比统计前置、P2-3 队列/引擎 GPU 采样互斥；重叠流水线本身与真机实测仍待后续 | 三项代码化项全部落地，`Test-Estimate-Sampling` 43 项、`Test-Media-Contract` 70 项、`selftest` 核心 296 / 含引擎 319，见文末 §V3.29.132 |
 | V3.29.132 复核实测 | 近期代码改动审阅（`557ac78` / `86302c5` / `eacbfd2`）+ 本机真实 ffmpeg 校验耗时统计 | 取消边界 3 处竞态/多余派发、纯 GPU 观测仍下发调参参数；AMF 校验占比 52.8% 远超 15% 阈值、x265 9.7% | 4 项修复 + 回归 45→48 项；实测写入 `docs/ENV-VERIFICATION-MATRIX.md` §3.4，重叠流水线留待按新证据立项 |
+| V3.29.133 待办收尾 | 按评审推荐执行低成本项：图片峰值锚点 top-8、文档一致性修正 | 图片 anchor 只探字节最大一张可能低估大像素文件峰值；`OUTPUT-AND-REVIEW-ARTIFACTS` §2.3 仍称未实现 source 输出 | anchor 改探体积前 8 候选取最大峰值；`Test-Image-Regression` 41→44 项；文档陈旧/空行/BOM 修正，重叠流水线等后续项未动 |
 
 ## 2. 仍开放的问题（截至 V3.22.1）
 
@@ -1647,6 +1648,7 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - **实测补充（100MP 大图与多 Worker 内存曲线）**：用 `vips 8.18.8` 合成 48MP RGB（8000×6000，3-band）、108MP RGB（12000×9000，3-band）、108MP 灰度（12000×9000，1-band）JPEG 各 8 张，在 DESKTOP-QNJBKK8（i5-13400F / 16 逻辑核 / 32 GB，空闲约 10.1–10.4 GB）用 `Compress-Image.ps1 -Profile photo -Quality 70 -MinGainPercent 0 -MaxWorkers N` 实测并把每 ~10 ms 采样的进程树峰值写成 §3.3：48MP RGB 有效 1/2/3 worker 整树 251.3/531.6/621.1–674.5 MB；108MP RGB 有效 1 worker 306.1 MB（请求 4 被 2.51 GB 估算钳到 1），8/8 SUCCESS + FULL_DECODE；108MP 灰度有效 1/2/4/5 worker 233.3/503.5/741.4/967.3 MB，单 worker 增量约 150–185 MB。当前公式（像素×通道×样本×8 + 96 MB）对 JPEG 流式路径明显保守（公式 48MP 1.17 GB、108MP RGB 2.51 GB、108MP 灰度 0.90 GB/worker），本轮不改公式，TIFF/PNG/旋转缩放等路径留待补测后再决定是否校准；验证矩阵第 28/30 行改为已验（V3.29.132）。
 
 **仍未做**：编码与校验重叠流水线实现（本轮实测 AMF 占比 52.8% 已过阈值，待用户确认是否按单槽位方案立项）；真实远端 SMB 共享断链/重连及 Replace 回退；超过 100MP 的非 JPEG 路径（TIFF/PNG/EXIF 旋转/缩放）内存峰值与公式校准；V3.29.130 图片 anchor top-K 等遗留项。
+
 ## V3.29.132 复核实测：近期代码审阅修正与校验耗时占比收集（2026-12-24）
 
 **范围**：审阅 V3.29.131（`557ac78`）与 V3.29.132（`86302c5`）的代码改动（含 `eacbfd2` 测试加固），并用真实 ffmpeg 批次采集 `validation-timing` / `verifySharePercent`。
@@ -1662,3 +1664,14 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 **回归**：`Test-Watchdog-Cancel-Lock.ps1` 45→48 项（新增 D1 预取消不白起进程、D2 采样单点成功后取消仍报失败、D3 归因/音频兜底取消短路），本机 48/48 PASS（37.5 s）；`dotnet build` 0 警告 0 错误；`selftest --strict-skip` 296 PASS / 0 FAIL。
 
 **校验耗时占比实测（真实 ffmpeg，DESKTOP-QNJBKK8）**：4 个合成 H.264/AAC 样片（1080p30 30/60/120 s + 2160p30 20 s），`-Profile movie -Preset medium -MinGainPercent 0 -LowGainRetries 0 -Thumbnail none`，默认 4 线程校验。x265：编码 171.7 s / 校验 18.4 s / 批次 204.6 s，`verifySharePercent=9.7%`（逐文件 9.3–10.6%）；auto（全部走 amf-hevc）：编码 22.0 s / 校验 24.6 s / 批次 51.0 s，`verifySharePercent=52.8%`（逐文件 46.1–55.8%）。数据与复现命令写入 `docs/ENV-VERIFICATION-MATRIX.md` §3.4。**决策**：AMF 快编码批次明显超过 15% 阈值，单待校验槽位重叠流水线有明确收益（纯编码+校验理想墙钟约 46.5→27 s）；纯 x265 归档批次收益有限，下一步可按“可选开关 + 快编码优先”设计，本轮不实现。`verifySharePercent` 不含 `-VerifyExistingDecode` 既有产物复验时间。
+## V3.29.133 待办收尾：图片峰值锚点 top-8 与文档一致性修正（2026-12-24）
+
+按 2026-12-24 待办评估推荐，先落地两项低成本高确定性工作；编码/校验重叠流水线、图片公式校准与真机矩阵项不在本轮。
+
+**改动**：
+
+- **图片峰值锚点 top-8（`lib/image/ImageWorker.ps1`）**：`Get-EffectiveWorkerCount` 在整批 `Probe` 为空时不再只探源文件字节最大的一张，而是按 `File.Length` 取前 8 个候选全部 `Get-ImageProbe`，取其中最大的单 worker 峰值；`workers-peak-anchored` 事件补 `anchorCount` / `anchorLimit`，`anchor` 记实际取得最大峰值的候选。原因：压缩率高的噪声 JPEG 可能字节很大但像素较少，纯黑/低压缩大图反而字节小像素多，单锚点会低估内存上界。`Compress-Image.ps1` 注释同步。
+- **回归（`Test-Image-Regression.ps1`）**：新增“峰值锚点”用例，合成 900×900 Q100 噪声 JPEG（约 1.3 MB、0.81 MP）与 3000×3000 纯黑 JPEG（约 106 KB、9 MP），`-MaxWorkers 2` 跑真实批次并断言 `anchor=big.jpg`、`anchorCount=2`、`peakBytes ≥ 160 MB`；13→14 组、41→44 项，本机 44/44 PASS。
+- **文档一致性修正**：`docs/OUTPUT-AND-REVIEW-ARTIFACTS.md` §2.3 状态改为已实现 `-OutputMode external|source` 并保留原设计要求对照；`docs/ENV-VERIFICATION-MATRIX.md` §3.3 补锚点说明、标题空行、§3.2 45 项标注为当时值（现 48）；`docs/REVIEW-HISTORY.md` 标题空行；`VERSION.txt` 去掉上一轮误加的 UTF-8 BOM；README/CODE-MAP 同步图片回归计数与锚点描述。
+
+**仍未做**：编码/校验重叠流水线实现（AMF 52.8% 已过阈值，待按单校验槽位做完整设计/实现）；超过 100MP 非 JPEG 路径补测与图片内存公式校准；真实远端 SMB 断链、exFAT、便携包异地 Windows 等真机矩阵项；真实素材质量基准与 `-LowGainRetries 0` 评估；`X265Pools` 线程预算指纹解耦；ISSUES P-002 本机 HEVC 缩略图。
