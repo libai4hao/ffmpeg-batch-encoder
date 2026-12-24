@@ -17,7 +17,7 @@
 | 真实跨卷 NTFS 发布（新文件 / 覆盖自动回退 / 清单事务） | 已验（V3.29.123） | `Test-Publish-RealVolume.ps1`：系统盘临时目录 → 另一块 NTFS 卷（本机 E:），3/3 PASS；覆盖发布真实触发 `publish-replace-fallback` 后落盘，无 `.fbe-stage-*` / `.fbe-bak-*` / `.fbe-mbak-*` 残留 |
 | 真实 FAT32 同卷发布与回退（同卷新文件 / 同卷覆盖 / 强制回退 / 跨卷 → FAT / 清单事务） | 已验（V3.29.123） | `Test-Publish-RealVolume.ps1`：FAT32 可移动卷（本机 F:），5/5 PASS。实测修正：Windows 11 上 FAT32 的 `[IO.File]::Replace` 实际成功，同卷覆盖不走回退；真实回退由"同卷 + ForceFallback"与"跨卷 → FAT"两条用例覆盖 |
 | 真实 exFAT 卷 | 待验 | 需要 exFAT 移动盘；`Test-Publish-RealVolume.ps1` 已认 exFAT（`-FatRoot` 可指定） |
-| SMB / 网络共享（含断链与失败恢复） | 待验 | 本轮环境没有 SMB 共享；`Test-Fault-Injection.ps1` 的 UNC 断链只覆盖失败路径，不覆盖 Replace 不支持时的回退 |
+| SMB / 网络共享（含断链与失败恢复） | 待验（源文件读锁共享语义已验） | `Test-Fault-Injection.ps1` 的 UNC 断链只覆盖失败路径，不覆盖 Replace 不支持时的回退；源文件读锁本地 NTFS 与 SMB 环回共享已验，见 §3.2；真实远端共享断链/重连仍未验 |
 | 便携包异地另一台 Windows 实机 | 待验（P0-08） | 用 `Verify-Bundle-OnNewMachine.ps1` 在新机器跑一遍即闭环；见 `docs/ARCHITECTURE-V3.30.md` §0 R4 |
 
 ## 2. 图片子系统
@@ -38,6 +38,7 @@
 | 多片源质量统计曲线（实拍/电影/动漫/MMD/HDR） | 待验 | `Compare-Quality-Curve.ps1` 单条源可用；AMF CQP 与 x265 CRF 不做数字映射，按真实质量指标、体积、速度与硬件负载比较 |
 | GpuUtilDownshift 对输出质量的影响评估 | 部分 | V3.29.127 起 RunReport 已把资源节流（`thermal-*` / `gpu-util-pause|wait|duty*`）与主动降质（`gpu-util-downshift` / `low-gain-retry`）分开计数并落 `settings-snapshot.json`；用真实片源量化降档前后 VMAF/SSIM/体积/速度仍待验 |
 | 完整解码校验线程三档对比（固定 4 / 固定 8 / 自动） | 已验（V3.29.132） | 见 §3.1：i5-13400F（16 逻辑核）上自动档归一化为 4 线程，峰值工作集 377.6 MB、耗时 13.38 s；固定 8 线程 554.0 MB / 9.82 s；FFmpeg 默认全核 849.6 MB / 9.06 s。默认保持资源优先，速度优先可显式 `-VerifyThreads 8` |
+| 源文件读锁本地 NTFS 与 SMB 共享实测 | 已验（V3.29.132） | 见 §3.2：`Test-Watchdog-Cancel-Lock.ps1` 45 项在本地 NTFS 与 `\\127.0.0.1\C$` 映射的 SMB 共享均全过；编码期写/删/改名被共享冲突挡住、读取正常，发布跳过二次哈希，结束后释放；源被写占用时记 `source-lock-unavailable` 并走既有失败/回退路径 |
 
 ### 3.1 完整解码校验线程三档实测（V3.29.132，2026-12-24）
 
@@ -53,6 +54,25 @@
 | FFmpeg 默认（对照） | 0（不传 `-threads`） | 9.06 s | 70.53 s | 849.6 MB | 7.76 |
 
 **结论**：当前默认自动档在 13400F 上等于 4 线程，峰值工作集比 8 线程低约 47%、比 FFmpeg 全核低约 56%，进程 CPU 总时间少约 28% / 46%，代价是耗时多约 37% / 48%。默认保持 4 线程符合资源优先定位；需要缩短校验停顿时可显式 `-VerifyThreads 8` 作折中，不建议默认使用 `-VerifyThreads 0`（全核）。
+### 3.2 源文件读锁本地 NTFS 与 SMB 共享实测（V3.29.132，2026-12-24）
+
+**环境**：DESKTOP-QNJBKK8，Windows 11；本地 NTFS 用 `C:\Users\li\AppData\Local\Temp\` 下的独立空目录；SMB 共享用 `net use X: \\127.0.0.1\C$ /persistent:no` 映射本机默认管理共享（Windows SMB 环回，走 SMB 重定向器与服务端共享模式检查；不是独立远端 NAS）。
+
+**方法**：两边各跑一遍 `pwsh -NoProfile -File .\Test-Watchdog-Cancel-Lock.ps1 -WorkDirectory <独立空目录>`（SMB 侧用 `X:\...` 并 `-KeepWorkDirectory`），重点看 C1/C2 源文件读锁断言；另用独立探针对同一套 FileShare 语义做手动检查（写/删/改名、只读打开、释放后写入、已有写占用时能否取得读锁）。
+
+| 检查项 | 本地 NTFS | SMB（`\\127.0.0.1\C$` 环回） |
+|---|---|---|
+| 45 项回归（P0/P1-1/P1-3） | 45/45 PASS（36.6 s） | 45/45 PASS（51.8 s） |
+| C1 编码期间第二句柄写入 | 共享冲突被拒 | 共享冲突被拒 |
+| C1 发布前跳过二次哈希（`publish-source-rehash-skipped`） | 有 | 有 |
+| C1 批次结束后源文件重新可写 | 是 | 是 |
+| C2 源被写占用时读锁获取 | 失败，记 `source-lock-unavailable` | 失败，记 `source-lock-unavailable` |
+| C2 失败后无 partial/已发布残留 | 通过 | 通过 |
+| 手动探测：删除 / 改名在读锁期间 | 均被拒（共享冲突） | 均被拒（共享冲突） |
+| 手动探测：读锁期间只读打开 | 允许 | 允许 |
+| 手动探测：已有写占用时尝试 FileShare.Read 读锁 | 被拒（共享冲突） | 被拒（共享冲突） |
+
+**结论**：源文件读锁依赖的 Windows 共享模式语义在本地 NTFS 与 SMB 重定向器上表现一致，默认 `resumeFingerprint=hash` 路径可以按现状保留；远程共享断链/重连、不同 SMB 服务端实现仍需真实远端环境再验，不改变矩阵中“SMB / 网络共享（含断链与失败恢复）待验”的总体状态。
 ## 4. 清单、历史目录与队列
 
 | 验证项 | 状态 | 证据 / 备注 |

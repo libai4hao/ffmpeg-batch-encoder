@@ -8,6 +8,7 @@
   - **P2-3 队列/引擎 GPU 采样互斥**：`BatchSettingsEngineAdapter` 新增 `IsPureGpuObserve` / `RequiresEngineGpuControlSampling`，`EngineArgumentBuilder` / `EngineRunner` 支持 `suppressPureGpuObserve`（纯观测且队列采样活跃时不派发 `-GpuUtilObserve`）；`QueueService.Gpu.cs` 在控制采样批次跳过队列侧采样器并提示，纯观测队列采样时提示引擎不再派发 observe。
   - **测试与文档**：`Test-Estimate-Sampling.ps1` 42→43 项（短片降档/599 秒边界/阈值覆盖/600 秒不降）；`Test-Media-Contract.ps1` 69→70 项（校验耗时统计链路静态契约）；`selftest` 核心 294→296（GPU 采样互斥 2 项）、含引擎 317→319；README / queue README / CODE-MAP / QUICKSTART / ARCHITECTURE / CLI 文档 / VERSION / REVIEW-HISTORY 同步。
   - **校验线程实测回填**：13400F（16 逻辑核）上以 60 秒 4K HEVC Main10 样片实测完整解码校验三档，自动（`-1` → 4 线程）13.38 s / 峰值工作集 377.6 MB，固定 4 线程 13.45 s / 377.7 MB，固定 8 线程 9.82 s / 554.0 MB，FFmpeg 默认全核（`-VerifyThreads 0`）9.06 s / 849.6 MB；默认保持 4 线程，速度优先可显式 8 线程，结果回填 `docs/ENV-VERIFICATION-MATRIX.md` §3.1。
+  - **源文件读锁实测回填**：`Test-Watchdog-Cancel-Lock.ps1` 45 项在本机 NTFS 与 `net use X: \\127.0.0.1\C$` 映射的 SMB 环回共享均 45/45 PASS；编码期写/删/改名被共享冲突拦截、只读读取正常、发布跳过二次哈希、批次结束释放，源被写占用时记 `source-lock-unavailable` 走既有路径；结果回填 `docs/ENV-VERIFICATION-MATRIX.md` §3.2，真实远端共享断链/重连仍待验。
 
 ### 交付
 
