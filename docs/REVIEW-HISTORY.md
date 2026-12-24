@@ -1710,4 +1710,4 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 
 **测试与文档**：`Test-Image-Regression.ps1` 峰值锚点断言从 `peakBytes ≥ 160 MB` 改为精确核对 `3000×3000×1×1×2 + 96 MB = 118,663,296 B（113.2 MB）`，保持 14 组 / 44 项；`docs/ENV-VERIFICATION-MATRIX.md` §3.3 追加单 worker 与多 worker 全表及校准结论并更新 §2 状态行；`Compress-Image.ps1`、README、`docs/CODE-MAP.md`、`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`、`VERSION.txt`、`CHANGELOG.md` 同步公式口径与版本说明。本机 `Test-Image-Regression.ps1`、`Test-Docs-Consistency.ps1` 与全量流水线通过后推送。
 
-**未做**：32-bit float / >100MP 16-bit / ICC 色彩转换路径补测；按 Loader 或 BandFormat 细分系数；其他真机矩阵项仍按原待办保留。
+**补充实测（同日）**：32-bit float（24/48MP TIFF 直接写与缩放）、108MP 16-bit（TIFF/PNG 直接写与转 JPEG/缩放）、48MP JPEG + sRGB ICC（直接写与缩放）与 24MP float 2 worker：最坏单 worker 为 48MP ICC 缩放 131.1 MB（0.95×原始栅格），多 worker float 均摊 178.4 MB（0.65×），其余 0.25–0.72×，全部未超过此前 1.11×；`PeakBytesPerSampleFactor=2` 无需调整，表格写入 `docs/ENV-VERIFICATION-MATRIX.md` §3.3。**顺带发现**：`-MaxLongEdge` 走 `vips thumbnail` 会把 `ushort` 源输出成 `uchar`，16-bit PNG 同容器缩放被现有位深校验判 FAILED，TIFF→PNG 容器变化则静默降为 8-bit；属独立行为问题，本轮只记录未改代码。**未做**：按 Loader 或 BandFormat 细分系数；16-bit + `-MaxLongEdge` 位深保持修复与回归；CMYK/显式 ICC 色彩转换路径与其他真机矩阵项仍按原待办保留。

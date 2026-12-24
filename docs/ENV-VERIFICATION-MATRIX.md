@@ -25,7 +25,7 @@
 | 验证项 | 状态 | 证据 / 备注 |
 |---|---|---|
 | XMP / IPTC / GainMap 等元数据保留情况 | 待验 | 现有 `Test-Image-Metadata.ps1` 只覆盖 EXIF 常用标签与灰度/CMYK/alpha |
-| 超过 100MP 的超大图片 | 已验（V3.29.132 JPEG；V3.29.135 TIFF/PNG/缩放） | 见 §3.3：12000×9000（108MP）JPEG 8/8 SUCCESS + FULL_DECODE；V3.29.135 补测 108MP TIFF/PNG 直接写与缩放（2/2 SUCCESS）、48MP TIFF/PNG/EXIF 旋转/alpha flatten 与 24MP 16-bit（TIFF/PNG），均完成完整解码验证；大图仍以合成样本为主 |
+| 超过 100MP 的超大图片 | 已验（V3.29.132 JPEG；V3.29.135 TIFF/PNG/缩放） | 见 §3.3：12000×9000（108MP）JPEG 8/8 SUCCESS + FULL_DECODE；V3.29.135 补测 108MP TIFF 直接写/缩放与 PNG→JPEG/缩放（2/2 SUCCESS）、48MP TIFF/PNG/EXIF 旋转/alpha flatten、24MP 16-bit、32-bit float 与 ICC 路径，均完成完整解码验证；大图仍以合成样本为主 |
 | 长路径、UNC、索引色 PNG | 待验 | |
 | 大图片 × 多 Worker 内存曲线 | 已验（V3.29.135，JPEG/TIFF/PNG/旋转/缩放/16-bit） | 见 §3.3：V3.29.132 JPEG 曲线 48MP RGB 1/2/3 worker 整树峰值 251/532/621 MB；V3.29.135 按 TIFF/PNG/EXIF 旋转/缩放/16-bit 实测把公式从像素×8 校准为 `像素×通道×样本字节×2 + 96 MB`（最坏单 worker 约 1.1×原始栅格，留约 2 倍余量）：48MP RGB 估 370.7 MB、108MP RGB 估 714.0 MB（旧 2.51 GB 会把请求 4 钳到 1）、108MP 灰度 302.0 MB。本机约 10.4 GB 空闲下 108MP RGB 请求 4 不再被内存钳制；默认 `-MaxWorkers 1` 不变 |
 | HEIC / JXL / AVIF 真实素材验证 | 待验 | HEIC/JXL 当前明确不支持；AVIF 只有合成样本回归 |
@@ -123,7 +123,27 @@
 | 48MP PNG→JPEG，请求 2 | 2 | 490.6 MB | 305.1 MB | 8/8 SUCCESS |
 | 48MP PNG 缩放 4096，请求 2 | 2 | 524.6 MB | 338.6 MB | 8/8 SUCCESS |
 
-**公式校准结论（V3.29.135）**：按原始栅格字节 `P = 宽 × 高 × 通道 × 样本字节` 对照，实测最坏单 worker `workerOnly` 为 1.01–1.11×P（24MP 16-bit TIFF 缩放 138.1 / 137.3 = 1.01；48MP TIFF 缩放 3 worker 均摊 456.2 / 3 = 152.1 / 137.3 = 1.11；108MP TIFF 缩放 203.1 / 309.0 = 0.66）。原 `PeakBytesPerSampleFactor=8` 对 TIFF/PNG/旋转/缩放/16-bit 全部路径高估约 2.4–8 倍，公式给 48MP 1.17 GB、108MP RGB 2.51 GB、108MP 灰度 0.90 GB，明显高于实测。校准为 `width×height×bands×sampleBytes×2 + 96 MB`（`PeakBytesPerSampleFactor` 8→2；`PeakProcessOverheadBytes` / `PeakFloorBytes` / `DiskHeadroomRatio` 不变）：2 倍系数对应约 1.8 倍于实测最坏的余量，96 MB 覆盖进程与结构开销。新公式下 48MP RGB 估 370.7 MB、108MP RGB 估 714.0 MB、108MP 灰度估 302.0 MB、24MP 16-bit 估 370.7 MB；整树实测最高为 48MP TIFF 缩放 3 worker 的 640.9 MB（含父进程约 185 MB）和 108MP TIFF 缩放单 worker 的 375.6 MB（workerOnly 203.1 MB）。行为变化：按本机约 10.4 GB 空闲物理内存 × 45% 计，108MP RGB 的允许并发从旧公式 1 个（请求 4 被钳到 1）变为约 6 个（受 `-MaxWorkers` 与 CPU 上限约束，请求 4 时生效 4）；48MP RGB 从 3 个变为 CPU 上限 8 个；默认 `-MaxWorkers 1` 与 45% 内存上限不变，总占用仍由该预算兜底，因此会提高大图批次的并发与总吞吐，也会同步抬高实际总内存占用。未测的 32-bit float、>100MP 16-bit、ICC 色彩转换等路径仍保留 2 倍余量；若后续实测单 worker 超过 2×P，再按 BandFormat 或 Loader 分档。校准同步 `Test-Image-Regression.ps1` 峰值锚点断言（9MP 灰度（1-band）= 3000×3000×1×1×2 + 96 MB = 118,663,296 B（113.2 MB），替换旧的 ≥160 MB 阈值；用例/断言数仍 14 组 / 44 项），并更新 `Compress-Image.ps1`、README、CODE-MAP、IMAGE-COMPRESSION-PROJECT-PLAN 的公式口径。
+**公式校准结论（V3.29.135）**：按原始栅格字节 `P = 宽 × 高 × 通道 × 样本字节` 对照，实测最坏单 worker `workerOnly` 为 1.01–1.11×P（24MP 16-bit TIFF 缩放 138.1 / 137.3 = 1.01；48MP TIFF 缩放 3 worker 均摊 456.2 / 3 = 152.1 / 137.3 = 1.11；108MP TIFF 缩放 203.1 / 309.0 = 0.66）。原 `PeakBytesPerSampleFactor=8` 对 TIFF/PNG/旋转/缩放/16-bit 全部路径高估约 2.4–8 倍，公式给 48MP 1.17 GB、108MP RGB 2.51 GB、108MP 灰度 0.90 GB，明显高于实测。校准为 `width×height×bands×sampleBytes×2 + 96 MB`（`PeakBytesPerSampleFactor` 8→2；`PeakProcessOverheadBytes` / `PeakFloorBytes` / `DiskHeadroomRatio` 不变）：2 倍系数对应约 1.8 倍于实测最坏的余量，96 MB 覆盖进程与结构开销。新公式下 48MP RGB 估 370.7 MB、108MP RGB 估 714.0 MB、108MP 灰度估 302.0 MB、24MP 16-bit 估 370.7 MB；整树实测最高为 48MP TIFF 缩放 3 worker 的 640.9 MB（含父进程约 185 MB）和 108MP TIFF 缩放单 worker 的 375.6 MB（workerOnly 203.1 MB）。行为变化：按本机约 10.4 GB 空闲物理内存 × 45% 计，108MP RGB 的允许并发从旧公式 1 个（请求 4 被钳到 1）变为约 6 个（受 `-MaxWorkers` 与 CPU 上限约束，请求 4 时生效 4）；48MP RGB 从 3 个变为 CPU 上限 8 个；默认 `-MaxWorkers 1` 与 45% 内存上限不变，总占用仍由该预算兜底，因此会提高大图批次的并发与总吞吐，也会同步抬高实际总内存占用。当时未测的 32-bit float、>100MP 16-bit、ICC 路径已于同日补测（见下）：最坏单 worker 仍不超过 1.0×P，2 倍系数无需调整；仍未覆盖 CMYK/显式 ICC 色彩转换等路径，若后续实测单 worker 超过 2×P，再按 BandFormat 或 Loader 分档。校准同步 `Test-Image-Regression.ps1` 峰值锚点断言（9MP 灰度（1-band）= 3000×3000×1×1×2 + 96 MB = 118,663,296 B（113.2 MB），替换旧的 ≥160 MB 阈值；用例/断言数仍 14 组 / 44 项），并更新 `Compress-Image.ps1`、README、CODE-MAP、IMAGE-COMPRESSION-PROJECT-PLAN 的公式口径。
+
+**补充实测：32-bit float / >100MP 16-bit / ICC（V3.29.135，2026-12-25）**：继续补测公式校准后标为“未测”的路径，环境与采样方法同上。样本：① 32-bit float TIFF（`vips cast ... float`，24MP 6000×4000 3-band 与 48MP 8000×6000 3-band，`BandFormat=float`，样本字节 4，原始栅格 P=274.7 MB / 549.3 MB）；② 108MP 16-bit（12000×9000 3-band `ushort` TIFF/PNG，样本字节 2，P=618.0 MB；PNG 用显式 `-TargetFormat JPEG` 走成功转换路径）；③ 48MP JPEG 注入系统 sRGB ICC（3144 B，`icc-profile-data` 确认，keep=all 不转换色彩）。
+
+| 路径（单 worker，除非注明） | 结果 | 整树峰值 | workerOnly 峰值 | 占原始栅格 P |
+|---|---|---:|---:|---:|
+| 24MP 32-bit float TIFF 直接写 | 4/4 SUCCESS | 328.0 MB | 149.4 MB | 0.54× |
+| 24MP 32-bit float TIFF 缩放 4096 | 4/4 SUCCESS | 379.7 MB | 199.1 MB | 0.72× |
+| 48MP 32-bit float TIFF 直接写 | 4/4 SUCCESS | 421.6 MB | 249.4 MB | 0.45× |
+| 48MP 32-bit float TIFF 缩放 4096 | 4/4 SUCCESS | 461.1 MB | 273.7 MB | 0.50× |
+| 108MP 16-bit TIFF 直接写 | 2/2 SUCCESS | 363.1 MB | 182.9 MB | 0.30× |
+| 108MP 16-bit TIFF 缩放 4096 | 2/2 SUCCESS | 464.6 MB | 291.6 MB | 0.47× |
+| 108MP 16-bit PNG→JPEG | 2/2 SUCCESS | 331.4 MB | 153.2 MB | 0.25× |
+| 108MP 16-bit PNG→JPEG 缩放 4096 | 2/2 SUCCESS | 469.6 MB | 296.1 MB | 0.48× |
+| 48MP JPEG + ICC 直接写 | 4/4 SUCCESS | 252.5 MB | 82.2 MB | 0.60× |
+| 48MP JPEG + ICC 缩放 4096 | 4/4 SUCCESS | 312.3 MB | 131.1 MB | 0.95× |
+| 24MP 32-bit float TIFF 直接写，请求 2（有效 2） | 4/4 SUCCESS | 537.3 MB | 356.7 MB（均摊 178.4 MB） | 0.65× |
+
+**补充结论（V3.29.135）**：新补测最坏单 worker 为 48MP ICC 缩放 131.1 MB（0.95×P），其余 0.25–0.72×P；多 worker 24MP float 均摊 178.4 MB（0.65×P）。均未超过此前最坏 1.11×P，`PeakBytesPerSampleFactor=2` 与 96 MB 开销无需调整。ICC 路径只保留 profile、不做色彩转换，内存与普通 JPEG 同量级。
+
+**顺带发现（独立于内存公式，未改代码）**：`-MaxLongEdge` 缩放走 `vips thumbnail`，libvips 8.18.8 会把 `ushort` 源缩成 `uchar`；同容器 16-bit PNG 缩放会被现有位深校验判 `FAILED`（“位深被意外改变”），TIFF→PNG 因容器变化暂未拦截而静默降为 8-bit。建议单独立项：缩放改为保留位深的路径，或在 thumbnail 后显式恢复源位深，并补 16-bit + `-MaxLongEdge` 回归。
 
 ### 3.4 校验耗时占比实测（V3.29.132，2026-12-24）
 
