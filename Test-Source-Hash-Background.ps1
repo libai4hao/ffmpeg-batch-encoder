@@ -123,32 +123,42 @@ class Program {
     }
     $env:PATH = $shimDir + [IO.Path]::PathSeparator + $savedPath
     $env:FBE_STUB_SENTINEL = $sentinel
-    $child = Start-Process -FilePath $pwsh -PassThru -RedirectStandardOutput $childOut -RedirectStandardError $childErr -ArgumentList @(
-        "-NoProfile", "-NonInteractive", "-File", ('"{0}"' -f $compress),
-        "-InputPath", ('"{0}"' -f $sourceDir),
-        "-OutputPath", ('"{0}"' -f $outputDir),
-        "-LogDirectory", ('"{0}"' -f (Join-Path $outputDir '_logs')),
-        "-NoProgress", "-Preset", "ultrafast",
-        "-X265Pools", "2", "-X265FrameThreads", "1",
-        "-StallTimeoutSeconds", "0",
-        "-InterlaceProbeSeconds", "0",
-        "-Thumbnail", "none",
-        "-Encoder", "x265", "-MinGainPercent", "0", "-EstimateSampleSeconds", "0"
-    )
-
+    $child = $null
     $started = $false
-    $deadline = (Get-Date).AddSeconds(120)
-    while ((Get-Date) -lt $deadline) {
-        if (Test-Path -LiteralPath $sentinel) { $started = $true; break }
-        if ($child.HasExited) { break }
-        Start-Sleep -Milliseconds 200
+    $startErrors = @()
+    foreach ($attempt in 1..2) {
+        if ($attempt -gt 1) {
+            if ($null -ne $child -and -not $child.HasExited) { & taskkill /PID $child.Id /T /F 2>&1 | Out-Null }
+            Remove-Item -LiteralPath $sentinel,$childOut,$childErr -Force -ErrorAction SilentlyContinue
+        }
+        $child = Start-Process -FilePath $pwsh -PassThru -RedirectStandardOutput $childOut -RedirectStandardError $childErr -ArgumentList @(
+            "-NoProfile", "-NonInteractive", "-File", ('"{0}"' -f $compress),
+            "-InputPath", ('"{0}"' -f $sourceDir),
+            "-OutputPath", ('"{0}"' -f $outputDir),
+            "-LogDirectory", ('"{0}"' -f (Join-Path $outputDir '_logs')),
+            "-NoProgress", "-Preset", "ultrafast",
+            "-X265Pools", "2", "-X265FrameThreads", "1",
+            "-StallTimeoutSeconds", "0",
+            "-InterlaceProbeSeconds", "0",
+            "-Thumbnail", "none",
+            "-Encoder", "x265", "-MinGainPercent", "0", "-EstimateSampleSeconds", "0"
+        )
+        $deadline = (Get-Date).AddSeconds(120)
+        while ((Get-Date) -lt $deadline) {
+            if (Test-Path -LiteralPath $sentinel) { $started = $true; break }
+            if ($child.HasExited) { break }
+            Start-Sleep -Milliseconds 200
+        }
+        if ($started) { break }
+        $exitText = if ($child.HasExited) { "已退出（退出码 $($child.ExitCode)）" } else { "120 秒内未启动桩（仍在运行）" }
+        $errTail = if (Test-Path -LiteralPath $childErr) { (Get-Content -LiteralPath $childErr -Tail 8) -join " | " } else { "(无 stderr)" }
+        $outTail = if (Test-Path -LiteralPath $childOut) { (Get-Content -LiteralPath $childOut -Tail 4) -join " | " } else { "(无 stdout)" }
+        $startErrors += "第 $attempt 次：$exitText；stderr=$errTail；stdout 末尾=$outTail"
     }
     $checks++
     if (-not $started) {
-        $tail = if (Test-Path -LiteralPath $childErr) { (Get-Content -LiteralPath $childErr -Tail 15) -join "`n" } else { "(无 stderr)" }
-        throw "桩 ffmpeg 没有启动到编码那一步（引擎已退出=$($child.HasExited)）。子进程 stderr 尾部：`n$tail"
+        throw "桩 ffmpeg 没有启动到编码那一步（已尝试 2 次）：`n$($startErrors -join "`n")"
     }
-
     # 哨兵之后源文件仍被占用 = 哈希还在跑 = 哈希与编码并行。
     $lockedByEngine = $false
     $observed = ""
