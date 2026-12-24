@@ -25,9 +25,9 @@
 | 验证项 | 状态 | 证据 / 备注 |
 |---|---|---|
 | XMP / IPTC / GainMap 等元数据保留情况 | 待验 | 现有 `Test-Image-Metadata.ps1` 只覆盖 EXIF 常用标签与灰度/CMYK/alpha |
-| 超过 100MP 的超大图片 | 已验（V3.29.132，108MP JPEG） | 见 §3.3：12000×9000（108MP）3-band sRGB 与 1-band 灰度 JPEG 各 8 张，`Compress-Image.ps1 -Profile photo -Quality 70 -MinGainPercent 0` 全部 8/8 SUCCESS + FULL_DECODE；RGB 单 worker 整树峰值约 306 MB；TIFF/PNG/旋转缩放等其它路径仍待补 |
+| 超过 100MP 的超大图片 | 已验（V3.29.132 JPEG；V3.29.135 TIFF/PNG/缩放） | 见 §3.3：12000×9000（108MP）JPEG 8/8 SUCCESS + FULL_DECODE；V3.29.135 补测 108MP TIFF/PNG 直接写与缩放（2/2 SUCCESS）、48MP TIFF/PNG/EXIF 旋转/alpha flatten 与 24MP 16-bit（TIFF/PNG），均完成完整解码验证；大图仍以合成样本为主 |
 | 长路径、UNC、索引色 PNG | 待验 | |
-| 大图片 × 多 Worker 内存曲线 | 已验（V3.29.132，JPEG 流式路径） | 见 §3.3：48MP RGB 有效 1/2/3 worker 整树峰值 251/532/621 MB；108MP 灰度有效 1/2/4/5 worker 233/504/741/967 MB，单 worker 增量约 150–185 MB。当前公式（像素×8）估算 48MP 1.17 GB、108MP 2.51 GB，明显高于实测；108MP RGB 请求 4 worker 被内存上限钳到 1。暂不改公式，需补 TIFF/PNG 等路径再校准 |
+| 大图片 × 多 Worker 内存曲线 | 已验（V3.29.135，JPEG/TIFF/PNG/旋转/缩放/16-bit） | 见 §3.3：V3.29.132 JPEG 曲线 48MP RGB 1/2/3 worker 整树峰值 251/532/621 MB；V3.29.135 按 TIFF/PNG/EXIF 旋转/缩放/16-bit 实测把公式从像素×8 校准为 `像素×通道×样本字节×2 + 96 MB`（最坏单 worker 约 1.1×原始栅格，留约 2 倍余量）：48MP RGB 估 370.7 MB、108MP RGB 估 714.0 MB（旧 2.51 GB 会把请求 4 钳到 1）、108MP 灰度 302.0 MB。本机约 10.4 GB 空闲下 108MP RGB 请求 4 不再被内存钳制；默认 `-MaxWorkers 1` 不变 |
 | HEIC / JXL / AVIF 真实素材验证 | 待验 | HEIC/JXL 当前明确不支持；AVIF 只有合成样本回归 |
 
 ## 3. 视频子系统
@@ -90,7 +90,40 @@
 | 108MP 灰度 | 4 | 4 | 741.4 MB | 4.50 s | 8/8 SUCCESS |
 | 108MP 灰度 | 8 | 5（内存上限 0.90 GB/worker） | 967.3 MB | 4.45 s | 8/8 SUCCESS |
 
-**结论**：超过 100MP 的 108MP JPEG 在 16 逻辑核 / 32 GB 机器上可正常完成完整解码验证；多 worker 时整树峰值近似线性，扣除父进程约 180 MB 后单 worker 约 150–185 MB。当前 `Get-ImagePeakBytes`（像素×通道×样本字节×8 + 96 MB）对 JPEG 流式路径明显保守：公式给 48MP 1.17 GB、108MP RGB 2.51 GB、108MP 灰度 0.90 GB，实际整树峰值最高不到 1 GB；因此本机 108MP RGB 请求 4 worker 会被内存上限钳到 1。合成 sines 图只覆盖 JPEG 流式读写，不能代表 TIFF/PNG 全图、随机访问或其它解码器的最坏峰值；本轮不调整公式，后续若需放宽大图并发，应先按格式/访问路径补测后再校准。V3.29.133 起并发峰值锚点改为按源文件体积取前 8 个候选全部探测、取最大单 worker 峰值（`workers-peak-anchored` 事件补 `anchorCount`/`anchorLimit`），避免"字节最大不等于像素最多"造成内存上界低估。
+**结论（V3.29.132 当时结论，公式已于 V3.29.135 按补测校准，见下文）**：超过 100MP 的 108MP JPEG 在 16 逻辑核 / 32 GB 机器上可正常完成完整解码验证；多 worker 时整树峰值近似线性，扣除父进程约 180 MB 后单 worker 约 150–185 MB。当前 `Get-ImagePeakBytes`（像素×通道×样本字节×8 + 96 MB）对 JPEG 流式路径明显保守：公式给 48MP 1.17 GB、108MP RGB 2.51 GB、108MP 灰度 0.90 GB，实际整树峰值最高不到 1 GB；因此本机 108MP RGB 请求 4 worker 会被内存上限钳到 1。合成 sines 图只覆盖 JPEG 流式读写，不能代表 TIFF/PNG 全图、随机访问或其它解码器的最坏峰值；本轮不调整公式，后续若需放宽大图并发，应先按格式/访问路径补测后再校准。V3.29.133 起并发峰值锚点改为按源文件体积取前 8 个候选全部探测、取最大单 worker 峰值（`workers-peak-anchored` 事件补 `anchorCount`/`anchorLimit`），避免"字节最大不等于像素最多"造成内存上界低估。
+
+**V3.29.135 校准补测（2026-12-25）**：沿用同机同采样方法（`Compress-Image.ps1 -Profile photo -Quality 70 -MinGainPercent 0 -MaxWorkers N`；约 10 ms 采样父 pwsh、worker pwsh 与全部 `vips.exe` 当前工作集），补测 JPEG 以外的访问路径。样本均由 `vips` 合成：48MP RGB 8-bit（JPEG 对照 / EXIF Orientation=6 旋转 / 旋转+缩放 4096；TIFF、PNG 直接写与缩放；RGBA PNG flatten 转 JPEG 与 flatten+缩放）、108MP RGB（TIFF/PNG 直接写或转 JPEG、缩放 4096）、24MP RGB 16-bit（TIFF/PNG 直接写与缩放 4096，样本字节=2）。`-TargetFormat JPEG` 均显式 `-AlphaBackground "255 255 255"`；48MP PNG 默认同格式产生 8×SKIPPED_NOT_SMALLER（0/8 SUCCESS），但仍走完解码/编码路径，仍计入峰值样本。耗时含进程启动/校验开销，只作参考。
+
+| 路径（单 worker） | 结果 | 整树峰值 | workerOnly 峰值 |
+|---|---|---:|---:|
+| 48MP JPEG 对照（8-bit RGB） | 4/4 SUCCESS | 257.2 MB | 84.5 MB |
+| 48MP JPEG Orientation=6 旋转 | 4/4 SUCCESS | 248.5 MB | 68.5 MB |
+| 48MP JPEG 旋转 + 缩放 4096 | 4/4 SUCCESS | 267.4 MB | 84.0 MB |
+| 48MP TIFF 直接写 | 8/8 SUCCESS | 278.0 MB | 95.5 MB |
+| 48MP TIFF 缩放 4096 | 8/8 SUCCESS | 319.0 MB | 132.9 MB |
+| 48MP PNG→JPEG | 8/8 SUCCESS | 252.7 MB | 78.0 MB |
+| 48MP PNG 缩放 4096 | 8/8 SUCCESS | 331.7 MB | 133.4 MB |
+| 48MP PNG 默认同格式 | 0/8 SUCCESS（8×SKIPPED_NOT_SMALLER） | 263.1 MB | 82.6 MB |
+| 48MP RGBA PNG flatten→JPEG | 4/4 SUCCESS | 282.7 MB | 109.9 MB |
+| 48MP RGBA PNG flatten + 缩放→JPEG | 4/4 SUCCESS | 295.0 MB | 123.4 MB |
+| 108MP TIFF 直接写 | 2/2 SUCCESS | 280.3 MB | 102.2 MB |
+| 108MP TIFF 缩放 4096 | 2/2 SUCCESS | 375.6 MB | 203.1 MB |
+| 108MP PNG→JPEG | 2/2 SUCCESS | 270.9 MB | 99.0 MB |
+| 108MP PNG 缩放 4096 | 2/2 SUCCESS | 369.4 MB | 196.9 MB |
+| 24MP 16-bit TIFF 直接写 | 4/4 SUCCESS | 248.0 MB | 75.6 MB |
+| 24MP 16-bit TIFF 缩放 4096 | 4/4 SUCCESS | 310.2 MB | 138.1 MB |
+| 24MP 16-bit PNG→JPEG | 4/4 SUCCESS | 232.8 MB | 54.0 MB |
+| 24MP 16-bit PNG 缩放 4096 | 4/4 SUCCESS | 220.5 MB | 42.8 MB |
+
+| 多 worker 路径（8 张） | 有效 workers | 整树峰值 | workerOnly 峰值 | 结果 |
+|---|---:|---:|---:|---|
+| 48MP TIFF 直接写，请求 2 | 2 | 493.2 MB | 308.3 MB | 8/8 SUCCESS |
+| 48MP TIFF 缩放 4096，请求 2 | 2 | 539.6 MB | 354.6 MB | 8/8 SUCCESS |
+| 48MP TIFF 缩放 4096，请求 3 | 3 | 640.9 MB | 456.2 MB | 8/8 SUCCESS |
+| 48MP PNG→JPEG，请求 2 | 2 | 490.6 MB | 305.1 MB | 8/8 SUCCESS |
+| 48MP PNG 缩放 4096，请求 2 | 2 | 524.6 MB | 338.6 MB | 8/8 SUCCESS |
+
+**公式校准结论（V3.29.135）**：按原始栅格字节 `P = 宽 × 高 × 通道 × 样本字节` 对照，实测最坏单 worker `workerOnly` 为 1.01–1.11×P（24MP 16-bit TIFF 缩放 138.1 / 137.3 = 1.01；48MP TIFF 缩放 3 worker 均摊 456.2 / 3 = 152.1 / 137.3 = 1.11；108MP TIFF 缩放 203.1 / 309.0 = 0.66）。原 `PeakBytesPerSampleFactor=8` 对 TIFF/PNG/旋转/缩放/16-bit 全部路径高估约 2.4–8 倍，公式给 48MP 1.17 GB、108MP RGB 2.51 GB、108MP 灰度 0.90 GB，明显高于实测。校准为 `width×height×bands×sampleBytes×2 + 96 MB`（`PeakBytesPerSampleFactor` 8→2；`PeakProcessOverheadBytes` / `PeakFloorBytes` / `DiskHeadroomRatio` 不变）：2 倍系数对应约 1.8 倍于实测最坏的余量，96 MB 覆盖进程与结构开销。新公式下 48MP RGB 估 370.7 MB、108MP RGB 估 714.0 MB、108MP 灰度估 302.0 MB、24MP 16-bit 估 370.7 MB；整树实测最高为 48MP TIFF 缩放 3 worker 的 640.9 MB（含父进程约 185 MB）和 108MP TIFF 缩放单 worker 的 375.6 MB（workerOnly 203.1 MB）。行为变化：按本机约 10.4 GB 空闲物理内存 × 45% 计，108MP RGB 的允许并发从旧公式 1 个（请求 4 被钳到 1）变为约 6 个（受 `-MaxWorkers` 与 CPU 上限约束，请求 4 时生效 4）；48MP RGB 从 3 个变为 CPU 上限 8 个；默认 `-MaxWorkers 1` 与 45% 内存上限不变，总占用仍由该预算兜底，因此会提高大图批次的并发与总吞吐，也会同步抬高实际总内存占用。未测的 32-bit float、>100MP 16-bit、ICC 色彩转换等路径仍保留 2 倍余量；若后续实测单 worker 超过 2×P，再按 BandFormat 或 Loader 分档。校准同步 `Test-Image-Regression.ps1` 峰值锚点断言（9MP 灰度（1-band）= 3000×3000×1×1×2 + 96 MB = 118,663,296 B（113.2 MB），替换旧的 ≥160 MB 阈值；用例/断言数仍 14 组 / 44 项），并更新 `Compress-Image.ps1`、README、CODE-MAP、IMAGE-COMPRESSION-PROJECT-PLAN 的公式口径。
 
 ### 3.4 校验耗时占比实测（V3.29.132，2026-12-24）
 

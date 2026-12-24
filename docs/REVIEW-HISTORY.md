@@ -1696,3 +1696,18 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - 文档契约 `Test-Docs-Consistency.ps1` 151 项、模块拆分与既有视频回归通过；`Test-*.ps1` 66→67 个。
 
 **未做/后续**：x265 高质量归档路径仍以同步校验为主；多槽位/队列侧开关暂不开放；真实长片重叠收益与峰值负载/临时盘占用需用真实素材继续测量。
+
+
+## V3.29.135 图片内存公式校准（2026-12-25）
+
+按 V3.29.132 验证矩阵 §3.3 留下的“补测 TIFF/PNG 后再校准”待办，补测 JPEG 以外路径并校准图片并发内存估算。
+
+**实测（DESKTOP-QNJBKK8，i5-13400F / 16 逻辑核 / 32 GB，libvips 8.18.8）**：沿用 `Compress-Image.ps1 -Profile photo -Quality 70 -MinGainPercent 0 -MaxWorkers N`，约 10 ms 采样父 pwsh、worker pwsh 与全部 `vips.exe` 当前工作集。新增合成样本：48MP 8-bit JPEG（对照 / EXIF Orientation=6 旋转 / 旋转+缩放 4096）、48MP TIFF/PNG（直接写 / 缩放 4096 / PNG→JPEG / RGBA flatten+缩放）、108MP TIFF/PNG（直接写或转 JPEG / 缩放 4096）、24MP 16-bit RGB TIFF/PNG（直接写 / 缩放 4096）。
+
+- 单 worker 最坏 `workerOnly`：24MP 16-bit TIFF 缩放 138.1 MB（=1.01×原始栅格 137.3 MB）；48MP TIFF 缩放 132.9 MB（0.97×）；108MP TIFF 缩放 203.1 MB（0.66×）；48MP TIFF 缩放 3 worker 均摊 456.2/3=152.1 MB（1.11×）。整树峰值最高 640.9 MB（48MP TIFF 缩放 3 worker，含父进程 185.4 MB）。
+- 旧公式（像素×通道×样本字节×8 + 96 MB）给 48MP 1.17 GB、108MP RGB 2.51 GB、108MP 灰度 0.90 GB，对全部补测路径高估约 2.4–8 倍；108MP RGB 请求 4 被内存上限钳到 1。
+- **决策**：`Compress-Image.ps1` 的 `$script:PeakBytesPerSampleFactor` 由 8 改为 2；`PeakProcessOverheadBytes=96MB`、`PeakFloorBytes=512MB`、`DiskHeadroomRatio=0.45` 不变。新公式 `width×height×bands×sampleBytes×2 + 96 MB`：48MP RGB 370.7 MB、108MP RGB 714.0 MB、108MP 灰度 302.0 MB、24MP 16-bit 370.7 MB；相对实测最坏单 worker 约 1.1×原始栅格留约 1.8 倍余量。本机约 10.4 GB 空闲 ×45% 下，108MP RGB 允许并发约 6 个（旧 1 个，请求 4 时生效 4），48MP RGB 从 3 个提升到 CPU 上限 8 个；默认 `-MaxWorkers 1` 与 45% 总预算不变，大图批次并发与总吞吐提高，同时实际总内存占用会相应升高。未测的 32-bit float、>100MP 16-bit、ICC 色彩转换保留 2 倍余量；若后续实测单 worker 超过 2×P 再按 BandFormat/Loader 分档。
+
+**测试与文档**：`Test-Image-Regression.ps1` 峰值锚点断言从 `peakBytes ≥ 160 MB` 改为精确核对 `3000×3000×1×1×2 + 96 MB = 118,663,296 B（113.2 MB）`，保持 14 组 / 44 项；`docs/ENV-VERIFICATION-MATRIX.md` §3.3 追加单 worker 与多 worker 全表及校准结论并更新 §2 状态行；`Compress-Image.ps1`、README、`docs/CODE-MAP.md`、`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`、`VERSION.txt`、`CHANGELOG.md` 同步公式口径与版本说明。本机 `Test-Image-Regression.ps1`、`Test-Docs-Consistency.ps1` 与全量流水线通过后推送。
+
+**未做**：32-bit float / >100MP 16-bit / ICC 色彩转换路径补测；按 Loader 或 BandFormat 细分系数；其他真机矩阵项仍按原待办保留。

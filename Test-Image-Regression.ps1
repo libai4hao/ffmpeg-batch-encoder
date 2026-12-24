@@ -706,7 +706,8 @@ try {
         $anchorCount = if ($null -eq $anchorEvent) { -1 } else { [int]$anchorEvent.anchorCount }
         $anchorPeak = if ($null -eq $anchorEvent) { 0L } else { [long]$anchorEvent.peakBytes }
         Add-Result "峰值锚点" "前 8 候选取最大像素峰值" "anchor=big.jpg 且 anchorCount=2" ("anchor={0} anchorCount={1} peak={2:N0} B" -f $anchorName, $anchorCount, $anchorPeak) $(if ($anchorName -eq "big.jpg" -and $anchorCount -eq 2 -and $run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
-        Add-Result "峰值锚点" "峰值覆盖 9 MP 而非只探 0.81 MP 噪声图" "peakBytes ≥ 160 MB" ("{0:N1} MB" -f ($anchorPeak / 1MB)) $(if ($anchorPeak -ge 160MB) { "PASS" } else { "FAIL" })
+        $expectedAnchorPeak = [long](3000L * 3000L * 1L * 1L * 2L) + [long](96MB)  # V3.29.135 校准公式：像素×通道×样本×2 + 96 MB（vips black 为 1-band 灰度）
+        Add-Result "峰值锚点" "峰值覆盖 9 MP 并符合校准公式" ("peakBytes = {0} B（约 {1:N1} MB）" -f $expectedAnchorPeak, ($expectedAnchorPeak / 1MB)) ("{0:N0} B（{1:N1} MB）" -f $anchorPeak, ($anchorPeak / 1MB)) $(if ($anchorPeak -eq $expectedAnchorPeak) { "PASS" } else { "FAIL" })
     }
 } finally {
     $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count

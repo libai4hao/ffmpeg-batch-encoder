@@ -392,7 +392,7 @@ V3.10 的两类改动可以作为另外两个模板：
 - `Get-MagicFormat`：按文件头魔数判容器（JPEG/PNG/GIF/BMP/TIFF/WebP/JXL/ISO-BMFF(HEIC·AVIF)/PDF/PSD），外加 SVG 文本嗅探与 TGA 尾部 `TRUEVISION-XFILE` 签名；认不出来返回 `UNKNOWN`，由调用方区分"损坏"与"不支持"。
 - `Test-PngHasAnimationControl`：自己扫 PNG 的 `acTL` 块——libvips 对 APNG 完全不可见，这是唯一能拦住"静默丢帧"的手段。V3.29.27 起返回 `animated`/`static`/`unknown` 三态并 fail-closed：签名不符、块头读不满、`length` 越界、前 1 MB 内走不到 IDAT、任何异常都判 `unknown`（按动图跳过），只有确认无 `acTL` 才放行。
 - `Test-SourceFileComplete`：`-RequireCompleteFile` 的落地实现，只读文件尾部（最多 64 KB）判结束标记：JPEG `FF D9`、PNG `IEND` 连同固定 CRC `AE 42 60 82`（八个字节，避免 IDAT 里恰好出现 `IEND` 四字节）、WebP RIFF 声明长度与实际一致。尾部读不动按 fail-closed 判不完整（V3.15 之前是 fail-open）；GIF 的 `0x3B` 分支在 V3.15 删除（GIF 在格式白名单之前就被拦下，从来执行不到）。存在原因：截断的 JPEG 会被 libvips 容错解码（补灰）并通过完整解码验证。默认不调用，保持历史行为。
-- `Get-ImageProbe`：一次 `vipsheader -a` 解析全字段（宽高/页数/orientation/bands/interpretation/BandFormat/ICC），`-a` 对 blob 只写"N bytes of binary data"。V3.29.29 起调用点只有两处：`-WhatIf` 的预检，以及 `Invoke-OneImage` 进门时按需探；`Get-ImagePeakBytes` 把"峰值 = 像素×通道×样本字节×8 + 96 MB"收敛成一份公式。
+- `Get-ImageProbe`：一次 `vipsheader -a` 解析全字段（宽高/页数/orientation/bands/interpretation/BandFormat/ICC），`-a` 对 blob 只写"N bytes of binary data"。V3.29.29 起调用点只有两处：`-WhatIf` 的预检，以及 `Invoke-OneImage` 进门时按需探；`Get-ImagePeakBytes` 把"峰值 = 像素×通道×样本字节×2 + 96 MB"收敛成一份公式（V3.29.135 按 JPEG/TIFF/PNG/旋转/缩放/16-bit 实测校准，旧系数 8）。
 - `Get-AlphaFromHeader`：由 interpretation + bands 判 alpha（该版本无 `srgba`，4 band + srgb 即带 alpha）。
 - `Convert-EnumToken`：把 `((VipsBandFormat) VIPS_FORMAT_USHORT)` 归一成 `ushort`。
 - `Get-ImageTargetFormat` / `Get-OutputExtension`：源格式 + `-TargetFormat` → 实际输出格式与扩展名。`-TargetFormat Source` 时 TIFF/BMP 例外地映射到 PNG（不做 `tiffsave`/`bmpsave`）、AVIF 映射到 JPEG（有损源，落 PNG 会暴涨），其余格式原样返回（**不要把结果赋值给与参数同名的变量**，PowerShell 大小写不敏感，会覆盖参数）。
@@ -441,7 +441,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | 测试 | 边界 | 状态 |
 |---|---|---|
 | `Test-Image-Environment.ps1` | 版本与路径同目录、逐格式 loader/saver、`jpegsave` 丢 alpha、`flatten`、`keep=all/none/默认`、`copy` 的 keep 语法、`autorot` 1–8、`n-pages` 三态与 APNG、`--vips-fatal` 退出码、尾随垃圾不误杀、CMYK、16-bit、线程 vs 进程并发、峰值内存 | 已交付 |
-| `Test-Image-Regression.ps1` | 批量与报表、幂等续跑、源指纹（只改 mtime / 同长度篡改）、既有产物三态、graphics 直通、格式门禁（TIFF、伪装扩展名）、输出碰撞整批拒绝、空目录与 `-WhatIf`、透明转 JPEG、`-MaxLongEdge`、验证等级升级、峰值锚点 top-8（按体积前 8 候选探测取最大峰值，9 MP 纯黑压过字节更大的 0.81 MP 噪声图）、串行 vs `-MaxWorkers 2` 逐字节一致、探测下放（作业文件 `probe` 全为 null、多帧 GIF 在 worker 里被判跳、串/并发状态与宽高一致、`-WhatIf` 仍由父进程探） | 已交付（14 组 / 44 项，2026-12-08 在 pwsh 7.6.4 + libvips 8.18.8 上 41 PASS / 0 FAIL；V3.29.29 追加「探测下放」5 项；V3.29.133 追加「峰值锚点」3 项） |
+| `Test-Image-Regression.ps1` | 批量与报表、幂等续跑、源指纹（只改 mtime / 同长度篡改）、既有产物三态、graphics 直通、格式门禁（TIFF、伪装扩展名）、输出碰撞整批拒绝、空目录与 `-WhatIf`、透明转 JPEG、`-MaxLongEdge`、验证等级升级、峰值锚点 top-8（按体积前 8 候选探测取最大峰值，9 MP 纯黑压过字节更大的 0.81 MP 噪声图；V3.29.135 断言改为核对校准公式 `像素×通道×样本×2 + 96 MB`）、串行 vs `-MaxWorkers 2` 逐字节一致、探测下放（作业文件 `probe` 全为 null、多帧 GIF 在 worker 里被判跳、串/并发状态与宽高一致、`-WhatIf` 仍由父进程探） | 已交付（14 组 / 44 项，2026-12-08 在 pwsh 7.6.4 + libvips 8.18.8 上 41 PASS / 0 FAIL；V3.29.29 追加「探测下放」5 项；V3.29.133 追加「峰值锚点」3 项） |
 | `Test-Image-Metadata.ps1` | 灰度保持 1 band `b-w`、CMYK 保持 4 band（不自动转 sRGB）、alpha 保留且报表 `HasAlpha=True`、EXIF Orientation=6 被 autorot 摆正（宽高互换）并归一为 1、重编码后 IFD0 的 Make/Model/DateTime 原样保留 | 已交付（11 项，2026-12-01 全绿；ICC/XMP/16-bit 待真实素材） |
 | `Test-Image-Format-Safety.ps1` | GIF/APNG/动画 WebP 整体跳过、零字节判 FAILED 且无产物、截断文件结论与产物一致、尾部垃圾仍 `FULL_DECODE`、伪装扩展名判 `SKIPPED_FORMAT_MISMATCH`、`-RequireCompleteFile` 打开后截断源 `FAILED` 且无产物 | 已交付（25 项，2026-12-08 全绿；V3.29.27 追加 APNG 无法确认与磁盘预检） |
 | `Test-Image-Filename.ps1` | 中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录均 `SUCCESS` 且基名不变形、大写扩展名落小写、全角句点伪扩展名不算候选（exit 2）、怪文件名幂等续跑 | 已交付（10 项，2026-12-01 全绿） |

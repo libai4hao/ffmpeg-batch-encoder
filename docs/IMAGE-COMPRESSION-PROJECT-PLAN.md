@@ -675,7 +675,7 @@ Phase 0 实测推翻了两条初稿假设，这里是修正后的模型：
 模型（**已按此实现**，落地细节以 `README.md` §9 为准）：
 
 - **进程级并发**：`-MaxWorkers` 控制同时运行的 worker 子进程数（每个 worker 一次只处理一个文件、只起一个 `vips.exe`）。**默认 1，即原串行语义**——并发是显式选择的加速手段，不是默认行为。
-- **三层限流，先削后用**：① CPU 上限 `min(8, 逻辑核 - 1)`，给系统和父进程留余量（16 核机器最多 8）；② 内存上限按"本批最大一张图 宽×高×通道×位深×8 + 96 MB"估单 worker 峰值，只允许吃掉空闲物理内存的 45%；③ 并发数不超过候选张数。任何一层生效都写 `workers-cpu-capped` / `workers-memory-capped` 事件，summary 记 `maxWorkers` 与 `effectiveWorkers`，让"为什么只跑了 6 个"事后可查。
+- **三层限流，先削后用**：① CPU 上限 `min(8, 逻辑核 - 1)`，给系统和父进程留余量（16 核机器最多 8）；② 内存上限按"本批最大一张图 宽×高×通道×样本字节×2 + 96 MB"（V3.29.135 实测校准，原经验系数 8）估单 worker 峰值，只允许吃掉空闲物理内存的 45%；③ 并发数不超过候选张数。任何一层生效都写 `workers-cpu-capped` / `workers-memory-capped` 事件，summary 记 `maxWorkers` 与 `effectiveWorkers`，让"为什么只跑了 6 个"事后可查。
 - **每 worker `--vips-concurrency 1`**：既然线程无收益，就不必让它抢核，也把单进程峰值内存压到最低。
 - **worker 优先级 `BelowNormal`**：跑批时前台仍可用；不采用"每 N 个文件留空档"（低负载取向靠限流与优先级实现，空档会让批次时长不可预测）。
 - 文件内的两段/三段调用保持串行（阶段之间有数据依赖），并发发生在文件之间。
@@ -819,7 +819,7 @@ manifest schema 1（含签名与验证分项）→ 五态续跑与 `-Overwrite` 
 |---|---|
 | 并发载体 | 父进程扫描/预检后写 `jobs-image-<runId>.json`，起 N 个 `pwsh -File Compress-Image.ps1 -WorkerJobsFile ...` 子进程；每个 worker 只处理 `(序号-1) % N -eq i` 的切片，回写 `worker-image-<runId>-w<i>.json` |
 | 默认值 | `-MaxWorkers 1`（ValidateRange 1..16），默认严格串行，行为与之前完全一致 |
-| 三层限流 | CPU `min(8, 逻辑核-1)`；内存按"最大图峰值 ≈ 宽×高×通道×位深×8 + 96 MB"占空闲物理内存 45%；不超过候选张数。削减记 `workers-cpu-capped` / `workers-memory-capped` / `workers-memory-unknown` |
+| 三层限流 | CPU `min(8, 逻辑核-1)`；内存按"最大图峰值 ≈ 宽×高×通道×样本字节×2 + 96 MB"（V3.29.135 实测校准）占空闲物理内存 45%；不超过候选张数。削减记 `workers-cpu-capped` / `workers-memory-capped` / `workers-memory-unknown` |
 | 资源隔离 | 每 worker `--vips-concurrency=1`（`$script:VipsConcurrency=1`）、进程优先级 `BelowNormal`、`CreateNoWindow`、stdout/stderr 落 `worker-image-<runId>-w<i>.console.log` |
 | 锁与账本 | 父进程整批持有输出根互斥量；worker 不抢锁、不写 CSV/summary、不做续跑判定（判定仍在父进程），只写自己的日志/事件/结果 JSON |
 | 失败处理 | worker 无结果 → 其切片按 `FAILED` 记账（原因指向 console log）；父进程 `finally` 对残留子进程 `Kill($true)`；worker 每个文件前查 `-WorkerParentPid`，父进程消失即 `exit 1`，不留孤儿写输出根 |
