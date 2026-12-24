@@ -9,6 +9,7 @@
   - **测试与文档**：`Test-Estimate-Sampling.ps1` 42→43 项（短片降档/599 秒边界/阈值覆盖/600 秒不降）；`Test-Media-Contract.ps1` 69→70 项（校验耗时统计链路静态契约）；`selftest` 核心 294→296（GPU 采样互斥 2 项）、含引擎 317→319；README / queue README / CODE-MAP / QUICKSTART / ARCHITECTURE / CLI 文档 / VERSION / REVIEW-HISTORY 同步。
   - **校验线程实测回填**：13400F（16 逻辑核）上以 60 秒 4K HEVC Main10 样片实测完整解码校验三档，自动（`-1` → 4 线程）13.38 s / 峰值工作集 377.6 MB，固定 4 线程 13.45 s / 377.7 MB，固定 8 线程 9.82 s / 554.0 MB，FFmpeg 默认全核（`-VerifyThreads 0`）9.06 s / 849.6 MB；默认保持 4 线程，速度优先可显式 8 线程，结果回填 `docs/ENV-VERIFICATION-MATRIX.md` §3.1。
   - **源文件读锁实测回填**：`Test-Watchdog-Cancel-Lock.ps1` 45 项在本机 NTFS 与 `net use X: \\127.0.0.1\C$` 映射的 SMB 环回共享均 45/45 PASS；编码期写/删/改名被共享冲突拦截、只读读取正常、发布跳过二次哈希、批次结束释放，源被写占用时记 `source-lock-unavailable` 走既有路径；结果回填 `docs/ENV-VERIFICATION-MATRIX.md` §3.2，真实远端共享断链/重连仍待验。
+  - **100MP 大图与多 Worker 内存曲线实测回填**：用 `vips 8.18.8` 合成 48MP RGB、108MP RGB、108MP 灰度 JPEG 各 8 张，在 DESKTOP-QNJBKK8（i5-13400F / 16 逻辑核 / 32 GB，空闲约 10.4 GB）跑 `Compress-Image.ps1 -Profile photo -Quality 70 -MinGainPercent 0 -MaxWorkers N` 并采样进程树峰值：108MP JPEG 全部 8/8 SUCCESS + FULL_DECODE（单 worker 整树 306 MB）；48MP RGB 有效 1/2/3 worker 峰值 251/532/621 MB；108MP 灰度有效 1/2/4/5 worker 峰值 233/504/741/967 MB；公式给 48MP 1.17 GB、108MP RGB 2.51 GB、108MP 灰度 0.90 GB/worker，远高于 JPEG 流式路径实测，`-MaxWorkers 4` 的 108MP RGB 被内存上限钳到 1；本轮不调整估算公式（TIFF/PNG/旋转缩放等路径未测），结果回填 `docs/ENV-VERIFICATION-MATRIX.md` §3.3 并同步 README/VERSION/REVIEW-HISTORY。
 
 ### 交付
 

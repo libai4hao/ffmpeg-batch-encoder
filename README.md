@@ -1106,6 +1106,7 @@ D:\Encoded\Movies\
 - 三层限流，任何一层生效都记事件（`workers-cpu-capped` / `workers-memory-capped`）：CPU `min(8, 逻辑核 - 1)`；内存按"本批最大一张图 宽×高×通道×位深×8 + 96 MB"估单 worker 峰值，只允许吃掉空闲物理内存的 45%（V3.29.29 起父进程不再全批探测，峰值改探"源文件最大的那一张"当锚点，写 `workers-peak-anchored`）；并发数不超过真正要处理的张数；
 - **所有进入 `policySignature` 的决策都随作业文件下发**（`profile` / `quality` / `maxLongEdge` / `alphaBackground`），worker 不重新取参数默认值。V3.15.2 之前 `quality` 漏传，`-MaxWorkers > 1` 时按 profile 默认 Q 产出、清单却记 `quality=0`，下一轮串行重跑会被判 `SKIPPED_STALE_EXISTING`；
 - 8 张 24MP 图实测：串行 4.4 s，4 进程 3.3 s（含固定启动开销约 1.2 s），`-Quality 70` 下产物与串行**逐字节相同**、`policySignature` 与 `policy.quality` 也一致；
+- 108MP JPEG 实测（V3.29.132）：8 张 12000×9000 3-band 图单 worker 整树峰值 306 MB，108MP 灰度 4/5 worker 峰值 741/967 MB；`-MaxWorkers 4` 在 108MP RGB 上被内存估算（2.51 GB/worker）钳到 1，公式仍是保守上界，完整曲线见 `docs/ENV-VERIFICATION-MATRIX.md` §3.3。
 - worker 崩溃或被杀时它那片文件不丢：缺失的行按 `FAILED` 记账、退出码 1，原因指向 `worker-image-<runId>-w<i>.console.log`；父进程被中断时子进程发现父 PID 消失会自行退出，不留孤儿进程。
 
 并发时日志目录下会多出 `jobs-image-<runId>.json`（分片作业）、`worker-image-<runId>-w<i>.json`（分片结果）和 `...-w<i>.console.log`；worker 自己的日志/事件仍按 `-image-` 命名，`Search-Logs.ps1 -MediaType image` 照样搜得到。

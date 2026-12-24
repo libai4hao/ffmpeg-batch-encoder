@@ -25,9 +25,9 @@
 | 验证项 | 状态 | 证据 / 备注 |
 |---|---|---|
 | XMP / IPTC / GainMap 等元数据保留情况 | 待验 | 现有 `Test-Image-Metadata.ps1` 只覆盖 EXIF 常用标签与灰度/CMYK/alpha |
-| 超过 100MP 的超大图片 | 待验 | |
+| 超过 100MP 的超大图片 | 已验（V3.29.132，108MP JPEG） | 见 §3.3：12000×9000（108MP）3-band sRGB 与 1-band 灰度 JPEG 各 8 张，`Compress-Image.ps1 -Profile photo -Quality 70 -MinGainPercent 0` 全部 8/8 SUCCESS + FULL_DECODE；RGB 单 worker 整树峰值约 306 MB；TIFF/PNG/旋转缩放等其它路径仍待补 |
 | 长路径、UNC、索引色 PNG | 待验 | |
-| 大图片 × 多 Worker 内存曲线 | 待验 | 内存估算公式是工程估算；扩大并发前必须以真实工作集峰值为准 |
+| 大图片 × 多 Worker 内存曲线 | 已验（V3.29.132，JPEG 流式路径） | 见 §3.3：48MP RGB 有效 1/2/3 worker 整树峰值 251/532/621 MB；108MP 灰度有效 1/2/4/5 worker 233/504/741/967 MB，单 worker 增量约 150–185 MB。当前公式（像素×8）估算 48MP 1.17 GB、108MP 2.51 GB，明显高于实测；108MP RGB 请求 4 worker 被内存上限钳到 1。暂不改公式，需补 TIFF/PNG 等路径再校准 |
 | HEIC / JXL / AVIF 真实素材验证 | 待验 | HEIC/JXL 当前明确不支持；AVIF 只有合成样本回归 |
 
 ## 3. 视频子系统
@@ -73,6 +73,24 @@
 | 手动探测：已有写占用时尝试 FileShare.Read 读锁 | 被拒（共享冲突） | 被拒（共享冲突） |
 
 **结论**：源文件读锁依赖的 Windows 共享模式语义在本地 NTFS 与 SMB 重定向器上表现一致，默认 `resumeFingerprint=hash` 路径可以按现状保留；远程共享断链/重连、不同 SMB 服务端实现仍需真实远端环境再验，不改变矩阵中“SMB / 网络共享（含断链与失败恢复）待验”的总体状态。
+### 3.3 超大图片与多 Worker 内存曲线实测（V3.29.132，2026-12-24）
+
+**环境**：DESKTOP-QNJBKK8（i5-13400F / 16 逻辑核 / 32 GB 内存，运行时空闲物理内存约 10.1–10.4 GB），Windows 11，libvips 8.18.8。**样本**：`vips sines` 合成 JPEG，均为 8 张同名内容副本；108MP RGB 为 12000×9000 3-band sRGB（1.90 MB/张），108MP 灰度为 12000×9000 1-band（1.45 MB/张），48MP RGB 为 8000×6000 3-band（0.91 MB/张）。**方法**：`Compress-Image.ps1 -Profile photo -Quality 70 -MinGainPercent 0 -MaxWorkers N`，每 ~10 ms 采样进程树（父 `pwsh`、worker `pwsh`、`vips.exe`）当前工作集之和取峰值，从 summary 读取 `effectiveWorkers`。
+
+| 样本 | 请求 MaxWorkers | 有效 workers | 整树峰值 | 耗时 | 结果 |
+|---|---:|---:|---:|---:|---|
+| 48MP RGB | 1 | 1 | 251.3 MB | 5.88 s | 8/8 SUCCESS，FULL_DECODE |
+| 48MP RGB | 2 | 2 | 531.6 MB | 5.63 s | 8/8 SUCCESS |
+| 48MP RGB | 4 | 3（内存上限 1.17 GB/worker） | 621.1 MB | 5.35 s | 8/8 SUCCESS |
+| 48MP RGB | 8 | 3 | 674.5 MB | 4.90 s | 8/8 SUCCESS |
+| 108MP RGB | 1 | 1 | 306.1 MB | 7.85 s | 8/8 SUCCESS，FULL_DECODE |
+| 108MP RGB | 4 | 1（内存上限 2.51 GB/worker） | 312.5 MB | 8.61 s | 8/8 SUCCESS |
+| 108MP 灰度 | 1 | 1 | 233.3 MB | 5.96 s | 8/8 SUCCESS |
+| 108MP 灰度 | 2 | 2 | 503.5 MB | 5.43 s | 8/8 SUCCESS |
+| 108MP 灰度 | 4 | 4 | 741.4 MB | 4.50 s | 8/8 SUCCESS |
+| 108MP 灰度 | 8 | 5（内存上限 0.90 GB/worker） | 967.3 MB | 4.45 s | 8/8 SUCCESS |
+
+**结论**：超过 100MP 的 108MP JPEG 在 16 逻辑核 / 32 GB 机器上可正常完成完整解码验证；多 worker 时整树峰值近似线性，扣除父进程约 180 MB 后单 worker 约 150–185 MB。当前 `Get-ImagePeakBytes`（像素×通道×样本字节×8 + 96 MB）对 JPEG 流式路径明显保守：公式给 48MP 1.17 GB、108MP RGB 2.51 GB、108MP 灰度 0.90 GB，实际整树峰值最高不到 1 GB；因此本机 108MP RGB 请求 4 worker 会被内存上限钳到 1。合成 sines 图只覆盖 JPEG 流式读写，不能代表 TIFF/PNG 全图、随机访问或其它解码器的最坏峰值；本轮不调整公式，后续若需放宽大图并发，应先按格式/访问路径补测后再校准。
 ## 4. 清单、历史目录与队列
 
 | 验证项 | 状态 | 证据 / 备注 |
