@@ -86,7 +86,9 @@ function Get-InterlaceReading {
     }
 }
 
-function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$LogPath, [int]$TimeoutSeconds = 0) {
+function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$LogPath, [int]$TimeoutSeconds = 0, [switch]$PollCancel) {
+    # V3.29.131（复审 P1-1）：-PollCancel 把队列取消检查透传给 Invoke-CapturedNative，让完整解码
+    # 校验/严格解码这类长命令在取消后 0.25 秒内终止，而不是等验证超时或队列 30 秒宽限强杀进程树。
     # PowerShell's native stderr redirection (2>>) resolves the target as a wildcard path,
     # so an output directory containing "[" or "]" fails with "wildcard path ... did not
     # resolve to a file". Capture both streams through ProcessStartInfo instead and append
@@ -98,8 +100,12 @@ function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$L
     # grandchild holding the inherited pipe can no longer block the drain forever.
     # TimeoutSeconds > 0 bounds the wait: the process tree is killed and TimedOut is set so the
     # caller can tell "ran too long" apart from "failed". 0 keeps the historical wait-forever.
-    $captured = Invoke-CapturedNative -FilePath $FilePath -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds `
-        -Stage 'native' -BelowNormal -DrainMilliseconds 5000
+    $captureArgs = @{
+        FilePath = $FilePath; Arguments = $Arguments; TimeoutSeconds = $TimeoutSeconds
+        Stage = 'native'; BelowNormal = $true; DrainMilliseconds = 5000
+    }
+    if ($PollCancel) { $captureArgs['PollCancel'] = $true }
+    $captured = Invoke-CapturedNative @captureArgs
     if ($captured.Killed) {
         $killContext = if ($captured.KillReason -eq 'cancel') { 'native-cancel-kill' } else { 'native-timeout-kill' }
         $killEvent = @{ file = $FilePath; timeoutSeconds = $TimeoutSeconds; waitedMilliseconds = $captured.WaitedMilliseconds; settled = $captured.KilledSettled }
@@ -120,6 +126,7 @@ function Invoke-LoggedNative([string]$FilePath, [string[]]$Arguments, [string]$L
         Output = $captured.Output
         Error = $captured.Error
         TimedOut = $captured.TimedOut
+        Cancelled = [bool]($captured.PSObject.Properties['Cancelled'] -and $captured.Cancelled)
     }
 }
 
@@ -151,7 +158,7 @@ function Test-StrictDecode([string]$Path, [string]$StreamSelector, [int]$Timeout
         "-map",$StreamSelector,"-f","null","NUL",
         "-nostats","-progress","pipe:1"
     )
-    $result = Invoke-LoggedNative $script:FFmpeg $arguments $script:LogFile -TimeoutSeconds $TimeoutSeconds
+    $result = Invoke-LoggedNative $script:FFmpeg $arguments $script:LogFile -TimeoutSeconds $TimeoutSeconds -PollCancel
     $seconds = $null
     foreach ($line in ([string]$result.Output -split "`n")) {
         if ($line -match '^out_time_us=(\d+)\s*$') { $seconds = [double]$matches[1] / 1000000.0 }
@@ -160,8 +167,9 @@ function Test-StrictDecode([string]$Path, [string]$StreamSelector, [int]$Timeout
     # hashtable 字面量里不能放 if 语句：先算好再塞进去（这个坑第一次就是在这里踩的）。
     $firstError = if ($errors.Count -gt 0) { ([string]$errors[0]).Trim() } else { "" }
     return [pscustomobject]@{
-        Ok = ($result.ExitCode -eq 0 -and -not $result.TimedOut)
+        Ok = ($result.ExitCode -eq 0 -and -not $result.TimedOut -and -not $result.Cancelled)
         TimedOut = [bool]$result.TimedOut
+        Cancelled = [bool]$result.Cancelled
         ExitCode = [int]$result.ExitCode
         Seconds = $seconds
         FirstError = $firstError

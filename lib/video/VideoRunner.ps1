@@ -31,6 +31,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
     $catchRan = $false
     $sourceSha256 = ""
     $sourceShaTask = $null
+    # V3.29.131：hash 模式下编码前持有的源文件只读排他句柄（FileShare.Read），发布完成后释放。
+    $sourceReadLock = $null
+    $sourceLockCanSkipRehash = $false
     $bitDepth = 0; $chromaSubsampling = ""; $outputPixelFormat = ""; $outputProfile = ""
     $transfer = ""; $primaries = ""; $colorSpace = ""; $codecTag = ""; $rawBits = 0
     $transferTagDropped = $false
@@ -162,6 +165,13 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
 
         if ((Test-Path -LiteralPath $dest) -and -not $overwriteThisFile) {
             $existing = Test-ExistingOutput -File $File -Dest $dest -ManifestPath $manifestPath -SourceBytes ([long]$sourceBytes) -CurrentEncoderParamHash ([string]$currentEncoderParamHash) -CurrentThumbnailParamHash ([string]$currentThumbnailParamHash) -ThumbnailMode ([string]$effectiveThumbnail) -ResumeFingerprint $ResumeFingerprint -Index $Index -Total $Total
+            if ($existing.PSObject.Properties['Cancelled'] -and $existing.Cancelled) {
+                # V3.29.131：既有产物解码验证期间被取消。保持 status=FAILED 不动（finally 归为
+                # ABORTED），不写 SKIPPED_INVALID_EXISTING，也不算失败。
+                $script:QueueCancelRequested = $true
+                Write-Log "队列请求取消，本文件在既有产物验证阶段中止：$($File.Name)" "WARN" "queue-cancelled" @{ source=$File.FullName; index=$Index; total=$Total; phase="existing-decode-verify" } -Key -Tone warn
+                return
+            }
             if ($null -ne $existing.Status) { $status = $existing.Status }
             if ($null -ne $existing.SkipReason) { $skipReason = $existing.SkipReason }
             foreach ($metricName in $existing.Metrics.Keys) { Set-Variable -Name $metricName -Value $existing.Metrics[$metricName] }
@@ -609,7 +619,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         if (-not $Plan -and $EstimateSampleSeconds -gt 0) {
             $estimateLog = $fileLogPath + ".estimate.log"
             $estimate = Invoke-FfmpegSampleEstimate -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -SampleSeconds $EstimateSampleSeconds -Points $EstimateSamplePoints -Index $Index -Total $Total -DisplayName $File.Name -StderrLog $estimateLog -TempPath $temp
-            if (-not $estimate.Success -and $requestedEncoder -eq "auto" -and $actualEncoder -eq "amf-hevc") {
+            if (-not $estimate.Success -and -not (Test-QueueCancelled) -and $requestedEncoder -eq "auto" -and $actualEncoder -eq "amf-hevc") {
                 Write-Log "AMF 预估编码初始化失败，自动切换 x265 再测一次；原因=$($estimate.Reason)" "WARN" "encoder-auto-fallback" @{ source=$File.FullName; from="amf-hevc"; to="x265"; phase="estimate"; reason=$estimate.Reason } -Key -Tone warn
                 $actualEncoder = "x265"
                 $ffPlan = & $makeFfmpegPlan $actualEncoder $thumbCoverPath
@@ -671,7 +681,22 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $script:QueueSourceBytes = [long]$sourceBytes
         # 源哈希与编码重叠：全量 SHA-256 要把源整个读一遍（4 GB 约 3 秒，机械盘上的大归档要
         # 几分钟），串行等它等于让 GPU 在这段时间里空转。任务在 ffmpeg 启动前开跑，发布前 join。
-        if (-not $Plan -and $ResumeFingerprint -eq "hash") { $sourceShaTask = Start-SourceHashAsync $File.FullName }
+        # V3.29.131（复审 P1-3）：同时在哈希之前持有源文件 FileShare.Read 读句柄直到发布完成，
+        # 期间其他程序无法写入/删除/改名——内容被钉住后发布前就不必把整个源文件再读一遍算 SHA-256。
+        # 拿不到句柄（已有程序打开写入，或网络共享不支持共享模式）时退回原有的发布前二次哈希。
+        # 缓存命中（续跑判定时已算过）不算“锁内算出的哈希”，不省复核：缓存值对应的内容可能
+        # 在拿锁前已被同大小同 mtime 改写，仍由发布前的新鲜哈希兜底。
+        if (-not $Plan -and $ResumeFingerprint -eq "hash") {
+            $cachedBeforeHash = $null -ne (Get-CachedSourceFingerprint $File.FullName)
+            try {
+                $sourceReadLock = [IO.FileStream]::new($File.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, 1, [IO.FileOptions]::None)
+                $sourceLockCanSkipRehash = -not $cachedBeforeHash
+                Write-Log "已持有源文件读锁（编码/校验/发布期间阻止写入与改名）：$($File.FullName)" "DEBUG" "source-lock-acquired" @{ source=$File.FullName; index=$Index; total=$Total; cachedHash=$cachedBeforeHash; skipPublishRehash=$sourceLockCanSkipRehash }
+            } catch {
+                Write-Log "无法取得源文件读锁（可能有程序正打开写入），退回发布前二次哈希复核：$($File.FullName) | $($_.Exception.Message)" "WARN" "source-lock-unavailable" @{ source=$File.FullName; index=$Index; total=$Total; reason=$_.Exception.Message }
+            }
+            $sourceShaTask = Start-SourceHashAsync $File.FullName
+        }
         $encodeResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -Index $Index -Total $Total -DisplayName $File.Name -SourcePath $File.FullName -StderrLog $fileLogPath
         $encodeSeconds = [math]::Round($encodeResult.ElapsedSeconds, 2)
         if (Test-QueueCancelled) {
@@ -825,6 +850,13 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $script:DecodeDefect = ""
         $script:DecodeAudioFallbackUsed = $false
         $verify = Test-OutputMatchesPlan -File $File -Temp $temp -OutputWidth $outputWidth -OutputHeight $outputHeight -OutputProfile $outputProfile -BitDepth $bitDepth -Encoder $actualEncoder -SourceColorRange $sourceColorRange -Primaries $primaries -Transfer $transfer -ColorSpace $colorSpace -TransferTagDropped ([bool]$transferTagDropped) -Duration ([double]$duration) -Fps ([double]$fps) -AudioCount ([int]$audioCount) -SubtitleCount ([int]$subtitleCount) -ExpectThumbnail ([bool]($thumbStatus -eq "created")) -ThumbnailMaxEdge ([int]$ThumbnailMaxEdge) -ThumbnailRequireAspect ([bool]($thumbSource -eq "frame")) -ThumbnailSource ([string]$thumbSource) -NoDecodeVerify ([bool]$NoDecodeVerify) -VerifyTimeoutSeconds ([int]$VerifyTimeoutSeconds) -VerifyThreads ([int]$VerifyThreads) -NoProgress ([bool]$NoProgress) -Index $Index -Total $Total -Base $base
+        if ($verify.PSObject.Properties['Cancelled'] -and $verify.Cancelled) {
+            # V3.29.131：完整解码验证被取消单独返回，不进入收益判定/发布，也不记 FAILED。
+            $script:QueueCancelRequested = $true
+            try { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } } catch { Write-SwallowedException "delete-cancelled-temp" $_.Exception.Message }
+            Write-Log "队列请求取消，丢弃本文件已完成但未通过校验的编码产物：$($File.Name)" "WARN" "queue-cancelled" @{ source=$File.FullName; index=$Index; total=$Total; phase="decode-verify" } -Key -Tone warn
+            return
+        }
         $outProbe = $verify.Probe
         $outVideo = $verify.Video
         $outDuration = $verify.Duration
@@ -865,7 +897,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         # publish and completed share the file-boundary percentage: the reader's last encode tick is
         # already (Index-1)+99.9%, so any value below Index would make the queue's progress bar go backwards.
         if ($script:QueueActive) { Write-QueueProgress -Stage "publish" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes; source=$File.FullName; index=$Index; total=$Total } }
-        $published = Publish-Output -File $File -Temp $temp -Dest $dest -ManifestPath $manifestPath -Overwrite ([bool]$overwriteThisFile) -SourceBytes ([long]$sourceBytes) -SourceLastWriteUtcTicks ([long]$sourceLastWriteUtcTicks) -SourceSha256 $sourceSha256
+        $published = Publish-Output -File $File -Temp $temp -Dest $dest -ManifestPath $manifestPath -Overwrite ([bool]$overwriteThisFile) -SourceBytes ([long]$sourceBytes) -SourceLastWriteUtcTicks ([long]$sourceLastWriteUtcTicks) -SourceSha256 $sourceSha256 -SourceLockHeld ([bool]($sourceLockCanSkipRehash -and $null -ne $sourceReadLock))
         $outBytes = $published.OutputBytes
         $outMB = $published.OutputMB
         if ($script:QueueActive) { Write-QueueProgress -Stage "completed" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes; outputBytes=[long]$outBytes; source=$File.FullName; index=$Index; total=$Total; thumbnail=$(if ($thumbStatus -eq "created") { @{ source=[string]$thumbSource; width=[int]$thumbWidth; height=[int]$thumbHeight; bytes=[long]$thumbBytes } } else { $null }) } }
@@ -1016,6 +1048,11 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 }
             } catch { Write-SwallowedException "abandon-source-hash" $_.Exception.Message }
             $sourceShaTask = $null
+        }
+        # 源文件读锁在所有退出路径上释放（成功、取消、失败都一样）；它只挡写入/改名，不挡读取。
+        if ($null -ne $sourceReadLock) {
+            try { $sourceReadLock.Dispose() } catch { Write-SwallowedException "release-source-read-lock" $_.Exception.Message }
+            $sourceReadLock = $null
         }
         $timer.Stop()
         $script:CompletedFileElapsedSeconds += $timer.Elapsed.TotalSeconds

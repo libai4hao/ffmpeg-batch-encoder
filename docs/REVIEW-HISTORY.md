@@ -1,4 +1,4 @@
-﻿# 审查记录（合并版）
+# 审查记录（合并版）
 
 本文合并自原仓库根目录的 `CODE-REVIEW.md`、`REVIEW-V3.8.6.md`、`CONSISTENCY-AUDIT.md`，并补入 V3.9.0、V3.10.0 与 V3.10.1 三轮，按时间线排列。三份原文件已删除，需要逐字对照旧版时用 git 历史（例如 `git log --all -- CODE-REVIEW.md`）。正文里出现的「CODE-REVIEW」「CONSISTENCY-AUDIT」等旧名，指的就是本文对应章节。
 
@@ -33,6 +33,7 @@
 | V3.29.119 | 外部静态审计（v3.29.118）+ 本机编译/真机复核 | 三项成立：便携包漏 `Measure-Gpu-Counters.ps1`（开 GPU 观察会在编码前抛错）、显存/温度/功耗误用引擎活跃行、采样文件只到秒会互相覆盖 | 全部修复：随包清单、统计口径拆分、毫秒+会话标签+会话子目录；补便携 GPU 观察与统计口径回归，见 CHANGELOG V3.29.119 |
 | V3.29.121 | 外部静态复审（v3.29.120）+ 本机 pwsh 7 / .NET 10 复核 | 三项 P2 成立：采样成绩单可能写进停止期间新建的批次、`NtResumeProcess` 失败后状态被标成已恢复、发布失败时旧产物的来源清单已被提前删除；另有一条温控×节流的组合验证缺口 | 三项全部修复（批次 ID 归属、重试预算 + 用尽终止、清单事务备份），采样归属新增 1 条自检、两个 PowerShell 回归补 6 与 8 项，见 CHANGELOG V3.29.121 |
 | V3.29.130 | 外部性能评审（V3.29.128 源码静态审阅）+ 本机 pwsh 7 / .NET 10 / 真实 ffmpeg 复核 | 10 条全部成立；3 条建议修正（档位表超出 16 核且 `X265Pools` 进指纹会致存量归档判 stale；预估采样三档用现有参数即可、真缺口是队列不透传；hash-cache 与同大小同 mtime 威胁模型冲突等价 metadata），另补 5 条遗漏（N-2 既有产物验证超时误用未赋值 `$duration` 恒 120s、N-3 GPU 采样器整段休眠拖死停止哨兵等） | S1~S4 全部落地（验证线程 + 超时修复、线程预算函数、队列采样透传、GPU 采样器 5s + 分片休眠），S5 留观察，见文末 §V3.29.130 |
+| V3.29.131 | 外部性能评审（V3.29.128 源码；6.1.1 单核复刻进度读取循环）+ 本机复核 | P0 成立：编码中温控/GPU 看门狗写在 `Wait(1000)` 无进度分支，`-stats_period` 默认 1 秒时依赖毫秒级时序才触发；P1 取消缺口（校验无 `-PollCancel`、预估采样带 `-Quiet` 不受检查）、默认 hash 双读成立；P1 校验线程已由 V3.29.130 落地；P2 三项留观察 | P0、P1-1、P1-3 落地（时间片读循环与 `-Quiet` 武装、校验/采样取消收口、源文件读锁省二次哈希），新增 `Test-Watchdog-Cancel-Lock.ps1` 45 项；P2 留待统计，见文末 §V3.29.131 |
 
 ## 2. 仍开放的问题（截至 V3.22.1）
 
@@ -1613,3 +1614,18 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - **P3-2 线程日志单侧自动文案**：`Compress-Video.ps1` 的 `$threadBudgetNote` 按自动侧分三种：双侧自动「（自动:预算N=d+f）」；仅解码自动「（自动:预算N，仅解码=d；滤镜为显式值）」；仅滤镜自动「（自动:预算N，仅滤镜=f；解码为显式值）」。未自动一侧可能是固定值或 0（交给 FFmpeg 全核），不再被预算推导值冒充实测口径；不改任何传给 FFmpeg 的参数。`Test-Media-Contract.ps1` 的 `$threadAutoLog` 断言同步要求「仅解码=/仅滤镜=」标注存在（69 项不变），`docs/CODE-MAP.md` 参数表备注同步。
 - **P3-3 F10 低收益重试补 3 次档**：`QueueTui.cs` 的 `set-retry` 选择器由 3 项扩为 4 项（0 / 1 / 2 / 3 次），回显 `Math.Clamp(..., 0, 3)`，`set-retry` 接受 `index 0..3`；与引擎 `-LowGainRetries` `ValidateRange(0,3)` 及 README/queue README「0~3」一致。
 - **验证**：Release 构建 0 警告 0 错误；`selftest --strict-skip` 294 PASS；`Test-Docs-Consistency.ps1` 149/149；`Test-Media-Contract.ps1` 69/69；`Test-Queue-Machine-Interface.ps1` 38/38；`Test-Queue-History.ps1` 14/14；`Test-Video-Module-Split.ps1` 16/16。
+
+## V3.29.131 性能评审复核：看门狗时间片、取消响应与源文件读锁（2026-12-24）
+
+**来源**：2026-12-24 外部性能评审报告（基于 V3.29.128 源码；在 Linux / ffmpeg 6.1.1 / 单核上复刻进度读取循环，实测 `-stats_period` 默认 1 秒时旧 `while (-not $readTask.Wait(1000))` 分支进入次数随每块处理耗时在 26/23/0/0 间跳变）。
+
+**复核结论**：P0（编码中 `-ThermalWatchdog` / `-GpuUtilObserve` / `-GpuUtilWatchdog` 及依赖越线计数的自动降档可能不执行）成立；P1-1（完整解码校验与既有产物验证未传 `-PollCancel`、预估采样 `-Quiet` 不检查取消）成立；P1-2（校验解码线程）已由 V3.29.130 `-VerifyThreads` / `Get-DecodeVerifyThreadArgs` 落地；P1-3（默认 hash 模式源文件读两遍）成立。补充发现：`-Quiet` 调用原来同样会武装看门狗，应一并补条件；源文件若已被其他程序以写权限打开，读锁拿不到且后台哈希本身也会共享冲突，现有语义按 `FAILED` 收口（不会"退回双读并成功"）。P2（短片降采样点、编码/校验重叠、队列与引擎 GPU 采样去重）留观察。
+
+**落地**：
+
+- **P0 读循环**：`lib/video/VideoEncoder.ps1` 的 `Invoke-FfmpegWithProgress` 改为 `$readTask.Wait(250)` 时间片循环；每片执行队列取消、温控、GPU 采样与停摆判定（停摆在无新行的时间片），两个采样本有 `NextSampleUtc` 节流；`-ThermalWatchdog` 与 `-GpuUtilObserve/-GpuUtilWatchdog` 武装条件补 `-not $Quiet`。
+- **P1-1 取消**：`VideoProbe.ps1` `Invoke-LoggedNative` 新增 `-PollCancel` 并返回 `Cancelled`，`Test-StrictDecode` 接线；`VideoVerify.ps1` 的 `Test-OutputMatchesPlan`（完整解码、归因、音频兜底）与 `Test-ExistingOutput` 接线并在取消时返回 `Cancelled=$true`（事件 `decode-verify-cancelled` / `existing-decode-verify-cancelled`，不进失败归因）；`VideoRunner.ps1` 取消后记 `queue-cancelled` 收口，`Invoke-FfmpegSampleEstimate` / `Measure-EstimateStartupOverhead` 与 AMF 预估回退分支检测队列取消。
+- **P1-3 源文件读锁**：`VideoRunner.ps1` 在 hash 模式且无缓存指纹时以 `FileShare.Read` 打开源文件并持有至发布结束（`source-lock-acquired` / WARN `source-lock-unavailable`，`finally` 释放）；`VideoOutput.ps1` `Publish-Output` 新增 `-SourceLockHeld`，为真且 `SourceSha256` 非空时跳过二次重读（`publish-source-rehash-skipped`），否则照旧重读。
+- **测试与文档**：新增 `Test-Watchdog-Cancel-Lock.ps1` 45 项（慢进度桩探针计数 ≥5、`-Quiet` 武装、结构断言、三类取消 0.5 秒收口/exit 90/ABORTED/无残留、源读锁生效与写占用回退）；`Test-Thumbnail.ps1` 补 `Get-DecodeVerifyThreadArgs` 装载；`Test-Docs-Consistency.ps1` 登记新测试；README / CODE-MAP / ARCHITECTURE（65→66 个测试脚本） / CHANGELOG / VERSION / 本文同步。既有 `Test-Verify-Timeout`、`Test-Source-Hash-Background`、`Test-Thermal-Guard`、`Test-Gpu-Util-Guard`、`Test-Publish-Atomically`、`Test-Estimate-Sampling`、`Test-Media-Contract` 等回归通过。
+
+**仍未做**：P2-1 短片预估采样降档/历史吞吐量估时、P2-2 编码与校验重叠（需先统计校验耗时占比）、P2-3 队列与引擎 GPU 采样二选一；校验线程 4/8/自动三档在 13400F 的实测对比；本次未新增 Windows 真机矩阵项。

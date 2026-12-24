@@ -355,6 +355,8 @@ $countedTests = @(
     @{ Name = "Test-Video-Source-Output.ps1"; StaticReliable = $false },
     @{ Name = "Test-Image-Source-Output.ps1"; StaticReliable = $false },
     @{ Name = "Test-Source-Hash-Background.ps1"; StaticReliable = $false },
+    # V3.29.131：看门狗采样循环、取消响应与源文件读锁（45 项，断言在循环/分支里，静态行数不可靠）。
+    @{ Name = "Test-Watchdog-Cancel-Lock.ps1"; StaticReliable = $false },
     @{ Name = "Test-Regression.ps1"; StaticReliable = $false },
     @{ Name = "Test-Video-MinGain.ps1"; StaticReliable = $false },
     @{ Name = "Test-Thermal-Guard.ps1"; StaticReliable = $false },

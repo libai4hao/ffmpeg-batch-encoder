@@ -161,7 +161,8 @@ function Publish-Output {
         [bool]$Overwrite,
         [long]$SourceBytes,
         [long]$SourceLastWriteUtcTicks,
-        [string]$SourceSha256 = ""
+        [string]$SourceSha256 = "",
+        [bool]$SourceLockHeld = $false
     )
     $temp = $Temp; $dest = $Dest; $manifestPath = $ManifestPath
     $sourceBytes = $SourceBytes; $sourceLastWriteUtcTicks = $SourceLastWriteUtcTicks
@@ -173,14 +174,20 @@ function Publish-Output {
             throw "源文件在压制期间发生变化，拒绝发布可能不一致的输出：$($File.FullName)"
         }
         if (-not [string]::IsNullOrEmpty($SourceSha256)) {
-            # Size and mtime survive a rewrite; only a content hash catches a same-size rewrite.
-            # Read fresh instead of using the run cache: the cached value was produced by the
-            # background hash started just before ffmpeg (V3.29.5), so it describes the bytes read
-            # at that moment - seconds before the encode on an SSD, up to minutes on a spinning
-            # archive disk. This fresh read is what narrows the window down to the publish itself;
-            # it does not prove "these are the bytes that were encoded", only "the source has not
-            # changed since the background read until now".
-            if ((Get-FileSha256 $File.FullName) -ne $SourceSha256) {
+            if ($SourceLockHeld) {
+                # V3.29.131（复审 P1-3）：调用方在后台哈希之前就以 FileShare.Read 持有源文件直到
+                # 发布完成——期间任何写入/删除/改名都会被共享模式拒绝，内容等同被钉住。此时跳过
+                # 发布前再读一遍整个源文件算 SHA-256（这是编码之外的第二遍全量读，而且串行发生在
+                # 校验之后）。锁拿不到时 SourceLockHeld=$false，仍走下面原来的新鲜哈希复核。
+                Write-Log "源文件读锁自编码前持有至发布，跳过发布前二次 SHA-256 复核：$($File.FullName)" "DEBUG" "publish-source-rehash-skipped" @{ source=$File.FullName; output=$dest }
+            } elseif ((Get-FileSha256 $File.FullName) -ne $SourceSha256) {
+                # Size and mtime survive a rewrite; only a content hash catches a same-size rewrite.
+                # Read fresh instead of using the run cache: the cached value was produced by the
+                # background hash started just before ffmpeg (V3.29.5), so it describes the bytes read
+                # at that moment - seconds before the encode on an SSD, up to minutes on a spinning
+                # archive disk. This fresh read is what narrows the window down to the publish itself;
+                # it does not prove "these are the bytes that were encoded", only "the source has not
+                # changed since the background read until now".
                 throw "源文件在压制期间内容发生变化（大小与修改时间未变），拒绝发布可能不一致的输出：$($File.FullName)"
             }
         }

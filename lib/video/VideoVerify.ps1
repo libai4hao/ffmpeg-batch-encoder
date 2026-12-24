@@ -147,7 +147,19 @@ function Test-OutputMatchesPlan {
             $verifyThreadsEffective = if ($verifyThreadArgs.Count -gt 0) { [int]$verifyThreadArgs[1] } else { 0 }
             Write-Log "执行完整视频/音频解码回归检查：$base" "INFO" "decode-verify-start" @{ source=$File.FullName; temp=$temp; verifyTimeoutSeconds=$verifyLimit; configured=$VerifyTimeoutSeconds; verifyThreads=$verifyThreadsEffective }
             if (-not $NoProgress) { Write-Progress -Id 2 -ParentId 1 -Activity "完整解码验证" -Status "正在完整读取视频和音频流；大文件可能需要较长时间" -PercentComplete 0 }
-            $decodeCheck = Invoke-LoggedNative $script:FFmpeg (@("-nostdin","-v","error","-xerror") + $verifyThreadArgs + @("-i",$temp,"-map","0:v:0","-map","0:a?","-f","null","NUL")) $script:LogFile -TimeoutSeconds $verifyLimit
+            $decodeCheck = Invoke-LoggedNative $script:FFmpeg (@("-nostdin","-v","error","-xerror") + $verifyThreadArgs + @("-i",$temp,"-map","0:v:0","-map","0:a?","-f","null","NUL")) $script:LogFile -TimeoutSeconds $verifyLimit -PollCancel
+            if ($decodeCheck.Cancelled) {
+                # V3.29.131（复审 P1-1）：取消必须单独返回，不能落进下面的退出码归因——
+                # 被杀掉的解码在归因里会被当成"产物解码失败"，整行被记成 FAILED。
+                Write-Log "队列请求取消，终止完整解码验证：$base" "WARN" "decode-verify-cancelled" @{ source=$File.FullName; temp=$temp; index=$Index; total=$Total } -Key -Tone warn
+                return [pscustomobject]@{
+                    Cancelled = $true
+                    Probe = $outProbe; Video = $outVideo; Duration = [double]$outDuration
+                    AudioCount = [int]$outAudioCount; SubtitleCount = [int]$outSubtitleCount
+                    VideoStreamCount = [int]$outVideoStreams.Count
+                    CoverStream = $(if ($outCoverStreams.Count -eq 1) { $outCoverStreams[0] } else { $null })
+                }
+            }
             if ($decodeCheck.TimedOut) {
                 Write-Log "完整解码检查超时（$verifyLimit 秒），输出未提交：$($File.FullName)" "ERROR" "decode-verify-timeout" @{ source=$File.FullName; temp=$temp; verifyTimeoutSeconds=$verifyLimit; configured=$VerifyTimeoutSeconds }
                 throw "完整解码检查超时（$verifyLimit 秒）：疑似坏盘、网盘断连或解码器卡死，输出未提交；-VerifyTimeoutSeconds 0 可关闭、-1 为按时长自动"
@@ -156,6 +168,17 @@ function Test-OutputMatchesPlan {
                 # P-001：不再只报退出码。先归因（哪条流、源还是产物、错在约哪一刻），
                 # 再决定是直接失败还是按 -AudioFallback 重编码音频。
                 $defect = Resolve-DecodeDefect -OutputPath $temp -SourcePath $File.FullName -TimeoutSeconds $verifyLimit
+                $attributionCancelled = [bool]$defect.Detail.Cancelled -or ($null -ne $defect.Source -and [bool]$defect.Source.Cancelled)
+                if ($attributionCancelled) {
+                    Write-Log "队列请求取消，终止解码归因：$base" "WARN" "decode-verify-cancelled" @{ source=$File.FullName; temp=$temp; index=$Index; total=$Total; phase="attribution" } -Key -Tone warn
+                    return [pscustomobject]@{
+                        Cancelled = $true
+                        Probe = $outProbe; Video = $outVideo; Duration = [double]$outDuration
+                        AudioCount = [int]$outAudioCount; SubtitleCount = [int]$outSubtitleCount
+                        VideoStreamCount = [int]$outVideoStreams.Count
+                        CoverStream = $(if ($outCoverStreams.Count -eq 1) { $outCoverStreams[0] } else { $null })
+                    }
+                }
                 $at = if ($null -ne $defect.Detail.Seconds) { "约 " + (Format-ApproxTimestamp $defect.Detail.Seconds) } else { "位置未知" }
                 $what = switch ($defect.Kind) { "audio" { "音频" } "video" { "视频" } default { "产物" } }
                 $script:DecodeDefect = $defect.Defect
@@ -182,11 +205,31 @@ function Test-OutputMatchesPlan {
                         [IO.Path]::GetFileNameWithoutExtension($temp) + ".audiofix" + [IO.Path]::GetExtension($temp))
                     if (Test-Path -LiteralPath $fallbackPath) { Remove-Item -LiteralPath $fallbackPath -Force }
                     $fixArgs = @("-nostdin","-v","error","-y","-i",$temp,"-map","0","-c","copy","-c:a","aac","-b:a","128k",$fallbackPath)
-                    $fix = Invoke-LoggedNative $script:FFmpeg $fixArgs $script:LogFile -TimeoutSeconds $verifyLimit
+                    $fix = Invoke-LoggedNative $script:FFmpeg $fixArgs $script:LogFile -TimeoutSeconds $verifyLimit -PollCancel
+                    if ($fix.Cancelled) {
+                        Write-Log "队列请求取消，终止音频兜底重编码：$base" "WARN" "decode-verify-cancelled" @{ source=$File.FullName; temp=$temp; index=$Index; total=$Total; phase="audio-fallback" } -Key -Tone warn
+                        return [pscustomobject]@{
+                            Cancelled = $true
+                            Probe = $outProbe; Video = $outVideo; Duration = [double]$outDuration
+                            AudioCount = [int]$outAudioCount; SubtitleCount = [int]$outSubtitleCount
+                            VideoStreamCount = [int]$outVideoStreams.Count
+                            CoverStream = $(if ($outCoverStreams.Count -eq 1) { $outCoverStreams[0] } else { $null })
+                        }
+                    }
                     $fixOk = $false
                     if ($fix.ExitCode -eq 0 -and (Test-Path -LiteralPath $fallbackPath)) {
                         $fixVideo = Test-StrictDecode -Path $fallbackPath -StreamSelector "0:v:0" -TimeoutSeconds $verifyLimit
                         $fixAudio = Test-StrictDecode -Path $fallbackPath -StreamSelector "0:a?" -TimeoutSeconds $verifyLimit
+                        if ($fixVideo.Cancelled -or $fixAudio.Cancelled) {
+                            Write-Log "队列请求取消，终止音频兜底后严格解码：$base" "WARN" "decode-verify-cancelled" @{ source=$File.FullName; temp=$temp; index=$Index; total=$Total; phase="audio-fallback-verify" } -Key -Tone warn
+                            return [pscustomobject]@{
+                                Cancelled = $true
+                                Probe = $outProbe; Video = $outVideo; Duration = [double]$outDuration
+                                AudioCount = [int]$outAudioCount; SubtitleCount = [int]$outSubtitleCount
+                                VideoStreamCount = [int]$outVideoStreams.Count
+                                CoverStream = $(if ($outCoverStreams.Count -eq 1) { $outCoverStreams[0] } else { $null })
+                            }
+                        }
                         $fixOk = $fixVideo.Ok -and $fixAudio.Ok
                         if (-not $fixOk) { $detailText = if ($fixAudio.FirstError) { $fixAudio.FirstError } else { $fixVideo.FirstError } }
                     } else {
@@ -213,6 +256,7 @@ function Test-OutputMatchesPlan {
             Write-Log "完整视频/音频解码回归检查通过：$base" "INFO" "decode-verify-success" @{ source=$File.FullName }
         }
     return [pscustomobject]@{
+        Cancelled = $false
         Probe = $outProbe
         Video = $outVideo
         Duration = [double]$outDuration
@@ -432,7 +476,11 @@ function Test-ExistingOutput {
                         $existingVerifyThreadArgs = @(Get-DecodeVerifyThreadArgs)
                         $existingVerifyThreads = if ($existingVerifyThreadArgs.Count -gt 0) { [int]$existingVerifyThreadArgs[1] } else { 0 }
                         Write-Log "对已存在的匹配输出执行完整解码验证：$dest" "INFO" "existing-decode-verify-start" @{ source=$File.FullName; output=$dest; verifyTimeoutSeconds=$existingVerifyLimit; configured=$VerifyTimeoutSeconds; verifyThreads=$existingVerifyThreads }
-                        $existingDecode = Invoke-LoggedNative $script:FFmpeg (@("-nostdin","-v","error","-xerror") + $existingVerifyThreadArgs + @("-i",$dest,"-map","0:v:0","-map","0:a?","-f","null","NUL")) $script:LogFile -TimeoutSeconds $existingVerifyLimit
+                        $existingDecode = Invoke-LoggedNative $script:FFmpeg (@("-nostdin","-v","error","-xerror") + $existingVerifyThreadArgs + @("-i",$dest,"-map","0:v:0","-map","0:a?","-f","null","NUL")) $script:LogFile -TimeoutSeconds $existingVerifyLimit -PollCancel
+                        if ($existingDecode.Cancelled) {
+                            Write-Log "队列请求取消，终止既有产物完整解码验证：$dest" "WARN" "existing-decode-verify-cancelled" @{ source=$File.FullName; output=$dest; index=$Index; total=$Total } -Key -Tone warn
+                            return [pscustomobject]@{ Status = $null; SkipReason = $null; Metrics = @{}; Cancelled = $true }
+                        }
                         if ($existingDecode.TimedOut) {
                             $existingDecodePassed = $false
                             $existingDecodeTimeout = $true
@@ -552,6 +600,6 @@ function Test-ExistingOutput {
         $metricValue = Get-Variable -Name $metricName -ValueOnly
         if ($null -ne $metricValue) { $metrics[$metricName] = $metricValue }
     }
-    return [pscustomobject]@{ Status = $status; SkipReason = $skipReason; Metrics = $metrics }
+    return [pscustomobject]@{ Status = $status; SkipReason = $skipReason; Metrics = $metrics; Cancelled = $false }
 }
 

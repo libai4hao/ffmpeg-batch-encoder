@@ -51,7 +51,10 @@ function Invoke-FfmpegWithProgress {
         # 发现读不到温度，不如在启动前就把这个文件判失败——省下的是一整个文件的 GPU 时间。
         $thermalWatch = $null
         $thermalAborted = $false
-        if ($ThermalWatchdog) {
+        # V3.29.131（复审补充）：-Quiet 是预估采样/启动开销探针这类短命诊断调用，不武装编码中
+        # 看门狗——否则每个采样窗都会写一遍 armed 日志，修好采样循环后还会真的去采温度（首个
+        # 时间片 NextSampleUtc 已到期）。主编码调用不带 -Quiet，保护不受影响。
+        if (-not $Quiet -and $ThermalWatchdog) {
             if ($ThermalMaxC -le 0) {
                 throw "已指定 -ThermalWatchdog，但没有给 -ThermalMaxC（阈值 0 等于关闭温控）；实时保护必须有一个明确的暂停阈值。"
             }
@@ -81,7 +84,7 @@ function Invoke-FfmpegWithProgress {
         $GpuUtilResumeMaxAttempts = 5
         $GpuUtilResumeRetrySeconds = 2
         $gpuWatch = $null
-        if ($GpuUtilObserve -or $GpuUtilWatchdog) {
+        if (-not $Quiet -and ($GpuUtilObserve -or $GpuUtilWatchdog)) {
             $gpuWatch = @{
                 NextSampleUtc = [datetime]::UtcNow.AddSeconds($GpuUtilPollSeconds)
                 Stream        = 0
@@ -113,26 +116,35 @@ function Invoke-FfmpegWithProgress {
         }
         # Read stdout through a timed async wait instead of a blocking ReadLine: a hung FFmpeg
         # (stalled disk/driver, dead network share) would otherwise block the whole batch forever
-        # with no per-file watchdog. The 1 s wait slice also keeps Ctrl+C responsive.
+        # with no per-file watchdog. The 250 ms wait slice also keeps Ctrl+C/cancel responsive.
+        # V3.29.131（复审 P0）：采样与取消按时间片执行，不能只在 Wait 超时（= 这一秒没有新进度行）
+        # 时才跑。-stats_period 默认 1 秒、每个进度块又是十余行 key=value，只要任一行在 1 秒内到达
+        # Wait(1000) 就返回 true，旧内层 while 一次都不进——稳定出进度的正常编码反而不采样，时序
+        # 稍一抖动（或读取耗时几十毫秒）温控、GPU 观测、越线计数与自动降档就全部失效。
         # Note: +faststart relocates the moov atom after the last progress line and emits nothing
         # while rewriting multi-GB outputs, so the stall threshold must cover that silent phase.
         $stallClock = [Diagnostics.Stopwatch]::StartNew()
         $readTask = $process.StandardOutput.ReadLineAsync()
         while ($true) {
-            while (-not $readTask.Wait(1000)) {
+            $lineReady = $readTask.Wait(250)
+            if (-not $lineReady) {
                 if ($StallTimeoutSeconds -gt 0 -and $stallClock.Elapsed.TotalSeconds -ge $StallTimeoutSeconds) {
                     Write-Log "FFmpeg 超过 $StallTimeoutSeconds 秒无进度输出（疑似挂起），终止进程：$DisplayName" "ERROR" "ffmpeg-stalled" @{ source=$DisplayName; index=$Index; total=$Total; stallTimeoutSeconds=$StallTimeoutSeconds; elapsedSeconds=[math]::Round($clock.Elapsed.TotalSeconds,1) }
                     try { $process.Kill($true); [void]$process.WaitForExit(10000) } catch { try { $process.Kill() } catch { Write-SwallowedException "kill-stalled-ffmpeg" $_.Exception.Message } }
                     try { [void]$stderrTask.Wait(5000) } catch { Write-SwallowedException "drain-stalled-stderr" $_.Exception.Message }
                     throw "FFmpeg 超过 $StallTimeoutSeconds 秒没有任何进度输出（疑似挂起），已终止进程。stderr 日志：$StderrLog。可用 -StallTimeoutSeconds 调整阈值（0=关闭）；+faststart 重写大文件期间同样没有进度输出，阈值需覆盖该阶段。"
                 }
-                # 取消检查放进编码循环：只在文件边界查会让 2 小时的电影收尾后才停，
-                # 前端宽限 30 秒一到就强杀整棵进程树，留下 .partial 和无 result.json。
-                if (-not $Quiet -and (Test-QueueCancelled)) {
+            }
+            # 取消检查每个时间片都做，且不受 -Quiet 影响：预估采样/启动开销探针也是 ffmpeg 调用，
+            # 取消后同样要立即停，不能白跑到采样窗结束或等队列 30 秒宽限强杀进程树。
+            # （放进编码循环而不是只在文件边界查：2 小时的电影收尾后才停就来不及了。）
+            if (Test-QueueCancelled) {
+                if (-not $process.HasExited) {
                     Write-Log "队列请求取消，终止正在编码的 ffmpeg：$DisplayName" "WARN" "queue-cancelled-encode" @{ source=$SourcePath; index=$Index; total=$Total } -Key -Tone warn
                     try { $process.Kill($true); [void]$process.WaitForExit(10000) } catch { try { $process.Kill() } catch { Write-SwallowedException "kill-cancelled-ffmpeg" $_.Exception.Message } }
-                    break
                 }
+                break
+            }
                 # V3.29.96：编码中的实时温控。挂起期间 ffmpeg 不产生任何输出，这是预期行为——
                 # 所以挂起状态下每个 tick 都把停摆计时器重置一次，否则 -StallTimeoutSeconds 会把
                 # 「温控保护」当成「进程挂死」杀掉，保护反而变成凶手。
@@ -264,14 +276,7 @@ function Invoke-FfmpegWithProgress {
                         }
                     }
                 }
-            }
-            if (-not $Quiet -and (Test-QueueCancelled)) {
-                if (-not $process.HasExited) {
-                    Write-Log "队列请求取消，终止正在编码的 ffmpeg：$DisplayName" "WARN" "queue-cancelled-encode" @{ source=$SourcePath; index=$Index; total=$Total } -Key -Tone warn
-                    try { $process.Kill($true); [void]$process.WaitForExit(10000) } catch { try { $process.Kill() } catch { Write-SwallowedException "kill-cancelled-ffmpeg" $_.Exception.Message } }
-                }
-                break
-            }
+            if (-not $lineReady) { continue }
             $line = $readTask.GetAwaiter().GetResult()
             if ($null -eq $line) { break }
             $stallClock.Restart()
@@ -465,6 +470,7 @@ function Measure-EstimateStartupOverhead {
         $probeArgs.Add("-t"); $probeArgs.Add($probe.ToString("0.###", $culture)); $probeArgs.Add($probePath)
         try {
             $probeResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$probeArgs.ToArray()) -DurationSeconds $probe -Index $Index -Total $Total -DisplayName ("启动开销探针 / " + $DisplayName) -StderrLog $StderrLog -Quiet
+            if (Test-QueueCancelled) { return 0.0 }
             if ($probeResult.ExitCode -ne 0) { return 0.0 }
             $elapsed.Add([double]$probeResult.ElapsedSeconds)
         } catch {
@@ -561,10 +567,14 @@ function Invoke-FfmpegSampleEstimate {
         if ($argText -eq "-c:v" -or $argText -eq "-c:v:0") { $encoderKey = [string]$Arguments[$i + 1]; break }
     }
     $overhead = Measure-EstimateStartupOverhead -Arguments $Arguments -EncoderKey $encoderKey -Index $Index -Total $Total -DisplayName $DisplayName -StderrLog $StderrLog -TempPath $TempPath
+    if (Test-QueueCancelled) {
+        return [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=0.0; SampleSeconds=$window; SampleBytes=0L; BytesPerSecond=0.0; Points=0; Percents=@(); Reason="cancelled"; OverheadSeconds=$overhead; StoppedEarly=$false }
+    }
     # Sampling may cost at most half of the encode it is estimating. Below that the extra points buy
     # a real median; above it (tiny clip, very fast encoder) one window already tells us enough.
     $sampleCostCeilingShare = 0.5
     for ($p = 0; $p -lt $plan.Points; $p++) {
+        if (Test-QueueCancelled) { $failures.Add("cancelled"); break }
         $offset = [double]$plan.Offsets[$p]
         $samplePath = $TempPath + ".estimate.$($p + 1).mp4"
         if (Test-Path -LiteralPath $samplePath) { try { Remove-Item -LiteralPath $samplePath -Force } catch { Write-SwallowedException "reset-estimate-sample" $_.Exception.Message } }
@@ -581,6 +591,7 @@ function Invoke-FfmpegSampleEstimate {
             $label = if ($plan.Points -gt 1) { "速度预估 $($p + 1)/$($plan.Points) / $DisplayName" } else { "速度预估 / $DisplayName" }
             $sampleResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$sampleArgs.ToArray()) -DurationSeconds $window -Index $Index -Total $Total -DisplayName $label -StderrLog $StderrLog -Quiet
             $elapsedTotal += [double]$sampleResult.ElapsedSeconds
+            if (Test-QueueCancelled) { $failures.Add("cancelled"); break }
             if ($sampleResult.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $samplePath)) { $failures.Add("point$($p + 1):encode-failed"); continue }
             # ffmpeg's own speed divides media time by wall time since process start, so it carries
             # the startup cost. With the overhead measured above, the encode rate of the window alone

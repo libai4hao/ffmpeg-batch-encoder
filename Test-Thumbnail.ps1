@@ -76,7 +76,7 @@ Assert-That ($videoText -match '(?m)^\$script:ThumbnailTargetBytes\s*=\s*60\s*\*
 
 foreach ($name in @(
         'Get-ObjectField', 'Get-ResolutionClass', 'Get-DisplayGeometry', 'Wait-ProcessExitBounded',
-        'Invoke-LoggedNative', 'Get-Probe',
+        'Invoke-LoggedNative', 'Get-Probe', 'Get-DecodeVerifyThreadArgs',
         # V3.29.8 把捕获/强杀收进 lib 之后，Export-SourceCover 与 Get-Probe 都改用 Invoke-CapturedNative，
         # 而本脚本只按函数名逐个装载，没带上这两个实现——于是从 V3.29.8 起这个测试一直在
         # "Invoke-CapturedNative 不是 cmdlet" 上失败（V3.29.33 修）。
