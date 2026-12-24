@@ -25,7 +25,7 @@
 - `Test-Stall-Watchdog.ps1`：构建编码期只输出一条进度后挂起的 ffmpeg 桩，回归检查主脚本看门狗的超时终止、`FAILED` 记录、`ffmpeg-stalled` 事件与进程清理，10 项断言
 - `Test-Stderr-Streaming.ps1`：构建写完一行 stderr 就挂起的 ffmpeg 桩，从外部强杀整棵 pwsh 进程树后回归检查 ffmpeg 日志里已经有那行 stderr（stderr 流式落盘，强杀或掉电不丢当前文件的诊断），4 项断言
 - `Test-Source-Hash-Background.ps1`：把样片稀疏扩展到 4 GB 并起一个"一启动就挂起"的 ffmpeg 桩，回归检查 ffmpeg 启动后引擎仍在读源文件算 SHA-256（编码前哈希与编码并行，GPU 不空转），4 项断言
-- `Test-Watchdog-Cancel-Lock.ps1`：V3.29.131 性能评审复核回归（摆锤专用桩，不跑真编码）——(1) 每秒稳定输出进度的慢进度桩 + 温控探针计数：`-ThermalWatchdog` 采样不再被进度行饿死（定时时间片触发，探针被调 ≥5 次）、`-Quiet` 调用也武装看门狗、`Invoke-FfmpegWithProgress` 读循环结构断言（`Wait(250)` 且无 `Wait(1000)`）；(2) 完整解码校验/既有产物验证/预估采样挂起桩 + 队列取消：0.5 秒内收口、退出码 90、`result.json=cancelled`、CSV 为 ABORTED、不误记 `decode-verify-failed` / 不产出 `encode-time-estimate`、无 `.partial` 与产物残留；(3) 源文件读锁：编码中第三方写入被共享冲突挡住、成功后记 `source-lock-acquired` 与 `publish-source-rehash-skipped`、退出后源文件可写；源已被写占用时记 `source-lock-unavailable` 并按既有语义 `FAILED`、无产物残留；45 项断言
+- `Test-Watchdog-Cancel-Lock.ps1`：V3.29.131 性能评审复核回归（摆锤专用桩，不跑真编码）——(1) 每秒稳定输出进度的慢进度桩 + 温控探针计数：`-ThermalWatchdog` 采样不再被进度行饿死（定时时间片触发，探针被调 ≥5 次）、`-Quiet` 调用也武装看门狗、`Invoke-FfmpegWithProgress` 读循环结构断言（`Wait(250)` 且无 `Wait(1000)`）；(2) 完整解码校验/既有产物验证/预估采样挂起桩 + 队列取消：0.5 秒内收口、退出码 90、`result.json=cancelled`、CSV 为 ABORTED、不误记 `decode-verify-failed` / 不产出 `encode-time-estimate`、无 `.partial` 与产物残留；(3) 源文件读锁：编码中第三方写入被共享冲突挡住、成功后记 `source-lock-acquired` 与 `publish-source-rehash-skipped`、退出后源文件可写；源已被写占用时记 `source-lock-unavailable` 并按既有语义 `FAILED`、无产物残留；48 项断言（V3.29.132 复审新增 D1–D3：预取消不白起进程、采样单点成功后取消仍报失败、归因/兜底严格解码取消短路）
 - `Test-Verify-Timeout.ps1`：构建"只挂起全解码、其余转发真实 FFmpeg"的桩，回归检查解码验证超时终止、`FAILED` 记录、超时事件、输出未发布与进程清理，10 项断言
 - `Test-Probe-Timeout.ps1`：构建永不返回的 ffprobe 桩，回归检查探测超时终止、每个文件 `FAILED`/`probe-timeout`、批次继续处理其余文件、无输出残留，12 项断言
 - `Test-Benchmark-Stall.ps1`：构建只输出一行进度后挂起的 ffmpeg 桩，回归检查 Benchmark 的阈值校验、超时终止、`benchmark-stalled` 事件、半成品与进程清理，9 项断言
@@ -442,7 +442,7 @@ cd ffmpeg-batch-encoder
 
 队列侧对应设置：`VideoEstimateSampleSeconds = 0`（TUI `F10` 第 12 项选「关」）、`VideoLowGainRetries = 0`（`F10` 低收益重试项）。
 
-- **校验耗时占比可统计（V3.29.132，P2-2 前置）**：每个文件校验结束记 `validation-timing`（`verifySeconds` / `encodeSeconds` / `verifySharePercent`），清单补 `verifySeconds` / `verifySharePercent`，批次 summary 与 `batch-finish` 事件补 `totalVerifySeconds` / `verifySharePercent`；编码与校验是否值得重叠，先看真实批次日志里的占比再定（无新增 CSV 列，45 列契约不变）。
+- **校验耗时占比可统计（V3.29.132，P2-2 前置）**：每个文件校验结束记 `validation-timing`（`verifySeconds` / `encodeSeconds` / `verifySharePercent`），清单补 `verifySeconds` / `verifySharePercent`，批次 summary 与 `batch-finish` 事件补 `totalVerifySeconds` / `verifySharePercent`；编码与校验是否值得重叠，先看真实批次日志里的占比再定（无新增 CSV 列，45 列契约不变）。本机 13400F 真实 ffmpeg 实测：x265（medium）9.7%，auto/AMF 52.8%（逐文件 46.1–55.8%，见 `docs/ENV-VERIFICATION-MATRIX.md` §3.4）；快编码批次重叠收益明确，纯 CPU 慢编码收益有限。
 - **队列/引擎 GPU 采样互斥（V3.29.132，P2-3）**：开启 `--gpu-sample` 且批次只是纯观测（`-GpuUtilObserve`，未开看门狗/降档）时，引擎不再派发 `-GpuUtilObserve`，只保留队列侧采样；若批次启用了 `-GpuUtilWatchdog` / `-GpuUtilDownshift`，则本批不启动队列侧采样器、由引擎侧采样负责（控制优先）。
 
 - `-EstimateSampleSeconds 0` 几乎无副作用：只影响 ETA 与输出体积预估的准确度，不改任何编码质量参数；折中是 `-EstimateSamplePoints 1`（单点，体积误差带 0.5–1.5 倍），默认 3 点中位数才把误差带收窄到 0.8–1.25 倍（V3.29.132 起 10 分钟以下短片引擎自动按单点，误差带同样为 0.5–1.5 倍）。

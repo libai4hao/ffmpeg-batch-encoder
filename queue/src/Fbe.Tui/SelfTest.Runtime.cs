@@ -169,16 +169,24 @@ public static partial class SelfTest
         // 纯观测：队列侧采样开启时不再向引擎传 -GpuUtilObserve，关掉队列侧后恢复；
         // 节流/降档：必须由引擎自己采样，判定为控制采样（队列侧让位），不能当纯观测抑制。
         batch.Settings.GpuUtilObserve = true;
+        batch.Settings.GpuUtilMaxPercent = 85;
+        batch.Settings.GpuUtilPollSeconds = 20;
         runner.QueueGpuSamplerActive = true;
         var gpuQueueOnlyArgs = runner.BuildArguments(batch, group, "job-gpu-5", "p.json", "r.json", "c.flag");
         runner.QueueGpuSamplerActive = false;
         var gpuEngineOnlyArgs = runner.BuildArguments(batch, group, "job-gpu-6", "p.json", "r.json", "c.flag");
         Add("GPU 采样互斥", "队列侧采样开启时纯观测不再向引擎派发 -GpuUtilObserve；队列侧关闭后恢复",
             !gpuQueueOnlyArgs.Contains("-GpuUtilObserve")
+            && !gpuQueueOnlyArgs.Contains("-GpuUtilPollSeconds")
+            && !gpuQueueOnlyArgs.Contains("-GpuUtilMaxPercent")
             && gpuEngineOnlyArgs.Contains("-GpuUtilObserve")
+            && gpuEngineOnlyArgs.Contains("-GpuUtilPollSeconds")
+            && gpuEngineOnlyArgs.Contains("-GpuUtilMaxPercent")
             && BatchSettingsEngineAdapter.IsPureGpuObserve(batch.Settings)
             && !BatchSettingsEngineAdapter.RequiresEngineGpuControlSampling(batch.Settings),
             $"queueOnlyObserve={gpuQueueOnlyArgs.Contains("-GpuUtilObserve")} engineOnlyObserve={gpuEngineOnlyArgs.Contains("-GpuUtilObserve")}");
+        batch.Settings.GpuUtilMaxPercent = 0;
+        batch.Settings.GpuUtilPollSeconds = 0;
         batch.Settings.GpuUtilWatchdog = true;
         var gpuControlArgs = runner.BuildArguments(batch, group, "job-gpu-7", "p.json", "r.json", "c.flag");
         var watchdogNeedsEngine = BatchSettingsEngineAdapter.RequiresEngineGpuControlSampling(batch.Settings)

@@ -637,6 +637,11 @@ function Invoke-FfmpegSampleEstimate {
             if (Test-Path -LiteralPath $samplePath) { try { Remove-Item -LiteralPath $samplePath -Force } catch { Write-SwallowedException "delete-estimate-sample" $_.Exception.Message } }
         }
     }
+    # 取消可能在采样点之间或最后一个点返回后落地：只要请求还在就按取消收口，不能因为
+    # 前面已有成功点而返回 Success=$true（否则调用方会记 encode-time-estimate 并更新吞吐量）。
+    if (Test-QueueCancelled) {
+        return [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=[math]::Round($elapsedTotal,2); SampleSeconds=$window; SampleBytes=0L; BytesPerSecond=0.0; Points=0; Percents=@(); Reason="cancelled"; OverheadSeconds=$overhead; StoppedEarly=$false; ShortClipCapped=[bool]$plan.ShortClipCapped }
+    }
     if ($succeeded -eq 0) {
         return [pscustomobject]@{ Success=$false; Speed=0.0; ElapsedSeconds=[math]::Round($elapsedTotal,2); SampleSeconds=$window; SampleBytes=0L; BytesPerSecond=0.0; Points=$plan.Points; Percents=@($plan.Percents); Reason=($failures -join "; "); OverheadSeconds=$overhead; StoppedEarly=$false; ShortClipCapped=[bool]$plan.ShortClipCapped }
     }

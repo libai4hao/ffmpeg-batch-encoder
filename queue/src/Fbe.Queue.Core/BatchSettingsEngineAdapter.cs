@@ -197,12 +197,15 @@ internal static class BatchSettingsEngineAdapter
         {
             args.Add("-GpuUtilWatchdog");
         }
-        if ((settings.GpuUtilObserve || settings.GpuUtilWatchdog) && settings.GpuUtilMaxPercent > 0)
+        // 纯观测被队列侧接管时，连同限载阈值/轮询秒数一起不派发：否则引擎收到一组没有采样通道的调参参数。
+        var engineGpuSampling = settings.GpuUtilWatchdog || settings.GpuUtilDownshift
+            || (settings.GpuUtilObserve && !suppressPureGpuObserve);
+        if (engineGpuSampling && settings.GpuUtilMaxPercent > 0)
         {
             args.Add("-GpuUtilMaxPercent");
             args.Add(settings.GpuUtilMaxPercent.ToString());
         }
-        if ((settings.GpuUtilObserve || settings.GpuUtilWatchdog) && settings.GpuUtilPollSeconds > 0)
+        if (engineGpuSampling && settings.GpuUtilPollSeconds > 0)
         {
             args.Add("-GpuUtilPollSeconds");
             args.Add(settings.GpuUtilPollSeconds.ToString());

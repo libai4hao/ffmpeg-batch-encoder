@@ -91,6 +91,16 @@
 | 108MP 灰度 | 8 | 5（内存上限 0.90 GB/worker） | 967.3 MB | 4.45 s | 8/8 SUCCESS |
 
 **结论**：超过 100MP 的 108MP JPEG 在 16 逻辑核 / 32 GB 机器上可正常完成完整解码验证；多 worker 时整树峰值近似线性，扣除父进程约 180 MB 后单 worker 约 150–185 MB。当前 `Get-ImagePeakBytes`（像素×通道×样本字节×8 + 96 MB）对 JPEG 流式路径明显保守：公式给 48MP 1.17 GB、108MP RGB 2.51 GB、108MP 灰度 0.90 GB，实际整树峰值最高不到 1 GB；因此本机 108MP RGB 请求 4 worker 会被内存上限钳到 1。合成 sines 图只覆盖 JPEG 流式读写，不能代表 TIFF/PNG 全图、随机访问或其它解码器的最坏峰值；本轮不调整公式，后续若需放宽大图并发，应先按格式/访问路径补测后再校准。
+### 3.4 校验耗时占比实测（V3.29.132，2026-12-24）
+
+**环境**：DESKTOP-QNJBKK8（i5-13400F / 16 逻辑核 / 32 GB），Windows 11，FFmpeg 2026-11-11 full build，`-VerifyThreads` 默认自动（4 线程）。**样本**：`testsrc2` + `sine` 合成 H.264/AAC（`-preset veryfast -crf 18`），4 个文件：1080p30 30 s（32.9 MB）、60 s（65.9 MB）、120 s（131.7 MB）、2160p30 20 s（79.2 MB）。**命令**：`Compress-Video.ps1 -InputPath <src> -OutputPath <out> -Profile movie -Encoder <x265|auto> -Preset medium -MinGainPercent 0 -LowGainRetries 0 -Thumbnail none -NoProgress -NoColor -ExitWithCode`；默认预估采样（8 s × 最多 3 点，<10 分钟短片按 V3.29.132 降为 1 点），完整解码校验开启。
+
+| 编码器 | 结果 | 总耗时 | 编码合计 | 校验合计 | `verifySharePercent` | 逐文件 share |
+|---|---|---:|---:|---:|---:|---|
+| x265（medium） | 4/4 SUCCESS | 204.6 s | 171.7 s | 18.4 s | 9.7% | 9.9 / 9.3 / 9.4 / 10.6% |
+| auto → amf-hevc | 4/4 SUCCESS | 51.0 s | 22.0 s | 24.6 s | 52.8% | 53.1 / 53.4 / 55.8 / 46.1% |
+
+**结论**：CPU x265 慢编码时校验占比 9.7%（低于 15% 决策阈值）；硬件 AMF 快编码时校验 24.6 s 已超过编码 22.0 s，占比 52.8%（逐文件 46.1–55.8%），明显超过阈值。编码/校验重叠流水线（单待校验槽位）对 `auto/amf-hevc` 快编码批次的收益明确（粗略估算纯编码+校验墙钟可从 46.5 s 降到约 27 s，另加探针/哈希开销），对纯 x265 归档批次收益有限。建议下一步按“可选开关，快编码路径优先启用，或在观察到 verifySharePercent 持续 >15% 后开启”设计；峰值负载、临时盘占用和状态复杂度会上升，本轮不直接实现重叠。口径说明：`verifySharePercent` 只统计新编码文件的结构 + 完整解码验证，不含 `-VerifyExistingDecode` 对既有产物的复验时间。
 ## 4. 清单、历史目录与队列
 
 | 验证项 | 状态 | 证据 / 备注 |

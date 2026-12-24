@@ -98,6 +98,14 @@ function Invoke-CapturedNative {
         [int]$DrainMilliseconds = 5000,
         [string]$Stage = 'native'
     )
+    # 取消在启动前已落地时别白起进程：直接返回 cancelled（Killed=false 表示没有需要清理的子进程）。
+    if ($PollCancel -and (Test-QueueCancelled)) {
+        return [pscustomobject]@{
+            ExitCode = -1; Output = ""; OutputComplete = $true; Error = ""; ErrorCapture = 'file'
+            TimedOut = $false; Cancelled = $true; Killed = $false; KilledSettled = $true
+            KillReason = 'cancel'; WaitedMilliseconds = 0; Stage = $Stage; TimeoutSeconds = $TimeoutSeconds
+        }
+    }
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $FilePath
     foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add([string]$argument) }
@@ -207,6 +215,12 @@ function Invoke-CapturedNative {
             if ($stderrTask.IsCompleted -and -not $stderrTask.IsFaulted) { try { $stderr = [string]$stderrTask.GetAwaiter().GetResult() } catch { } }
         }
 
+        # 取消可能在轮询切片之间/进程退出后落地：只要请求还在，就按取消返回（取消优先于完成），
+        # 避免快速命令刚好在切片外退出时把已请求取消的调用当成正常成功。
+        if ($PollCancel -and -not $cancelled -and (Test-QueueCancelled)) {
+            $cancelled = $true
+            $killReason = 'cancel'
+        }
         $exitCode = -1
         try { $exitCode = [int]$process.ExitCode } catch { }
         return [pscustomobject]@{

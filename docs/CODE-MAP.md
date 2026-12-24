@@ -1,4 +1,4 @@
-# 代码地图 — ffmpeg-batch-encoder
+﻿# 代码地图 — ffmpeg-batch-encoder
 
 行号基准：**V3.29.128（2026-12-23）**。脚本行数和函数数随补丁变化，不再维护易过期的数字；定位时以函数名和注释标记为准。
 
@@ -282,7 +282,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `Test-Stderr-Streaming.ps1` | 构建写完一行 stderr 就挂起的 ffmpeg 桩，从外部强杀整棵 pwsh 进程树后断言 ffmpeg 日志仍含那行 stderr | 改 `Invoke-FfmpegWithProgress` 的 stderr 落盘 |
 | `Test-Source-Hash-Background.ps1` | 样片稀疏扩展到 4 GB + 一启动就挂起的 ffmpeg 桩，断言 ffmpeg 启动后源文件仍被引擎占用（编码前哈希与编码并行） | 改编码前源哈希的调度 |
 | `Test-Verify-Timeout.ps1`（V3.9） | 构建"只把 `-f null` 挂起、其余转发真实 FFmpeg"的桩，验证约 5 秒超时、`FAILED`、`decode-verify-timeout`、输出未发布、无残留 | 改 `Invoke-LoggedNative` / 校验段 |
-| `Test-Watchdog-Cancel-Lock.ps1`（V3.29.131，45 项） | 性能评审复核回归（自建 FFmpeg 桩）：慢进度桩 + 探针计数验证看门狗按时间片采样不被进度行饿死、`-Quiet` 也武装、读循环 `Wait(250)` 结构；挂起解码校验/既有产物验证/预估采样 + 队列取消 0.5 秒内收口、退出码 90、`result.json=cancelled`、CSV ABORTED、不误记 `decode-verify-failed`、无 `encode-time-estimate`、无残留；源文件读锁阻止压制期间写入并记 `source-lock-acquired`/`publish-source-rehash-skipped`、源已被写占用时记 `source-lock-unavailable` 并按既有语义 `FAILED`、退出后源文件可写 | 改 `Invoke-FfmpegWithProgress` 读循环/采样、`Test-OutputMatchesPlan` / `Test-ExistingOutput` 取消返回、`Invoke-One` 的源文件锁或发布前复核 |
+| `Test-Watchdog-Cancel-Lock.ps1`（V3.29.131，V3.29.132 复审后 48 项） | 性能评审复核回归（自建 FFmpeg 桩）：慢进度桩 + 探针计数验证看门狗按时间片采样不被进度行饿死、`-Quiet` 也武装、读循环 `Wait(250)` 结构；挂起解码校验/既有产物验证/预估采样 + 队列取消 0.5 秒内收口、退出码 90、`result.json=cancelled`、CSV ABORTED、不误记 `decode-verify-failed`、无 `encode-time-estimate`、无残留；源文件读锁阻止压制期间写入并记 `source-lock-acquired`/`publish-source-rehash-skipped`、源已被写占用时记 `source-lock-unavailable` 并按既有语义 `FAILED`、退出后源文件可写 | 改 `Invoke-FfmpegWithProgress` 读循环/采样、`Test-OutputMatchesPlan` / `Test-ExistingOutput` 取消返回、`Invoke-One` 的源文件锁或发布前复核 |
 | `Test-Benchmark-Profile.ps1` | 基准脚本的旋转/SAR 几何、限高、样片长度、帧数统计、4:2:2 安全拒绝 | 改 `Benchmark-Profile.ps1` |
 | `Test-Probe-Timeout.ps1`（V3.10） | 编译一个永不返回的 `ffprobe` 桩，验证 `-ProbeTimeoutSeconds 3` 时每文件 `FAILED` + `probe-timeout`、无输出、无残留进程 | 改 `Get-Probe` / `Invoke-LoggedNative` |
 | `Test-Benchmark-Stall.ps1`（V3.10） | `ffmpeg` 桩只打一行进度后挂起，验证阈值校验、约 3 秒终止、`benchmark-stalled`、无 `bench-*.mp4` 残留、无残留进程 | 改 `Benchmark-Profile.ps1` 的进度读取 |

@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 45
+# TEST-COUNT: 48
 <#
 .SYNOPSIS
     V3.29.131 复审回归：P0 看门狗按时间片采样 / 校验与预估采样取消即时响应 / 源文件读锁。
@@ -13,6 +13,9 @@
     C. P1-3：hash 模式编码期间源文件读锁阻止写入、发布跳过二次哈希事件、结束后释放；源被别的
        程序以写权限占用时读锁拿不到，记录 source-lock-unavailable 并退回既有路径（后台哈希
        同样打不开源 → FAILED，无残留、无二次哈希跳过事件）。
+
+    D. V3.29.132 复审修正：已取消请求下 Invoke-CapturedNative 不再白起进程（取消优先）；预估采样
+       在一个点成功后收到取消仍返回 Success=false；解码归因与音频兜底严格解码遇到取消立即短路。
 
     需要 dotnet SDK 编译桩；只有运行时时跳过。
 #>
@@ -502,8 +505,39 @@ Set-Content -LiteralPath $CounterFile -Value $n -Encoding ascii
     Assert-That (@($evC2 | Where-Object { $_ -match '"event":"source-lock-acquired"' }).Count -eq 0) "C2 未取得源文件读锁"
     Assert-That (@(Get-Artifacts $outC2 "*.partial*").Count -eq 0 -and @(Get-Artifacts $outC2 "*.hevc.mp4").Count -eq 0) "C2 失败后无 partial 残留、无已发布产物"
 
+    # ================================================================ D. V3.29.132 复审修正
+    Write-Host "[8/8] D. 取消边界：预取消不白起进程、采样单点成功后取消不报成功、归因/音频兜底取消短路……"
+    . (Join-Path $PSScriptRoot "lib\common\CommonProcess.ps1")
+    $script:QueueActive = $true
+    $script:QueueResultPath = ""
+    $script:QueueJobId = ""
+    $script:CancelFilePath = Join-Path $WorkDirectory "d1-pre-cancel.flag"
+    Set-Content -LiteralPath $script:CancelFilePath -Value "1" -Encoding ascii
+    $cmdExe = (Get-Command cmd.exe -ErrorAction Stop).Source
+    $d1 = Invoke-CapturedNative -FilePath $cmdExe -Arguments @("/c","exit","0") -TimeoutSeconds 10 -PollCancel
+    Assert-That ($d1.Cancelled -and -not $d1.Killed) "D1 取消请求已存在时 Invoke-CapturedNative 直接返回 Cancelled=true、Killed=false（不白起进程）"
+
+    . (Join-Path $PSScriptRoot "lib\video\VideoEncoder.ps1")
+    $script:FakeSampleCancel = $false
+    function Test-QueueCancelled { return [bool]$script:FakeSampleCancel }
+    function Measure-EstimateStartupOverhead { return 0.05 }
+    function Invoke-FfmpegWithProgress {
+        param([string[]]$Arguments, [double]$DurationSeconds, [int]$Index, [int]$Total, [string]$DisplayName, [string]$StderrLog, [switch]$Quiet)
+        $samplePath = [string]$Arguments[-1]
+        [IO.File]::WriteAllText($samplePath, "fake-sample")
+        $script:FakeSampleCancel = $true
+        return [pscustomobject]@{ ExitCode = 0; ElapsedSeconds = 0.2; LastProgress = @{ speed = "10x" } }
+    }
+    $d2 = Invoke-FfmpegSampleEstimate -Arguments @("-i","fake-input.mp4","-c:v:0","libx265","fake-out.mp4") -DurationSeconds 900 -SampleSeconds 8 -Index 1 -Total 1 -DisplayName "d2" -StderrLog (Join-Path $WorkDirectory "d2.log") -TempPath (Join-Path $WorkDirectory "d2-sample") -Points 3
+    Assert-That ((-not $d2.Success) -and $d2.Reason -eq "cancelled" -and $d2.Points -eq 0) "D2 预估采样首个成功点后收到取消仍返回 Success=false / Reason=cancelled（实际 success=$($d2.Success) reason=$($d2.Reason) points=$($d2.Points)）"
+
+    $verifyText = Get-Content -LiteralPath (Join-Path $PSScriptRoot "lib\video\VideoVerify.ps1") -Raw
+    $probeText = Get-Content -LiteralPath (Join-Path $PSScriptRoot "lib\video\VideoProbe.ps1") -Raw
+    $shortCircuitOk = ($verifyText -match '\$fixVideo = Test-StrictDecode[^\r\n]*\r?\n\s*if \(\$fixVideo\.Cancelled\)') -and ($probeText -match '\$video = Test-StrictDecode[^\r\n]*\r?\n\s*if \(\$video\.Cancelled\)') -and ($probeText -match '\$audio = Test-StrictDecode[^\r\n]*\r?\n\s*if \(\$audio\.Cancelled\)')
+    Assert-That $shortCircuitOk "D3 解码归因与音频兜底严格解码在启动下一条 ffmpeg 前先检查 Cancelled（避免取消后继续派发探针）"
+
     $testSucceeded = $true
-    Write-Host "V3.29.131 复审回归通过：$checks 项断言（P0 按时间片采样 / 校验与采样取消 / 源文件读锁与回退）。"
+    Write-Host "V3.29.131/132 复审回归通过：$checks 项断言（P0 按时间片采样 / 校验与采样取消 / 源文件读锁与回退 / 取消边界短路）。"
 }
 finally {
     $env:PATH = $savedPath

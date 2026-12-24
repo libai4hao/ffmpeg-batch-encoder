@@ -219,8 +219,18 @@ function Test-OutputMatchesPlan {
                     $fixOk = $false
                     if ($fix.ExitCode -eq 0 -and (Test-Path -LiteralPath $fallbackPath)) {
                         $fixVideo = Test-StrictDecode -Path $fallbackPath -StreamSelector "0:v:0" -TimeoutSeconds $verifyLimit
+                        if ($fixVideo.Cancelled) {
+                            Write-Log "队列请求取消，终止音频兜底后严格解码：$base" "WARN" "decode-verify-cancelled" @{ source=$File.FullName; temp=$temp; index=$Index; total=$Total; phase="audio-fallback-verify" } -Key -Tone warn
+                            return [pscustomobject]@{
+                                Cancelled = $true
+                                Probe = $outProbe; Video = $outVideo; Duration = [double]$outDuration
+                                AudioCount = [int]$outAudioCount; SubtitleCount = [int]$outSubtitleCount
+                                VideoStreamCount = [int]$outVideoStreams.Count
+                                CoverStream = $(if ($outCoverStreams.Count -eq 1) { $outCoverStreams[0] } else { $null })
+                            }
+                        }
                         $fixAudio = Test-StrictDecode -Path $fallbackPath -StreamSelector "0:a?" -TimeoutSeconds $verifyLimit
-                        if ($fixVideo.Cancelled -or $fixAudio.Cancelled) {
+                        if ($fixAudio.Cancelled) {
                             Write-Log "队列请求取消，终止音频兜底后严格解码：$base" "WARN" "decode-verify-cancelled" @{ source=$File.FullName; temp=$temp; index=$Index; total=$Total; phase="audio-fallback-verify" } -Key -Tone warn
                             return [pscustomobject]@{
                                 Cancelled = $true

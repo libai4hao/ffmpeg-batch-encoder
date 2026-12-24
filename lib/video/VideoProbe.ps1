@@ -192,16 +192,28 @@ function Resolve-DecodeDefect([string]$OutputPath, [string]$SourcePath, [int]$Ti
     # 2) 产物音频流单独严格解码 → 通过说明不是音频（unknown）；
     # 3) 源音频同样严格解码 → 失败记 source（源里的坏包被 copy 搬进来了），否则记 output。
     $video = Test-StrictDecode -Path $OutputPath -StreamSelector "0:v:0" -TimeoutSeconds $TimeoutSeconds
+    if ($video.Cancelled) {
+        return [pscustomobject]@{ Kind = "video"; Defect = "cancelled"; Detail = $video; Source = $null }
+    }
     if (-not $video.Ok) {
         $sourceVideo = Test-StrictDecode -Path $SourcePath -StreamSelector "0:v:0" -TimeoutSeconds $TimeoutSeconds
+        if ($sourceVideo.Cancelled) {
+            return [pscustomobject]@{ Kind = "video"; Defect = "cancelled"; Detail = $video; Source = $sourceVideo }
+        }
         $defect = if (-not $sourceVideo.Ok) { "source" } else { "output" }
         return [pscustomobject]@{ Kind = "video"; Defect = $defect; Detail = $video; Source = $sourceVideo }
     }
     $audio = Test-StrictDecode -Path $OutputPath -StreamSelector "0:a?" -TimeoutSeconds $TimeoutSeconds
+    if ($audio.Cancelled) {
+        return [pscustomobject]@{ Kind = "audio"; Defect = "cancelled"; Detail = $audio; Source = $null }
+    }
     if ($audio.Ok) {
         return [pscustomobject]@{ Kind = "unknown"; Defect = "unknown"; Detail = $audio; Source = $null }
     }
     $sourceAudio = Test-StrictDecode -Path $SourcePath -StreamSelector "0:a?" -TimeoutSeconds $TimeoutSeconds
+    if ($sourceAudio.Cancelled) {
+        return [pscustomobject]@{ Kind = "audio"; Defect = "cancelled"; Detail = $audio; Source = $sourceAudio }
+    }
     $defect = if (-not $sourceAudio.Ok) { "source" } else { "output" }
     return [pscustomobject]@{ Kind = "audio"; Defect = $defect; Detail = $audio; Source = $sourceAudio }
 }

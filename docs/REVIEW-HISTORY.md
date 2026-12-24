@@ -35,6 +35,7 @@
 | V3.29.130 | 外部性能评审（V3.29.128 源码静态审阅）+ 本机 pwsh 7 / .NET 10 / 真实 ffmpeg 复核 | 10 条全部成立；3 条建议修正（档位表超出 16 核且 `X265Pools` 进指纹会致存量归档判 stale；预估采样三档用现有参数即可、真缺口是队列不透传；hash-cache 与同大小同 mtime 威胁模型冲突等价 metadata），另补 5 条遗漏（N-2 既有产物验证超时误用未赋值 `$duration` 恒 120s、N-3 GPU 采样器整段休眠拖死停止哨兵等） | S1~S4 全部落地（验证线程 + 超时修复、线程预算函数、队列采样透传、GPU 采样器 5s + 分片休眠），S5 留观察，见文末 §V3.29.130 |
 | V3.29.131 | 外部性能评审（V3.29.128 源码；6.1.1 单核复刻进度读取循环）+ 本机复核 | P0 成立：编码中温控/GPU 看门狗写在 `Wait(1000)` 无进度分支，`-stats_period` 默认 1 秒时依赖毫秒级时序才触发；P1 取消缺口（校验无 `-PollCancel`、预估采样带 `-Quiet` 不受检查）、默认 hash 双读成立；P1 校验线程已由 V3.29.130 落地；P2 三项留观察 | P0、P1-1、P1-3 落地（时间片读循环与 `-Quiet` 武装、校验/采样取消收口、源文件读锁省二次哈希），新增 `Test-Watchdog-Cancel-Lock.ps1` 45 项；P2 留待统计，见文末 §V3.29.131 |
 | V3.29.132 | V3.29.131 复核 P2 可代码化项（用户选定范围） | P2-1 短片采样降档与历史吞吐量、P2-2 校验耗时占比统计前置、P2-3 队列/引擎 GPU 采样互斥；重叠流水线本身与真机实测仍待后续 | 三项代码化项全部落地，`Test-Estimate-Sampling` 43 项、`Test-Media-Contract` 70 项、`selftest` 核心 296 / 含引擎 319，见文末 §V3.29.132 |
+| V3.29.132 复核实测 | 近期代码改动审阅（`557ac78` / `86302c5` / `eacbfd2`）+ 本机真实 ffmpeg 校验耗时统计 | 取消边界 3 处竞态/多余派发、纯 GPU 观测仍下发调参参数；AMF 校验占比 52.8% 远超 15% 阈值、x265 9.7% | 4 项修复 + 回归 45→48 项；实测写入 `docs/ENV-VERIFICATION-MATRIX.md` §3.4，重叠流水线留待按新证据立项 |
 
 ## 2. 仍开放的问题（截至 V3.22.1）
 
@@ -1645,4 +1646,19 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - **实测补充（源文件读锁 NTFS/SMB）**：同一套 45 项回归在本机 NTFS 临时目录 45/45 PASS（36.6 s），在 `net use X: \\127.0.0.1\C$` 映射的 SMB 环回共享 45/45 PASS（51.8 s）；C1 写/删/改名被共享冲突拦截、发布跳过二次哈希、结束释放，C2 源被写占用时记 `source-lock-unavailable` 且无残留；独立 FileShare 探针两边语义一致。结果回填 `docs/ENV-VERIFICATION-MATRIX.md` §3.2，真实远端共享断链/重连仍待验。
 - **实测补充（100MP 大图与多 Worker 内存曲线）**：用 `vips 8.18.8` 合成 48MP RGB（8000×6000，3-band）、108MP RGB（12000×9000，3-band）、108MP 灰度（12000×9000，1-band）JPEG 各 8 张，在 DESKTOP-QNJBKK8（i5-13400F / 16 逻辑核 / 32 GB，空闲约 10.1–10.4 GB）用 `Compress-Image.ps1 -Profile photo -Quality 70 -MinGainPercent 0 -MaxWorkers N` 实测并把每 ~10 ms 采样的进程树峰值写成 §3.3：48MP RGB 有效 1/2/3 worker 整树 251.3/531.6/621.1–674.5 MB；108MP RGB 有效 1 worker 306.1 MB（请求 4 被 2.51 GB 估算钳到 1），8/8 SUCCESS + FULL_DECODE；108MP 灰度有效 1/2/4/5 worker 233.3/503.5/741.4/967.3 MB，单 worker 增量约 150–185 MB。当前公式（像素×通道×样本×8 + 96 MB）对 JPEG 流式路径明显保守（公式 48MP 1.17 GB、108MP RGB 2.51 GB、108MP 灰度 0.90 GB/worker），本轮不改公式，TIFF/PNG/旋转缩放等路径留待补测后再决定是否校准；验证矩阵第 28/30 行改为已验（V3.29.132）。
 
-**仍未做**：编码与校验重叠流水线本身（先看 `validation-timing` / `verifySharePercent` 的真实批次占比是否超过约 15% 再决策）；真实远端 SMB 共享断链/重连及 Replace 回退；超过 100MP 的非 JPEG 路径（TIFF/PNG/EXIF 旋转/缩放）内存峰值与公式校准；V3.29.130 图片 anchor top-K 等遗留项。
+**仍未做**：编码与校验重叠流水线实现（本轮实测 AMF 占比 52.8% 已过阈值，待用户确认是否按单槽位方案立项）；真实远端 SMB 共享断链/重连及 Replace 回退；超过 100MP 的非 JPEG 路径（TIFF/PNG/EXIF 旋转/缩放）内存峰值与公式校准；V3.29.130 图片 anchor top-K 等遗留项。
+## V3.29.132 复核实测：近期代码审阅修正与校验耗时占比收集（2026-12-24）
+
+**范围**：审阅 V3.29.131（`557ac78`）与 V3.29.132（`86302c5`）的代码改动（含 `eacbfd2` 测试加固），并用真实 ffmpeg 批次采集 `validation-timing` / `verifySharePercent`。
+
+**审阅发现与修复**：
+
+- **P1 取消竞态（`lib/common/CommonProcess.ps1`）**：`Invoke-CapturedNative -PollCancel` 只在 `while (-not $process.HasExited)` 循环顶部检查取消；若取消请求在进程启动前已存在、或快速命令在轮询切片外退出，会白起进程/把已请求取消的命令当正常成功。修复为启动前预检查直接返回 `Cancelled=true, Killed=false`，并在排空后、返回前再做一次“取消优先”检查。
+- **P1 预估采样取消语义（`lib/video/VideoEncoder.ps1`）**：`Invoke-FfmpegSampleEstimate` 在一个采样点成功后才收到取消时会走 `$succeeded -gt 0` 分支返回 `Success=$true`（还带 `failed=cancelled`），调用方会记 `encode-time-estimate` 并更新吞吐量。修复为循环后先检查 `Test-QueueCancelled`，命中则返回 `Success=$false; Reason="cancelled"; Points=0`。
+- **P2 取消后继续派发探针（`lib/video/VideoProbe.ps1`、`lib/video/VideoVerify.ps1`）**：`Resolve-DecodeDefect` 在产物视频/音频严格解码已取消后仍会继续启动源严格解码；音频兜底路径在 `$fixVideo` 已取消后仍会启动 `$fixAudio`。修复为每步严格解码后立即检查 `Cancelled` 并短路，避免取消后白白再起进程或误归因。
+- **P2 纯 GPU 观测残留调参参数（`queue/src/Fbe.Queue.Core/BatchSettingsEngineAdapter.cs`）**：队列侧采样接管纯观测而抑制 `-GpuUtilObserve` 时，仍会向引擎派发 `-GpuUtilMaxPercent` / `-GpuUtilPollSeconds`，形成没有采样通道的调参参数。修复为这两个参数只在引擎侧真正有 GPU 采样通道（observe 未被抑制 / watchdog / downshift）时派发；`SelfTest.Runtime.cs` 用非默认 85/20 值把断言加强为“抑制时两者都不派发、恢复后都派发”。
+- **复核未发现新阻塞项**：P0 250 ms 时间片采样与 `-Quiet` 条件、校验 `-PollCancel`、源文件读锁与发布跳过二次哈希、短片采样降档、历史吞吐量估算、`validation-timing` 计时链路。
+
+**回归**：`Test-Watchdog-Cancel-Lock.ps1` 45→48 项（新增 D1 预取消不白起进程、D2 采样单点成功后取消仍报失败、D3 归因/音频兜底取消短路），本机 48/48 PASS（37.5 s）；`dotnet build` 0 警告 0 错误；`selftest --strict-skip` 296 PASS / 0 FAIL。
+
+**校验耗时占比实测（真实 ffmpeg，DESKTOP-QNJBKK8）**：4 个合成 H.264/AAC 样片（1080p30 30/60/120 s + 2160p30 20 s），`-Profile movie -Preset medium -MinGainPercent 0 -LowGainRetries 0 -Thumbnail none`，默认 4 线程校验。x265：编码 171.7 s / 校验 18.4 s / 批次 204.6 s，`verifySharePercent=9.7%`（逐文件 9.3–10.6%）；auto（全部走 amf-hevc）：编码 22.0 s / 校验 24.6 s / 批次 51.0 s，`verifySharePercent=52.8%`（逐文件 46.1–55.8%）。数据与复现命令写入 `docs/ENV-VERIFICATION-MATRIX.md` §3.4。**决策**：AMF 快编码批次明显超过 15% 阈值，单待校验槽位重叠流水线有明确收益（纯编码+校验理想墙钟约 46.5→27 s）；纯 x265 归档批次收益有限，下一步可按“可选开关 + 快编码优先”设计，本轮不实现。`verifySharePercent` 不含 `-VerifyExistingDecode` 既有产物复验时间。
