@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 19
+# TEST-COUNT: 20
 # 单元回归：lib\Fbe.Common.ps1 的 Publish-FileAtomically（V3.29.19 起视频与音频共用这一份）
 # 与清单事务三件套 Backup-ManifestBeforePublish / Restore-ManifestBackup / Complete-ManifestPublish（V3.29.121）。
 # 背景：音频引擎以前只有裸 [IO.File]::Replace，exFAT/FAT32 移动硬盘与部分 SMB 共享不支持 ReplaceFile，
@@ -330,6 +330,30 @@ try {
          $imageText.Contains('Restore-ManifestBackup') -and $imageText.Contains('Complete-ManifestPublish') -and
          -not $imageText.Contains('Remove-Item -LiteralPath $publishedManifest')) `
         "备份@$imageBackupAt 发布@$imagePublishAt"
+
+    # 19. 跨卷/远端 SMB 断链遗留的 .fbe-stage-*：只清理同一目标哈希的残留，不碰其它目标
+    $staleDir = Join-Path $root 'stale-stage'
+    New-Item -ItemType Directory -Path $staleDir -Force | Out-Null
+    $staleDest = Join-Path $staleDir 'target.mp4'
+    $staleKey = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+        [Text.Encoding]::UTF8.GetBytes($staleDest.ToLowerInvariant()))).Substring(0, 12).ToLowerInvariant()
+    $otherKey = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+        [Text.Encoding]::UTF8.GetBytes(($staleDest + '.other').ToLowerInvariant()))).Substring(0, 12).ToLowerInvariant()
+    $staleFile = Join-Path $staleDir (".fbe-stage-$staleKey-deadbeef.mp4")
+    $otherStage = Join-Path $staleDir (".fbe-stage-$otherKey-keep.mp4")
+    New-Text $staleFile 'STALE-PARTIAL'
+    New-Text $otherStage 'OTHER-PARTIAL'
+    $src = Join-Path $staleDir 'target.partial.mp4'
+    New-Text $src 'NEW-19'
+    $events = [System.Collections.Generic.List[string]]::new()
+    Publish-FileAtomically -Source $src -Destination $staleDest -OnEvent {
+        param($name, $level, $message, $data)
+        $events.Add([string]$name)
+    } | Out-Null
+    Check '断链遗留 stage：发布前按目标哈希清理自己的残留，不动其它目标' `
+        ((Read-Text $staleDest) -eq 'NEW-19' -and -not (Test-Path -LiteralPath $staleFile) -and
+         (Test-Path -LiteralPath $otherStage) -and $events.Contains('publish-stale-stage-removed')) `
+        "stale存在=$(Test-Path -LiteralPath $staleFile) other存在=$(Test-Path -LiteralPath $otherStage) 事件=$($events -join ',')"
 }
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

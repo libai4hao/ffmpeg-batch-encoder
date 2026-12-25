@@ -52,6 +52,9 @@ function New-Row([object]$Item, [string]$Status, [string]$Reason) {
         OutputHeight = 0
         HasAlpha = $false
         Orientation = 1
+        SourceInterpretation = ""
+        OutputInterpretation = ""
+        ColorConversion = ""
         TargetFormat = ""
         SourceSha256 = ""
         FingerprintMode = $ResumeFingerprint
@@ -71,6 +74,7 @@ function New-ProbeGateRow([object]$Item, [object]$Probe, [string]$Status, [strin
         $row.SourceHeight = $Probe.Height
         $row.HasAlpha = [bool]$Probe.HasAlpha
         $row.Orientation = [int]$Probe.Orientation
+        $row.SourceInterpretation = [string]$Probe.Interpretation
     }
     return $row
 }

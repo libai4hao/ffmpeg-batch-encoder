@@ -55,10 +55,36 @@ function Publish-FileAtomically {
         }
     }
 
+    # V3.29.139：跨卷/远端 SMB 发布的临时落点按目标路径哈希命名，并在每次发布前清理同一目标
+    # 上次因断链/强杀遗留的 .fbe-stage-*。否则断链时 catch 里的删除也会失败，残留文件会在共享上
+    # 永久占空间；按目标哈希隔离，不会误删其它文件或其它目标并发中的临时落点。
+    $destFull = [IO.Path]::GetFullPath($Destination)
+    $destDir = [IO.Path]::GetDirectoryName($destFull)
+    $destKeyBytes = [Text.Encoding]::UTF8.GetBytes($destFull.ToLowerInvariant())
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $destKey = ([BitConverter]::ToString($sha.ComputeHash($destKeyBytes)) -replace '-', '').Substring(0, 12).ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+    $stagePrefix = ".fbe-stage-$destKey-"
+    try {
+        if (-not [string]::IsNullOrEmpty($destDir) -and [IO.Directory]::Exists($destDir)) {
+            foreach ($staleStage in [IO.Directory]::GetFiles($destDir, $stagePrefix + '*')) {
+                try {
+                    [IO.File]::Delete($staleStage)
+                    & $emit 'publish-stale-stage-removed' 'WARN' `
+                        ("清理上次发布遗留的临时文件：{0}" -f $staleStage) `
+                        @{ output = $Destination; staleStage = $staleStage }
+                } catch { }
+            }
+        }
+    } catch { }
+
     # V3.29.48：两端是否同卷，两条路径都要用——同卷 Move 是一次改名；跨卷 Move 是"复制 + 删源"，
     # 中途掉电会留下半截目标，而调用方以为已经原子发布完成（FAT32 U 盘实测确认了这一点）。
     $sourceRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Source))
-    $destRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Destination))
+    $destRoot = [IO.Path]::GetPathRoot($destFull)
     $sameVolume = [string]::Equals($sourceRoot, $destRoot, [StringComparison]::OrdinalIgnoreCase)
 
     if (-not (Test-Path -LiteralPath $Destination)) {
@@ -66,8 +92,7 @@ function Publish-FileAtomically {
             [IO.File]::Move($Source, $Destination)
         } else {
             # 新文件也先落到目标卷的临时名再改名：目标一旦出现就是完整的，不会暴露半截文件。
-            $stageNew = Join-Path ([IO.Path]::GetDirectoryName($Destination)) `
-                ('.fbe-stage-' + [guid]::NewGuid().ToString('N') + [IO.Path]::GetExtension($Destination))
+            $stageNew = Join-Path $destDir ($stagePrefix + [guid]::NewGuid().ToString('N') + [IO.Path]::GetExtension($Destination))
             try {
                 [IO.File]::Copy($Source, $stageNew, $true)
                 [IO.File]::Move($stageNew, $Destination)
@@ -115,8 +140,7 @@ function Publish-FileAtomically {
         }
     } else {
         try {
-            $stagedPath = Join-Path ([IO.Path]::GetDirectoryName($Destination)) `
-                ('.fbe-stage-' + [guid]::NewGuid().ToString('N') + [IO.Path]::GetExtension($Destination))
+            $stagedPath = Join-Path $destDir ($stagePrefix + [guid]::NewGuid().ToString('N') + [IO.Path]::GetExtension($Destination))
             [IO.File]::Copy($Source, $stagedPath, $true)
             [IO.File]::Move($stagedPath, $Destination, $true)
             $published = $true

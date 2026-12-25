@@ -259,6 +259,15 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
         $outputLength = (Get-Item -LiteralPath $target.Partial).Length
         $row.OutputWidth = $verify.Width
         $row.OutputHeight = $verify.Height
+        $row.SourceInterpretation = [string]$probe.Interpretation
+        $row.OutputInterpretation = [string]$verify.Interpretation
+        # CMYK 源只有在目标容器不接受 4 band cmyk 时才会被 libvips 自动写成 sRGB（如 CMYK JPEG/TIFF -> PNG/WebP）。
+        # 这是不经 ICC 的朴素换算，必须留在清单与批次汇总里，不能静默发生。
+        $colorConversion = ""
+        if ([string]$probe.Interpretation -in @("cmyk", "cmykq") -and [string]$verify.Interpretation -notin @("cmyk", "cmykq")) {
+            $colorConversion = "naive-cmyk-to-srgb"
+        }
+        $row.ColorConversion = $colorConversion
 
         # 体积规则（方案 §5.5）：同格式重压缩时才要求"不变大"；显式换格式豁免，但要如实记录。
         $row.LargerThanSource = ($outputLength -gt $sourceLengthBefore)
@@ -384,6 +393,9 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             policySignature    = $policySignature
             profile            = $Profile
             policy             = Get-PolicyDescriptor $Entry.TargetFormat
+            sourceInterpretation = [string]$probe.Interpretation
+            outputInterpretation = [string]$verify.Interpretation
+            colorConversion    = $colorConversion
             source             = [ordered]@{
                 fullPath         = $item.File.FullName
                 length           = $sourceLengthBefore
@@ -425,6 +437,15 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
         if ($script:QueueActive) { Write-QueueProgress "completed" ((($Index) / [math]::Max(1, $Total)) * 100.0) @{ encoder = "libvips"; source = [string]$item.File.FullName; index = [int]$Index; total = [int]$Total; sourceBytes = [long]$sourceLengthBefore; outputBytes = [long]$outputLength } }
         $row.ReductionPercent = if ($sourceLengthBefore -gt 0) { [math]::Round((1 - ($outputLength / $sourceLengthBefore)) * 100, 2) } else { 0 }
         $row.Reason = if ($row.LargerThanSource) { "显式格式转换：产物比源大（已如实记录）" } else { "" }
+        if (-not [string]::IsNullOrEmpty($colorConversion)) {
+            Write-Log ("色彩空间朴素转换：{0} {1} -> {2}（未经 ICC，目标 {3}）" -f $item.RelativePath, $probe.Interpretation, $verify.Interpretation, $Entry.TargetFormat) "WARN" "color-conversion-naive-cmyk" @{
+                source = $item.File.FullName
+                sourceInterpretation = [string]$probe.Interpretation
+                outputInterpretation = [string]$verify.Interpretation
+                colorConversion = $colorConversion
+                targetFormat = $Entry.TargetFormat
+            }
+        }
         $ratio = if ($sourceLengthBefore -gt 0) { [math]::Round((1 - ($outputLength / $sourceLengthBefore)) * 100, 1) } else { 0 }
         Write-Log ("完成 | {0} | {1} -> {2} | {3} -> {4} | 压缩率 {5}% | 验证 {6}" -f $item.RelativePath, (Format-ByteSize $sourceLengthBefore), (Format-ByteSize $outputLength), "$($probe.Width)x$($probe.Height)", "$($verify.Width)x$($verify.Height)", $ratio, $row.ValidationLevel) "INFO" "file-success" @{
             source = $item.File.FullName
@@ -438,6 +459,9 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             hasAlpha = $probe.HasAlpha
             orientation = $probe.Orientation
             targetFormat = $Entry.TargetFormat
+            sourceInterpretation = [string]$probe.Interpretation
+            outputInterpretation = [string]$verify.Interpretation
+            colorConversion = $colorConversion
             largerThanSource = $row.LargerThanSource
             validationLevel = $row.ValidationLevel
             sourceSha256 = $sourceSha

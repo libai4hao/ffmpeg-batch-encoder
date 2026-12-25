@@ -138,7 +138,7 @@ Media Batch Encoder（仓库现有定位的扩展）
 
 1. 目标版本正式发布 ≥ 2 周，且 `build-win64-mxe` 有同版本 x64 资产。
 2. `Test-Image-Environment.ps1` 在目标版本上全格式通过。
-3. `Test-Image-Regression.ps1`（已交付，12 组 / 35 项）+ `Test-Image-Metadata.ps1`（已交付，11 项）全绿，且抽样比对新旧版本输出字节/像素差异（记录到 `docs/IMAGE-QUALITY-BENCHMARK.md`）。
+3. `Test-Image-Regression.ps1`（现 15 组 / 49 项）+ `Test-Image-Metadata.ps1`（已交付，现 20 项）全绿，且抽样比对新旧版本输出字节/像素差异（记录到 `docs/IMAGE-QUALITY-BENCHMARK.md`）。
 4. manifest 里 `engine.version` 变化不自动让旧输出失效——只有像素或字节口径改变才升 `imagePolicyVersion`。
 
 官方资料：<https://www.libvips.org/install.html> · <https://github.com/libvips/libvips/releases/tag/v8.18.8> · <https://github.com/libvips/build-win64-mxe/releases/tag/v8.18.8>
@@ -375,7 +375,7 @@ Media Batch Encoder（仓库现有定位的扩展）
 - `PreserveAll` 下，源有 ICC 则输出必须能回读到 ICC；不能保留时明说（目标格式限制/引擎限制），不许沉默。
 - 不为了减体积去 strip ICC。
 - CMYK、灰度、16-bit、1-bit 图先探测再决定：能原样保留就保留，需要改变像素解释时拒绝或显式记录，**不假定 sRGB RGB**。
-- CMYK 的实测事实：存 JPEG 可原样保留 4 bands cmyk；一旦转成 PNG/WebP，libvips 会自动做**朴素 CMYK→sRGB**（与显式 `colourspace … srgb` 同像素值，不经 ICC）。所以首版对 CMYK 只允许"直通"或"用户显式转换"，转换时在 manifest 记 `sourceInterpretation=cmyk` 与 `colorConversion=naive-cmyk-to-srgb`，并在 summary 里计数，让色彩偏移是可见的。
+- CMYK 的实测事实：存 JPEG 可原样保留 4 bands cmyk；一旦转成 PNG/WebP，libvips 会自动做**朴素 CMYK→sRGB**（与显式 `colourspace … srgb` 同像素值，不经 ICC）。所以首版对 CMYK 只允许"直通"或"用户显式转换"，转换时在 manifest 记 `sourceInterpretation=cmyk` 与 `colorConversion=naive-cmyk-to-srgb`，并在 summary 里计数，让色彩偏移是可见的。**V3.29.139 已落地**：manifest 顶层补 `sourceInterpretation` / `outputInterpretation` / `colorConversion`，成功转换写 WARN 事件 `color-conversion-naive-cmyk`，summary 增加 `colorConversions` 计数与控制台提示；`Test-Image-Metadata.ps1` 14→20 项覆盖直通与显式转换。显式 ICC 色彩管理转换仍未实现，当前仅保留 profile。
 - HDR/UltraHDR/gain-map/CICP 输入首版跳过（`keep` 里的 gainmap 类别只是"别把增益图弄丢"，不等于支持 HDR 处理）。
 
 ### 6.3 EXIF Orientation

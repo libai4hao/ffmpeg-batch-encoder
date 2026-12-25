@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 14
+# TEST-COUNT: 20
 
 <#
 .SYNOPSIS
@@ -404,6 +404,11 @@ try {
         $cmykOk = $cmykHeader.ContainsKey("bands") -and [int]$cmykHeader["bands"] -eq 4 -and $cmykHeader["interpretation"] -eq "cmyk"
         Add-Result "通道与 alpha" "CMYK 保持 4 band cmyk" "bands=4 / cmyk（不自动转 sRGB）" "bands=$(if ($cmykHeader.ContainsKey('bands')) { $cmykHeader['bands'] } else { '-' }) / $(if ($cmykHeader.ContainsKey('interpretation')) { $cmykHeader['interpretation'] } else { '-' })" $(if ($cmykOk) { "PASS" } else { "FAIL" })
 
+        $cmykManifest = $null
+        try { $cmykManifest = [IO.File]::ReadAllText((Join-Path $out "cmyk.jpg.image-batch.json"), [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json } catch {}
+        $cmykPassOk = $null -ne $cmykManifest -and [string]$cmykManifest.sourceInterpretation -eq "cmyk" -and [string]$cmykManifest.outputInterpretation -eq "cmyk" -and [string]$cmykManifest.colorConversion -eq ""
+        Add-Result "通道与 alpha" "CMYK JPEG 直通不记色彩转换" "cmyk -> cmyk / colorConversion 为空" "$(if ($cmykManifest) { "$($cmykManifest.sourceInterpretation) -> $($cmykManifest.outputInterpretation) / '$($cmykManifest.colorConversion)'" } else { '(无清单)' })" $(if ($cmykPassOk) { "PASS" } else { "FAIL" })
+
         $alphaHeader = Get-HeaderFields (Join-Path $out "alpha.png")
         $alphaRow = $rows | Where-Object File -eq "alpha.png"
         $alphaOk = $alphaHeader.ContainsKey("bands") -and [int]$alphaHeader["bands"] -eq 4 -and
@@ -485,6 +490,47 @@ try {
             (Test-JpegContainsAscii $outPath "FBE-META-IPTC-CAPTION")
         Add-Result "XMP/IPTC 元数据" "重编码保留 XMP 与 IPTC 内容" "xmp-data / iptc-data 仍在，标题与说明文本不丢" "xmp-data=$(if ($outHeader.ContainsKey('xmp-data')) { $outHeader['xmp-data'] } else { '-' }) / iptc-data=$(if ($outHeader.ContainsKey('iptc-data')) { $outHeader['iptc-data'] } else { '-' })" $(if ($outHasMeta) { "PASS" } else { "FAIL" })
         Add-Result "XMP/IPTC 元数据" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
+    }
+
+    # =======================================================================
+    # 用例 4：CMYK 显式转换 PNG 时记录朴素色彩转换
+    # =======================================================================
+    Test-Case "CMYK 格式转换记录" {
+        $dir = New-CaseDir "cmyk-convert"
+        $src = Join-Path $dir "src"
+        $out = Join-Path $dir "out"
+        $tmp = Join-Path $dir "tmp"
+        $base = New-RgbBase $tmp
+        $cmyk = ConvertTo-VipsPath (Join-Path $tmp "cmyk.v")
+        Invoke-Vips @("colourspace", $base.Rgb, $cmyk, "cmyk") | Out-Null
+        Invoke-Vips @("jpegsave", $cmyk, (ConvertTo-VipsPath (Join-Path $src "cmyk.jpg")), "--Q", "100") | Out-Null
+
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-TargetFormat", "PNG", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $outPath = Join-Path $out "cmyk.png"
+        $outHeader = Get-HeaderFields $outPath
+        $pngOk = $outHeader.ContainsKey("bands") -and [int]$outHeader["bands"] -eq 3 -and $outHeader["interpretation"] -eq "srgb"
+        Add-Result "CMYK 格式转换记录" "CMYK JPEG -> PNG 输出 srgb" "bands=3 / srgb" "bands=$(if ($outHeader.ContainsKey('bands')) { $outHeader['bands'] } else { '-' }) / $(if ($outHeader.ContainsKey('interpretation')) { $outHeader['interpretation'] } else { '-' })" $(if ($pngOk) { "PASS" } else { "FAIL" })
+
+        $manifest = $null
+        try { $manifest = [IO.File]::ReadAllText((Join-Path $out "cmyk.png.image-batch.json"), [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json } catch {}
+        $manifestOk = $null -ne $manifest -and [string]$manifest.sourceInterpretation -eq "cmyk" -and [string]$manifest.outputInterpretation -eq "srgb" -and [string]$manifest.colorConversion -eq "naive-cmyk-to-srgb"
+        Add-Result "CMYK 格式转换记录" "清单记录来源与色彩转换" "cmyk -> srgb / naive-cmyk-to-srgb" "$(if ($manifest) { "$($manifest.sourceInterpretation) -> $($manifest.outputInterpretation) / $($manifest.colorConversion)" } else { '(无清单)' })" $(if ($manifestOk) { "PASS" } else { "FAIL" })
+
+        $summary = $null
+        $summaryFile = Get-ChildItem -LiteralPath (Join-Path $out "_logs") -Filter "summary-image-*.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+        if ($summaryFile) { try { $summary = [IO.File]::ReadAllText($summaryFile.FullName, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json } catch {} }
+        $conversionCount = 0
+        if ($summary -and $summary.PSObject.Properties["colorConversions"] -and $summary.colorConversions.PSObject.Properties["naive-cmyk-to-srgb"]) {
+            $conversionCount = [int]$summary.colorConversions."naive-cmyk-to-srgb"
+        }
+        Add-Result "CMYK 格式转换记录" "summary 统计转换次数" "naive-cmyk-to-srgb=1" "$(if ($summary) { "naive-cmyk-to-srgb=$conversionCount" } else { '(无汇总)' })" $(if ($conversionCount -eq 1) { "PASS" } else { "FAIL" })
+
+        $eventsFile = Get-ChildItem -LiteralPath (Join-Path $out "_logs") -Filter "events-image-*.jsonl" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+        $hasEvent = $false
+        if ($eventsFile) { $hasEvent = $null -ne (Select-String -LiteralPath $eventsFile.FullName -SimpleMatch "color-conversion-naive-cmyk" -Quiet) }
+        Add-Result "CMYK 格式转换记录" "事件流有朴素转换事件" "color-conversion-naive-cmyk" "$(if ($hasEvent) { '存在' } else { '缺失' })" $(if ($hasEvent) { "PASS" } else { "FAIL" })
+
+        Add-Result "CMYK 格式转换记录" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
     }
 } finally {
     $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count

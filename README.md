@@ -72,7 +72,7 @@
 - `Test-Image-Format-Safety.ps1`：动图/多页（GIF、动画 WebP、注入 acTL 的 APNG）整体跳过、零字节与截断不产半成品、尾部垃圾仍可完整解码、伪装扩展名在编码前拦下、APNG 判定无法确认时 fail-closed、输出卷磁盘预检，25 项断言（含 `-RequireCompleteFile` 的 5 项）
 - `Test-Image-Filename.ps1`：中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录/全角句点伪扩展名/超过 260 字符长路径，13 项断言（含怪文件名的幂等续跑）
 - `Test-Image-Source-Output.ps1`：图片源目录输出回归——`-OutputMode external|source` 参数定义、external 行为不变（镜像结构 + `<base>.<ext>`）、source 产物落源文件父目录命名 `<base>.optimized.<ext>`、sidecar 记 `outputMode=source`、重跑 `.optimized.*` 不进候选且既有产物判 `SKIPPED_EXISTS` 字节不变、source 与 `-OutputPath` 同传被拒、`photo.jpg`/`photo.jpeg` 同映射冲突在编码前整批终止、显式传入 `.optimized.` 产物被拒绝、重叠输入根按完整路径去重、source 模式按输入根抢锁（被占用时整批 `SKIPPED_LOCKED` 且零产物、释放后恢复产出），27 项断言
-- `Test-Image-Metadata.ps1`：灰度保持 1 band、CMYK 不自动转 sRGB、alpha 保留且报表标 `HasAlpha`、EXIF Orientation=6 被 autorot 摆正并归一为 1、重编码后相机标签（Make/Model/DateTime）原样保留、XMP/IPTC 元数据重编码不丢，14 项断言
+- `Test-Image-Metadata.ps1`：灰度保持 1 band、CMYK 不自动转 sRGB、alpha 保留且报表标 `HasAlpha`、EXIF Orientation=6 被 autorot 摆正并归一为 1、重编码后相机标签（Make/Model/DateTime）原样保留、XMP/IPTC 元数据重编码不丢，以及 CMYK 直通不记转换、显式换格式时 manifest/summary/事件记录 `naive-cmyk-to-srgb`，20 项断言
 - `Test-Image-Timeout.ps1`：用 csc 现编 vips 桩模拟挂死，验证每文件超时终止、批次不中断、不留半成品与孤儿进程，8 项断言
 - `Test-Image-Tiff.ps1`：TIFF 作为输入格式——单页 8 位/灰度/alpha/CMYK/16 位默认落 PNG 且位深与通道符合预期、多页整份跳过、显式 `-TargetFormat JPEG` 仍受 alpha 底色规则约束、`.TIFF` 大小写与"TIFF 扩展名 + JPEG 内容"的伪装，21 项断言
 - `Test-Image-Bmp.ps1`：BMP 作为输入格式——手写 1/8/24/32 位 BITMAPINFOHEADER，验证默认落 PNG、正负高度两种行序产出逐字节相同、32 位 alpha 值与 `HasAlpha`、显式 JPEG 的底色约束与 `.BMP` 伪装，17 项断言
@@ -80,7 +80,7 @@
 - `Benchmark-Image-Profile.ps1`：图片侧基准——按 `Profile × TargetFormat × Quality × MaxLongEdge` 矩阵逐格跑真实流水线，量压缩率、耗时、vips 峰值内存、FFmpeg PSNR/SSIM，输出 CSV + JSON + Markdown（Phase 4 交付，用法见 §9）
 - `Test-Image-Benchmark.ps1`：基准脚本自身的冒烟回归——报告行数/列名/压缩率自洽、`-NoQualityMetric` 降级、`run-*` 清理，14 项断言
 - `Test-ConvertTo-UtcTicks.ps1`：用 AST 抽取 `Compress-Image.ps1` 的 `ConvertTo-UtcTicks` 做单测（null/ISO 串/DateTime/整数 ticks/空白串），6 项断言、秒级完成、不需要 FFmpeg 或 vips
-- `Test-Publish-Atomically.ps1`：`lib\Fbe.Common.ps1` 的 `Publish-FileAtomically` 单测（V3.29.19 起视频与音频共用）——目标不存在直接移动、未授权覆盖拒绝且两份文件不动、NTFS 原子替换、Replace 不可用时备份回退、移动失败回滚旧文件、备份前提失败时旧文件原地不动、源缺失拒绝发布；V3.29.48 起再补跨卷覆盖与跨卷新建两条（先复制到目标卷的 `.fbe-stage-*` 再改名，断言内容正确、源已清、无 stage/备份残留），目标卷由 `[IO.DriveInfo]` 自动探测、单卷机器打印 SKIP；V3.29.121 再补清单事务三件套（`Backup-ManifestBeforePublish` / `Restore-ManifestBackup` / `Complete-ManifestPublish`）：成功发布清备份、失败且旧产物回滚到位时两份旧清单都放回、目标被换成别的文件时不恢复、目标缺失时备份保留、无旧清单时事务为空、重复/缺失路径去重跳过，以及两个引擎"发布前备份、失败恢复、成功清理、不再发布前直接删"的接线断言，19 项断言、不需要 FFmpeg
+- `Test-Publish-Atomically.ps1`：`lib\Fbe.Common.ps1` 的 `Publish-FileAtomically` 单测（V3.29.19 起视频与音频共用）——目标不存在直接移动、未授权覆盖拒绝且两份文件不动、NTFS 原子替换、Replace 不可用时备份回退、移动失败回滚旧文件、备份前提失败时旧文件原地不动、源缺失拒绝发布；V3.29.48 起再补跨卷覆盖与跨卷新建两条（先复制到目标卷的 `.fbe-stage-*` 再改名，断言内容正确、源已清、无 stage/备份残留），目标卷由 `[IO.DriveInfo]` 自动探测、单卷机器打印 SKIP；V3.29.121 再补清单事务三件套（`Backup-ManifestBeforePublish` / `Restore-ManifestBackup` / `Complete-ManifestPublish`）：成功发布清备份、失败且旧产物回滚到位时两份旧清单都放回、目标被换成别的文件时不恢复、目标缺失时备份保留、无旧清单时事务为空、重复/缺失路径去重跳过，以及两个引擎"发布前备份、失败恢复、成功清理、不再发布前直接删"的接线断言；V3.29.139 再补按目标哈希命名 stage、发布前清理同目标遗留 `.fbe-stage-*`（不碰其它目标）并写 `publish-stale-stage-removed` 事件，20 项断言、不需要 FFmpeg
 - `Test-Publish-RealVolume.ps1`：真实卷发布回归（V3.29.123）——直接在两块真实卷上跑 `Publish-FileAtomically` 与清单事务（不开启强制回退）：另一块 NTFS 卷验证真实跨卷的新文件发布、覆盖自动回退与清单事务；FAT32/exFAT 卷验证同卷新文件、同卷覆盖、强制回退、真实跨卷 → FAT 回退与清单事务。可传 `-CrossVolumeRoot` / `-FatRoot` 指定卷；找不到对应卷（或非 Windows）时该节打印 SKIP 并跳过，不伪装通过；10 项断言
 - `Test-Stub-TargetFramework.ps1`：测试桩目标框架选择回归（V3.29.123）——目标框架只跟项目声明的 `TargetFramework`（`net10.0`），不看已装运行时最高主版本（.NET 11 运行时 + SDK 10 不再生成 `net11.0` 桩）；覆盖 SDK 10 正常、只有 SDK 11 不自动抬高、SDK 9 明确失败、缺项目文件回退 `global.json`、带 OS 后缀 TFM 拒绝，以及六个桩脚本都改用公共函数的静态接线；10 项断言
 - `Test-Video-Module-Split.ps1`：视频引擎职责模块拆分边界回归（V3.29.124，16 项）——入口零函数定义且顶层点源 `lib\video`；11 个模块文件清单、UTF-8 BOM、语法、顶层只有函数定义且无 `param()`；86 个函数职责归属不丢不重；真实点源后全部可从 `lib\video` 解析
@@ -99,6 +99,7 @@
 - `Test-Queue-History.ps1`：已处理文件列表与检索回归（V3.29.50）——构造一份快照（当前批次 + 2 个历史批次、4 个终态段）后跑 `fbe-queue history`：只收终态段、当前批次与历史按 Id 去重、按完成时间新→旧、`--status skipped` 的前缀语义、路径关键字 / `--batch` / `--kind` / `--mode` / 时间窗、`--limit` 截断、`--json` 的 ratioPercent/seconds/inputs 字段口径、表格列与空结果提示、非法 `--since` 报用法错，14 项断言、秒级完成
 - `Test-Publish-Bundle.ps1`：随包发布回归（V3.29.61，R4/§4.8）——在临时目录里真发一遍 `-Bundle -Zip`：`engine\` 里三引擎 + `Measure-Gpu-Counters.ps1` + `lib\Fbe.Common.ps1` + 两份 profile 表 + `VERSION.txt` 齐、`publish-info.txt` 记 `bundle: true` 且每个文件一行 SHA-256 对得上、不写 `fbe-repo.txt`（目标目录里上一版留下的旧指针要清掉）、分发件 `fbe-queue-add.cmd` 只在 exe 旁边不在 `engine\` 里；再把 zip 解到临时目录、清空 `FBE_REPO`、cwd 挪到仓库外跑 `selftest --engines`：必须 0 FAIL 且 PASS+SKIP 等于 `SelfTest.EngineCheckCount`（不传 `--repo`，只能靠 `<exe>\engine`）；负例把 `engine` 挪走，必须非 0 退出并说"找不到引擎脚本目录"；**再用解压出来的 exe 真跑一版**（ffmpeg 现造 1 秒 320x240 样片 → 无人值守 `video <目录> -y --here`，`--state-dir` 隔离，断言产物落盘且事件流里有 `segment-finish` + `completed`）；**并且用解压出来的 `engine\Compress-Video.ps1` 开 `-GpuUtilObserve` 真跑一版**（V3.29.119：漏打包 GPU 计数脚本会在这里现形）；最后验不带 `-Bundle` 的老行为不变（写指针、不建 `engine\`、`bundle: false` 且没有哈希行），23 项断言，需要 dotnet SDK 10
 - `Verify-Bundle-OnNewMachine.ps1`：把 `-Bundle -Zip` 的产物拷到另一台 Windows 上跑的解压即用验证——前置条件（pwsh 7、PATH 里的 ffmpeg、zip 不是空壳，libvips 有就算通过、没有就记 SKIP）、解压到带空格与中文的目录、随包 `selftest --engines`、再真压一个 4 秒合成样片并检查产物/CSV/JSONL；22 项断言
+- `Verify-RemoteSmb.ps1`：手动远端 SMB 回归（不随 `Test-*.ps1` 自动跑，`-ShareRoot` 指定可写 UNC）——基础读写、跨卷新建/覆盖、同卷覆盖（Replace 成功或回退均按事件自适应断言）、断链遗留 stage 清理只清同目标、孤儿备份恢复、远端清单事务，7 项检查；V3.29.139 在 Windows → WSL2 Samba 4.23 共享实测 7/7 PASS
 - `LOGGING-AND-PROGRESS.md`：日志与进度操作速查
 - `docs/QUICKSTART.md`：**快速使用（5 分钟）**——脚本直调 / CLI / TUI 三入口的最小命令、TUI 模式与输出根、按键表、跑完怎么自检
 - `docs/USAGE.md`：**使用文档**——只讲怎么用（场景选型、干跑、按内容选档、结果查看、续跑、排错速查、验收清单），参数全表与设计取舍仍在本 README
@@ -1057,7 +1058,7 @@ D:\Encoded\Movies\
 - **同格式重压不变小就不发布**：源已经很省时（截图转 PNG）产物可能更大，记 `SKIPPED_NOT_SMALLER` 并保留源文件；显式 `-TargetFormat` 换格式不受这条限制，但每个"产物比源大"的文件都会写一条 `file-output-larger-than-source` 的 WARN 事件（`LargerThanSource` 同时留在 CSV 列与清单里），用 `Search-Logs.ps1 -MediaType image` 能直接捞出来。
 - **收益不足门槛 `-MinGainPercent`（默认 3，0=关闭）**：同格式重压即使变小，省下的不到 3% 也不发布——用一次有损重编码换 0.6% 的体积是亏的（实测一批已压到极限的 42 MP 人像，Q78 只省 0.62% 且 PSNR 55 dB）。这类文件同样记 `SKIPPED_NOT_SMALLER`，`Reason` 里带实际收益与门槛，并写一条 `file-skipped-low-gain` 事件（含 `gainPercent`/`minGainPercent`）。显式换格式不参与这个门槛。
 - **旋转与缩放**：有 EXIF orientation 时先摆正（`autorot`），输出 orientation 归一为 1、像素已实际旋转；`-MaxLongEdge` 只缩不放；缩放走 vips `thumbnail`，固定带 `size=force`，所以短边可以超出限制、不被等比约束回推。
-- **元数据保留**：保存用 `keep=all`，ICC 与 EXIF 随输出带走（实测 3144 字节 ICC 注入样本，产物仍带同长度 profile）。色彩不做转换，CMYK JPEG 由 libvips 朴素转 sRGB（与显式 `colourspace` 同像素值，不经 ICC）。
+- **元数据保留**：保存用 `keep=all`，ICC 与 EXIF 随输出带走（实测 3144 字节 ICC 注入样本，产物仍带同长度 profile）。不做主动色彩管理转换；CMYK JPEG 同格式直通保持 4 band `cmyk`，显式换到 PNG/WebP 时由 libvips 朴素转 sRGB，并在 manifest 顶层记 `sourceInterpretation=cmyk` / `outputInterpretation=srgb` / `colorConversion=naive-cmyk-to-srgb`，summary 增加 `colorConversions` 计数、事件流写 `color-conversion-naive-cmyk`（V3.29.139）。
 - **输出结构镜像输入**：`-Recursive` 时子目录原样重建；多根输入的叶子目录同名、或同一批里 `a.jpg` 与 `a.png` 都转 PNG 这类目标撞车，会在编码前整批拒绝（`-Overwrite` 也不放行）。
 - **TIFF 只作为源支持**：`-TargetFormat Source` 时 TIFF 统一落 PNG（不做 `tiffsave`，无损且能保 alpha）；单页 8 位 RGB、灰度、带 alpha、CMYK 与 16 位都能读，alpha 保留（PNG 输出 4 band、报表 `HasAlpha=True`）、16 位仍写成 16 位 PNG；CMYK 会被 `pngsave` 自动转 sRGB（与 CMYK JPEG 保留 4 band 的行为不同，见已知限制）。多页 TIFF 按 `n-pages` 整份 `SKIPPED_ANIMATED_OR_MULTIPAGE`，绝不只取首页。要别的目标就显式给 `-TargetFormat JPEG|PNG|WebP`，带透明转 JPEG 仍必须 `-AlphaBackground`。
 - **BMP 同样只作为源支持**：1 位调色板、8 位调色板、24 位真彩、32 位带 alpha 单页 BMP 默认全部落 PNG；输出统一 8 位 `srgb`（**BMP 没有 16 位路径**），32 位 BMP 的 alpha 会保留（PNG 4 band、报表 `HasAlpha=True`），正高度（bottom-up）与负高度（top-down）两种行序由加载器归一，产物逐字节相同。注意这个构建读 BMP 走的是 **`magickload`（ImageMagick 委托）而不是 `bmpload`**——换 libvips 时必须带 ImageMagick 支持，否则 BMP 会在探测阶段记 `FAILED`（原因含 `magickload`）。
@@ -1113,7 +1114,7 @@ D:\Encoded\Movies\
 
 并发时日志目录下会多出 `jobs-image-<runId>.json`（分片作业）、`worker-image-<runId>-w<i>.json`（分片结果）和 `...-w<i>.console.log`；worker 自己的日志/事件仍按 `-image-` 命名，`Search-Logs.ps1 -MediaType image` 照样搜得到。
 
-**回归**：上面这些行为由九个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，15 组 / 49 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、截断、伪装扩展名、APNG 无法确认、磁盘预检，25 项）、`Test-Image-Filename.ps1`（怪文件名与长路径，13 项）、`Test-Image-Metadata.ps1`（灰度/CMYK/alpha/方向/相机标签/XMP+IPTC，14 项）、`Test-Image-Timeout.ps1`（悬挂 vips 桩，8 项）、`Test-Image-Tiff.ps1`（TIFF 输入，21 项）、`Test-Image-Bmp.ps1`（BMP 输入，17 项）、`Test-Image-Heif-Avif.ps1`（AVIF 输入 / HEIC 拒绝 / 变大事件，16 项）、`Test-Image-Benchmark.ps1`（基准报告，14 项）：
+**回归**：上面这些行为由九个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，15 组 / 49 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、截断、伪装扩展名、APNG 无法确认、磁盘预检，25 项）、`Test-Image-Filename.ps1`（怪文件名与长路径，13 项）、`Test-Image-Metadata.ps1`（灰度/CMYK 直通与显式转换记账/alpha/方向/相机标签/XMP+IPTC，20 项）、`Test-Image-Timeout.ps1`（悬挂 vips 桩，8 项）、`Test-Image-Tiff.ps1`（TIFF 输入，21 项）、`Test-Image-Bmp.ps1`（BMP 输入，17 项）、`Test-Image-Heif-Avif.ps1`（AVIF 输入 / HEIC 拒绝 / 变大事件，16 项）、`Test-Image-Benchmark.ps1`（基准报告，14 项）：
 
 ```powershell
 .\Test-Image-Regression.ps1 -VipsPath "C:\vips\bin"
@@ -1127,7 +1128,7 @@ D:\Encoded\Movies\
 .\Test-Image-Benchmark.ps1 -VipsPath "C:\vips\bin"
 ```
 
-退出码 0 表示全 PASS（九个脚本合计 177 项，逐条打印期望值/实际值，两分钟内跑完），1 表示有 FAIL 或环境不可用。`-KeepArtifacts` 保留工作目录（默认成功后清理）；`Test-Image-Regression.ps1` 另有 `-SkipConcurrency` 跳过并发那一组。
+退出码 0 表示全 PASS（九个脚本合计 182 项，逐条打印期望值/实际值，两分钟内跑完），1 表示有 FAIL 或环境不可用。`-KeepArtifacts` 保留工作目录（默认成功后清理）；`Test-Image-Regression.ps1` 另有 `-SkipConcurrency` 跳过并发那一组。
 
 **调参用基准，不要凭手感改默认值**：换 `image-profiles.json` 的 Q、或者想验证某个缩放档，先跑
 
@@ -1144,7 +1145,7 @@ D:\Encoded\Movies\
 .\Benchmark-Image-Profile.ps1 -InputPath "D:\Shots" -TargetFormat JPEG -AlphaBackground "255 255 255"
 ```
 
-**还没做**：`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）；ICC/XMP/IPTC 保真（16 位位深已由 `Test-Image-Tiff.ps1` 覆盖：16 位 TIFF → 16 位 PNG）。静态契约由 `Test-Media-Contract.ps1` 把关。
+**还没做**：`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）；显式 ICC 色彩管理转换（目前只保留 profile，不做像素转换）；GainMap 保留仍待真实 HDR 素材，1-bit PNG 仍待验（XMP/IPTC 与 CMYK 转换记账已覆盖；16 位位深已由 `Test-Image-Tiff.ps1` 覆盖：16 位 TIFF → 16 位 PNG）。静态契约由 `Test-Media-Contract.ps1` 把关。
 
 ## 10. 音频批量压缩（V3.23.0）
 
@@ -1239,7 +1240,7 @@ D:\Encoded\Movies\
 - **AMF 已实机验证，但质量口径未对齐**：RX 6650 XT + FFmpeg `2026-11-11` 上 `-qp_i`/`-qp_p` 组合实跑通过（主脚本与基准脚本），6 秒 640×360 SDR 样片约 441–455 FPS。AMF 的 CQP 数值与 x265 CRF 不等价，同数字不代表同质量/同体积，按内容 A/B 才能定 QP。报表已把码控模式与质量目标分列（`RateControl`/`QualityTarget`/`QpI`/`QpP`），所以 CSV 里 AMF 行不会再被读成 x265 的 CRF。
 - 真实 HDR 素材仍缺少实机验证；VFR 素材已在 V3.8.8 端到端验证（111 分钟 VFR 录屏，时间戳 passthrough、时长校验、完整解码与续跑均通过）。`profiles.json` 只是文档化参数清单，不是运行时配置；它与两处脚本定义的一致性由 `Test-Profile-Consistency.ps1` 保证（`Test-Regression.ps1` 第 14 步也会跑）。
 - **截断/损坏源文件会被时长校验拒绝**：容器声明时长与实际可解码内容不符时（如下载不完整的 MP4），编码能完成但输出时长校验会判 FAILED，不发布截断输出；这是设计行为，请修复或重新获取源文件。
-- **CMYK JPEG 不会被自动转成 sRGB**：4 band `cmyk` 的 JPEG 按原色彩空间输出（实测 `bands=4 / interpretation=cmyk`）。这样做不引入二次色彩转换损失，但很多手机看图软件对 CMYK JPEG 支持一般；需要 sRGB 的话先自行转换，别指望图片流水线代劳。**CMYK TIFF 是例外**：TIFF 默认落 PNG，而 `pngsave` 不接受 CMYK，libvips 会自动转 sRGB（实测 3 band `srgb`），这意味着走 TIFF 路径时会做一次朴素色彩转换。
+- **CMYK JPEG 不会被自动转成 sRGB**：4 band `cmyk` 的 JPEG 按原色彩空间输出（实测 `bands=4 / interpretation=cmyk`）。这样做不引入二次色彩转换损失，但很多手机看图软件对 CMYK JPEG 支持一般；需要 sRGB 的话显式加 `-TargetFormat PNG|WebP`，libvips 会做一次**朴素 CMYK→sRGB**（不经 ICC），V3.29.139 起 manifest 记 `sourceInterpretation` / `outputInterpretation` / `colorConversion=naive-cmyk-to-srgb`、summary 计 `colorConversions`、事件流写 `color-conversion-naive-cmyk`。**CMYK TIFF 是例外**：TIFF 默认落 PNG，而 `pngsave` 不接受 CMYK，libvips 会自动转 sRGB（实测 3 band `srgb`），同样按上面的字段记账，这意味着走 TIFF 路径时会做一次朴素色彩转换。
 - **AVIF 转 JPEG 有代际损失**：AVIF 源是有损的，默认落 JPEG 会再编码一次（photo Q85），像素不是原样保留；要无损请显式 `-TargetFormat PNG`，代价是体积成倍上涨（实测 95 KB → 387 KB）。
 - **HEIC 在本构建完全不可读**：头能读、像素读不出（缺 `libde265` HEVC 解码插件），HEIC 仍按 `SKIPPED_UNSUPPORTED_FORMAT` 拒绝而不是尝试后失败；换构建或先转码才能处理。
 - **图片侧截断源默认被容错解码**：截断的 JPEG/PNG 在 libvips 里可能"能解"，产物会通过完整解码验证并正常发布；要拦这类源请加 `-RequireCompleteFile`（见 §9）。这不是解码器的缺陷，而是容错策略，默认关掉是为了不改变既有归档行为。

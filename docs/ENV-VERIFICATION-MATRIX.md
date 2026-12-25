@@ -1,6 +1,6 @@
 # 真实环境与长期验证矩阵
 
-适用基线：V3.29.128（2026-12-23）
+适用基线：V3.29.128（2026-12-23）；证据更新至 V3.29.139（2026-12-25）。
 
 2026-12-20 的项目评估与优化重构方案（V3.29.122 快照静态审查）指出：项目的自动化测试数量不少，但"真实环境验证"长期混在普通 TODO 里，容易被误读成已经覆盖。本表把这些事项独立出来，作为长期跟踪的单一清单；每次真机验证后只改状态与证据，不改口径。
 
@@ -17,14 +17,15 @@
 | 真实跨卷 NTFS 发布（新文件 / 覆盖自动回退 / 清单事务） | 已验（V3.29.123） | `Test-Publish-RealVolume.ps1`：系统盘临时目录 → 另一块 NTFS 卷（本机 E:），3/3 PASS；覆盖发布真实触发 `publish-replace-fallback` 后落盘，无 `.fbe-stage-*` / `.fbe-bak-*` / `.fbe-mbak-*` 残留 |
 | 真实 FAT32 同卷发布与回退（同卷新文件 / 同卷覆盖 / 强制回退 / 跨卷 → FAT / 清单事务） | 已验（V3.29.123） | `Test-Publish-RealVolume.ps1`：FAT32 可移动卷（本机 F:），5/5 PASS。实测修正：Windows 11 上 FAT32 的 `[IO.File]::Replace` 实际成功，同卷覆盖不走回退；真实回退由"同卷 + ForceFallback"与"跨卷 → FAT"两条用例覆盖 |
 | 真实 exFAT 卷 | 待验 | 需要 exFAT 移动盘；`Test-Publish-RealVolume.ps1` 已认 exFAT（`-FatRoot` 可指定） |
-| SMB / 网络共享（含断链与失败恢复） | 待验（源文件读锁共享语义已验） | `Test-Fault-Injection.ps1` 的 UNC 断链只覆盖失败路径，不覆盖 Replace 不支持时的回退；源文件读锁本地 NTFS 与 SMB 环回共享已验，见 §3.2；真实远端共享断链/重连仍未验 |
+| SMB / 网络共享（含断链与失败恢复） | 已验（V3.29.139，Windows → WSL2 Samba 4.23 真实远端共享；不同厂商 NAS 仍可复跑） | 见 §3.5：`Verify-RemoteSmb.ps1` 7/7 PASS（跨卷新建/覆盖、同卷 Replace、断链遗留 stage 清理、孤儿备份回收、清单事务）；512 MB 跨卷发布中途杀死 Samba（0.73 s 时命中 stage）→ 旧目标 18 B 完整、source 保留、无半截目标，失败耗时 33.8 s；重连后重跑触发 `publish-stale-stage-removed` 清掉 512 MB 残留并成功发布，无 stage/bak 残留；图片引擎端到端写 SMB 输出与 `-Overwrite` 2/2 SUCCESS。Samba 同卷 `File.Replace` 原生成功；跨卷（本地→SMB）真实走 `publish-replace-fallback` 并成功。不同 SMB 服务端不支持 Replace 时由自适应用例覆盖同卷回退 |
 | 便携包异地另一台 Windows 实机 | 已验（V3.29.137，P0-08） | 2026-12-25 在笔记本 DESKTOP-B6LNKIE（i5-8300H / Windows 11 26300 / pwsh 7.6.4 / ffmpeg N-128790）解压 `Publish-Queue.ps1 -Destination <tmp> -SelfContained -Bundle -Zip` 产出的 37.6 MB 便携包，执行 `Verify-Bundle-OnNewMachine.ps1`：**21 PASS / 1 SKIP / 0 FAIL**；SKIP 为笔记本未装 libvips（视频/音频/队列路径全过，随包 `selftest --engines`、4 秒合成样片端到端编码、产物/CSV/JSONL 全部通过）；ffmpeg 通过进程 PATH 提供 |
 
 ## 2. 图片子系统
 
 | 验证项 | 状态 | 证据 / 备注 |
 |---|---|---|
-| XMP / IPTC / GainMap 等元数据保留情况 | 部分（XMP/IPTC 已验，GainMap 待验） | `Test-Image-Metadata.ps1` 已新增合成样本 XMP APP1 + IPTC APP13 重编码保留用例（14 项全 PASS）；ICC 另做过 sRGB profile 手工复核（字节数保持 3144）；GainMap 仍需真实 HDR 素材 |
+| XMP / IPTC / GainMap 等元数据保留情况 | 部分（XMP/IPTC/ICC 已验，GainMap 待验） | `Test-Image-Metadata.ps1`（V3.29.139 起 20 项全 PASS）覆盖合成样本 XMP APP1 + IPTC APP13 重编码保留；ICC 另做过 sRGB profile 手工复核（字节数保持 3144）；GainMap 仍需真实 HDR 素材 |
+| CMYK 显式格式转换与色彩转换可见性 | 已验（V3.29.139；显式 ICC 色彩管理转换仍待） | CMYK JPEG 直通保持 4 band `cmyk` 且不记转换；显式 `-TargetFormat PNG/WebP` 时 libvips 自动朴素转 `srgb`，manifest 记 `sourceInterpretation=cmyk` / `outputInterpretation=srgb` / `colorConversion=naive-cmyk-to-srgb`，summary 计 `colorConversions.naive-cmyk-to-srgb`，事件流写 `color-conversion-naive-cmyk`；`Test-Image-Metadata.ps1` 新增 6 项（14→20）覆盖直通、manifest、summary、事件与退出码。非 sRGB ICC 仍只保留 profile、不自动做 ICC 色彩管理转换 |
 | 超过 100MP 的超大图片 | 已验（V3.29.132 JPEG；V3.29.135 TIFF/PNG/缩放） | 见 §3.3：12000×9000（108MP）JPEG 8/8 SUCCESS + FULL_DECODE；V3.29.135 补测 108MP TIFF 直接写/缩放与 PNG→JPEG/缩放（2/2 SUCCESS）、48MP TIFF/PNG/EXIF 旋转/alpha flatten、24MP 16-bit、32-bit float 与 ICC 路径，均完成完整解码验证；大图仍以合成样本为主 |
 | 长路径、UNC、索引色 PNG | 部分（长路径已修复并进回归；UNC 环回与索引色 PNG 已验） | 2026-12-25 V3.29.138：>260 字符路径原会因 libvips 报不存在而 `FAILED`，已对长路径参数加 `\\?\` 前缀修复，`Test-Image-Filename.ps1` 新增长路径用例（13 项全 PASS）；`\\localhost\C$` UNC 环回下压缩、输出、`-Overwrite` 替换均 SUCCESS；8-bit 索引色 PNG 解码为 8-bit sRGB，输出 truecolor PNG（产物不更小时安全跳过）。真实远端 UNC 断链仍归 SMB 项待验 |
 | 大图片 × 多 Worker 内存曲线 | 已验（V3.29.135，JPEG/TIFF/PNG/旋转/缩放/16-bit） | 见 §3.3：V3.29.132 JPEG 曲线 48MP RGB 1/2/3 worker 整树峰值 251/532/621 MB；V3.29.135 按 TIFF/PNG/EXIF 旋转/缩放/16-bit 实测把公式从像素×8 校准为 `像素×通道×样本字节×2 + 96 MB`（最坏单 worker 约 1.1×原始栅格，留约 2 倍余量）：48MP RGB 估 370.7 MB、108MP RGB 估 714.0 MB（旧 2.51 GB 会把请求 4 钳到 1）、108MP 灰度 302.0 MB。本机约 10.4 GB 空闲下 108MP RGB 请求 4 不再被内存钳制；默认 `-MaxWorkers 1` 不变 |
@@ -39,6 +40,7 @@
 | GpuUtilDownshift 对输出质量的影响评估 | 部分 | V3.29.127 起 RunReport 已把资源节流（`thermal-*` / `gpu-util-pause|wait|duty*`）与主动降质（`gpu-util-downshift` / `low-gain-retry`）分开计数并落 `settings-snapshot.json`；用真实片源量化降档前后 VMAF/SSIM/体积/速度仍待验 |
 | 完整解码校验线程三档对比（固定 4 / 固定 8 / 自动） | 已验（V3.29.132） | 见 §3.1：i5-13400F（16 逻辑核）上自动档归一化为 4 线程，峰值工作集 377.6 MB、耗时 13.38 s；固定 8 线程 554.0 MB / 9.82 s；FFmpeg 默认全核 849.6 MB / 9.06 s。默认保持资源优先，速度优先可显式 `-VerifyThreads 8` |
 | 源文件读锁本地 NTFS 与 SMB 共享实测 | 已验（V3.29.132） | 见 §3.2：`Test-Watchdog-Cancel-Lock.ps1`（当时 45 项，现 48 项）在本地 NTFS 与 `\\127.0.0.1\C$` 映射的 SMB 共享均全过；编码期写/删/改名被共享冲突挡住、读取正常，发布跳过二次哈希，结束后释放；源被写占用时记 `source-lock-unavailable` 并走既有失败/回退路径 |
+| `-OverlapVerify` 长片/多文件收益与资源开销 | 已验（V3.29.139，合成 1080p/4K 批） | 见 §3.4 补充：同 4 文件 AMF 批 sync 54.46 s → overlap 37.78 s（−30.6%），峰值工作集 589.1→655.4 MB（+11.2%），临时落盘峰值 141.1→239.6 MB（单临时→双临时），输出总字节一致、4/4 SUCCESS；真实长片/长电影仍需按同法抽样确认 |
 
 ### 3.1 完整解码校验线程三档实测（V3.29.132，2026-12-24）
 
@@ -156,6 +158,37 @@
 
 **结论**：CPU x265 慢编码时校验占比 9.7%（低于 15% 决策阈值）；硬件 AMF 快编码时校验 24.6 s 已超过编码 22.0 s，占比 52.8%（逐文件 46.1–55.8%），明显超过阈值。编码/校验重叠流水线（单待校验槽位）对 `auto/amf-hevc` 快编码批次的收益明确（粗略估算纯编码+校验墙钟可从 46.5 s 降到约 27 s，另加探针/哈希开销），对纯 x265 归档批次收益有限。建议下一步按“可选开关，快编码路径优先启用，或在观察到 verifySharePercent 持续 >15% 后开启”设计；峰值负载、临时盘占用和状态复杂度会上升，本轮不直接实现重叠。口径说明：`verifySharePercent` 只统计新编码文件的结构 + 完整解码验证，不含 `-VerifyExistingDecode` 对既有产物的复验时间。
 
+**V3.29.139 `-OverlapVerify` 实测（2026-12-25）**：复用同批 4 个合成样片（1080p30 30/60/120 s + 2160p30 20 s），同一条命令分别跑 `-Encoder auto`（全 AMF HEVC）默认同步校验与追加 `-OverlapVerify`，输出到各自全新目录；每 100 ms 采样“被启动 pwsh 进程 + 所有 ffmpeg/ffprobe 进程”的当前工作集之和，以及输出目录中 `*partial*/*estimate*/*tmp*/*stage*` 临时文件字节数之和。
+
+| 指标 | 同步校验（默认） | `-OverlapVerify` | 变化 |
+|---|---:|---:|---:|
+| 结果 | 4/4 SUCCESS | 4/4 SUCCESS | — |
+| 批处理内部耗时 `elapsedSeconds` | 53.44 s | 36.84 s | **−31.1%** |
+| 包装墙钟（含进程启动/尾清理） | 54.46 s | 37.78 s | **−30.6%** |
+| 编码合计 `totalEncodeSeconds` | 22.98 s | 22.38 s | −0.60 s（正常波动） |
+| 校验合计 `totalVerifySeconds` | 24.47 s | 25.57 s | +1.10 s（重叠时争用） |
+| `verifySharePercent` | 51.6% | 53.3% | — |
+| 峰值工作集（pwsh + ffmpeg 家族） | 589.1 MB | 655.4 MB | **+66.3 MB（+11.2%）** |
+| 临时落盘峰值 | 141.1 MB（1 个 partial） | 239.6 MB（2 个 partial） | **+98.5 MB（+69.8%）** |
+| 输出总字节 | 362,332,452 B | 362,332,452 B | 一致 |
+| 结束残留 partial | 0 | 0 | 0 |
+
+**结论**：4 文件批上重叠把校验时间基本藏进下一文件编码里，批耗时下降约三成（与 52.8% verifySharePercent 的理论上限一致）；代价是峰值工作集上升约一成、临时盘峰值约多出一个待校验文件的体积（本例 4K 文件约 98 MB），且同一时刻存在编码 + 校验两个 ffmpeg。4 文件批的增益已显著，文件数更多的同质长批会进一步接近“编码总和 + 末文件校验”；但临时盘需要至少容纳约两个最大待校验 partial，默认仍保持关闭，按任务显式开启。
+
+### 3.5 真实远端 SMB 发布、断链与恢复实测（V3.29.139，2026-12-25）
+
+**环境**：Windows 11 客户端 → WSL2 `orca` 内的真实 Samba 4.23.6 独立服务端（共享 UNC 记为 `\\<samba-host>\share`，ext4 后端，非 Windows 环回管理共享、非本机盘符；实验用临时账号不记录）。`File.Replace` 实测：Samba 同卷原生成功；本地 NTFS 临时目录 → SMB 共享为跨卷，真实触发 `publish-replace-fallback`。
+
+| 测试 | 结果 |
+|---|---|
+| `Verify-RemoteSmb.ps1 -ShareRoot \\<samba-host>\share\fbe-verify` | **7 PASS / 0 FAIL**：基础读写；跨卷新建；同卷覆盖（Samba 原生 Replace，`Fallback=False`，无回退事件）；跨卷覆盖（`publish-replace-fallback`，成功）；断链遗留 stage 清理（只清同目标哈希，保留其它目标 stage）；孤儿备份恢复（目标缺失时先移回旧文件）；远端清单事务（无 `.fbe-mbak-*` 残留） |
+| 512 MB 跨卷发布中途断链 | 轮询到 `.fbe-stage-<destKey>-...mp4` 后 0.73 s 对 Samba `kill -9`；发布调用 33.8 s 后失败（`publish-replace-fallback` → `publish-backup-dance` → 目标不可达），**旧 `target.mp4` 仍为 18 B 原内容**、本地源保留、无半截目标；服务端遗留 512 MB 同目标 `.fbe-stage-*` |
+| 服务端重启/重连后重跑 | 重连后同一发布调用成功：先发 `publish-stale-stage-removed` 清掉 512 MB 历史 stage，再 `publish-replace-fallback` 跨卷复制 + 改名；目标变为 512 MB 新内容、本地源删除、目录只剩 `target.mp4`，无 `.fbe-stage-*` / `.fbe-bak-*` 残留 |
+| 图片引擎端到端写远端 SMB | 2 张 1600×1200 JPEG 输出到 `\\<samba-host>\share\fbe-engine-out`：首跑 2/2 SUCCESS + 完整解码校验；`-Overwrite -Quality 35` 重跑 2/2 SUCCESS，产物与 sidecar 清单仍在，无临时文件残留 |
+| 修复 | `Publish-FileAtomically` 的跨卷/远端临时落点改为 `.fbe-stage-<目标路径SHA256前12位>-<guid><ext>`，每次发布前清理同目标哈希的遗留 stage（事件 `publish-stale-stage-removed`），不触碰其它目标；`Test-Publish-Atomically.ps1` 新增用例（19→20 项） |
+
+**边界**：同卷 `File.Replace` 是否可用取决于 SMB 服务端实现；本实验的 Samba 支持原生 Replace，因此同卷回退分支未在本服务端触发（跨卷场景真实触发了 `publish-replace-fallback`，且 `Verify-RemoteSmb.ps1` 对不支持 Replace 的服务端会自适应验证回退结果与事件一致）。真实厂商 NAS、SMB 客户端凭据过期后的自动重连时间未覆盖；本次断链后经 Windows SMB 会话重置（`net use /delete` + 重新认证）重连成功。
+
 ## 4. 清单、历史目录与队列
 
 | 验证项 | 状态 | 证据 / 备注 |
@@ -168,6 +201,7 @@
 | 自动化入口 | 覆盖的真实环境 |
 |---|---|
 | `Test-Publish-RealVolume.ps1` | 仅 Windows；自动挑第二块 NTFS 卷与 FAT32/exFAT 卷（也可 `-CrossVolumeRoot` / `-FatRoot` 指定），找不到时该节 SKIP |
+| `Verify-RemoteSmb.ps1` | 手动指定可写 UNC（`-ShareRoot`）；真实远端 SMB 的跨卷/同卷发布、断链遗留 stage 清理、孤儿备份回收与清单事务，不保存凭据 |
 | `Test-Fault-Injection.ps1` | 输出目录 ACL 拒写、UNC 断链、目标被独占 |
 | `Verify-Bundle-OnNewMachine.ps1` | 另一台 Windows 上的便携包解压即用 |
 | `Invoke-Pipeline.ps1` / `selftest --engines` | 本机全量（单 Worker、本机文件系统） |

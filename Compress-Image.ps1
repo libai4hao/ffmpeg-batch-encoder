@@ -1049,6 +1049,12 @@ foreach ($row in $successRows) { $sourceBytesAll += [double]$row.SourceBytes; $o
 $reduction = if ($sourceBytesAll -gt 0) { [math]::Round((1 - ($outputBytesAll / $sourceBytesAll)) * 100, 2) } else { 0 }
 $batchElapsed = (Get-Date) - $script:RunStarted
 $largerCount = @($successRows | Where-Object { $_.LargerThanSource }).Count
+$colorConversionCounts = [ordered]@{}
+foreach ($colorRow in $successRows) {
+    $conversion = [string]$colorRow.ColorConversion
+    if ([string]::IsNullOrEmpty($conversion)) { continue }
+    $colorConversionCounts[$conversion] = [int]$colorConversionCounts[$conversion] + 1
+}
 $statusBreakdown = [ordered]@{}
 foreach ($choice in $script:StatusChoices) {
     $statusBreakdown[$choice] = @($script:Rows | Where-Object { $_.Status -eq $choice }).Count
@@ -1068,6 +1074,10 @@ Write-Host ("合计：候选 {0}，成功 {1}，跳过 {2}，失败 {3}；输出
     (Format-ByteSize $outputBytesAll), (Format-ByteSize $sourceBytesAll), $reduction, (Format-Clock $batchElapsed.TotalSeconds))
 if ($largerCount -gt 0) {
     Write-Host ("提示：{0} 个产物比源文件大（显式格式转换正常会出现，已记录在事件流）" -f $largerCount) -ForegroundColor Yellow
+}
+$naiveCmykCount = [int]$colorConversionCounts["naive-cmyk-to-srgb"]
+if ($naiveCmykCount -gt 0) {
+    Write-Host ("提示：{0} 张 CMYK 图在格式转换时被 libvips 朴素转为 sRGB（未经 ICC，色彩可能偏移；详情见清单与 color-conversion-naive-cmyk 事件）" -f $naiveCmykCount) -ForegroundColor Yellow
 }
 Write-Host "日志：$($script:LogFile)"
 Write-Host "事件：$($script:EventsFile)"
@@ -1093,6 +1103,7 @@ $summaryRecord = [ordered]@{
     sourceBytes          = $sourceBytesAll
     reductionPercent     = $reduction
     largerOutputCount    = $largerCount
+    colorConversions     = $colorConversionCounts
     statusBreakdown      = $statusBreakdown
     validationBreakdown  = $validationBreakdown
     elapsedSeconds       = [math]::Round($batchElapsed.TotalSeconds, 2)
@@ -1122,6 +1133,7 @@ Write-Log ("批次结束 | 候选={0} 成功={1} 跳过={2} 失败={3} | 输出=
     sourceBytes = $sourceBytesAll
     reductionPercent = $reduction
     largerOutputCount = $largerCount
+    colorConversions = $colorConversionCounts
     fullDecodeVerified = $validationBreakdown["FULL_DECODE"]
     structureOnly = $validationBreakdown["STRUCTURE_ONLY"]
     elapsedSeconds = [math]::Round($batchElapsed.TotalSeconds, 2)

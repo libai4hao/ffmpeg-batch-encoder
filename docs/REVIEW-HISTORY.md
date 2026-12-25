@@ -1785,3 +1785,51 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 **文档**：`docs/IMAGE-FORMAT-POLICY.md` §7、`docs/ENV-VERIFICATION-MATRIX.md` §1（XMP/IPTC 与长路径/UNC/索引色 PNG 改为部分已验）、`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`、`docs/CODE-MAP.md`、`README.md`、`CHANGELOG.md`、`VERSION.txt` 同步。
 
 **仍待验**：GainMap 元数据、1-bit PNG、真实远端 SMB 断链/重连与 Replace 不支持回退。
+## V3.29.139 高价值待办：SMB 断链恢复 / CMYK 转换可见性 / 重叠校验实测（2026-12-25）
+
+处理上一轮筛出的三项高价值待办（真实远端 SMB、CMYK/显式 ICC 色彩转换可见性、`-OverlapVerify` 长片收益与资源测量），只动必要代码并补回归/实测证据。
+
+### 一、真实远端 SMB 发布与断链修复
+
+- **环境**：Windows 11（DESKTOP-QNJBKK8）→ WSL2 内 Samba 4.23.6 独立共享（ext4 后端，非 Windows 环回管理共享）。
+- **实测发现**：512 MB 本地源跨卷发布到远端 SMB，在远端 `.fbe-stage-*` 出现（0.73 s）后 `kill -9 smbd`；发布调用 33.8 s 后失败（`publish-replace-fallback` → `publish-backup-dance`），旧目标 18 B 完整、源保留、无半截目标，但 catch 中删除 stage 同样失败，远端永久遗留 512 MB 同目标 stage。旧命名是全局 `.fbe-stage-<guid>`，后续发布无法识别归属。
+- **修复**（`lib/common/CommonPublish.ps1`）：
+  - 临时文件改为 `.fbe-stage-<目标路径(SHA256前12位)>-<guid><ext>`，同目标可识别、不同目标互不干扰。
+  - 每次发布开始时（目标目录存在）枚举并删除同目标哈希的遗留 stage，逐个写 WARN 事件 `publish-stale-stage-removed`（含 `output` / `staleStage`）；删除失败吞掉，不影响正常发布。
+  - 回退点（`publish-replace-fallback` → 备份/复制/改名）行为不变。
+- **回归**：`Test-Publish-Atomically.ps1` 19→20 项（旧同目标 stage 被清、其它目标 stage 保留、事件存在），全 PASS；新增根脚本 `Verify-RemoteSmb.ps1`（手动，`-ShareRoot`，7 项检查）在 Samba 4.23 实测 7/7 PASS：基础读写、跨卷新建、同卷覆盖（Samba 原生 Replace，`Fallback=False`）、跨卷覆盖（真实 `publish-replace-fallback`）、断链遗留 stage 清理、孤儿备份恢复、远端清单事务。服务端重启并重新建立 SMB 会话后重跑，先 `publish-stale-stage-removed` 清掉 512 MB 残留，再成功发布且目录无 `.fbe-stage-*` / `.fbe-bak-*` 残留。
+- **边界**：Samba 同卷 `File.Replace` 原生成功，因此同卷 Replace 不支持回退未在 Samba 触发；跨卷真实走了回退分支，`Verify-RemoteSmb.ps1` 同卷断言自适应（Replace 成功或 fallback 成功且事件一致）。不同厂商 NAS 与 SMB 凭据过期后的自动重连仍需真机复跑。
+- **图片引擎端到端**：2 张 1600×1200 JPEG 输出到远端 SMB `fbe-engine-out`，首跑与 `-Overwrite` 复跑均 2/2 SUCCESS、有完整解码校验与 sidecar 清单；日志仅提示 UNC 无法读取剩余空间而跳过磁盘预检。
+
+### 二、CMYK 显式转换的可见性记账
+
+- **策略延续**：不做自动 ICC 色彩管理转换；CMYK JPEG 同格式直通保持 4 band `cmyk`；仅当用户显式换格式（如 PNG/WebP）导致 libvips 自动朴素转 sRGB 时记录事实。
+- **代码**：
+  - `lib/image/ImageReport.ps1`：行 schema 增加 `SourceInterpretation` / `OutputInterpretation` / `ColorConversion` 默认空串，探测行写 `SourceInterpretation`（CSV 45 列不变）。
+  - `lib/image/ImageWorker.ps1`：回读产物后判断源 `Interpretation` 属于 `cmyk|cmykq` 且产物不在其中时记 `colorConversion=naive-cmyk-to-srgb`；manifest 顶层写三字段；`file-success` 事件数据补齐；成功且发生转换时写 WARN 事件 `color-conversion-naive-cmyk`（明确“朴素转换、未经 ICC”）。
+  - `Compress-Image.ps1`：从成功行聚合 `colorConversions`（有序计数对象）写入 summary 与 `batch-finish` 事件，控制台黄色提示。
+- **测试**：`Test-Image-Metadata.ps1` 14→20 项（CMYK JPEG 直通 `cmyk → cmyk` 且 `colorConversion=""`；CMYK JPEG → PNG 输出 3 band srgb、manifest 三字段、summary `naive-cmyk-to-srgb=1`、事件流含 `color-conversion-naive-cmyk`、退出码 0），20/20 PASS；图片九脚本合计 177→182 项。
+
+### 三、`-OverlapVerify` 收益与资源测量
+
+- **样本与命令**：4 个合成 H.264/AAC（1080p30 30/60/120 s + 2160p30 20 s），`Compress-Video.ps1 -Profile movie -Encoder auto -Preset medium -MinGainPercent 0 -LowGainRetries 0 -Thumbnail none -NoProgress -NoColor -ExitWithCode`，分别在默认同步校验与追加 `-OverlapVerify` 下跑；每 100 ms 采样 pwsh 主进程 + ffmpeg/ffprobe 工作集之和及输出目录临时文件字节。
+- **结果（均 4/4 SUCCESS、0 残留、输出总字节一致 362,332,452 B）**：
+
+| 指标 | 同步 | 重叠 | 变化 |
+|---|---:|---:|---:|
+| 批内部耗时 | 53.44 s | 36.84 s | −31.1% |
+| 包装墙钟 | 54.46 s | 37.78 s | −30.6% |
+| 编码合计 | 22.98 s | 22.38 s | −0.60 s |
+| 校验合计 | 24.47 s | 25.57 s | +1.10 s |
+| `verifySharePercent` | 51.6% | 53.3% | — |
+| 峰值工作集 | 589.1 MB | 655.4 MB | +11.2% |
+| 临时落盘峰值 | 141.1 MB（1 partial） | 239.6 MB（2 partial） | +69.8% |
+
+- **决定**：收益明确但代价是约多一个待校验文件的临时盘和约一成内存峰值，且仅 AMF 快编码路径生效（x265 仍同步）；默认保持关闭，按任务显式启用；长时间多文件 AMF 批收益会更高。
+
+### 四、文档
+
+- `docs/ENV-VERIFICATION-MATRIX.md`：§1 SMB 项改为已验并新增 CMYK 转换行、视频补充行；§3.4 追加 `-OverlapVerify` 实测；新增 §3.5 SMB 实测；§5 增加 `Verify-RemoteSmb.ps1`。
+- `docs/IMAGE-FORMAT-POLICY.md` §4.7/§7、`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §6.2、`docs/CODE-MAP.md`、`README.md`、`CHANGELOG.md`、`VERSION.txt` 同步；`Test-Docs-Consistency.ps1` 复验。
+
+**仍未做/未验**：显式 ICC 色彩管理转换（仅保留 profile）；真实厂商 NAS / SMB 凭据过期重连；真实长片/长电影的重叠校验抽样；GainMap、1-bit PNG、HEIC/JXL/AVIF 真实素材、exFAT、多片源质量曲线等其余矩阵项。

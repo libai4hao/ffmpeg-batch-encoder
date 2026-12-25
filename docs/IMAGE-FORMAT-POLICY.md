@@ -180,7 +180,7 @@ APNG 的实测细节：源文件含 `acTL`（1 个）与 `fcTL`（5 个），`vi
 | 16-bit 源 → PNG | `format=ushort`，未被砍成 8-bit（保存器显式 `--bitdepth 16`） |
 | 16-bit 源 + `-MaxLongEdge` → PNG | `thumbnail` 会把 `ushort` 缩成 `uchar`；改为 `resize` 保留位深再配 `--bitdepth 16`，输出 `format=ushort` |
 
-**实现约束**：CMYK 源没有 ICC 时的自动转换只是数学换算，印刷色彩会偏。首版策略是"CMYK 不做像素处理，只在显式格式转换时记录 `sourceInterpretation=cmyk` + `colorConversion=naive-cmyk-to-srgb`"，并在 summary 里计数，让用户能看见有多少张图被换过色彩空间。
+**实现约束（V3.29.139 已落地）**：CMYK 源没有 ICC 时的自动转换只是数学换算，印刷色彩会偏。策略是"CMYK 不做主动像素处理，只在用户显式换格式时允许 libvips 自动转换并完整记账"：逐文件 manifest 顶层写 `sourceInterpretation` / `outputInterpretation` / `colorConversion`（例如 `cmyk` → `srgb`，`colorConversion=naive-cmyk-to-srgb`），成功且发生转换时写 WARN 事件 `color-conversion-naive-cmyk`，批次 summary 写 `colorConversions` 计数并在控制台黄色提示；CMYK JPEG 同格式直通仍保持 4 band `cmyk`、不记转换。`Test-Image-Metadata.ps1` 已覆盖直通与显式转换两条路径（20 项全 PASS）。非 sRGB ICC 仍只保留 profile、不做自动 ICC 色彩管理转换。
 
 ### 4.8 并发与内存
 
@@ -281,10 +281,11 @@ vips -l dcrawload → 注册，覆盖 3fr/ari/arw/cap/cr2/cr3/crw/dcr/dng/erf/ff
 2. **HEIC / JXL / AVIF 的真实解码质量**：只做了"能不能开、能不能存"，没做像素比对。
 3. **超大图**（>100 MP）、16-bit CMYK、分离色调 TIFF 的峰值内存与耗时（16-bit 缩放位深保持已由 V3.29.136 覆盖）。
 4. **1-bit PNG 与索引色 PNG**：8-bit 索引色 PNG 已实测：libvips 解码为 8-bit sRGB 3/4 band，输出为 truecolor PNG、不保留调色板；产物不更小时安全记 `SKIPPED_NOT_SMALLER`。1-bit PNG 仍未验。
-5. **UNC 断链与真实远端共享**：本机 `\\localhost\C$` 环回共享下输入、输出与 `-Overwrite` 临时文件替换均已通过；Windows 长路径（>260 字符）已由 V3.29.138 修复（`\\?\` 前缀）并进回归。真实远端 SMB 断链/重连及 Replace 不支持回退仍未验。
+5. **真实远端 SMB 与不同厂商 NAS**：V3.29.139 已在 Windows 11 → WSL2 Samba 4.23.6 真实远端共享上跑 `Verify-RemoteSmb.ps1` 7/7 PASS，并实测 512 MB 发布中途断链、旧目标完整、重连后清理遗留 stage 并成功发布（`docs/ENV-VERIFICATION-MATRIX.md` §3.5）；同卷 `File.Replace` 在该 Samba 上原生成功，跨卷真实走了 `publish-replace-fallback`。未验证真实群晖/威联通等 NAS 服务端与 SMB 凭据过期后的客户端自动重连；不同服务端不支持 Replace 时由自适应用例覆盖同卷回退。
 6. **并发进程数 × 大图的整体内存曲线**（只测了单进程峰值）。
 7. **降采样质量**：`thumbnail` / `resize` 的内核选择对照片与截图的不同影响，属 Phase 4 基准范围。
 8. **多线程在更大核数机器上的表现**：本机 16 逻辑核无收益，不排除其他平台有差异；`-MaxWorkers` 的默认值需在目标机实测后定。
+9. **显式 ICC 色彩管理转换**：当前只通过 `keep=all` 保留 ICC profile，不按 ICC 做像素级色彩管理转换；CMYK→sRGB 等自动转换仍是 libvips 朴素换算（已记录为 `naive-cmyk-to-srgb`）。
 
 ---
 
