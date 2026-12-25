@@ -1900,3 +1900,22 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 ### 三、文档
 
 - `README.md`、`queue/README.md`、`docs/CODE-MAP.md`、`docs/CLI-AND-TUI-USAGE.md`、`docs/QUICKSTART.md`、`docs/TROUBLESHOOTING.md`、`CHANGELOG.md`、`VERSION.txt`、`docs/REVIEW-HISTORY.md` 同步。
+
+## V3.29.143 -OverlapVerify 长片实测与真实控制台 Ctrl+C 收口验证（2026-12-25）
+
+补齐 V3.29.142 留下的两项实机验证，不动代码。
+
+### 一、4K60 长片实测
+
+- **样本**：本机 `.tmp-matrix\src\heavy4k.mp4`（3840×2160 60 fps H.264/AAC 62.0 Mbps）截取前 60 s（465.3 MB），硬链接为 2 个输入文件，AMF HEVC，`-VerifyThreads 4`，其余参数同 §3.4。
+- **结果**：同步校验包装墙钟 126.93 s → `-OverlapVerify` 96.42 s（−24.0%）；批内部耗时 126.08 → 95.61 s；编码合计 66.88 → 65.80 s（正常波动）；校验合计 52.56 → 53.19 s（重叠争用 +1.2%）；`verifySharePercent` 44.0% / 44.7%；峰值工作集 538.9 → 696.3 MB（+29.2%，编码 177.8 MB + 校验 289.8 MB 并存）；输出总字节均为 1,189,699,894 B，2/2 SUCCESS，无 partial 残留。临时盘重叠期同时存在两个约 567 MB partial，需要约 2× 最大输出体积的空余空间。
+- **机理核对**：首文件后台校验 29.44 s 在第二文件 32.92 s 编码期间完成，提前发布于第二文件约第 30 s 触发；第二文件自身校验 23.75 s 仍在编码结束后。长片收益为 `min(上一文件校验, 下一文件编码)`，两文件批约 24%，文件数更多时趋近“编码总和 + 末文件校验”。超过 10 分钟的电影长片与 `-VerifyThreads` 非默认档未测。
+
+### 二、真实控制台 Ctrl+C
+
+- 通过 `CreateProcessW(CREATE_NEW_CONSOLE)` 在真实控制台启动 `pwsh -File Compress-Video.ps1 ... -OverlapVerify`（2 个 4K60 60 s 文件）；等 `overlap-verify-start` 事件后 3 s（确认编码 ffmpeg 176.6 MB 与校验 ffmpeg 289.2 MB 并存），由独立 helper `FreeConsole → AttachConsole(targetPid) → SetConsoleCtrlHandler → GenerateConsoleCtrlEvent(CTRL_C_EVENT)` 注入真实控制台 Ctrl+C。
+- **结果**：52.9 s 内退出（exit 0），CSV 两行均 `ABORTED/interrupted`（待校验 `ctrl-a.mp4` 与编码中 `ctrl-b.mp4` 各一行，未漏行），事件 `overlap-verify-aborted` / `batch-aborted`，summary `aborted=true`；输出目录为空，partial / `verify-async-*` 残留 0，ffmpeg/ffprobe 残留 0。验证了 PowerShell 真实控制台中断路径会走入口 `finally → Stop-PendingOverlap`。
+
+### 三、文档
+
+- `docs/ENV-VERIFICATION-MATRIX.md` §3.4 与状态行、`README.md`、`CHANGELOG.md`、`VERSION.txt`、`docs/REVIEW-HISTORY.md` 同步；实测临时目录经回收站清理。

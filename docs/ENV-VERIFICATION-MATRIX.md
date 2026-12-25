@@ -1,4 +1,4 @@
-# 真实环境与长期验证矩阵
+﻿# 真实环境与长期验证矩阵
 
 适用基线：V3.29.128（2026-12-23）；证据更新至 V3.29.139（2026-12-25）。
 
@@ -42,7 +42,7 @@
 | GpuUtilDownshift 对输出质量的影响评估 | 部分 | V3.29.127 起 RunReport 已把资源节流（`thermal-*` / `gpu-util-pause|wait|duty*`）与主动降质（`gpu-util-downshift` / `low-gain-retry`）分开计数并落 `settings-snapshot.json`；用真实片源量化降档前后 VMAF/SSIM/体积/速度仍待验 |
 | 完整解码校验线程三档对比（固定 4 / 固定 8 / 自动） | 已验（V3.29.132） | 见 §3.1：i5-13400F（16 逻辑核）上自动档归一化为 4 线程，峰值工作集 377.6 MB、耗时 13.38 s；固定 8 线程 554.0 MB / 9.82 s；FFmpeg 默认全核 849.6 MB / 9.06 s。默认保持资源优先，速度优先可显式 `-VerifyThreads 8` |
 | 源文件读锁本地 NTFS 与 SMB 共享实测 | 已验（V3.29.132） | 见 §3.2：`Test-Watchdog-Cancel-Lock.ps1`（当时 45 项，现 48 项）在本地 NTFS 与 `\\127.0.0.1\C$` 映射的 SMB 共享均全过；编码期写/删/改名被共享冲突挡住、读取正常，发布跳过二次哈希，结束后释放；源被写占用时记 `source-lock-unavailable` 并走既有失败/回退路径 |
-| `-OverlapVerify` 长片/多文件收益与资源开销 | 已验（V3.29.139，合成 1080p/4K 批） | 见 §3.4 补充：同 4 文件 AMF 批 sync 54.46 s → overlap 37.78 s（−30.6%），峰值工作集 589.1→655.4 MB（+11.2%），临时落盘峰值 141.1→239.6 MB（单临时→双临时），输出总字节一致、4/4 SUCCESS；真实长片/长电影仍需按同法抽样确认 |
+| `-OverlapVerify` 长片/多文件收益与资源开销 | 已验（V3.29.139 合成 1080p/4K 批；V3.29.143 4K60 60 s 长片） | 见 §3.4 补充：4 文件 AMF 批 sync 54.46 s → overlap 37.78 s（−30.6%），峰值工作集 589.1→655.4 MB（+11.2%）；60 s 4K60 2 文件长片 sync 126.93 s → overlap 96.42 s（−24.0%），峰值工作集 538.9→696.3 MB（+29.2%，编码 177.8 MB + 校验 289.8 MB 并存），输出总字节一致、2/2 SUCCESS；临时盘同时存在两个约 567 MB partial。真实电影长片（>10 分钟）仍未抽样 |
 
 ### 3.1 完整解码校验线程三档实测（V3.29.132，2026-12-24）
 
@@ -176,6 +176,21 @@
 | 结束残留 partial | 0 | 0 | 0 |
 
 **结论**：4 文件批上重叠把校验时间基本藏进下一文件编码里，批耗时下降约三成（与 52.8% verifySharePercent 的理论上限一致）；代价是峰值工作集上升约一成、临时盘峰值约多出一个待校验文件的体积（本例 4K 文件约 98 MB），且同一时刻存在编码 + 校验两个 ffmpeg。4 文件批的增益已显著，文件数更多的同质长批会进一步接近“编码总和 + 末文件校验”；但临时盘需要至少容纳约两个最大待校验 partial，默认仍保持关闭，按任务显式开启。
+**V3.29.143 真实 4K60 长片实测（2026-12-25）**：复用本机 `.tmp-matrix\src\heavy4k.mp4`（3840×2160 60 fps H.264/AAC 62.0 Mbps）截取前 60 s（465.3 MB）并用硬链接生成两个输入 `long-a.mp4`/`long-b.mp4`；按 §3.4 同一命令（`-Profile movie -Encoder auto -Preset medium -MinGainPercent 0 -LowGainRetries 0 -Thumbnail none -NoProgress -NoColor -ExitWithCode -VerifyThreads 4`）分别跑默认同步校验与 `-OverlapVerify`，每 100 ms 采样被启动 pwsh + 全部 ffmpeg/ffprobe 工作集。两文件编码均为 AMF HEVC（实际 QP 22/24、CRF 21），输出总字节逐字节一致（1,189,699,894 B，2/2 SUCCESS，无 partial 残留）。
+
+| 指标 | 同步校验（默认） | `-OverlapVerify` | 变化 |
+|---|---:|---:|---:|
+| 包装墙钟 | 126.93 s | 96.42 s | **−24.0%** |
+| 批内部耗时 `elapsedSeconds` | 126.08 s | 95.61 s | −24.2% |
+| 编码合计 `totalEncodeSeconds` | 66.88 s | 65.80 s | −1.6%（正常波动） |
+| 校验合计 `totalVerifySeconds` | 52.56 s | 53.19 s | +1.2%（重叠争用） |
+| `verifySharePercent` | 44.0% | 44.7% | — |
+| 峰值工作集（pwsh + ffmpeg 家族） | 538.9 MB（pwsh 263.5 + ffmpeg 275.4） | 696.3 MB（pwsh 228.6 + 编码 177.8 + 校验 289.8） | **+29.2%** |
+| 输出总字节 | 1,189,699,894 B | 1,189,699,894 B | 一致 |
+
+首文件 `verifySeconds` 29.44 s 藏进第二文件 32.92 s 编码期（提前发布在第二文件约第 30 s 触发）；第二文件自身校验 23.75 s 仍在编码后。结论：长片下重叠收益由“较短文件校验”变为 `min(上一文件校验, 下一文件编码)`，两文件批理论收益约 21–24%，文件数更多时趋近“编码总和 + 末文件校验”；峰值内存因编码 + 校验两进程并存上升约三成，临时盘需容纳两个最大 partial（本例约 2×567 MB）。默认仍保持关闭。
+
+**真实控制台 Ctrl+C 收口实测（V3.29.143）**：用 `CREATE_NEW_CONSOLE` 启动真实控制台下的 `pwsh -File Compress-Video.ps1 ... -OverlapVerify`（2 个 4K60 60 s 文件）；收到 `overlap-verify-start` 后 3 s（此时同时存在编码 ffmpeg 176.6 MB 与校验 ffmpeg 289.2 MB）通过 `AttachConsole` + `GenerateConsoleCtrlEvent(CTRL_C_EVENT)` 发送真实控制台 Ctrl+C：52.9 s 内退出（exit 0），CSV 两行均为 `ABORTED/interrupted`（待校验 `ctrl-a.mp4` 一行存在、编码中 `ctrl-b.mp4` 一行存在），记录 `overlap-verify-aborted` / `batch-aborted`，summary `aborted=true`；输出目录为空，partial / `verify-async-*` 残留 0，ffmpeg/ffprobe 残留 0。
 
 ### 3.5 真实远端 SMB 发布、断链与恢复实测（V3.29.139，2026-12-25）
 
