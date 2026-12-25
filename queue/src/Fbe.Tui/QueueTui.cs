@@ -551,6 +551,11 @@ public static class QueueTui
                     : $"准（{s.VideoEstimateSampleSeconds} 秒 × {Math.Clamp(s.VideoEstimateSamplePoints, 1, 5)} 点，体积误差带 0.8–1.25 倍）";
             }
 
+            static string OverlapText(BatchSettings s) =>
+                s.VideoOverlapVerify
+                    ? "开（仅 AMF + 完整校验 + 非末文件异步重叠；校验内存/CPU 叠加在编码上）"
+                    : "关（默认：编码完成后再校验，资源占用较低）";
+
             static string TimeoutText(int seconds) => seconds switch
             {
                 < 0 => "自动（按时长推导）",
@@ -627,8 +632,9 @@ public static class QueueTui
                     $"10. GPU 利用率：{GpuUtilText(d)}",
                     $"11. 后续文件降档：{DownshiftText(d)}",
                     $"12. 预估采样：{EstimateText(d)}",
-                    $"13. 日志保存路径：{service.LogDirectory}",
-                    "14. 关闭"
+                    $"13. 重叠校验：{OverlapText(d)}",
+                    $"14. 日志保存路径：{service.LogDirectory}",
+                    "15. 关闭"
                 };
                 OpenPicker("settings", $"设置（{scope}）：", items, 0);
             }
@@ -851,6 +857,13 @@ public static class QueueTui
                             }, EstimatePresetIndex(service.ViewSnapshot().Defaults));
                             return;
                         case 12:
+                            OpenPicker("set-overlap", "重叠校验（编码与完整解码校验并行：省时间，但校验解码内存/CPU 叠加在编码上）：", new[]
+                            {
+                                "1. 关（默认：编码完成后再校验，资源占用较低）",
+                                "2. 开（仅 AMF + 完整解码校验且非末文件生效；x265/无校验/末文件仍同步）"
+                            }, service.ViewSnapshot().Defaults.VideoOverlapVerify ? 1 : 0);
+                            return;
+                        case 13:
                             ClosePicker();
                             PushMessage("日志保存路径：填目录后回车确认，Esc 取消。改完会记住，下次启动沿用。");
                             ShowInput("logdir");
@@ -981,6 +994,18 @@ public static class QueueTui
                             d.VideoEstimateSamplePoints = index == 1 ? 1 : 3;
                         });
                         ReopenSettings($"预估采样 → {EstimateText(service.ViewSnapshot().Defaults)}");
+                        return;
+                    }
+                    ClosePicker();
+                    return;
+                }
+
+                if (purpose == "set-overlap")
+                {
+                    if (index is 0 or 1)
+                    {
+                        service.UpdateDefaults(d => d.VideoOverlapVerify = index == 1);
+                        ReopenSettings($"重叠校验 → {OverlapText(service.ViewSnapshot().Defaults)}");
                         return;
                     }
                     ClosePicker();

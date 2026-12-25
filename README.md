@@ -1,4 +1,4 @@
-# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.128
+﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.128
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -84,7 +84,7 @@
 - `Test-Publish-RealVolume.ps1`：真实卷发布回归（V3.29.123）——直接在两块真实卷上跑 `Publish-FileAtomically` 与清单事务（不开启强制回退）：另一块 NTFS 卷验证真实跨卷的新文件发布、覆盖自动回退与清单事务；FAT32/exFAT 卷验证同卷新文件、同卷覆盖、强制回退、真实跨卷 → FAT 回退与清单事务。可传 `-CrossVolumeRoot` / `-FatRoot` 指定卷；找不到对应卷（或非 Windows）时该节打印 SKIP 并跳过，不伪装通过；10 项断言
 - `Test-Stub-TargetFramework.ps1`：测试桩目标框架选择回归（V3.29.123）——目标框架只跟项目声明的 `TargetFramework`（`net10.0`），不看已装运行时最高主版本（.NET 11 运行时 + SDK 10 不再生成 `net11.0` 桩）；覆盖 SDK 10 正常、只有 SDK 11 不自动抬高、SDK 9 明确失败、缺项目文件回退 `global.json`、带 OS 后缀 TFM 拒绝，以及六个桩脚本都改用公共函数的静态接线；10 项断言
 - `Test-Video-Module-Split.ps1`：视频引擎职责模块拆分边界回归（V3.29.124，16 项）——入口零函数定义且顶层点源 `lib\video`；11 个模块文件清单、UTF-8 BOM、语法、顶层只有函数定义且无 `param()`；89 个函数职责归属不丢不重；真实点源后全部可从 `lib\video` 解析
-- `Test-Overlap-Verify.ps1`：V3.29.134 编码/校验重叠流水线回归（33 项）——独立 runspace 异步校验成功/失败与日志事件回放、临时文件清理、`Complete-PendingOverlap` 注入与槽位清理、入口开关与 AMF 快编码门禁静态接线；V3.29.141 追加 QP 快照防延迟收口串值、收益门槛提前后的归因清零、共享取消标志杀子进程与 `Stop-PendingOverlap` 中断收口
+- `Test-Overlap-Verify.ps1`：V3.29.134 编码/校验重叠流水线回归（40 项）——独立 runspace 异步校验成功/失败与日志事件回放、临时文件清理、`Complete-PendingOverlap` 注入与槽位清理、入口开关与 AMF 快编码门禁静态接线；V3.29.141 追加 QP 防延迟收口串值、收益门槛提前后的归因清零、共享取消标志杀子进程与 `Stop-PendingOverlap` 中断收口；V3.29.142 改为显式任务对象 `New-VideoJob`（AST 校验字段表/makeJob 调用点一一对应）、编码循环提前发布非阻塞检查、队列 `VideoOverlapVerify` 开关静态接线
 - `Test-Image-Module-Split.ps1`：图片引擎职责模块拆分边界回归（V3.29.125，14 项）——入口零函数定义且顶层点源 `lib\image`；11 个模块文件清单、UTF-8 BOM、语法、顶层只有函数定义且无 `param()`；51 个函数职责归属不丢不重；真实点源后全部可从 `lib\image` 解析
 - `Test-Audio-Module-Split.ps1`：音频引擎职责模块拆分边界回归（V3.29.125，14 项）——入口零函数定义且顶层点源 `lib\audio`；6 个模块文件清单、UTF-8 BOM、语法、顶层只有函数定义且无 `param()`；24 个函数职责归属不丢不重；真实点源后全部可从 `lib\audio` 解析
 - `Test-Gpu-Module-Split.ps1`：GPU 计数器职责模块拆分边界回归（V3.29.125，14 项）——入口零函数定义且顶层点源 `lib\gpu`；2 个模块文件清单、UTF-8 BOM、语法、顶层只有函数定义（仅允许 `Get-GpuRunStatistics` 内嵌 `Get-ColumnStats`）且无 `param()`；14 个顶层函数职责归属不丢不重；`-LibraryOnly` 装载后全部可从 `lib\gpu` 解析
@@ -299,7 +299,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 cd ffmpeg-batch-encoder
 .\Invoke-Pipeline.ps1                      # 环境 → 构建 → 自检 → 文档契约 → 全量测试 → 发布到仓库同级 fbe-queue-dist\
 .\Invoke-Pipeline.ps1 -SkipPublish         # CI 形状：不在 runner 上装东西、不出压缩包
-.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 319 项校验
+.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 322 项校验
 .\Invoke-Pipeline.ps1 -TestFilter 'Test-Image-*.ps1' -SkipPublish   # 只跑图片侧测试
 ```
 
@@ -431,7 +431,7 @@ cd ffmpeg-batch-encoder
 
 - `-DecoderThreads` / `-FilterThreads`：`-1`（默认，自动）由 `Get-VideoThreadBudgetPlan` 从同一份预算推导——解码 + 滤镜 ≤ 逻辑核数 − `X265Pools` − 1（下限 4、上限 16），解码占 60%，两者各自钳在 2..8；16 核且 pools=8 时自动 = 解码 4 / 滤镜 3（旧版是各自取半核 = 8/8，再加 pools 8 共 24 项上限 > 16 核）。`0` 交给 FFmpeg（全部核），`>0` 固定。`X265Pools` 默认 8 不动：它在 `encoderParamHash` 里，改默认会让存量 x265 归档判 `SKIPPED_STALE_EXISTING`。
 - `-VerifyThreads`（V3.29.130）：完整解码验证与单流严格解码（`-VerifyExistingDecode`、解码失败归因、音频兜底复核、封面解码）的 `-threads` 上限。`-1`（默认，自动）= 逻辑核数 1/4 钳在 2..4（16 核 = 4），`0` = FFmpeg 全部核，`>0` 固定。默认验证在编码进程退出后才跑，与编码阶段互斥，不占编码期预算；开启 `-OverlapVerify` 时校验可在下一个文件编码期间后台运行（见下条）。 13400F 上 60 秒 4K HEVC 样片实测见 `docs/ENV-VERIFICATION-MATRIX.md` §3.1：自动档（4 线程）比 8 线程峰值工作集低约 47%、耗时多约 37%，默认保持资源优先。
-- `-OverlapVerify`（V3.29.134，默认关）：编码/校验重叠流水线。开启后，只有实际编码器为 `amf-hevc`、启用完整解码校验且不是最后一个文件时才在编码结束后启动后台 runspace 校验并继续编下一个文件；单待校验槽位（下一个文件编码结束后先 join 并发布上一个，再启动自己的校验），入口循环在跳过/失败提前返回与批次末尾补收口。x265/CPU、auto 回退 x265、`-NoDecodeVerify` 与末文件仍走同步校验；输出、清单、CSV 列不变；异步校验日志/事件带 `verifySeconds` 语义合并回主文件，新增 `overlap-verify-start` / `overlap-verify-joined` 事件。不改队列参数（引擎 CLI 可选开关）。开启重叠时 CSV/事件按各文件收口（完成）顺序写出，跳过/失败文件可能先于前一个待校验文件落行；默认关闭时顺序与输入一致。V3.29.141 复核修复：`Get-OneContext` 固化 `CRF`/`AmfQpI`/`AmfQpP` 防延迟收口读到下一文件重试值；交接时冻结计时（`TotalElapsedSeconds` 只含本文件编码段）；收益门槛前移到校验之前（同步/重叠路径都不再对注定丢弃的产物做完整解码，低收益跳过行先清零 `DecodeDefect`/`AudioFallbackUsed`）；Ctrl+C/终止错误在入口 `finally` 经 `Stop-PendingOverlap` 停后台校验（共享取消标志让解码子进程树被正常杀掉）、补 `ABORTED/interrupted` 行并清理临时产物、源读锁与目标互斥量。
+- `-OverlapVerify`（V3.29.134，默认关）：编码/校验重叠流水线。开启后，只有实际编码器为 `amf-hevc`、启用完整解码校验且不是最后一个文件时才在编码结束后启动后台 runspace 校验并继续编下一个文件；单待校验槽位（下一个文件编码结束后先 join 并发布上一个，再启动自己的校验），入口循环在跳过/失败提前返回与批次末尾补收口。x265/CPU、auto 回退 x265、`-NoDecodeVerify` 与末文件仍走同步校验；输出、清单、CSV 列不变；异步校验日志/事件带 `verifySeconds` 语义合并回主文件，新增 `overlap-verify-start` / `overlap-verify-joined` 事件。V3.29.142 起队列/TUI/夜间批处理可显式开启（默认仍关闭，命令行逐字不变）：`BatchSettings.VideoOverlapVerify` 默认 false、开启才派发 `-OverlapVerify`，TUI `F10` 第 13 项「重叠校验」，`Run-NightBatch.ps1 -OverlapVerify` 透传。开启重叠时 CSV/事件按各文件收口（完成）顺序写出，跳过/失败文件可能先于前一个待校验文件落行；默认关闭时顺序与输入一致。V3.29.141 复核修复：固化 `CRF`/`AmfQpI`/`AmfQpP` 防延迟收口读到下一文件重试值；交接时冻结计时（`TotalElapsedSeconds` 只含本文件编码段）；收益门槛前移到校验之前（同步/重叠路径都不再对注定丢弃的产物做完整解码，低收益跳过行先清零 `DecodeDefect`/`AudioFallbackUsed`）；Ctrl+C/终止错误在入口 `finally` 经 `Stop-PendingOverlap` 停后台校验（共享取消标志让解码子进程树被正常杀掉）、补 `ABORTED/interrupted` 行并清理临时产物、源读锁与目标互斥量。V3.29.142：`Get-OneContext` 动态作用域快照替换为显式任务对象 `New-VideoJob`（调用点取值、收尾只读传入 Job，字段表由回归 AST 校验）；编码进度循环在下一文件编码期间轮询 `AsyncResult.IsCompleted`，校验完成即 join 发布上一文件（不再等下一文件编码/重试全部结束），队列 `publish/completed` 进度单调不回退。资源提示：重叠用内存/CPU 并发换时间（4K 校验峰值约 378 MB 叠加在编码进程上，`-VerifyThreads` 默认 4），要省资源保持关闭。
 - 三个参数都**不进** `encoderParamHash`：切片线程数不改变像素结果，加上限不会让已验收的产物被判 `SKIPPED_STALE_EXISTING` 重压。
 
 ### 可选：资源优先配方（V3.29.130）
@@ -443,7 +443,7 @@ cd ffmpeg-batch-encoder
 .\Compress-Video.ps1 -InputPath "D:\Videos\In" -OutputPath "D:\Out" -EstimateSampleSeconds 0 -LowGainRetries 0 -Recursive
 ```
 
-队列侧对应设置：`VideoEstimateSampleSeconds = 0`（TUI `F10` 第 12 项选「关」）、`VideoLowGainRetries = 0`（`F10` 低收益重试项）。
+队列侧对应设置：`VideoEstimateSampleSeconds = 0`（TUI `F10` 第 12 项选「关」）、`VideoLowGainRetries = 0`（`F10` 低收益重试项）；重叠校验对应 `VideoOverlapVerify = false`（默认，`F10` 第 13 项选「关」）。
 
 - **校验耗时占比可统计（V3.29.132，P2-2 前置）**：每个文件校验结束记 `validation-timing`（`verifySeconds` / `encodeSeconds` / `verifySharePercent`），清单补 `verifySeconds` / `verifySharePercent`，批次 summary 与 `batch-finish` 事件补 `totalVerifySeconds` / `verifySharePercent`；编码与校验是否值得重叠，先看真实批次日志里的占比再定（无新增 CSV 列，45 列契约不变）。本机 13400F 真实 ffmpeg 实测：x265（medium）9.7%，auto/AMF 52.8%（逐文件 46.1–55.8%，见 `docs/ENV-VERIFICATION-MATRIX.md` §3.4）；快编码批次重叠收益明确，纯 CPU 慢编码收益有限。
 - **队列/引擎 GPU 采样互斥（V3.29.132，P2-3）**：开启 `--gpu-sample` 且批次只是纯观测（`-GpuUtilObserve`，未开看门狗/降档）时，引擎不再派发 `-GpuUtilObserve`，只保留队列侧采样；若批次启用了 `-GpuUtilWatchdog` / `-GpuUtilDownshift`，则本批不启动队列侧采样器、由引擎侧采样负责（控制优先）。

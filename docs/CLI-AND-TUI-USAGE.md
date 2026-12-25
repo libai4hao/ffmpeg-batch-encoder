@@ -1,4 +1,4 @@
-# CLI 与 TUI 使用文档
+﻿# CLI 与 TUI 使用文档
 
 适用版本：V3.29.128（2026-12-23）。本文只讲入口与用法；参数全表和设计取舍见 `README.md`，场景化教程见 `docs/USAGE.md`。
 
@@ -450,3 +450,9 @@ result 字段：`exitCode`、`status`（`completed` / `failed` / `cancelled`）�
 完整参数、默认值与行为边界见 `README.md` 的参数表；状态含义与排错见 `docs/USAGE.md`。
 
 这张表只列常用参数（没列到不等于不能传）。`-ExitWithCode` 只在三个引擎与 `Add-VideoThumbnail.ps1` 上；`Run-NightBatch.ps1` 没这个开关——包装脚本一律按批次结果给退出码（见上文退出码表）。
+
+## 重叠校验（V3.29.142）
+
+- 引擎开关 `-OverlapVerify` 默认关闭；队列侧对应 `BatchSettings.VideoOverlapVerify`（默认 false，开启才派发）、TUI `F10` 第 13 项「重叠校验」、夜间批处理 `Run-NightBatch.ps1 -OverlapVerify`。
+- 仅 `amf-hevc` + 完整解码校验 + 非末文件生效；x265/`-NoDecodeVerify`/末文件仍同步。校验完成即在下一文件编码循环里提前 join 发布，队列进度不回退。
+- 资源取舍：4K 校验峰值约 378 MB 叠加在编码进程上，`-VerifyThreads` 默认 4；要省资源保持关闭。

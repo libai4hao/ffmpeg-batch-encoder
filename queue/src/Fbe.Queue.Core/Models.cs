@@ -275,6 +275,14 @@ public sealed class BatchSettings
     public int VideoEstimateSamplePoints { get; set; } = 3;
 
     /// <summary>
+    /// 编码与完整解码校验重叠流水线（V3.29.142，引擎 V3.29.134）：默认 false = 不传 -OverlapVerify，
+    /// 命令行与旧批次逐字不变。true 时才派发；仅实际编码器 AMF、启用完整解码校验且非末文件走
+    /// 后台异步校验，x265/-NoDecodeVerify/末文件仍同步。用内存与 CPU 并发换时间（4K 校验峰值约 378 MB
+    /// 叠加在编码进程上），要省资源就保持关闭。建批时冻结；改默认值只影响未开跑的批次与之后新建的批次。
+    /// </summary>
+    public bool VideoOverlapVerify { get; set; }
+
+    /// <summary>
     /// P-001：全解码校验失败且归因是"复制音频流不可解"时的兜底。off（默认）保持历史行为；
     /// reencode 会把音频重编码一次再校验，代价是音轨不再流复制。建批时冻结，改默认值不影响已入队批次。
     /// </summary>

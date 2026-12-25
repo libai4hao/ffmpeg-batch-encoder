@@ -145,6 +145,11 @@ function Invoke-FfmpegWithProgress {
                 }
                 break
             }
+                # V3.29.142（阶段4）：当前文件编码期间轮询上一个文件的异步校验；完成就立即 join/发布。
+                # 每个时间片只读一次 AsyncResult.IsCompleted，不阻塞编码读取；PendingOverlap 为空时是空检查。
+                if ($null -ne $script:PendingOverlap) {
+                    try { [void](Complete-PendingOverlapIfReady) } catch { Write-SwallowedException "overlap-verify-early-publish" $_.Exception.Message }
+                }
                 # V3.29.96：编码中的实时温控。挂起期间 ffmpeg 不产生任何输出，这是预期行为——
                 # 所以挂起状态下每个 tick 都把停摆计时器重置一次，否则 -StallTimeoutSeconds 会把
                 # 「温控保护」当成「进程挂死」杀掉，保护反而变成凶手。

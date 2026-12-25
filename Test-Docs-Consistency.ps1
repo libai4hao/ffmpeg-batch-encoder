@@ -357,7 +357,7 @@ $countedTests = @(
     @{ Name = "Test-Source-Hash-Background.ps1"; StaticReliable = $false },
     # V3.29.131：看门狗采样循环、取消响应与源文件读锁（45 项，断言在循环/分支里，静态行数不可靠）。
     @{ Name = "Test-Watchdog-Cancel-Lock.ps1"; StaticReliable = $false },
-    # V3.29.141：编码/校验重叠流水线（33 项，依赖真实 ffmpeg 生成样片与断言在分支里，静态行数不可靠）。
+    # V3.29.142：编码/校验重叠流水线（40 项，依赖真实 ffmpeg 生成样片与断言在分支里，静态行数不可靠）。
     @{ Name = "Test-Overlap-Verify.ps1"; StaticReliable = $false },
     @{ Name = "Test-Regression.ps1"; StaticReliable = $false },
     @{ Name = "Test-Video-MinGain.ps1"; StaticReliable = $false },

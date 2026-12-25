@@ -3,36 +3,142 @@
 # 由 Compress-Video.ps1 在顶层点源加载（共享入口脚本作用域与 $script: 变量）；函数实现与拆分前一致，不单独执行。
 
 
-function Get-OneContext {
-    # V3.29.134：把调用者局部变量快照成哈希表，供编码/校验重叠时延迟到 join 阶段继续完成发布；
-    # 只收合法标识符，自动变量（$args/$input/$Error 等）由 Set-Variable 的调用方跳过。
-    $autoNames = @(
-        '?','args','input','MyInvocation','PSBoundParameters','PSCmdlet','PSCommandPath','PSScriptRoot',
-        'this','foreach','switch','Matches','Error','ExecutionContext','Host','HOME','PID','PSVersionTable',
-        'IsWindows','IsLinux','IsMacOS','IsCoreCLR','LASTEXITCODE','OFS','PWD','ShellId','StackTrace',
-        'NestedPromptLevel','ConfirmPreference','WhatIfPreference','VerbosePreference','DebugPreference',
-        'ErrorActionPreference','WarningActionPreference','InformationActionPreference','ProgressActionPreference',
-        'PSDefaultParameterValues','MaximumHistoryCount','EnabledExperimentalFeatures','Event','EventArgs',
-        'EventSubscriber','Sender','Remoting','ConsoleFileName','GitCommitId','PSCulture','PSEdition','PSHOME',
-        'PSUICulture','true','false','null','PSItem','PSStyle','ConsoleHost','PSNativeCommandArgumentPassing','PSNativeCommandUseErrorActionPreference'
+function New-VideoJob {
+    # V3.29.142（阶段3）：显式任务对象。逐文件收尾（Complete-OneVerify / Invoke-OneEpilogue）只读这里传入的哈希表，
+    # 不再用 Get-Variable 抓调用者局部变量或依赖动态作用域；字段必须与收尾段引用一一对应（Test-Overlap-Verify 静态校验）。
+    # 参数只在调用点求值一次，延迟发布时不会读到下一个文件重试后的 CRF/QP 等可变值。
+    param(
+        [AllowNull()]$actualEncoder,
+        [AllowNull()]$AmfQpI,
+        [AllowNull()]$AmfQpP,
+        [AllowNull()]$audioCount,
+        [AllowNull()]$base,
+        [AllowNull()]$bitDepth,
+        [AllowNull()]$catchRan,
+        [AllowNull()]$chromaSubsampling,
+        [AllowNull()]$colorSpace,
+        [AllowNull()]$CRF,
+        [AllowNull()]$currentEncoderParamHash,
+        [AllowNull()]$currentThumbnailParamHash,
+        [AllowNull()]$dest,
+        [AllowNull()]$displayHeight,
+        [AllowNull()]$displayWidth,
+        [AllowNull()]$duration,
+        [AllowNull()]$effectiveThumbnail,
+        [AllowNull()]$encodedFrameCount,
+        [AllowNull()]$encodeFPS,
+        [AllowNull()]$encodeResult,
+        [AllowNull()]$encodeSeconds,
+        [AllowNull()]$errorText,
+        [AllowNull()]$estimateCountedInBatchTotal,
+        [AllowNull()]$estimatedBatchFinishAt,
+        [AllowNull()]$estimatedBatchRemainingSeconds,
+        [AllowNull()]$estimatedEncodeSeconds,
+        [AllowNull()]$estimatedOutputBytes,
+        [AllowNull()]$estimatedReductionPercent,
+        [AllowNull()]$estimateRealtimeFactor,
+        [AllowNull()]$estimateSampleElapsedSeconds,
+        [AllowNull()]$File,
+        [AllowNull()]$fileLogPath,
+        [AllowNull()]$fps,
+        [AllowNull()]$hdrKind,
+        [AllowNull()]$hdrMasterDisplay,
+        [AllowNull()]$hdrMaxCll,
+        [AllowNull()]$height,
+        [AllowNull()]$Index,
+        [AllowNull()]$largerThanSource,
+        [AllowNull()]$lowGainRetryCount,
+        [AllowNull()]$lowGainRetryTrail,
+        [AllowNull()]$manifestPath,
+        [AllowNull()]$outBitrateMbps,
+        [AllowNull()]$outBytes,
+        [AllowNull()]$outMB,
+        [AllowNull()]$outputHeight,
+        [AllowNull()]$outputMutex,
+        [AllowNull()]$outputProfile,
+        [AllowNull()]$outputResolutionClass,
+        [AllowNull()]$outputWidth,
+        [AllowNull()]$outVideoBitrateMbps,
+        [AllowNull()]$overwriteThisFile,
+        [AllowNull()]$ownsOutputMutex,
+        [AllowNull()]$pixelFormat,
+        [AllowNull()]$primaries,
+        [AllowNull()]$probeTimedOut,
+        [AllowNull()]$ratio,
+        [AllowNull()]$realTimeFactor,
+        [AllowNull()]$reduction,
+        [AllowNull()]$requestedAmfQpI,
+        [AllowNull()]$requestedAmfQpP,
+        [AllowNull()]$requestedCrf,
+        [AllowNull()]$requestedEncoder,
+        [AllowNull()]$resolutionClass,
+        [AllowNull()]$rotation,
+        [AllowNull()]$scaleFilter,
+        [AllowNull()]$sourceBitrateBasis,
+        [AllowNull()]$sourceBytes,
+        [AllowNull()]$sourceCodec,
+        [AllowNull()]$sourceColorRange,
+        [AllowNull()]$sourceLastWriteUtcTicks,
+        [AllowNull()]$sourceLockCanSkipRehash,
+        [AllowNull()]$sourceReadLock,
+        [AllowNull()]$sourceVideoBitrateMbps,
+        [AllowNull()]$skipReason,
+        [AllowNull()]$sourceSha256,
+        [AllowNull()]$sourceShaTask,
+        [AllowNull()]$srcMB,
+        [AllowNull()]$status,
+        [AllowNull()]$subtitleCount,
+        [AllowNull()]$temp,
+        [AllowNull()]$thumbBytes,
+        [AllowNull()]$thumbCoverPath,
+        [AllowNull()]$thumbHeight,
+        [AllowNull()]$thumbMode,
+        [AllowNull()]$thumbSource,
+        [AllowNull()]$thumbStatus,
+        [AllowNull()]$thumbWidth,
+        [AllowNull()]$timer,
+        [AllowNull()]$Total,
+        [AllowNull()]$transfer,
+        [AllowNull()]$transferTagDropped,
+        [AllowNull()]$AmfPreAnalysis,
+        [AllowNull()]$AmfQuality,
+        [AllowNull()]$AmfRateControl,
+        [AllowNull()]$AmfVbaq,
+        [AllowNull()]$DecoderThreads,
+        [AllowNull()]$EstimateSampleSeconds,
+        [AllowNull()]$FilterThreads,
+        [AllowNull()]$InterlacePolicy,
+        [AllowNull()]$KeepFailedTemp,
+        [AllowNull()]$MaxHeight,
+        [AllowNull()]$MaxShortEdge,
+        [AllowNull()]$MinGainPercent,
+        [AllowNull()]$NoDecodeVerify,
+        [AllowNull()]$NoProgress,
+        [AllowNull()]$OutputMode,
+        [AllowNull()]$Preset,
+        [AllowNull()]$Profile,
+        [AllowNull()]$ResumeFingerprint,
+        [AllowNull()]$ThumbnailMaxEdge,
+        [AllowNull()]$VerifyThreads,
+        [AllowNull()]$VerifyTimeoutSeconds,
+        [AllowNull()]$X265FrameThreads,
+        [AllowNull()]$X265Pools,
+        [AllowNull()]$v,
+        [AllowNull()]$verifySeconds,
+        [AllowNull()]$verifySharePercent,
+        [AllowNull()]$validationLevel,
+        [AllowNull()]$width
     )
-    $ctx = @{}
-    foreach ($v in @(Get-Variable -Scope 1)) {
-        if ($autoNames -contains $v.Name) { continue }
-        if ($v.Name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
-        if ([bool]($v.Options -band ([System.Management.Automation.ScopedItemOptions]::ReadOnly -bor [System.Management.Automation.ScopedItemOptions]::Constant -bor [System.Management.Automation.ScopedItemOptions]::AllScope))) { continue }
-        $ctx[$v.Name] = $v.Value
-    }
-    # 速率控制值可能只存在于脚本作用域；不固化的话，延迟完成时会读到下一个文件重试后的值。
-    foreach ($name in 'CRF','AmfQpI','AmfQpP') { $ctx[$name] = Get-Variable -Name $name -ValueOnly }
-    return $ctx
+    $job = @{}
+    foreach ($kv in $PSBoundParameters.GetEnumerator()) { $job[$kv.Key] = $kv.Value }
+    return $job
 }
 
-function Invoke-OneEpilogue([hashtable]$Ctx) {
+function Invoke-OneEpilogue([hashtable]$Job) {
     # 逐文件收尾：源哈希/读锁/互斥量清理、晚补探分辨率、CSV 行、队列 file-done、Save-Report、file-finish 日志。
     # 同步路径与延迟完成路径都从这里走，保证字段与清理行为只有一份。
-    foreach ($kv in @($Ctx.GetEnumerator())) {
-        if ($kv.Key -eq 'Ctx' -or $kv.Key.StartsWith('__')) { continue }
+    foreach ($kv in @($Job.GetEnumerator())) {
+        if ($kv.Key -eq 'Job' -or $kv.Key.StartsWith('__')) { continue }
         try { Set-Variable -Name $kv.Key -Value $kv.Value -Scope Local -ErrorAction Stop } catch { }
     }
         # 后台源哈希必须在所有退出路径上收口：提前 return（取消）或 throw 都会跳过发布前的 join，
@@ -203,11 +309,11 @@ function Get-GainPercent([long]$OutputBytes, [double]$SourceBytes) {
     return [math]::Round((1 - ($OutputBytes / [double]$SourceBytes)) * 100, 2)
 }
 
-function Complete-OneVerify([hashtable]$Ctx) {
+function Complete-OneVerify([hashtable]$Job) {
     # V3.29.134：从校验开始到发布完成的尾部流程。同步路径直接调用；重叠路径由
-    # Complete-PendingOverlap 在下一个文件编码结束后把异步校验结果注入 $Ctx 再调用。
-    foreach ($kv in @($Ctx.GetEnumerator())) {
-        if ($kv.Key -eq 'Ctx' -or $kv.Key.StartsWith('__')) { continue }
+    # Complete-PendingOverlap 在下一个文件编码结束后把异步校验结果注入 $Job 再调用。
+    foreach ($kv in @($Job.GetEnumerator())) {
+        if ($kv.Key -eq 'Job' -or $kv.Key.StartsWith('__')) { continue }
         try { Set-Variable -Name $kv.Key -Value $kv.Value -Scope Local -ErrorAction Stop } catch { }
     }
     try {
@@ -215,8 +321,8 @@ function Complete-OneVerify([hashtable]$Ctx) {
         # 归因必须在这里先清零；否则该行会继承上一个文件的 DecodeDefect / AudioFallbackUsed。
         $script:DecodeDefect = ""
         $script:DecodeAudioFallbackUsed = $false
-        if ($Ctx.ContainsKey('__OverlapVerifyError') -and -not [string]::IsNullOrWhiteSpace([string]$Ctx['__OverlapVerifyError'])) {
-            throw ("异步校验失败：{0}" -f [string]$Ctx['__OverlapVerifyError'])
+        if ($Job.ContainsKey('__OverlapVerifyError') -and -not [string]::IsNullOrWhiteSpace([string]$Job['__OverlapVerifyError'])) {
+            throw ("异步校验失败：{0}" -f [string]$Job['__OverlapVerifyError'])
         }
         # Gain gate, checked on the finished temp file and *before* publish: once Publish-Output has
         # moved the file and written a manifest, the only way back is -Overwrite. The temp size is the
@@ -238,11 +344,11 @@ function Complete-OneVerify([hashtable]$Ctx) {
             return
         }
 
-        if ($Ctx.ContainsKey('__OverlapVerifyResult')) {
-            $script:DecodeDefect = [string]$Ctx['__OverlapDecodeDefect']
-            $script:DecodeAudioFallbackUsed = [bool]$Ctx['__OverlapAudioFallbackUsed']
-            $verify = $Ctx['__OverlapVerifyResult']
-            $verifySeconds = [math]::Round([double]$Ctx['__OverlapVerifySeconds'], 2)
+        if ($Job.ContainsKey('__OverlapVerifyResult')) {
+            $script:DecodeDefect = [string]$Job['__OverlapDecodeDefect']
+            $script:DecodeAudioFallbackUsed = [bool]$Job['__OverlapAudioFallbackUsed']
+            $verify = $Job['__OverlapVerifyResult']
+            $verifySeconds = [math]::Round([double]$Job['__OverlapVerifySeconds'], 2)
             $verifySharePercent = if (($encodeSeconds + $verifySeconds) -gt 0) { [math]::Round(($verifySeconds / ($encodeSeconds + $verifySeconds)) * 100, 1) } else { 0.0 }
             $script:VerifySecondsTotal += $verifySeconds
             Write-Log ("校验耗时 {0:N2}s（占编码+校验 {1:N1}%；重叠异步）" -f $verifySeconds,$verifySharePercent) "DEBUG" "validation-timing" @{ source=$File.FullName; index=$Index; total=$Total; verifySeconds=$verifySeconds; encodeSeconds=$encodeSeconds; verifySharePercent=$verifySharePercent }
@@ -431,7 +537,15 @@ function Complete-OneVerify([hashtable]$Ctx) {
         }
     }
     finally {
-        Invoke-OneEpilogue (Get-OneContext)
+        # V3.29.142：收尾段会改写 status/skipReason/outBytes 等字段；把结果写回同一个显式任务对象，
+        # 再交给 epilogue。epilogue 只读这份任务对象，不再重新抓调用者局部变量。
+        foreach ($jobKey in @($Job.Keys)) {
+            try {
+                $jobValue = Get-Variable -Name $jobKey -Scope Local -ValueOnly -ErrorAction Stop
+                $Job[$jobKey] = $jobValue
+            } catch { }
+        }
+        Invoke-OneEpilogue $Job
     }
 }
 
@@ -445,17 +559,34 @@ function Complete-PendingOverlap {
     try { $joined = Wait-VideoVerifyAsync -Handle $pending.Handle }
     catch { $joined = @{ Ok = $false; Error = $_.Exception.Message; Seconds = 0.0; Verify = $null; DecodeDefect = ""; AudioFallbackUsed = $false } }
     $script:PendingOverlap = $null
-    $ctx = $pending.Context
+    $job = $pending.Job
     if ($joined.Ok) {
-        $ctx['__OverlapVerifyResult'] = $joined.Verify
-        $ctx['__OverlapVerifySeconds'] = [double]$joined.Seconds
-        $ctx['__OverlapDecodeDefect'] = [string]$joined.DecodeDefect
-        $ctx['__OverlapAudioFallbackUsed'] = [bool]$joined.AudioFallbackUsed
+        $job['__OverlapVerifyResult'] = $joined.Verify
+        $job['__OverlapVerifySeconds'] = [double]$joined.Seconds
+        $job['__OverlapDecodeDefect'] = [string]$joined.DecodeDefect
+        $job['__OverlapAudioFallbackUsed'] = [bool]$joined.AudioFallbackUsed
     } else {
-        $ctx['__OverlapVerifyError'] = [string]$joined.Error
+        $job['__OverlapVerifyError'] = [string]$joined.Error
     }
     Write-Log ("重叠校验加入：{0} | 结果={1} | 异步耗时 {2:N2}s" -f (Split-Path -Leaf ([string]$pending.Source)), $(if ($joined.Ok) { "ok" } else { "failed" }), [double]$joined.Seconds) "DEBUG" "overlap-verify-joined" @{ source=$pending.Source; index=$pending.Index; ok=[bool]$joined.Ok; verifySeconds=[double]$joined.Seconds; error=[string]$joined.Error }
-    Complete-OneVerify $ctx
+    Complete-OneVerify $job
+}
+
+function Complete-PendingOverlapIfReady {
+    # V3.29.142（阶段4）：编码循环里的非阻塞检查。上一个文件的异步校验已完成就立刻 join + 发布，
+    # 不再等当前文件编码和低收益重试全部结束（长片时那个空窗等于整个下一文件的编码时间）。
+    # 未完成时只读一个 IsCompleted，不进等待；异常按"未完成"处理，留给文件边界的 Complete-PendingOverlap 收口。
+    if ($null -eq $script:PendingOverlap) { return $false }
+    $handle = $script:PendingOverlap.Handle
+    $ready = $false
+    try {
+        $ready = ($null -ne $handle) -and ($null -ne $handle.AsyncResult) -and [bool]$handle.AsyncResult.IsCompleted
+    } catch {
+        $ready = $false
+    }
+    if (-not $ready) { return $false }
+    Complete-PendingOverlap
+    return $true
 }
 
 function Stop-PendingOverlap {
@@ -468,12 +599,12 @@ function Stop-PendingOverlap {
     try { [void](Stop-VideoVerifyAsync -Handle $pending.Handle) } catch { Write-SwallowedException "stop-pending-overlap-verify" $_.Exception.Message }
     $script:DecodeDefect = ""
     $script:DecodeAudioFallbackUsed = $false
-    $ctx = $pending.Context
-    $ctx['status'] = "ABORTED"
-    $ctx['catchRan'] = $false
-    $ctx['errorText'] = ""
-    $ctx['skipReason'] = "interrupted"
-    try { Invoke-OneEpilogue $ctx } catch { Write-SwallowedException "pending-overlap-abort-epilogue" $_.Exception.Message }
+    $job = $pending.Job
+    $job['status'] = "ABORTED"
+    $job['catchRan'] = $false
+    $job['errorText'] = ""
+    $job['skipReason'] = "interrupted"
+    try { Invoke-OneEpilogue $job } catch { Write-SwallowedException "pending-overlap-abort-epilogue" $_.Exception.Message }
     Write-Log ("待校验文件因中断丢弃：{0}（后台校验已停止，未提交输出）" -f [string]$pending.Source) "WARN" "overlap-verify-aborted" @{ source=$pending.Source; index=$pending.Index; status="ABORTED" }
 }
 
@@ -562,6 +693,139 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
     # 封面指纹独立于 encoderParamHash（D2）：改封面参数只影响封面决策与 WARN，不触发重压。
     $currentThumbnailParamHash = Get-StringSha256 (Get-ThumbnailParamSignature $effectiveThumbnail $ThumbnailPercent $ThumbnailMaxEdge $ThumbnailQuality)
 
+
+    # V3.29.142（阶段3）：显式任务对象需要这些字段在任意早期 return 的 finally 里都已初始化（StrictMode 不允许未赋值变量）。
+    $encodeResult = $null
+    $lowGainRetryCount = 0
+    $lowGainRetryTrail = [System.Collections.Generic.List[string]]::new()
+    $overwriteThisFile = $false
+    $v = $null
+
+    # 显式任务对象构建器：这里逐个列出收尾段会读取的全部变量，调用时立即取值；
+    # 延迟发布（重叠校验）持有的是这份快照，而不是调用者作用域的引用。
+    $makeJob = {
+        New-VideoJob `
+            -actualEncoder $actualEncoder `
+            -AmfQpI $AmfQpI `
+            -AmfQpP $AmfQpP `
+            -audioCount $audioCount `
+            -base $base `
+            -bitDepth $bitDepth `
+            -catchRan $catchRan `
+            -chromaSubsampling $chromaSubsampling `
+            -colorSpace $colorSpace `
+            -CRF $CRF `
+            -currentEncoderParamHash $currentEncoderParamHash `
+            -currentThumbnailParamHash $currentThumbnailParamHash `
+            -dest $dest `
+            -displayHeight $displayHeight `
+            -displayWidth $displayWidth `
+            -duration $duration `
+            -effectiveThumbnail $effectiveThumbnail `
+            -encodedFrameCount $encodedFrameCount `
+            -encodeFPS $encodeFPS `
+            -encodeResult $encodeResult `
+            -encodeSeconds $encodeSeconds `
+            -errorText $errorText `
+            -estimateCountedInBatchTotal $estimateCountedInBatchTotal `
+            -estimatedBatchFinishAt $estimatedBatchFinishAt `
+            -estimatedBatchRemainingSeconds $estimatedBatchRemainingSeconds `
+            -estimatedEncodeSeconds $estimatedEncodeSeconds `
+            -estimatedOutputBytes $estimatedOutputBytes `
+            -estimatedReductionPercent $estimatedReductionPercent `
+            -estimateRealtimeFactor $estimateRealtimeFactor `
+            -estimateSampleElapsedSeconds $estimateSampleElapsedSeconds `
+            -File $File `
+            -fileLogPath $fileLogPath `
+            -fps $fps `
+            -hdrKind $hdrKind `
+            -hdrMasterDisplay $hdrMasterDisplay `
+            -hdrMaxCll $hdrMaxCll `
+            -height $height `
+            -Index $Index `
+            -largerThanSource $largerThanSource `
+            -lowGainRetryCount $lowGainRetryCount `
+            -lowGainRetryTrail $lowGainRetryTrail `
+            -manifestPath $manifestPath `
+            -outBitrateMbps $outBitrateMbps `
+            -outBytes $outBytes `
+            -outMB $outMB `
+            -outputHeight $outputHeight `
+            -outputMutex $outputMutex `
+            -outputProfile $outputProfile `
+            -outputResolutionClass $outputResolutionClass `
+            -outputWidth $outputWidth `
+            -outVideoBitrateMbps $outVideoBitrateMbps `
+            -overwriteThisFile $overwriteThisFile `
+            -ownsOutputMutex $ownsOutputMutex `
+            -pixelFormat $pixelFormat `
+            -primaries $primaries `
+            -probeTimedOut $probeTimedOut `
+            -ratio $ratio `
+            -realTimeFactor $realTimeFactor `
+            -reduction $reduction `
+            -requestedAmfQpI $requestedAmfQpI `
+            -requestedAmfQpP $requestedAmfQpP `
+            -requestedCrf $requestedCrf `
+            -requestedEncoder $requestedEncoder `
+            -resolutionClass $resolutionClass `
+            -rotation $rotation `
+            -scaleFilter $scaleFilter `
+            -sourceBitrateBasis $sourceBitrateBasis `
+            -sourceBytes $sourceBytes `
+            -sourceCodec $sourceCodec `
+            -sourceColorRange $sourceColorRange `
+            -sourceLastWriteUtcTicks $sourceLastWriteUtcTicks `
+            -sourceLockCanSkipRehash $sourceLockCanSkipRehash `
+            -sourceReadLock $sourceReadLock `
+            -sourceVideoBitrateMbps $sourceVideoBitrateMbps `
+            -skipReason $skipReason `
+            -sourceSha256 $sourceSha256 `
+            -sourceShaTask $sourceShaTask `
+            -srcMB $srcMB `
+            -status $status `
+            -subtitleCount $subtitleCount `
+            -temp $temp `
+            -thumbBytes $thumbBytes `
+            -thumbCoverPath $thumbCoverPath `
+            -thumbHeight $thumbHeight `
+            -thumbMode $thumbMode `
+            -thumbSource $thumbSource `
+            -thumbStatus $thumbStatus `
+            -thumbWidth $thumbWidth `
+            -timer $timer `
+            -Total $Total `
+            -transfer $transfer `
+            -transferTagDropped $transferTagDropped `
+            -AmfPreAnalysis $AmfPreAnalysis `
+            -AmfQuality $AmfQuality `
+            -AmfRateControl $AmfRateControl `
+            -AmfVbaq $AmfVbaq `
+            -DecoderThreads $DecoderThreads `
+            -EstimateSampleSeconds $EstimateSampleSeconds `
+            -FilterThreads $FilterThreads `
+            -InterlacePolicy $InterlacePolicy `
+            -KeepFailedTemp $KeepFailedTemp `
+            -MaxHeight $MaxHeight `
+            -MaxShortEdge $MaxShortEdge `
+            -MinGainPercent $MinGainPercent `
+            -NoDecodeVerify $NoDecodeVerify `
+            -NoProgress $NoProgress `
+            -OutputMode $OutputMode `
+            -Preset $Preset `
+            -Profile $Profile `
+            -ResumeFingerprint $ResumeFingerprint `
+            -ThumbnailMaxEdge $ThumbnailMaxEdge `
+            -VerifyThreads $VerifyThreads `
+            -VerifyTimeoutSeconds $VerifyTimeoutSeconds `
+            -X265FrameThreads $X265FrameThreads `
+            -X265Pools $X265Pools `
+            -v $v `
+            -verifySeconds $verifySeconds `
+            -verifySharePercent $verifySharePercent `
+            -validationLevel $validationLevel `
+            -width $width
+    }
 
     $handedOffToPipeline = $false
     try {
@@ -1345,9 +1609,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             # 算进本文件的 TotalElapsedSeconds。冻结后重叠行的 TotalElapsedSeconds 只含本文件编码段
             # （不含后台校验与发布），与同步行（含校验与发布）口径不同，跨行比较时需分别看 verifySeconds。
             $timer.Stop()
-            $overlapContext = Get-OneContext
+            $overlapJob = & $makeJob
             $overlapHandle = Start-VideoVerifyAsync -VerifyParams $overlapParams
-            $script:PendingOverlap = @{ Index = $Index; Source = $File.FullName; Context = $overlapContext; Handle = $overlapHandle }
+            $script:PendingOverlap = @{ Index = $Index; Source = $File.FullName; Job = $overlapJob; Handle = $overlapHandle }
             Write-Log ("重叠校验已启动：{0}（后台校验，同时继续下一个文件）" -f $File.Name) "INFO" "overlap-verify-start" @{ source=$File.FullName; index=$Index; total=$Total; encoder=$actualEncoder }
             $handedOffToPipeline = $true
             return
@@ -1359,7 +1623,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         }
 
 
-        Complete-OneVerify (Get-OneContext)
+        Complete-OneVerify (& $makeJob)
         $handedOffToPipeline = $true
     }
     catch {
@@ -1379,6 +1643,6 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         }
     }
     finally {
-        if (-not $handedOffToPipeline) { Invoke-OneEpilogue (Get-OneContext) }
+        if (-not $handedOffToPipeline) { Invoke-OneEpilogue (& $makeJob) }
     }
 }

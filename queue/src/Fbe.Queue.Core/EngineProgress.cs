@@ -127,7 +127,17 @@ internal sealed record EngineProgressUpdate(
         foreach (var segment in targets)
         {
             if (Stage is not null) segment.Stage = Stage;
-            if (percent.HasValue) segment.Percent = percent.Value;
+            if (percent.HasValue)
+            {
+                // V3.29.142：重叠校验流水线会在下一个文件编码期间提前写出上一个文件的 publish/completed；
+                // 队列进度只允许前进（特别是单段组或同段复用场景），迟到/乱序的边界百分比不能把进度条拉回去。
+                var isBoundaryStage = string.Equals(Stage, "publish", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(Stage, "completed", StringComparison.OrdinalIgnoreCase);
+                if (!isBoundaryStage || percent.Value >= segment.Percent)
+                {
+                    segment.Percent = percent.Value;
+                }
+            }
             if (Fps.HasValue) segment.Fps = Fps.Value;
             if (Speed.HasValue) segment.Speed = Speed.Value;
             if (EtaSeconds.HasValue) segment.EtaSeconds = EtaSeconds.Value;

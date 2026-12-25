@@ -87,6 +87,20 @@ public static partial class SelfTest
             $"seconds={ValueOf(estClampArgs, "-EstimateSampleSeconds")} points={ValueOf(estClampArgs, "-EstimateSamplePoints")}");
         batch.Settings.VideoEstimateSampleSeconds = 8;
         batch.Settings.VideoEstimateSamplePoints = 3;
+        // V3.29.142：重叠校验默认关闭（命令行不出现 -OverlapVerify）；显式开启才派发，关回去又消失。
+        Add("重叠校验", "默认关闭，命令行不出现 -OverlapVerify（逐字不变）",
+            !defaults.VideoOverlapVerify && !defArgs.Contains("-OverlapVerify") && ValueOf(defArgs, "-OverlapVerify") == "<missing>",
+            $"default={defaults.VideoOverlapVerify} arg={ValueOf(defArgs, "-OverlapVerify")}");
+        batch.Settings.VideoOverlapVerify = true;
+        var overlapArgs = runner.BuildArguments(batch, group, "job-overlap-1", "p.json", "r.json", "c.flag");
+        Add("重叠校验", "开启时派发 -OverlapVerify（不附带其他实验参数）",
+            overlapArgs.Contains("-OverlapVerify"),
+            $"arg={ValueOf(overlapArgs, "-OverlapVerify")}");
+        batch.Settings.VideoOverlapVerify = false;
+        var overlapOffArgs = runner.BuildArguments(batch, group, "job-overlap-2", "p.json", "r.json", "c.flag");
+        Add("重叠校验", "关回默认后不再派发 -OverlapVerify",
+            !overlapOffArgs.Contains("-OverlapVerify"),
+            $"arg={ValueOf(overlapOffArgs, "-OverlapVerify")}");
         // V3.29.98：温度保护透传。默认 0 时必须一个参数都不多（对照旧日志逐字不变），
         // 开了就必须把阈值/硬保护/编码中挂起都带上——否则队列里的长批次还是"看着有温控、其实没开"。
         var thermalOff = ValueOf(defArgs, "-ThermalMaxC");

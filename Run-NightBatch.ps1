@@ -14,6 +14,8 @@ param(
     [string]$OutputRoot = (Join-Path $PSScriptRoot "encoded"),
     [switch]$Recursive,
     [switch]$NoDecodeVerify,
+    # V3.29.142：编码与完整解码校验重叠（默认关，原样透传 -OverlapVerify；只有 AMF + 校验 + 非末文件生效）。
+    [switch]$OverlapVerify,
     [switch]$NoProgress,
     [switch]$VerifyExistingDecode,
     [switch]$Overwrite,
@@ -170,6 +172,7 @@ foreach ($job in $jobs) {
     if ($OutputMode -eq "external") { $params.OutputPath = $out }
     if ($Recursive) { $params.Recursive = $true }
     if ($NoDecodeVerify) { $params.NoDecodeVerify = $true }
+    if ($OverlapVerify) { $params.OverlapVerify = $true }
     if ($NoProgress) { $params.NoProgress = $true }
     if ($VerifyExistingDecode) { $params.VerifyExistingDecode = $true }
     if ($Overwrite) { $params.Overwrite = $true }

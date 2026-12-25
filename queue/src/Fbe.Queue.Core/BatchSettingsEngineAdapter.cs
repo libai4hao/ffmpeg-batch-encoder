@@ -150,6 +150,11 @@ internal static class BatchSettingsEngineAdapter
             args.Add("-EstimateSamplePoints");
             args.Add(Math.Clamp(settings.VideoEstimateSamplePoints, 1, 5).ToString());
         }
+        // V3.29.142：重叠校验流水线默认关闭（不传，命令行逐字不变）；只有显式开启才派发 -OverlapVerify。
+        if (settings.VideoOverlapVerify)
+        {
+            args.Add("-OverlapVerify");
+        }
         // 超时必须显式传：引擎默认 -VerifyTimeoutSeconds=0（不限时），队列不传就等于把
         // "验证阶段无期限等待"这条缺陷留在生产路径上。-1 让引擎按媒体时长推导上限。
         args.Add("-VerifyTimeoutSeconds");

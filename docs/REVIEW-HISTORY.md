@@ -1,4 +1,4 @@
-# 审查记录（合并版）
+﻿# 审查记录（合并版）
 
 本文合并自原仓库根目录的 `CODE-REVIEW.md`、`REVIEW-V3.8.6.md`、`CONSISTENCY-AUDIT.md`，并补入 V3.9.0、V3.10.0 与 V3.10.1 三轮，按时间线排列。三份原文件已删除，需要逐字对照旧版时用 git 历史（例如 `git log --all -- CODE-REVIEW.md`）。正文里出现的「CODE-REVIEW」「CONSISTENCY-AUDIT」等旧名，指的就是本文对应章节。
 
@@ -1880,3 +1880,23 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 ### 三、文档
 
 - `README.md`（模块函数 89、测试 33 项、`-OverlapVerify` 说明）、`docs/CODE-MAP.md`（模块函数清单与计数、测试项）、`CHANGELOG.md`、`VERSION.txt`、`docs/REVIEW-HISTORY.md` 同步；`Test-Docs-Consistency.ps1` 复验。
+
+## V3.29.142 -OverlapVerify 阶段3/阶段4：显式任务对象、校验完成即发布与队列接入（2026-12-25）
+
+按用户确认的「阶段3 + 阶段4 全做」落地：去掉 `-OverlapVerify` 的动态作用域快照依赖，把上一文件校验完成后的发布提前到下一文件编码循环中，并接入队列/TUI/夜间批处理（默认仍关闭）。
+
+### 一、实现
+
+- **阶段3 显式任务对象**：删除 `Get-OneContext`（`Get-Variable -Scope 1` 快照），新增 `New-VideoJob` 显式参数表（覆盖收尾函数引用的 Invoke-One 变量与脚本参数）与 `Invoke-One` 内 `$makeJob`；`Invoke-OneEpilogue`/`Complete-OneVerify` 参数改为 `[hashtable]$Job`，`Complete-OneVerify` 只读传入 Job，并在 `finally` 把结果字段写回同一 Job 再调 epilogue；`PendingOverlap` 由 `Context` 改为 `Job`；`Invoke-One` 顶部为 `encodeResult`/`lowGainRetryCount`/`lowGainRetryTrail`/`overwriteThisFile`/`v` 补默认初始化，防止提前返回路径的 finally 在 StrictMode 下报未赋值。
+- **阶段4 校验完成即发布**：`Complete-PendingOverlapIfReady` 只查 `Handle.AsyncResult.IsCompleted`，未完成立即返回；`Invoke-FfmpegWithProgress` 的 250 ms 时间片/行处理循环每轮调用，完成即 `Complete-PendingOverlap` join、发布、记账；`EngineProgress.ApplyToGroup` 对 `publish`/`completed` 百分比加单调保护，防止迟到边界百分比把队列进度拉回。低收益/取消路径仍按既有语义收口。
+- **队列/TUI/夜间批处理接入**：`BatchSettings.VideoOverlapVerify`（默认 false）→ `BatchSettingsEngineAdapter.AppendVideoArguments` 仅 true 时加 `-OverlapVerify`；TUI `F10` 新增第 13 项「重叠校验」（日志第 14、关闭第 15）；`Run-NightBatch.ps1` 新增 `-OverlapVerify`；`SelfTest.Runtime.cs` 新增 3 项透传断言（296→299、319→322）。
+- **资源与验证边界**：仍以内存/CPU 并发换时间（历史实测 4K 校验峰值约 378 MB、`VerifyThreads` 默认 4、全核 8 线程约 850 MB；4 文件 AMF 实测墙钟 −30.6%、峰值工作集 +11.2%）；长片收益与资源曲线、Windows 交互式 Ctrl+C 真机手工复测仍待补。
+
+### 二、回归
+
+- `Test-Overlap-Verify.ps1` 33→40 项全 PASS（新增显式任务对象 QP/重试值、低收益归因清零、提前发布非阻塞/完成即清槽、队列开关静态接线、New-VideoJob 字段表与 makeJob 调用点 AST 一致性校验）。
+- `Test-Video-Module-Split.ps1` 89→90；`Test-Docs-Consistency.ps1` 151/151；队列 `dotnet build` 与 `selftest` 核心/含引擎按更新后的 299/322 断言。
+
+### 三、文档
+
+- `README.md`、`queue/README.md`、`docs/CODE-MAP.md`、`docs/CLI-AND-TUI-USAGE.md`、`docs/QUICKSTART.md`、`docs/TROUBLESHOOTING.md`、`CHANGELOG.md`、`VERSION.txt`、`docs/REVIEW-HISTORY.md` 同步。

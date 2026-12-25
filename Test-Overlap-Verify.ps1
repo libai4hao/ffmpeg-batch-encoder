@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 33
+# TEST-COUNT: 40
 <#
 .SYNOPSIS
     V3.29.134 编码/校验重叠流水线回归：异步 runspace 校验、日志/事件回放、待校验槽位收口与静态接线。
@@ -103,57 +103,48 @@ try {
     $leftoverB = @(Get-ChildItem -LiteralPath $WorkDirectory -Filter "verify-async-*" -Force)
     Assert-That ($leftoverB.Count -eq 0) "异步校验失败后同样清理临时日志/事件文件"
 
-    # B2. V3.29.141 QP 快照回归：Get-OneContext 必须把脚本作用域的 CRF/AmfQpI/AmfQpP 固化进上下文，
-    # 延迟收口发生在下一个文件的 Invoke-One 调用栈里时不能沿动态作用域读到下一个文件重试后的 QP。
-    function Invoke-QpSnapshotA {
-        $status = "handedOff"
-        return (Get-OneContext)
-    }
-    $ctxA = Invoke-QpSnapshotA
-    Assert-That ($ctxA.ContainsKey('CRF') -and $ctxA.ContainsKey('AmfQpI') -and $ctxA.ContainsKey('AmfQpP')) "Get-OneContext 固化脚本作用域的 CRF/AmfQpI/AmfQpP"
-    Assert-That ([int]$ctxA['CRF'] -eq 26 -and [int]$ctxA['AmfQpI'] -eq 24 -and [int]$ctxA['AmfQpP'] -eq 26) "文件 A 未重试时快照取脚本基线值（26/24/26）"
+    # B2. V3.29.142 显式任务对象回归：New-VideoJob 在调用点取值，延迟收尾只读传入的 Job，
+    # 不再用 Get-OneContext 抓调用者局部变量；下一个文件重试后的 CRF/QP 不会串进文件 A。
+    $jobA = New-VideoJob -File ([IO.FileInfo]::new($sourceFile)) -Index 1 -Total 2 -CRF 26 -AmfQpI 24 -AmfQpP 26
+    Assert-That ($jobA.ContainsKey('CRF') -and $jobA.ContainsKey('AmfQpI') -and $jobA.ContainsKey('AmfQpP')) "New-VideoJob 显式任务对象包含 CRF/AmfQpI/AmfQpP"
+    Assert-That ([int]$jobA['CRF'] -eq 26 -and [int]$jobA['AmfQpI'] -eq 24 -and [int]$jobA['AmfQpP'] -eq 26) "文件 A 未重试时任务对象取调用点的脚本基线值（26/24/26）"
 
-    function Invoke-QpSnapshotARetry {
-        $CRF = 23; $AmfQpI = 28; $AmfQpP = 30
-        return (Get-OneContext)
-    }
-    $ctxARetry = Invoke-QpSnapshotARetry
-    Assert-That ([int]$ctxARetry['CRF'] -eq 23 -and [int]$ctxARetry['AmfQpI'] -eq 28 -and [int]$ctxARetry['AmfQpP'] -eq 30) "文件 A 自身重试时快照取 A 的局部实际值（23/28/30）"
+    $jobARetry = New-VideoJob -File ([IO.FileInfo]::new($sourceFile)) -Index 1 -Total 2 -CRF 23 -AmfQpI 28 -AmfQpP 30
+    Assert-That ([int]$jobARetry['CRF'] -eq 23 -and [int]$jobARetry['AmfQpI'] -eq 28 -and [int]$jobARetry['AmfQpP'] -eq 30) "文件 A 自身重试时任务对象取 A 的局部实际值（23/28/30）"
 
     function Complete-QpTailProbe {
-        param([hashtable]$Ctx)
-        foreach ($kv in @($Ctx.GetEnumerator())) {
-            if ($kv.Key -eq 'Ctx' -or $kv.Key.StartsWith('__')) { continue }
+        param([hashtable]$Job)
+        foreach ($kv in @($Job.GetEnumerator())) {
+            if ($kv.Key -eq 'Job' -or $kv.Key.StartsWith('__')) { continue }
             try { Set-Variable -Name $kv.Key -Value $kv.Value -Scope Local -ErrorAction Stop } catch { }
         }
         return [pscustomobject]@{ CRF = [int]$CRF; AmfQpI = [int]$AmfQpI; AmfQpP = [int]$AmfQpP }
     }
-    function Invoke-QpNextFile([hashtable]$PendingCtx) {
+    function Invoke-QpNextFile([hashtable]$PendingJob) {
         # 模拟文件 B 低收益重试后在自己的 Invoke-One 作用域里 join 文件 A 的收尾流程
         $CRF = 25; $AmfQpI = 32; $AmfQpP = 34
-        return (Complete-QpTailProbe -Ctx $PendingCtx)
+        return (Complete-QpTailProbe -Job $PendingJob)
     }
-    $tailA = Invoke-QpNextFile -PendingCtx $ctxA
+    $tailA = Invoke-QpNextFile -PendingJob $jobA
     Assert-That ($tailA.CRF -eq 26 -and $tailA.AmfQpI -eq 24 -and $tailA.AmfQpP -eq 26) "延迟收口在下一文件（25/32/34）作用域内仍读到文件 A 的 26/24/26，不串值"
-    $tailRetry = Invoke-QpNextFile -PendingCtx $ctxARetry
+    $tailRetry = Invoke-QpNextFile -PendingJob $jobARetry
     Assert-That ($tailRetry.CRF -eq 23 -and $tailRetry.AmfQpI -eq 28 -and $tailRetry.AmfQpP -eq 30) "延迟收口对自身重试过的文件 A 读到其实际值 23/28/30"
 
     # B3. V3.29.141 收益门槛提前到校验之前后，同步低收益跳过仍要先把归因清零，不继承上一个文件。
-    function Invoke-OneEpilogue { param([hashtable]$Ctx) $script:testEpilogueCtx = $Ctx }
+    function Invoke-OneEpilogue { param([hashtable]$Job) $script:testEpilogueJob = $Job }
     $gainTemp = Join-Path $WorkDirectory "gain-small.bin"
     $gainSource = Join-Path $WorkDirectory "gain-source.bin"
     $gainDest = Join-Path $WorkDirectory "gain-dest.mp4"
     [IO.File]::WriteAllBytes($gainTemp, [byte[]]::new(990))
     [IO.File]::WriteAllBytes($gainSource, [byte[]]::new(1000))
-    $lowGainCtx = @{
-        File = [IO.FileInfo]::new($gainSource); temp = $gainTemp; dest = $gainDest
-        sourceBytes = [long]1000; srcMB = 0.0; MinGainPercent = 50; lowGainRetryCount = 0; lowGainRetryTrail = @(); encodeSeconds = 0.1
-    }
-    $script:testEpilogueCtx = $null
+    $lowGainJob = New-VideoJob -File ([IO.FileInfo]::new($gainSource)) -temp $gainTemp -dest $gainDest `
+        -sourceBytes ([long]1000) -srcMB 0.0 -MinGainPercent 50 -lowGainRetryCount 0 -lowGainRetryTrail @() `
+        -encodeSeconds 0.1 -CRF 26 -AmfQpI 24 -AmfQpP 26 -status "FAILED" -skipReason "" -catchRan $false -errorText "" -fileLogPath "" -Index 1 -Total 2
+    $script:testEpilogueJob = $null
     $script:DecodeDefect = "video"
     $script:DecodeAudioFallbackUsed = $true
-    Complete-OneVerify -Ctx $lowGainCtx
-    Assert-That ($null -ne $script:testEpilogueCtx -and [string]$script:testEpilogueCtx['status'] -eq "SKIPPED_NOT_SMALLER") "门槛提前后低收益跳过仍记 SKIPPED_NOT_SMALLER 并进入 epilogue"
+    Complete-OneVerify -Job $lowGainJob
+    Assert-That ($null -ne $script:testEpilogueJob -and [string]$script:testEpilogueJob['status'] -eq "SKIPPED_NOT_SMALLER") "门槛提前后低收益跳过仍记 SKIPPED_NOT_SMALLER 并进入 epilogue"
     Assert-That ([string]$script:DecodeDefect -eq "" -and -not [bool]$script:DecodeAudioFallbackUsed) "低收益跳过行不继承上一个文件的 DecodeDefect / AudioFallbackUsed"
     Assert-That (-not (Test-Path -LiteralPath $gainDest)) "低收益跳过不发布目标文件"
 
@@ -165,10 +156,10 @@ try {
         DecodeDefect = "none"; AudioFallbackUsed = $true
     }
     function Wait-VideoVerifyAsync { param([hashtable]$Handle) return $script:JoinedResult }
-    function Complete-OneVerify { param([hashtable]$Ctx) $script:CapturedCtx = $Ctx }
+    function Complete-OneVerify { param([hashtable]$Job) $script:CapturedCtx = $Job }
     function Write-Log { param([Parameter(ValueFromRemainingArguments = $true)]$Rest) }
 
-    $script:PendingOverlap = @{ Index = 1; Source = $sourceFile; Context = @{ File = [IO.FileInfo]::new($sourceFile) }; Handle = @{ Fake = $true } }
+    $script:PendingOverlap = @{ Index = 1; Source = $sourceFile; Job = @{ File = [IO.FileInfo]::new($sourceFile) }; Handle = @{ Fake = $true } }
     Complete-PendingOverlap
     Assert-That ($null -ne $script:CapturedCtx -and $null -ne $script:CapturedCtx["__OverlapVerifyResult"]) "Complete-PendingOverlap 把异步 Verify 结果注入上下文"
     Assert-That ($null -ne $script:CapturedCtx -and [double]$script:CapturedCtx["__OverlapVerifySeconds"] -eq 1.25) "Complete-PendingOverlap 注入校验耗时"
@@ -177,7 +168,7 @@ try {
 
     $script:CapturedCtx = $null
     $script:JoinedResult = @{ Ok = $false; Error = "模拟后台校验抛错"; Seconds = 0.0; Verify = $null; DecodeDefect = ""; AudioFallbackUsed = $false }
-    $script:PendingOverlap = @{ Index = 2; Source = $sourceFile; Context = @{ File = [IO.FileInfo]::new($sourceFile) }; Handle = @{ Fake = $true } }
+    $script:PendingOverlap = @{ Index = 2; Source = $sourceFile; Job = @{ File = [IO.FileInfo]::new($sourceFile) }; Handle = @{ Fake = $true } }
     Complete-PendingOverlap
     Assert-That ($null -ne $script:CapturedCtx -and [string]$script:CapturedCtx["__OverlapVerifyError"] -eq "模拟后台校验抛错") "异步校验失败时注入 __OverlapVerifyError 交给 Complete-OneVerify 记 FAILED"
     Assert-That ($null -eq $script:PendingOverlap) "异步校验失败后同样清空待校验槽位"
@@ -185,6 +176,22 @@ try {
     $script:CapturedCtx = "sentinel"
     Complete-PendingOverlap
     Assert-That ($script:CapturedCtx -eq "sentinel") "没有待校验槽位时 Complete-PendingOverlap 是空操作"
+
+    # C2. V3.29.142 阶段4：编码循环里非阻塞检查，异步校验完成就立即 join/发布，不等到文件结束。
+    $script:CapturedCtx = $null
+    $script:JoinedResult = @{
+        Ok = $true; Error = ""; Seconds = 0.75
+        Verify = [pscustomobject]@{ Probe = $null; Video = $null; Duration = 1.0; AudioCount = 0; SubtitleCount = 0; VideoStreamCount = 1 }
+        DecodeDefect = ""; AudioFallbackUsed = $false
+    }
+    $readyFlag = [pscustomobject]@{ IsCompleted = $false }
+    $script:PendingOverlap = @{ Index = 1; Source = $sourceFile; Job = @{ File = [IO.FileInfo]::new($sourceFile) }; Handle = @{ AsyncResult = $readyFlag } }
+    $notReady = Complete-PendingOverlapIfReady
+    Assert-That ((-not $notReady) -and $null -ne $script:PendingOverlap -and $null -eq $script:CapturedCtx) "未完成时 Complete-PendingOverlapIfReady 不阻塞、不清槽位"
+    $readyFlag.IsCompleted = $true
+    $nowReady = Complete-PendingOverlapIfReady
+    Assert-That ($nowReady -and $null -eq $script:PendingOverlap -and $null -ne $script:CapturedCtx) "完成后 Complete-PendingOverlapIfReady 立即 join 并清空槽位"
+    Assert-That ($null -ne $script:CapturedCtx -and [double]$script:CapturedCtx["__OverlapVerifySeconds"] -eq 0.75) "提前发布沿用同一结果注入（__OverlapVerifySeconds）"
 
     # D. 静态接线：默认关闭、只在 AMF 完整解码且非末文件时 defer、入口主循环收口、后台控制台静默。
     $entryText = Get-Content -LiteralPath (Join-Path $repo "Compress-Video.ps1") -Raw
@@ -197,8 +204,47 @@ try {
     Assert-That $deferGateOk "Invoke-One 只在显式开关 + amf-hevc + 完整解码 + 非末文件时走异步校验"
     $drainOk = $runnerText -match 'Complete-PendingOverlap' -and $entryText -match 'PendingOverlap\.Index -ne \(\$i \+ 1\)' -and $entryText -match 'if \(\$null -ne \$script:PendingOverlap\) \{ Complete-PendingOverlap \}'
     Assert-That $drainOk "待校验槽位在下一文件 defer 前/提前返回路径/循环结束前均会收口"
-    $quietOk = $logText -match 'if \(-not \$suppressLogConsole\)' -and $verifyText -match '\$script:SuppressLogConsole = \$true' -and $runnerText -match 'System\.Management\.Automation\.ScopedItemOptions'
-    Assert-That $quietOk "后台校验抑制控制台日志，且上下文/worker 跳过只读与 AllScope 自动变量"
+    $quietOk = $logText -match 'if \(-not \$suppressLogConsole\)' -and $verifyText -match '\$script:SuppressLogConsole = \$true' -and $runnerText -notmatch 'Get-OneContext' -and $runnerText -match 'function New-VideoJob' -and $runnerText -match '\$makeJob\s*=\s*\{' -and $runnerText -match '(?s)New-VideoJob\s*`.*?-CRF \$CRF.*?-AmfQpI \$AmfQpI.*?-AmfQpP \$AmfQpP'
+    Assert-That $quietOk "后台校验抑制控制台日志；阶段3 显式任务对象替代动态作用域快照（含 CRF/AmfQpI/AmfQpP 调用点取值）"
+    $earlyOk = $runnerText -match 'function Complete-PendingOverlapIfReady' -and $runnerText -match 'AsyncResult\.IsCompleted' -and $verifyText -match 'function Start-VideoVerifyAsync' -and $verifyText -notmatch 'Get-OneContext'
+    $encoderText = Get-Content -LiteralPath (Join-Path $repo "lib\video\VideoEncoder.ps1") -Raw
+    $encoderPollOk = $encoderText -match 'Complete-PendingOverlapIfReady' -and $encoderText -match 'ReadLineAsync'
+    Assert-That ($earlyOk -and $encoderPollOk) "阶段4 在编码进度循环中轮询已完成的上一个文件校验并提前发布"
+    $queueText = Get-Content -LiteralPath (Join-Path $repo "queue\src\Fbe.Queue.Core\BatchSettingsEngineAdapter.cs") -Raw
+    $modelsText = Get-Content -LiteralPath (Join-Path $repo "queue\src\Fbe.Queue.Core\Models.cs") -Raw
+    $queueOk = $modelsText -match 'public bool VideoOverlapVerify' -and $queueText -match 'if \(settings\.VideoOverlapVerify\)' -and $queueText -match 'args\.Add\("-OverlapVerify"\)'
+    Assert-That $queueOk "队列设置可显式开启 -OverlapVerify（默认 false 不派发）"
+
+    # D2. V3.29.142：显式任务对象完整性。收尾函数（Complete-OneVerify / Invoke-OneEpilogue / Stop-PendingOverlap）
+    # 引用的 Invoke-One 局部与脚本参数必须都出现在 New-VideoJob 字段表与 $makeJob 调用点，防止新增变量漏传；
+    # 允许落在字段表之外的只有 PowerShell 自动变量与 $script: 状态（它们始终走脚本作用域）。
+    $runnerTokens = $null; $runnerErrors = $null
+    $runnerAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repo "lib\video\VideoRunner.ps1"), [ref]$runnerTokens, [ref]$runnerErrors)
+    $runnerFuncs = $runnerAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
+    $jobFunc = $runnerFuncs | Where-Object Name -eq 'New-VideoJob' | Select-Object -First 1
+    $jobParamNames = @($jobFunc.Body.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+    $invokeOneAst = $runnerFuncs | Where-Object Name -eq 'Invoke-One' | Select-Object -First 1
+    $invokeOneVars = @{}
+    foreach ($varAst in $invokeOneAst.Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)) {
+        $invokeOneVars[$varAst.VariablePath.UserPath] = $true
+    }
+    $allowedNonJob = @('_','true','false','null','script:EncodedSecondsTotal','script:EncodedSourceBytesTotal','script:PendingOverlap','script:QueueCancelRequested')
+    $missingJobFields = @()
+    foreach ($fnName in @('Complete-OneVerify','Invoke-OneEpilogue','Stop-PendingOverlap')) {
+        $fnAst = $runnerFuncs | Where-Object Name -eq $fnName | Select-Object -First 1
+        foreach ($varAst in $fnAst.Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)) {
+            $vName = $varAst.VariablePath.UserPath
+            if ($invokeOneVars.ContainsKey($vName) -and $jobParamNames -notcontains $vName -and $allowedNonJob -notcontains $vName) {
+                $missingJobFields += "$fnName`:$vName"
+            }
+        }
+    }
+    Assert-That (@($missingJobFields | Select-Object -Unique).Count -eq 0) ("显式任务对象覆盖收尾函数引用的全部 Invoke-One 变量（缺：" + (@($missingJobFields | Select-Object -Unique) -join ',') + "）")
+    $makeJobMatch = [regex]::Match($runnerText, '(?s)\$makeJob = \{(.*?)\r?\n    \}')
+    $makeJobPassed = @([regex]::Matches($makeJobMatch.Groups[1].Value, '(?m)^\s*-(?<n>[A-Za-z_][A-Za-z0-9_]*)\s+\$') | ForEach-Object { $_.Groups['n'].Value })
+    $unpassed = @($jobParamNames | Where-Object { $makeJobPassed -notcontains $_ })
+    $extraPassed = @($makeJobPassed | Where-Object { $jobParamNames -notcontains $_ })
+    Assert-That ($makeJobMatch.Success -and $unpassed.Count -eq 0 -and $extraPassed.Count -eq 0) ("makeJob 调用点与 New-VideoJob 字段表一一对应（漏传：" + ($unpassed -join ',') + "；多传：" + ($extraPassed -join ',') + "）")
 
     # E. V3.29.141 中断收口：Stop-VideoVerifyAsync 置共享取消标志；Stop-PendingOverlap 补 ABORTED 并清槽位；
     # Invoke-CapturedNative 轮询能通过共享取消标志杀掉长跑子进程（后台校验 worker 的实际取消通道）。
@@ -207,14 +253,14 @@ try {
     $stopRes = Stop-VideoVerifyAsync -Handle $fakeHandle -WaitMilliseconds 10
     Assert-That ([bool]$fakeHandle.Shared['CancelRequested'] -and [bool]$stopRes.Stopped) "Stop-VideoVerifyAsync 置共享取消标志并走回收流程"
 
-    $script:testEpilogueCtx = $null
+    $script:testEpilogueJob = $null
     $script:DecodeDefect = "video"
     $script:DecodeAudioFallbackUsed = $true
     $pendingCtx = @{ File = [IO.FileInfo]::new($sourceFile); status = "FAILED"; catchRan = $true; errorText = "boom"; skipReason = "" }
-    $script:PendingOverlap = @{ Index = 1; Source = $sourceFile; Context = $pendingCtx; Handle = @{ PowerShell = $null; Runspace = $null; AsyncResult = $null; Shared = [hashtable]::Synchronized(@{ CancelRequested = $false; ChildPid = 0 }) } }
+    $script:PendingOverlap = @{ Index = 1; Source = $sourceFile; Job = $pendingCtx; Handle = @{ PowerShell = $null; Runspace = $null; AsyncResult = $null; Shared = [hashtable]::Synchronized(@{ CancelRequested = $false; ChildPid = 0 }) } }
     Stop-PendingOverlap
     Assert-That ($null -eq $script:PendingOverlap) "Stop-PendingOverlap 清空待校验槽位"
-    Assert-That ($null -ne $script:testEpilogueCtx -and [string]$script:testEpilogueCtx['status'] -eq "ABORTED" -and [string]$script:testEpilogueCtx['skipReason'] -eq "interrupted") "Stop-PendingOverlap 把待校验文件按 ABORTED/interrupted 交给 epilogue 清理"
+    Assert-That ($null -ne $script:testEpilogueJob -and [string]$script:testEpilogueJob['status'] -eq "ABORTED" -and [string]$script:testEpilogueJob['skipReason'] -eq "interrupted") "Stop-PendingOverlap 把待校验文件按 ABORTED/interrupted 交给 epilogue 清理"
     Assert-That ([string]$script:DecodeDefect -eq "" -and -not [bool]$script:DecodeAudioFallbackUsed) "中断收口不把上一个文件的归因带进 ABORTED 行"
 
     $savedAbortFlag = Get-Variable -Name VerifyAbortFlag -Scope Script -ErrorAction SilentlyContinue
@@ -236,7 +282,7 @@ public static class FbeAbortProbe {
     if ($null -eq $savedAbortFlag) { Remove-Variable -Name VerifyAbortFlag -Scope Script -ErrorAction SilentlyContinue } else { $script:VerifyAbortFlag = $savedAbortFlag.Value }
 
     $testSucceeded = $true
-    Write-Host ("V3.29.141 编码/校验重叠回归通过：{0} 项断言。" -f $checks)
+    Write-Host ("V3.29.142 编码/校验重叠回归通过：{0} 项断言。" -f $checks)
 } finally {
     if (-not $KeepWorkDirectory -and (Test-Path -LiteralPath $WorkDirectory)) {
         try { Remove-Item -LiteralPath $WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue } catch {}
