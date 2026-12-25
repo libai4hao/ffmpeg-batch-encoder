@@ -35,11 +35,22 @@ function Resolve-VipsTools([string]$ExplicitPath) {
     return [pscustomobject]@{ Vips = $vips; Header = (Resolve-Path -LiteralPath $header).ProviderPath; Dir = $toolDir }
 }
 
+function ConvertTo-VipsNativePath([string]$Argument) {
+    # libvips 8.18 的 Windows 文件打开不走长路径感知 API，超过 MAX_PATH 的绝对路径会报不存在；
+    # 仅对长路径加 \\?\ 前缀（UNC 用 \\?\UNC\），短路径保持原样，避免影响日志与兼容性。
+    if ([string]::IsNullOrEmpty($Argument) -or $Argument.StartsWith('\\?\')) { return $Argument }
+    if ($Argument -notmatch '^[A-Za-z]:[\\/]' -and -not $Argument.StartsWith('\\')) { return $Argument }
+    $normalized = $Argument -replace '/', '\'
+    if ($normalized.Length -lt 240) { return $Argument }
+    if ($normalized.StartsWith('\\')) { return '\\?\UNC\' + $normalized.Substring(2) }
+    return '\\?\' + $normalized
+}
+
 function Invoke-VipsNative([string[]]$Arguments, [string]$LogPath, [int]$TimeoutSeconds = 0) {
     # worker 模式强制单线程：并发靠进程数，不靠线程数（多线程只会同时抬高内存与 CPU 争抢）。
     $all = @()
     if ($script:VipsConcurrency -gt 0) { $all += "--vips-concurrency=$($script:VipsConcurrency)" }
-    $all += $Arguments
+    $all += @($Arguments | ForEach-Object { ConvertTo-VipsNativePath $_ })
     # V3.29.8：捕获统一走 lib\Fbe.Common.ps1（Invoke-CapturedNative），stderr 边跑边落盘，
     # 不再用 ReadToEndAsync 把全部标准错误堆在内存里等到进程退出。
     $captured = Invoke-CapturedNative -FilePath $script:Vips -Arguments $all -TimeoutSeconds $TimeoutSeconds -Stage 'vips' -DrainMilliseconds 5000
@@ -69,7 +80,8 @@ function Invoke-VipsNative([string[]]$Arguments, [string]$LogPath, [int]$Timeout
 }
 
 function Invoke-VipsHeader([string[]]$Arguments, [int]$TimeoutSeconds = 60) {
-    $captured = Invoke-CapturedNative -FilePath $script:VipsHeader -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds -Stage 'vipsheader' -DrainMilliseconds 5000
+    $nativeArguments = @($Arguments | ForEach-Object { ConvertTo-VipsNativePath $_ })
+    $captured = Invoke-CapturedNative -FilePath $script:VipsHeader -Arguments $nativeArguments -TimeoutSeconds $TimeoutSeconds -Stage 'vipsheader' -DrainMilliseconds 5000
     if ($captured.Killed) {
         $killContext = if ($captured.KillReason -eq 'cancel') { 'vipsheader-cancel-kill' } else { 'vipsheader-timeout-kill' }
         $killEvent = @{ command = ('vipsheader ' + ($Arguments -join ' ')); waitedMilliseconds = $captured.WaitedMilliseconds; settled = $captured.KilledSettled }

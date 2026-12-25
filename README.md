@@ -70,9 +70,9 @@
 - `Test-Thumbnail.ps1`：V3.24.0 封面回归（函数级 + 双流端到端）——取流入口（`Get-PrimaryVideoStream(s)` 跳过 `attached_pic`、`Get-CoverStream` 无封面返回 `$null`）、长边上限（16:9→640x360、9:16→360x640、4:3→640x480、小源不放大、变形像素按显示宽高比）、取帧位置夹取、`thumbnailParamHash` 源串（`none` 忽略全部、`source` 忽略百分比）、`Export-SourceCover`（PNG 重编成 mjpeg、超限缩放、合规 JPEG 直通、超 512 KB 直通图回退重编）、`New-ThumbnailImage`（横屏/竖屏）、`Test-ThumbnailImage`（截断图判失败、方图不比对画幅），再真跑一次引擎验证"恰 2 条视频流 / 封面 mjpeg+attached_pic / none 回到单流"，另有偏大封面（60~512 KB）与超硬上限端到端，以及发布出口 `Publish-LocalFile` 的四种终态（目标不存在直接移动、覆盖时原件落到备份名、不给备份名不留 `.publish-bak-`、源缺失抛错且目标不动），58 项断言，合成样本自建自清
 - `Test-Image-Regression.ps1`：图片流水线端到端回归——15 组用例、49 项断言，样本现场合成（`gaussnoise` + `bandjoin`），不依赖 FFmpeg；覆盖报表字段、幂等续跑、源指纹、既有产物三态、graphics 直通、格式门禁、输出碰撞、`-WhatIf`、透明转 JPEG、缩放、16-bit 位深保持（同格式重压、`-MaxLongEdge` 缩放、TIFF→PNG）、验证等级、串行/并发逐字节一致、探测下放（作业文件不再下发像素信息、串/并发结论逐条相同、`-WhatIf` 仍由父进程探测）与峰值锚点 top-8（并校验 V3.29.135 校准公式）
 - `Test-Image-Format-Safety.ps1`：动图/多页（GIF、动画 WebP、注入 acTL 的 APNG）整体跳过、零字节与截断不产半成品、尾部垃圾仍可完整解码、伪装扩展名在编码前拦下、APNG 判定无法确认时 fail-closed、输出卷磁盘预检，25 项断言（含 `-RequireCompleteFile` 的 5 项）
-- `Test-Image-Filename.ps1`：中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录/全角句点伪扩展名，10 项断言（含怪文件名的幂等续跑）
+- `Test-Image-Filename.ps1`：中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录/全角句点伪扩展名/超过 260 字符长路径，13 项断言（含怪文件名的幂等续跑）
 - `Test-Image-Source-Output.ps1`：图片源目录输出回归——`-OutputMode external|source` 参数定义、external 行为不变（镜像结构 + `<base>.<ext>`）、source 产物落源文件父目录命名 `<base>.optimized.<ext>`、sidecar 记 `outputMode=source`、重跑 `.optimized.*` 不进候选且既有产物判 `SKIPPED_EXISTS` 字节不变、source 与 `-OutputPath` 同传被拒、`photo.jpg`/`photo.jpeg` 同映射冲突在编码前整批终止、显式传入 `.optimized.` 产物被拒绝、重叠输入根按完整路径去重、source 模式按输入根抢锁（被占用时整批 `SKIPPED_LOCKED` 且零产物、释放后恢复产出），27 项断言
-- `Test-Image-Metadata.ps1`：灰度保持 1 band、CMYK 不自动转 sRGB、alpha 保留且报表标 `HasAlpha`、EXIF Orientation=6 被 autorot 摆正并归一为 1、重编码后相机标签（Make/Model/DateTime）原样保留，11 项断言
+- `Test-Image-Metadata.ps1`：灰度保持 1 band、CMYK 不自动转 sRGB、alpha 保留且报表标 `HasAlpha`、EXIF Orientation=6 被 autorot 摆正并归一为 1、重编码后相机标签（Make/Model/DateTime）原样保留、XMP/IPTC 元数据重编码不丢，14 项断言
 - `Test-Image-Timeout.ps1`：用 csc 现编 vips 桩模拟挂死，验证每文件超时终止、批次不中断、不留半成品与孤儿进程，8 项断言
 - `Test-Image-Tiff.ps1`：TIFF 作为输入格式——单页 8 位/灰度/alpha/CMYK/16 位默认落 PNG 且位深与通道符合预期、多页整份跳过、显式 `-TargetFormat JPEG` 仍受 alpha 底色规则约束、`.TIFF` 大小写与"TIFF 扩展名 + JPEG 内容"的伪装，21 项断言
 - `Test-Image-Bmp.ps1`：BMP 作为输入格式——手写 1/8/24/32 位 BITMAPINFOHEADER，验证默认落 PNG、正负高度两种行序产出逐字节相同、32 位 alpha 值与 `HasAlpha`、显式 JPEG 的底色约束与 `.BMP` 伪装，17 项断言
@@ -85,7 +85,7 @@
 - `Test-Stub-TargetFramework.ps1`：测试桩目标框架选择回归（V3.29.123）——目标框架只跟项目声明的 `TargetFramework`（`net10.0`），不看已装运行时最高主版本（.NET 11 运行时 + SDK 10 不再生成 `net11.0` 桩）；覆盖 SDK 10 正常、只有 SDK 11 不自动抬高、SDK 9 明确失败、缺项目文件回退 `global.json`、带 OS 后缀 TFM 拒绝，以及六个桩脚本都改用公共函数的静态接线；10 项断言
 - `Test-Video-Module-Split.ps1`：视频引擎职责模块拆分边界回归（V3.29.124，16 项）——入口零函数定义且顶层点源 `lib\video`；11 个模块文件清单、UTF-8 BOM、语法、顶层只有函数定义且无 `param()`；86 个函数职责归属不丢不重；真实点源后全部可从 `lib\video` 解析
 - `Test-Overlap-Verify.ps1`：V3.29.134 编码/校验重叠流水线回归（20 项）——独立 runspace 异步校验成功/失败与日志事件回放、临时文件清理、`Complete-PendingOverlap` 注入与槽位清理、入口开关与 AMF 快编码门禁静态接线
-- `Test-Image-Module-Split.ps1`：图片引擎职责模块拆分边界回归（V3.29.125，14 项）——入口零函数定义且顶层点源 `lib\image`；11 个模块文件清单、UTF-8 BOM、语法、顶层只有函数定义且无 `param()`；50 个函数职责归属不丢不重；真实点源后全部可从 `lib\image` 解析
+- `Test-Image-Module-Split.ps1`：图片引擎职责模块拆分边界回归（V3.29.125，14 项）——入口零函数定义且顶层点源 `lib\image`；11 个模块文件清单、UTF-8 BOM、语法、顶层只有函数定义且无 `param()`；51 个函数职责归属不丢不重；真实点源后全部可从 `lib\image` 解析
 - `Test-Audio-Module-Split.ps1`：音频引擎职责模块拆分边界回归（V3.29.125，14 项）——入口零函数定义且顶层点源 `lib\audio`；6 个模块文件清单、UTF-8 BOM、语法、顶层只有函数定义且无 `param()`；24 个函数职责归属不丢不重；真实点源后全部可从 `lib\audio` 解析
 - `Test-Gpu-Module-Split.ps1`：GPU 计数器职责模块拆分边界回归（V3.29.125，14 项）——入口零函数定义且顶层点源 `lib\gpu`；2 个模块文件清单、UTF-8 BOM、语法、顶层只有函数定义（仅允许 `Get-GpuRunStatistics` 内嵌 `Get-ColumnStats`）且无 `param()`；14 个顶层函数职责归属不丢不重；`-LibraryOnly` 装载后全部可从 `lib\gpu` 解析
 - `Test-Common-Module-Split.ps1`：公共库职责模块拆分边界回归（V3.29.125，15 项）——`lib\Fbe.Common.ps1` 兼容入口零函数定义且顶层点源相对 `lib` 的 `common` 目录（不是错误的 `$PSScriptRoot "lib\common"`），保留 `$script:ManifestSignatureFields`/`$script:ManifestBackupSuffix`；6 个模块文件清单、UTF-8 BOM、语法、顶层只有函数定义且无 `param()`；25 个函数职责归属不丢不重；真实点源后全部可从 `lib\common` 解析
@@ -1113,7 +1113,7 @@ D:\Encoded\Movies\
 
 并发时日志目录下会多出 `jobs-image-<runId>.json`（分片作业）、`worker-image-<runId>-w<i>.json`（分片结果）和 `...-w<i>.console.log`；worker 自己的日志/事件仍按 `-image-` 命名，`Search-Logs.ps1 -MediaType image` 照样搜得到。
 
-**回归**：上面这些行为由九个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，15 组 / 49 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、截断、伪装扩展名、APNG 无法确认、磁盘预检，25 项）、`Test-Image-Filename.ps1`（怪文件名，10 项）、`Test-Image-Metadata.ps1`（灰度/CMYK/alpha/方向/相机标签，11 项）、`Test-Image-Timeout.ps1`（悬挂 vips 桩，8 项）、`Test-Image-Tiff.ps1`（TIFF 输入，21 项）、`Test-Image-Bmp.ps1`（BMP 输入，17 项）、`Test-Image-Heif-Avif.ps1`（AVIF 输入 / HEIC 拒绝 / 变大事件，16 项）、`Test-Image-Benchmark.ps1`（基准报告，14 项）：
+**回归**：上面这些行为由九个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，15 组 / 49 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、截断、伪装扩展名、APNG 无法确认、磁盘预检，25 项）、`Test-Image-Filename.ps1`（怪文件名与长路径，13 项）、`Test-Image-Metadata.ps1`（灰度/CMYK/alpha/方向/相机标签/XMP+IPTC，14 项）、`Test-Image-Timeout.ps1`（悬挂 vips 桩，8 项）、`Test-Image-Tiff.ps1`（TIFF 输入，21 项）、`Test-Image-Bmp.ps1`（BMP 输入，17 项）、`Test-Image-Heif-Avif.ps1`（AVIF 输入 / HEIC 拒绝 / 变大事件，16 项）、`Test-Image-Benchmark.ps1`（基准报告，14 项）：
 
 ```powershell
 .\Test-Image-Regression.ps1 -VipsPath "C:\vips\bin"
@@ -1127,7 +1127,7 @@ D:\Encoded\Movies\
 .\Test-Image-Benchmark.ps1 -VipsPath "C:\vips\bin"
 ```
 
-退出码 0 表示全 PASS（九个脚本合计 171 项，逐条打印期望值/实际值，两分钟内跑完），1 表示有 FAIL 或环境不可用。`-KeepArtifacts` 保留工作目录（默认成功后清理）；`Test-Image-Regression.ps1` 另有 `-SkipConcurrency` 跳过并发那一组。
+退出码 0 表示全 PASS（九个脚本合计 177 项，逐条打印期望值/实际值，两分钟内跑完），1 表示有 FAIL 或环境不可用。`-KeepArtifacts` 保留工作目录（默认成功后清理）；`Test-Image-Regression.ps1` 另有 `-SkipConcurrency` 跳过并发那一组。
 
 **调参用基准，不要凭手感改默认值**：换 `image-profiles.json` 的 Q、或者想验证某个缩放档，先跑
 

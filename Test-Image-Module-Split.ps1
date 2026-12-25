@@ -28,7 +28,7 @@ $expectedModules = [ordered]@{
     ImageProbe = @('Test-TgaFooterSignature', 'Test-SvgSignature', 'Get-MagicFormat', 'Test-SourceFileComplete', 'Test-PngHasAnimationControl', 'Get-AlphaFromHeader', 'Get-ImageProbe')
     ImageReport = @('ConvertTo-CsvField', 'Add-CsvRow', 'New-Row', 'New-ProbeGateRow', 'ConvertTo-UtcTicks')
     ImageVerify = @('Invoke-FullDecodeVerify')
-    ImageVips = @('Resolve-VipsTools', 'Invoke-VipsNative', 'Invoke-VipsHeader')
+    ImageVips = @('ConvertTo-VipsNativePath', 'Resolve-VipsTools', 'Invoke-VipsNative', 'Invoke-VipsHeader')
     ImageWorker = @('Invoke-OneImage', 'Get-ImagePeakBytes', 'Get-EffectiveWorkerCount', 'Invoke-ImageWorkerBatch')
 }
 $allExpected = @($expectedModules.Values | ForEach-Object { $_ })
@@ -101,7 +101,7 @@ Assert-That ($moduleMappingIssues.Count -eq 0) '模块 / 每个函数的职责�
 $dupes = @($allDefined | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
 $missing = @($allExpected | Where-Object { $allDefined -notcontains $_ })
 $extra = @($allDefined | Where-Object { $allExpected -notcontains $_ } | Sort-Object -Unique)
-Assert-That ($dupes.Count -eq 0 -and $missing.Count -eq 0 -and $extra.Count -eq 0 -and $allDefined.Count -eq $allExpected.Count -and $allExpected.Count -eq 50) '函数 / 50 个不丢不重（无跨模块重复定义）' ("重复：" + ($dupes -join ',') + "；缺失：" + ($missing -join ',') + "；多余：" + ($extra -join ',') + "；定义数=$($allDefined.Count)")
+Assert-That ($dupes.Count -eq 0 -and $missing.Count -eq 0 -and $extra.Count -eq 0 -and $allDefined.Count -eq $allExpected.Count -and $allExpected.Count -eq 51) '函数 / 51 个不丢不重（无跨模块重复定义）' ("重复：" + ($dupes -join ',') + "；缺失：" + ($missing -join ',') + "；多余：" + ($extra -join ',') + "；定义数=$($allDefined.Count)")
 
 $entryParsed = if ($entryExists) { Get-ParsedFile $entryPath } else { $null }
 Assert-That ($entryExists -and $entryParsed.Errors.Count -eq 0) '入口 / 语法解析零错误' ($entryParsed.Errors | Select-Object -First 1 | ForEach-Object { $_.Message })
@@ -115,7 +115,7 @@ $commonIdx = $entryText.IndexOf('. $commonLib')
 $moduleIdx = $entryText.IndexOf('. $lib_imageFile.FullName')
 Assert-That ($commonIdx -ge 0 -and $moduleIdx -gt $commonIdx) '入口 / 模块点源位于公共库点源之后' ("commonIdx=$commonIdx moduleIdx=$moduleIdx")
 
-# 真实装载：按入口同样的顺序点源公共库与全部模块，确认 50 个函数都能解析到真实实现。
+# 真实装载：按入口同样的顺序点源公共库与全部模块，确认 51 个函数都能解析到真实实现。
 $loadIssues = @()
 try {
     . (Join-Path $repo "lib\Fbe.Common.ps1")
@@ -131,7 +131,7 @@ foreach ($name in $allExpected) {
     $filePath = $cmd.ScriptBlock.File
     if (-not $filePath -or ($filePath -notlike '*\image\*')) { $resolvedWrongFile += ("{0}={1}" -f $name, $filePath) }
 }
-Assert-That ($loadIssues.Count -eq 0 -and $resolvedMissing.Count -eq 0 -and $resolvedWrongFile.Count -eq 0) '装载 / 点源后 50 个函数全部可用且来自 lib\image' ("异常：" + ($loadIssues -join '；') + "；缺失：" + ($resolvedMissing -join ',') + "；来源异常：" + ($resolvedWrongFile -join ','))
+Assert-That ($loadIssues.Count -eq 0 -and $resolvedMissing.Count -eq 0 -and $resolvedWrongFile.Count -eq 0) '装载 / 点源后 51 个函数全部可用且来自 lib\image' ("异常：" + ($loadIssues -join '；') + "；缺失：" + ($resolvedMissing -join ',') + "；来源异常：" + ($resolvedWrongFile -join ','))
 
 $total = $passed + $failures.Count
 Write-Host ""

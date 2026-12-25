@@ -277,11 +277,11 @@ vips -l dcrawload → 注册，覆盖 3fr/ari/arw/cap/cr2/cr3/crw/dcr/dng/erf/ff
 
 以下没测，不要在实现或文档里当成"已验证"：
 
-1. **XMP / IPTC / gainmap** 的单项保留：本轮只验了 EXIF 与 ICC 两类 blob。
+1. **GainMap 元数据保留**：XMP/IPTC 已由合成样本覆盖（`Test-Image-Metadata.ps1`），EXIF/ICC 已有复核；GainMap 仍需真实 HDR 素材验证。
 2. **HEIC / JXL / AVIF 的真实解码质量**：只做了"能不能开、能不能存"，没做像素比对。
-3. **超大图**（>100 MP）、16-bit CMYK、分离色调 TIFF 的峰值内存与耗时。
-4. **1-bit / 索引色 PNG** 的读入解释与重存后的位深变化。
-5. **Windows 长路径**（>260 字符）与 UNC 路径下的临时文件替换行为。
+3. **超大图**（>100 MP）、16-bit CMYK、分离色调 TIFF 的峰值内存与耗时（16-bit 缩放位深保持已由 V3.29.136 覆盖）。
+4. **1-bit PNG 与索引色 PNG**：8-bit 索引色 PNG 已实测：libvips 解码为 8-bit sRGB 3/4 band，输出为 truecolor PNG、不保留调色板；产物不更小时安全记 `SKIPPED_NOT_SMALLER`。1-bit PNG 仍未验。
+5. **UNC 断链与真实远端共享**：本机 `\\localhost\C$` 环回共享下输入、输出与 `-Overwrite` 临时文件替换均已通过；Windows 长路径（>260 字符）已由 V3.29.138 修复（`\\?\` 前缀）并进回归。真实远端 SMB 断链/重连及 Replace 不支持回退仍未验。
 6. **并发进程数 × 大图的整体内存曲线**（只测了单进程峰值）。
 7. **降采样质量**：`thumbnail` / `resize` 的内核选择对照片与截图的不同影响，属 Phase 4 基准范围。
 8. **多线程在更大核数机器上的表现**：本机 16 逻辑核无收益，不排除其他平台有差异；`-MaxWorkers` 的默认值需在目标机实测后定。

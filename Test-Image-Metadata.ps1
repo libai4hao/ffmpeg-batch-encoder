@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 11
+# TEST-COUNT: 14
 
 <#
 .SYNOPSIS
@@ -13,11 +13,11 @@
     2. CMYK JPEG 输出仍是 4 band `cmyk`——当前策略不自动转 sRGB（已写进 README 已知限制）；
     3. 带 alpha 的 PNG 输出 4 band `srgb`，报表 `HasAlpha=True`；
     4. EXIF Orientation=6 的源被 `autorot` 摆正（640×480 → 480×640），报表 `Orientation=6`，
-       产物里的 orientation 归一成 1。
+       产物里的 orientation 归一成 1；
+    5. 手工注入的 XMP APP1 与 IPTC APP13 元数据经 `--keep all` 重编码后仍存在且内容不丢。
 
-    不覆盖：ICC 配置文件保真（x264 式的"字节级比对"需要真实带 ICC 的样片）、XMP/IPTC、16-bit。
-    本机 libvips 8.18.8 的 `pngsave` 会把 ushort 写成 uchar，造不出 16-bit PNG 样本，这一项等
-    Phase 5 有真实素材再补。
+    不覆盖：ICC 配置文件保真（另做过 sRGB ICC 手工复核，字节数保持一致，尚未固化为用例）、GainMap
+    （需要真实带 GainMap 的 HDR 素材）、16-bit（已由 Test-Image-Regression.ps1 覆盖）。
 
 .PARAMETER VipsPath
     libvips 的 bin 目录或 vips.exe 路径。缺省按 VIPS_HOME 与 PATH 查找。
@@ -238,6 +238,81 @@ function Add-ExifOrientation {
     [IO.File]::WriteAllBytes($TargetPath, $composed.ToArray())
 }
 
+function Add-XmpAndIptc {
+    # 手工往 JPEG 插 APP1/XMP 与 APP13/IPTC（libvips 命令行不能写这两类元数据）。
+    # 结构按 JPEG/Photoshop 资源块规范构造，供验证 --keep all 重编码不丢内容。
+    param([string]$SourcePath, [string]$TargetPath)
+
+    $newAppSegment = {
+        param([byte]$Marker, [byte[]]$Payload)
+        $length = $Payload.Length + 2
+        $list = [Collections.Generic.List[byte]]::new()
+        $list.Add(0xFF); $list.Add($Marker)
+        $list.Add([byte](($length -shr 8) -band 0xFF)); $list.Add([byte]($length -band 0xFF))
+        $list.AddRange($Payload)
+        return [byte[]]$list.ToArray()
+    }
+    $insertSegment = {
+        param([byte[]]$Jpeg, [byte[]]$Segment)
+        $list = [Collections.Generic.List[byte]]::new()
+        $list.Add($Jpeg[0]); $list.Add($Jpeg[1])
+        $list.AddRange($Segment)
+        $list.AddRange([byte[]]$Jpeg[2..($Jpeg.Length - 1)])
+        return [byte[]]$list.ToArray()
+    }
+
+    $xmp = @'
+<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+   <dc:title><rdf:Alt><rdf:li xml:lang="x-default">FBE-META-XMP-TITLE</rdf:li></rdf:Alt></dc:title>
+   <dc:subject><rdf:Bag><rdf:li>FBE-META-KEYWORD</rdf:li></rdf:Bag></dc:subject>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>
+'@
+    $app1 = [Collections.Generic.List[byte]]::new()
+    $app1.AddRange([Text.Encoding]::ASCII.GetBytes("http://ns.adobe.com/xap/1.0/" + [char]0))
+    $app1.AddRange([Text.Encoding]::UTF8.GetBytes($xmp))
+
+    $newIptcDataset = {
+        param([int]$Record, [int]$Dataset, [string]$Value)
+        $bytes = [Text.Encoding]::UTF8.GetBytes($Value)
+        $list = [Collections.Generic.List[byte]]::new()
+        $list.Add(0x1C); $list.Add([byte]$Record); $list.Add([byte]$Dataset)
+        $list.Add([byte](($bytes.Length -shr 8) -band 0xFF)); $list.Add([byte]($bytes.Length -band 0xFF))
+        $list.AddRange($bytes)
+        return [byte[]]$list.ToArray()
+    }
+    $iptc = [Collections.Generic.List[byte]]::new()
+    $iptc.AddRange([byte[]](& $newIptcDataset 2 5 "FBE-META-IPTC-TITLE"))
+    $iptc.AddRange([byte[]](& $newIptcDataset 2 25 "FBE-META-IPTC-KEYWORD"))
+    $iptc.AddRange([byte[]](& $newIptcDataset 2 120 "FBE-META-IPTC-CAPTION"))
+    $iptcBytes = $iptc.ToArray()
+
+    $app13 = [Collections.Generic.List[byte]]::new()
+    $app13.AddRange([Text.Encoding]::ASCII.GetBytes("Photoshop 3.0" + [char]0))
+    $app13.AddRange([Text.Encoding]::ASCII.GetBytes("8BIM"))
+    $app13.AddRange([byte[]](0x04, 0x04))
+    $app13.AddRange([byte[]](0x00, 0x00))
+    for ($i = 3; $i -ge 0; $i--) { $app13.Add([byte](($iptcBytes.Length -shr (8 * $i)) -band 0xFF)) }
+    $app13.AddRange($iptcBytes)
+    if (($iptcBytes.Length % 2) -eq 1) { $app13.Add(0) }
+
+    $jpeg = [IO.File]::ReadAllBytes($SourcePath)
+    $jpeg = [byte[]](& $insertSegment $jpeg ([byte[]](& $newAppSegment 0xE1 ([byte[]]$app1.ToArray()))))
+    $jpeg = [byte[]](& $insertSegment $jpeg ([byte[]](& $newAppSegment 0xED ([byte[]]$app13.ToArray()))))
+    [IO.File]::WriteAllBytes($TargetPath, $jpeg)
+}
+
+function Test-JpegContainsAscii([string]$Path, [string]$Text) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $asciiHaystack = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+    return $asciiHaystack.Contains($Text)
+}
+
 # ---------------------------------------------------------------------------
 # 调用主脚本与读取结果
 # ---------------------------------------------------------------------------
@@ -380,6 +455,36 @@ try {
         $tagsOk = (Get-FieldValue $outCamera "exif-ifd0-Make") -eq "HUAWEI" -and (Get-FieldValue $outCamera "exif-ifd0-Model") -eq "COR-AL10" -and (Get-FieldValue $outCamera "exif-ifd0-DateTime") -eq "2022:06:08 08:06:03"
         Add-Result "EXIF 方向" "重编码保留相机标签" "Make/Model/DateTime 三项原样保留" "$($kept.Count)/3 项（Make=$(Get-FieldValue $outCamera 'exif-ifd0-Make') / Model=$(Get-FieldValue $outCamera 'exif-ifd0-Model') / DateTime=$(Get-FieldValue $outCamera 'exif-ifd0-DateTime')）" $(if ($tagsOk) { "PASS" } else { "FAIL" })
         Add-Result "EXIF 方向" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
+    }
+
+    # =======================================================================
+    # 用例 3：XMP / IPTC 元数据重编码保留
+    # =======================================================================
+    Test-Case "XMP/IPTC 元数据" {
+        $dir = New-CaseDir "xmp-iptc"
+        $src = Join-Path $dir "src"
+        $out = Join-Path $dir "out"
+        $tmp = Join-Path $dir "tmp"
+        $base = New-RgbBase $tmp
+        $plain = Join-Path $tmp "plain.jpg"
+        Invoke-Vips @("jpegsave", $base.Rgb, (ConvertTo-VipsPath $plain), "--Q", "100") | Out-Null
+        Add-XmpAndIptc -SourcePath $plain -TargetPath (Join-Path $src "meta.jpg")
+
+        $srcHeader = Get-HeaderFields (Join-Path $src "meta.jpg")
+        $srcHasMeta = $srcHeader.ContainsKey("xmp-data") -and $srcHeader.ContainsKey("iptc-data") -and
+            (Test-JpegContainsAscii (Join-Path $src "meta.jpg") "FBE-META-XMP-TITLE") -and
+            (Test-JpegContainsAscii (Join-Path $src "meta.jpg") "FBE-META-IPTC-CAPTION")
+        Add-Result "XMP/IPTC 元数据" "样本同时带 XMP 与 IPTC" "xmp-data / iptc-data 存在且标记文本可读" "xmp-data=$(if ($srcHeader.ContainsKey('xmp-data')) { $srcHeader['xmp-data'] } else { '-' }) / iptc-data=$(if ($srcHeader.ContainsKey('iptc-data')) { $srcHeader['iptc-data'] } else { '-' })" $(if ($srcHasMeta) { "PASS" } else { "FAIL" })
+
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $outPath = Join-Path $out "meta.jpg"
+        $outHeader = Get-HeaderFields $outPath
+        $outHasMeta = $outHeader.ContainsKey("xmp-data") -and $outHeader.ContainsKey("iptc-data") -and
+            (Test-JpegContainsAscii $outPath "FBE-META-XMP-TITLE") -and
+            (Test-JpegContainsAscii $outPath "FBE-META-IPTC-TITLE") -and
+            (Test-JpegContainsAscii $outPath "FBE-META-IPTC-CAPTION")
+        Add-Result "XMP/IPTC 元数据" "重编码保留 XMP 与 IPTC 内容" "xmp-data / iptc-data 仍在，标题与说明文本不丢" "xmp-data=$(if ($outHeader.ContainsKey('xmp-data')) { $outHeader['xmp-data'] } else { '-' }) / iptc-data=$(if ($outHeader.ContainsKey('iptc-data')) { $outHeader['iptc-data'] } else { '-' })" $(if ($outHasMeta) { "PASS" } else { "FAIL" })
+        Add-Result "XMP/IPTC 元数据" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
     }
 } finally {
     $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count

@@ -1758,3 +1758,30 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - 4 秒合成样片端到端编码：退出码 0、mp4 产物非空、report CSV 与 JSONL 事件流存在、无路径错误：PASS。
 
 **文档**：`docs/ENV-VERIFICATION-MATRIX.md` §1 标为已验（V3.29.137），`docs/ARCHITECTURE-V3.30.md` §0 R4 与 `docs/ADR-V3.30.md` ADR-010 状态同步，`CHANGELOG.md` / `VERSION.txt` 记 V3.29.137。图片链路真机验证仍需在目标机有 libvips 时单独跑；exFAT、真实远端 SMB 等其它矩阵项仍待验。
+
+
+## V3.29.138 图片长路径修复与元数据/路径补测（2026-12-25）
+
+处理图片验证矩阵中的长路径、UNC、索引色 PNG 与 XMP/IPTC 缺口，并修复实测发现的长路径 bug。
+
+**实测发现与修复**：
+
+- **长路径 bug**：349 字符路径（含中文目录 + 8 层嵌套）下 `Compress-Image.ps1` 报 `FAILED 无法读取图片头：vipsheader.exe ... does not exist`。根因是 libvips 8.18 Windows 原生接口不自动支持 >MAX_PATH 路径；手工给绝对路径加 `\\?\` 前缀后 `vipsheader`/`vips` 均可正常读写。
+- `lib/image/ImageVips.ps1` 新增 `ConvertTo-VipsNativePath`：对长度 ≥240 的绝对路径参数加 `\\?\`（UNC 为 `\\?\UNC\`）前缀，短路径保持不变；`Invoke-VipsNative` 与 `Invoke-VipsHeader` 统一经它转换参数。修复后同一 349 字符路径样本 `SUCCESS`，产物落盘。
+
+**新增回归**：
+
+- `Test-Image-Filename.ps1` 新增“长路径（>260 字符）”用例（源路径长度、SUCCESS、产物落盘 3 项），10→13 项全 PASS。
+- `Test-Image-Metadata.ps1` 新增“XMP/IPTC 元数据”用例（样本带两类元数据、重编码后 XMP 标题 / IPTC 标题与说明仍在、退出码 3 项），11→14 项全 PASS；手工注入 APP1 XMP 与 APP13 Photoshop IPTC 资源块，重编码后 `xmp-data` / `iptc-data` 字节数与内容保持。
+- `Test-Image-Module-Split.ps1` 基线更新为 51 个函数（新增 `ConvertTo-VipsNativePath`），14/14 PASS。
+- 图片九脚本合计 171→177 项；`Test-Docs-Consistency.ps1` 151/151 PASS。
+
+**手工实测（暂未固化）**：
+
+- ICC：带 Windows sRGB profile 的 JPEG 重压后 `icc-profile-data` 保持 3144 字节。
+- UNC 环回：`\\localhost\C$` 路径下压缩 `SUCCESS`，再带 `-Overwrite` 重跑成功替换既有产物。
+- 索引色 PNG：libvips 把 8-bit palette PNG 解码为 8-bit sRGB 3/4 band，输出为 truecolor PNG（不保留调色板）；产物不更小时安全记 `SKIPPED_NOT_SMALLER`。
+
+**文档**：`docs/IMAGE-FORMAT-POLICY.md` §7、`docs/ENV-VERIFICATION-MATRIX.md` §1（XMP/IPTC 与长路径/UNC/索引色 PNG 改为部分已验）、`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`、`docs/CODE-MAP.md`、`README.md`、`CHANGELOG.md`、`VERSION.txt` 同步。
+
+**仍待验**：GainMap 元数据、1-bit PNG、真实远端 SMB 断链/重连与 Replace 不支持回退。

@@ -32,7 +32,7 @@ param(
     [string]$WorkRoot = "",
     [switch]$KeepArtifacts
 )
-# TEST-COUNT: 10
+# TEST-COUNT: 13
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -333,6 +333,30 @@ try {
         }
         Add-Result "怪文件名续跑" "产物未被重写" "字节不变" $(if ($changed.Count -eq 0) { "$($script:Cases.Count)/$($script:Cases.Count) 未变" } else { "变了：$($changed -join ',')" }) $(if ($changed.Count -eq 0) { "PASS" } else { "FAIL" })
         Add-Result "怪文件名续跑" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
+    }
+
+    # =======================================================================
+    # 用例 4：超过 MAX_PATH 的长路径（libvips 原生接口需要 \\?\ 前缀）
+    # =======================================================================
+    Test-Case "长路径（>260 字符）" {
+        $deep = Join-Path $WorkRoot "longpath"
+        for ($i = 1; $i -le 8; $i++) { $deep = Join-Path $deep ("长路径目录_" + ("x" * 28) + $i) }
+        $src = Join-Path $deep "src"
+        $out = Join-Path $deep "out"
+        [void][IO.Directory]::CreateDirectory($src)
+        [void][IO.Directory]::CreateDirectory($out)
+        $inputFile = Join-Path $src "long.jpg"
+        $baseFile = Join-Path $WorkRoot "long-base.jpg"
+        New-RgbJpeg $baseFile
+        Copy-Item -LiteralPath $baseFile -Destination $inputFile
+        Add-Result "长路径（>260 字符）" "源路径长度超过 MAX_PATH" "> 260 字符" "$($inputFile.Length) 字符" $(if ($inputFile.Length -gt 260) { "PASS" } else { "FAIL" })
+
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $row = Get-ReportRows $out | Where-Object File -eq "long.jpg"
+        $ok = $row -and ([string]$row.Status -eq "SUCCESS") -and $run.ExitCode -eq 0
+        Add-Result "长路径（>260 字符）" "长路径压缩成功" "SUCCESS / exit=0" "$(if ($row) { $row.Status } else { '(无记录)' }) / exit=$($run.ExitCode)" $(if ($ok) { "PASS" } else { "FAIL" })
+        $outputFile = Join-Path $out "long.jpg"
+        Add-Result "长路径（>260 字符）" "长路径产物落盘" "存在且大于 0 字节" $(if (Test-Path -LiteralPath $outputFile) { "$((Get-Item -LiteralPath $outputFile).Length) 字节" } else { "缺失" }) $(if ((Test-Path -LiteralPath $outputFile) -and ((Get-Item -LiteralPath $outputFile).Length -gt 0)) { "PASS" } else { "FAIL" })
     }
 } finally {
     $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count

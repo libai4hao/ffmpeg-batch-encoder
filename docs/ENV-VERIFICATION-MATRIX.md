@@ -24,9 +24,9 @@
 
 | 验证项 | 状态 | 证据 / 备注 |
 |---|---|---|
-| XMP / IPTC / GainMap 等元数据保留情况 | 待验 | 现有 `Test-Image-Metadata.ps1` 只覆盖 EXIF 常用标签与灰度/CMYK/alpha |
+| XMP / IPTC / GainMap 等元数据保留情况 | 部分（XMP/IPTC 已验，GainMap 待验） | `Test-Image-Metadata.ps1` 已新增合成样本 XMP APP1 + IPTC APP13 重编码保留用例（14 项全 PASS）；ICC 另做过 sRGB profile 手工复核（字节数保持 3144）；GainMap 仍需真实 HDR 素材 |
 | 超过 100MP 的超大图片 | 已验（V3.29.132 JPEG；V3.29.135 TIFF/PNG/缩放） | 见 §3.3：12000×9000（108MP）JPEG 8/8 SUCCESS + FULL_DECODE；V3.29.135 补测 108MP TIFF 直接写/缩放与 PNG→JPEG/缩放（2/2 SUCCESS）、48MP TIFF/PNG/EXIF 旋转/alpha flatten、24MP 16-bit、32-bit float 与 ICC 路径，均完成完整解码验证；大图仍以合成样本为主 |
-| 长路径、UNC、索引色 PNG | 待验 | |
+| 长路径、UNC、索引色 PNG | 部分（长路径已修复并进回归；UNC 环回与索引色 PNG 已验） | 2026-12-25 V3.29.138：>260 字符路径原会因 libvips 报不存在而 `FAILED`，已对长路径参数加 `\\?\` 前缀修复，`Test-Image-Filename.ps1` 新增长路径用例（13 项全 PASS）；`\\localhost\C$` UNC 环回下压缩、输出、`-Overwrite` 替换均 SUCCESS；8-bit 索引色 PNG 解码为 8-bit sRGB，输出 truecolor PNG（产物不更小时安全跳过）。真实远端 UNC 断链仍归 SMB 项待验 |
 | 大图片 × 多 Worker 内存曲线 | 已验（V3.29.135，JPEG/TIFF/PNG/旋转/缩放/16-bit） | 见 §3.3：V3.29.132 JPEG 曲线 48MP RGB 1/2/3 worker 整树峰值 251/532/621 MB；V3.29.135 按 TIFF/PNG/EXIF 旋转/缩放/16-bit 实测把公式从像素×8 校准为 `像素×通道×样本字节×2 + 96 MB`（最坏单 worker 约 1.1×原始栅格，留约 2 倍余量）：48MP RGB 估 370.7 MB、108MP RGB 估 714.0 MB（旧 2.51 GB 会把请求 4 钳到 1）、108MP 灰度 302.0 MB。本机约 10.4 GB 空闲下 108MP RGB 请求 4 不再被内存钳制；默认 `-MaxWorkers 1` 不变 |
 | HEIC / JXL / AVIF 真实素材验证 | 待验 | HEIC/JXL 当前明确不支持；AVIF 只有合成样本回归 |
 
