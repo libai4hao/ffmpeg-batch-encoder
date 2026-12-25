@@ -42,7 +42,7 @@
 | GpuUtilDownshift 对输出质量的影响评估 | 部分 | V3.29.127 起 RunReport 已把资源节流（`thermal-*` / `gpu-util-pause|wait|duty*`）与主动降质（`gpu-util-downshift` / `low-gain-retry`）分开计数并落 `settings-snapshot.json`；用真实片源量化降档前后 VMAF/SSIM/体积/速度仍待验 |
 | 完整解码校验线程三档对比（固定 4 / 固定 8 / 自动） | 已验（V3.29.132） | 见 §3.1：i5-13400F（16 逻辑核）上自动档归一化为 4 线程，峰值工作集 377.6 MB、耗时 13.38 s；固定 8 线程 554.0 MB / 9.82 s；FFmpeg 默认全核 849.6 MB / 9.06 s。默认保持资源优先，速度优先可显式 `-VerifyThreads 8` |
 | 源文件读锁本地 NTFS 与 SMB 共享实测 | 已验（V3.29.132） | 见 §3.2：`Test-Watchdog-Cancel-Lock.ps1`（当时 45 项，现 48 项）在本地 NTFS 与 `\\127.0.0.1\C$` 映射的 SMB 共享均全过；编码期写/删/改名被共享冲突挡住、读取正常，发布跳过二次哈希，结束后释放；源被写占用时记 `source-lock-unavailable` 并走既有失败/回退路径 |
-| `-OverlapVerify` 长片/多文件收益与资源开销 | 已验（V3.29.139 合成 1080p/4K 批；V3.29.143 4K60 60 s 长片） | 见 §3.4 补充：4 文件 AMF 批 sync 54.46 s → overlap 37.78 s（−30.6%），峰值工作集 589.1→655.4 MB（+11.2%）；60 s 4K60 2 文件长片 sync 126.93 s → overlap 96.42 s（−24.0%），峰值工作集 538.9→696.3 MB（+29.2%，编码 177.8 MB + 校验 289.8 MB 并存），输出总字节一致、2/2 SUCCESS；临时盘同时存在两个约 567 MB partial。真实电影长片（>10 分钟）仍未抽样 |
+| `-OverlapVerify` 长片/多文件收益与资源开销 | 已验（V3.29.139 合成 1080p/4K 批；V3.29.143 4K60 60 s 长片；V3.29.144 11 分钟 1080p24 合成长片） | 见 §3.4 补充：4 文件 AMF 批 sync 54.46 s → overlap 37.78 s（−30.6%），峰值工作集 589.1→655.4 MB（+11.2%）；60 s 4K60 2 文件长片 sync 126.93 s → overlap 96.42 s（−24.0%），峰值工作集 538.9→696.3 MB（+29.2%）；11 分钟 1080p24 合成 2 文件长片 sync 194.41 s → overlap 156.88 s（−19.3%），峰值工作集 391.6→416.1 MB（+6.3%）；三次输出总字节均一致、全部 SUCCESS，重叠期临时盘需容纳两个最大 partial。11 分钟为 `testsrc2` 合成源，真实电影长片（>10 分钟）仍未抽样 |
 
 ### 3.1 完整解码校验线程三档实测（V3.29.132，2026-12-24）
 
@@ -58,6 +58,9 @@
 | FFmpeg 默认（对照） | 0（不传 `-threads`） | 9.06 s | 70.53 s | 849.6 MB | 7.76 |
 
 **结论**：当前默认自动档在 13400F 上等于 4 线程，峰值工作集比 8 线程低约 47%、比 FFmpeg 全核低约 56%，进程 CPU 总时间少约 28% / 46%，代价是耗时多约 37% / 48%。默认保持 4 线程符合资源优先定位；需要缩短校验停顿时可显式 `-VerifyThreads 8` 作折中，不建议默认使用 `-VerifyThreads 0`（全核）。
+
+**V3.29.144 补充（120 秒 4K60 HEVC AMF 输出）**：对 `.tmp-matrix\run-ctl-gpu\heavy4k.hevc.mp4`（3840×2160 60 fps HEVC + AAC + mjpeg 封面，120.0 s，611,090,703 B，8-bit AMF 输出）按同一 `VideoVerify` 命令实测 `-threads 4` / `-threads 8` / 不传 `-threads`（FFmpeg 全核）：无采样轮墙钟 31.8 / 31.43 / 33.32 s，CPU 总时间 106.03 / 113.25 / 123.12 s；20 ms 采样轮墙钟 42.76 / 43.71 / 41.86 s，CPU 138.75 / 155.94 / 154.59 s，峰值工作集 174.9 / 299.5 / 546.7 MB（约 1.7× / 3.1×）。该 8-bit 4K60 样本上三档墙钟几乎无差异（采样轮约 42–44 s、无采样轮约 31–33 s），但 8 线程与全核峰值工作集成倍上升，默认保持 4 线程的资源优先取舍不变；本轮 `-v error` 未打印实际生效线程数，线程数仅由参数位置推定。
+
 ### 3.2 源文件读锁本地 NTFS 与 SMB 共享实测（V3.29.132，2026-12-24）
 
 **环境**：DESKTOP-QNJBKK8，Windows 11；本地 NTFS 用 `C:\Users\li\AppData\Local\Temp\` 下的独立空目录；SMB 共享用 `net use X: \\127.0.0.1\C$ /persistent:no` 映射本机默认管理共享（Windows SMB 环回，走 SMB 重定向器与服务端共享模式检查；不是独立远端 NAS）。
@@ -191,6 +194,21 @@
 首文件 `verifySeconds` 29.44 s 藏进第二文件 32.92 s 编码期（提前发布在第二文件约第 30 s 触发）；第二文件自身校验 23.75 s 仍在编码后。结论：长片下重叠收益由“较短文件校验”变为 `min(上一文件校验, 下一文件编码)`，两文件批理论收益约 21–24%，文件数更多时趋近“编码总和 + 末文件校验”；峰值内存因编码 + 校验两进程并存上升约三成，临时盘需容纳两个最大 partial（本例约 2×567 MB）。默认仍保持关闭。
 
 **真实控制台 Ctrl+C 收口实测（V3.29.143）**：用 `CREATE_NEW_CONSOLE` 启动真实控制台下的 `pwsh -File Compress-Video.ps1 ... -OverlapVerify`（2 个 4K60 60 s 文件）；收到 `overlap-verify-start` 后 3 s（此时同时存在编码 ffmpeg 176.6 MB 与校验 ffmpeg 289.2 MB）通过 `AttachConsole` + `GenerateConsoleCtrlEvent(CTRL_C_EVENT)` 发送真实控制台 Ctrl+C：52.9 s 内退出（exit 0），CSV 两行均为 `ABORTED/interrupted`（待校验 `ctrl-a.mp4` 一行存在、编码中 `ctrl-b.mp4` 一行存在），记录 `overlap-verify-aborted` / `batch-aborted`，summary `aborted=true`；输出目录为空，partial / `verify-async-*` 残留 0，ffmpeg/ffprobe 残留 0。
+
+**11 分钟 1080p24 合成长片实测（V3.29.144，2026-12-26）**：用 `testsrc2` + `sine` 生成 `.tmp-long10\src\long10-a.mp4`（1920×1080 24 fps H.264/AAC，660.0 s，903,379,478 B；`libx264 -preset ultrafast -crf 28 -g 48`），硬链接为 2 个输入文件；命令同 §3.4（`-Profile movie -Encoder auto -Preset medium -MinGainPercent 0 -LowGainRetries 0 -Thumbnail none -NoProgress -NoColor -ExitWithCode -VerifyThreads 4`），每 100 ms 采样进程树工作集。同步与重叠两次运行均使用 AMF HEVC（`amf-hevc`），输出总字节逐字节一致（1,361,725,948 B，每份 680,862,974 B，2/2 SUCCESS，无 partial 残留）。
+
+| 指标 | 同步校验（默认） | `-OverlapVerify` | 变化 |
+|---|---:|---:|---:|
+| 包装墙钟 | 194.41 s | 156.88 s | **−19.3%** |
+| 批内部耗时 `elapsedSeconds` | 193.41 s | 155.97 s | −19.4% |
+| 编码合计 `totalEncodeSeconds` | 83.68 s（41.76 / 41.92） | 97.95 s（49.15 / 48.80） | +17.1%（编码/校验争用） |
+| 校验合计 `totalVerifySeconds` | 101.67 s | 101.16 s | −0.5% |
+| `verifySharePercent` | 54.9% | 50.8% | — |
+| 峰值工作集（pwsh + ffmpeg 家族） | 391.6 MB（pwsh 274.6 + ffmpeg 117.0） | 416.1 MB（pwsh 222.4 + 编码 ffmpeg 69.2 + 校验 ffmpeg 124.5） | **+6.3%** |
+| 临时盘峰值（两个待校验/编码 partial） | — | 1,298.6 MB（约 2×650 MB） | 需两个最大输出空间 |
+| 输出总字节 | 1,361,725,948 B | 1,361,725,948 B | 一致 |
+
+超过 10 分钟的合成片已覆盖：重叠墙钟下降约 19.3%，接近两文件批 `min(首文件校验 50.8 s, 次文件编码 41.9 s)` 的理论收益；代价是编码阶段因与校验并行争用变慢约 17%，峰值工作集小幅上升 6.3%，临时盘同时存在两个约 650 MB partial。首次重叠尝试首文件在 10:17 处遇 `hevc_amf` `SubmitInput() failed with error 17` 自动回退 x265（已中止，未产出结果），同命令重试成功；该 AMF 报错仅出现一次、未定位根因。结论：合成长片（非真实电影码流）已验证重叠流水线在 >10 分钟文件上工作并保持输出一致、资源增量可控；真实电影长片仍待用户片源补测。
 
 ### 3.5 真实远端 SMB 发布、断链与恢复实测（V3.29.139，2026-12-25）
 

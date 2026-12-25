@@ -1919,3 +1919,24 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 ### 三、文档
 
 - `docs/ENV-VERIFICATION-MATRIX.md` §3.4 与状态行、`README.md`、`CHANGELOG.md`、`VERSION.txt`、`docs/REVIEW-HISTORY.md` 同步；实测临时目录经回收站清理。
+
+## V3.29.144 -OverlapVerify 11 分钟合成片与 -VerifyThreads 非默认档补测（2026-12-26）
+
+补齐 V3.29.143 留下的“>10 分钟长片”和“`-VerifyThreads` 非默认档”两项实测，不动代码。
+
+### 一、11 分钟 1080p24 合成长片
+
+- **样本**：`testsrc2` + `sine` 生成 `.tmp-long10\src\long10-a.mp4`（1920×1080 24 fps H.264/AAC，660.0 s，903,379,478 B，`libx264 -preset ultrafast -crf 28 -g 48`），硬链接为 2 个输入文件；命令同 §3.4（`-Profile movie -Encoder auto -Preset medium -MinGainPercent 0 -LowGainRetries 0 -Thumbnail none -NoProgress -NoColor -ExitWithCode -VerifyThreads 4`）。
+- **结果**：同步 vs `-OverlapVerify` 包装墙钟 194.41 → 156.88 s（−19.3%），批内部耗时 193.41 → 155.97 s，编码合计 83.68 → 97.95 s（+17.1%，编码/校验争用），校验合计 101.67 → 101.16 s（−0.5%），`verifySharePercent` 54.9% / 50.8%，峰值工作集 391.6 → 416.1 MB（+6.3%，重叠时 pwsh 222.4 + 编码 ffmpeg 69.2 + 校验 ffmpeg 124.5），临时盘重叠峰值 1,298.6 MB（约 2×650 MB partial）；输出总字节均 1,361,725,948 B（每份 680,862,974 B），2/2 SUCCESS，无 partial 残留。
+- **收益解释**：两文件批理论上限约 `min(首文件校验 50.8 s, 次文件编码 41.9 s)≈41.9 s`，实测省 37.53 s，接近上限；与 60 s 4K60 长片的 −24.0% 相比，11 分钟样本编码/校验都变长，编码受并行争用 +17%，因此相对收益回落到 −19.3%，但绝对值节省更大。
+- **异常说明**：首次重叠尝试首文件在 10:17 处遇 `hevc_amf` `SubmitInput() failed with error 17`，按既有策略自动回退 x265（已中止，未产出结果）；同命令重试成功。该 AMF 报错仅出现一次、未定位根因，与重叠逻辑无直接证据关联。
+
+### 二、`-VerifyThreads` 非默认档 120 秒 4K60 曲线
+
+- **样本**：`.tmp-matrix\run-ctl-gpu\heavy4k.hevc.mp4`（3840×2160 60 fps HEVC + AAC + mjpeg 封面，120.0 s，611,090,703 B，8-bit AMF 输出），按 `VideoVerify` 同命令 `ffmpeg -nostdin -v error -xerror [-threads N] -i sample -map 0:v:0 -map 0:a? -f null NUL` 分别测 4 / 8 / 不传 `-threads`（FFmpeg 全核）。
+- **结果**：无采样轮墙钟 31.8 / 31.43 / 33.32 s，CPU 总时间 106.03 / 113.25 / 123.12 s；20 ms 采样轮墙钟 42.76 / 43.71 / 41.86 s，CPU 138.75 / 155.94 / 154.59 s，峰值工作集 174.9 / 299.5 / 546.7 MB（约 1.7× / 3.1×）。
+- **结论**：该 8-bit 4K60 样本上三档墙钟几乎无差异（采样轮约 42–44 s、无采样轮约 31–33 s），8 线程与全核只增加内存/CPU 开销，默认 4 线程的资源优先取舍不变；`-v error` 未打印实际生效线程数，线程数仅由参数位置推定。
+
+### 三、文档
+
+- `docs/ENV-VERIFICATION-MATRIX.md` §3.1/§3.4 与状态行、`README.md`、`CHANGELOG.md`、`VERSION.txt`、`docs/REVIEW-HISTORY.md` 同步；无代码/测试契约变更；`.tmp-long10` 实测临时目录经回收站清理，`.tmp-matrix` 保留。
