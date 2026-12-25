@@ -13,10 +13,15 @@ name: release
 # 收窄到只剩官方 action。
 # 产物形状与本地手工发布一致：Publish-Queue.ps1 -SelfContained -Zip -Force。
 # zip 直接从 staging 目录压缩，不含本机专属的 fbe-repo.txt（换机器用 FBE_REPO 或 --repo 指回仓库）。
+# 纯文档 push（docs/** 与任意目录下的 *.md）不重新出包；paths-ignore 只对分支 push 生效，tag push 不做路径过滤，
+# v* tag（版本必须等于 VERSION.txt）照常发 Release。
 on:
   push:
     branches: [main]
     tags: ['v*']
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
   workflow_dispatch:
 
 # 同一 ref 不并发：两个 run 同时往同一个 Release 传附件会互相覆盖。

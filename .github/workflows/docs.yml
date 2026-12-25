@@ -1,0 +1,32 @@
+name: docs
+
+# 纯文档 push 的轻量门禁：pipeline.yml 与 release.yml 对 docs/** 与 **/*.md 走 paths-ignore，
+# 只改文档时不占 20 分钟自托管全量流水线、也不重新出包；文档契约（Test-Docs-Consistency.ps1）
+# 在这里用 GitHub 托管 runner 补跑（pwsh 7 只读仓库文件，几秒钟）。动到代码的 push 仍由
+# pipeline.yml 的全量流水线跑同一份文档契约。
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - '**/*.md'
+  workflow_dispatch:
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: 文档契约（Test-Docs-Consistency.ps1）
+        shell: pwsh
+        run: pwsh -NoProfile -NonInteractive -File .\Test-Docs-Consistency.ps1

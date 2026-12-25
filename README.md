@@ -311,9 +311,9 @@ cd ffmpeg-batch-encoder
 5. **Tests**：逐个跑 `Test-*.ps1`，每个都是独立 pwsh 子进程 + 1200 秒超时（`-TestTimeoutSeconds`），日志与 `summary.tsv` 落在 `-LogRoot`（默认 `%TEMP%\fbe-pipeline-<时间戳>`）。判定看输出里的 `[PASS]` / `[FAIL]` 与异常痕迹，**不看退出码**——多数测试脚本不调 `exit`，退出码是内部最后一次原生调用的（`Test-Thermal-Guard.ps1` 断言全绿也返回 64）。
 6. **Publish**：`Publish-Queue.ps1`（文档契约 → publish → 冒烟自检 → 安装 → 安装后自检），固定带 `-Force`：流水线要能重复跑，而它的 `-Force` 只替换同名文件、不动安装目录里不认识的文件（例如 `.fbe-queue` 状态目录）。
 
-默认 fail-fast（第一个失败阶段就停、退出码非 0），`-KeepGoing` 跑完所有阶段再汇总。CI 侧是 `.github/workflows/pipeline.yml`：push 到 `main` 与手动触发时，在**自托管 Windows runner** 上跑 `Invoke-Pipeline.ps1 -SkipPublish` 并上传日志。不用 GitHub 托管 runner 是因为测试依赖本机 vips / ffmpeg / .NET SDK 10；自托管机器也只接 `push` 与 `workflow_dispatch`，不接 `pull_request`（fork 的 PR 等于在你的机器上执行外部代码）。纯文档改动（`docs/**` 与根目录 `*.md`）走 `paths-ignore` 不触发，改完文档需补跑文档契约时用手动触发；动到代码的 push 照常跑全量流水线（含文档契约）。
+默认 fail-fast（第一个失败阶段就停、退出码非 0），`-KeepGoing` 跑完所有阶段再汇总。CI 侧是 `.github/workflows/pipeline.yml`：push 到 `main` 与手动触发时，在**自托管 Windows runner** 上跑 `Invoke-Pipeline.ps1 -SkipPublish` 并上传日志。不用 GitHub 托管 runner 是因为测试依赖本机 vips / ffmpeg / .NET SDK 10；自托管机器也只接 `push` 与 `workflow_dispatch`，不接 `pull_request`（fork 的 PR 等于在你的机器上执行外部代码）。纯文档改动（`docs/**` 与任意目录下的 `*.md`）走 `paths-ignore` 不触发全量流水线，改由 `.github/workflows/docs.yml` 在 GitHub 托管 `windows-latest` 上只跑 `Test-Docs-Consistency.ps1`（几秒钟）；动到代码的 push 照常跑全量流水线（含文档契约），需要全量时也可手动触发。
 
-**出包走另一条流水线**：`.github/workflows/release.yml`，托管 `windows-latest`。push 到 `main` / tag `v*` / 手动触发时跑 `Publish-Queue.ps1 -SelfContained -Zip -Force`，把 `fbe-queue-<版本>-win-x64.zip` 作为 Actions artifact 留存；tag 上再发一条 GitHub Release（同名 Release 已存在就只覆盖附件，重跑幂等）。tag 名必须等于 `v<VERSION.txt>`，对不上直接失败。打包只依赖 .NET SDK 10，不碰 vips / ffmpeg，所以不必占自托管机器。
+**出包走另一条流水线**：`.github/workflows/release.yml`，托管 `windows-latest`。push 到 `main` / tag `v*` / 手动触发时跑 `Publish-Queue.ps1 -SelfContained -Zip -Force`，把 `fbe-queue-<版本>-win-x64.zip` 作为 Actions artifact 留存；tag 上再发一条 GitHub Release（同名 Release 已存在就只覆盖附件，重跑幂等）。tag 名必须等于 `v<VERSION.txt>`，对不上直接失败。纯文档 push（`docs/**`、`**/*.md`）不重新出包；路径过滤只作用于分支 push，tag push 照常触发。打包只依赖 .NET SDK 10，不碰 vips / ffmpeg，所以不必占自托管机器。
 
 ### 构建与发布队列前端（`Publish-Queue.ps1`，V3.29.6）
 
