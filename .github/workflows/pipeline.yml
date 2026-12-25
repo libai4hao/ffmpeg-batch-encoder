@@ -2,9 +2,14 @@ name: pipeline
 
 # 只在 push 到 main 与手动触发时跑。测试依赖本机 vips / ffmpeg / dotnet SDK 10，
 # 所以用自托管 Windows runner；自托管机器不接 pull_request（fork 的 PR 等于在你的机器上执行外部代码）。
+# 纯文档改动（docs/** 与 *.md）不触发：全量流水线约 20 分钟，连续提交文档往往在跑完前就被下一次 push 取消，
+# 只白白占用自托管 runner。动到代码的 push 仍会跑 Test-Docs-Consistency，手动触发可补跑文档门禁。
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
   workflow_dispatch:
 
 concurrency:
