@@ -243,6 +243,39 @@ function Get-ImageProbe([string]$Path) {
         $parsedPages = 0
         if ([int]::TryParse([string]$fields["n-pages"], [ref]$parsedPages)) { $pages = $parsedPages }
     }
+    $hasGainMap = $false
+    $loader = [string]$fields["vips-loader"]
+    if ($loader -match 'jpeg') {
+        # V3.29.140：真实 Adobe Camera Raw GainMap JPEG 实测发现 libvips 8.18.8 重编码会丢掉
+        # 追加的增益图 JPEG（MPF）并把 hdrgm 参数剥得只剩 Version=1.0。这里只扫描 JPEG 头部
+        # 元数据段（APP1 XMP / APP2/MPF 都在 SOS 之前，1 MB 足以覆盖），发现增益图标记由
+        # 调用方保护性跳过，绝不把 HDR 图静默压成普通 SDR。
+        try {
+            $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+            try {
+                $limit = [int][Math]::Min(1048576L, $stream.Length)
+                if ($limit -gt 0) {
+                    $buffer = New-Object byte[] $limit
+                    $offset = 0
+                    while ($offset -lt $limit) {
+                        $read = $stream.Read($buffer, $offset, $limit - $offset)
+                        if ($read -le 0) { break }
+                        $offset += $read
+                    }
+                    if ($offset -gt 0) {
+                        $head = [Text.Encoding]::Latin1.GetString($buffer, 0, $offset)
+                        if ($head -match 'hdrgm:(GainMapMax|HDRCapacityMax)' -or
+                            $head -match 'urn:iso:std:iso:ts:21496:-1' -or
+                            $head -match 'Item:Semantic\s*=\s*"GainMap"') {
+                            $hasGainMap = $true
+                        }
+                    }
+                }
+            } finally {
+                $stream.Dispose()
+            }
+        } catch { }
+    }
     return [pscustomobject]@{
         Ok = $true
         Path = $Path
@@ -253,9 +286,10 @@ function Get-ImageProbe([string]$Path) {
         Interpretation = $interpretation
         Orientation = $orientation
         Pages = $pages
-        Loader = [string]$fields["vips-loader"]
+        Loader = $loader
         HasIcc = $fields.ContainsKey("icc-profile-data")
         HasAlpha = (Get-AlphaFromHeader $interpretation $bands)
+        HasGainMap = $hasGainMap
         Error = ""
     }
 }

@@ -33,6 +33,19 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             return $gateRow
         }
     }
+    # V3.29.140：GainMap/UltraHDR JPEG 保护性跳过（策略见方案 §6.2）。
+    # 真实 Adobe Camera Raw 样本实测：libvips 8.18.8 用 --keep all 重编码后会丢掉 MPF 增益图
+    # 与 hdrgm 数值，只留 hdrgm:Version=1.0；不如不改源，明确标 SKIPPED_POLICY_PASSTHROUGH。
+    if ($probe.HasGainMap) {
+        $gainMapReason = "检测到 HDR GainMap 元数据（hdrgm/MPF 或 ISO 21496-1）；libvips 重编码会丢失增益图，首版保护性跳过（源文件不动）"
+        $gainMapRow = New-ProbeGateRow -Item $item -Probe $probe -Status "SKIPPED_POLICY_PASSTHROUGH" -Reason $gainMapReason -TargetFormat $Entry.TargetFormat
+        Write-Log "跳过（GainMap）：$($item.RelativePath)：$gainMapReason" "WARN" "file-skipped-gainmap" @{
+            source = $item.File.FullName
+            status = "SKIPPED_POLICY_PASSTHROUGH"
+            reason = $gainMapReason
+        }
+        return $gainMapRow
+    }
     $target = Get-ImageOutputTarget $item
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $row = New-Row $item "FAILED" ""

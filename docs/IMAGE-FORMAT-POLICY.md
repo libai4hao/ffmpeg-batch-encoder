@@ -277,7 +277,7 @@ vips -l dcrawload → 注册，覆盖 3fr/ari/arw/cap/cr2/cr3/crw/dcr/dng/erf/ff
 
 以下没测，不要在实现或文档里当成"已验证"：
 
-1. **GainMap 元数据保留**：XMP/IPTC 已由合成样本覆盖（`Test-Image-Metadata.ps1`），EXIF/ICC 已有复核；GainMap 仍需真实 HDR 素材验证。
+1. **GainMap/UltraHDR JPEG 重编码保留**：真实 Adobe Camera Raw 增益图样片实测（V3.29.140）确认 libvips 8.18.8 用 `keep=all` 重编码会丢 MPF 增益图与 `hdrgm` 数值（只剩 `hdrgm:Version=1.0`），所以当前不重压：`Get-ImageProbe.HasGainMap` 命中即 `SKIPPED_POLICY_PASSTHROUGH` + `file-skipped-gainmap`、不改源文件、不产出普通 SDR 图；`Test-Image-Metadata.ps1` 25 项覆盖保护性跳过。把增益图与 MPF 一起重写进新 JPEG 的"重压保留"仍未实现。XMP/IPTC/EXIF/ICC 保留已覆盖。
 2. **HEIC / JXL / AVIF 的真实解码质量**：只做了"能不能开、能不能存"，没做像素比对。
 3. **超大图**（>100 MP）、16-bit CMYK、分离色调 TIFF 的峰值内存与耗时（16-bit 缩放位深保持已由 V3.29.136 覆盖）。
 4. **1-bit PNG 与索引色 PNG**：8-bit 索引色 PNG 已实测：libvips 解码为 8-bit sRGB 3/4 band，输出为 truecolor PNG、不保留调色板；产物不更小时安全记 `SKIPPED_NOT_SMALLER`。1-bit PNG 仍未验。

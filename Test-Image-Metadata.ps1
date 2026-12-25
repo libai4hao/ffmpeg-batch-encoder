@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 20
+# TEST-COUNT: 25
 
 <#
 .SYNOPSIS
@@ -16,8 +16,10 @@
        产物里的 orientation 归一成 1；
     5. 手工注入的 XMP APP1 与 IPTC APP13 元数据经 `--keep all` 重编码后仍存在且内容不丢。
 
-    不覆盖：ICC 配置文件保真（另做过 sRGB ICC 手工复核，字节数保持一致，尚未固化为用例）、GainMap
-    （需要真实带 GainMap 的 HDR 素材）、16-bit（已由 Test-Image-Regression.ps1 覆盖）。
+    不覆盖：ICC 配置文件保真（另做过 sRGB ICC 手工复核，字节数保持一致，尚未固化为用例）、16-bit（已由 Test-Image-Regression.ps1 覆盖）。
+    GainMap 行为：合成 XMP 样本验证"检测到增益图标记即保护性跳过"；另用两张真实 Adobe Camera Raw 增益图
+    JPEG（Greg Benz 公开样片）手工实测过，libvips 8.18.8 重编码会丢掉 MPF 增益图与 hdrgm 数值，
+    因此策略是不改源并记 SKIPPED_POLICY_PASSTHROUGH（真实样片有版权，未入库）。
 
 .PARAMETER VipsPath
     libvips 的 bin 目录或 vips.exe 路径。缺省按 VIPS_HOME 与 PATH 查找。
@@ -307,6 +309,38 @@ function Add-XmpAndIptc {
     [IO.File]::WriteAllBytes($TargetPath, $jpeg)
 }
 
+function Add-GainMapXmp {
+    # 往 JPEG 的 SOI 之后插一个带 GainMap 标记的 APP1/XMP 段，模拟 Adobe/UltraHDR 的 hdrgm 元数据。
+    param([string]$SourcePath, [string]$TargetPath)
+
+    $xmp = @'
+<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/"
+   hdrgm:Version="1.0" hdrgm:GainMapMax="3.0" hdrgm:HDRCapacityMax="2.0"/>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>
+'@
+    $payload = [Collections.Generic.List[byte]]::new()
+    $payload.AddRange([Text.Encoding]::ASCII.GetBytes("http://ns.adobe.com/xap/1.0/" + [char]0))
+    $payload.AddRange([Text.Encoding]::UTF8.GetBytes($xmp))
+    $payloadBytes = $payload.ToArray()
+    $length = $payloadBytes.Length + 2
+    $segment = [Collections.Generic.List[byte]]::new()
+    $segment.Add(0xFF); $segment.Add(0xE1)
+    $segment.Add([byte](($length -shr 8) -band 0xFF)); $segment.Add([byte]($length -band 0xFF))
+    $segment.AddRange($payloadBytes)
+
+    $jpeg = [IO.File]::ReadAllBytes($SourcePath)
+    $composed = [Collections.Generic.List[byte]]::new()
+    $composed.Add($jpeg[0]); $composed.Add($jpeg[1])
+    $composed.AddRange($segment.ToArray())
+    $composed.AddRange([byte[]]$jpeg[2..($jpeg.Length - 1)])
+    [IO.File]::WriteAllBytes($TargetPath, $composed.ToArray())
+}
+
 function Test-JpegContainsAscii([string]$Path, [string]$Text) {
     $bytes = [IO.File]::ReadAllBytes($Path)
     $asciiHaystack = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
@@ -531,6 +565,39 @@ try {
         Add-Result "CMYK 格式转换记录" "事件流有朴素转换事件" "color-conversion-naive-cmyk" "$(if ($hasEvent) { '存在' } else { '缺失' })" $(if ($hasEvent) { "PASS" } else { "FAIL" })
 
         Add-Result "CMYK 格式转换记录" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
+    }
+
+    # =======================================================================
+    # 用例 5：GainMap JPEG 保护性跳过（不重压、不丢增益图）
+    # =======================================================================
+    Test-Case "GainMap JPEG 保护性跳过" {
+        $dir = New-CaseDir "gainmap-skip"
+        $src = Join-Path $dir "src"
+        $out = Join-Path $dir "out"
+        $tmp = Join-Path $dir "tmp"
+        $base = New-RgbBase $tmp
+        $plain = Join-Path $tmp "plain.jpg"
+        Invoke-Vips @("jpegsave", $base.Rgb, (ConvertTo-VipsPath $plain), "--Q", "100") | Out-Null
+        $srcFile = Join-Path $src "hdr-gainmap.jpg"
+        Add-GainMapXmp -SourcePath $plain -TargetPath $srcFile
+
+        $hasMarker = Test-JpegContainsAscii $srcFile "hdrgm:GainMapMax"
+        Add-Result "GainMap 保护" "样本可检出 GainMap 标记" "hdrgm:GainMapMax 存在" $(if ($hasMarker) { "存在" } else { "缺失" }) $(if ($hasMarker) { "PASS" } else { "FAIL" })
+
+        $run = Invoke-Compress @("-InputPath", $src, "-OutputPath", $out, "-LogDirectory", (Join-Path $out "_logs"), "-Profile", "photo", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $rows = @(Get-ReportRows $out)
+        $statusOk = ($rows.Count -eq 1 -and [string]$rows[0].Status -eq "SKIPPED_POLICY_PASSTHROUGH")
+        Add-Result "GainMap 保护" "状态为策略直通跳过" "SKIPPED_POLICY_PASSTHROUGH" "$(if ($rows.Count -gt 0) { $rows[0].Status } else { '(无记录)' })" $(if ($statusOk) { "PASS" } else { "FAIL" })
+
+        $noOutput = -not (Test-Path -LiteralPath (Join-Path $out "hdr-gainmap.jpg"))
+        Add-Result "GainMap 保护" "不产出压缩产物（源文件保持原样）" "输出目录无 hdr-gainmap.jpg" $(if ($noOutput) { "无产物" } else { "产物存在" }) $(if ($noOutput) { "PASS" } else { "FAIL" })
+
+        $eventsFile = Get-ChildItem -LiteralPath (Join-Path $out "_logs") -Filter "events-image-*.jsonl" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+        $hasEvent = $false
+        if ($eventsFile) { $hasEvent = $null -ne (Select-String -LiteralPath $eventsFile.FullName -SimpleMatch "file-skipped-gainmap" -Quiet) }
+        Add-Result "GainMap 保护" "事件流有 GainMap 跳过事件" "file-skipped-gainmap" "$(if ($hasEvent) { '存在' } else { '缺失' })" $(if ($hasEvent) { "PASS" } else { "FAIL" })
+
+        Add-Result "GainMap 保护" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
     }
 } finally {
     $pass = @($script:Results | Where-Object Verdict -eq "PASS").Count

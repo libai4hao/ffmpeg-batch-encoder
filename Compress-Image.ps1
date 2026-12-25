@@ -840,6 +840,10 @@ foreach ($item in $items) {
         $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_UNSUPPORTED_FORMAT"; Reason = "首版不支持 $magic 输入（见方案 §4.1）"; Probe = $probe; TargetFormat = ""; ContainerFormat = $magic })
         continue
     }
+    if ($probe.HasGainMap) {
+        $work.Add([pscustomobject]@{ Item = $item; Status = "SKIPPED_POLICY_PASSTHROUGH"; Reason = "检测到 HDR GainMap 元数据（hdrgm/MPF 或 ISO 21496-1）；libvips 重编码会丢失增益图，首版保护性跳过（源文件不动）"; Probe = $probe; TargetFormat = ""; ContainerFormat = $magic })
+        continue
+    }
 
     $work.Add([pscustomobject]@{ Item = $item; Status = ""; Reason = ""; Probe = $probe; TargetFormat = $resolvedTargetFormat; ContainerFormat = $magic })
 }

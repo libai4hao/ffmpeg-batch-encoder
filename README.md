@@ -72,7 +72,7 @@
 - `Test-Image-Format-Safety.ps1`：动图/多页（GIF、动画 WebP、注入 acTL 的 APNG）整体跳过、零字节与截断不产半成品、尾部垃圾仍可完整解码、伪装扩展名在编码前拦下、APNG 判定无法确认时 fail-closed、输出卷磁盘预检，25 项断言（含 `-RequireCompleteFile` 的 5 项）
 - `Test-Image-Filename.ps1`：中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录/全角句点伪扩展名/超过 260 字符长路径，13 项断言（含怪文件名的幂等续跑）
 - `Test-Image-Source-Output.ps1`：图片源目录输出回归——`-OutputMode external|source` 参数定义、external 行为不变（镜像结构 + `<base>.<ext>`）、source 产物落源文件父目录命名 `<base>.optimized.<ext>`、sidecar 记 `outputMode=source`、重跑 `.optimized.*` 不进候选且既有产物判 `SKIPPED_EXISTS` 字节不变、source 与 `-OutputPath` 同传被拒、`photo.jpg`/`photo.jpeg` 同映射冲突在编码前整批终止、显式传入 `.optimized.` 产物被拒绝、重叠输入根按完整路径去重、source 模式按输入根抢锁（被占用时整批 `SKIPPED_LOCKED` 且零产物、释放后恢复产出），27 项断言
-- `Test-Image-Metadata.ps1`：灰度保持 1 band、CMYK 不自动转 sRGB、alpha 保留且报表标 `HasAlpha`、EXIF Orientation=6 被 autorot 摆正并归一为 1、重编码后相机标签（Make/Model/DateTime）原样保留、XMP/IPTC 元数据重编码不丢，以及 CMYK 直通不记转换、显式换格式时 manifest/summary/事件记录 `naive-cmyk-to-srgb`，20 项断言
+- `Test-Image-Metadata.ps1`：灰度保持 1 band、CMYK 不自动转 sRGB、alpha 保留且报表标 `HasAlpha`、EXIF Orientation=6 被 autorot 摆正并归一为 1、重编码后相机标签（Make/Model/DateTime）原样保留、XMP/IPTC 元数据重编码不丢，CMYK 直通不记转换、显式换格式时 manifest/summary/事件记录 `naive-cmyk-to-srgb`，以及 GainMap JPEG 保护性跳过（`SKIPPED_POLICY_PASSTHROUGH` + `file-skipped-gainmap`、无产物、退出码 0），25 项断言
 - `Test-Image-Timeout.ps1`：用 csc 现编 vips 桩模拟挂死，验证每文件超时终止、批次不中断、不留半成品与孤儿进程，8 项断言
 - `Test-Image-Tiff.ps1`：TIFF 作为输入格式——单页 8 位/灰度/alpha/CMYK/16 位默认落 PNG 且位深与通道符合预期、多页整份跳过、显式 `-TargetFormat JPEG` 仍受 alpha 底色规则约束、`.TIFF` 大小写与"TIFF 扩展名 + JPEG 内容"的伪装，21 项断言
 - `Test-Image-Bmp.ps1`：BMP 作为输入格式——手写 1/8/24/32 位 BITMAPINFOHEADER，验证默认落 PNG、正负高度两种行序产出逐字节相同、32 位 alpha 值与 `HasAlpha`、显式 JPEG 的底色约束与 `.BMP` 伪装，17 项断言
@@ -1058,7 +1058,7 @@ D:\Encoded\Movies\
 - **同格式重压不变小就不发布**：源已经很省时（截图转 PNG）产物可能更大，记 `SKIPPED_NOT_SMALLER` 并保留源文件；显式 `-TargetFormat` 换格式不受这条限制，但每个"产物比源大"的文件都会写一条 `file-output-larger-than-source` 的 WARN 事件（`LargerThanSource` 同时留在 CSV 列与清单里），用 `Search-Logs.ps1 -MediaType image` 能直接捞出来。
 - **收益不足门槛 `-MinGainPercent`（默认 3，0=关闭）**：同格式重压即使变小，省下的不到 3% 也不发布——用一次有损重编码换 0.6% 的体积是亏的（实测一批已压到极限的 42 MP 人像，Q78 只省 0.62% 且 PSNR 55 dB）。这类文件同样记 `SKIPPED_NOT_SMALLER`，`Reason` 里带实际收益与门槛，并写一条 `file-skipped-low-gain` 事件（含 `gainPercent`/`minGainPercent`）。显式换格式不参与这个门槛。
 - **旋转与缩放**：有 EXIF orientation 时先摆正（`autorot`），输出 orientation 归一为 1、像素已实际旋转；`-MaxLongEdge` 只缩不放；缩放走 vips `thumbnail`，固定带 `size=force`，所以短边可以超出限制、不被等比约束回推。
-- **元数据保留**：保存用 `keep=all`，ICC 与 EXIF 随输出带走（实测 3144 字节 ICC 注入样本，产物仍带同长度 profile）。不做主动色彩管理转换；CMYK JPEG 同格式直通保持 4 band `cmyk`，显式换到 PNG/WebP 时由 libvips 朴素转 sRGB，并在 manifest 顶层记 `sourceInterpretation=cmyk` / `outputInterpretation=srgb` / `colorConversion=naive-cmyk-to-srgb`，summary 增加 `colorConversions` 计数、事件流写 `color-conversion-naive-cmyk`（V3.29.139）。
+- **元数据保留**：保存用 `keep=all`，ICC 与 EXIF 随输出带走（实测 3144 字节 ICC 注入样本，产物仍带同长度 profile）。不做主动色彩管理转换；CMYK JPEG 同格式直通保持 4 band `cmyk`，显式换到 PNG/WebP 时由 libvips 朴素转 sRGB，并在 manifest 顶层记 `sourceInterpretation=cmyk` / `outputInterpretation=srgb` / `colorConversion=naive-cmyk-to-srgb`，summary 增加 `colorConversions` 计数、事件流写 `color-conversion-naive-cmyk`（V3.29.139）。**GainMap/UltraHDR JPEG 不重压**：V3.29.140 用两张真实 Adobe Camera Raw 增益图样片实测，libvips 8.18.8 即使 `keep=all` 也会丢掉追加的 MPF 增益图与 `hdrgm` 数值（只剩 `hdrgm:Version=1.0`）；现在探测到 `hdrgm` GainMap 标记即标 `SKIPPED_POLICY_PASSTHROUGH`、写 `file-skipped-gainmap` 事件并原样保留源文件，不产出普通 SDR 压缩件。
 - **输出结构镜像输入**：`-Recursive` 时子目录原样重建；多根输入的叶子目录同名、或同一批里 `a.jpg` 与 `a.png` 都转 PNG 这类目标撞车，会在编码前整批拒绝（`-Overwrite` 也不放行）。
 - **TIFF 只作为源支持**：`-TargetFormat Source` 时 TIFF 统一落 PNG（不做 `tiffsave`，无损且能保 alpha）；单页 8 位 RGB、灰度、带 alpha、CMYK 与 16 位都能读，alpha 保留（PNG 输出 4 band、报表 `HasAlpha=True`）、16 位仍写成 16 位 PNG；CMYK 会被 `pngsave` 自动转 sRGB（与 CMYK JPEG 保留 4 band 的行为不同，见已知限制）。多页 TIFF 按 `n-pages` 整份 `SKIPPED_ANIMATED_OR_MULTIPAGE`，绝不只取首页。要别的目标就显式给 `-TargetFormat JPEG|PNG|WebP`，带透明转 JPEG 仍必须 `-AlphaBackground`。
 - **BMP 同样只作为源支持**：1 位调色板、8 位调色板、24 位真彩、32 位带 alpha 单页 BMP 默认全部落 PNG；输出统一 8 位 `srgb`（**BMP 没有 16 位路径**），32 位 BMP 的 alpha 会保留（PNG 4 band、报表 `HasAlpha=True`），正高度（bottom-up）与负高度（top-down）两种行序由加载器归一，产物逐字节相同。注意这个构建读 BMP 走的是 **`magickload`（ImageMagick 委托）而不是 `bmpload`**——换 libvips 时必须带 ImageMagick 支持，否则 BMP 会在探测阶段记 `FAILED`（原因含 `magickload`）。
@@ -1114,7 +1114,7 @@ D:\Encoded\Movies\
 
 并发时日志目录下会多出 `jobs-image-<runId>.json`（分片作业）、`worker-image-<runId>-w<i>.json`（分片结果）和 `...-w<i>.console.log`；worker 自己的日志/事件仍按 `-image-` 命名，`Search-Logs.ps1 -MediaType image` 照样搜得到。
 
-**回归**：上面这些行为由九个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，15 组 / 49 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、截断、伪装扩展名、APNG 无法确认、磁盘预检，25 项）、`Test-Image-Filename.ps1`（怪文件名与长路径，13 项）、`Test-Image-Metadata.ps1`（灰度/CMYK 直通与显式转换记账/alpha/方向/相机标签/XMP+IPTC，20 项）、`Test-Image-Timeout.ps1`（悬挂 vips 桩，8 项）、`Test-Image-Tiff.ps1`（TIFF 输入，21 项）、`Test-Image-Bmp.ps1`（BMP 输入，17 项）、`Test-Image-Heif-Avif.ps1`（AVIF 输入 / HEIC 拒绝 / 变大事件，16 项）、`Test-Image-Benchmark.ps1`（基准报告，14 项）：
+**回归**：上面这些行为由九个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，15 组 / 49 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、截断、伪装扩展名、APNG 无法确认、磁盘预检，25 项）、`Test-Image-Filename.ps1`（怪文件名与长路径，13 项）、`Test-Image-Metadata.ps1`（灰度/CMYK 直通与显式转换记账/alpha/方向/相机标签/XMP+IPTC/GainMap 跳过，25 项）、`Test-Image-Timeout.ps1`（悬挂 vips 桩，8 项）、`Test-Image-Tiff.ps1`（TIFF 输入，21 项）、`Test-Image-Bmp.ps1`（BMP 输入，17 项）、`Test-Image-Heif-Avif.ps1`（AVIF 输入 / HEIC 拒绝 / 变大事件，16 项）、`Test-Image-Benchmark.ps1`（基准报告，14 项）：
 
 ```powershell
 .\Test-Image-Regression.ps1 -VipsPath "C:\vips\bin"
@@ -1128,7 +1128,7 @@ D:\Encoded\Movies\
 .\Test-Image-Benchmark.ps1 -VipsPath "C:\vips\bin"
 ```
 
-退出码 0 表示全 PASS（九个脚本合计 182 项，逐条打印期望值/实际值，两分钟内跑完），1 表示有 FAIL 或环境不可用。`-KeepArtifacts` 保留工作目录（默认成功后清理）；`Test-Image-Regression.ps1` 另有 `-SkipConcurrency` 跳过并发那一组。
+退出码 0 表示全 PASS（九个脚本合计 187 项，逐条打印期望值/实际值，两分钟内跑完），1 表示有 FAIL 或环境不可用。`-KeepArtifacts` 保留工作目录（默认成功后清理）；`Test-Image-Regression.ps1` 另有 `-SkipConcurrency` 跳过并发那一组。
 
 **调参用基准，不要凭手感改默认值**：换 `image-profiles.json` 的 Q、或者想验证某个缩放档，先跑
 
@@ -1145,7 +1145,7 @@ D:\Encoded\Movies\
 .\Benchmark-Image-Profile.ps1 -InputPath "D:\Shots" -TargetFormat JPEG -AlphaBackground "255 255 255"
 ```
 
-**还没做**：`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）；显式 ICC 色彩管理转换（目前只保留 profile，不做像素转换）；GainMap 保留仍待真实 HDR 素材，1-bit PNG 仍待验（XMP/IPTC 与 CMYK 转换记账已覆盖；16 位位深已由 `Test-Image-Tiff.ps1` 覆盖：16 位 TIFF → 16 位 PNG）。静态契约由 `Test-Media-Contract.ps1` 把关。
+**还没做**：`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）；显式 ICC 色彩管理转换（目前只保留 profile，不做像素转换）；GainMap 重压保留（真实 Adobe Camera Raw 增益图 JPEG 实测 libvips 8.18.8 重编码会丢掉 MPF 增益图与 hdrgm 数值，当前改为检测到即保护性跳过、不改源，不重写成普通 SDR）；1-bit PNG 仍待验（XMP/IPTC、GainMap 跳过与 CMYK 转换记账已覆盖；16 位位深已由 `Test-Image-Tiff.ps1` 覆盖：16 位 TIFF → 16 位 PNG）。静态契约由 `Test-Media-Contract.ps1` 把关。
 
 ## 10. 音频批量压缩（V3.23.0）
 

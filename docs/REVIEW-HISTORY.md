@@ -1833,3 +1833,27 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - `docs/IMAGE-FORMAT-POLICY.md` §4.7/§7、`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §6.2、`docs/CODE-MAP.md`、`README.md`、`CHANGELOG.md`、`VERSION.txt` 同步；`Test-Docs-Consistency.ps1` 复验。
 
 **仍未做/未验**：显式 ICC 色彩管理转换（仅保留 profile）；真实厂商 NAS / SMB 凭据过期重连；真实长片/长电影的重叠校验抽样；GainMap、1-bit PNG、HEIC/JXL/AVIF 真实素材、exFAT、多片源质量曲线等其余矩阵项。
+## V3.29.140 GainMap 真实 HDR 素材验证与保护性跳过（2026-12-25）
+
+本轮处理剩余高价值项里的 GainMap 真实素材验证；exFAT 真机尝试受环境权限限制未能执行。
+
+### 一、GainMap 真实素材验证
+
+- **素材来源**：两张公开的真实 Adobe Photoshop Camera Raw 16.0 生成的 HDR GainMap JPEG（Greg Benz Photography 公开 HDR Gain Map Gallery 样片 `7007688-Edit-2_1000x667_100_3x2__benz8GainMap.jpg` 与 `DSC0538-Edit_1000x667_100_3x2_benz10GainMap.jpg`，本地 496 KB / 409 KB；仅作本地手工验证，未入库、不再分发）。源文件均含 `hdrgm:Version="1.0"`、`hdrgm:BaseRenditionIsHDR="False"`、`hdrgm:OffsetSDR/HDR`、`hdrgm:HDRCapacityMax`、`GainMapMin/Max/Gamma` 以及 MPF 标记和追加的增益图 JPEG。
+- **复现的缺陷**：用 libvips 8.18.8 直接 `copy in out[keep=all,Q=80]` 重存，或直接跑旧版 `Compress-Image.ps1`，产物都报告 `SUCCESS`，但产物里 `MPF=0`、`GainMap*` 与 `HDRCapacityMax` 全部消失，只剩 `hdrgm:Version="1.0"` 的残缺 XMP——HDR 信息被静默剥离，等于把 HDR 照片压成普通 SDR。`vips` 的 `keep=all` 在 JPEG saver 上并不可靠地保留 gainmap 类别。
+- **策略与实现**：按 `IMAGE-COMPRESSION-PROJECT-PLAN.md §6.2` 首版"跳过 HDR/UltraHDR/gain-map/CICP 输入"：
+  - `lib/image/ImageProbe.ps1`：`Get-ImageProbe` 新增 `HasGainMap`，对 JPEG 扫描文件头 1 MB（APP 段都在 SOS 前），命中 `hdrgm:(GainMapMax|HDRCapacityMax)`、ISO 21496-1 `urn:iso:std:iso:ts:21496:-1` 或 UltraHDR `Item:Semantic="GainMap"` 即置真。
+  - `lib/image/ImageWorker.ps1`：探测后、续跑/策略判断前检查 `$probe.HasGainMap`；命中时不改源、不重编码，行状态 `SKIPPED_POLICY_PASSTHROUGH`，原因说明"libvips 重编码会丢失增益图，首版保护性跳过"，事件 `file-skipped-gainmap`。
+  - `Compress-Image.ps1 -WhatIf`：预检同样识别并标 `SKIPPED_POLICY_PASSTHROUGH`，避免预检说"计划处理"实际却跳过。
+- **真实样片复验**：两张真实样片单独成批跑 `Compress-Image.ps1 -Profile photo -MinGainPercent 0 -ExitWithCode`，输出"候选 2，成功 0，跳过 2，失败 0"，退出码 0；输出目录无产物；事件流两条 `file-skipped-gainmap`；再加 `-TargetFormat PNG` 与 `-WhatIf` 验证也全部判跳过（计划处理 0、预检排除 2）。
+- **自动回归**：`Test-Image-Metadata.ps1` 新增用例 5 "GainMap JPEG 保护性跳过"（合成 XMP 标记样本）：检测到标记、状态 `SKIPPED_POLICY_PASSTHROUGH`、无产物、事件 `file-skipped-gainmap`、退出码 0，共 5 项；总计 20→25 项，25/25 PASS；图片九脚本合计 182→187 项。
+- **边界**：未实现"重压同时重写 MPF 与追加增益图"的 HDR 保留能力；当前策略是保护性跳过。ISO/UltraHDR 标记的检测逻辑已覆盖，但本轮只手工实测了 Adobe ACR 样片；Apple/Android UltraHDR 真实样片仍可补一份手工验证。
+
+### 二、exFAT 真机
+
+- **现状**：本机唯一可移动盘 F:（aigo U350，128GB）是存有用户数据的 FAT32 卷，未改动；当前会话无管理员权限，无法挂载/创建临时 VHDX 来提供 exFAT 卷，因此 exFAT 真机回归未能执行，验证矩阵 §1 标为"待验（环境受限）"。
+- **后续**：接入空的 exFAT U 盘，或由管理员预先挂载好可写 exFAT 卷后，运行 `Test-Publish-RealVolume.ps1 -FatRoot <盘符>` 即可补上；脚本与文档无需再改。
+
+### 三、文档
+
+- `README.md`（测试计数 25 / 187、元数据保留与还没做）、`docs/CODE-MAP.md`（20→25、182→187、测试项描述）、`docs/ENV-VERIFICATION-MATRIX.md` §1（exFAT 受限说明）与 §2（GainMap 真实样片证据与结论）、`docs/IMAGE-FORMAT-POLICY.md` §7、`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §6.2 与待办、`CHANGELOG.md`、`VERSION.txt`、`docs/REVIEW-HISTORY.md` 同步。
