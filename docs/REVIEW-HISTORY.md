@@ -1740,3 +1740,21 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - `docs/ENV-VERIFICATION-MATRIX.md`、`CHANGELOG.md`、`VERSION.txt`、`docs/CODE-MAP.md` 同步。
 
 **后续**：真实 16-bit 素材、按 Loader/BandFormat 细分系数、CMYK/显式 ICC 及真机矩阵项仍按原待办保留。
+
+
+## V3.29.137 便携包异地 Windows 实测（P0-08，2026-12-25）
+
+在另一台 Windows 实机验证“解压即用”，关闭验证矩阵 P0-08 待验项。
+
+**产物**：`Publish-Queue.ps1 -Destination <tmp> -SelfContained -Bundle -Zip -Force`，得到 `fbe-queue-3.29.128-win-x64.zip`（37.6 MB，随包 `engine\` 44 个文件；`selftest` 296/296、`selftest --engines` 319/319 通过）。
+
+**目标机**：笔记本 DESKTOP-B6LNKIE，Intel i5-8300H，Windows 11 专业版 Build 26300，pwsh 7.6.4 x64，ffmpeg N-128790-g9bee1e603c-20261111（位于 `C:\Tools\ffmpeg\bin`，测试时加入进程 PATH）；未安装 libvips。
+
+**结果**：`Verify-Bundle-OnNewMachine.ps1` **21 PASS / 1 SKIP / 0 FAIL**，退出码 0。
+
+- 前置条件、zip 非空壳、pwsh >= 7、ffmpeg 在 PATH：PASS；libvips：SKIP（未安装，不影响视频/音频/队列路径）。
+- 解压到含空格与中文的临时目录、随包 `engine\` 四件套存在：PASS。
+- 随包 `selftest --engines` 退出码 0、无 FAIL：PASS。
+- 4 秒合成样片端到端编码：退出码 0、mp4 产物非空、report CSV 与 JSONL 事件流存在、无路径错误：PASS。
+
+**文档**：`docs/ENV-VERIFICATION-MATRIX.md` §1 标为已验（V3.29.137），`docs/ARCHITECTURE-V3.30.md` §0 R4 与 `docs/ADR-V3.30.md` ADR-010 状态同步，`CHANGELOG.md` / `VERSION.txt` 记 V3.29.137。图片链路真机验证仍需在目标机有 libvips 时单独跑；exFAT、真实远端 SMB 等其它矩阵项仍待验。

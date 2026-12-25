@@ -18,7 +18,7 @@
 | 真实 FAT32 同卷发布与回退（同卷新文件 / 同卷覆盖 / 强制回退 / 跨卷 → FAT / 清单事务） | 已验（V3.29.123） | `Test-Publish-RealVolume.ps1`：FAT32 可移动卷（本机 F:），5/5 PASS。实测修正：Windows 11 上 FAT32 的 `[IO.File]::Replace` 实际成功，同卷覆盖不走回退；真实回退由"同卷 + ForceFallback"与"跨卷 → FAT"两条用例覆盖 |
 | 真实 exFAT 卷 | 待验 | 需要 exFAT 移动盘；`Test-Publish-RealVolume.ps1` 已认 exFAT（`-FatRoot` 可指定） |
 | SMB / 网络共享（含断链与失败恢复） | 待验（源文件读锁共享语义已验） | `Test-Fault-Injection.ps1` 的 UNC 断链只覆盖失败路径，不覆盖 Replace 不支持时的回退；源文件读锁本地 NTFS 与 SMB 环回共享已验，见 §3.2；真实远端共享断链/重连仍未验 |
-| 便携包异地另一台 Windows 实机 | 待验（P0-08） | 用 `Verify-Bundle-OnNewMachine.ps1` 在新机器跑一遍即闭环；见 `docs/ARCHITECTURE-V3.30.md` §0 R4 |
+| 便携包异地另一台 Windows 实机 | 已验（V3.29.137，P0-08） | 2026-12-25 在笔记本 DESKTOP-B6LNKIE（i5-8300H / Windows 11 26300 / pwsh 7.6.4 / ffmpeg N-128790）解压 `Publish-Queue.ps1 -Destination <tmp> -SelfContained -Bundle -Zip` 产出的 37.6 MB 便携包，执行 `Verify-Bundle-OnNewMachine.ps1`：**21 PASS / 1 SKIP / 0 FAIL**；SKIP 为笔记本未装 libvips（视频/音频/队列路径全过，随包 `selftest --engines`、4 秒合成样片端到端编码、产物/CSV/JSONL 全部通过）；ffmpeg 通过进程 PATH 提供 |
 
 ## 2. 图片子系统
 

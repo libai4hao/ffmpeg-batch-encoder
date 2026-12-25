@@ -13,7 +13,7 @@
 - **R1 正确性**：①②③ 已交付（3.29.21/22/23，正文与 §6-A 批注）；④ 反射克隆自检未逐条复核。
 - **R2 入口**：`fbe-queue-add.cmd` Send To 入口已交付（V3.29.57，README 收录）；`--list`/`--stdin` 与 Intake 拆分的落地版本未逐条复核（基线 3.29.20 后 100+ 补丁未对账）。
 - **R3 契约**：已交付——schemaVersion/engine 三引擎 result/progress 必带、读取层按 v0 兼容 + 契约拒绝、PackVersion 主版本拒绝（`Test-Engine-Contract.ps1`，README 收录 V3.29.54；`EngineRunner.cs` 已读到对应实现）。
-- **R4 发布**：已交付——`-Bundle`（V3.29.61 起，`Test-Publish-Bundle.ps1`），解压即用端到端 V3.29.80 起进回归，2026-12-10 笔记本实测全绿；**异地另一台 Windows 仍未验证**（`Verify-Bundle-OnNewMachine.ps1` 已备好，下次真到新机器跑一遍即闭环）。
+- **R4 发布**：已交付——`-Bundle`（V3.29.61 起，`Test-Publish-Bundle.ps1`），解压即用端到端 V3.29.80 起进回归，2026-12-10 笔记本实测全绿；**异地另一台 Windows 已验**（V3.29.137，2026-12-25 在 DESKTOP-B6LNKIE 实跑 `Verify-Bundle-OnNewMachine.ps1`：21 PASS / 1 SKIP / 0 FAIL，SKIP 为缺 libvips）。
 - **R5 机会性**：图片发布清理旁车旧清单已交付（V3.29.24，`Compress-Image.ps1`）；§8 文档对齐第 1–5 条已闭环（含 V3.29.64 新增的 9.10 参数对账）；Settings/Dispatch partial 未逐条复核。
 - **开放项收官（2026-12-14，V3.29.122）**：2026-12-13 review 提出的两项开放项均已解决——温控 × 利用率节流组合真机矩阵 6 场景跑完（PASS 25/0），并修复其暴露的引擎缺陷（点源覆盖温控探针参数，P-003 已解决）；QueueStore 隔离文件名同秒碰撞已修（P-004 已解决）。任务书见 `docs/ISSUES.md`。
 - **Phase 0 可靠性修复（2026-12-20，V3.29.123）**：按 2026-12-20 重构评估报告的 Phase 0 落地——六个 dotnet 桩测试的目标框架改为跟随项目声明 `net10.0`（新增 `TestKit.DotnetStub.ps1` 的 `Resolve-FbeStubTargetFramework`，不再看已装运行时最高主版本）；`EngineContract` 拒绝带 `schemaVersion` 但缺/空白 `engine` 的结果；`EngineRunner` 从启动进程起进入统一 try/finally 所有权边界（`Assign` 异常注入自检）；新增真实卷发布回归 `Test-Publish-RealVolume.ps1`（本机 NTFS 跨卷 + FAT32 可移动卷均通过）。Phase 1–4 结构性拆分未动，登记在 `docs/ISSUES.md` P-005 与 `docs/ENV-VERIFICATION-MATRIX.md`。

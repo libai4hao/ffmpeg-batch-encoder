@@ -70,7 +70,7 @@
 - **与文档包差异：** 文档包要求 `request.json` 作为第二份真值，这里明确不做。
 
 ## ADR-010：发布提供 `-Bundle`，可携带引擎
-- **状态：** Accepted（2026-12-13 补记：已落地 V3.29.61 起，`Test-Publish-Bundle.ps1` 收录进 README；`Verify-Bundle-OnNewMachine.ps1` 已备好，异地另一台 Windows 的实跑仍未做）
+- **状态：** Accepted（2026-12-13 补记：已落地 V3.29.61 起，`Test-Publish-Bundle.ps1` 收录进 README；2026-12-25 V3.29.137 在另一台 Windows 笔记本实测 `Verify-Bundle-OnNewMachine.ps1` 21 PASS / 1 SKIP / 0 FAIL，异地实跑已闭环）
 - **决定：** `Publish-Queue.ps1 -Bundle` 把引擎、公共库、profile 与 `VERSION.txt` 拷入 `engine\`；`ResolveRepoRoot` 在 `fbe-repo.txt` 之后、当前目录之前加入 `<exe>\engine`；不带 `-Bundle` 行为不变；`publish-info.txt` 记录哈希防两份引擎漂移。
 - **原因：** 现有 `-Zip` 不含引擎，换机器必须手工配 `--repo`。
 
