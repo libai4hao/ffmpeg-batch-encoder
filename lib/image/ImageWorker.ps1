@@ -185,14 +185,26 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             # 已经 autorot 过，禁止 thumbnail 再按 EXIF 自转一次（--no-rotate）；
             # size=force 才能保证回读尺寸与这里算的像素完全一致。
             $previous = $current
-            $result = Invoke-VipsNative @("thumbnail", $current, $resized, [string]$resize.Width, "--height", [string]$resize.Height, "--size", "force", "--no-rotate") $fileLog $FileTimeoutSeconds
-            if ($result.TimedOut) { throw "thumbnail 超时（$FileTimeoutSeconds 秒），已终止进程" }
-            if ($result.ExitCode -ne 0) { throw "thumbnail 失败（exit=$($result.ExitCode)）：$(($result.Error -split "`n")[0])" }
+            if ($Entry.TargetFormat -eq "PNG" -and $probe.BandFormat -in @("short", "ushort")) {
+                # libvips 8.18 的 thumbnail 会把 16-bit 源缩成 uchar；改用 resize 保留位深，
+                # 按目标宽高分别给 hscale/vscale，等价于 thumbnail 的 size=force。
+                $sourceWidth = if ($needsRotate) { $probe.Height } else { $probe.Width }
+                $sourceHeight = if ($needsRotate) { $probe.Width } else { $probe.Height }
+                $hscale = $resize.Width / [double]$sourceWidth
+                $vscale = $resize.Height / [double]$sourceHeight
+                $result = Invoke-VipsNative @("resize", $current, $resized, [string]$hscale, "--vscale", [string]$vscale) $fileLog $FileTimeoutSeconds
+                if ($result.TimedOut) { throw "resize 超时（$FileTimeoutSeconds 秒），已终止进程" }
+                if ($result.ExitCode -ne 0) { throw "resize 失败（exit=$($result.ExitCode)）：$(($result.Error -split "`n")[0])" }
+            } else {
+                $result = Invoke-VipsNative @("thumbnail", $current, $resized, [string]$resize.Width, "--height", [string]$resize.Height, "--size", "force", "--no-rotate") $fileLog $FileTimeoutSeconds
+                if ($result.TimedOut) { throw "thumbnail 超时（$FileTimeoutSeconds 秒），已终止进程" }
+                if ($result.ExitCode -ne 0) { throw "thumbnail 失败（exit=$($result.ExitCode)）：$(($result.Error -split "`n")[0])" }
+            }
             $current = $resized
             & $dropPreviousStage $previous $resized
         }
 
-        $saveArguments = Get-SaveArguments $Entry.TargetFormat $current $target.Partial
+        $saveArguments = Get-SaveArguments $Entry.TargetFormat $current $target.Partial $probe.BandFormat
         # 队列进度按"文件起点 + 文件内固定阶段偏移"计算，同一文件内严格递增，跨文件也递增。
         if ($script:QueueActive) {
             $fileBase = (($Index - 1) / [math]::Max(1, $Total)) * 100.0
@@ -232,6 +244,10 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             # 同格式重压缩不得改位深（16-bit PNG 被降成 8-bit 是不可接受的静默降级）；
             # 换格式时位深变化是预期行为（例如 16-bit PNG → JPEG 必然是 8-bit）。
             throw "位深被意外改变：源 $($probe.BandFormat)，产物 $($verify.BandFormat)"
+        }
+        if ($Entry.TargetFormat -eq "PNG" -and $probe.BandFormat -eq "ushort" -and $verify.BandFormat -ne "ushort") {
+            # PNG 支持 16-bit；即使源容器不同（如 16-bit TIFF → PNG），也不得静默砍成 8-bit。
+            throw "位深被意外改变：16-bit 源 ushort，PNG 产物 $($verify.BandFormat)"
         }
         if ($Entry.TargetFormat -in @("PNG","WebP") -and $probe.HasAlpha -and -not $verify.HasAlpha) {
             throw "alpha 丢失：源有透明区，$($Entry.TargetFormat) 产物没有"

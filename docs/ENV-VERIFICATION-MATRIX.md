@@ -143,7 +143,7 @@
 
 **补充结论（V3.29.135）**：新补测最坏单 worker 为 48MP ICC 缩放 131.1 MB（0.95×P），其余 0.25–0.72×P；多 worker 24MP float 均摊 178.4 MB（0.65×P）。均未超过此前最坏 1.11×P，`PeakBytesPerSampleFactor=2` 与 96 MB 开销无需调整。ICC 路径只保留 profile、不做色彩转换，内存与普通 JPEG 同量级。
 
-**顺带发现（独立于内存公式，未改代码）**：`-MaxLongEdge` 缩放走 `vips thumbnail`，libvips 8.18.8 会把 `ushort` 源缩成 `uchar`；同容器 16-bit PNG 缩放会被现有位深校验判 `FAILED`（“位深被意外改变”），TIFF→PNG 因容器变化暂未拦截而静默降为 8-bit。建议单独立项：缩放改为保留位深的路径，或在 thumbnail 后显式恢复源位深，并补 16-bit + `-MaxLongEdge` 回归。
+**顺带发现与修复（V3.29.136）**：当时发现 `-MaxLongEdge` 缩放走 `vips thumbnail`，libvips 8.18.8 会把 `ushort` 源缩成 `uchar`；同容器 16-bit PNG 缩放会被位深校验判 `FAILED`，TIFF→PNG 因容器变化未被拦截而静默降为 8-bit；进一步复现还发现 `pngsave` 默认按 8-bit 写，16-bit PNG 不缩放直接重压同样会降位深。修复：16-bit 源（`short`/`ushort`）输出 PNG 时，缩放改用 `resize`（按目标宽高计算 `hscale`/`vscale`）保留位深，`pngsave` 显式加 `--bitdepth 16`；位深校验补“16-bit 源 → PNG 必须输出 ushort”（含 TIFF→PNG）。`Test-Image-Regression.ps1` 新增“16-bit 位深保持”用例（同格式重压、缩放、TIFF→PNG 共 5 项），15 组 / 49 项全部 PASS。
 
 ### 3.4 校验耗时占比实测（V3.29.132，2026-12-24）
 

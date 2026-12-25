@@ -1711,3 +1711,32 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 **测试与文档**：`Test-Image-Regression.ps1` 峰值锚点断言从 `peakBytes ≥ 160 MB` 改为精确核对 `3000×3000×1×1×2 + 96 MB = 118,663,296 B（113.2 MB）`，保持 14 组 / 44 项；`docs/ENV-VERIFICATION-MATRIX.md` §3.3 追加单 worker 与多 worker 全表及校准结论并更新 §2 状态行；`Compress-Image.ps1`、README、`docs/CODE-MAP.md`、`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md`、`VERSION.txt`、`CHANGELOG.md` 同步公式口径与版本说明。本机 `Test-Image-Regression.ps1`、`Test-Docs-Consistency.ps1` 与全量流水线通过后推送。
 
 **补充实测（同日）**：32-bit float（24/48MP TIFF 直接写与缩放）、108MP 16-bit（TIFF/PNG 直接写与转 JPEG/缩放）、48MP JPEG + sRGB ICC（直接写与缩放）与 24MP float 2 worker：最坏单 worker 为 48MP ICC 缩放 131.1 MB（0.95×原始栅格），多 worker float 均摊 178.4 MB（0.65×），其余 0.25–0.72×，全部未超过此前 1.11×；`PeakBytesPerSampleFactor=2` 无需调整，表格写入 `docs/ENV-VERIFICATION-MATRIX.md` §3.3。**顺带发现**：`-MaxLongEdge` 走 `vips thumbnail` 会把 `ushort` 源输出成 `uchar`，16-bit PNG 同容器缩放被现有位深校验判 FAILED，TIFF→PNG 容器变化则静默降为 8-bit；属独立行为问题，本轮只记录未改代码。**未做**：按 Loader 或 BandFormat 细分系数；16-bit + `-MaxLongEdge` 位深保持修复与回归；CMYK/显式 ICC 色彩转换路径与其他真机矩阵项仍按原待办保留。
+
+
+## V3.29.136 16-bit 位深保持（2026-12-25）
+
+处理 V3.29.135 复核发现的 16-bit 输出降位深问题，并清理现行文档中的旧内存公式口径。
+
+**根因（libvips 8.18.8）**：
+
+- `vips thumbnail` 会把 `ushort` 源缩成 `uchar`，导致 16-bit PNG 同容器缩放被位深校验判 FAILED、TIFF→PNG 因容器变化未被拦截而静默降为 8-bit。
+- `pngsave` 默认按 8-bit 写；16-bit PNG 即使不缩放，直接重压也会被降成 8-bit。
+
+**修复**：
+
+- `lib/image/ImageWorker.ps1`：目标为 PNG 且源 `BandFormat` 为 `short`/`ushort` 时，缩放改用 `vips resize`，按目标宽高分别计算 `hscale`/`vscale`（兼容 autorot 后的宽高交换），保留位深；`Get-SaveArguments` 调用透传源 `BandFormat`；位深校验补“源 ushort → 目标 PNG 必须输出 ushort”（同时覆盖同格式与 TIFF→PNG）。
+- `lib/image/ImagePolicy.ps1`：`Get-SaveArguments` 新增可选 `-BandFormat` 参数；PNG 在 `short`/`ushort` 输入时显式加 `--bitdepth 16`，8-bit 输出命令不变。
+
+**验证**：
+
+- `Test-Image-Regression.ps1` 新增“16-bit 位深保持”用例（同格式 PNG 重压、16-bit PNG `-MaxLongEdge` 缩放、TIFF→PNG 缩放共 5 项），15 组 / 49 项本机 49/49 PASS。
+- 108MP 16-bit PNG 缩放 4096 复测 SUCCESS、输出 `format=ushort / bits-per-sample=16`，单 worker 峰值 361.7 MB（估算 1.39 GB，未抬高峰值口径）。
+- `Test-Docs-Consistency.ps1`、`Test-Image-Module-Split.ps1` 与全量流水线见提交前验证记录。
+
+**文档**：
+
+- `docs/IMAGE-FORMAT-POLICY.md`：PNG 写出改为显式 `--bitdepth 16`，补 16-bit + `-MaxLongEdge` 行。
+- `docs/IMAGE-QUALITY-BENCHMARK.md`、`README.md`：旧 8× 内存复核段标注为历史口径，并指向 V3.29.135 现行 2× 公式。
+- `docs/ENV-VERIFICATION-MATRIX.md`、`CHANGELOG.md`、`VERSION.txt`、`docs/CODE-MAP.md` 同步。
+
+**后续**：真实 16-bit 素材、按 Loader/BandFormat 细分系数、CMYK/显式 ICC 及真机矩阵项仍按原待办保留。

@@ -68,7 +68,7 @@
 - `Test-Gpu-Util-Guard.ps1`：利用率限载回归（V3.29.99，V3.29.103 增降档，V3.29.121 增恢复失败重试预算）——判定纯函数（首拍 95% 只观察、连续两拍才越线、正好 90 算越线、回落到 80 解除、81 保持、RequiredStreak 可调）＋降档纯函数（只越线一个不降、连续第二个降一档并重新计数、不越线清零但不回收已降档、顶到上限不再降、AfterFiles=3 第三个才降）＋降档确实接在逐文件流程且早于参数哈希＋偏移按"累计档数 × 每档步长"算、QP i/p 与 CRF 三处都施加、且挂在 Downshifted 分支之外（V3.29.106，真机暴露过"只生效一档、下个文件退回基线"）＋恢复失败重试预算纯函数（预算内 retry、用尽 abort、预算为 1 首次即 abort、进程已退出不重试）与"编码循环里接的是重试/终止、旧分支已拆"的接线断言＋读数不抛（已退出进程号与本进程都只给数字或 null）＋端到端（默认不装看门狗且事件流里没有 `gpu-util-watchdog-armed`、默认不降档、`-GpuUtilObserve` 下真编码跨过采样间隔采到数、只观测从不挂起、产物与退出码不受影响）＋参数越界与「只开降档」启动即拒，41 项断言
 - `Test-Quality-Measure.ps1`：质量分旁路回归（V3.29.111）——现做 4 秒小片的高/低两档产物，断言退出码分层（缺参数与文件不存在 exit 2、无视频流 exit 3）、VMAF 随 CRF 单调下降且低档至少低 3 分、SSIM/PSNR/min/调和值都在、CSV 22 列且两次测量追加不覆盖、受益百分比与体积自洽、`-NoVmaf` 只留 SSIM、`-MaxSeconds` 真截断、跨分辨率产物缩放后仍出分并写进 Note、`-LibraryOnly` 点源不测量，外加曲线脚本的 DryRun 计划、逗号阶梯解析、越界拒绝与单点真跑，24 项断言、约 30 秒
 - `Test-Thumbnail.ps1`：V3.24.0 封面回归（函数级 + 双流端到端）——取流入口（`Get-PrimaryVideoStream(s)` 跳过 `attached_pic`、`Get-CoverStream` 无封面返回 `$null`）、长边上限（16:9→640x360、9:16→360x640、4:3→640x480、小源不放大、变形像素按显示宽高比）、取帧位置夹取、`thumbnailParamHash` 源串（`none` 忽略全部、`source` 忽略百分比）、`Export-SourceCover`（PNG 重编成 mjpeg、超限缩放、合规 JPEG 直通、超 512 KB 直通图回退重编）、`New-ThumbnailImage`（横屏/竖屏）、`Test-ThumbnailImage`（截断图判失败、方图不比对画幅），再真跑一次引擎验证"恰 2 条视频流 / 封面 mjpeg+attached_pic / none 回到单流"，另有偏大封面（60~512 KB）与超硬上限端到端，以及发布出口 `Publish-LocalFile` 的四种终态（目标不存在直接移动、覆盖时原件落到备份名、不给备份名不留 `.publish-bak-`、源缺失抛错且目标不动），58 项断言，合成样本自建自清
-- `Test-Image-Regression.ps1`：图片流水线端到端回归——14 组用例、44 项断言，样本现场合成（`gaussnoise` + `bandjoin`），不依赖 FFmpeg；覆盖报表字段、幂等续跑、源指纹、既有产物三态、graphics 直通、格式门禁、输出碰撞、`-WhatIf`、透明转 JPEG、缩放、验证等级、串行/并发逐字节一致、探测下放（作业文件不再下发像素信息、串/并发结论逐条相同、`-WhatIf` 仍由父进程探测）与峰值锚点 top-8（并校验 V3.29.135 校准公式）
+- `Test-Image-Regression.ps1`：图片流水线端到端回归——15 组用例、49 项断言，样本现场合成（`gaussnoise` + `bandjoin`），不依赖 FFmpeg；覆盖报表字段、幂等续跑、源指纹、既有产物三态、graphics 直通、格式门禁、输出碰撞、`-WhatIf`、透明转 JPEG、缩放、16-bit 位深保持（同格式重压、`-MaxLongEdge` 缩放、TIFF→PNG）、验证等级、串行/并发逐字节一致、探测下放（作业文件不再下发像素信息、串/并发结论逐条相同、`-WhatIf` 仍由父进程探测）与峰值锚点 top-8（并校验 V3.29.135 校准公式）
 - `Test-Image-Format-Safety.ps1`：动图/多页（GIF、动画 WebP、注入 acTL 的 APNG）整体跳过、零字节与截断不产半成品、尾部垃圾仍可完整解码、伪装扩展名在编码前拦下、APNG 判定无法确认时 fail-closed、输出卷磁盘预检，25 项断言（含 `-RequireCompleteFile` 的 5 项）
 - `Test-Image-Filename.ps1`：中文/空格/`[]`/`%`/大写扩展名/嵌套中文目录/全角句点伪扩展名，10 项断言（含怪文件名的幂等续跑）
 - `Test-Image-Source-Output.ps1`：图片源目录输出回归——`-OutputMode external|source` 参数定义、external 行为不变（镜像结构 + `<base>.<ext>`）、source 产物落源文件父目录命名 `<base>.optimized.<ext>`、sidecar 记 `outputMode=source`、重跑 `.optimized.*` 不进候选且既有产物判 `SKIPPED_EXISTS` 字节不变、source 与 `-OutputPath` 同传被拒、`photo.jpg`/`photo.jpeg` 同映射冲突在编码前整批终止、显式传入 `.optimized.` 产物被拒绝、重叠输入根按完整路径去重、source 模式按输入根抢锁（被占用时整批 `SKIPPED_LOCKED` 且零产物、释放后恢复产出），27 项断言
@@ -1113,7 +1113,7 @@ D:\Encoded\Movies\
 
 并发时日志目录下会多出 `jobs-image-<runId>.json`（分片作业）、`worker-image-<runId>-w<i>.json`（分片结果）和 `...-w<i>.console.log`；worker 自己的日志/事件仍按 `-image-` 命名，`Search-Logs.ps1 -MediaType image` 照样搜得到。
 
-**回归**：上面这些行为由九个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，14 组 / 44 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、截断、伪装扩展名、APNG 无法确认、磁盘预检，25 项）、`Test-Image-Filename.ps1`（怪文件名，10 项）、`Test-Image-Metadata.ps1`（灰度/CMYK/alpha/方向/相机标签，11 项）、`Test-Image-Timeout.ps1`（悬挂 vips 桩，8 项）、`Test-Image-Tiff.ps1`（TIFF 输入，21 项）、`Test-Image-Bmp.ps1`（BMP 输入，17 项）、`Test-Image-Heif-Avif.ps1`（AVIF 输入 / HEIC 拒绝 / 变大事件，16 项）、`Test-Image-Benchmark.ps1`（基准报告，14 项）：
+**回归**：上面这些行为由九个脚本固化，样本全部现场合成，不需要 FFmpeg——`Test-Image-Regression.ps1`（主流程，15 组 / 49 项）、`Test-Image-Format-Safety.ps1`（动图、损坏、截断、伪装扩展名、APNG 无法确认、磁盘预检，25 项）、`Test-Image-Filename.ps1`（怪文件名，10 项）、`Test-Image-Metadata.ps1`（灰度/CMYK/alpha/方向/相机标签，11 项）、`Test-Image-Timeout.ps1`（悬挂 vips 桩，8 项）、`Test-Image-Tiff.ps1`（TIFF 输入，21 项）、`Test-Image-Bmp.ps1`（BMP 输入，17 项）、`Test-Image-Heif-Avif.ps1`（AVIF 输入 / HEIC 拒绝 / 变大事件，16 项）、`Test-Image-Benchmark.ps1`（基准报告，14 项）：
 
 ```powershell
 .\Test-Image-Regression.ps1 -VipsPath "C:\vips\bin"
@@ -1127,7 +1127,7 @@ D:\Encoded\Movies\
 .\Test-Image-Benchmark.ps1 -VipsPath "C:\vips\bin"
 ```
 
-退出码 0 表示全 PASS（九个脚本合计 166 项，逐条打印期望值/实际值，两分钟内跑完），1 表示有 FAIL 或环境不可用。`-KeepArtifacts` 保留工作目录（默认成功后清理）；`Test-Image-Regression.ps1` 另有 `-SkipConcurrency` 跳过并发那一组。
+退出码 0 表示全 PASS（九个脚本合计 171 项，逐条打印期望值/实际值，两分钟内跑完），1 表示有 FAIL 或环境不可用。`-KeepArtifacts` 保留工作目录（默认成功后清理）；`Test-Image-Regression.ps1` 另有 `-SkipConcurrency` 跳过并发那一组。
 
 **调参用基准，不要凭手感改默认值**：换 `image-profiles.json` 的 Q、或者想验证某个缩放档，先跑
 
@@ -1254,9 +1254,9 @@ D:\Encoded\Movies\
   | 高噪点夜景 | 提高质量档（Q90 以上）或干脆不压 | JPEG Q85 只省 68% 但 PSNR 掉到 29 dB，PNG 只省 15% |
 
   工具**不自动判断内容**：截图和照片的边界靠文件名猜不准，判错就是静默用错档，所以保持 photo/graphics 两档由你选。默认值仍是 Q85 不动；换自己的素材重跑 `Benchmark-Image-Profile.ps1` 得到的数字才是可用的。
-- **WebP 的并发内存系数不需要单独提（原"低估"结论已实测推翻）**：早先只看"WebP 单进程 145 MB vs JPEG 46 MB"，据此推断并发估算会低估占用。2026-12-01 用同一张 15.9 MP 手机照片直接采样 `vips.exe` 工作集复核，结论相反——`Get-EffectiveWorkerCount` 的"8 × 像素字节 + 96 MB"口径对两种格式都偏保守 2–8 倍：
+- **WebP 的并发内存系数不需要单独提（原"低估"结论已实测推翻）**：早先只看"WebP 单进程 145 MB vs JPEG 46 MB"，据此推断并发估算会低估占用。2026-12-01 用同一张 15.9 MP 手机照片直接采样 `vips.exe` 工作集复核，结论相反——现行 `Get-EffectiveWorkerCount` 公式（V3.29.135 起 `像素×通道×样本字节×2 + 96 MB`）对两种格式都偏保守；下文测量与表格按当时旧 8× 口径记录：
 
-  | 场景 | 实测单进程峰值 | 现有估算 |
+  | 场景 | 实测单进程峰值 | 当时旧 8× 估算 |
   | --- | --- | --- |
   | 1 MP（948×996）JPEG | 15 MB | 118 MB |
   | 1 MP WebP | 52 MB | 118 MB |

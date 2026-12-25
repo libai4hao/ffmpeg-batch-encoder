@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 44
+# TEST-COUNT: 49
 
 <#
 .SYNOPSIS
@@ -135,6 +135,14 @@ function ConvertTo-VipsPath([string]$Path) {
     return ($Path -replace '\\', '/')
 }
 
+function Get-SampleBandFormat([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return "(无产物)" }
+    foreach ($line in @(& $script:VipsHeader -a $Path 2>&1)) {
+        if ($line -match '^format:\s*(\S+)\s*$') { return $Matches[1] }
+    }
+    return "(未知)"
+}
+
 # ---------------------------------------------------------------------------
 # 样本生成
 # ---------------------------------------------------------------------------
@@ -190,6 +198,27 @@ function New-TiffSample {
     Invoke-Vips @("copy", $gray, (ConvertTo-VipsPath $Path)) | Out-Null
     $windowsPath = $gray -replace '/', '\'
     if (Test-Path -LiteralPath $windowsPath) { Remove-Item -LiteralPath $windowsPath -Force }
+}
+
+function New-16BitGraySample {
+    # 16-bit 灰度噪声：PNG 用 compression=0 写源，保证默认 profile 重压后确实变小。
+    param([string]$Path, [int]$Width = 1200, [int]$Height = 800)
+    $parent = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+    $raw = ConvertTo-VipsPath ($Path + ".raw.v")
+    $cast16 = ConvertTo-VipsPath ($Path + ".u16.v")
+    Invoke-Vips @("gaussnoise", $raw, "$Width", "$Height", "--mean", "32000", "--sigma", "500") | Out-Null
+    Invoke-Vips @("cast", $raw, $cast16, "ushort") | Out-Null
+    $outPath = ConvertTo-VipsPath $Path
+    if ([IO.Path]::GetExtension($Path).ToLowerInvariant() -eq ".png") {
+        Invoke-Vips @("pngsave", $cast16, $outPath, "--compression", "0", "--bitdepth", "16") | Out-Null
+    } else {
+        Invoke-Vips @("tiffsave", $cast16, $outPath) | Out-Null
+    }
+    foreach ($temp in @($raw, $cast16)) {
+        $windowsPath = $temp -replace '/', '\'
+        if (Test-Path -LiteralPath $windowsPath) { Remove-Item -LiteralPath $windowsPath -Force }
+    }
 }
 
 function New-AnimatedGif {
@@ -531,6 +560,39 @@ try {
         Add-Result "缩放" "大图长边压到 800" "800x533" "$($big.OutputWidth)x$($big.OutputHeight)" $(if ($big -and [int]$big.OutputWidth -eq 800 -and [int]$big.OutputHeight -eq 533) { "PASS" } else { "FAIL" })
         Add-Result "缩放" "小图不被放大" "600x400" "$($small.OutputWidth)x$($small.OutputHeight)" $(if ($small -and [int]$small.OutputWidth -eq 600 -and [int]$small.OutputHeight -eq 400) { "PASS" } else { "FAIL" })
         Add-Result "缩放" "退出码" "0" "$($run.ExitCode)" $(if ($run.ExitCode -eq 0) { "PASS" } else { "FAIL" })
+    }
+
+    # =======================================================================
+    # 用例 10b：16-bit 位深保持（同格式重压、-MaxLongEdge 缩放、TIFF→PNG）
+    # =======================================================================
+    Test-Case "16-bit 位深保持" {
+        $dir = New-CaseDir "bitdepth16"
+        $srcDirect = Join-Path $dir "direct-src"
+        $outDirect = Join-Path $dir "direct-out"
+        New-16BitGraySample (Join-Path $srcDirect "same.png") 600 400
+
+        $runDirect = Invoke-Compress @("-InputPath", $srcDirect, "-OutputPath", $outDirect, "-LogDirectory", (Join-Path $outDirect "_logs"), "-Profile", "photo", "-MinGainPercent", "0", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $directRow = Get-ReportRows $outDirect | Where-Object File -eq "same.png"
+        $directOut = Join-Path $outDirect "same.png"
+        $directFormat = Get-SampleBandFormat $directOut
+        Add-Result "16-bit 位深保持" "16-bit PNG 同格式重压成功" "SUCCESS / exit=0" "$($directRow.Status) / exit=$($runDirect.ExitCode)" $(if ($directRow.Status -eq "SUCCESS" -and $runDirect.ExitCode -eq 0) { "PASS" } else { "FAIL" })
+        Add-Result "16-bit 位深保持" "16-bit PNG 同格式重压保留 ushort" "ushort" "$directFormat" $(if ($directFormat -eq "ushort") { "PASS" } else { "FAIL" })
+
+        $srcResize = Join-Path $dir "resize-src"
+        $outResize = Join-Path $dir "resize-out"
+        New-16BitGraySample (Join-Path $srcResize "big.png") 1200 800
+        New-16BitGraySample (Join-Path $srcResize "from-tiff.tif") 1200 800
+        $runResize = Invoke-Compress @("-InputPath", $srcResize, "-OutputPath", $outResize, "-LogDirectory", (Join-Path $outResize "_logs"), "-Profile", "photo", "-MaxLongEdge", "600", "-MinGainPercent", "0", "-VipsPath", $script:Vips, "-ExitWithCode")
+        $resizeRows = Get-ReportRows $outResize
+        $pngRow = $resizeRows | Where-Object File -eq "big.png"
+        $tifRow = $resizeRows | Where-Object File -eq "from-tiff.tif"
+        $pngOut = Join-Path $outResize "big.png"
+        $tifOut = Join-Path $outResize "from-tiff.png"
+        $pngFormat = Get-SampleBandFormat $pngOut
+        $tifFormat = Get-SampleBandFormat $tifOut
+        Add-Result "16-bit 位深保持" "16-bit PNG 缩放成功且尺寸正确" "SUCCESS / 600x400" "$($pngRow.Status) / $($pngRow.OutputWidth)x$($pngRow.OutputHeight) / exit=$($runResize.ExitCode)" $(if ($pngRow.Status -eq "SUCCESS" -and [int]$pngRow.OutputWidth -eq 600 -and [int]$pngRow.OutputHeight -eq 400 -and $runResize.ExitCode -eq 0) { "PASS" } else { "FAIL" })
+        Add-Result "16-bit 位深保持" "16-bit PNG 缩放保留 ushort" "ushort" "$pngFormat" $(if ($pngFormat -eq "ushort") { "PASS" } else { "FAIL" })
+        Add-Result "16-bit 位深保持" "16-bit TIFF 转 PNG 缩放保留 ushort" "SUCCESS / ushort" "$($tifRow.Status) / $tifFormat" $(if ($tifRow.Status -eq "SUCCESS" -and $tifFormat -eq "ushort") { "PASS" } else { "FAIL" })
     }
 
     # =======================================================================

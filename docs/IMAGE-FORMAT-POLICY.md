@@ -56,7 +56,7 @@
 | 格式 | saver | 实测结论 | 首版用法 |
 |---|---|---|---|
 | JPEG | `jpegsave` | 可用；**四通道静默丢 alpha** | 主输出 |
-| PNG | `pngsave` | 可用；16-bit 保持 `ushort` | 主输出 |
+| PNG | `pngsave` | 可用；16-bit 需显式 `--bitdepth 16` 才保持 `ushort`（默认按 8-bit 写） | 主输出 |
 | WebP | `webpsave` | 可用 | 主输出 |
 | GIF | `gifsave` | 可用 | 不写 |
 | TIFF | `tiffsave` | 可用（`--page-height` 可造多页） | 不写 |
@@ -177,7 +177,8 @@ APNG 的实测细节：源文件含 `acTL`（1 个）与 `fcTL`（5 个），`vi
 | CMYK 图存 JPEG | `bands=4`、`interpretation=cmyk`，正常 |
 | CMYK JPEG → PNG | exit=0，自动转成 3 bands srgb |
 | 转换精度 | 与显式 `colourspace … srgb` 同像素值（36,35,36），即**朴素 CMYK→sRGB，不经 ICC** |
-| 16-bit 源 → PNG | `format=ushort`，未被砍成 8-bit |
+| 16-bit 源 → PNG | `format=ushort`，未被砍成 8-bit（保存器显式 `--bitdepth 16`） |
+| 16-bit 源 + `-MaxLongEdge` → PNG | `thumbnail` 会把 `ushort` 缩成 `uchar`；改为 `resize` 保留位深再配 `--bitdepth 16`，输出 `format=ushort` |
 
 **实现约束**：CMYK 源没有 ICC 时的自动转换只是数学换算，印刷色彩会偏。首版策略是"CMYK 不做像素处理，只在显式格式转换时记录 `sourceInterpretation=cmyk` + `colorConversion=naive-cmyk-to-srgb`"，并在 summary 里计数，让用户能看见有多少张图被换过色彩空间。
 
@@ -250,7 +251,7 @@ vips -l dcrawload → 注册，覆盖 3fr/ari/arw/cap/cr2/cr3/crw/dcr/dng/erf/ff
 | 输出 | 可用性 | 说明 |
 |---|---|---|
 | JPEG | 可用 | 有 alpha 必须 `flatten` |
-| PNG | 可用 | 16-bit 保持 |
+| PNG | 可用 | 16-bit 保持（`resize` 保留位深 + `pngsave --bitdepth 16`） |
 | WebP | 可用 | 有损时 `exact=true` 才保透明区 RGB |
 | HEIC | **不可用** | 构建不支持写；直接拒绝，不留 TODO |
 | AVIF / JXL | 技术可用，首版不开 | Phase 5 独立 PR |
