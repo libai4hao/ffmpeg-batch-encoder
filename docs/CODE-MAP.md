@@ -10,7 +10,7 @@
 
 ```
 Compress-Video.ps1        视频引擎入口：param、环境校验、主流程（V3.29.124 起函数实现拆到 lib\video\*.ps1，入口只负责装载与批次主循环）
-lib/video/*.ps1           视频引擎职责模块（V3.29.124 Phase 1，11 个文件 / 86 个函数）：VideoHelpers / VideoLog / VideoThermal / VideoProbe / VideoFingerprint / VideoThumbnail / VideoPolicy / VideoEncoder / VideoVerify / VideoOutput / VideoRunner；入口在 . $commonLib 之后顶层点源
+lib/video/*.ps1           视频引擎职责模块（V3.29.124 Phase 1，11 个文件 / 89 个函数）：VideoHelpers / VideoLog / VideoThermal / VideoProbe / VideoFingerprint / VideoThumbnail / VideoPolicy / VideoEncoder / VideoVerify / VideoOutput / VideoRunner；入口在 . $commonLib 之后顶层点源
 Compress-Audio.ps1        音频引擎入口：param、参数校验与批次主流程（V3.29.125 起函数实现拆到 lib\audio\*.ps1）
 lib/audio/*.ps1           音频引擎职责模块（V3.29.125 Phase 1，6 个文件 / 24 个函数）：AudioPolicy / AudioProbe / AudioOutput / AudioEncoder / AudioLog / AudioNative；入口在 . $commonLib 之后顶层点源
 Compress-Image.ps1        图片引擎入口：param、互斥量与批次主流程（V3.29.125 起函数实现拆到 lib\image\*.ps1）
@@ -69,7 +69,7 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 
 > V3.29.124 Phase 1：表中函数的实现已逐字搬到 `lib\video\*.ps1`，入口脚本只保留 `param`、环境/路径/运行态、批次主流程与顶层点源。下表「起始锚点」仍是原文，直接在全仓搜即可（函数在对应模块里）；职责归属：
 >
-> | 模块（`lib\video\`） | 函数（86 个） |
+> | 模块（`lib\video\`） | 函数（89 个） |
 > |---|---|
 > | `VideoHelpers.ps1` | `Get-SafeSum`、`Get-VerifiedSavings`、`Format-ByteSize`、`Convert-ToInvariantDouble`、`Get-ResolutionClass`、`Get-DisplayGeometry`、`Convert-Fraction`、`Is-UnderPath`、`Get-SizeMB` |
 > | `VideoLog.ps1` | `Write-Log`、`Write-SwallowedException`、`Write-QueueProgress`、`Get-QueueFileResults`、`Write-QueueResult`、`Enter-KeepAwake`、`Exit-KeepAwake`、`Save-Report` |
@@ -79,9 +79,9 @@ Test-Image-*   ─ ─► 图片主脚本 / vips 桩 / 固定图片样本
 > | `VideoThumbnail.ps1` | `Get-PrimaryVideoStreams`、`Get-PrimaryVideoStream`、`Get-CoverStream`、`Get-EvenEdge`、`Get-ThumbnailTargetSize`、`Get-CoverSeekSeconds`、`Test-CoverHdrSource`、`Get-ThumbnailParamSignature`、`Export-SourceCover`、`New-ThumbnailImage`、`Test-ThumbnailImage` |
 > | `VideoPolicy.ps1` | `Test-VideoFileName`、`Get-FallbackAudioBitrate`、`Get-VideoNameInfo`、`Get-EncoderFallbackVerdict`、`New-FfmpegArgs` |
 > | `VideoEncoder.ps1` | `Get-MedianValue`、`Get-EstimateSampleOffsets`、`Measure-EstimateStartupOverhead`、`Test-EstimateSampleCostBudget`、`Invoke-FfmpegSampleEstimate`、`Invoke-FfmpegWithProgress` |
-> | `VideoVerify.ps1` | `Test-OutputMatchesPlan`、`Test-ExistingOutput`、`Start-VideoVerifyAsync`、`Wait-VideoVerifyAsync` |
+> | `VideoVerify.ps1` | `Test-OutputMatchesPlan`、`Test-ExistingOutput`、`Start-VideoVerifyAsync`、`Wait-VideoVerifyAsync`、`Stop-VideoVerifyAsync` |
 > | `VideoOutput.ps1` | `Get-VideoFiles`、`Get-RelativeFilePath`、`Get-ManifestFilePath`、`Get-ExistingManifestPath`、`Get-OutputTarget`、`Assert-NoOutputCollision`、`Publish-Output` |
-> | `VideoRunner.ps1` | `Get-OneContext`、`Invoke-OneEpilogue`、`Complete-OneVerify`、`Complete-PendingOverlap`、`Invoke-One` |
+> | `VideoRunner.ps1` | `Get-OneContext`、`Invoke-OneEpilogue`、`Get-GainPercent`、`Complete-OneVerify`、`Complete-PendingOverlap`、`Stop-PendingOverlap`、`Invoke-One` |
 >
 > 模块由入口顶层点源（共享脚本作用域，`$script:` 变量与参数动态解析与拆分前一致）；模块内不写 `param()`、不放顶层可执行语句。
 
@@ -295,8 +295,8 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `Test-ConvertTo-UtcTicks.ps1`（V3.15.1） | 图片续跑时间戳解析单测（AST 抽取 `ConvertTo-UtcTicks`）：`null`→-1、ISO 串、DateTime、整数 ticks、空白串 | 改 `ConvertTo-UtcTicks` |
 | `Test-Publish-Atomically.ps1`（V3.29.19 / V3.29.48 / V3.29.121 / V3.29.139 起 20 项） | `Publish-FileAtomically` 单测（视频/音频共用，直接点源 `lib\Fbe.Common.ps1`）：目标不存在直接移动、未授权覆盖拒绝、NTFS 原子替换、`-ForceFallback` 走备份回退、源被独占导致移动失败时回滚旧文件、目标被独占导致备份失败时旧文件原地不动、源缺失拒绝、跨卷覆盖与跨卷新建（`.fbe-stage-<目标哈希>-*` 先复制后改名；单卷机器 SKIP）；清单事务三件套（`Backup-ManifestBeforePublish` / `Restore-ManifestBackup` / `Complete-ManifestPublish`）：成功发布清备份、失败且旧产物回滚到位时两份旧清单放回、目标被换成别的文件时不恢复、目标缺失时备份保留、无旧清单时事务为空、重复与缺失路径去重跳过、两个引擎的接线（发布前备份/失败恢复/成功清理/不再发布前直接删）；V3.29.139 新增发布前清理同目标哈希遗留 stage（保留其它目标 stage，写 `publish-stale-stage-removed`），不调 FFmpeg | 改发布/回退/回滚策略、改旧清单处置顺序，或新增需要原子发布的引擎 |
 | `Test-Publish-RealVolume.ps1`（V3.29.123，10 项） | 真实卷发布回归（不传 `-ForceFallback`）：另一块 NTFS 卷上真实跨卷新文件 / 覆盖自动回退 / 清单事务；FAT32/exFAT 卷上同卷新文件、同卷覆盖（断言结果正确且 Fallback 标志与事件一致）、强制回退、真实跨卷 → FAT 回退、清单事务；找不到对应卷时打印 SKIP，不伪装通过 | 改 `Publish-FileAtomically`、清单事务或发布策略时 |
-| `Test-Video-Module-Split.ps1`（V3.29.124，16 项） | 视频引擎职责模块拆分边界：入口零函数定义且顶层点源 `lib\video`；11 个模块文件清单、UTF-8 BOM、语法零错误、顶层只有函数定义、无 `param()`；86 个函数职责归属不丢不重；真实点源后全部可从 `lib\video` 解析 |
-| `Test-Overlap-Verify.ps1`（V3.29.134，20 项） | 编码/校验重叠流水线回归：独立 runspace 异步校验成功/失败、日志与事件回放、临时文件清理、`Complete-PendingOverlap` 结果/错误注入与槽位清理，以及入口开关、AMF 快编码门禁与收口路径静态接线 |
+| `Test-Video-Module-Split.ps1`（V3.29.124，16 项） | 视频引擎职责模块拆分边界：入口零函数定义且顶层点源 `lib\video`；11 个模块文件清单、UTF-8 BOM、语法零错误、顶层只有函数定义、无 `param()`；89 个函数职责归属不丢不重；真实点源后全部可从 `lib\video` 解析 |
+| `Test-Overlap-Verify.ps1`（V3.29.134，33 项） | 编码/校验重叠流水线回归：独立 runspace 异步校验成功/失败、日志与事件回放、临时文件清理、`Complete-PendingOverlap` 结果/错误注入与槽位清理、入口开关/AMF 快编码门禁/收口路径静态接线；V3.29.141 追加 QP 快照防串值、收益门槛提前后的归因清零、`Stop-VideoVerifyAsync`/`Stop-PendingOverlap` 中断收口与共享取消标志杀子进程 |
 | `Test-Image-Module-Split.ps1`（V3.29.125，14 项） | 图片引擎职责模块拆分边界：入口零函数定义且顶层点源 `lib\image`；11 个模块文件清单、UTF-8 BOM、语法零错误、顶层只有函数定义、无 `param()`；51 个函数职责归属不丢不重；真实点源后全部可从 `lib\image` 解析 |
 | `Test-Audio-Module-Split.ps1`（V3.29.125，14 项） | 音频引擎职责模块拆分边界：入口零函数定义且顶层点源 `lib\audio`；6 个模块文件清单、UTF-8 BOM、语法零错误、顶层只有函数定义、无 `param()`；24 个函数职责归属不丢不重；真实点源后全部可从 `lib\audio` 解析 |
 | `Test-Gpu-Module-Split.ps1`（V3.29.125，14 项） | GPU 计数器职责模块拆分边界：入口零函数定义且顶层点源 `lib\gpu`；2 个模块文件清单、UTF-8 BOM、语法零错误、顶层只有函数定义（仅允许 `Get-GpuRunStatistics` 内嵌 `Get-ColumnStats`）、无 `param()`；14 个顶层函数职责归属不丢不重；`-LibraryOnly` 装载后全部可从 `lib\gpu` 解析 |

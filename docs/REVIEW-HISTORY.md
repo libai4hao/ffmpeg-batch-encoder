@@ -1857,3 +1857,26 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 ### 三、文档
 
 - `README.md`（测试计数 25 / 187、元数据保留与还没做）、`docs/CODE-MAP.md`（20→25、182→187、测试项描述）、`docs/ENV-VERIFICATION-MATRIX.md` §1（exFAT 受限说明）与 §2（GainMap 真实样片证据与结论）、`docs/IMAGE-FORMAT-POLICY.md` §7、`docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` §6.2 与待办、`CHANGELOG.md`、`VERSION.txt`、`docs/REVIEW-HISTORY.md` 同步。
+
+## V3.29.141 -OverlapVerify 复核修复与 Ctrl+C 中断收口（2026-12-25）
+
+复核外部报告与补丁 `fbe-overlap-verify-fix.patch`：补丁只改 `lib/video/VideoRunner.ps1`（QP 快照、交接冻结计时、收益门槛前移），本机 `git apply --check` 严格模式通过；复核确认三项修复成立，同时发现并补上两处遗漏（门槛前移后的归因串值、Ctrl+C 中断收口）并统一收益取整口径。
+
+### 一、复核结论与实现
+
+- **QP 串值（P1，补丁已修）**：`Get-OneContext` 只枚举 `Invoke-One` 局部作用域；A 未走降档/重试时 `CRF/AmfQpI/AmfQpP` 不在快照里，延迟收口发生在 B 的 `Invoke-One` 调用栈里时沿动态作用域读到 B 重试后的值。补丁在 `Get-OneContext` 显式 `Get-Variable -Name CRF/AmfQpI/AmfQpP -ValueOnly`；复核用动态作用域最小复现确认补丁前 A 读到 B 的 25/32/34，补丁后读回 A 的 26/24/26（A 自身重试时读回 23/28/30）。AST 扫描确认当前收尾读取的其余变量均在 `Invoke-One` 入口统一初始化或由 A 自己赋值，当前只漏这三个；影响限于清单 `amfQpI/amfQpP/effectiveCrf` 与 CSV 质量列，续跑比对仍用 `encoderParamHash`（由请求值计算），不会误判 STALE。
+- **单文件耗时（P2，补丁已修，影响面修正）**：`$timer.Stop()` 放在 handoff 前，`TotalElapsedSeconds` 不再包含 B 的编码时间；但复核全仓消费方，`CompletedFileElapsedSeconds` 当前没有读取方，ETA 实际使用 `EncodedSourceBytesTotal / EncodedSecondsTotal`（来自 `encodeSeconds`），报告"ETA 依赖的累计值随之偏大"不成立。另注明重叠行（仅编码段）与同步行（编码+校验+发布）口径不同。
+- **收益门槛前移（P2 性能，补丁已修并补漏）**：同步路径不再对注定丢弃的产物跑 `Test-OutputMatchesPlan`；重叠路径在启动后台校验前用同一门槛预判。补丁把门槛放在 `DecodeDefect` 重置之前，低收益跳过行会继承上一文件的 `DecodeDefect`/`AudioFallbackUsed`；已在 `Complete-OneVerify` 进入 `try` 后先清零两个脚本级归因变量，并新增 `Get-GainPercent` 让重试循环、重叠预判、门槛三处使用同一两位小数取整口径。
+- **Ctrl+C 中断收口（P1，未修项已补）**：`Compress-Video.ps1` 的 `finally` 原先不处理 `$script:PendingOverlap`；并且仅 `PowerShell.Stop()` 不会杀掉 `Invoke-CapturedNative` 的解码子进程树（它只在轮询到取消时杀进程，`Stop()` 只走 `finally` 释放 `Process` 对象）。实现：`Start-VideoVerifyAsync` 共享表新增 `CancelRequested`/`ChildPid`，worker 脚本作用域挂 `$script:VerifyAbortFlag`；`Invoke-CapturedNative` 三处轮询同时检查该标志并在命中后走 `Stop-NativeProcessTree` 返回 `Cancelled`；新增 `Stop-VideoVerifyAsync`（置标志有界等待，超时停管线并按 `ChildPid` 兜底杀进程树，仍走 `Wait-VideoVerifyAsync` 回收 runspace 与临时日志）；`Complete-PendingOverlap` 等 join 完成后才清槽位；新增 `Stop-PendingOverlap`（置 `ABORTED/interrupted` 走统一 epilogue 记账并清理临时产物、源读锁、目标互斥量），由入口 `finally` 在 aborted summary 前调用。
+- **已核实的资源/接入边界**：队列/TUI/夜间批处理均未传 `-OverlapVerify`，保持默认关闭；`VerifyThreads` 默认 4（本机 16 逻辑核）；join 发生在 B 编码结束后时，A 的 `publish/completed` 百分比低于 B 当前进度，接入队列前需处理进度单调；显式任务对象重构与"校验完成即发布"未在本次实施。
+
+### 二、回归与验证
+
+- `Test-Overlap-Verify.ps1` 20→33 项全 PASS：新增 QP 快照防串值 5 项（含延迟收口在下一文件作用域内读到 A 值）、门槛提前后低收益跳过记 `SKIPPED_NOT_SMALLER` 且归因清零/不发布 3 项、`Stop-VideoVerifyAsync`/`Stop-PendingOverlap`/`Invoke-CapturedNative` 共享取消标志杀长跑子进程（真实 30 s 子进程 <10 s 被杀）5 项。
+- `Test-Video-Module-Split.ps1` 函数基线 86→89，16/16 PASS；本机复跑 `Test-Watchdog-Cancel-Lock` 48 项、`Test-Video-MinGain` 47 项、`Test-Video-Qp-Grace`、`Test-Estimate-Sampling` 43 项均 PASS。
+- 2 文件短样 AMF 冒烟：因 2 s 短片 AMF 预估回退 x265，未进入重叠路径（2/2 SUCCESS，无回归）；重叠路径的异步解码与门禁由 `Test-Overlap-Verify` 真实 ffmpeg 异步校验用例覆盖。
+- 未做：交互式 Ctrl+C 真机手工复测、Windows 全量 `Invoke-Pipeline.ps1 -Stages Tests`（合入/CI 时执行）、Unix PowerShell 环境复跑。
+
+### 三、文档
+
+- `README.md`（模块函数 89、测试 33 项、`-OverlapVerify` 说明）、`docs/CODE-MAP.md`（模块函数清单与计数、测试项）、`CHANGELOG.md`、`VERSION.txt`、`docs/REVIEW-HISTORY.md` 同步；`Test-Docs-Consistency.ps1` 复验。

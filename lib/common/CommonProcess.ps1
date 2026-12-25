@@ -98,8 +98,14 @@ function Invoke-CapturedNative {
         [int]$DrainMilliseconds = 5000,
         [string]$Stage = 'native'
     )
+    # V3.29.141：异步解码校验的 worker 把共享取消标志挂在脚本作用域 VerifyAbortFlag（主进程与其它
+    # 引擎没有该变量，解析为 $null 时行为不变）。它和队列取消文件一样在轮询里生效，让 Ctrl+C /
+    # 中断收口能通过正常路径杀掉解码子进程树，而不是只释放 Process 对象留下孤儿 ffmpeg。
+    $abortFlag = $null
+    $abortVar = Get-Variable -Name VerifyAbortFlag -Scope Script -ErrorAction SilentlyContinue
+    if ($null -ne $abortVar -and $abortVar.Value -is [System.Collections.IDictionary]) { $abortFlag = $abortVar.Value }
     # 取消在启动前已落地时别白起进程：直接返回 cancelled（Killed=false 表示没有需要清理的子进程）。
-    if ($PollCancel -and (Test-QueueCancelled)) {
+    if ($PollCancel -and ((Test-QueueCancelled) -or ($null -ne $abortFlag -and [bool]$abortFlag['CancelRequested']))) {
         return [pscustomobject]@{
             ExitCode = -1; Output = ""; OutputComplete = $true; Error = ""; ErrorCapture = 'file'
             TimedOut = $false; Cancelled = $true; Killed = $false; KilledSettled = $true
@@ -150,8 +156,11 @@ function Invoke-CapturedNative {
     $cancelled = $false
     $killed = $false
     $settled = $true
+    $startedPid = 0
     try {
         if (-not $process.Start()) { throw "无法启动进程：$FilePath" }
+        $startedPid = $process.Id
+        if ($null -ne $abortFlag) { try { $abortFlag['ChildPid'] = $startedPid } catch { } }
         if ($BelowNormal) { try { $process.PriorityClass = [Diagnostics.ProcessPriorityClass]::BelowNormal } catch { } }
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         try {
@@ -165,7 +174,7 @@ function Invoke-CapturedNative {
 
         $watch = [Diagnostics.Stopwatch]::StartNew()
         while (-not $process.HasExited) {
-            if ($PollCancel -and (Test-QueueCancelled)) { $cancelled = $true; break }
+            if ($PollCancel -and ((Test-QueueCancelled) -or ($null -ne $abortFlag -and [bool]$abortFlag['CancelRequested']))) { $cancelled = $true; break }
             # 用内核事件等一个"不超过轮询间隔"的切片，而不是傻睡：进程 10 毫秒就退出时
             # 不该再等满 250 毫秒（图片批次每文件 3~5 次调用，攒起来是好几分钟）。
             $remaining = if ($TimeoutSeconds -gt 0) { $TimeoutSeconds * 1000 - $watch.Elapsed.TotalMilliseconds } else { $PollMilliseconds }
@@ -217,7 +226,7 @@ function Invoke-CapturedNative {
 
         # 取消可能在轮询切片之间/进程退出后落地：只要请求还在，就按取消返回（取消优先于完成），
         # 避免快速命令刚好在切片外退出时把已请求取消的调用当成正常成功。
-        if ($PollCancel -and -not $cancelled -and (Test-QueueCancelled)) {
+        if ($PollCancel -and -not $cancelled -and ((Test-QueueCancelled) -or ($null -ne $abortFlag -and [bool]$abortFlag['CancelRequested']))) {
             $cancelled = $true
             $killReason = 'cancel'
         }
@@ -239,6 +248,7 @@ function Invoke-CapturedNative {
             TimeoutSeconds = $TimeoutSeconds
         }
     } finally {
+        if ($null -ne $abortFlag -and $startedPid -gt 0) { try { if ([int]$abortFlag['ChildPid'] -eq $startedPid) { $abortFlag['ChildPid'] = 0 } } catch { } }
         if ($null -ne $stderrStream) { try { $stderrStream.Dispose() } catch { } }
         try { if (Test-Path -LiteralPath $stderrPath) { Remove-Item -LiteralPath $stderrPath -Force } } catch { }
         $process.Dispose()

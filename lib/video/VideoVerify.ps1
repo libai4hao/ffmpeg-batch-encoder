@@ -644,6 +644,9 @@ function Start-VideoVerifyAsync {
     $shared = [hashtable]::Synchronized(@{
         Done = $false; Ok = $false; Error = ""; Seconds = 0.0
         Verify = $null; DecodeDefect = ""; AudioFallbackUsed = $false
+        # V3.29.141：主线程中断收口用的取消标志（Stop-VideoVerifyAsync 置 true，worker 内的
+        # Invoke-CapturedNative 轮询会据此杀掉解码子进程树并返回 Cancelled）与当前子进程 PID 兜底。
+        CancelRequested = $false; ChildPid = 0
     })
     $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
     $worker = @'
@@ -658,6 +661,8 @@ $script:EventsFile = $TempEvents
 $script:UseAnsi = $false
 $script:SuppressLogConsole = $true
 $script:QueueProgressOk = $false
+# V3.29.141：把同步取消标志暴露给 Invoke-CapturedNative 的轮询（脚本作用域变量，主进程不会设置它）。
+$script:VerifyAbortFlag = $Shared
 $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
     . (Join-Path $RepoRoot 'lib\Fbe.Common.ps1')
@@ -728,4 +733,33 @@ function Wait-VideoVerifyAsync {
         }
     }
     return $result
+}
+
+function Stop-VideoVerifyAsync {
+    # V3.29.141：中断收口（Ctrl+C / 终止错误）时停掉后台校验。不能只 PowerShell.Stop()：
+    # Invoke-CapturedNative 只在轮询看到取消标志时才杀解码子进程树，Stop() 只会让它的 finally
+    # 释放 Process 对象，ffmpeg 会变孤儿继续跑。所以先置共享取消标志并等待 worker 自行收口，
+    # 超时再停止管线、按 Shared.ChildPid 兜底杀进程树，最后仍走 Wait-VideoVerifyAsync 回收
+    # runspace 并把 verify-async 临时日志合并/清理。
+    param([hashtable]$Handle, [int]$WaitMilliseconds = 15000)
+    if ($null -eq $Handle) { return @{ Stopped = $false; FinishedInTime = $false; Joined = $null } }
+    try { if ($Handle.Shared) { $Handle.Shared['CancelRequested'] = $true } } catch { }
+    $finished = $false
+    try {
+        if ($Handle.AsyncResult -and $Handle.AsyncResult.AsyncWaitHandle) {
+            $finished = $Handle.AsyncResult.AsyncWaitHandle.WaitOne([Math]::Max(0, $WaitMilliseconds))
+        }
+    } catch { $finished = $false }
+    if (-not $finished) {
+        try { if ($Handle.PowerShell) { $Handle.PowerShell.Stop() } } catch { }
+        $childPid = 0
+        try { if ($Handle.Shared -and $Handle.Shared['ChildPid']) { $childPid = [int]$Handle.Shared['ChildPid'] } } catch { }
+        if ($childPid -gt 0) {
+            try { $child = [Diagnostics.Process]::GetProcessById($childPid); try { $child.Kill($true) } catch { try { $child.Kill() } catch { } } } catch { }
+        }
+        try { if ($Handle.AsyncResult -and $Handle.AsyncResult.AsyncWaitHandle) { [void]$Handle.AsyncResult.AsyncWaitHandle.WaitOne(5000) } } catch { }
+    }
+    $joined = $null
+    try { $joined = Wait-VideoVerifyAsync -Handle $Handle } catch { }
+    return @{ Stopped = $true; FinishedInTime = $finished; Joined = $joined }
 }

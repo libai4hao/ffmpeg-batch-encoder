@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 20
+# TEST-COUNT: 33
 <#
 .SYNOPSIS
     V3.29.134 编码/校验重叠流水线回归：异步 runspace 校验、日志/事件回放、待校验槽位收口与静态接线。
@@ -103,6 +103,60 @@ try {
     $leftoverB = @(Get-ChildItem -LiteralPath $WorkDirectory -Filter "verify-async-*" -Force)
     Assert-That ($leftoverB.Count -eq 0) "异步校验失败后同样清理临时日志/事件文件"
 
+    # B2. V3.29.141 QP 快照回归：Get-OneContext 必须把脚本作用域的 CRF/AmfQpI/AmfQpP 固化进上下文，
+    # 延迟收口发生在下一个文件的 Invoke-One 调用栈里时不能沿动态作用域读到下一个文件重试后的 QP。
+    function Invoke-QpSnapshotA {
+        $status = "handedOff"
+        return (Get-OneContext)
+    }
+    $ctxA = Invoke-QpSnapshotA
+    Assert-That ($ctxA.ContainsKey('CRF') -and $ctxA.ContainsKey('AmfQpI') -and $ctxA.ContainsKey('AmfQpP')) "Get-OneContext 固化脚本作用域的 CRF/AmfQpI/AmfQpP"
+    Assert-That ([int]$ctxA['CRF'] -eq 26 -and [int]$ctxA['AmfQpI'] -eq 24 -and [int]$ctxA['AmfQpP'] -eq 26) "文件 A 未重试时快照取脚本基线值（26/24/26）"
+
+    function Invoke-QpSnapshotARetry {
+        $CRF = 23; $AmfQpI = 28; $AmfQpP = 30
+        return (Get-OneContext)
+    }
+    $ctxARetry = Invoke-QpSnapshotARetry
+    Assert-That ([int]$ctxARetry['CRF'] -eq 23 -and [int]$ctxARetry['AmfQpI'] -eq 28 -and [int]$ctxARetry['AmfQpP'] -eq 30) "文件 A 自身重试时快照取 A 的局部实际值（23/28/30）"
+
+    function Complete-QpTailProbe {
+        param([hashtable]$Ctx)
+        foreach ($kv in @($Ctx.GetEnumerator())) {
+            if ($kv.Key -eq 'Ctx' -or $kv.Key.StartsWith('__')) { continue }
+            try { Set-Variable -Name $kv.Key -Value $kv.Value -Scope Local -ErrorAction Stop } catch { }
+        }
+        return [pscustomobject]@{ CRF = [int]$CRF; AmfQpI = [int]$AmfQpI; AmfQpP = [int]$AmfQpP }
+    }
+    function Invoke-QpNextFile([hashtable]$PendingCtx) {
+        # 模拟文件 B 低收益重试后在自己的 Invoke-One 作用域里 join 文件 A 的收尾流程
+        $CRF = 25; $AmfQpI = 32; $AmfQpP = 34
+        return (Complete-QpTailProbe -Ctx $PendingCtx)
+    }
+    $tailA = Invoke-QpNextFile -PendingCtx $ctxA
+    Assert-That ($tailA.CRF -eq 26 -and $tailA.AmfQpI -eq 24 -and $tailA.AmfQpP -eq 26) "延迟收口在下一文件（25/32/34）作用域内仍读到文件 A 的 26/24/26，不串值"
+    $tailRetry = Invoke-QpNextFile -PendingCtx $ctxARetry
+    Assert-That ($tailRetry.CRF -eq 23 -and $tailRetry.AmfQpI -eq 28 -and $tailRetry.AmfQpP -eq 30) "延迟收口对自身重试过的文件 A 读到其实际值 23/28/30"
+
+    # B3. V3.29.141 收益门槛提前到校验之前后，同步低收益跳过仍要先把归因清零，不继承上一个文件。
+    function Invoke-OneEpilogue { param([hashtable]$Ctx) $script:testEpilogueCtx = $Ctx }
+    $gainTemp = Join-Path $WorkDirectory "gain-small.bin"
+    $gainSource = Join-Path $WorkDirectory "gain-source.bin"
+    $gainDest = Join-Path $WorkDirectory "gain-dest.mp4"
+    [IO.File]::WriteAllBytes($gainTemp, [byte[]]::new(990))
+    [IO.File]::WriteAllBytes($gainSource, [byte[]]::new(1000))
+    $lowGainCtx = @{
+        File = [IO.FileInfo]::new($gainSource); temp = $gainTemp; dest = $gainDest
+        sourceBytes = [long]1000; srcMB = 0.0; MinGainPercent = 50; lowGainRetryCount = 0; lowGainRetryTrail = @(); encodeSeconds = 0.1
+    }
+    $script:testEpilogueCtx = $null
+    $script:DecodeDefect = "video"
+    $script:DecodeAudioFallbackUsed = $true
+    Complete-OneVerify -Ctx $lowGainCtx
+    Assert-That ($null -ne $script:testEpilogueCtx -and [string]$script:testEpilogueCtx['status'] -eq "SKIPPED_NOT_SMALLER") "门槛提前后低收益跳过仍记 SKIPPED_NOT_SMALLER 并进入 epilogue"
+    Assert-That ([string]$script:DecodeDefect -eq "" -and -not [bool]$script:DecodeAudioFallbackUsed) "低收益跳过行不继承上一个文件的 DecodeDefect / AudioFallbackUsed"
+    Assert-That (-not (Test-Path -LiteralPath $gainDest)) "低收益跳过不发布目标文件"
+
     # C. 单待校验槽位收口：注入结果/错误与清理 PendingOverlap。
     $script:CapturedCtx = $null
     $script:JoinedResult = @{
@@ -146,8 +200,43 @@ try {
     $quietOk = $logText -match 'if \(-not \$suppressLogConsole\)' -and $verifyText -match '\$script:SuppressLogConsole = \$true' -and $runnerText -match 'System\.Management\.Automation\.ScopedItemOptions'
     Assert-That $quietOk "后台校验抑制控制台日志，且上下文/worker 跳过只读与 AllScope 自动变量"
 
+    # E. V3.29.141 中断收口：Stop-VideoVerifyAsync 置共享取消标志；Stop-PendingOverlap 补 ABORTED 并清槽位；
+    # Invoke-CapturedNative 轮询能通过共享取消标志杀掉长跑子进程（后台校验 worker 的实际取消通道）。
+    $script:JoinedResult = @{ Ok = $true; Error = ""; Seconds = 0.0; Verify = $null; DecodeDefect = ""; AudioFallbackUsed = $false }
+    $fakeHandle = @{ PowerShell = $null; Runspace = $null; AsyncResult = $null; Shared = [hashtable]::Synchronized(@{ CancelRequested = $false; ChildPid = 0 }) }
+    $stopRes = Stop-VideoVerifyAsync -Handle $fakeHandle -WaitMilliseconds 10
+    Assert-That ([bool]$fakeHandle.Shared['CancelRequested'] -and [bool]$stopRes.Stopped) "Stop-VideoVerifyAsync 置共享取消标志并走回收流程"
+
+    $script:testEpilogueCtx = $null
+    $script:DecodeDefect = "video"
+    $script:DecodeAudioFallbackUsed = $true
+    $pendingCtx = @{ File = [IO.FileInfo]::new($sourceFile); status = "FAILED"; catchRan = $true; errorText = "boom"; skipReason = "" }
+    $script:PendingOverlap = @{ Index = 1; Source = $sourceFile; Context = $pendingCtx; Handle = @{ PowerShell = $null; Runspace = $null; AsyncResult = $null; Shared = [hashtable]::Synchronized(@{ CancelRequested = $false; ChildPid = 0 }) } }
+    Stop-PendingOverlap
+    Assert-That ($null -eq $script:PendingOverlap) "Stop-PendingOverlap 清空待校验槽位"
+    Assert-That ($null -ne $script:testEpilogueCtx -and [string]$script:testEpilogueCtx['status'] -eq "ABORTED" -and [string]$script:testEpilogueCtx['skipReason'] -eq "interrupted") "Stop-PendingOverlap 把待校验文件按 ABORTED/interrupted 交给 epilogue 清理"
+    Assert-That ([string]$script:DecodeDefect -eq "" -and -not [bool]$script:DecodeAudioFallbackUsed) "中断收口不把上一个文件的归因带进 ABORTED 行"
+
+    $savedAbortFlag = Get-Variable -Name VerifyAbortFlag -Scope Script -ErrorAction SilentlyContinue
+    $abortProbeFlag = [hashtable]::Synchronized(@{ CancelRequested = $false; ChildPid = 0 })
+    $script:VerifyAbortFlag = $abortProbeFlag
+    Add-Type -TypeDefinition @'
+public static class FbeAbortProbe {
+    public static void Arm(System.Collections.IDictionary flag, int delayMs) {
+        new System.Threading.Timer(_ => { try { flag["CancelRequested"] = true; } catch { } }, null, delayMs, System.Threading.Timeout.Infinite);
+    }
+}
+'@
+    $pwshExe = (Get-Process -Id $PID).Path
+    $swAbort = [Diagnostics.Stopwatch]::StartNew()
+    [FbeAbortProbe]::Arm($abortProbeFlag, 600)
+    $nativeAbort = Invoke-CapturedNative -FilePath $pwshExe -Arguments @('-NoProfile', '-Command', 'Start-Sleep -Seconds 30') -PollCancel -PollMilliseconds 100 -TimeoutSeconds 0 -Stage 'abort-test'
+    $swAbort.Stop()
+    Assert-That ([bool]$nativeAbort.Cancelled -and [bool]$nativeAbort.Killed -and $swAbort.Elapsed.TotalSeconds -lt 10) "Invoke-CapturedNative 轮询到共享取消标志后杀掉长跑子进程（<10s）"
+    if ($null -eq $savedAbortFlag) { Remove-Variable -Name VerifyAbortFlag -Scope Script -ErrorAction SilentlyContinue } else { $script:VerifyAbortFlag = $savedAbortFlag.Value }
+
     $testSucceeded = $true
-    Write-Host ("V3.29.134 编码/校验重叠回归通过：{0} 项断言。" -f $checks)
+    Write-Host ("V3.29.141 编码/校验重叠回归通过：{0} 项断言。" -f $checks)
 } finally {
     if (-not $KeepWorkDirectory -and (Test-Path -LiteralPath $WorkDirectory)) {
         try { Remove-Item -LiteralPath $WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue } catch {}

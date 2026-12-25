@@ -963,6 +963,9 @@ try {
     # Single restore point: normal end, empty input, collision pre-check, Ctrl+C and terminating
     # errors all pass through here. Exit-KeepAwake is idempotent, so nothing double-restores.
     Exit-KeepAwake $script:KeepAwake
+    # V3.29.141：Ctrl+C / 终止错误落在下一个文件编码期间时，上一个文件的待校验槽位还没 join/发布。
+    # 必须在重算 aborted summary 之前停掉后台校验、补一行 ABORTED 并清掉临时产物/读锁/互斥量。
+    if ($null -ne $script:PendingOverlap) { Stop-PendingOverlap }
     if (-not $script:SummaryWritten) {
         # Reached only when the loop was interrupted (Ctrl+C) or a terminating error escaped it.
         # Counts are recomputed from the rows already collected instead of reusing the normal path:

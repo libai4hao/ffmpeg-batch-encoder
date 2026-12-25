@@ -23,6 +23,8 @@ function Get-OneContext {
         if ([bool]($v.Options -band ([System.Management.Automation.ScopedItemOptions]::ReadOnly -bor [System.Management.Automation.ScopedItemOptions]::Constant -bor [System.Management.Automation.ScopedItemOptions]::AllScope))) { continue }
         $ctx[$v.Name] = $v.Value
     }
+    # 速率控制值可能只存在于脚本作用域；不固化的话，延迟完成时会读到下一个文件重试后的值。
+    foreach ($name in 'CRF','AmfQpI','AmfQpP') { $ctx[$name] = Get-Variable -Name $name -ValueOnly }
     return $ctx
 }
 
@@ -193,6 +195,14 @@ function Invoke-OneEpilogue([hashtable]$Ctx) {
         }
 }
 
+function Get-GainPercent([long]$OutputBytes, [double]$SourceBytes) {
+    # V3.29.141：收益门槛的统一口径（相对源文件缩减百分比，保留两位小数）。
+    # 低收益重试循环、重叠校验预判与 Complete-OneVerify 门槛三处必须读同一个数，
+    # 否则取整边界（如原始收益 49.999%、门槛 50%）会出现预判与门槛结论不一致。
+    if ($SourceBytes -le 0) { return 0.0 }
+    return [math]::Round((1 - ($OutputBytes / [double]$SourceBytes)) * 100, 2)
+}
+
 function Complete-OneVerify([hashtable]$Ctx) {
     # V3.29.134：从校验开始到发布完成的尾部流程。同步路径直接调用；重叠路径由
     # Complete-PendingOverlap 在下一个文件编码结束后把异步校验结果注入 $Ctx 再调用。
@@ -201,9 +211,33 @@ function Complete-OneVerify([hashtable]$Ctx) {
         try { Set-Variable -Name $kv.Key -Value $kv.Value -Scope Local -ErrorAction Stop } catch { }
     }
     try {
+        # V3.29.141：门槛判断前移到校验之前后，低收益跳过路径不会再经过下面的验证分支，
+        # 归因必须在这里先清零；否则该行会继承上一个文件的 DecodeDefect / AudioFallbackUsed。
+        $script:DecodeDefect = ""
+        $script:DecodeAudioFallbackUsed = $false
         if ($Ctx.ContainsKey('__OverlapVerifyError') -and -not [string]::IsNullOrWhiteSpace([string]$Ctx['__OverlapVerifyError'])) {
             throw ("异步校验失败：{0}" -f [string]$Ctx['__OverlapVerifyError'])
         }
+        # Gain gate, checked on the finished temp file and *before* publish: once Publish-Output has
+        # moved the file and written a manifest, the only way back is -Overwrite. The temp size is the
+        # real result (publish does not re-encode), so this is the same number the CSV would report.
+        $tempBytes = [long](Get-Item -LiteralPath $temp).Length
+        $gainPercent = Get-GainPercent -OutputBytes $tempBytes -SourceBytes $sourceBytes
+        if ($MinGainPercent -gt 0 -and $gainPercent -lt $MinGainPercent) {
+            # The row keeps the measured size so the CSV still shows "would have been X MB", while
+            # Output stays empty (nothing was published) and the temp file is removed by the finally.
+            $outBytes = $tempBytes
+            $outMB = [math]::Round($tempBytes / 1MB, 2)
+            $reduction = $gainPercent
+            $largerThanSource = $tempBytes -gt $sourceBytes
+            $status = "SKIPPED_NOT_SMALLER"
+            $retryNote = if ($lowGainRetryCount -le 0) { "" } elseif ($lowGainRetryTrail.Count -gt 0) { "；已自动更激进重试 $lowGainRetryCount 次（$($lowGainRetryTrail -join '；')）仍不达标" } else { "；已自动更激进重试 $lowGainRetryCount 次但没产出更小的产物，仍不达标" }
+            $skipReason = "GAIN_BELOW_THRESHOLD: source=$sourceBytes output=$tempBytes gain=$gainPercent% threshold=$MinGainPercent% retries=$lowGainRetryCount"
+            $gainWord = if ($largerThanSource) { "压完反而比源大" } else { "只省了 $gainPercent%" }
+            Write-Log ("跳过（收益不足）：{0} | 原因：{1}（源 {2:N2} MB → 产物 {3:N2} MB，{4:N2}%，门槛 {5}%）{6} | 不发布，源文件保持原样" -f $File.Name,$gainWord,$srcMB,$outMB,$gainPercent,$MinGainPercent,$retryNote) "WARN" "file-skipped-low-gain" @{ source=$File.FullName; output=$dest; sourceBytes=$sourceBytes; outputBytes=$tempBytes; gainPercent=$gainPercent; minGainPercent=$MinGainPercent; lowGainRetries=$lowGainRetryCount; status=$status } -Key -Tone warn
+            return
+        }
+
         if ($Ctx.ContainsKey('__OverlapVerifyResult')) {
             $script:DecodeDefect = [string]$Ctx['__OverlapDecodeDefect']
             $script:DecodeAudioFallbackUsed = [bool]$Ctx['__OverlapAudioFallbackUsed']
@@ -238,26 +272,6 @@ function Complete-OneVerify([hashtable]$Ctx) {
         $outDuration = $verify.Duration
         $outAudioCount = $verify.AudioCount
         $outSubtitleCount = $verify.SubtitleCount
-
-        # Gain gate, checked on the finished temp file and *before* publish: once Publish-Output has
-        # moved the file and written a manifest, the only way back is -Overwrite. The temp size is the
-        # real result (publish does not re-encode), so this is the same number the CSV would report.
-        $tempBytes = [long](Get-Item -LiteralPath $temp).Length
-        $gainPercent = if ($sourceBytes -gt 0) { [math]::Round((1 - ($tempBytes / [double]$sourceBytes)) * 100, 2) } else { 0.0 }
-        if ($MinGainPercent -gt 0 -and $gainPercent -lt $MinGainPercent) {
-            # The row keeps the measured size so the CSV still shows "would have been X MB", while
-            # Output stays empty (nothing was published) and the temp file is removed by the finally.
-            $outBytes = $tempBytes
-            $outMB = [math]::Round($tempBytes / 1MB, 2)
-            $reduction = $gainPercent
-            $largerThanSource = $tempBytes -gt $sourceBytes
-            $status = "SKIPPED_NOT_SMALLER"
-            $retryNote = if ($lowGainRetryCount -le 0) { "" } elseif ($lowGainRetryTrail.Count -gt 0) { "；已自动更激进重试 $lowGainRetryCount 次（$($lowGainRetryTrail -join '；')）仍不达标" } else { "；已自动更激进重试 $lowGainRetryCount 次但没产出更小的产物，仍不达标" }
-            $skipReason = "GAIN_BELOW_THRESHOLD: source=$sourceBytes output=$tempBytes gain=$gainPercent% threshold=$MinGainPercent% retries=$lowGainRetryCount"
-            $gainWord = if ($largerThanSource) { "压完反而比源大" } else { "只省了 $gainPercent%" }
-            Write-Log ("跳过（收益不足）：{0} | 原因：{1}（源 {2:N2} MB → 产物 {3:N2} MB，{4:N2}%，门槛 {5}%）{6} | 不发布，源文件保持原样" -f $File.Name,$gainWord,$srcMB,$outMB,$gainPercent,$MinGainPercent,$retryNote) "WARN" "file-skipped-low-gain" @{ source=$File.FullName; output=$dest; sourceBytes=$sourceBytes; outputBytes=$tempBytes; gainPercent=$gainPercent; minGainPercent=$MinGainPercent; lowGainRetries=$lowGainRetryCount; status=$status } -Key -Tone warn
-            return
-        }
 
         if (Test-QueueCancelled) {
             $script:QueueCancelRequested = $true
@@ -426,9 +440,11 @@ function Complete-PendingOverlap {
     # 没有待校验文件时是空操作。
     if ($null -eq $script:PendingOverlap) { return }
     $pending = $script:PendingOverlap
-    $script:PendingOverlap = $null
+    # 槽位要等 join 结束再清空：Ctrl+C 恰好落在等待期间时，主脚本的 finally 还要靠它找到
+    # 待校验句柄并做中断收口（Stop-PendingOverlap）。
     try { $joined = Wait-VideoVerifyAsync -Handle $pending.Handle }
     catch { $joined = @{ Ok = $false; Error = $_.Exception.Message; Seconds = 0.0; Verify = $null; DecodeDefect = ""; AudioFallbackUsed = $false } }
+    $script:PendingOverlap = $null
     $ctx = $pending.Context
     if ($joined.Ok) {
         $ctx['__OverlapVerifyResult'] = $joined.Verify
@@ -440,6 +456,25 @@ function Complete-PendingOverlap {
     }
     Write-Log ("重叠校验加入：{0} | 结果={1} | 异步耗时 {2:N2}s" -f (Split-Path -Leaf ([string]$pending.Source)), $(if ($joined.Ok) { "ok" } else { "failed" }), [double]$joined.Seconds) "DEBUG" "overlap-verify-joined" @{ source=$pending.Source; index=$pending.Index; ok=[bool]$joined.Ok; verifySeconds=[double]$joined.Seconds; error=[string]$joined.Error }
     Complete-OneVerify $ctx
+}
+
+function Stop-PendingOverlap {
+    # V3.29.141：中断收口（Ctrl+C / 终止错误）。待校验文件还没发布，后台校验可能仍在跑：
+    # 先让后台校验取消并等它退出（避免残留 ffmpeg 解码进程与 verify-async 临时日志），
+    # 再把该文件按 ABORTED 记账并走统一 epilogue 清理临时产物、源读锁与目标互斥量。
+    if ($null -eq $script:PendingOverlap) { return }
+    $pending = $script:PendingOverlap
+    $script:PendingOverlap = $null
+    try { [void](Stop-VideoVerifyAsync -Handle $pending.Handle) } catch { Write-SwallowedException "stop-pending-overlap-verify" $_.Exception.Message }
+    $script:DecodeDefect = ""
+    $script:DecodeAudioFallbackUsed = $false
+    $ctx = $pending.Context
+    $ctx['status'] = "ABORTED"
+    $ctx['catchRan'] = $false
+    $ctx['errorText'] = ""
+    $ctx['skipReason'] = "interrupted"
+    try { Invoke-OneEpilogue $ctx } catch { Write-SwallowedException "pending-overlap-abort-epilogue" $_.Exception.Message }
+    Write-Log ("待校验文件因中断丢弃：{0}（后台校验已停止，未提交输出）" -f [string]$pending.Source) "WARN" "overlap-verify-aborted" @{ source=$pending.Source; index=$pending.Index; status="ABORTED" }
 }
 
 function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1) {
@@ -1215,7 +1250,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         $lowGainRetryTrail = New-Object System.Collections.Generic.List[string]
         while ($LowGainRetries -gt 0 -and $lowGainRetryCount -lt $LowGainRetries -and $MinGainPercent -gt 0 -and -not $Plan) {
             $currentBytes = [long](Get-Item -LiteralPath $temp).Length
-            $currentGain = if ($sourceBytes -gt 0) { [math]::Round((1 - ($currentBytes / [double]$sourceBytes)) * 100, 2) } else { 0.0 }
+            $currentGain = Get-GainPercent -OutputBytes $currentBytes -SourceBytes $sourceBytes
             if ($currentGain -ge $MinGainPercent) { break }
             if (Test-QueueCancelled) { break }
             $nextQpI = [int]$artifactQpI; $nextQpP = [int]$artifactQpP; $nextCrf = [int]$artifactCrf
@@ -1268,7 +1303,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 break
             }
             $retryBytes = [long](Get-Item -LiteralPath $retryTemp).Length
-            $retryGain = if ($sourceBytes -gt 0) { [math]::Round((1 - ($retryBytes / [double]$sourceBytes)) * 100, 2) } else { 0.0 }
+            $retryGain = Get-GainPercent -OutputBytes $retryBytes -SourceBytes $sourceBytes
             if ($retryBytes -lt $currentBytes) {
                 try { Remove-Item -LiteralPath $temp -Force } catch { Write-SwallowedException "delete-superseded-temp" $_.Exception.Message }
                 Move-Item -LiteralPath $retryTemp -Destination $temp -Force
@@ -1297,10 +1332,19 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
         # V3.29.134：编码/校验重叠开关。只在显式 -OverlapVerify、实际编码器为 AMF 硬件编码、
         # 启用了完整解码校验且不是最后一个文件时走异步校验；x265/CPU、-NoDecodeVerify 与末文件保持同步。
         $canOverlapVerify = $script:OverlapVerifyRequested -and $actualEncoder -eq "amf-hevc" -and -not $NoDecodeVerify -and $Index -lt $Total
+        # 收益不足的产物不会发布，不必为它起后台校验。
+        if ($canOverlapVerify -and $MinGainPercent -gt 0 -and $sourceBytes -gt 0) {
+            $preGateTempBytes = [long](Get-Item -LiteralPath $temp).Length
+            $canOverlapVerify = (Get-GainPercent -OutputBytes $preGateTempBytes -SourceBytes $sourceBytes) -ge $MinGainPercent
+        }
         if ($canOverlapVerify) {
             $overlapParams = @{
-                File = $File; Temp = $temp; OutputWidth = $outputWidth; OutputHeight = $outputHeight; OutputProfile = $outputProfile; BitDepth = $bitDepth; Encoder = $actualEncoder; SourceColorRange = $sourceColorRange; Primaries = $primaries; Transfer = $transfer; ColorSpace = $colorSpace; TransferTagDropped = [bool]$transferTagDropped; Duration = [double]$duration; Fps = [double]$fps; AudioCount = [int]$audioCount; SubtitleCount = [int]$subtitleCount; ExpectThumbnail = [bool]($thumbStatus -eq "created"); ThumbnailMaxEdge = [int]$ThumbnailMaxEdge; ThumbnailRequireAspect = [bool]($thumbSource -eq "frame"); ThumbnailSource = [string]$thumbSource; NoDecodeVerify = [bool]$NoDecodeVerify; VerifyTimeoutSeconds = [int]$VerifyTimeoutSeconds; VerifyThreads = [int]$VerifyThreads; NoProgress = [bool]$NoProgress; Index = $Index; Total = $Total; Base = $base
+                File = $File; Temp = $temp; OutputWidth = $outputWidth; OutputHeight = $outputHeight; OutputProfile = $outputProfile; BitDepth = $bitDepth; Encoder = $actualEncoder; SourceColorRange = $sourceColorRange; Primaries = $primaries; Transfer = $transfer; ColorSpace = $colorSpace; TransferTagDropped = [bool]$transferTagDropped; Duration = [double]$duration; Fps = [double]$fps; AudioCount = [int]$audioCount; SubtitleCount = [int]$subtitleCount; ExpectThumbnail = [bool]($thumbStatus -eq "created"); ThumbnailMaxEdge = [int]$ThumbnailMaxEdge; ThumbnailRequireAspect = [bool]($thumbSource -eq "frame"); ThumbnailSource = [string]$thumbSource; NoDecodeVerify = [bool]$NoDecodeVerify; VerifyTimeoutSeconds = [int]$VerifyTimeoutSeconds; VerifyThreads = [int]$VerifyThreads; NoProgress = $true; Index = $Index; Total = $Total; Base = $base
             }
+            # 交接时冻结单文件计时：收口发生在下一文件编码结束后，不冻结会把下一文件的编码时间
+            # 算进本文件的 TotalElapsedSeconds。冻结后重叠行的 TotalElapsedSeconds 只含本文件编码段
+            # （不含后台校验与发布），与同步行（含校验与发布）口径不同，跨行比较时需分别看 verifySeconds。
+            $timer.Stop()
             $overlapContext = Get-OneContext
             $overlapHandle = Start-VideoVerifyAsync -VerifyParams $overlapParams
             $script:PendingOverlap = @{ Index = $Index; Source = $File.FullName; Context = $overlapContext; Handle = $overlapHandle }
