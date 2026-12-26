@@ -453,6 +453,26 @@ function Test-ExistingOutput {
                         $fingerprintMatches = $false
                         $fingerprintReason = "SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME"
                     }
+                } elseif ($manifestMatches -and $resumeFingerprint -eq "sample") {
+                    # V3.29.147：sample 第三档。清单记了 sourceSampleSha256 就按抽样指纹比（头/中/尾各 1 MiB）；
+                    # 只有 hash 口径清单（带完整 sourceSha256、没有抽样值）时退回全量哈希复核——"至少同等强度"，
+                    # 不会为了换口径把整个 hash 归档库重压一遍。两者都没有（metadata 口径产出）才判 stale。
+                    $manifestSampleSha = [string](Get-ObjectField $existingManifest "sourceSampleSha256" "")
+                    $manifestSourceSha = [string](Get-ObjectField $existingManifest "sourceSha256" "")
+                    if (-not [string]::IsNullOrEmpty($manifestSampleSha)) {
+                        if ($manifestSampleSha -ne (Get-SampledSourceFingerprint $File)) {
+                            $fingerprintMatches = $false
+                            $fingerprintReason = "SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME"
+                        }
+                    } elseif (-not [string]::IsNullOrEmpty($manifestSourceSha)) {
+                        if ($manifestSourceSha -ne (Get-SourceFingerprint $File)) {
+                            $fingerprintMatches = $false
+                            $fingerprintReason = "SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME"
+                        }
+                    } else {
+                        $fingerprintMatches = $false
+                        $fingerprintReason = "MANIFEST_HAS_NO_SOURCE_SAMPLE_SHA256"
+                    }
                 }
                 $manifestFfmpegVersion = [string](Get-ObjectField $existingManifest "ffmpegVersion" "")
                 if ($manifestFfmpegVersion -ne [string]$script:FFmpegVersion) {
@@ -473,7 +493,7 @@ function Test-ExistingOutput {
                 } elseif ($manifestMatches -and -not $fingerprintMatches) {
                     $status = "SKIPPED_STALE_EXISTING"
                     $skipReason = $fingerprintReason
-                    $contentChangedHint = if ($fingerprintReason -eq "SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME") { "大小与修改时间都相同，SHA-256 不同" } else { "清单缺少源 SHA-256，无法证明是本源产物" }
+                    $contentChangedHint = if ($fingerprintReason -eq "SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME") { if ($resumeFingerprint -eq "sample") { "大小与修改时间都相同，抽样内容指纹不同（仅覆盖头/中/尾各 1 MiB；怀疑非抽样段被改可用 -ResumeFingerprint hash 复核）" } else { "大小与修改时间都相同，SHA-256 不同" } } elseif ($fingerprintReason -eq "MANIFEST_HAS_NO_SOURCE_SAMPLE_SHA256") { "清单缺少源抽样内容指纹，无法证明是本源产物" } else { "清单缺少源 SHA-256，无法证明是本源产物" }
                     Write-Log "目标文件与当前源文件的内容指纹不一致（$contentChangedHint）；不会自动覆盖，使用 -Overwrite 重新压制：$dest" "WARN" "file-skip-content-changed" @{ source=$File.FullName; output=$dest; status=$status; index=$Index; total=$Total; fingerprintMode=$resumeFingerprint; reason=$fingerprintReason }
                 } elseif ($manifestMatches) {
                     $existingDecodePassed = $true

@@ -1992,3 +1992,30 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - `Test-Interlace-Policy.ps1`：13→16 项（unknown 场序 HEVC MPEG-TS + `-SkipExistingHEVC` 行为用例）；旧版 `VideoRunner.ps1` 负对照失败（日志出现 idet 探测），新代码 16/16 PASS。
 - `Test-Media-Contract.ps1`：70→71 项（`Invoke-One` 函数体 AST 顺序断言：HEVC 跳过判定带 `-not $needScale` 且先于 `$fieldOrder` 赋值与 idet 循环），本机 71/71 PASS。
 - `Test-Video-Module-Split.ps1` 16/16 PASS（函数基线 90 不变）；`Test-Docs-Consistency.ps1` 151/151 PASS。
+## V3.29.147（2026-12-27）V3.29.146 评估后不做的三项落地：sample 第三档 / 图片读锁 / 音频双读消除
+
+**背景**：V3.29.146 §三 把三件事留待后续——清单指纹 `sample` 第三档、图片引擎源文件哈希两次、音频 hash 模式双读；用户指示处理后本轮全部落地（默认口径不变：`-ResumeFingerprint` 默认仍是 `hash`）。
+
+### 一、清单指纹 `sample` 第三档（大小 + mtime + 头/中/尾抽样内容指纹）
+
+- **算法**：`lib\common\CommonHash.ps1` 新增 `Get-SampledFileSha256`——取三段 1 MiB 窗口：头（偏移 0）、中（`max(0, floor(len/2) - 512 KiB)`）、尾（`max(0, len - 1 MiB)`），偏移去重后按升序把实际读到的字节依次送进同一个 SHA-256（小文件窗口重叠只读一次，总读量封顶 3 MiB，与文件大小无关）。`Test-FileFingerprint` 增可选 `-SampleSha256`。
+- **模式与清单**：三个引擎 `-ResumeFingerprint` `ValidateSet` 扩为 `metadata,sample,hash`（默认仍 `hash`）。`sample` 口径下：视频清单写 `sourceSampleSha256`、图片清单写 `source.sampleSha256`、音频 sidecar 写 `source.sampleSha256`，`fingerprintMode` 记 `sample`，全量哈希字段按实留空（`sourceSha256` / `source.sha256` 为空）。视频新增 `Get-SampledSourceFingerprint`（独立缓存 `$script:SampleFingerprintCache`，与全量缓存不混用）、`Publish-Output -SourceSampleSha256/-SourceSampleLockHeld`；`Invoke-One` sample 口径同样先取 `FileShare.Read` 源读锁再取抽样指纹，锁内取得则发布前跳过抽样复核（`publish-source-rehash-skipped`），锁为缓存或未取得时发布前新鲜抽样比对；`VideoVerify.ps1` `Test-ExistingOutput` 新增 sample 分支与新原因 `MANIFEST_HAS_NO_SOURCE_SAMPLE_SHA256`（内容不符沿用 `SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME`，hint 注明只覆盖三段窗口、怀疑时可 `-ResumeFingerprint hash` 复核）。
+- **兼容规则**：① `metadata` 产物（两种哈希都没有）在 `hash` 与 `sample` 口径下都判 `SKIPPED_STALE_EXISTING`；② `sample` 产物切回 `hash` 判 stale（没有全量 `sourceSha256`，视频原因 `MANIFEST_HAS_NO_SOURCE_SHA256`，图片/音频理由写明缺全量指纹），可用 `-Overwrite` 重压，或 `Repair-ResumeManifest.ps1` 补全量 `sourceSha256`（工具行为不变：对 sample/metadata 清单会补齐并写 `fingerprintMode=hash`）；③ `hash` 清单在 `sample` 口径下**退回全量哈希复核**（至少同等强度，旧归档库不必重压就能换口径续跑）——未改动复用，被改写仍判 stale；④ `metadata` 口径 mtime 变了时按清单里实际有的指纹类型复核（全量优先，其次抽样），都没有则 stale。
+- **盲区（明确写出）**：只覆盖头/中/尾三段窗口，窗口之外的"同大小同 mtime 改写"抓不到；换口径不改变默认值。
+
+### 二、图片引擎读锁跳二次哈希
+
+- `lib\image\ImageWorker.ps1` 的 `Invoke-OneImage`：在 `hash`/`sample` 口径下，取内容指纹**之前**先用 `FileShare.Read` 打开源文件并持有到发布完成（`source-lock-acquired`）；期间 libvips 照常读，其它程序写/删/改名会遇到共享冲突。长度/mtime 检查仍保留，内容哈希不再重算，记 DEBUG `publish-source-rehash-skipped`。拿不到句柄时记 WARN `source-lock-unavailable` 并退回原有发布前二次哈希；`metadata` 口径不读内容指纹、不加锁。`finally` 中释放读锁。`lib\image\ImageManifest.ps1` 的 `Get-ResumeDecision` 增加 sample 分支与 `source.sampleSha256`，manifest `source` 节点新增 `sampleSha256`。
+- **语义变化**：处理期间源被外部改写从"允许改写、发布前复核发现后 `FAILED`"变为"写不进去，处理照常完成"——与视频侧源读锁取舍一致；已补文档与测试（只读占用不挡锁、读锁阻断外部写入）。
+
+### 三、音频 hash 模式双读消除
+
+- `Compress-Audio.ps1`：`hash`/`sample` 口径下编码前先取源文件 `FileShare.Read` 读锁，per-file 的 `try` 增加 `finally` 释放（编码成功、失败、低收益跳过与取消 `break` 都覆盖）。`hash` 口径仍同步读一次全量哈希，但发布前 `Test-AudioSourceUnchanged` 在持锁时只查长度/mtime 并记 `publish-source-rehash-skipped`，不再整读第二遍——原来"编码前同步一次 + 发布前 `Test-FileFingerprint` 再全读一次"的双读消除；`sample` 口径只算 3 MiB 抽样指纹，无锁时发布前新鲜抽样比对。
+- `lib\audio\AudioOutput.ps1`：`Write-AudioSidecar` 增 `-SourceSampleSha256` 并写 `source.sampleSha256`（`metadata`/`sample` 下 `source.sha256` 留空）；`Test-SidecarMatches` 按三档判定（`sample` 对 hash sidecar 退回全量哈希复核，`hash` 对 sample/metadata sidecar 判 stale）。
+- **语义变化与测试适配**：编码期间外部改写源文件同样变为共享冲突；`Test-Audio-Encode.ps1` Run J 改为断言"外部同长同 mtime 覆盖被源读锁挡住、源哈希不变、照常 `COMPLETED`、无残留"。拿不到锁（源已被别的程序以读写占用）时记 `source-lock-unavailable` 后哈希步骤读不动源按既有语义 `FAILED`，且不记 `publish-source-rehash-skipped`（Run T 覆盖）。
+
+### 四、验证与文档
+
+- `Test-Resume-Fingerprint.ps1`：16→35 项（视频 9 项：sample 首轮/报告列/清单 `sourceSampleSha256`/不写全量/续跑复用/篡改 stale/切回 hash 判 `MANIFEST_HAS_NO_SOURCE_SHA256`/hash 清单未改动复用/篡改 stale；图片 10 项：sample 首轮/清单字段/读锁两事件/续跑复用/篡改理由指名抽样指纹/切回 hash stale/hash 清单兼容 2 项/只读占用不挡锁/读锁阻断写入；原 16 项保留），本机 35/35 PASS。
+- `Test-Audio-Encode.ps1`：26→34 项（Run S 五项、Run T 三项，Run J 改为读锁挡改写语义），本机 34/34 PASS。
+- `Test-Common-Module-Split.ps1` 公共库函数基线 25→26（`Get-SampledFileSha256`）、`Test-Video-Module-Split.ps1` 90→91（`Get-SampledSourceFingerprint`）；`Test-Image-Module-Split.ps1` 14、`Test-Audio-Module-Split.ps1` 14 不变；`Test-Media-Contract.ps1` 71、`Test-Docs-Consistency.ps1` 151。文档：`README.md`、`docs\CODE-MAP.md`、`CHANGELOG.md`、`VERSION.txt`、`docs\REVIEW-HISTORY.md` 同步；默认值未改。

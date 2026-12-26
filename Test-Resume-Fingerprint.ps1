@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 16
+# TEST-COUNT: 35
 # 续跑源指纹回归：验证"同大小、同 mtime、内容不同"的源不会被复用。
 # 视频侧 3.14.0 之前只比 size+mtime，会把它误判成 SKIPPED_EXISTS；本测试先在真机上把这条路径
 # 钉死，再验证 -ResumeFingerprint metadata 是显式选择的弱口径（复用），以及旧清单（没有
@@ -77,9 +77,19 @@ function Get-Row([string]$OutRoot, [string]$File) {
         } | Select-Object -First 1)
 }
 
+function Get-EventText([string]$LogRoot) {
+    # 图片并发 worker 各写各的 events-image-<runId>-wN.jsonl，按目录拼接后再查事件名。
+    $files = @(Get-ChildItem -LiteralPath $LogRoot -Recurse -Filter "events-*.jsonl" -File -ErrorAction SilentlyContinue)
+    return (@($files | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue }) -join "`n")
+}
+
+function Test-HasEvent([string]$EventText, [string]$Name) {
+    return ($EventText -match ('"event"\s*:\s*"' + [regex]::Escape($Name) + '"'))
+}
+
 try {
     # =======================================================================
-    Write-Host "[1/5] 视频：hash 口径（默认）必须识别同大小同 mtime 的内容变化……"
+    Write-Host "[1/8] 视频：hash 口径（默认）必须识别同大小同 mtime 的内容变化……"
     $v1 = Join-Path $WorkDirectory "video-hash"
     $v1In = New-Item -ItemType Directory -Force -Path (Join-Path $v1 "in") | Select-Object -ExpandProperty FullName
     $v1Out = New-Item -ItemType Directory -Force -Path (Join-Path $v1 "out") | Select-Object -ExpandProperty FullName
@@ -102,7 +112,55 @@ try {
     Add-Result "视频" "同大小同 mtime 篡改判 stale" "SKIPPED_STALE_EXISTING" ("$($second.Status) / $($second.SkipReason)") ($second.Status -eq "SKIPPED_STALE_EXISTING" -and $second.SkipReason -eq "SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME")
 
     # =======================================================================
-    Write-Host "[2/5] 视频：-ResumeFingerprint metadata 是弱口径，同场景应复用……"
+    Write-Host "[2/8] 视频：-ResumeFingerprint sample 第三档与 hash 清单兼容（V3.29.147）……"
+    # sample = 大小 + mtime + 头/中/尾各 1 MiB 抽样内容指纹：慢盘/归档盘上续跑不必整读源文件。
+    # 兼容规则：sample 产出的清单只有 sourceSampleSha256，切回 hash 必须判 stale；
+    # 反过来 hash 清单（只有全量 sourceSha256）在 sample 口径下退回全量哈希复核（至少同等强度），未改动可复用。
+    $vs = Join-Path $WorkDirectory "video-sample"
+    $vsIn = New-Item -ItemType Directory -Force -Path (Join-Path $vs "in") | Select-Object -ExpandProperty FullName
+    $vsOut = New-Item -ItemType Directory -Force -Path (Join-Path $vs "out") | Select-Object -ExpandProperty FullName
+    $clipS = Join-Path $vsIn "clip.mp4"
+    & $ffmpeg -hide_banner -y -v error -f lavfi -i "testsrc2=size=320x240:rate=25" -t 2 -an -c:v libx264 -preset ultrafast -pix_fmt yuv420p $clipS 2>$null
+    & $videoScript -InputPath $vsIn -OutputPath $vsOut -LogDirectory (Join-Path $vsOut '_logs') -Preset veryfast -CRF 34 -NoProgress -ResumeFingerprint sample -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 | Out-Null
+    $sRow1 = Get-Row $vsOut "clip.mp4"
+    Add-Result "视频" "sample 首轮编码" "SUCCESS" ([string]$sRow1.Status) ($sRow1.Status -eq "SUCCESS")
+    Add-Result "视频" "sample 报告列 FingerprintMode" "sample" ([string]$sRow1.FingerprintMode) ([string]$sRow1.FingerprintMode -eq "sample")
+    $sManifestPath = (Get-ChildItem -LiteralPath $vsOut -Recurse -Filter "*.ffmpeg-batch.json" -File | Select-Object -First 1).FullName
+    $sManifest = Get-Content -LiteralPath $sManifestPath -Raw | ConvertFrom-Json
+    $sSampleInManifest = [string]$sManifest.PSObject.Properties["sourceSampleSha256"].Value
+    $sFullInManifest = [string]$sManifest.PSObject.Properties["sourceSha256"].Value
+    Add-Result "视频" "sample 清单记录 sourceSampleSha256" "64 位十六进制" ("len=" + $sSampleInManifest.Length) ($sSampleInManifest -match '^[0-9A-Fa-f]{64}$')
+    Add-Result "视频" "sample 清单不写全量 sourceSha256" "空" ("len=" + $sFullInManifest.Length) ([string]::IsNullOrEmpty($sFullInManifest))
+
+    & $videoScript -InputPath $vsIn -OutputPath $vsOut -LogDirectory (Join-Path $vsOut '_logs') -Preset veryfast -CRF 34 -NoProgress -ResumeFingerprint sample -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 | Out-Null
+    $sRow2 = Get-Row $vsOut "clip.mp4"
+    Add-Result "视频" "sample 未改动续跑复用" "SKIPPED_EXISTS" ([string]$sRow2.Status) ($sRow2.Status -eq "SKIPPED_EXISTS")
+
+    Set-SameSizeSameMtime $clipS 0.7 | Out-Null
+    & $videoScript -InputPath $vsIn -OutputPath $vsOut -LogDirectory (Join-Path $vsOut '_logs') -Preset veryfast -CRF 34 -NoProgress -ResumeFingerprint sample -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 | Out-Null
+    $sRow3 = Get-Row $vsOut "clip.mp4"
+    Add-Result "视频" "sample 同大小同 mtime 篡改判 stale" "SKIPPED_STALE_EXISTING / SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME" ("$($sRow3.Status) / $($sRow3.SkipReason)") ($sRow3.Status -eq "SKIPPED_STALE_EXISTING" -and $sRow3.SkipReason -eq "SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME")
+
+    & $videoScript -InputPath $vsIn -OutputPath $vsOut -LogDirectory (Join-Path $vsOut '_logs') -Preset veryfast -CRF 34 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 | Out-Null
+    $sRow4 = Get-Row $vsOut "clip.mp4"
+    Add-Result "视频" "sample 产物在 hash 口径下不静默复用" "SKIPPED_STALE_EXISTING / MANIFEST_HAS_NO_SOURCE_SHA256" ("$($sRow4.Status) / $($sRow4.SkipReason)") ($sRow4.Status -eq "SKIPPED_STALE_EXISTING" -and $sRow4.SkipReason -eq "MANIFEST_HAS_NO_SOURCE_SHA256")
+
+    $vc = Join-Path $WorkDirectory "video-sample-compat"
+    $vcIn = New-Item -ItemType Directory -Force -Path (Join-Path $vc "in") | Select-Object -ExpandProperty FullName
+    $vcOut = New-Item -ItemType Directory -Force -Path (Join-Path $vc "out") | Select-Object -ExpandProperty FullName
+    $clipC = Join-Path $vcIn "clip.mp4"
+    & $ffmpeg -hide_banner -y -v error -f lavfi -i "testsrc2=size=320x240:rate=25" -t 2 -an -c:v libx264 -preset ultrafast -pix_fmt yuv420p $clipC 2>$null
+    & $videoScript -InputPath $vcIn -OutputPath $vcOut -LogDirectory (Join-Path $vcOut '_logs') -Preset veryfast -CRF 34 -NoProgress -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 | Out-Null
+    & $videoScript -InputPath $vcIn -OutputPath $vcOut -LogDirectory (Join-Path $vcOut '_logs') -Preset veryfast -CRF 34 -NoProgress -ResumeFingerprint sample -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 | Out-Null
+    $cRow1 = Get-Row $vcOut "clip.mp4"
+    Add-Result "视频" "hash 清单在 sample 口径下未改动复用" "SKIPPED_EXISTS" ("$($cRow1.Status) / $($cRow1.SkipReason)") ($cRow1.Status -eq "SKIPPED_EXISTS")
+    Set-SameSizeSameMtime $clipC 0.7 | Out-Null
+    & $videoScript -InputPath $vcIn -OutputPath $vcOut -LogDirectory (Join-Path $vcOut '_logs') -Preset veryfast -CRF 34 -NoProgress -ResumeFingerprint sample -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 | Out-Null
+    $cRow2 = Get-Row $vcOut "clip.mp4"
+    Add-Result "视频" "hash 清单在 sample 口径下篡改判 stale" "SKIPPED_STALE_EXISTING / SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME" ("$($cRow2.Status) / $($cRow2.SkipReason)") ($cRow2.Status -eq "SKIPPED_STALE_EXISTING" -and $cRow2.SkipReason -eq "SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME")
+
+    # =======================================================================
+    Write-Host "[3/8] 视频：-ResumeFingerprint metadata 是弱口径，同场景应复用……"
     $v2 = Join-Path $WorkDirectory "video-metadata"
     $v2In = New-Item -ItemType Directory -Force -Path (Join-Path $v2 "in") | Select-Object -ExpandProperty FullName
     $v2Out = New-Item -ItemType Directory -Force -Path (Join-Path $v2 "out") | Select-Object -ExpandProperty FullName
@@ -116,7 +174,7 @@ try {
     Add-Result "视频" "metadata 模式报告列可检索" "metadata" ([string]$meta.FingerprintMode) ([string]$meta.FingerprintMode -eq "metadata")
 
     # =======================================================================
-    Write-Host "[3/5] 视频：旧清单（没有 sourceSha256）在 hash 口径下不得静默复用……"
+    Write-Host "[4/8] 视频：旧清单（没有 sourceSha256）在 hash 口径下不得静默复用……"
     $v3 = Join-Path $WorkDirectory "video-legacy"
     $v3In = New-Item -ItemType Directory -Force -Path (Join-Path $v3 "in") | Select-Object -ExpandProperty FullName
     $v3Out = New-Item -ItemType Directory -Force -Path (Join-Path $v3 "out") | Select-Object -ExpandProperty FullName
@@ -131,7 +189,7 @@ try {
     Add-Result "视频" "旧清单需重压而不是复用" "SKIPPED_STALE_EXISTING" ("$($legacyRow.Status) / $($legacyRow.SkipReason)") ($legacyRow.Status -eq "SKIPPED_STALE_EXISTING" -and $legacyRow.SkipReason -eq "MANIFEST_HAS_NO_SOURCE_SHA256")
 
     # =======================================================================
-    Write-Host "[3b/5] 视频：改封面参数（none -> auto / 改长边）不得触发重压……"
+    Write-Host "[5/8] 视频：改封面参数（none -> auto / 改长边）不得触发重压……"
     # 封面参数只进 thumbnailParamHash，不进 encoderParamHash：V3.24.0 的复用门对它是等值比较，
     # 一旦混入就会让整库旧清单失效。这里用真机跑一遍，钉死"只换封面选项不重压"。
     $v4 = Join-Path $WorkDirectory "video-thumbnail-params"
@@ -160,10 +218,11 @@ try {
     # =======================================================================
     if ($null -eq $vipsExe) {
         $skippedVips = $true
-        Write-Host "[4/5] 图片段未运行：未找到 vips（-VipsPath 可指定），本次回归不完整。" -ForegroundColor Yellow
-        Write-Host "[5/5] 同上，跳过"
+        Write-Host "[6/8] 图片段未运行：未找到 vips（-VipsPath 可指定），本次回归不完整。" -ForegroundColor Yellow
+        Write-Host "[7/8] 同上，跳过"
+        Write-Host "[8/8] 同上，跳过"
     } else {
-        Write-Host "[4/5] 图片：hash 口径必须识别同大小同 mtime 的内容变化……"
+        Write-Host "[6/8] 图片：hash 口径必须识别同大小同 mtime 的内容变化……"
         $i1 = Join-Path $WorkDirectory "image-hash"
         $i1In = New-Item -ItemType Directory -Force -Path (Join-Path $i1 "in") | Select-Object -ExpandProperty FullName
         $i1Out = New-Item -ItemType Directory -Force -Path (Join-Path $i1 "out") | Select-Object -ExpandProperty FullName
@@ -179,7 +238,79 @@ try {
         Add-Result "图片" "同大小同 mtime 篡改判 stale" "SKIPPED_STALE_EXISTING" $picSecond.Status ($picSecond.Status -eq "SKIPPED_STALE_EXISTING")
         Add-Result "图片" "stale 理由指名内容而非 mtime" "只有 SHA-256 不同" ([string]$picSecond.Reason) $reasonIsSpecific
 
-        Write-Host "[5/5] 图片：旧清单（没有 ticks）仍能按 ISO 时间解析并复用……"
+        Write-Host "[7/8] 图片：sample 口径、hash 清单兼容与源文件读锁（V3.29.147）……"
+        $i3 = Join-Path $WorkDirectory "image-sample"
+        $i3In = New-Item -ItemType Directory -Force -Path (Join-Path $i3 "in") | Select-Object -ExpandProperty FullName
+        $i3Out = New-Item -ItemType Directory -Force -Path (Join-Path $i3 "out") | Select-Object -ExpandProperty FullName
+        $picS = Join-Path $i3In "pic.jpg"
+        & $ffmpeg -hide_banner -y -v error -f lavfi -i "testsrc2=size=1600x1200" -frames:v 1 -q:v 2 $picS 2>$null
+        & $imageScript -InputPath $i3In -OutputPath $i3Out -LogDirectory (Join-Path $i3Out '_logs') -VipsPath $vipsExe -ResumeFingerprint sample | Out-Null
+        $picS1 = Get-Row $i3Out "pic.jpg"
+        Add-Result "图片" "sample 首轮编码" "SUCCESS" ([string]$picS1.Status) ($picS1.Status -eq "SUCCESS")
+        $picSManifestPath = (Get-ChildItem -LiteralPath $i3Out -Recurse -Filter "*.image-batch.json" -File | Select-Object -First 1).FullName
+        $picSManifest = Get-Content -LiteralPath $picSManifestPath -Raw | ConvertFrom-Json
+        $picSSample = [string]$picSManifest.source.sampleSha256
+        $picSFull = [string]$picSManifest.source.sha256
+        $picSMode = [string]$picSManifest.fingerprintMode
+        Add-Result "图片" "sample 清单字段（sampleSha256 有值 / sha256 空 / mode=sample）" "一致" ("sample=" + $picSSample.Length + " sha=" + $picSFull.Length + " mode=" + $picSMode) ($picSSample -match '^[0-9A-Fa-f]{64}$' -and [string]::IsNullOrEmpty($picSFull) -and $picSMode -eq "sample")
+        $evS = Get-EventText (Join-Path $i3Out "_logs")
+        $lockEventsOk = (Test-HasEvent $evS "source-lock-acquired") -and (Test-HasEvent $evS "publish-source-rehash-skipped") -and -not (Test-HasEvent $evS "source-lock-unavailable")
+        Add-Result "图片" "处理期间持源读锁并跳过发布前二次哈希" "acquired + skipped，无 unavailable" ("acquired=$(Test-HasEvent $evS 'source-lock-acquired') skipped=$(Test-HasEvent $evS 'publish-source-rehash-skipped') unavailable=$(Test-HasEvent $evS 'source-lock-unavailable')") $lockEventsOk
+
+        & $imageScript -InputPath $i3In -OutputPath $i3Out -LogDirectory (Join-Path $i3Out '_logs') -VipsPath $vipsExe -ResumeFingerprint sample | Out-Null
+        $picS2 = Get-Row $i3Out "pic.jpg"
+        Add-Result "图片" "sample 未改动续跑复用" "SKIPPED_EXISTS" ([string]$picS2.Status) ($picS2.Status -eq "SKIPPED_EXISTS")
+        Set-SameSizeSameMtime $picS 0.7 | Out-Null
+        & $imageScript -InputPath $i3In -OutputPath $i3Out -LogDirectory (Join-Path $i3Out '_logs') -VipsPath $vipsExe -ResumeFingerprint sample | Out-Null
+        $picS3 = Get-Row $i3Out "pic.jpg"
+        Add-Result "图片" "sample 同大小同 mtime 篡改判 stale（理由指名抽样指纹）" "SKIPPED_STALE_EXISTING + 只有抽样内容指纹不同" ("$($picS3.Status) | $($picS3.Reason)") ($picS3.Status -eq "SKIPPED_STALE_EXISTING" -and ([string]$picS3.Reason) -like "*只有抽样内容指纹不同*")
+        & $imageScript -InputPath $i3In -OutputPath $i3Out -LogDirectory (Join-Path $i3Out '_logs') -VipsPath $vipsExe | Out-Null
+        $picS4 = Get-Row $i3Out "pic.jpg"
+        Add-Result "图片" "sample 产物在 hash 口径下不静默复用" "SKIPPED_STALE_EXISTING（缺 SHA-256）" ("$($picS4.Status) | $($picS4.Reason)") ($picS4.Status -eq "SKIPPED_STALE_EXISTING" -and ([string]$picS4.Reason) -like "*没有记录源的 SHA-256*")
+
+        $ic = Join-Path $WorkDirectory "image-sample-compat"
+        $icIn = New-Item -ItemType Directory -Force -Path (Join-Path $ic "in") | Select-Object -ExpandProperty FullName
+        $icOut = New-Item -ItemType Directory -Force -Path (Join-Path $ic "out") | Select-Object -ExpandProperty FullName
+        $picC = Join-Path $icIn "pic.jpg"
+        & $ffmpeg -hide_banner -y -v error -f lavfi -i "testsrc2=size=1600x1200" -frames:v 1 -q:v 2 $picC 2>$null
+        & $imageScript -InputPath $icIn -OutputPath $icOut -LogDirectory (Join-Path $icOut '_logs') -VipsPath $vipsExe | Out-Null
+        & $imageScript -InputPath $icIn -OutputPath $icOut -LogDirectory (Join-Path $icOut '_logs') -VipsPath $vipsExe -ResumeFingerprint sample | Out-Null
+        $picC1 = Get-Row $icOut "pic.jpg"
+        Add-Result "图片" "hash 清单在 sample 口径下未改动复用" "SKIPPED_EXISTS" ("$($picC1.Status) | $($picC1.Reason)") ($picC1.Status -eq "SKIPPED_EXISTS")
+        Set-SameSizeSameMtime $picC 0.7 | Out-Null
+        & $imageScript -InputPath $icIn -OutputPath $icOut -LogDirectory (Join-Path $icOut '_logs') -VipsPath $vipsExe -ResumeFingerprint sample | Out-Null
+        $picC2 = Get-Row $icOut "pic.jpg"
+        Add-Result "图片" "hash 清单在 sample 口径下篡改判 stale" "SKIPPED_STALE_EXISTING + 只有 SHA-256 不同" ("$($picC2.Status) | $($picC2.Reason)") ($picC2.Status -eq "SKIPPED_STALE_EXISTING" -and ([string]$picC2.Reason) -like "*只有 SHA-256 不同*")
+
+        # 只读占用者（如看图软件）不挡引擎取锁：两边都是 Read + 允许他人读，引擎仍持锁并跳二次哈希
+        $il = Join-Path $WorkDirectory "image-lock-reader"
+        $ilIn = New-Item -ItemType Directory -Force -Path (Join-Path $il "in") | Select-Object -ExpandProperty FullName
+        $ilOut = New-Item -ItemType Directory -Force -Path (Join-Path $il "out") | Select-Object -ExpandProperty FullName
+        $picL = Join-Path $ilIn "pic.jpg"
+        & $ffmpeg -hide_banner -y -v error -f lavfi -i "testsrc2=size=1600x1200" -frames:v 1 -q:v 2 $picL 2>$null
+        $viewer = [IO.FileStream]::new($picL, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+            & $imageScript -InputPath $ilIn -OutputPath $ilOut -LogDirectory (Join-Path $ilOut '_logs') -VipsPath $vipsExe | Out-Null
+        } finally {
+            $viewer.Dispose()
+        }
+        $picLRow = Get-Row $ilOut "pic.jpg"
+        $evL = Get-EventText (Join-Path $ilOut "_logs")
+        $readerOk = $picLRow.Status -eq "SUCCESS" -and (Test-HasEvent $evL "source-lock-acquired") -and (Test-HasEvent $evL "publish-source-rehash-skipped")
+        Add-Result "图片" "已有只读占用者时仍能持锁并跳二次哈希" "SUCCESS + acquired + skipped" ("$($picLRow.Status) acquired=$(Test-HasEvent $evL 'source-lock-acquired') skipped=$(Test-HasEvent $evL 'publish-source-rehash-skipped')") $readerOk
+
+        $probePath = Join-Path $WorkDirectory "lock-probe.bin"
+        [IO.File]::WriteAllBytes($probePath, [byte[]](1..64))
+        $engineLock = [IO.FileStream]::new($probePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        $writeBlocked = $false
+        try {
+            try { $w = [IO.File]::OpenWrite($probePath); $w.Dispose() } catch { $writeBlocked = $true }
+        } finally {
+            $engineLock.Dispose()
+        }
+        Add-Result "图片" "处理期读锁阻止外部写入" "blocked=True" ("blocked=$writeBlocked") $writeBlocked
+
+        Write-Host "[8/8] 图片：旧清单（没有 ticks）仍能按 ISO 时间解析并复用……"
         $i2 = Join-Path $WorkDirectory "image-legacy"
         $i2In = New-Item -ItemType Directory -Force -Path (Join-Path $i2 "in") | Select-Object -ExpandProperty FullName
         $i2Out = New-Item -ItemType Directory -Force -Path (Join-Path $i2 "out") | Select-Object -ExpandProperty FullName

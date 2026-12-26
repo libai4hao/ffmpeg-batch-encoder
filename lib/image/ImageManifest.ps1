@@ -109,6 +109,7 @@ function Get-ResumeDecision([string]$Dest, [string]$SourcePath, [string]$PolicyS
     }
     $recordedLength = [long](Get-ObjectField $sourceNode "length" 0)
     $recordedSha = [string](Get-ObjectField $sourceNode "sha256" "")
+    $recordedSample = [string](Get-ObjectField $sourceNode "sampleSha256" "")
     # ticks 优先；旧清单没有 ticks 时退回解析 lastWriteTimeUtc。两种都读不到就按"无法证明是本源的
     # 产物"处理——不能拿 [string] 的格式化结果去比 ISO 串，那既丢精度又随区域设置变化。
     $recordedTicks = ConvertTo-UtcTicks (Get-ObjectField $sourceNode "lastWriteUtcTicks" $null)
@@ -122,8 +123,10 @@ function Get-ResumeDecision([string]$Dest, [string]$SourcePath, [string]$PolicyS
     }
     $mtimeSame = ([long]$info.LastWriteTimeUtc.Ticks -eq [long]$recordedTicks)
     # hash 模式：大小与 mtime 都相同也要比内容——复制、同步、备份还原都能让"旧产物对应新内容"。
+    # sample 模式（V3.29.147）：比抽样内容指纹（头/中/尾各 1 MiB）；清单只有全量 sha256（hash 口径产出）
+    # 时退回全量哈希复核（至少同等强度，不为换口径重压整库）；两者都没有（metadata 产出）判 stale。
     # metadata 模式：只在 mtime 变了时才花一次哈希，用来区分"只是被 touch"与"内容真的改了"。
-    if ($ResumeFingerprint -eq "hash" -or -not $mtimeSame) {
+    if ($ResumeFingerprint -eq "hash") {
         if ([string]::IsNullOrEmpty($recordedSha)) {
             return [pscustomobject]@{ Status = "SKIPPED_STALE_EXISTING"; Reason = "清单没有记录源的 SHA-256，无法验证内容；需 -Overwrite 重压"; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
         }
@@ -131,6 +134,32 @@ function Get-ResumeDecision([string]$Dest, [string]$SourcePath, [string]$PolicyS
         if ($currentSha -ne $recordedSha) {
             $staleReason = if ($mtimeSame) { "源文件内容变了（大小与修改时间都没变，只有 SHA-256 不同）；旧产物已失效" } else { "源文件内容变了（mtime 与 SHA-256 均不同）；旧产物已失效" }
             return [pscustomobject]@{ Status = "SKIPPED_STALE_EXISTING"; Reason = $staleReason; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
+        }
+    } elseif ($ResumeFingerprint -eq "sample") {
+        if (-not [string]::IsNullOrEmpty($recordedSample)) {
+            if ((Get-SampledFileSha256 $SourcePath) -ne $recordedSample) {
+                $staleReason = if ($mtimeSame) { "源文件内容变了（大小与修改时间都没变，只有抽样内容指纹不同）；旧产物已失效" } else { "源文件内容变了（mtime 与抽样内容指纹均不同）；旧产物已失效" }
+                return [pscustomobject]@{ Status = "SKIPPED_STALE_EXISTING"; Reason = $staleReason; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
+            }
+        } elseif (-not [string]::IsNullOrEmpty($recordedSha)) {
+            if ((Get-FileSha256 $SourcePath) -ne $recordedSha) {
+                $staleReason = if ($mtimeSame) { "源文件内容变了（大小与修改时间都没变，只有 SHA-256 不同）；旧产物已失效" } else { "源文件内容变了（mtime 与 SHA-256 均不同）；旧产物已失效" }
+                return [pscustomobject]@{ Status = "SKIPPED_STALE_EXISTING"; Reason = $staleReason; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
+            }
+        } else {
+            return [pscustomobject]@{ Status = "SKIPPED_STALE_EXISTING"; Reason = "清单没有记录源的抽样内容指纹，无法验证内容；需 -Overwrite 重压"; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
+        }
+    } elseif (-not $mtimeSame) {
+        if (-not [string]::IsNullOrEmpty($recordedSha)) {
+            if ((Get-FileSha256 $SourcePath) -ne $recordedSha) {
+                return [pscustomobject]@{ Status = "SKIPPED_STALE_EXISTING"; Reason = "源文件内容变了（mtime 与 SHA-256 均不同）；旧产物已失效"; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
+            }
+        } elseif (-not [string]::IsNullOrEmpty($recordedSample)) {
+            if ((Get-SampledFileSha256 $SourcePath) -ne $recordedSample) {
+                return [pscustomobject]@{ Status = "SKIPPED_STALE_EXISTING"; Reason = "源文件内容变了（mtime 与抽样内容指纹均不同）；旧产物已失效"; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
+            }
+        } else {
+            return [pscustomobject]@{ Status = "SKIPPED_STALE_EXISTING"; Reason = "清单没有记录源的 SHA-256，无法验证内容；需 -Overwrite 重压"; Manifest = $manifest; ValidationLevel = "UNKNOWN" }
         }
     }
     $outputNode = Get-ObjectField $manifest "output" $null

@@ -410,7 +410,7 @@ function Complete-OneVerify([hashtable]$Job) {
         # publish and completed share the file-boundary percentage: the reader's last encode tick is
         # already (Index-1)+99.9%, so any value below Index would make the queue's progress bar go backwards.
         if ($script:QueueActive) { Write-QueueProgress -Stage "publish" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes; source=$File.FullName; index=$Index; total=$Total } }
-        $published = Publish-Output -File $File -Temp $temp -Dest $dest -ManifestPath $manifestPath -Overwrite ([bool]$overwriteThisFile) -SourceBytes ([long]$sourceBytes) -SourceLastWriteUtcTicks ([long]$sourceLastWriteUtcTicks) -SourceSha256 $sourceSha256 -SourceLockHeld ([bool]($sourceLockCanSkipRehash -and $null -ne $sourceReadLock))
+        $published = Publish-Output -File $File -Temp $temp -Dest $dest -ManifestPath $manifestPath -Overwrite ([bool]$overwriteThisFile) -SourceBytes ([long]$sourceBytes) -SourceLastWriteUtcTicks ([long]$sourceLastWriteUtcTicks) -SourceSha256 $sourceSha256 -SourceLockHeld ([bool]($sourceLockCanSkipRehash -and $null -ne $sourceReadLock)) -SourceSampleSha256 $sourceSampleSha256 -SourceSampleLockHeld ([bool]($sourceSampleLockCanSkipRehash -and $null -ne $sourceReadLock))
         $outBytes = $published.OutputBytes
         $outMB = $published.OutputMB
         if ($script:QueueActive) { Write-QueueProgress -Stage "completed" -Percent ((($Index) / [math]::Max(1,$Total)) * 100.0) -Extra @{ encoder=$actualEncoder; sourceBytes=[long]$sourceBytes; outputBytes=[long]$outBytes; source=$File.FullName; index=$Index; total=$Total; thumbnail=$(if ($thumbStatus -eq "created") { @{ source=[string]$thumbSource; width=[int]$thumbWidth; height=[int]$thumbHeight; bytes=[long]$thumbBytes } } else { $null }) } }
@@ -441,9 +441,12 @@ function Complete-OneVerify([hashtable]$Job) {
             source = $File.FullName
             sourceBytes = [long]$sourceBytes
             sourceLastWriteUtcTicks = [long]$sourceLastWriteUtcTicks
-            # Empty in -ResumeFingerprint metadata mode: the manifest then says so through
-            # fingerprintMode, and a later hash-mode run treats the output as unverifiable.
+            # Empty in -ResumeFingerprint metadata mode and for the full hash in sample mode: the manifest
+            # says which content fingerprint it carries through fingerprintMode (V3.29.147 adds
+            # sourceSampleSha256 for sample), and a later stronger-mode run treats a missing value as
+            # unverifiable instead of silently trusting it.
             sourceSha256 = [string]$sourceSha256
+            sourceSampleSha256 = [string]$sourceSampleSha256
             fingerprintMode = [string]$ResumeFingerprint
             profile = $Profile
             encoder = $requestedEncoder
@@ -657,6 +660,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
     # V3.29.131：hash 模式下编码前持有的源文件只读排他句柄（FileShare.Read），发布完成后释放。
     $sourceReadLock = $null
     $sourceLockCanSkipRehash = $false
+    # V3.29.147：sample 口径的抽样内容指纹（头/中/尾各 1 MiB）与“锁内取得、可跳过发布前复核”标记。
+    $sourceSampleSha256 = ""
+    $sourceSampleLockCanSkipRehash = $false
     $bitDepth = 0; $chromaSubsampling = ""; $outputPixelFormat = ""; $outputProfile = ""
     $transfer = ""; $primaries = ""; $colorSpace = ""; $codecTag = ""; $rawBits = 0
     $transferTagDropped = $false
@@ -1464,6 +1470,20 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
                 Write-Log "无法取得源文件读锁（可能有程序正打开写入），退回发布前二次哈希复核：$($File.FullName) | $($_.Exception.Message)" "WARN" "source-lock-unavailable" @{ source=$File.FullName; index=$Index; total=$Total; reason=$_.Exception.Message }
             }
             $sourceShaTask = Start-SourceHashAsync $File.FullName
+        } elseif (-not $Plan -and $ResumeFingerprint -eq "sample") {
+            # V3.29.147：sample 口径同样先拿 FileShare.Read 读锁再取头部/中部/尾部各 1 MiB 的抽样指纹——
+            # 拿不到锁（已有写占用 / 共享模式不支持）时退回发布前新鲜抽样复核；缓存命中（续跑判定已取过）
+            # 不算“锁内取得”，仍由发布前的新鲜抽样复核兜底（与 hash 口径同一条取舍）。
+            $cachedSampleBeforeLock = $false
+            try { $cachedSampleBeforeLock = $script:SampleFingerprintCache.ContainsKey((Get-SourceFingerprintKey $File)) } catch { }
+            try {
+                $sourceReadLock = [IO.FileStream]::new($File.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, 1, [IO.FileOptions]::None)
+                $sourceSampleLockCanSkipRehash = -not $cachedSampleBeforeLock
+                Write-Log "已持有源文件读锁（编码/校验/发布期间阻止写入与改名）：$($File.FullName)" "DEBUG" "source-lock-acquired" @{ source=$File.FullName; index=$Index; total=$Total; cachedHash=$cachedSampleBeforeLock; skipPublishRehash=$sourceSampleLockCanSkipRehash; fingerprintMode="sample" }
+            } catch {
+                Write-Log "无法取得源文件读锁（可能有程序正打开写入），退回发布前二次抽样复核：$($File.FullName) | $($_.Exception.Message)" "WARN" "source-lock-unavailable" @{ source=$File.FullName; index=$Index; total=$Total; reason=$_.Exception.Message; fingerprintMode="sample" }
+            }
+            $sourceSampleSha256 = Get-SampledSourceFingerprint $File
         }
         $encodeResult = Invoke-FfmpegWithProgress -Arguments ([string[]]$ffArgs.ToArray()) -DurationSeconds $duration -Index $Index -Total $Total -DisplayName $File.Name -SourcePath $File.FullName -StderrLog $fileLogPath
         $encodeSeconds = [math]::Round($encodeResult.ElapsedSeconds, 2)

@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 26
+# TEST-COUNT: 34
 <#
 .SYNOPSIS
     Test-Audio-Encode.ps1 — V3.23.0 音频引擎编码/验证/发布测试（Task 4）。
@@ -456,9 +456,11 @@ Test-Case 'Run I：双 FLAC 轨 MKA 真编码 → FAILED 原因含「多音频�
         -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
 }
 
-# ---- Run J：编码期间源被"同长度同时间戳"改写 → 拒绝发布（V3.29.19 源指纹）----
-# 只比大小与 mtime 时这种改写完全隐形：产物来自旧内容，sidecar 却会为"当前源"背书。
-# 做法：长样片编码期间盯住 partial，用同参数的另一个 WAV 覆盖源文件并把 mtime 改回原值。
+# ---- Run J：编码期间源被"同长度同时间戳"改写 → 默认路径被源读锁挡住（V3.29.19 / V3.29.147）----
+# V3.29.19 起靠"编码前哈希 + 发布前再比一次"识破同长度同 mtime 改写；V3.29.147 在此之上先持源文件
+# 读锁（FileShare.Read），把"编码期间被改写"变成"写不进去"：外部覆盖/写入收到共享冲突，源保持原样，
+# 产物照常发布。没拿到读锁时（源已被写占用）仍退回发布前二次复核——那种情况下连哈希都读不动，按既有
+# 语义 FAILED 并记 source-lock-unavailable（见 Run T）。
 $inJ = Join-Path $WorkDirectory 'inJ'
 New-Item -ItemType Directory -Path $inJ -Force | Out-Null
 $srcJ = Join-Path $inJ 'long.wav'
@@ -468,28 +470,25 @@ $replacementJ = Join-Path $WorkDirectory 'long-replacement.wav'
 & $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i 'sine=frequency=330:duration=240:sample_rate=44100' -c:a pcm_s16le $replacementJ 2>$null
 if ($LASTEXITCODE -ne 0) { throw '生成 long-replacement.wav 失败' }
 $srcSizeJ = (Get-Item -LiteralPath $srcJ).Length
-$replacementSizeJ = (Get-Item -LiteralPath $replacementJ).Length
-Test-Case 'Run J：编码期间源被同长度改写 → FAILED 且零产物' {
+Test-Case 'Run J：编码期间外部同长度同时间戳改写被源读锁挡住 → 源不变、照常发布' {
     $out = Join-Path $WorkDirectory 'outJ'; $log = Join-Path $WorkDirectory 'logJ'
     $originalMtime = (Get-Item -LiteralPath $srcJ).LastWriteTimeUtc
     $shaBefore = Get-FileSha256 $srcJ
     $p = Start-Engine -InputPath $inJ -OutputPath $out -Preset 'portable-aac' -LogDir $log
-    $rewritten = $false
+    $blocked = $false
+    $overwrote = $false
     $sawPartial = $false
     $deadline = [DateTime]::UtcNow.AddSeconds(180)
-    while (-not $p.HasExited -and [DateTime]::UtcNow -lt $deadline -and -not $rewritten) {
+    while (-not $p.HasExited -and [DateTime]::UtcNow -lt $deadline -and -not $blocked -and -not $overwrote) {
         if (-not $sawPartial) {
             $sawPartial = [bool](Get-ChildItem -LiteralPath $out -Recurse -Filter '*.partial.*' -File -ErrorAction SilentlyContinue |
                 Select-Object -First 1)
         }
         if ($sawPartial) {
             try {
-                # ffmpeg 还握着源文件时 Copy-Item 会失败（共享冲突）——重试到它读完为止；
-                # 验证阶段（全解码）仍在进行，而发布前的复核还没开始。
                 Copy-Item -LiteralPath $replacementJ -Destination $srcJ -Force
-                (Get-Item -LiteralPath $srcJ).LastWriteTimeUtc = $originalMtime
-                $rewritten = $true
-            } catch { Start-Sleep -Milliseconds 30 }
+                $overwrote = $true
+            } catch { $blocked = $true }
         }
         Start-Sleep -Milliseconds 20
     }
@@ -502,19 +501,20 @@ Test-Case 'Run J：编码期间源被同长度改写 → FAILED 且零产物' {
     $sizeAfter = (Get-Item -LiteralPath $srcJ).Length
     $mtimeAfter = (Get-Item -LiteralPath $srcJ).LastWriteTimeUtc
     $shaAfter = Get-FileSha256 $srcJ
-    $ok = $rewritten -and $srcSizeJ -eq $replacementSizeJ -and $sizeAfter -eq $srcSizeJ `
-        -and $mtimeAfter -eq $originalMtime -and $shaAfter -ne $shaBefore `
-        -and $code -eq 1 -and $row -and $row.Status -eq 'FAILED' -and $row.Reason -match '编码期间源文件已变化' `
-        -and -not (Test-Path -LiteralPath $dest) -and $partials.Count -eq 0
-    Add-Result -Area 'Run J' -Check '同长度同 mtime 改写被识破：FAILED、无产物、无 partial' `
-        -Expected 'FAILED 且 Reason 含「编码期间源文件已变化」、0 产物' `
-        -Actual ("改写=$rewritten 同长=$($srcSizeJ -eq $replacementSizeJ)/$sizeAfter mtime还原=$($mtimeAfter -eq $originalMtime) " +
-                 "hash变化=$($shaAfter -ne $shaBefore) exit=$code $(if ($row) { $row.Status + ' / ' + $row.Reason } else { '无行' }) " +
-                 "产物=$(Test-Path -LiteralPath $dest) partial=$($partials.Count)") `
+    $eventsFileJ = Get-ChildItem -LiteralPath $log -Filter 'events-audio-*.jsonl' -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+    $eventsJ = if ($eventsFileJ) { Get-Content -LiteralPath $eventsFileJ.FullName -Raw -Encoding UTF8 } else { '' }
+    $lockOk = $eventsJ -match '"event":"source-lock-acquired"'
+    $ok = $sawPartial -and $blocked -and -not $overwrote -and $sizeAfter -eq $srcSizeJ `
+        -and $mtimeAfter -eq $originalMtime -and $shaAfter -eq $shaBefore `
+        -and $code -eq 0 -and $row -and $row.Status -eq 'COMPLETED' -and (Test-Path -LiteralPath $dest) -and $partials.Count -eq 0 -and $lockOk
+    Add-Result -Area 'Run J' -Check '编码期外部改写被源读锁挡住：源哈希不变、照常 COMPLETED、无残留' `
+        -Expected 'blocked=True、源哈希不变、COMPLETED、有产物、0 partial、事件 source-lock-acquired' `
+        -Actual ("见到partial=$sawPartial 被挡=$blocked 覆盖成功=$overwrote 源哈希不变=$($shaAfter -eq $shaBefore) " +
+                 "exit=$code $(if ($row) { $row.Status + ' / ' + $row.Reason } else { '无行' }) 产物=$(Test-Path -LiteralPath $dest) partial=$($partials.Count) lock=$lockOk") `
         -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
     if (-not $ok -and $text) { Write-Host ($text.Substring(0, [math]::Min(600, $text.Length))) }
 }
-
 # ---- Run K：源目录无主同名产物：-Overwrite 不覆盖，-ReplaceUntracked 才替换（V3.29.20）----
 Test-Case 'Run K：源目录无主产物 -Overwrite 不覆盖、-ReplaceUntracked 才替换' {
     $inK = Join-Path $WorkDirectory 'inK'
@@ -649,6 +649,128 @@ Test-Case 'Run O：-ResumeFingerprint metadata 续跑与切回 hash' {
         -Actual ("mode=$($(if ($sc) { $sc.fingerprintMode } else { '无sidecar' })) sha空=$($sc -and [string]::IsNullOrEmpty([string]$sc.source.sha256)) " +
                  "复用=$(if ($row2) { $row2.Status } else { 'exit=' + $r2.ExitCode }) stale=$(if ($row3) { $row3.Status } else { 'exit=' + $r3.ExitCode })") `
         -Verdict ($(if ($ok) { 'PASS' } else { 'FAIL' }))
+}
+
+function Get-LatestAudioEvents([string]$LogDir) {
+    $latest = Get-ChildItem -LiteralPath $LogDir -Filter 'events-audio-*.jsonl' -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+    if (-not $latest) { return '' }
+    return (Get-Content -LiteralPath $latest.FullName -Raw -Encoding UTF8)
+}
+
+function Set-SameSizeSameMtime([string]$Path, [double]$Fraction) {
+    $before = Get-Item -LiteralPath $Path
+    $mtime = $before.LastWriteTimeUtc
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $offset = [int]($bytes.Length * $Fraction)
+    for ($i = 0; $i -lt 64 -and ($offset + $i) -lt $bytes.Length; $i++) {
+        $bytes[$offset + $i] = [byte](($bytes[$offset + $i] + 128) % 256)
+    }
+    [IO.File]::WriteAllBytes($Path, $bytes)
+    (Get-Item -LiteralPath $Path).LastWriteTimeUtc = $mtime
+}
+
+# ---- Run S：-ResumeFingerprint sample 第三档与清单兼容（V3.29.147）----
+# sample = 大小 + mtime + 头/中/尾各 1 MiB 抽样内容指纹：慢盘续跑不必整读源文件。
+# 兼容规则：sample 产出的 sidecar 只有 source.sampleSha256，切回 hash 必须判 stale；
+# hash 产出的 sidecar 在 sample 口径下退回全量哈希复核（至少同等强度），未改动可复用。
+Test-Case 'Run S：-ResumeFingerprint sample 续跑与 hash 清单兼容' {
+    $inS = Join-Path $WorkDirectory 'inS'
+    $outS = Join-Path $WorkDirectory 'outS'
+    New-Item -ItemType Directory -Path $inS -Force | Out-Null
+    Copy-Item -LiteralPath $sineWav -Destination (Join-Path $inS 'tone.wav') -Force
+    $destS = Join-Path $outS 'tone.archive.flac'
+    $sidecarS = "$destS.audio-batch.json"
+    $logS1 = Join-Path $WorkDirectory 'logS1'; $logS2 = Join-Path $WorkDirectory 'logS2'
+    $r1 = Invoke-Engine -InputPath $inS -OutputPath $outS -Preset 'archive' -LogDir $logS1 -ResumeFingerprint 'sample'
+    $sc = $null
+    if (Test-Path -LiteralPath $sidecarS) { $sc = Get-Content -LiteralPath $sidecarS -Raw | ConvertFrom-Json }
+    $sampleSha = if ($sc -and $sc.source.PSObject.Properties['sampleSha256']) { [string]$sc.source.sampleSha256 } else { '' }
+    $p1Ok = $r1.ExitCode -eq 0 -and $sc -and [string]$sc.fingerprintMode -eq 'sample' -and
+        $sampleSha -match '^[0-9A-Fa-f]{64}$' -and [string]::IsNullOrEmpty([string]$sc.source.sha256)
+    Add-Result -Area 'Run S' -Check 'sample 首轮完成且 sidecar 字段正确（mode=sample、有抽样值、全量 sha256 空）' `
+        -Expected 'COMPLETED + sample/64位/sha空' `
+        -Actual ("exit=$($r1.ExitCode) mode=$(if ($sc) { $sc.fingerprintMode } else { '无sidecar' }) sampleLen=$($sampleSha.Length) sha空=$($sc -and [string]::IsNullOrEmpty([string]$sc.source.sha256))") `
+        -Verdict ($(if ($p1Ok) { 'PASS' } else { 'FAIL' }))
+
+    $r2 = Invoke-Engine -InputPath $inS -OutputPath $outS -Preset 'archive' -LogDir $logS2 -ResumeFingerprint 'sample'
+    $row2 = Get-RowByFile (Get-ReportRows -LogRoot $logS2) 'tone.wav'
+    $p2Ok = $r2.ExitCode -eq 0 -and $row2 -and $row2.Status -eq 'SKIPPED_EXISTS'
+    Add-Result -Area 'Run S' -Check 'sample 未改动续跑复用' -Expected 'SKIPPED_EXISTS' `
+        -Actual ("exit=$($r2.ExitCode) $(if ($row2) { $row2.Status } else { '无行' })") -Verdict ($(if ($p2Ok) { 'PASS' } else { 'FAIL' }))
+
+    Set-SameSizeSameMtime (Join-Path $inS 'tone.wav') 0.7
+    $logS3 = Join-Path $WorkDirectory 'logS3'
+    $r3 = Invoke-Engine -InputPath $inS -OutputPath $outS -Preset 'archive' -LogDir $logS3 -ResumeFingerprint 'sample'
+    $row3 = Get-RowByFile (Get-ReportRows -LogRoot $logS3) 'tone.wav'
+    $p3Ok = $r3.ExitCode -ne 0 -and $row3 -and $row3.Status -eq 'SKIPPED_STALE_EXISTING'
+    Add-Result -Area 'Run S' -Check 'sample 同大小同 mtime 篡改判 stale' -Expected 'SKIPPED_STALE_EXISTING' `
+        -Actual ("exit=$($r3.ExitCode) $(if ($row3) { $row3.Status + ' / ' + $row3.Reason } else { '无行' })") -Verdict ($(if ($p3Ok) { 'PASS' } else { 'FAIL' }))
+
+    $logS4 = Join-Path $WorkDirectory 'logS4'
+    $r4 = Invoke-Engine -InputPath $inS -OutputPath $outS -Preset 'archive' -LogDir $logS4 -ResumeFingerprint 'hash'
+    $row4 = Get-RowByFile (Get-ReportRows -LogRoot $logS4) 'tone.wav'
+    $p4Ok = $r4.ExitCode -ne 0 -and $row4 -and $row4.Status -eq 'SKIPPED_STALE_EXISTING'
+    Add-Result -Area 'Run S' -Check 'sample 产物在 hash 口径下不静默复用（缺全量哈希）' -Expected 'SKIPPED_STALE_EXISTING' `
+        -Actual ("exit=$($r4.ExitCode) $(if ($row4) { $row4.Status + ' / ' + $row4.Reason } else { '无行' })") -Verdict ($(if ($p4Ok) { 'PASS' } else { 'FAIL' }))
+
+    # hash 清单在 sample 口径下的兼容：未改动 → 退回全量哈希复核后复用
+    $inSc = Join-Path $WorkDirectory 'inSc'; $outSc = Join-Path $WorkDirectory 'outSc'
+    New-Item -ItemType Directory -Path $inSc -Force | Out-Null
+    Copy-Item -LiteralPath $sineWav -Destination (Join-Path $inSc 'tone.wav') -Force
+    $r5a = Invoke-Engine -InputPath $inSc -OutputPath $outSc -Preset 'archive' -LogDir (Join-Path $WorkDirectory 'logS5a')
+    $logS5b = Join-Path $WorkDirectory 'logS5b'
+    $r5b = Invoke-Engine -InputPath $inSc -OutputPath $outSc -Preset 'archive' -LogDir $logS5b -ResumeFingerprint 'sample'
+    $row5 = Get-RowByFile (Get-ReportRows -LogRoot $logS5b) 'tone.wav'
+    $p5Ok = $r5a.ExitCode -eq 0 -and $r5b.ExitCode -eq 0 -and $row5 -and $row5.Status -eq 'SKIPPED_EXISTS'
+    Add-Result -Area 'Run S' -Check 'hash 清单在 sample 口径下未改动复用' -Expected 'SKIPPED_EXISTS' `
+        -Actual ("首发exit=$($r5a.ExitCode) 续跑exit=$($r5b.ExitCode) $(if ($row5) { $row5.Status } else { '无行' })") -Verdict ($(if ($p5Ok) { 'PASS' } else { 'FAIL' }))
+}
+
+# ---- Run T：hash 口径源读锁——跳过发布前二次读盘；写占用时记回退事件（V3.29.147）----
+Test-Case 'Run T：hash 口径源读锁跳二次哈希、写占用回退与外部写入被挡' {
+    $inT = Join-Path $WorkDirectory 'inT'
+    $outT = Join-Path $WorkDirectory 'outT'
+    New-Item -ItemType Directory -Path $inT -Force | Out-Null
+    Copy-Item -LiteralPath $sineWav -Destination (Join-Path $inT 'tone.wav') -Force
+    $logT = Join-Path $WorkDirectory 'logT'
+    $rT = Invoke-Engine -InputPath $inT -OutputPath $outT -Preset 'archive' -LogDir $logT
+    $evT = Get-LatestAudioEvents $logT
+    $hasLock = $evT -match '"event":"source-lock-acquired"'
+    $hasSkip = $evT -match '"event":"publish-source-rehash-skipped"'
+    $t1Ok = $rT.ExitCode -eq 0 -and $hasLock -and $hasSkip -and ($evT -notmatch '"event":"source-lock-unavailable"')
+    Add-Result -Area 'Run T' -Check 'hash 正常完成：持源读锁并跳过发布前二次哈希（不再二次全读源）' `
+        -Expected 'COMPLETED + source-lock-acquired + publish-source-rehash-skipped，无 unavailable' `
+        -Actual ("exit=$($rT.ExitCode) acquired=$hasLock skipped=$hasSkip unavailable=$($evT -match 'source-lock-unavailable')") `
+        -Verdict ($(if ($t1Ok) { 'PASS' } else { 'FAIL' }))
+
+    # 引擎同款读锁（Read + FileShare.Read）存在时：外部写入被共享冲突挡住
+    $probePath = Join-Path $WorkDirectory 'audio-lock-probe.bin'
+    [IO.File]::WriteAllBytes($probePath, [byte[]](1..64))
+    $engineLock = [IO.FileStream]::new($probePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $writeBlocked = $false
+    try {
+        try { $w = [IO.File]::OpenWrite($probePath); $w.Dispose() } catch { $writeBlocked = $true }
+    } finally { $engineLock.Dispose() }
+    Add-Result -Area 'Run T' -Check '编码期源读锁阻止外部写入' -Expected 'blocked=True' `
+        -Actual ("blocked=$writeBlocked") -Verdict ($(if ($writeBlocked) { 'PASS' } else { 'FAIL' }))
+
+    # 源已被别的程序以读写方式占用：取锁失败记 source-lock-unavailable，按既有语义失败且绝不记 skipped
+    $inT2 = Join-Path $WorkDirectory 'inT2'; $outT2 = Join-Path $WorkDirectory 'outT2'; $logT2 = Join-Path $WorkDirectory 'logT2'
+    New-Item -ItemType Directory -Path $inT2 -Force | Out-Null
+    $srcT2 = Join-Path $inT2 'tone.wav'
+    Copy-Item -LiteralPath $sineWav -Destination $srcT2 -Force
+    $hold = [IO.FileStream]::new($srcT2, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
+    try {
+        $rT2 = Invoke-Engine -InputPath $inT2 -OutputPath $outT2 -Preset 'archive' -LogDir $logT2
+    } finally { $hold.Dispose() }
+    $evT2 = Get-LatestAudioEvents $logT2
+    $rowT2 = Get-RowByFile (Get-ReportRows -LogRoot $logT2) 'tone.wav'
+    $t3Ok = $rT2.ExitCode -ne 0 -and $rowT2 -and $rowT2.Status -eq 'FAILED' -and ($evT2 -match '"event":"source-lock-unavailable"') -and ($evT2 -notmatch '"event":"publish-source-rehash-skipped"')
+    Add-Result -Area 'Run T' -Check '源被写占用：记 source-lock-unavailable 回退事件、按既有语义失败且不记 skipped' `
+        -Expected 'FAILED + source-lock-unavailable + 无 skipped' `
+        -Actual ("exit=$($rT2.ExitCode) $(if ($rowT2) { $rowT2.Status } else { '无行' }) unavailable=$($evT2 -match 'source-lock-unavailable') skipped=$($evT2 -match 'publish-source-rehash-skipped')") `
+        -Verdict ($(if ($t3Ok) { 'PASS' } else { 'FAIL' }))
 }
 
 # ---- 汇总 ----

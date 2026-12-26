@@ -58,10 +58,12 @@ param(
     [switch]$IncludeHevcNamedSources,
     [switch]$SkipExistingHEVC,
     # Resume fingerprint. "hash" re-reads the source and compares SHA-256, so a replaced file that
-    # kept its size and mtime (copy, sync, backup restore, bulk rewrite) is still caught; "metadata"
-    # trusts size + mtime only and is meant for batches whose sources cannot change underneath the
+    # kept its size and mtime (copy, sync, backup restore, bulk rewrite) is still caught; "sample"
+    # (V3.29.147) compares a sampled content hash (head/middle/tail 1 MiB windows) instead of the
+    # whole file - cheap on slow archive disks, blind outside those windows; "metadata" trusts
+    # size + mtime only and is meant for batches whose sources cannot change underneath the
     # archive. The mode in force is written to the manifest and reported in the CSV and summary.
-    [ValidateSet("metadata","hash")][string]$ResumeFingerprint = "hash",
+    [ValidateSet("metadata","sample","hash")][string]$ResumeFingerprint = "hash",
     # Dry run: decide skip/scale/encode per file and report it, without starting ffmpeg or writing
     # anything. Rows are Status=PLANNED, counted as skipped, exit code stays 0.
     [switch]$Plan,
@@ -686,6 +688,8 @@ $script:HashProviderState = 0
 
 
 $script:SourceFingerprintCache = @{}
+# V3.29.147：sample 口径的抽样指纹缓存（与全量哈希分开，值不可互换）。
+$script:SampleFingerprintCache = @{}
 
 
 

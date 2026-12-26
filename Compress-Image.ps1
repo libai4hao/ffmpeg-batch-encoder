@@ -120,9 +120,10 @@ param(
     [switch]$NoDecodeVerify,
     [switch]$VerifyExistingDecode,
     [switch]$RequireCompleteFile,
-    # 续跑指纹：hash = 每次续跑都重算 SHA-256（大小与 mtime 相同也要比）；metadata = 只信 size+mtime，
+    # 续跑指纹：hash = 每次续跑都重算 SHA-256（大小与 mtime 相同也要比）；sample（V3.29.147）= 比头/中/尾
+    # 各 1 MiB 的抽样内容指纹（慢盘/大图省掉整文件读，窗口外改写抓不到）；metadata = 只信 size+mtime，
     # 仅在 mtime 变了时才用哈希区分"被 touch"与"内容改了"。模式写进清单、CSV 与 summary。
-    [ValidateSet("metadata","hash")][string]$ResumeFingerprint = "hash",
+    [ValidateSet("metadata","sample","hash")][string]$ResumeFingerprint = "hash",
     [ValidateRange(1,16)][int]$MaxWorkers = 1,
     [string]$VipsPath = "",
     [ValidateRange(1,1800)][int]$FileTimeoutSeconds = 600,

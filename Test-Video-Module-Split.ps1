@@ -20,7 +20,7 @@ $moduleDir = Join-Path $repo 'lib\video'
 # 职责归属基线：新增/移动函数时必须同步这张表与 TEST-COUNT，防止拆分边界无声漂移。
 $expectedModules = [ordered]@{
     VideoEncoder     = @('Invoke-FfmpegWithProgress', 'Get-MedianValue', 'Get-EstimateSampleOffsets', 'Measure-EstimateStartupOverhead', 'Test-EstimateSampleCostBudget', 'Invoke-FfmpegSampleEstimate')
-    VideoFingerprint = @('Initialize-HashProvider', 'Get-FileSha256', 'Start-SourceHashAsync', 'Get-SourceFingerprintKey', 'Get-CachedSourceFingerprint', 'Complete-SourceHashAsync', 'Get-SourceFingerprint', 'Get-EncoderParamSignature')
+    VideoFingerprint = @('Initialize-HashProvider', 'Get-FileSha256', 'Start-SourceHashAsync', 'Get-SourceFingerprintKey', 'Get-CachedSourceFingerprint', 'Complete-SourceHashAsync', 'Get-SourceFingerprint', 'Get-SampledSourceFingerprint', 'Get-EncoderParamSignature')
     VideoHelpers     = @('Get-SafeSum', 'Get-VerifiedSavings', 'Format-ByteSize', 'Convert-ToInvariantDouble', 'Get-ResolutionClass', 'Get-DisplayGeometry', 'Convert-Fraction', 'Is-UnderPath', 'Get-SizeMB')
     VideoLog         = @('Write-Log', 'Write-SwallowedException', 'Write-QueueProgress', 'Get-QueueFileResults', 'Write-QueueResult', 'Enter-KeepAwake', 'Exit-KeepAwake', 'Save-Report')
     VideoOutput      = @('Get-VideoFiles', 'Get-RelativeFilePath', 'Get-ManifestFilePath', 'Get-ExistingManifestPath', 'Get-OutputTarget', 'Assert-NoOutputCollision', 'Publish-Output')
@@ -101,7 +101,7 @@ Assert-That ($moduleMappingIssues.Count -eq 0) '模块 / 每个函数的职责�
 $dupes = @($allDefined | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
 $missing = @($allExpected | Where-Object { $allDefined -notcontains $_ })
 $extra = @($allDefined | Where-Object { $allExpected -notcontains $_ } | Sort-Object -Unique)
-Assert-That ($dupes.Count -eq 0 -and $missing.Count -eq 0 -and $extra.Count -eq 0 -and $allDefined.Count -eq $allExpected.Count -and $allExpected.Count -eq 90) '函数 / 90 个不丢不重（无跨模块重复定义）' ("重复：" + ($dupes -join ',') + "；缺失：" + ($missing -join ',') + "；多余：" + ($extra -join ',') + "；定义数=$($allDefined.Count)")
+Assert-That ($dupes.Count -eq 0 -and $missing.Count -eq 0 -and $extra.Count -eq 0 -and $allDefined.Count -eq $allExpected.Count -and $allExpected.Count -eq 91) '函数 / 91 个不丢不重（无跨模块重复定义）' ("重复：" + ($dupes -join ',') + "；缺失：" + ($missing -join ',') + "；多余：" + ($extra -join ',') + "；定义数=$($allDefined.Count)")
 
 $entryParsed = if ($entryExists) { Get-ParsedFile $entryPath } else { $null }
 Assert-That ($entryExists -and $entryParsed.Errors.Count -eq 0) '入口 / 语法解析零错误' ($entryParsed.Errors | Select-Object -First 1 | ForEach-Object { $_.Message })
@@ -120,7 +120,7 @@ $commonIdx = $entryText.IndexOf('. $commonLib')
 $moduleIdx = $entryText.IndexOf($dotLine)
 Assert-That ($commonIdx -ge 0 -and $moduleIdx -gt $commonIdx) '入口 / 模块点源位于公共库点源之后' ("commonIdx=$commonIdx moduleIdx=$moduleIdx")
 
-# 真实装载：按入口同样的顺序点源公共库与全部模块，确认 90 个函数都能解析到真实实现。
+# 真实装载：按入口同样的顺序点源公共库与全部模块，确认 91 个函数都能解析到真实实现。
 $loadIssues = @()
 try {
     . (Join-Path $repo 'lib\Fbe.Common.ps1')
@@ -136,7 +136,7 @@ foreach ($name in $allExpected) {
     $filePath = $cmd.ScriptBlock.File
     if (-not $filePath -or ($filePath -notlike '*\lib\video\*')) { $resolvedWrongFile += ("{0}={1}" -f $name, $filePath) }
 }
-Assert-That ($loadIssues.Count -eq 0 -and $resolvedMissing.Count -eq 0 -and $resolvedWrongFile.Count -eq 0) '装载 / 点源后 90 个函数全部可用且来自 lib\video' ("异常：" + ($loadIssues -join '；') + "；缺失：" + ($resolvedMissing -join ',') + "；来源异常：" + ($resolvedWrongFile -join ','))
+Assert-That ($loadIssues.Count -eq 0 -and $resolvedMissing.Count -eq 0 -and $resolvedWrongFile.Count -eq 0) '装载 / 点源后 91 个函数全部可用且来自 lib\video' ("异常：" + ($loadIssues -join '；') + "；缺失：" + ($resolvedMissing -join ',') + "；来源异常：" + ($resolvedWrongFile -join ','))
 
 $total = $passed + $failures.Count
 Write-Host ""

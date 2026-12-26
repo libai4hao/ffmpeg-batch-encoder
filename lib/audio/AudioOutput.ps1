@@ -70,9 +70,10 @@ function Assert-AudioNoOutputCollision {
 }
 
 function Test-AudioSourceUnchanged {
-    param([System.IO.FileInfo]$File, [long]$Length, [datetime]$WriteTimeUtc, [string]$Sha256 = '')
+    param([System.IO.FileInfo]$File, [long]$Length, [datetime]$WriteTimeUtc, [string]$Sha256 = '', [string]$SampleSha256 = '')
     # V3.29.20：判定逻辑搬进 lib\Fbe.Common.ps1（三个引擎同一条），这里只保留历史签名。
-    return (Test-FileFingerprint -Path $File.FullName -Length $Length -WriteTimeUtcTicks $WriteTimeUtc.Ticks -Sha256 $Sha256)
+    # V3.29.147：sample 口径传 -SampleSha256（头/中/尾各 1 MiB 抽样指纹），与 -Sha256 二选一。
+    return (Test-FileFingerprint -Path $File.FullName -Length $Length -WriteTimeUtcTicks $WriteTimeUtc.Ticks -Sha256 $Sha256 -SampleSha256 $SampleSha256)
 }
 
 function Get-AudioFileSha256 {
@@ -93,14 +94,19 @@ function Publish-AudioFile {
 function Write-AudioSidecar {
     param([string]$SidecarPath, [System.IO.FileInfo]$File, [string]$Dest, [long]$DestBytes, [object]$Probe,
           [string]$ValidationLevel, [string]$SourceSha256 = '', [long]$SourceLength = 0,
-          [long]$SourceLastWriteUtcTicks = 0, [string]$FingerprintMode = 'hash')
+          [long]$SourceLastWriteUtcTicks = 0, [string]$FingerprintMode = 'hash', [string]$SourceSampleSha256 = '')
     $sourceLength = if ($SourceLength -gt 0) { $SourceLength } else { $File.Length }
     $sourceTicks = if ($SourceLastWriteUtcTicks -gt 0) { $SourceLastWriteUtcTicks } else { $File.LastWriteTimeUtc.Ticks }
     # metadata 口径下不留哈希：一是没必要为此把整文件读一遍，二是留个空串比留"猜出来的值"诚实——
     # 后续切回 hash 模式时，Test-SidecarMatches 会因为缺哈希判 stale 并重编码，而不是拿错的口径复用。
-    $sourceSha = if ($FingerprintMode -eq 'metadata') { '' }
+    # V3.29.147：sample 口径只写 source.sampleSha256（头/中/尾各 1 MiB 抽样），全量 sha256 留空；
+    # hash 口径的清单没有抽样值，切到 sample 续跑时由 Test-SidecarMatches 退回全量哈希复核。
+    $sourceSha = if ($FingerprintMode -eq 'metadata' -or $FingerprintMode -eq 'sample') { '' }
                  elseif ([string]::IsNullOrEmpty($SourceSha256)) { Get-AudioFileSha256 -Path $File.FullName }
                  else { $SourceSha256 }
+    $sourceSample = if ($FingerprintMode -eq 'sample') {
+                        if ([string]::IsNullOrEmpty($SourceSampleSha256)) { Get-SampledFileSha256 -Path $File.FullName } else { $SourceSampleSha256 }
+                    } else { '' }
     $record = [ordered]@{
         schemaVersion = 1
         outputMode = $OutputMode
@@ -113,6 +119,7 @@ function Write-AudioSidecar {
             length = $sourceLength
             lastWriteUtcTicks = $sourceTicks
             sha256 = $sourceSha
+            sampleSha256 = $sourceSample
         }
         output = [ordered]@{ fileName = [IO.Path]::GetFileName($Dest); length = $DestBytes }
         codec = [string]$Probe.Codec
@@ -140,7 +147,20 @@ function Test-SidecarMatches {
     if ([long]$sc.source.lastWriteUtcTicks -ne [long]$File.LastWriteTimeUtc.Ticks) { return $false }
     if ($FingerprintMode -eq 'metadata') { return ([long]$sc.output.length -eq $DestBytes) }
     $recorded = [string]$sc.source.sha256
-    # hash 模式下清单没记哈希（metadata 口径产出的 sidecar）等于无法证明是本源产物，与视频侧同样判 stale。
+    $recordedSample = ''
+    try { $sampleProp = $sc.source.PSObject.Properties['sampleSha256']; if ($null -ne $sampleProp -and $null -ne $sampleProp.Value) { $recordedSample = [string]$sampleProp.Value } } catch { }
+    if ($FingerprintMode -eq 'sample') {
+        # V3.29.147：sample 口径。sidecar 记了 sampleSha256 就比抽样指纹；只有 hash 口径记的全量 sha256 时
+        # 退回全量哈希复核（至少同等强度，不因换口径重编码整库）；两者都没有（metadata 口径）判 stale。
+        if (-not [string]::IsNullOrEmpty($recordedSample)) {
+            if ($recordedSample -ne (Get-SampledFileSha256 -Path $File.FullName)) { return $false }
+            return ([long]$sc.output.length -eq $DestBytes)
+        }
+        if ([string]::IsNullOrEmpty($recorded)) { return $false }
+        if ($recorded -ne (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash) { return $false }
+        return ([long]$sc.output.length -eq $DestBytes)
+    }
+    # hash 模式下清单没记哈希（metadata/sample 口径产出的 sidecar）等于无法证明是本源产物，与视频侧同样判 stale。
     if ([string]::IsNullOrEmpty($recorded)) { return $false }
     if ($recorded -ne (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash) { return $false }
     return ([long]$sc.output.length -eq $DestBytes)

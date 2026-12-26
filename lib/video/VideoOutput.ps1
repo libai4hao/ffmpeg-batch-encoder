@@ -162,7 +162,9 @@ function Publish-Output {
         [long]$SourceBytes,
         [long]$SourceLastWriteUtcTicks,
         [string]$SourceSha256 = "",
-        [bool]$SourceLockHeld = $false
+        [bool]$SourceLockHeld = $false,
+        [string]$SourceSampleSha256 = "",
+        [bool]$SourceSampleLockHeld = $false
     )
     $temp = $Temp; $dest = $Dest; $manifestPath = $ManifestPath
     $sourceBytes = $SourceBytes; $sourceLastWriteUtcTicks = $SourceLastWriteUtcTicks
@@ -189,6 +191,15 @@ function Publish-Output {
                 # it does not prove "these are the bytes that were encoded", only "the source has not
                 # changed since the background read until now".
                 throw "源文件在压制期间内容发生变化（大小与修改时间未变），拒绝发布可能不一致的输出：$($File.FullName)"
+            }
+        }
+        if (-not [string]::IsNullOrEmpty($SourceSampleSha256)) {
+            # V3.29.147：sample 口径的发布前复核。抽样指纹只读 3 MiB，即使没有读锁也便宜；有锁时同样
+            # 直接采信锁内/锁前取到的基准（锁期内容被钉住），不再读第二遍。
+            if ($SourceSampleLockHeld) {
+                Write-Log "源文件读锁自编码前持有至发布，跳过发布前二次抽样指纹复核：$($File.FullName)" "DEBUG" "publish-source-rehash-skipped" @{ source=$File.FullName; output=$dest; fingerprintMode="sample" }
+            } elseif ((Get-SampledFileSha256 $File.FullName) -ne $SourceSampleSha256) {
+                throw "源文件在压制期间内容发生变化（大小与修改时间未变，抽样内容指纹不同），拒绝发布可能不一致的输出：$($File.FullName)"
             }
         }
         # V3.29.16：读清单可能回退到产物旁的旧 sidecar（见 Get-ExistingManifestPath）。发布前两份

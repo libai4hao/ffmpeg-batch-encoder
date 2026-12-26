@@ -49,7 +49,7 @@ param(
     [ValidateRange(-1,86400)][int]$VerifyTimeoutSeconds = -1,
     [ValidateRange(-1,86400)][int]$EncodeTimeoutSeconds = -1,
     [ValidateRange(0,86400)][int]$ProbeTimeoutSeconds = 120,
-    [ValidateSet("metadata","hash")][string]$ResumeFingerprint = "hash"   # 续跑判定口径（与视频引擎同名同义）：hash = 比内容 SHA-256；metadata = 只比长度+mtime
+    [ValidateSet("metadata","sample","hash")][string]$ResumeFingerprint = "hash"   # 续跑判定口径（与视频/图片引擎同名同义）：hash = 比全量 SHA-256；sample（V3.29.147）= 比头/中/尾各 1 MiB 抽样指纹；metadata = 只比长度+mtime
 )
 
 Set-StrictMode -Version Latest
@@ -272,6 +272,8 @@ foreach ($file in $candidates) {
     $probeProps = @{ Codec = ''; SampleRate = ''; Channels = 0; BitDepth = 0; DurationSeconds = 0; AudioTracks = 0; HasAttachedPic = $false }
     $extra = @{ OutputBytes = ''; GainPercent = ''; LargerThanSource = 'False'; ValidationLevel = ''; OutputPath = '' }
     $target = $null
+    # V3.29.147：hash/sample 口径下编码前持有的源文件只读排他句柄（FileShare.Read），本文件收口时在 finally 释放。
+    $sourceReadLock = $null
     try {
         # 协作取消检查点：文件边界（Review Focus #3：不留半正式文件）
         if (Test-QueueCancelled) { $script:QueueCancelRequested = $true; break }
@@ -336,10 +338,25 @@ foreach ($file in $candidates) {
                     # ffmpeg 不会自建输出目录：镜像子目录必须先建好再编码
                     New-Item -ItemType Directory -Path $target.DestDir -Force | Out-Null
                     $srcStamp = Get-Item -LiteralPath $file.FullName -Force   # 发布前复核源未变的基准（PRD §5.4 #7）
+                    # V3.29.147：与视频/图片引擎同一条取舍——hash/sample 口径先拿源文件只读排他句柄（FileShare.Read），
+                    # ffmpeg 照常能读，其它程序在编码/验证/发布期间写、删、改名会因共享冲突失败；内容被钉住后
+                    # 发布前不必再把源整读一遍（hash 口径原来编码前同步一次、发布前 Test-FileFingerprint 又全读一次）。
+                    # 拿不到句柄（已有写占用/共享模式不支持）记事件后退回原来的发布前二次复核。
+                    $sourceLockSkipReverify = $false
+                    if ($ResumeFingerprint -eq 'hash' -or $ResumeFingerprint -eq 'sample') {
+                        try {
+                            $sourceReadLock = [IO.FileStream]::new($file.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, 1, [IO.FileOptions]::None)
+                            $sourceLockSkipReverify = $true
+                            Write-Event -Event 'source-lock-acquired' -File $file.Name -Extra @{ level = 'debug'; message = '已持有源文件读锁（编码/验证/发布期间阻止写入与改名）'; source = $file.FullName; skipPublishRehash = $true; fingerprintMode = [string]$ResumeFingerprint }
+                        } catch {
+                            Write-Event -Event 'source-lock-unavailable' -File $file.Name -Extra @{ level = 'warn'; message = '无法取得源文件读锁（可能有程序正打开写入），退回发布前二次复核'; source = $file.FullName; reason = $_.Exception.Message; fingerprintMode = [string]$ResumeFingerprint }
+                        }
+                    }
                     # V3.29.19：内容基准必须在编码开始前取（发布后再算等于用"当前源"给"旧内容的产物"背书）。
-                    # V3.29.34：metadata 口径不读全文——编码前的基准哈希留空，发布前复核退到长度 + mtime
-                    # （Test-FileFingerprint 对空哈希就是这个语义），sidecar 也不写哈希。
+                    # V3.29.34：metadata 口径不读全文——基准哈希留空，发布前复核退到长度 + mtime，sidecar 也不写哈希。
+                    # V3.29.147：sample 口径只取抽样指纹（头/中/尾各 1 MiB），sidecar 写 source.sampleSha256、不写全量 sha256。
                     $srcSha = if ($ResumeFingerprint -eq 'hash') { Get-AudioFileSha256 -Path $file.FullName } else { '' }
+                    $srcSample = if ($ResumeFingerprint -eq 'sample') { Get-SampledFileSha256 -Path $file.FullName } else { '' }
                     Write-QueueProgress -Stage 'encode' -Percent (($idx - 0.75) / $total * 100) -Extra @{ sourceBytes = $file.Length; source = $file.FullName; index = $idx; total = $total }
                     $enc = Invoke-AudioEncode -File $file -Target $target -Probe $probe -PlanName $plan.Plan
                     if ($enc.Cancelled) {
@@ -381,7 +398,18 @@ foreach ($file in $candidates) {
                                 $plan = @{ Status = 'SKIPPED_LOW_GAIN'; Plan = ''; Reason = "收益 {0}% 低于门槛 {1}%，不发布" -f $gain, $AudioMinGainPercent }
                                 $extra.OutputBytes = $enc.Bytes; $extra.GainPercent = $gain; $extra.LargerThanSource = "$larger"
                             }
-                            elseif (-not (Test-AudioSourceUnchanged -File $file -Length $srcStamp.Length -WriteTimeUtc $srcStamp.LastWriteTimeUtc -Sha256 $srcSha)) {
+                            else {
+                                # V3.29.147：源是否在编码期间被改写。处理前拿到源文件读锁（hash/sample 口径）且
+                                # 基准就是在锁下/锁前取得时，内容已被钉住——跳过发布前二次读盘（事件 publish-source-rehash-skipped）；
+                                # 拿不到锁时照旧复核全量哈希（hash）或抽样指纹（sample），metadata 只比长度+mtime。
+                                $sourceChanged = $false
+                                if ($sourceLockSkipReverify -and ($ResumeFingerprint -eq 'hash' -or $ResumeFingerprint -eq 'sample')) {
+                                    Write-Event -Event 'publish-source-rehash-skipped' -File $file.Name -Extra @{ level = 'debug'; message = '源文件读锁自编码前持有至发布，跳过发布前二次哈希复核'; source = $file.FullName; fingerprintMode = [string]$ResumeFingerprint }
+                                    $sourceChanged = -not (Test-AudioSourceUnchanged -File $file -Length $srcStamp.Length -WriteTimeUtc $srcStamp.LastWriteTimeUtc)
+                                } else {
+                                    $sourceChanged = -not (Test-AudioSourceUnchanged -File $file -Length $srcStamp.Length -WriteTimeUtc $srcStamp.LastWriteTimeUtc -Sha256 $srcSha -SampleSha256 $srcSample)
+                                }
+                                if ($sourceChanged) {
                                 # 编码期间源被改写（含"同长度同时间戳"的改写）：partial 对应的是旧源，不能发布（PRD §5.4 #7）
                                 Remove-Item -LiteralPath $target.Partial -Force
                                 $plan = @{ Status = 'FAILED'; Plan = ''; Reason = '编码期间源文件已变化，不发布' }
@@ -409,12 +437,13 @@ foreach ($file in $candidates) {
                                         Remove-Item -LiteralPath $legacySidecar -Force
                                     }
                                     # sidecar 记编码前的基准（长度/mtime/哈希），不记发布后重算的当前值。
-                                    Write-AudioSidecar -SidecarPath $target.Sidecar -File $file -Dest $target.Dest -DestBytes $destBytes -Probe $probe -ValidationLevel 'FULL_DECODE' -SourceSha256 $srcSha -SourceLength $srcStamp.Length -SourceLastWriteUtcTicks $srcStamp.LastWriteTimeUtc.Ticks -FingerprintMode $ResumeFingerprint
+                                    Write-AudioSidecar -SidecarPath $target.Sidecar -File $file -Dest $target.Dest -DestBytes $destBytes -Probe $probe -ValidationLevel 'FULL_DECODE' -SourceSha256 $srcSha -SourceSampleSha256 $srcSample -SourceLength $srcStamp.Length -SourceLastWriteUtcTicks $srcStamp.LastWriteTimeUtc.Ticks -FingerprintMode $ResumeFingerprint
                                     $plan = @{ Status = 'COMPLETED'; Plan = $plan.Plan; Reason = '已发布' }
                                     $extra.OutputBytes = $destBytes; $extra.GainPercent = $gain; $extra.LargerThanSource = "$larger"
                                     $extra.ValidationLevel = 'FULL_DECODE'
                                     $script:LastOutputPath = $target.Dest
                                 }
+                            }
                             }
                         }
                     }
@@ -431,6 +460,12 @@ foreach ($file in $candidates) {
         try {
             Write-Event -Event 'file-exception' -File $file.Name -Extra @{ level = 'error'; reason = [string]$plan.Reason; exceptionType = $caught.Exception.GetType().Name }
         } catch { }
+    } finally {
+        # 编码成功、失败、低收益跳过或取消 break 都经过这里：释放源文件读锁，后续文件才能正常写入/改名。
+        if ($null -ne $sourceReadLock) {
+            try { $sourceReadLock.Dispose() } catch { }
+            $sourceReadLock = $null
+        }
     }
     if ($plan.Status -eq 'FAILED') { Write-Event -Event 'file-failed' -File $file.Name -Extra @{ reason = [string]$plan.Reason } }
     elseif ($plan.Status -eq 'COMPLETED') { Write-Event -Event 'file-completed' -File $file.Name -Extra @{ output = $extra.OutputPath; bytes = $extra.OutputBytes } }

@@ -21,7 +21,7 @@ $moduleDir = Join-Path $repo 'lib\common'
 $expectedModules = [ordered]@{
     CommonAtomicFile = @('Write-TextFileAtomically', 'Write-JsonFileAtomically')
     CommonCore = @('Normalize-FullPath', 'Get-CommonAncestorDir', 'Get-ObjectField', 'Format-Clock')
-    CommonHash = @('Get-FileSha256', 'Test-FileFingerprint', 'Get-StringSha256')
+    CommonHash = @('Get-FileSha256', 'Get-SampledFileSha256', 'Test-FileFingerprint', 'Get-StringSha256')
     CommonManifest = @('Get-CentralManifestFilePath', 'Get-LegacyManifestRoots', 'Format-ManifestNamePart', 'Get-ManifestSignature', 'Compare-ManifestProvenance', 'Get-ManifestChain', 'Backup-ManifestBeforePublish', 'Complete-ManifestPublish', 'Restore-ManifestBackup')
     CommonProcess = @('Resolve-StageTimeout', 'Test-QueueCancelled', 'Register-QueueTemp', 'Stop-NativeProcessTree', 'Wait-ProcessExitBounded', 'Invoke-CapturedNative')
     CommonPublish = @('Publish-FileAtomically')
@@ -96,7 +96,7 @@ Assert-That ($moduleMappingIssues.Count -eq 0) '模块 / 每个函数的职责�
 $dupes = @($allDefined | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
 $missing = @($allExpected | Where-Object { $allDefined -notcontains $_ })
 $extra = @($allDefined | Where-Object { $allExpected -notcontains $_ } | Sort-Object -Unique)
-Assert-That ($dupes.Count -eq 0 -and $missing.Count -eq 0 -and $extra.Count -eq 0 -and $allDefined.Count -eq $allExpected.Count -and $allExpected.Count -eq 25) '函数 / 25 个不丢不重（无跨模块重复定义）' ("重复：" + ($dupes -join ',') + "；缺失：" + ($missing -join ',') + "；多余：" + ($extra -join ',') + "；定义数=$($allDefined.Count)")
+Assert-That ($dupes.Count -eq 0 -and $missing.Count -eq 0 -and $extra.Count -eq 0 -and $allDefined.Count -eq $allExpected.Count -and $allExpected.Count -eq 26) '函数 / 26 个不丢不重（无跨模块重复定义）' ("重复：" + ($dupes -join ',') + "；缺失：" + ($missing -join ',') + "；多余：" + ($extra -join ',') + "；定义数=$($allDefined.Count)")
 
 $entryParsed = if ($entryExists) { Get-ParsedFile $entryPath } else { $null }
 Assert-That ($entryExists -and $entryParsed.Errors.Count -eq 0) '入口 / 语法解析零错误' ($entryParsed.Errors | Select-Object -First 1 | ForEach-Object { $_.Message })
@@ -109,7 +109,7 @@ Assert-That ($entryText.Contains('$commonModuleDir = Join-Path $PSScriptRoot "co
 Assert-That (-not $entryText.Contains('Join-Path $PSScriptRoot "lib\common"')) '入口 / 点源目录是相对 lib 的 common（不是 lib\common）' '仍含错误路径 lib\common'
 Assert-That ($entryText.Contains('$script:ManifestSignatureFields') -and $entryText.Contains('$script:ManifestBackupSuffix')) '入口 / 保留清单签名与备份后缀脚本级变量' '缺少 $script:ManifestSignatureFields 或 $script:ManifestBackupSuffix'
 
-# 真实装载：按入口同样的顺序点源公共库与全部模块，确认 25 个函数都能解析到真实实现。
+# 真实装载：按入口同样的顺序点源公共库与全部模块，确认 26 个函数都能解析到真实实现。
 $loadIssues = @()
 try {
     . (Join-Path $repo "lib\Fbe.Common.ps1")
@@ -124,7 +124,7 @@ foreach ($name in $allExpected) {
     $filePath = $cmd.ScriptBlock.File
     if (-not $filePath -or ($filePath -notlike '*\common\*')) { $resolvedWrongFile += ("{0}={1}" -f $name, $filePath) }
 }
-Assert-That ($loadIssues.Count -eq 0 -and $resolvedMissing.Count -eq 0 -and $resolvedWrongFile.Count -eq 0) '装载 / 点源后 25 个函数全部可用且来自 lib\common' ("异常：" + ($loadIssues -join '；') + "；缺失：" + ($resolvedMissing -join ',') + "；来源异常：" + ($resolvedWrongFile -join ','))
+Assert-That ($loadIssues.Count -eq 0 -and $resolvedMissing.Count -eq 0 -and $resolvedWrongFile.Count -eq 0) '装载 / 点源后 26 个函数全部可用且来自 lib\common' ("异常：" + ($loadIssues -join '；') + "；缺失：" + ($resolvedMissing -join ',') + "；来源异常：" + ($resolvedWrongFile -join ','))
 
 $total = $passed + $failures.Count
 Write-Host ""

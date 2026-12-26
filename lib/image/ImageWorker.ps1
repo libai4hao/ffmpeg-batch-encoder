@@ -63,6 +63,11 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
     $row.Dest = $dest
     $row.Manifest = Get-ManifestPath $dest
     $policySignature = Get-PolicySignature $Entry.TargetFormat
+    # V3.29.147：hash/sample 口径下处理前持有的源文件只读排他句柄（FileShare.Read），在 finally 释放。
+    $sourceReadLock = $null
+    $sourceLockSkipReverify = $false
+    $sourceSha = ""
+    $sourceSampleSha = ""
 
     try {
         [void][IO.Directory]::CreateDirectory($target.DestDir)
@@ -152,9 +157,27 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
 
         $sourceLengthBefore = $item.File.Length
         $sourceWriteBefore = $item.File.LastWriteTimeUtc.Ticks
+        # V3.29.147：先拿源文件只读排他句柄（FileShare.Read）再取内容指纹——libvips 照常能读，其它程序在
+        # 处理/验证/发布期间写、删、改名这个源会收到共享冲突；内容被钉住后发布前就不必把整文件再读一遍算哈希。
+        # hash 与 sample 口径都加锁（二者都以"基准指纹 == 发布时内容"为前提）；metadata 口径不读内容、不加锁。
+        # 拿不到句柄（已有程序以写权限打开，或网络共享不支持共享模式）记 WARN 后退回原有的发布前二次复核。
+        if ($ResumeFingerprint -eq "hash" -or $ResumeFingerprint -eq "sample") {
+            try {
+                $sourceReadLock = [IO.FileStream]::new($item.File.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, 1, [IO.FileOptions]::None)
+                $sourceLockSkipReverify = $true
+                Write-Log "已持有源文件读锁（处理/验证/发布期间阻止写入与改名）：$($item.RelativePath)" "DEBUG" "source-lock-acquired" @{ source=$item.File.FullName; relativePath=$item.RelativePath; skipPublishRehash=$true; fingerprintMode=[string]$ResumeFingerprint }
+            } catch {
+                Write-Log "无法取得源文件读锁（可能有程序正打开写入），退回发布前二次哈希复核：$($item.File.FullName) | $($_.Exception.Message)" "WARN" "source-lock-unavailable" @{ source=$item.File.FullName; relativePath=$item.RelativePath; reason=$_.Exception.Message; fingerprintMode=[string]$ResumeFingerprint }
+            }
+        }
         # 源内容指纹：写进清单，续跑时用来区分"只是 mtime 变了"与"内容真的改了"。
-        $sourceSha = Get-FileSha256 $item.File.FullName
-        $row.SourceSha256 = $sourceSha
+        # V3.29.147：sample 口径只取头/中/尾各 1 MiB 的抽样指纹，不写全量 sha256（列与清单字段都如实留空）。
+        if ($ResumeFingerprint -eq "sample") {
+            $sourceSampleSha = Get-SampledFileSha256 $item.File.FullName
+        } else {
+            $sourceSha = Get-FileSha256 $item.File.FullName
+            $row.SourceSha256 = $sourceSha
+        }
 
         $current = $item.File.FullName
         $stageIndex = 0
@@ -307,15 +330,23 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
             Write-Log "产物比源大：$($item.RelativePath) $(Format-ByteSize $sourceLengthBefore) -> $(Format-ByteSize $outputLength)（显式格式转换，已发布）" "WARN" "file-output-larger-than-source" @{ source=$item.File.FullName; sourceBytes=$sourceLengthBefore; outputBytes=$outputLength }
         }
 
-        # 源在编码期间被改动 → 不发布。长度/mtime 先查（便宜）；hash 模式下再比一次内容哈希，
+        # 源在编码期间被改动 → 不发布。长度/mtime 先查（便宜）；hash/sample 口径再比一次内容指纹，
         # 因为"同大小、同 mtime、内容已换"正是 mtime 检查看不见的那一类。
+        # V3.29.147：处理前拿到的源文件读锁一直持有到发布完成，期间写入/删除/改名都会因共享冲突失败，
+        # 内容等同被钉住——此时跳过第二次内容哈希（事件 publish-source-rehash-skipped）；拿不到锁时照旧复核。
         $item.File.Refresh()
         $sourceChangedReason = ""
         if ($item.File.Length -ne $sourceLengthBefore -or $item.File.LastWriteTimeUtc.Ticks -ne $sourceWriteBefore) {
             $sourceChangedReason = "源文件在处理期间被修改（大小或修改时间变了），已丢弃产物"
+        } elseif ($sourceLockSkipReverify -and ($ResumeFingerprint -eq "hash" -or $ResumeFingerprint -eq "sample")) {
+            Write-Log "源文件读锁自处理前持有至发布，跳过发布前二次内容哈希复核：$($item.RelativePath)" "DEBUG" "publish-source-rehash-skipped" @{ source=$item.File.FullName; relativePath=$item.RelativePath; fingerprintMode=[string]$ResumeFingerprint }
         } elseif ($ResumeFingerprint -eq "hash" -and -not [string]::IsNullOrEmpty($sourceSha)) {
             if ((Get-FileSha256 $item.File.FullName) -ne $sourceSha) {
                 $sourceChangedReason = "源文件在处理期间被修改（大小与修改时间没变，内容变了），已丢弃产物"
+            }
+        } elseif ($ResumeFingerprint -eq "sample" -and -not [string]::IsNullOrEmpty($sourceSampleSha)) {
+            if ((Get-SampledFileSha256 $item.File.FullName) -ne $sourceSampleSha) {
+                $sourceChangedReason = "源文件在处理期间被修改（大小与修改时间没变，抽样内容指纹不同），已丢弃产物"
             }
         }
         if (-not [string]::IsNullOrEmpty($sourceChangedReason)) {
@@ -417,6 +448,8 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
                 # 读回来再格式化就成了随区域设置变化的短格式，不能用来做相等比较。
                 lastWriteUtcTicks = [long]$sourceWriteBefore
                 sha256           = $sourceSha
+                # V3.29.147：sample 口径的抽样内容指纹（头/中/尾各 1 MiB）；hash/metadata 口径为空串。
+                sampleSha256     = $sourceSampleSha
             }
             output             = [ordered]@{
                 fileName   = [IO.Path]::GetFileName($dest)
@@ -494,6 +527,10 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
         }
         return $row
     } finally {
+        if ($null -ne $sourceReadLock) {
+            try { $sourceReadLock.Dispose() } catch { }
+            $sourceReadLock = $null
+        }
         $timer.Stop()
         $row.ElapsedSeconds = [math]::Round($timer.Elapsed.TotalSeconds, 2)
     }

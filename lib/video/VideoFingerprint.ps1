@@ -140,6 +140,16 @@ function Get-SourceFingerprint([IO.FileInfo]$File) {
     return $hash
 }
 
+function Get-SampledSourceFingerprint([IO.FileInfo]$File) {
+    # V3.29.147：-ResumeFingerprint sample 口径的抽样内容指纹（头/中/尾各 1 MiB，见 Get-SampledFileSha256）。
+    # 与全量哈希分开缓存：两者的值不可互换，键仍是路径+大小+ticks，源被改写后不会拿旧抽样值冒充新内容。
+    $key = Get-SourceFingerprintKey $File
+    if ($script:SampleFingerprintCache.ContainsKey($key)) { return $script:SampleFingerprintCache[$key] }
+    $sample = Get-SampledFileSha256 $File.FullName
+    $script:SampleFingerprintCache[$key] = $sample
+    return $sample
+}
+
 function Get-EncoderParamSignature(
     [string]$EncoderName, [int]$Pools, [int]$FrameThreads, [int]$Crf, [string]$ProfileName,
     [string]$AmfRateControl = "cqp", [bool]$AmfVbaq = $false, [bool]$AmfPreAnalysis = $false,
