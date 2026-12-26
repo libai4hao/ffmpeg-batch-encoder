@@ -1,6 +1,6 @@
 ﻿# 真实环境与长期验证矩阵
 
-适用基线：V3.29.128（2026-12-23）；证据更新至 V3.29.144（2026-12-26）。
+适用基线：V3.29.128（2026-12-23）；证据更新至 V3.29.145（2026-12-26）。
 
 2026-12-20 的项目评估与优化重构方案（V3.29.122 快照静态审查）指出：项目的自动化测试数量不少，但"真实环境验证"长期混在普通 TODO 里，容易被误读成已经覆盖。本表把这些事项独立出来，作为长期跟踪的单一清单；每次真机验证后只改状态与证据，不改口径。
 
@@ -27,7 +27,7 @@
 | XMP / IPTC / GainMap 等元数据保留情况 | 部分（XMP/IPTC/ICC 已验；GainMap 已用真实素材验证并改为保护性跳过） | `Test-Image-Metadata.ps1`（V3.29.140 起 25 项全 PASS）覆盖合成样本 XMP APP1 + IPTC APP13 重编码保留，以及合成 hdrgm 标记的 GainMap 跳过；ICC 另做过 sRGB profile 手工复核（字节数保持 3144）。**GainMap 真实素材实测（V3.29.140）**：下载两张 Adobe Camera Raw 16.0 生成的真实公开增益图 JPEG（Greg Benz 样片，496 KB / 409 KB，均含 `hdrgm:GainMapMax`、`HDRCapacityMax` 与 MPF 增益图）；先把它们交给 libvips 8.18.8 `keep=all` 重存/现行流水线压缩，结果 MPF 增益图与 `hdrgm` 数值全部丢失（只剩 `hdrgm:Version="1.0"`），属于静默把 HDR 图压成 SDR；现已实现探测（JPEG 头部 XMP/ISO 标记）并在编码前保护性跳过：`SKIPPED_POLICY_PASSTHROUGH`、事件 `file-skipped-gainmap`、源文件不动、不产出普通 SDR 文件。真实样片复测 2/2 跳过、0 失败、0 产物，`-TargetFormat PNG` 与 `-WhatIf` 同样跳过。重编码保留增益图（重写 MPF/追加增益图）仍未实现 |
 | CMYK 显式格式转换与色彩转换可见性 | 已验（V3.29.139；显式 ICC 色彩管理转换仍待） | CMYK JPEG 直通保持 4 band `cmyk` 且不记转换；显式 `-TargetFormat PNG/WebP` 时 libvips 自动朴素转 `srgb`，manifest 记 `sourceInterpretation=cmyk` / `outputInterpretation=srgb` / `colorConversion=naive-cmyk-to-srgb`，summary 计 `colorConversions.naive-cmyk-to-srgb`，事件流写 `color-conversion-naive-cmyk`；`Test-Image-Metadata.ps1` 新增 6 项（14→20）覆盖直通、manifest、summary、事件与退出码。非 sRGB ICC 仍只保留 profile、不自动做 ICC 色彩管理转换 |
 | 超过 100MP 的超大图片 | 已验（V3.29.132 JPEG；V3.29.135 TIFF/PNG/缩放） | 见 §3.3：12000×9000（108MP）JPEG 8/8 SUCCESS + FULL_DECODE；V3.29.135 补测 108MP TIFF 直接写/缩放与 PNG→JPEG/缩放（2/2 SUCCESS）、48MP TIFF/PNG/EXIF 旋转/alpha flatten、24MP 16-bit、32-bit float 与 ICC 路径，均完成完整解码验证；大图仍以合成样本为主 |
-| 长路径、UNC、索引色 PNG | 部分（长路径已修复并进回归；UNC 环回与索引色 PNG 已验） | 2026-12-25 V3.29.138：>260 字符路径原会因 libvips 报不存在而 `FAILED`，已对长路径参数加 `\\?\` 前缀修复，`Test-Image-Filename.ps1` 新增长路径用例（13 项全 PASS）；`\\localhost\C$` UNC 环回下压缩、输出、`-Overwrite` 替换均 SUCCESS；8-bit 索引色 PNG 解码为 8-bit sRGB，输出 truecolor PNG（产物不更小时安全跳过）。真实远端 UNC 断链仍归 SMB 项待验 |
+| 长路径、UNC、索引色 PNG、1-bit PNG | 部分（长路径已修复并进回归；UNC 环回、索引色 PNG 与 1-bit PNG 已验） | 2026-12-25 V3.29.138：>260 字符路径原会因 libvips 报不存在而 `FAILED`，已对长路径参数加 `\\?\` 前缀修复，`Test-Image-Filename.ps1` 新增长路径用例（13 项全 PASS）；`\\localhost\C$` UNC 环回下压缩、输出、`-Overwrite` 替换均 SUCCESS；8-bit 索引色 PNG 解码为 8-bit sRGB，输出 truecolor PNG（产物不更小时安全跳过）。2026-12-26 V3.29.145：ffmpeg 生成 1200×800 `monob` 1-bit PNG（918 B），libvips 读为 8-bit `uchar b-w`（源 header `bits-per-sample: 1`），`pngsave --compression 6 --keep all` 输出 8-bit 灰度 PNG（8,086 B），引擎按 `SKIPPED_NOT_SMALLER` 跳过、不发布，不承诺保留 1-bit 位深。真实远端 UNC 断链仍归 SMB 项待验 |
 | 大图片 × 多 Worker 内存曲线 | 已验（V3.29.135，JPEG/TIFF/PNG/旋转/缩放/16-bit） | 见 §3.3：V3.29.132 JPEG 曲线 48MP RGB 1/2/3 worker 整树峰值 251/532/621 MB；V3.29.135 按 TIFF/PNG/EXIF 旋转/缩放/16-bit 实测把公式从像素×8 校准为 `像素×通道×样本字节×2 + 96 MB`（最坏单 worker 约 1.1×原始栅格，留约 2 倍余量）：48MP RGB 估 370.7 MB、108MP RGB 估 714.0 MB（旧 2.51 GB 会把请求 4 钳到 1）、108MP 灰度 302.0 MB。本机约 10.4 GB 空闲下 108MP RGB 请求 4 不再被内存钳制；默认 `-MaxWorkers 1` 不变 |
 | HEIC / JXL / AVIF 真实素材验证 | 待验 | HEIC/JXL 当前明确不支持；AVIF 只有合成样本回归 |
 

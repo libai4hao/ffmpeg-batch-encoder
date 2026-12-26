@@ -751,8 +751,8 @@ ffmpeg-batch-encoder/
 7. `--vips-concurrency` 无耗时收益，进程并行 2.81x。
 8. 16-bit PNG 不降位；CMYK JPEG 可读可存，转 RGB 为朴素换算。
 
-未覆盖、需在 Phase 1–2 补做的（不要当成已验证）：XMP/IPTC 重编码保留与 GainMap 保护性跳过已有回归（GainMap 重压保留未实现）、HEIC/JXL/AVIF 的解码质量、>100 MP 与 16-bit CMYK 的内存曲线、1-bit/索引色 PNG、长路径与 UNC、`resize` 内核质量。
-> 后续进展：V3.29.136–138 已补 16-bit 缩放/输出位深、XMP/IPTC 合成保留用例、>260 字符长路径修复与回归，以及 UNC 环回/8-bit 索引色 PNG 实测；V3.29.139 补真实远端 SMB 断链/清理与 CMYK 转换可见性；V3.29.140 用真实 Adobe Camera Raw GainMap 样片验证并落地保护性跳过；1-bit PNG、exFAT 真实卷与 >100MP 真实素材仍在待办（GainMap 重压保留未实现）。
+未覆盖、需在 Phase 1–2 补做的（不要当成已验证）：XMP/IPTC 重编码保留与 GainMap 保护性跳过已有回归（GainMap 重压保留未实现）、HEIC/JXL/AVIF 的解码质量、>100 MP 与 16-bit CMYK 的内存曲线、长路径与 UNC、`resize` 内核质量。
+> 后续进展：V3.29.136–138 已补 16-bit 缩放/输出位深、XMP/IPTC 合成保留用例、>260 字符长路径修复与回归，以及 UNC 环回/8-bit 索引色 PNG 实测；V3.29.139 补真实远端 SMB 断链/清理与 CMYK 转换可见性；V3.29.140 用真实 Adobe Camera Raw GainMap 样片验证并落地保护性跳过；V3.29.145 补 1-bit PNG 实测（libvips 读为 8-bit b-w，重压 PNG 变大按 `SKIPPED_NOT_SMALLER` 跳过）；exFAT 真实卷与 >100MP 真实素材仍在待办（GainMap 重压保留未实现）。
 
 **Phase 0 门禁已过，可以开始写主脚本。** 每次换版本或换构建都必须重跑 `Test-Image-Environment.ps1`。
 

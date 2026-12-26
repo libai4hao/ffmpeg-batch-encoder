@@ -280,9 +280,9 @@ vips -l dcrawload → 注册，覆盖 3fr/ari/arw/cap/cr2/cr3/crw/dcr/dng/erf/ff
 1. **GainMap/UltraHDR JPEG 重编码保留**：真实 Adobe Camera Raw 增益图样片实测（V3.29.140）确认 libvips 8.18.8 用 `keep=all` 重编码会丢 MPF 增益图与 `hdrgm` 数值（只剩 `hdrgm:Version=1.0`），所以当前不重压：`Get-ImageProbe.HasGainMap` 命中即 `SKIPPED_POLICY_PASSTHROUGH` + `file-skipped-gainmap`、不改源文件、不产出普通 SDR 图；`Test-Image-Metadata.ps1` 25 项覆盖保护性跳过。把增益图与 MPF 一起重写进新 JPEG 的"重压保留"仍未实现。XMP/IPTC/EXIF/ICC 保留已覆盖。
 2. **HEIC / JXL / AVIF 的真实解码质量**：只做了"能不能开、能不能存"，没做像素比对。
 3. **超大图**（>100 MP）、16-bit CMYK、分离色调 TIFF 的峰值内存与耗时（16-bit 缩放位深保持已由 V3.29.136 覆盖）。
-4. **1-bit PNG 与索引色 PNG**：8-bit 索引色 PNG 已实测：libvips 解码为 8-bit sRGB 3/4 band，输出为 truecolor PNG、不保留调色板；产物不更小时安全记 `SKIPPED_NOT_SMALLER`。1-bit PNG 仍未验。
+4. **1-bit PNG 与索引色 PNG**：8-bit 索引色 PNG 已实测：libvips 解码为 8-bit sRGB 3/4 band，输出为 truecolor PNG、不保留调色板；产物不更小时安全记 `SKIPPED_NOT_SMALLER`。1-bit PNG 已实测（2026-12-26）：1200×800 `monob` 源 PNG（918 B）经 libvips 读为 8-bit `uchar b-w`（源 header `bits-per-sample: 1`），`pngsave --compression 6 --keep all` 输出 8-bit 灰度 PNG（8,086 B），引擎按 `SKIPPED_NOT_SMALLER` 跳过；当前不承诺保留 1-bit 位深。
 5. **真实远端 SMB 与不同厂商 NAS**：V3.29.139 已在 Windows 11 → WSL2 Samba 4.23.6 真实远端共享上跑 `Verify-RemoteSmb.ps1` 7/7 PASS，并实测 512 MB 发布中途断链、旧目标完整、重连后清理遗留 stage 并成功发布（`docs/ENV-VERIFICATION-MATRIX.md` §3.5）；同卷 `File.Replace` 在该 Samba 上原生成功，跨卷真实走了 `publish-replace-fallback`。未验证真实群晖/威联通等 NAS 服务端与 SMB 凭据过期后的客户端自动重连；不同服务端不支持 Replace 时由自适应用例覆盖同卷回退。
-6. **并发进程数 × 大图的整体内存曲线**（只测了单进程峰值）。
+6. **并发进程数 × 大图的整体内存曲线**：V3.29.135 已用 48MP/108MP 合成样本覆盖 1–8 worker 的整树峰值（见 `docs/ENV-VERIFICATION-MATRIX.md` §3.3）；真实 >100MP 素材的并发内存曲线仍未测。
 7. **降采样质量**：`thumbnail` / `resize` 的内核选择对照片与截图的不同影响，属 Phase 4 基准范围。
 8. **多线程在更大核数机器上的表现**：本机 16 逻辑核无收益，不排除其他平台有差异；`-MaxWorkers` 的默认值需在目标机实测后定。
 9. **显式 ICC 色彩管理转换**：当前只通过 `keep=all` 保留 ICC profile，不按 ICC 做像素级色彩管理转换；CMYK→sRGB 等自动转换仍是 libvips 朴素换算（已记录为 `naive-cmyk-to-srgb`）。

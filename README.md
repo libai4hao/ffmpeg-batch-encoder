@@ -1145,7 +1145,7 @@ D:\Encoded\Movies\
 .\Benchmark-Image-Profile.ps1 -InputPath "D:\Shots" -TargetFormat JPEG -AlphaBackground "255 255 255"
 ```
 
-**还没做**：`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）；显式 ICC 色彩管理转换（目前只保留 profile，不做像素转换）；GainMap 重压保留（真实 Adobe Camera Raw 增益图 JPEG 实测 libvips 8.18.8 重编码会丢掉 MPF 增益图与 hdrgm 数值，当前改为检测到即保护性跳过、不改源，不重写成普通 SDR）；1-bit PNG 仍待验（XMP/IPTC、GainMap 跳过与 CMYK 转换记账已覆盖；16 位位深已由 `Test-Image-Tiff.ps1` 覆盖：16 位 TIFF → 16 位 PNG）。静态契约由 `Test-Media-Contract.ps1` 把关。
+**还没做**：`Run-ImageBatch.ps1`（`-InputPath` 已支持多根，暂不做独立编排脚本）；显式 ICC 色彩管理转换（目前只保留 profile，不做像素转换）；GainMap 重压保留（真实 Adobe Camera Raw 增益图 JPEG 实测 libvips 8.18.8 重编码会丢掉 MPF 增益图与 hdrgm 数值，当前改为检测到即保护性跳过、不改源，不重写成普通 SDR）；1-bit PNG 已实测：libvips 读为 8-bit `b-w`、重压 PNG 变大按 `SKIPPED_NOT_SMALLER` 跳过，不承诺保留 1-bit 位深（XMP/IPTC、GainMap 跳过与 CMYK 转换记账已覆盖；16 位位深已由 `Test-Image-Tiff.ps1` 覆盖：16 位 TIFF → 16 位 PNG）。静态契约由 `Test-Media-Contract.ps1` 把关。
 
 ## 10. 音频批量压缩（V3.23.0）
 

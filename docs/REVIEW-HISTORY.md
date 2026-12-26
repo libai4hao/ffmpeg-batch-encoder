@@ -1940,3 +1940,23 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 ### 三、文档
 
 - `docs/ENV-VERIFICATION-MATRIX.md` §3.1/§3.4 与状态行、`README.md`、`CHANGELOG.md`、`VERSION.txt`、`docs/REVIEW-HISTORY.md` 同步；无代码/测试契约变更；`.tmp-long10` 实测临时目录经回收站清理，`.tmp-matrix` 保留。
+
+## V3.29.145 1-bit PNG 实测与文档一致性收尾（2026-12-26）
+
+### 一、1-bit PNG 实测
+
+- **样本**：ffmpeg 生成 1200×800 `monob` 条纹 PNG（`src1bit.png`，918 B）；`vipsheader -a` 显示 `bands: 1 / format: uchar / interpretation: b-w / bits-per-sample: 1`。
+- **引擎实测**：`Compress-Image.ps1 -Profile photo -TargetFormat PNG -MinGainPercent 0 -Overwrite` 对单文件输出 `SKIPPED_NOT_SMALLER`（918 B → 7.90 KB）；`vips` 日志为 `vips pngsave ... --compression 6 --keep all`。
+- **直接复核**：用同一 `pngsave` 参数落盘，输出为 `bands: 1 / format: uchar / interpretation: b-w / bits-per-sample: 8`，文件 8,086 B。结论：libvips 8.18.8 将 1-bit PNG 读为 8-bit 灰度，重压 PNG 会变大并安全跳过，当前不承诺保留 1-bit 位深。
+- **文档**：`docs/ENV-VERIFICATION-MATRIX.md` 证据更新至 V3.29.145 并补该行证据；`IMAGE-FORMAT-POLICY.md` §7 第 4 条更新、第 6 条按 V3.29.135 多 Worker 实测修正；`IMAGE-COMPRESSION-PROJECT-PLAN.md` 进展补记；`README.md` 图片“还没做”同步。
+
+### 二、文档一致性小修
+
+- `docs/ENV-VERIFICATION-MATRIX.md` §3.2 结论改为引用 V3.29.139 真实远端 SMB 实测（§3.5），剩余缺口限定为真实厂商 NAS、凭据过期重连与不支持同卷 Replace 的服务端。
+- `docs/IMAGE-COMPRESSION-PROJECT-PLAN.md` 将 TIFF/BMP/AVIF 从“认识但不支持”清单移出，明确按已支持输入处理，仅 `gif/heic/heif/jxl/tga/psd/svg/pdf/dng` 记 `SKIPPED_UNSUPPORTED_FORMAT`。
+- `docs/ISSUES.md` P-003 历史任务书前加“已归档、仅供追溯”提示。
+
+### 三、验证
+
+- `pwsh -NoProfile -File .\Test-Docs-Consistency.ps1`：PASS 151 / FAIL 0。
+- 无代码/测试契约变更；测试样本与输出只放 `%TEMP%\fbe-1bit-20261226`。
