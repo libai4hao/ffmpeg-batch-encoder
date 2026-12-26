@@ -236,7 +236,7 @@ Media Batch Encoder（仓库现有定位的扩展）
 
 **扩展名只用于初筛，实际格式以 libvips 识别结果为准。** 扩展名与内容不一致 → `SKIPPED_FORMAT_MISMATCH`，不得按后缀改名输出。
 
-**"认识但不支持"必须有明确状态**：扫描白名单故意包含 `gif/tif/tiff/bmp/heic/heif/avif/jxl/tga/psd/svg/pdf/dng`，这些格式统一记 `SKIPPED_UNSUPPORTED_FORMAT`，并且**不送进 libvips**（PDF 会去调 ghostscript、DNG 会去调 dcraw，引擎报错对用户没有意义）。只有本来会处理的 10 个有魔数的扩展名读不出文件头时才记 `FAILED`（视为损坏）。Phase 1 实测修正过这一点：早期版本把 `.psd/.svg/.tga` 报成"可能已损坏"，把 `.pdf/.dng` 报成引擎错误。
+**"认识但不支持"必须有明确状态**：扫描白名单同时包含已支持输入（`tif/tiff/bmp/avif`，按上表各自路径处理）和“认识但不支持”集合（`gif/heic/heif/jxl/tga/psd/svg/pdf/dng`）。后者统一记 `SKIPPED_UNSUPPORTED_FORMAT`，并且**不送进 libvips**（PDF 会去调 ghostscript、DNG 会去调 dcraw，引擎报错对用户没有意义）。只有本来会处理的扩展名读不出文件头时才记 `FAILED`（视为损坏）。Phase 1 实测修正过这一点：早期版本把 `.psd/.svg/.tga` 报成"可能已损坏"，把 `.pdf/.dng` 报成引擎错误。
 
 **多页/动画门禁**：libvips 对多页文件存在"只加载首页"的默认行为。扫描阶段必须读页数/动画属性；页数 ≠ 1、无法确认页数、或解码器无法证明是静态图时，一律不压缩并记录明确原因。不允许用"只保留第一页"假装成功。
 

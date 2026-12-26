@@ -46,6 +46,8 @@
 
 **状态：已解决（V3.29.122，2026-12-14）。** 真机矩阵 6 场景收官（对照 A/B + 四交错场景，真 4K 负载、温度侧探针桩），断言 25/25 全过：S2 先温控后节流双守护同时动作（thermalPause=1、gpuPause=2）、两侧上限互不重置；S3 温度恢复后照常走占空比；S4 取消路径 result.json/CSV 记账完整、无 `.partial` 发布、进程树回收。过程中发现并修复引擎缺陷：引擎启用 GpuUtil 时点源 `Measure-Gpu-Counters.ps1 -LibraryOnly`，其参数块默认值覆盖引擎侧 `ThermalProbeCommand`/`ThermalProbeArguments`/`ThermalJsonField`，探针被静默清空、温度保护失效（修复前该组合必报 `thermal-sensor-missing`）；修复为点源前快照、点源后写回。自动化断言沉淀进 `Test-Thermal-Guard.ps1`（36→41 项），详见 CHANGELOG V3.29.122。
 
+> 以下为已归档的历史任务书原文，仅供追溯；是否待办以本节标题和上方状态说明为准。
+
 ```text
 任务：真机验证 -ThermalWatchdog（温度守护）与 -GpuUtilWatchdog（利用率节流）同时启用时的正确性。两套状态机都通过 NtSuspendProcess/NtResumeProcess 挂起/恢复同一个 ffmpeg 进程，但互相交错的组合行为从未实测。这是 2026-12-13 review 确认的当前唯一已知行为级未验证风险（V3.29.118–121 连续在“仍未做”里出现），矩阵跑完前不建议两开关同开。
 
