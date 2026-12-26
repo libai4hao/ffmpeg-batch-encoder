@@ -159,7 +159,8 @@ function Invoke-OneImage([object]$Entry, [int]$Index, [int]$Total) {
         $sourceWriteBefore = $item.File.LastWriteTimeUtc.Ticks
         # V3.29.147：先拿源文件只读排他句柄（FileShare.Read）再取内容指纹——libvips 照常能读，其它程序在
         # 处理/验证/发布期间写、删、改名这个源会收到共享冲突；内容被钉住后发布前就不必把整文件再读一遍算哈希。
-        # hash 与 sample 口径都加锁（二者都以"基准指纹 == 发布时内容"为前提）；metadata 口径不读内容、不加锁。
+        # hash 与 sample 口径都加锁（二者都以"基准指纹 == 发布时内容"为前提）；metadata 口径不加锁——图片沿用旧行为，
+    # 处理前仍算一次全量 source.sha256 写进清单（mtime 变化时用来区分 touch 与改写），发布前不复核。
         # 拿不到句柄（已有程序以写权限打开，或网络共享不支持共享模式）记 WARN 后退回原有的发布前二次复核。
         if ($ResumeFingerprint -eq "hash" -or $ResumeFingerprint -eq "sample") {
             try {

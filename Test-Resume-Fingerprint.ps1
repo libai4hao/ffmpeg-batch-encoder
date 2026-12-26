@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 35
+# TEST-COUNT: 37
 # 续跑源指纹回归：验证"同大小、同 mtime、内容不同"的源不会被复用。
 # 视频侧 3.14.0 之前只比 size+mtime，会把它误判成 SKIPPED_EXISTS；本测试先在真机上把这条路径
 # 钉死，再验证 -ResumeFingerprint metadata 是显式选择的弱口径（复用），以及旧清单（没有
@@ -267,6 +267,25 @@ try {
         & $imageScript -InputPath $i3In -OutputPath $i3Out -LogDirectory (Join-Path $i3Out '_logs') -VipsPath $vipsExe | Out-Null
         $picS4 = Get-Row $i3Out "pic.jpg"
         Add-Result "图片" "sample 产物在 hash 口径下不静默复用" "SKIPPED_STALE_EXISTING（缺 SHA-256）" ("$($picS4.Status) | $($picS4.Reason)") ($picS4.Status -eq "SKIPPED_STALE_EXISTING" -and ([string]$picS4.Reason) -like "*没有记录源的 SHA-256*")
+
+        # 图片 metadata 口径仍会记录全量 source.sha256（V3.29.34 起 mtime 变化时靠它区分 touch 与改写），
+        # 所以 sample 口径下不是"缺指纹"：退回全量哈希复核后未改动可正常复用，hash 口径同理。
+        $i3m = Join-Path $WorkDirectory "image-metadata-compat"
+        $i3mIn = New-Item -ItemType Directory -Force -Path (Join-Path $i3m "in") | Select-Object -ExpandProperty FullName
+        $i3mOut = New-Item -ItemType Directory -Force -Path (Join-Path $i3m "out") | Select-Object -ExpandProperty FullName
+        $picM = Join-Path $i3mIn "pic.jpg"
+        & $ffmpeg -hide_banner -y -v error -f lavfi -i "testsrc2=size=1600x1200" -frames:v 1 -q:v 2 $picM 2>$null
+        & $imageScript -InputPath $i3mIn -OutputPath $i3mOut -LogDirectory (Join-Path $i3mOut '_logs') -VipsPath $vipsExe -ResumeFingerprint metadata | Out-Null
+        $picMManifestPath = (Get-ChildItem -LiteralPath $i3mOut -Recurse -Filter "*.image-batch.json" -File | Select-Object -First 1).FullName
+        $picMManifest = Get-Content -LiteralPath $picMManifestPath -Raw | ConvertFrom-Json
+        $picMManifestSha = [string]$picMManifest.source.sha256
+        $picMManifestSample = [string]$picMManifest.source.sampleSha256
+        Add-Result "图片" "metadata 清单记全量 sha256（不留空）" "sha256 64 位 / sampleSha256 空 / mode=metadata" ("sha=" + $picMManifestSha.Length + " sample=" + $picMManifestSample.Length + " mode=" + [string]$picMManifest.fingerprintMode) ($picMManifestSha -match '^[0-9A-Fa-f]{64}$' -and [string]::IsNullOrEmpty($picMManifestSample) -and [string]$picMManifest.fingerprintMode -eq "metadata")
+        & $imageScript -InputPath $i3mIn -OutputPath $i3mOut -LogDirectory (Join-Path $i3mOut '_logs') -VipsPath $vipsExe -ResumeFingerprint sample | Out-Null
+        $picM2 = Get-Row $i3mOut "pic.jpg"
+        & $imageScript -InputPath $i3mIn -OutputPath $i3mOut -LogDirectory (Join-Path $i3mOut '_logs') -VipsPath $vipsExe | Out-Null
+        $picM3 = Get-Row $i3mOut "pic.jpg"
+        Add-Result "图片" "metadata 清单在 sample/hash 口径下退回全量复核并复用" "sample→SKIPPED_EXISTS；hash→SKIPPED_EXISTS" ("sample=" + [string]$picM2.Status + " / hash=" + [string]$picM3.Status) ($picM2.Status -eq "SKIPPED_EXISTS" -and $picM3.Status -eq "SKIPPED_EXISTS")
 
         $ic = Join-Path $WorkDirectory "image-sample-compat"
         $icIn = New-Item -ItemType Directory -Force -Path (Join-Path $ic "in") | Select-Object -ExpandProperty FullName

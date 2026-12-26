@@ -13,7 +13,8 @@ function Get-SampledFileSha256([string]$Path) {
     # V3.29.147：-ResumeFingerprint sample 第三档的内容指纹。不读整个文件，只取三段 1 MiB 窗口：
     # 头（偏移 0）、中（floor(len/2) - 512 KiB，不足则取 0）、尾（max(0, len - 1 MiB)）；偏移去重后按升序
     # 把实际读到的字节依次送进同一个 SHA-256。固定 3 MiB 的读量让机械盘/网络盘上的续跑开销与文件大小无关，
-    # 代价是只看得到这三段：窗口之外的"同大小同 mtime"改写抓不到（需要全量就用 -ResumeFingerprint hash）。
+    # 注意去重的是起始偏移：1–3 MiB 小文件的中/尾窗口区间可能与头部重叠，重叠字节会按各自偏移重复计入
+    # （结果确定，读量仍≤3 MiB）。代价是只看得到这三段：窗口之外的"同大小同 mtime"改写抓不到（需要全量就用 -ResumeFingerprint hash）。
     if ([string]::IsNullOrWhiteSpace($Path)) { throw "Get-SampledFileSha256：路径为空" }
     $chunk = 1MB
     $length = ([IO.FileInfo]::new($Path)).Length

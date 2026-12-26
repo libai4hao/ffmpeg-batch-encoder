@@ -2000,12 +2000,12 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 
 - **算法**：`lib\common\CommonHash.ps1` 新增 `Get-SampledFileSha256`——取三段 1 MiB 窗口：头（偏移 0）、中（`max(0, floor(len/2) - 512 KiB)`）、尾（`max(0, len - 1 MiB)`），偏移去重后按升序把实际读到的字节依次送进同一个 SHA-256（小文件窗口重叠只读一次，总读量封顶 3 MiB，与文件大小无关）。`Test-FileFingerprint` 增可选 `-SampleSha256`。
 - **模式与清单**：三个引擎 `-ResumeFingerprint` `ValidateSet` 扩为 `metadata,sample,hash`（默认仍 `hash`）。`sample` 口径下：视频清单写 `sourceSampleSha256`、图片清单写 `source.sampleSha256`、音频 sidecar 写 `source.sampleSha256`，`fingerprintMode` 记 `sample`，全量哈希字段按实留空（`sourceSha256` / `source.sha256` 为空）。视频新增 `Get-SampledSourceFingerprint`（独立缓存 `$script:SampleFingerprintCache`，与全量缓存不混用）、`Publish-Output -SourceSampleSha256/-SourceSampleLockHeld`；重叠校验的显式任务对象（`New-VideoJob` / `$makeJob`）同步补齐 `sourceSampleSha256` 与 `sourceSampleLockCanSkipRehash` 两个字段（首轮 CI 的 `Test-Overlap-Verify` 完整性断言发现漏传，已修）；`Invoke-One` sample 口径同样先取 `FileShare.Read` 源读锁再取抽样指纹，锁内取得则发布前跳过抽样复核（`publish-source-rehash-skipped`），锁为缓存或未取得时发布前新鲜抽样比对；`VideoVerify.ps1` `Test-ExistingOutput` 新增 sample 分支与新原因 `MANIFEST_HAS_NO_SOURCE_SAMPLE_SHA256`（内容不符沿用 `SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME`，hint 注明只覆盖三段窗口、怀疑时可 `-ResumeFingerprint hash` 复核）。
-- **兼容规则**：① `metadata` 产物（两种哈希都没有）在 `hash` 与 `sample` 口径下都判 `SKIPPED_STALE_EXISTING`；② `sample` 产物切回 `hash` 判 stale（没有全量 `sourceSha256`，视频原因 `MANIFEST_HAS_NO_SOURCE_SHA256`，图片/音频理由写明缺全量指纹），可用 `-Overwrite` 重压，或 `Repair-ResumeManifest.ps1` 补全量 `sourceSha256`（工具行为不变：对 sample/metadata 清单会补齐并写 `fingerprintMode=hash`）；③ `hash` 清单在 `sample` 口径下**退回全量哈希复核**（至少同等强度，旧归档库不必重压就能换口径续跑）——未改动复用，被改写仍判 stale；④ `metadata` 口径 mtime 变了时按清单里实际有的指纹类型复核（全量优先，其次抽样），都没有则 stale。
+- **兼容规则**：① 视频与音频的 `metadata` 产物（两种哈希都没有）在 `hash` 与 `sample` 口径下都判 `SKIPPED_STALE_EXISTING`（视频 `MANIFEST_HAS_NO_SOURCE_SHA256` / `MANIFEST_HAS_NO_SOURCE_SAMPLE_SHA256`，音频理由写明缺指纹）；图片的 `metadata` 产物仍记全量 `source.sha256`（V3.29.34 起 mtime 变化时靠它区分 touch 与改写），在 `hash` / `sample` 口径下都退回全量哈希复核、未改动可复用；② `sample` 产物切回 `hash` 判 stale（没有全量 `sourceSha256`，视频原因 `MANIFEST_HAS_NO_SOURCE_SHA256`，图片/音频理由写明缺全量指纹），可用 `-Overwrite` 重压，或 `Repair-ResumeManifest.ps1` 补全量 `sourceSha256`（工具行为不变：对 sample/metadata 清单会补齐并写 `fingerprintMode=hash`）；③ `hash` 清单在 `sample` 口径下**退回全量哈希复核**（至少同等强度，旧归档库不必重压就能换口径续跑）——未改动复用，被改写仍判 stale；④ 图片 `metadata` 口径 mtime 变了时按清单里实际有的指纹类型复核（全量优先，其次抽样），都没有则 stale。
 - **盲区（明确写出）**：只覆盖头/中/尾三段窗口，窗口之外的"同大小同 mtime 改写"抓不到；换口径不改变默认值。
 
 ### 二、图片引擎读锁跳二次哈希
 
-- `lib\image\ImageWorker.ps1` 的 `Invoke-OneImage`：在 `hash`/`sample` 口径下，取内容指纹**之前**先用 `FileShare.Read` 打开源文件并持有到发布完成（`source-lock-acquired`）；期间 libvips 照常读，其它程序写/删/改名会遇到共享冲突。长度/mtime 检查仍保留，内容哈希不再重算，记 DEBUG `publish-source-rehash-skipped`。拿不到句柄时记 WARN `source-lock-unavailable` 并退回原有发布前二次哈希；`metadata` 口径不读内容指纹、不加锁。`finally` 中释放读锁。`lib\image\ImageManifest.ps1` 的 `Get-ResumeDecision` 增加 sample 分支与 `source.sampleSha256`，manifest `source` 节点新增 `sampleSha256`。
+- `lib\image\ImageWorker.ps1` 的 `Invoke-OneImage`：在 `hash`/`sample` 口径下，取内容指纹**之前**先用 `FileShare.Read` 打开源文件并持有到发布完成（`source-lock-acquired`）；期间 libvips 照常读，其它程序写/删/改名会遇到共享冲突。长度/mtime 检查仍保留，内容哈希不再重算，记 DEBUG `publish-source-rehash-skipped`。拿不到句柄时记 WARN `source-lock-unavailable` 并退回原有发布前二次哈希；`metadata` 口径不加锁；图片沿用旧行为，处理前算一次全量 `source.sha256` 写进清单（供 mtime 变化时区分 touch 与改写），发布前不复核。`finally` 中释放读锁。`lib\image\ImageManifest.ps1` 的 `Get-ResumeDecision` 增加 sample 分支与 `source.sampleSha256`，manifest `source` 节点新增 `sampleSha256`。
 - **语义变化**：处理期间源被外部改写从"允许改写、发布前复核发现后 `FAILED`"变为"写不进去，处理照常完成"——与视频侧源读锁取舍一致；已补文档与测试（只读占用不挡锁、读锁阻断外部写入）。
 
 ### 三、音频 hash 模式双读消除
@@ -2016,6 +2016,13 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 
 ### 四、验证与文档
 
-- `Test-Resume-Fingerprint.ps1`：16→35 项（视频 9 项：sample 首轮/报告列/清单 `sourceSampleSha256`/不写全量/续跑复用/篡改 stale/切回 hash 判 `MANIFEST_HAS_NO_SOURCE_SHA256`/hash 清单未改动复用/篡改 stale；图片 10 项：sample 首轮/清单字段/读锁两事件/续跑复用/篡改理由指名抽样指纹/切回 hash stale/hash 清单兼容 2 项/只读占用不挡锁/读锁阻断写入；原 16 项保留），本机 35/35 PASS。
+- `Test-Resume-Fingerprint.ps1`：16→37 项（视频 9 项：sample 首轮/报告列/清单 `sourceSampleSha256`/不写全量/续跑复用/篡改 stale/切回 hash 判 `MANIFEST_HAS_NO_SOURCE_SHA256`/hash 清单未改动复用/篡改 stale；图片 10 项：sample 首轮/清单字段/读锁两事件/续跑复用/篡改理由指名抽样指纹/切回 hash stale/hash 清单兼容 2 项/只读占用不挡锁/读锁阻断写入；原 16 项保留；另 2 项图片 metadata 清单兼容：清单记全量 sha256 64 位且 `sampleSha256` 空、`sample`/`hash` 口径下退回全量复核均 `SKIPPED_EXISTS`），本机 37/37 PASS。
 - `Test-Audio-Encode.ps1`：26→34 项（Run S 五项、Run T 三项，Run J 改为读锁挡改写语义），本机 34/34 PASS。
 - `Test-Common-Module-Split.ps1` 公共库函数基线 25→26（`Get-SampledFileSha256`）、`Test-Video-Module-Split.ps1` 90→91（`Get-SampledSourceFingerprint`）；`Test-Image-Module-Split.ps1` 14、`Test-Audio-Module-Split.ps1` 14 不变；`Test-Media-Contract.ps1` 71、`Test-Docs-Consistency.ps1` 151。文档：`README.md`、`docs\CODE-MAP.md`、`CHANGELOG.md`、`VERSION.txt`、`docs\REVIEW-HISTORY.md` 同步；默认值未改。
+### 五、复核修正（2026-12-27，V3.29.147 相关提交 review）
+
+- **P3-1 文档与实现不一致（图片 `metadata` 清单）**：`README.md` 等把 `metadata` 产物一概描述为“两种哈希都没有、切 `sample` 判 stale”，但图片引擎的 `metadata` 口径（V3.29.34 起）处理前仍算全量 `source.sha256` 并写进清单（用于 mtime 变化时区分 touch 与改写），实测 `metadata` 产出的图片清单在 `-ResumeFingerprint sample` 与 `hash` 续跑均判 `SKIPPED_EXISTS`。已修正文档与 `ImageManifest.ps1` 注释，并在 `Test-Resume-Fingerprint.ps1` 补 2 项断言（35→37）钉住该兼容；视频/音频的 `metadata` 清单确无任何内容指纹，行为与原文一致。
+- **P3-2 事件字段名**：`Invoke-One` sample 分支 `source-lock-acquired` 事件的 `cachedHash` 字段语义是“抽样指纹缓存是否命中”，改为 `cachedSample`（该字段无文档/测试契约）。
+- **P3-3 文档措辞**：`Get-SampledFileSha256` 的“小文件窗口重叠时只算一次”不准确——实现按起始偏移去重（0/中/尾相同起点只读一次），1–3 MiB 文件不同起点窗口区间重叠时重叠字节按各自偏移重复计入，结果确定、总读量仍封顶 3 MiB；修正 `README.md`、`CommonHash.ps1` 注释与 `CHANGELOG.md`。
+- **P3-4 过期口径**：`VERSION.txt` 的 V3.29.147 行把 selftest 写成 296/319（实为 299/322，本轮未改队列 C#），已改为 299/322。
+- **验证**：`Test-Resume-Fingerprint.ps1` 37/37、`Test-Docs-Consistency.ps1` 151/151、`Test-Media-Contract.ps1` 71/71、`Test-Video-Module-Split.ps1` 16/16、`Test-Common-Module-Split.ps1` 15/15 均通过；复核报告归档于 `D:\Project\doc\vibe-coding-review\ffmpeg-batch-encoder\2026-12-27-ffmpeg-batch-encoder-V3.29.147-相关提交review.md`。

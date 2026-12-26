@@ -1483,7 +1483,7 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             try {
                 $sourceReadLock = [IO.FileStream]::new($File.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read, 1, [IO.FileOptions]::None)
                 $sourceSampleLockCanSkipRehash = -not $cachedSampleBeforeLock
-                Write-Log "已持有源文件读锁（编码/校验/发布期间阻止写入与改名）：$($File.FullName)" "DEBUG" "source-lock-acquired" @{ source=$File.FullName; index=$Index; total=$Total; cachedHash=$cachedSampleBeforeLock; skipPublishRehash=$sourceSampleLockCanSkipRehash; fingerprintMode="sample" }
+                Write-Log "已持有源文件读锁（编码/校验/发布期间阻止写入与改名）：$($File.FullName)" "DEBUG" "source-lock-acquired" @{ source=$File.FullName; index=$Index; total=$Total; cachedSample=$cachedSampleBeforeLock; skipPublishRehash=$sourceSampleLockCanSkipRehash; fingerprintMode="sample" }
             } catch {
                 Write-Log "无法取得源文件读锁（可能有程序正打开写入），退回发布前二次抽样复核：$($File.FullName) | $($_.Exception.Message)" "WARN" "source-lock-unavailable" @{ source=$File.FullName; index=$Index; total=$Total; reason=$_.Exception.Message; fingerprintMode="sample" }
             }

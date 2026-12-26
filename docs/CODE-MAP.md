@@ -176,7 +176,7 @@ V3.29.112 只读标注事件：`hdr-detected`（INFO，每个 HDR 源一条，pa
 | `SKIPPED_STALE_EXISTING` | `SOURCE_OR_ENCODING_SETTINGS_CHANGED` | 步 3 | 参数或源变了，需 `-Overwrite` |
 | `SKIPPED_STALE_EXISTING` | `OUTPUT_MANIFEST_VERSION_REQUIRES_REVALIDATION` | 步 3 | 清单版本需重新验证 |
 | `SKIPPED_STALE_EXISTING` | `MANIFEST_HAS_NO_SOURCE_SHA256` | 步 3 | V3.15：`hash` 口径下旧清单没有 `sourceSha256`，需 `-Overwrite`，或先跑一轮 `-ResumeFingerprint metadata`（sample 产物也落这一条，需 `-Overwrite` 或 `Repair-ResumeManifest.ps1` 补全量哈希） |
-| `SKIPPED_STALE_EXISTING` | `MANIFEST_HAS_NO_SOURCE_SAMPLE_SHA256` | 步 3 | V3.29.147：`sample` 口径下清单既没有 `sourceSampleSha256` 也没有全量 `sourceSha256`（metadata 口径产出），无法验证内容，需 `-Overwrite` |
+| `SKIPPED_STALE_EXISTING` | `MANIFEST_HAS_NO_SOURCE_SAMPLE_SHA256` | 步 3 | V3.29.147：`sample` 口径下清单既没有 `sourceSampleSha256` 也没有全量 `sourceSha256`（视频的 `metadata` 口径产物；图片 `metadata` 仍记全量 sha256 走全量复核，音频 `metadata` 无哈希在自身理由里写明），无法验证内容，需 `-Overwrite` |
 | `SKIPPED_STALE_EXISTING` | `SOURCE_CONTENT_CHANGED_SAME_SIZE_SAME_MTIME` | 步 3 | V3.15：大小与 mtime 都没变但 SHA-256 变了，旧产物不可复用 |
 | `SKIPPED_INVALID_EXISTING` | `OUTPUT_STRUCTURE_DOES_NOT_MATCH_PROVENANCE_SIDECAR` | 步 3 | 文件与清单对不上 |
 | `SKIPPED_INVALID_EXISTING` | `EXISTING_OUTPUT_FULL_DECODE_FAILED` | 步 3 | 复核解码失败 |
@@ -290,7 +290,7 @@ FLAC 无损验证（V3.25.14）改成 `Test-AudioMd5Equal`：两个 ffmpeg 逐�
 | `Test-Benchmark-Profile.ps1` | 基准脚本的旋转/SAR 几何、限高、样片长度、帧数统计、4:2:2 安全拒绝 | 改 `Benchmark-Profile.ps1` |
 | `Test-Probe-Timeout.ps1`（V3.10） | 编译一个永不返回的 `ffprobe` 桩，验证 `-ProbeTimeoutSeconds 3` 时每文件 `FAILED` + `probe-timeout`、无输出、无残留进程 | 改 `Get-Probe` / `Invoke-LoggedNative` |
 | `Test-Benchmark-Stall.ps1`（V3.10） | `ffmpeg` 桩只打一行进度后挂起，验证阈值校验、约 3 秒终止、`benchmark-stalled`、无 `bench-*.mp4` 残留、无残留进程 | 改 `Benchmark-Profile.ps1` 的进度读取 |
-| `Test-Resume-Fingerprint.ps1`（V3.15，V3.29.147 扩为 35 项） | 视频：同大小同 mtime 翻转内容必须 `SKIPPED_STALE_EXISTING`、清单含 64 位 `sourceSha256`、`metadata` 口径复用并写 `FingerprintMode`、旧清单判 `MANIFEST_HAS_NO_SOURCE_SHA256`；V3.29.147：`sample` 首轮/清单字段（`sourceSampleSha256` 有值、`sourceSha256` 空）/续跑复用/同大小同 mtime 篡改 stale/切回 hash 判 `MANIFEST_HAS_NO_SOURCE_SHA256`、hash 清单在 sample 口径下未改动复用与篡改 stale；图片：同场景 stale 且理由写明"只有 SHA-256 不同"、`sample` 三项与 hash 清单兼容、处理期源读锁事件（`source-lock-acquired` + `publish-source-rehash-skipped`）、只读占用不挡锁、读锁阻止外部写入、旧清单无 `lastWriteUtcTicks` 仍复用 | 改续跑判定 |
+| `Test-Resume-Fingerprint.ps1`（V3.15，V3.29.147 扩为 37 项） | 视频：同大小同 mtime 翻转内容必须 `SKIPPED_STALE_EXISTING`、清单含 64 位 `sourceSha256`、`metadata` 口径复用并写 `FingerprintMode`、旧清单判 `MANIFEST_HAS_NO_SOURCE_SHA256`；V3.29.147：`sample` 首轮/清单字段（`sourceSampleSha256` 有值、`sourceSha256` 空）/续跑复用/同大小同 mtime 篡改 stale/切回 hash 判 `MANIFEST_HAS_NO_SOURCE_SHA256`、hash 清单在 sample 口径下未改动复用与篡改 stale；图片：同场景 stale 且理由写明"只有 SHA-256 不同"、`sample` 三项与 hash 清单兼容、处理期源读锁事件（`source-lock-acquired` + `publish-source-rehash-skipped`）、只读占用不挡锁、读锁阻止外部写入、图片 `metadata` 清单记全量 sha256 并在 sample/hash 口径下退回全量复核复用、旧清单无 `lastWriteUtcTicks` 仍复用 | 改续跑判定 |
 | `Test-Stability-Bounds.ps1`（V3.15） | 视频空目录不留悬空休眠请求、正常批次 `keep-awake-on/off` 成对；图片空目录后同根批次不 `SKIPPED_LOCKED`、强杀后接管 abandoned 互斥量并记 `mutex-abandoned-adopted`；`-RequireCompleteFile` 放行有效 JPEG/PNG/WebP、拦下截断 JPEG/PNG；两脚本静态无无界 `WaitForExit()` | 改互斥量/休眠/进程等待/完整性门禁 |
 | `Test-Manifest-Migration.ps1`（V3.15.1） | 旧清单补写：`-WhatIf` 不落盘、补写后 hash 续跑真复用（产物 mtime 不变）、二次运行幂等、源变大 / mtime 变化 / 哈希不符全部拒绝且清单逐字节未变、图片侧同流程 | 改补写工具或清单指纹字段 |
 | `Test-ConvertTo-UtcTicks.ps1`（V3.15.1） | 图片续跑时间戳解析单测（AST 抽取 `ConvertTo-UtcTicks`）：`null`→-1、ISO 串、DateTime、整数 ticks、空白串 | 改 `ConvertTo-UtcTicks` |
@@ -453,7 +453,7 @@ V3.10 的两类改动可以作为另外两个模板：
 | `Test-Image-Bmp.ps1` | 手写 1/8/24/32 位 BITMAPINFOHEADER：默认落 PNG 且统一 8 位 srgb、正负 `biHeight` 两种行序产出 SHA-256 相同、32 位 alpha 保留（4 band + `HasAlpha` + alpha 均值 159.5）、1 位调色板展开为 RGB、显式 `-TargetFormat JPEG` 受 alpha 底色规则约束、`.BMP` 大小写与 BMP 扩展名伪装 JPEG | 已交付（17 项，2026-12-01 全绿） |
 | `Test-Image-Heif-Avif.ps1` | AVIF 默认落 JPEG（含 `LargerThanSource` 如实记录与 `file-output-larger-than-source` WARN 事件）、带 alpha 不给底色时逐文件 `FAILED` 且 0 产物、给白底转 JPEG、显式 PNG 保 4 band alpha、`ftyp heic/heif` 容器保持 `SKIPPED_UNSUPPORTED_FORMAT`、PNG 内容伪装 `.avif` | 已交付（16 项，2026-12-01 全绿） |
 | `Test-Image-Benchmark.ps1` | 基准脚本冒烟：三份报告落地、CSV 行数=格数、必需列齐全、压缩率与字节数自洽（±0.02）、每格文件数、JSON 汇总字段、Markdown 表头与变体行、FFmpeg 缺失时降级 SKIP、`-NoQualityMetric` 全 SKIP 且不写画质值、`run-*` 默认清理而报告保留 | 已交付（14 项，2026-12-01 全绿） |
-| `Test-Resume-Fingerprint.ps1` | 视频与图片两侧的续跑指纹口径（同长同 mtime 篡改、`metadata` 弱口径、旧清单兼容；V3.29.147 追加 `sample` 第三档、hash↔sample 清单兼容、图片源读锁） | 已交付（35 项，2026-12-27 全绿） |
+| `Test-Resume-Fingerprint.ps1` | 视频与图片两侧的续跑指纹口径（同长同 mtime 篡改、`metadata` 弱口径、旧清单兼容；V3.29.147 追加 `sample` 第三档、hash↔sample 清单兼容、图片 metadata 清单兼容、图片源读锁） | 已交付（37 项，2026-12-27 全绿） |
 | `Test-Stability-Bounds.ps1` | 空输入不悬空、强杀接管互斥量、完整性门禁 fail-closed、静态无界等待检查（跨两条流水线） | 已交付（12 项，2026-12-03 全绿） |
 | `Test-Manifest-Migration.ps1` | 旧清单指纹补写工具的安全边界（只补同源条目、拒绝时零改动、补写后真复用） | 已交付（28 项，2026-12-05 全绿） |
 | `Test-Media-Contract.ps1` | 两个主脚本与 `Search-Logs.ps1` 的状态枚举/报告列/日志命名/退出码/清单后缀/profile 白名单一致 + 并发参数与三层限流 + policy 参数随作业下发 + 跳过判定顺序（HEVC 跳过先于 field_order 读取与 idet 探测）（AST 静态校验，无需 FFmpeg 或 vips） | 已交付（71 项，2026-12-27） |
@@ -559,7 +559,7 @@ Phase 2 追加的续跑与记账项：
 | `-NoDecodeVerify` | switch | `Invoke-OneImage`：跳过全解码校验，清单只记结构校验 | 是（`verification.decodeVerifySkipped`） | `ValidationLevel` |
 | `-VerifyExistingDecode` | switch | `Invoke-OneImage`：对既有产物也做一次全解码校验 | 是（`verification.fullDecodeVerified`） | `ValidationLevel` |
 | `-RequireCompleteFile` | switch | 顶层稳定判定：源还在被写入就不收（不指定时按窗口等） | 否 | `Status`（`SKIPPED_*`） |
-| `-ResumeFingerprint` | `ValidateSet`：`hash`（默认）/ `sample`（V3.29.147）/ `metadata` | `Get-ResumeDecision` 的源指纹口径（`hash` 比 `source.sha256`，`sample` 比 `source.sampleSha256` 或对 hash 清单退回全量复核，`metadata` 退回大小+mtime）；`New-Row` 记进行；`hash`/`sample` 口径下处理前在 Invoke-OneImage 取源文件 `FileShare` 的 `Read` 读锁并持到发布完成（V3.29.147，`source-lock-acquired` / `publish-source-rehash-skipped`；`source-lock-unavailable` 回退二次复核） | 是（`fingerprintMode`） | `FingerprintMode`、`SourceSha256` |
+| `-ResumeFingerprint` | `ValidateSet`：`hash`（默认）/ `sample`（V3.29.147）/ `metadata` | `Get-ResumeDecision` 的源指纹口径（`hash` 比 `source.sha256`，`sample` 比 `source.sampleSha256` 或对 hash 清单退回全量复核，`metadata` 退回大小+mtime（图片 `metadata` 清单仍写全量 `source.sha256`，只在 mtime 变了时拿它复核；不加锁、发布前不复核））；`New-Row` 记进行；`hash`/`sample` 口径下处理前在 Invoke-OneImage 取源文件 `FileShare` 的 `Read` 读锁并持到发布完成（V3.29.147，`source-lock-acquired` / `publish-source-rehash-skipped`；`source-lock-unavailable` 回退二次复核） | 是（`fingerprintMode`） | `FingerprintMode`、`SourceSha256` |
 | `-MaxWorkers` | `ValidateRange(1,16)`，默认 `1`（串行） | 顶层 → `Get-EffectiveWorkerCount`（三层限流：CPU/内存/上限）→ `Invoke-ImageWorkerBatch` 起 N 个子进程 | 否 | 否（`workers-*` 事件记削减原因） |
 | `-VipsPath` | `string`，默认空（按 `VIPS_HOME` 与 PATH 查） | `Resolve-VipsTools`：定位 `vips.exe` 与版本；子进程按 `-VipsPath` 透传 | 是（`tool.vipsPath`、`tool.vipsVersion`） | 否 |
 | `-FileTimeoutSeconds` | `ValidateRange(1,1800)`，默认 `600` | `Invoke-OneImage`：每次 `vips` 调用与全解码校验的单文件超时（超时判 `FAILED` 并落 `file-exception`） | 否 | `Status`、`Reason` |
