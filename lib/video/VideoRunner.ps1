@@ -81,6 +81,8 @@ function New-VideoJob {
         [AllowNull()]$sourceLastWriteUtcTicks,
         [AllowNull()]$sourceLockCanSkipRehash,
         [AllowNull()]$sourceReadLock,
+        [AllowNull()]$sourceSampleLockCanSkipRehash,
+        [AllowNull()]$sourceSampleSha256,
         [AllowNull()]$sourceVideoBitrateMbps,
         [AllowNull()]$skipReason,
         [AllowNull()]$sourceSha256,
@@ -801,6 +803,8 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             -sourceLastWriteUtcTicks $sourceLastWriteUtcTicks `
             -sourceLockCanSkipRehash $sourceLockCanSkipRehash `
             -sourceReadLock $sourceReadLock `
+            -sourceSampleLockCanSkipRehash $sourceSampleLockCanSkipRehash `
+            -sourceSampleSha256 $sourceSampleSha256 `
             -sourceVideoBitrateMbps $sourceVideoBitrateMbps `
             -skipReason $skipReason `
             -sourceSha256 $sourceSha256 `
