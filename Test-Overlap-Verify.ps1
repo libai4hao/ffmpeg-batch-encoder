@@ -268,8 +268,15 @@ try {
     $script:VerifyAbortFlag = $abortProbeFlag
     Add-Type -TypeDefinition @'
 public static class FbeAbortProbe {
+    // V3.29.146 CI 修复：Timer 必须保持强引用，否则 Arm 返回后可能在 600ms 到期前被 GC 回收，
+    // 回调永远不执行，后台子进程跑满 30s 才退出（CI 曾偶发 34.3s 失败）。
+    private static System.Threading.Timer _armedTimer;
     public static void Arm(System.Collections.IDictionary flag, int delayMs) {
-        new System.Threading.Timer(_ => { try { flag["CancelRequested"] = true; } catch { } }, null, delayMs, System.Threading.Timeout.Infinite);
+        _armedTimer = new System.Threading.Timer(_ => { try { flag["CancelRequested"] = true; } catch { } }, null, delayMs, System.Threading.Timeout.Infinite);
+    }
+    public static void Disarm() {
+        try { _armedTimer?.Dispose(); } catch { }
+        _armedTimer = null;
     }
 }
 '@
@@ -279,6 +286,7 @@ public static class FbeAbortProbe {
     $nativeAbort = Invoke-CapturedNative -FilePath $pwshExe -Arguments @('-NoProfile', '-Command', 'Start-Sleep -Seconds 30') -PollCancel -PollMilliseconds 100 -TimeoutSeconds 0 -Stage 'abort-test'
     $swAbort.Stop()
     Assert-That ([bool]$nativeAbort.Cancelled -and [bool]$nativeAbort.Killed -and $swAbort.Elapsed.TotalSeconds -lt 10) "Invoke-CapturedNative 轮询到共享取消标志后杀掉长跑子进程（<10s）"
+    [FbeAbortProbe]::Disarm()
     if ($null -eq $savedAbortFlag) { Remove-Variable -Name VerifyAbortFlag -Scope Script -ErrorAction SilentlyContinue } else { $script:VerifyAbortFlag = $savedAbortFlag.Value }
 
     $testSucceeded = $true
