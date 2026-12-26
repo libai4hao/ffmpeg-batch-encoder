@@ -143,9 +143,26 @@ function Invoke-OneEpilogue([hashtable]$Job) {
     }
         # 后台源哈希必须在所有退出路径上收口：提前 return（取消）或 throw 都会跳过发布前的 join，
         # 任务还握着源文件的读句柄、异常也没人观察。等不到就记一条告警——硬等会把一次取消拖成几分钟。
+        # V3.29.146：走不到发布 join 的路径（失败、低收益跳过、队列取消）上这份哈希已经没人要了，
+        # 不取消的话线程会继续把整个大文件读完，和下一个文件的编码抢磁盘 IO、还一直占着
+        # FileShare.Read 源句柄。取消只在下一轮 4 MB 分块检查生效，阻塞读（烂 SMB）仍可能等不到，
+        # 所以下面的有界等待与告警原样保留。
         if ($null -ne $sourceShaTask) {
             try {
-                if (-not $sourceShaTask.Wait(5000)) {
+                if (-not $sourceShaTask.IsCompleted) {
+                    try {
+                        [FbeNative.Hash]::Cancel($sourceShaTask)
+                        Write-Log "本文件提前收口，已请求取消后台源哈希：$($File.FullName)" "DEBUG" "source-hash-cancel-requested" @{ source=$File.FullName; index=$Index; total=$Total }
+                    } catch { Write-SwallowedException "cancel-source-hash" $_.Exception.Message }
+                }
+                $settled = $true
+                try { $settled = $sourceShaTask.Wait(5000) }
+                catch [System.AggregateException] {
+                    # 取消/异常终态同样算收口；Faulted 仍留一条 swallowed-exception 便于排查
+                    if ($sourceShaTask.IsFaulted) { Write-SwallowedException "abandon-source-hash" ([string]$sourceShaTask.Exception.GetBaseException().Message) }
+                    $settled = $true
+                }
+                if (-not $settled) {
                     Write-Log "源哈希后台任务在本文件结束时仍未完成，已放弃等待：$($File.FullName)" "WARN" "source-hash-abandoned" @{ source=$File.FullName; index=$Index; total=$Total }
                 }
             } catch { Write-SwallowedException "abandon-source-hash" $_.Exception.Message }
@@ -1100,54 +1117,9 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             Write-Log "保护性跳过非 4:2:0 SDR 或不支持像素格式：$($File.FullName) | $skipReason" "WARN" "file-skip-format" @{ source=$File.FullName; resolutionClass=$resolutionClass; pixelFormat=$pixelFormat }
             return
         }
-        $fieldOrder = [string](Get-ObjectField $v "field_order" "unknown")
-        $deinterlaceFilter = ""
-        $interlaceSource = "declared"
-        $unknownFieldOrder = [string]::IsNullOrWhiteSpace($fieldOrder) -or $fieldOrder -eq "unknown"
-        if ($unknownFieldOrder -and $InterlaceProbeSeconds -gt 0 -and $duration -gt 0) {
-            # A container that never declares field order used to mean "assume progressive and hope".
-            # idet can tell combed frames apart from progressive ones in two seconds of decoding, so
-            # probe three positions instead of trusting silence.
-            $probeLog = $fileLogPath + ".idet.log"
-            $probeWindow = [math]::Min([double]$InterlaceProbeSeconds, [math]::Max(1.0, $duration / 10.0))
-            $sumTff = 0; $sumBff = 0; $sumProgressive = 0; $sumUndetermined = 0; $readings = 0
-            foreach ($offset in (Get-InterlaceProbeOffsets -DurationSeconds $duration -WindowSeconds $probeWindow)) {
-                $reading = Get-InterlaceReading -Path $File.FullName -OffsetSeconds $offset -WindowSeconds $probeWindow -LogPath $probeLog
-                if ($null -ne $reading) {
-                    $sumTff += $reading.Tff; $sumBff += $reading.Bff
-                    $sumProgressive += $reading.Progressive; $sumUndetermined += $reading.Undetermined
-                    $readings++
-                }
-            }
-            if ($readings -gt 0) {
-                $interlaceVerdict = Get-InterlaceVerdict -Tff $sumTff -Bff $sumBff -Progressive $sumProgressive -Undetermined $sumUndetermined
-                if ($interlaceVerdict.Interlaced) {
-                    $fieldOrder = $interlaceVerdict.FieldOrder
-                    $interlaceSource = "idet"
-                    Write-Log ("源未声明 field_order，idet 在 {0} 个位置判定为{1}（TFF {2} / BFF {3} / 逐行 {4} / 未定 {5}，隔行帧占比 {6:P1}）→ 按 {7} 去隔行：{8}" -f $readings,"隔行",$sumTff,$sumBff,$sumProgressive,$sumUndetermined,$interlaceVerdict.Ratio,$fieldOrder,$File.FullName) "INFO" "interlace-probe-interlaced" @{ source=$File.FullName; readings=$readings; tff=$sumTff; bff=$sumBff; progressive=$sumProgressive; undetermined=$sumUndetermined; ratio=$interlaceVerdict.Ratio; fieldOrder=$fieldOrder } -Key -Tone decision
-                } else {
-                    $interlaceSource = "idet-progressive"
-                    Write-Log ("源未声明 field_order，idet 在 {0} 个位置判定为{1}（TFF {2} / BFF {3} / 逐行 {4} / 未定 {5}，隔行帧占比 {6:P1}），按逐行处理：{7}" -f $readings,$(if ($interlaceVerdict.Verdict -eq "insufficient") { "证据不足" } else { "逐行" }),$sumTff,$sumBff,$sumProgressive,$sumUndetermined,$interlaceVerdict.Ratio,$File.FullName) "INFO" "interlace-probe-progressive" @{ source=$File.FullName; readings=$readings; tff=$sumTff; bff=$sumBff; progressive=$sumProgressive; undetermined=$sumUndetermined; ratio=$interlaceVerdict.Ratio; verdict=$interlaceVerdict.Verdict } -Key -Tone note
-                }
-            } else {
-                Write-Log "源未声明 field_order，idet 探测未取到读数（日志：$probeLog），按逐行处理：$($File.FullName)" "WARN" "interlace-probe-failed" @{ source=$File.FullName; log=$probeLog }
-            }
-        }
-        if ($fieldOrder -in @("tt","bb","tb","bt")) {
-            if ($InterlacePolicy -eq "skip") {
-                $skipReason = "INTERLACED_SOURCE: field_order=$fieldOrder source=$interlaceSource"
-                $status = "SKIPPED_INTERLACED"
-                Write-Log "按 InterlacePolicy=skip 保护性跳过隔行视频：$($File.FullName) | $skipReason" "WARN" "file-skip-interlaced" @{ source=$File.FullName; resolutionClass=$resolutionClass; fieldOrder=$fieldOrder; pixelFormat=$pixelFormat; policy=$InterlacePolicy; detectedBy=$interlaceSource } -Key -Tone warn
-                return
-            }
-            # bwdif uses the declared field order automatically. send_frame preserves nominal FPS;
-            # send_field would double frames and materially increase encode time/output size.
-            $deinterlaceFilter = "bwdif=mode=send_frame:parity=auto:deint=all"
-            Write-Log "检测到隔行场序 $fieldOrder（来源 $interlaceSource），启用 bwdif 去隔行（send_frame，保持名义帧率）：$($File.FullName)" "INFO" "interlace-deinterlace-enabled" @{ source=$File.FullName; fieldOrder=$fieldOrder; filter=$deinterlaceFilter; policy=$InterlacePolicy; detectedBy=$interlaceSource } -Key -Tone decision
-        } elseif ($unknownFieldOrder -and $InterlaceProbeSeconds -le 0) {
-            # Probe disabled: keep the historical "assume progressive and say so" behaviour.
-            Write-Log "源未声明 field_order（$fieldOrder），按逐行处理（idet 探测已关闭）；若画面有梳状条纹，请先人工去隔行再压制：$($File.FullName)" "WARN" "file-field-order-unknown" @{ source=$File.FullName; fieldOrder=$fieldOrder; codec=$sourceCodec } -Key -Tone warn
-        }
+        # V3.29.146：参数完整性、缩放计算与 HEVC 跳过都不依赖场序 / idet 结果，所以整体放在 idet 探测之前：
+        # 未声明 field_order 的 HEVC 源在 -SkipExistingHEVC 下本来就注定跳过，先探测等于白解码最多 3 个 2 秒窗口。
+        # 行为变化：InterlacePolicy=skip 下的隔行 HEVC 源，状态由 SKIPPED_INTERLACED 变为 SKIPPED_EXISTING_HEVC（同为跳过）。
         if ($width -le 0 -or $height -le 0 -or $duration -le 0) { throw "源视频参数不完整" }
         $outputWidth = $displayWidth
         $outputHeight = $displayHeight
@@ -1196,6 +1168,54 @@ function Invoke-One([System.IO.FileInfo]$File, [int]$Index = 1, [int]$Total = 1)
             # coded dimensions before SAR is flattened, producing e.g. 960x720 (4:3) from a
             # 1440x1080 SAR 4:3 source whose display aspect is 16:9. Explicit dimensions avoid it.
             $scaleFilter = "scale=w=${outputWidth}:h=${outputHeight}:flags=lanczos,setsar=1"
+        }
+        $fieldOrder = [string](Get-ObjectField $v "field_order" "unknown")
+        $deinterlaceFilter = ""
+        $interlaceSource = "declared"
+        $unknownFieldOrder = [string]::IsNullOrWhiteSpace($fieldOrder) -or $fieldOrder -eq "unknown"
+        if ($unknownFieldOrder -and $InterlaceProbeSeconds -gt 0 -and $duration -gt 0) {
+            # A container that never declares field order used to mean "assume progressive and hope".
+            # idet can tell combed frames apart from progressive ones in two seconds of decoding, so
+            # probe three positions instead of trusting silence.
+            $probeLog = $fileLogPath + ".idet.log"
+            $probeWindow = [math]::Min([double]$InterlaceProbeSeconds, [math]::Max(1.0, $duration / 10.0))
+            $sumTff = 0; $sumBff = 0; $sumProgressive = 0; $sumUndetermined = 0; $readings = 0
+            foreach ($offset in (Get-InterlaceProbeOffsets -DurationSeconds $duration -WindowSeconds $probeWindow)) {
+                $reading = Get-InterlaceReading -Path $File.FullName -OffsetSeconds $offset -WindowSeconds $probeWindow -LogPath $probeLog
+                if ($null -ne $reading) {
+                    $sumTff += $reading.Tff; $sumBff += $reading.Bff
+                    $sumProgressive += $reading.Progressive; $sumUndetermined += $reading.Undetermined
+                    $readings++
+                }
+            }
+            if ($readings -gt 0) {
+                $interlaceVerdict = Get-InterlaceVerdict -Tff $sumTff -Bff $sumBff -Progressive $sumProgressive -Undetermined $sumUndetermined
+                if ($interlaceVerdict.Interlaced) {
+                    $fieldOrder = $interlaceVerdict.FieldOrder
+                    $interlaceSource = "idet"
+                    Write-Log ("源未声明 field_order，idet 在 {0} 个位置判定为{1}（TFF {2} / BFF {3} / 逐行 {4} / 未定 {5}，隔行帧占比 {6:P1}）→ 按 {7} 去隔行：{8}" -f $readings,"隔行",$sumTff,$sumBff,$sumProgressive,$sumUndetermined,$interlaceVerdict.Ratio,$fieldOrder,$File.FullName) "INFO" "interlace-probe-interlaced" @{ source=$File.FullName; readings=$readings; tff=$sumTff; bff=$sumBff; progressive=$sumProgressive; undetermined=$sumUndetermined; ratio=$interlaceVerdict.Ratio; fieldOrder=$fieldOrder } -Key -Tone decision
+                } else {
+                    $interlaceSource = "idet-progressive"
+                    Write-Log ("源未声明 field_order，idet 在 {0} 个位置判定为{1}（TFF {2} / BFF {3} / 逐行 {4} / 未定 {5}，隔行帧占比 {6:P1}），按逐行处理：{7}" -f $readings,$(if ($interlaceVerdict.Verdict -eq "insufficient") { "证据不足" } else { "逐行" }),$sumTff,$sumBff,$sumProgressive,$sumUndetermined,$interlaceVerdict.Ratio,$File.FullName) "INFO" "interlace-probe-progressive" @{ source=$File.FullName; readings=$readings; tff=$sumTff; bff=$sumBff; progressive=$sumProgressive; undetermined=$sumUndetermined; ratio=$interlaceVerdict.Ratio; verdict=$interlaceVerdict.Verdict } -Key -Tone note
+                }
+            } else {
+                Write-Log "源未声明 field_order，idet 探测未取到读数（日志：$probeLog），按逐行处理：$($File.FullName)" "WARN" "interlace-probe-failed" @{ source=$File.FullName; log=$probeLog }
+            }
+        }
+        if ($fieldOrder -in @("tt","bb","tb","bt")) {
+            if ($InterlacePolicy -eq "skip") {
+                $skipReason = "INTERLACED_SOURCE: field_order=$fieldOrder source=$interlaceSource"
+                $status = "SKIPPED_INTERLACED"
+                Write-Log "按 InterlacePolicy=skip 保护性跳过隔行视频：$($File.FullName) | $skipReason" "WARN" "file-skip-interlaced" @{ source=$File.FullName; resolutionClass=$resolutionClass; fieldOrder=$fieldOrder; pixelFormat=$pixelFormat; policy=$InterlacePolicy; detectedBy=$interlaceSource } -Key -Tone warn
+                return
+            }
+            # bwdif uses the declared field order automatically. send_frame preserves nominal FPS;
+            # send_field would double frames and materially increase encode time/output size.
+            $deinterlaceFilter = "bwdif=mode=send_frame:parity=auto:deint=all"
+            Write-Log "检测到隔行场序 $fieldOrder（来源 $interlaceSource），启用 bwdif 去隔行（send_frame，保持名义帧率）：$($File.FullName)" "INFO" "interlace-deinterlace-enabled" @{ source=$File.FullName; fieldOrder=$fieldOrder; filter=$deinterlaceFilter; policy=$InterlacePolicy; detectedBy=$interlaceSource } -Key -Tone decision
+        } elseif ($unknownFieldOrder -and $InterlaceProbeSeconds -le 0) {
+            # Probe disabled: keep the historical "assume progressive and say so" behaviour.
+            Write-Log "源未声明 field_order（$fieldOrder），按逐行处理（idet 探测已关闭）；若画面有梳状条纹，请先人工去隔行再压制：$($File.FullName)" "WARN" "file-field-order-unknown" @{ source=$File.FullName; fieldOrder=$fieldOrder; codec=$sourceCodec } -Key -Tone warn
         }
         if ($Plan) {
             # Dry run (-Plan): every decision up to this point is exactly what a real run would make

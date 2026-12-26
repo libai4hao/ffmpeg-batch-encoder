@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-# TEST-COUNT: 70
+# TEST-COUNT: 71
 
 <#
 .SYNOPSIS
@@ -689,6 +689,32 @@ if ((Test-Path -LiteralPath $runnerPath -PathType Leaf) -and (Test-Path -Literal
                 ($runnerText -match 'BuildArguments\([^)]*jobLogDir\)')
 }
 Add-Result "日志落点" "队列按 job 指定引擎日志目录" 'EngineRunner 传 -LogDirectory <logDir>\jobs\<jobId>' $(if ($runnerOk) { "已接线" } else { "未接线" }) $(if ($runnerOk) { "PASS" } else { "FAIL" })
+
+# ----------------------------------------------
+# 15. 跳过判定顺序（V3.29.146）
+# ----------------------------------------------
+# idet 探测对未声明 field_order 的源最多起 3 次 ffmpeg 解码（每次 2 秒窗口），而 -SkipExistingHEVC
+# 下本来就注定跳过的 HEVC 源不该先白解码一遍：参数完整性、缩放计算、HEVC 跳过都已前移到
+# "$fieldOrder = ..." 与 idet 探测循环之前。这里用 Invoke-One 函数体的文本偏移钉住顺序，
+# 防止后续重构把 HEVC 跳过搬回探测之后；同时确认判定仍带 -not $needScale（4K 降档不能被跳过）。
+$invokeOnePath = Join-Path $RepoRoot "lib\video\VideoRunner.ps1"
+$invokeOneFn = $null
+if (Test-Path -LiteralPath $invokeOnePath -PathType Leaf) {
+    $invokeOneFn = @((Get-Ast $invokeOnePath).FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Invoke-One"
+    }, $true)) | Select-Object -First 1
+}
+if ($null -ne $invokeOneFn) {
+    $invokeOneText = $invokeOneFn.Extent.Text
+    $hevcSkipIdx = $invokeOneText.IndexOf('if ($SkipExistingHEVC -and -not $needScale')
+    $fieldOrderIdx = $invokeOneText.IndexOf('$fieldOrder = [string](Get-ObjectField $v "field_order" "unknown")')
+    $idetLoopIdx = $invokeOneText.IndexOf('foreach ($offset in (Get-InterlaceProbeOffsets')
+    $skipBeforeProbe = $hevcSkipIdx -gt 0 -and $fieldOrderIdx -gt 0 -and $idetLoopIdx -gt 0 -and $hevcSkipIdx -lt $fieldOrderIdx -and $hevcSkipIdx -lt $idetLoopIdx
+    Add-Result "跳过顺序" "HEVC 跳过判定先于场序读取与 idet 探测" '-SkipExistingHEVC 判定（带 -not $needScale）出现在 $fieldOrder 赋值与 idet 探测循环之前' $(if ($skipBeforeProbe) { "HEVC跳过=$hevcSkipIdx < fieldOrder=$fieldOrderIdx / idet=$idetLoopIdx" } else { "顺序倒退或锚点缺失（HEVC跳过=$hevcSkipIdx / fieldOrder=$fieldOrderIdx / idet=$idetLoopIdx）" }) $(if ($skipBeforeProbe) { "PASS" } else { "FAIL" })
+} else {
+    Add-Result "跳过顺序" "HEVC 跳过判定先于场序读取与 idet 探测" "lib\video\VideoRunner.ps1 定义 Invoke-One" "未找到函数" "FAIL"
+}
 
 # ----------------------------------------------
 # 汇总

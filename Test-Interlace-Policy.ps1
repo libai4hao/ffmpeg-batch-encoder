@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 13
+# TEST-COUNT: 16
 # Interlace policy regression: field_order tt/bb/tb/bt must go through bwdif under the default
 # -InterlacePolicy auto, must be skipped under skip, and progressive sources must not gain a filter.
 # Requires PowerShell 7 and FFmpeg with libx264/libx265.
@@ -89,9 +89,25 @@ try {
     $unknownRow = Import-Csv -LiteralPath $unknownSummary.report | Select-Object -Last 1
     Assert-True ($unknownRow.Status -eq "SUCCESS") "unknown 场序应按逐行处理，实际 $($unknownRow.Status)"
 
+    # 5) V3.29.146：HEVC + unknown 场序 + -SkipExistingHEVC 时，HEVC 跳过判定必须先于 idet 探测。
+    #    MPEG-TS 里的 HEVC 不声明 field_order（ffprobe 报 unknown），正是会触发 3 次 idet 解码的那类源；
+    #    本来注定跳过的文件若先跑了探测，日志会留下 interlace-probe-* 与 *.idet.log。
+    $hevcMp4 = Join-Path $WorkDirectory "hevc-unknown.mp4"
+    $hevcTs = Join-Path $WorkDirectory "hevc-unknown.ts"
+    & $ffmpeg -hide_banner -nostdin -y -v error -f lavfi -i "testsrc2=size=320x240:rate=10:duration=1" -an -c:v libx265 -preset ultrafast -pix_fmt yuv420p -x265-params log-level=error $hevcMp4
+    & $ffmpeg -hide_banner -nostdin -y -v error -i $hevcMp4 -c copy $hevcTs
+    if ($LASTEXITCODE -ne 0) { throw "无法生成 HEVC MPEG-TS 样片" }
+    Assert-True ((Get-FieldOrder $hevcTs) -eq "unknown") "HEVC MPEG-TS 样片应报 unknown 场序，实际 $(Get-FieldOrder $hevcTs)（用例前提不成立）"
+    $hevcDir = Join-Path $WorkDirectory "out-hevc-skip"
+    $hevcSummary = Get-Summary (& $compress -InputPath $hevcTs -OutputPath $hevcDir -LogDirectory (Join-Path $hevcDir '_logs') -Profile movie -Encoder x265 -SkipExistingHEVC -InterlaceProbeSeconds 2 -CRF 30 -Preset ultrafast -MinGainPercent 0 -EstimateSampleSeconds 0 -NoProgress)
+    $hevcRow = Import-Csv -LiteralPath $hevcSummary.report | Select-Object -Last 1
+    Assert-True ($hevcRow.Status -eq "SKIPPED_EXISTING_HEVC") "unknown 场序 HEVC + -SkipExistingHEVC 应判 SKIPPED_EXISTING_HEVC，实际 $($hevcRow.Status) / $($hevcRow.SkipReason)"
+    $hevcLogText = (@(Get-ChildItem -LiteralPath (Join-Path $hevcDir '_logs') -Recurse -File | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n")
+    Assert-True ($hevcLogText -notmatch 'interlace-probe-') "注定跳过的 HEVC 源仍跑了 idet 探测（日志出现 interlace-probe-）：跳过判定排在了探测之后"
+
     if ($failures.Count -gt 0) { throw ("断言失败：`n - " + ($failures -join "`n - ")) }
     $testOk = $true
-    Write-Host "隔行策略回归通过：auto 走 bwdif send_frame 且输出帧数不变、skip 恢复保护性跳过、逐行源不加滤镜、unknown 场序按逐行处理。（$passed 项断言）" -ForegroundColor Green
+    Write-Host "隔行策略回归通过：auto 走 bwdif send_frame 且输出帧数不变、skip 恢复保护性跳过、逐行源不加滤镜、unknown 场序按逐行处理、unknown 场序 HEVC 在 -SkipExistingHEVC 下先跳过不探测。（$passed 项断言）" -ForegroundColor Green
 }
 finally {
     if ($testOk -and -not $KeepWorkDirectory) { Remove-Item -LiteralPath $WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue }

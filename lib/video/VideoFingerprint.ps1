@@ -11,18 +11,29 @@ function Initialize-HashProvider {
         Add-Type -TypeDefinition @'
 using System;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace FbeNative {
     public static class Hash {
+        // 进行中的异步哈希 → 可取消句柄（V3.29.146）。Task 读完或进入终态后可被回收。
+        static readonly ConditionalWeakTable<Task<string>, CancellationTokenSource> Tokens =
+            new ConditionalWeakTable<Task<string>, CancellationTokenSource>();
+
         // Streamed in 4 MB blocks: a multi-GB source must not be pulled into memory whole.
         public static string Sha256File(string path) {
+            return Sha256File(path, CancellationToken.None);
+        }
+
+        public static string Sha256File(string path, CancellationToken token) {
             using (var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
             using (var stream = File.OpenRead(path)) {
                 var buffer = new byte[4 * 1024 * 1024];
                 int read;
                 while ((read = stream.Read(buffer, 0, buffer.Length)) > 0) {
+                    token.ThrowIfCancellationRequested();
                     sha.AppendData(buffer, 0, read);
                 }
                 return BitConverter.ToString(sha.GetHashAndReset()).Replace("-", "");
@@ -30,7 +41,26 @@ namespace FbeNative {
         }
 
         public static Task<string> Sha256FileAsync(string path) {
-            return Task.Run(() => Sha256File(path));
+            var cts = new CancellationTokenSource();
+            // 把同一个 token 传给 Task.Run：否则 ThrowIfCancellationRequested 抛出的 OCE 与任务
+            // 不关联，终态会变成 Faulted 而不是 Canceled（调用方按 Canceled 判定取消生效）。
+            var task = Task.Run(() => Sha256File(path, cts.Token), cts.Token);
+            Tokens.Add(task, cts);
+            return task;
+        }
+
+        public static void Cancel(Task<string> task) {
+            // 只在下一轮 4 MB 分块检查生效：已阻塞在 Read 里的调用仍可能等不到，调用方要保留有界等待。
+            if (task == null) { return; }
+            CancellationTokenSource cts;
+            if (!Tokens.TryGetValue(task, out cts)) { return; }
+            try { cts.Cancel(); } catch (ObjectDisposedException) { return; }
+            // 任务以 Canceled 终态结束而没人再取结果：挂个观察器，避免 UnobservedTaskException 噪声。
+            task.ContinueWith(
+                t => { var ignored = t.Exception; },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
     }
 }

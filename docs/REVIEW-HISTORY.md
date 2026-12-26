@@ -1960,3 +1960,35 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 
 - `pwsh -NoProfile -File .\Test-Docs-Consistency.ps1`：PASS 151 / FAIL 0。
 - 无代码/测试契约变更；测试样本与输出只放 `%TEMP%\fbe-1bit-20261226`。
+
+---
+
+## V3.29.146（2026-12-27）视频链路外部复核落地：源哈希可取消 + HEVC 跳过判定前移
+
+**背景**：外部复核报告（仅静态阅读，未跑测试；收益估算均为理论值）对 V3.29.145 给出 3 条配置建议（AMF 批开 `-OverlapVerify`、批量大时留意续跑全量哈希 / `-ResumeFingerprint metadata`、`-EstimateSamplePoints 1`）与 3 条代码项（P2 后台哈希不可取消、P3 idet 探测排在 HEVC 跳过之前、P3 图片源文件哈希两次）。复核逐条对照当前代码与文档，6 条全部成立（行号、默认值、实测数字一致）；按确认范围只落地 **P2（源哈希取消）** 与 **视频侧 P3（HEVC 跳过顺序）**，配置项维持手动开启、不改默认值。
+
+### 一、P2：提前收口时取消后台源哈希
+
+- **问题**：`Invoke-OneEpilogue` 对未完成的 `$sourceShaTask` 只做 `Wait(5000)` 后记 WARN `source-hash-abandoned` 并放弃；`FbeNative.Hash` 的 `Sha256File` 没有取消机制，编码失败 / 低收益跳过 / 队列取消等走不到发布前 join 的路径上，后台线程会继续把整个大文件读完，与下一个文件的编码抢磁盘 IO，并一直持有 `FileShare.Read` 源句柄。
+- **实现**：`lib\video\VideoFingerprint.ps1` 的 `FbeNative.Hash` 增加带 `CancellationToken` 的 `Sha256File` 重载（4 MB 分块循环首行 `ThrowIfCancellationRequested`）、`ConditionalWeakTable<Task<string>, CancellationTokenSource>` 登记进行中的异步任务、`public static void Cancel(Task<string>)`（取消后挂 `ContinueWith` 观察异常；`Sha256FileAsync` 把同一 token 传给 `Task.Run`，否则终态是 Faulted 而非 Canceled）。`lib\video\VideoRunner.ps1` 的 `Invoke-OneEpilogue`：任务未完成时先记 DEBUG `source-hash-cancel-requested` 并 `Cancel`，再 `Wait(5000)`（捕获 `AggregateException` 视为已收口），仍等不到照旧记 WARN `source-hash-abandoned` 兜底（阻塞在 4 MB `Read` 里的烂 SMB 调用取消不即时生效，必须保留有界等待）。`Start-SourceHashAsync` 返回 `Task<string>` 的契约不变，`New-VideoJob` 字段表与 90 个模块函数基线不动（用 C# 静态方法而不是新增 PowerShell 函数）。
+- **取舍**：文档里的实测 `-OverlapVerify` 收益（−19.3%–−31.1%）与 error 17 回退 x265 的未定位根因维持现状；不改默认值。
+
+### 二、P3：HEVC 跳过判定前移到 idet 探测之前
+
+- **问题**：未声明 `field_order` 的源在 `Invoke-One` 里先跑最多 3 次 `idet` 解码（每次 2 秒窗口），之后才判断 `-SkipExistingHEVC`；注定跳过的 HEVC 源白解码。
+- **实现**：把参数完整性校验、缩放计算（`-MaxShortEdge` / `-MaxHeight` / 奇偶与 SAR 归一）、`-SkipExistingHEVC` 判定、`outputResolutionClass` 与 `scaleFilter` 整块移到 `$fieldOrder = ...` 与 idet 探测循环之前（这组计算只依赖 `Get-DisplayGeometry` 之后已就绪的 `$displayWidth/$displayHeight/$displayAspect/$sar`，不依赖场序结果）。
+- **行为变化**：`InterlacePolicy=skip` 下的隔行 HEVC 源状态由 `SKIPPED_INTERLACED` 变为 `SKIPPED_EXISTING_HEVC`（两者都按 skipped 计、不影响退出码）；`-SkipExistingHEVC` 与 `-MaxHeight`/`-MaxShortEdge` 同用时「需要缩放仍重压」的既有语义保持不变（判定仍带 `-not $needScale`）。
+
+### 三、评估后不做（留待后续）
+
+- **清单指纹 `sample` 第三档（大小 + mtime + 头/中/尾抽样哈希）**：报告自述需要清单兼容设计、未给补丁。现有 `Repair-ResumeManifest.ps1` 已能把 `metadata` 模式下产生的无哈希清单补写回 `hash`（先 `-WhatIf` 再实跑，信任级与 metadata 相同），且新造指纹档要同时改三引擎 `ValidateSet`、清单/CSV/summary/契约和队列适配，成本远大于收益，不做。
+- **图片引擎每张源哈希两次**（`ImageWorker.ps1` 首次哈希与发布前二次复核）：`Invoke-OneImage` 已有 try/finally 可挂读锁，但现有图片测试没有「处理期间源被改写」用例，加锁后该语义从「检测到改动 → FAILED」变成「对方写不进去」，需要补测试与文档；收益只在大图 / NAS 场景，本轮不做。
+- **音频 hash 模式双读（报告漏项）**：`Compress-Audio.ps1` 编码前同步哈希一次、发布前 `Test-FileFingerprint` 再整读一次，且首读串行挡在编码前，优先级应高于图片双哈希；改动会触碰音频指纹口径，留待后续单独评估。
+- **配置建议（不改代码、不改默认值）**：真实长片基线后按批次手动开 `-OverlapVerify`（TUI F10 第 13 项 / `Run-NightBatch -OverlapVerify`）；不用 `-SkipIfEstimatedGainBelowThreshold` 的批可设 `-EstimateSamplePoints 1`（TUI 预估采样「快」档）；只读归档批可临时 `-ResumeFingerprint metadata`，1 TB 级归档按 150 MB/s 机械盘顺序读粗估全量哈希约 2 小时，续跑哈希较慢的问题仍在。
+
+### 四、验证
+
+- `Test-Source-Hash-Background.ps1`：4→11 项（同步重载对照 Get-FileHash、8 GB 稀疏文件 `Cancel` 后 5 秒内落定且终态 Canceled、桩 exit 1 集成断言退出码 1 + 出现 `source-hash-cancel-requested` + 无 `source-hash-abandoned`），本机 11/11 PASS。
+- `Test-Interlace-Policy.ps1`：13→16 项（unknown 场序 HEVC MPEG-TS + `-SkipExistingHEVC` 行为用例）；旧版 `VideoRunner.ps1` 负对照失败（日志出现 idet 探测），新代码 16/16 PASS。
+- `Test-Media-Contract.ps1`：70→71 项（`Invoke-One` 函数体 AST 顺序断言：HEVC 跳过判定带 `-not $needScale` 且先于 `$fieldOrder` 赋值与 idet 循环），本机 71/71 PASS。
+- `Test-Video-Module-Split.ps1` 16/16 PASS（函数基线 90 不变）；`Test-Docs-Consistency.ps1` 151/151 PASS。

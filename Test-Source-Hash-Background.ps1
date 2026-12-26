@@ -1,8 +1,8 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 4
+# TEST-COUNT: 11
 <#
 .SYNOPSIS
-    编码前源哈希必须与编码并行：ffmpeg 启动之后，引擎仍应在读源文件算 SHA-256。
+    编码前源哈希必须与编码并行，且提前收口时要能被取消。
 
 .DESCRIPTION
     源文件的全量 SHA-256 要把整个文件读一遍（4 GB 约 3 秒，机械盘上的 40 GB 归档要几分钟），
@@ -11,6 +11,12 @@
     本测试把一个 1 秒样片用稀疏扩展撑到 4 GB（ffprobe 仍能解析，哈希耗时约 3 秒），
     起一个"一启动就写哨兵然后永久挂起"的 ffmpeg 桩，再从外部观察：
     哨兵出现之后，源文件是否仍被引擎占用——占用即说明哈希和编码在同时进行。
+
+    V3.29.146 追加两组断言：
+    - 直测仓库里编译的 `FbeNative.Hash`：同步重载结果不变；8 GB 稀疏文件上 Cancel 后
+      5 秒内落定且终态为 Canceled（取消真的把读盘停下来了，而不是等它读完）；
+    - 失败收口集成：桩一启动就 exit 1，引擎失败收尾必须记 `source-hash-cancel-requested`、
+      不出现 `source-hash-abandoned`（后者说明还在走"等 5 秒就放弃"的旧路径），退出码仍为 1。
 
     需要 dotnet SDK 编译桩；只有运行时时跳过。
 
@@ -73,14 +79,14 @@ $savedPath = $env:PATH
 $stubExe = Join-Path $shimDir "ffmpeg.exe"
 
 try {
-    Write-Host "[1/4] 生成 1 秒样片并稀疏扩展到 4 GB（ffprobe 仍可解析，哈希约 3 秒）……"
+    Write-Host "[1/6] 生成 1 秒样片并稀疏扩展到 4 GB（ffprobe 仍可解析，哈希约 3 秒）……"
     & $ffmpeg -hide_banner -y -f lavfi -i "testsrc2=size=320x240:rate=5" -t 1 -an -c:v libx264 -preset ultrafast -pix_fmt yuv420p $sourcePath 2>$null
     $checks++
     if ($LASTEXITCODE -ne 0) { throw "生成样片失败" }
     $grow = [IO.File]::Open($sourcePath, [IO.FileMode]::Open, [IO.FileAccess]::Write)
     try { $grow.SetLength(4GB) } finally { $grow.Dispose() }
 
-    Write-Host "[2/4] 编译『一启动就写哨兵然后挂起』的 ffmpeg 桩（$tfm）……"
+    Write-Host "[2/6] 编译『一启动就写哨兵然后挂起』的 ffmpeg 桩（$tfm）……"
     Set-Content -LiteralPath (Join-Path $stubDir "ffmpeg.csproj") -Encoding UTF8 -Value @"
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
@@ -104,6 +110,11 @@ class Program {
         if (!args.Contains("-progress")) return 0;
         var sentinel = Environment.GetEnvironmentVariable("FBE_STUB_SENTINEL");
         if (!string.IsNullOrEmpty(sentinel)) File.WriteAllText(sentinel, "started");
+        // V3.29.146：失败收口用例让桩直接模拟编码器报错退出。
+        if (Environment.GetEnvironmentVariable("FBE_STUB_MODE") == "fail") {
+            Console.Error.WriteLine("hashbg-stub: simulated encoder failure");
+            return 1;
+        }
         Thread.Sleep(Timeout.Infinite);
         return 0;
     }
@@ -113,7 +124,7 @@ class Program {
     if ($LASTEXITCODE -ne 0) { throw "编译桩失败（dotnet build 退出码 $LASTEXITCODE）" }
     if (-not (Test-Path -LiteralPath $stubExe)) { throw "未生成桩可执行文件：$stubExe" }
 
-    Write-Host "[3/4] 起引擎子进程，等桩启动后观察源文件是否仍被引擎占用……"
+    Write-Host "[3/6] 起引擎子进程，等桩启动后观察源文件是否仍被引擎占用……"
     # 基线：引擎起跑之前源文件必须没人占用，否则后面"被占用"证明不了是引擎的哈希任务在读它。
     try {
         $baseline = [IO.File]::Open($sourcePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
@@ -179,7 +190,7 @@ class Program {
         if (-not $lockedByEngine) { Start-Sleep -Milliseconds 100 }
     }
 
-    Write-Host "[4/4] 强杀进程树并断言……"
+    Write-Host "[4/6] 强杀进程树并断言……"
     & taskkill /PID $child.Id /T /F 2>&1 | Out-Null
     Start-Sleep -Seconds 1
 
@@ -188,12 +199,80 @@ class Program {
         throw "ffmpeg 启动后源文件始终没有被引擎占用：编码前哈希是串行做完才起 ffmpeg 的，GPU 在哈希期间空转"
     }
 
+    Write-Host "[5/6] 直测仓库里编译的 FbeNative.Hash：Cancel 能把进行中的哈希停下来……"
+    $fingerprintPath = Join-Path $PSScriptRoot "lib\video\VideoFingerprint.ps1"
+    $fingerprintText = Get-Content -LiteralPath $fingerprintPath -Raw
+    $csharpMatch = [regex]::Match($fingerprintText, "Add-Type -TypeDefinition @'\r?\n(.*?)\r?\n'@", [System.Text.RegularExpressions.RegexOptions]::Singleline)
+    if (-not $csharpMatch.Success) { throw "在 lib\video\VideoFingerprint.ps1 里找不到 FbeNative.Hash 的 C# 源" }
+    Add-Type -TypeDefinition $csharpMatch.Groups[1].Value
+
+    # 重载改造不能改变同步口径：同步 Sha256File 仍要给出与 Get-FileHash 相同的值。
+    $smallPath = Join-Path $WorkDirectory "small-hash.bin"
+    [IO.File]::WriteAllBytes($smallPath, [Text.Encoding]::UTF8.GetBytes("fbe-source-hash-cancel"))
+    $expectedSmall = (Get-FileHash -LiteralPath $smallPath -Algorithm SHA256).Hash
+    $actualSmall = [FbeNative.Hash]::Sha256File($smallPath)
+    $checks++
+    if ($actualSmall -ne $expectedSmall) { throw "Sha256File 同步重载结果不对：$actualSmall ≠ $expectedSmall" }
+
+    $cancelFixture = Join-Path $WorkDirectory "cancel-fixture.bin"
+    $growCancel = [IO.File]::Open($cancelFixture, [IO.FileMode]::Create, [IO.FileAccess]::Write)
+    try { $growCancel.SetLength(8GB) } finally { $growCancel.Dispose() }
+    $hashTask = [FbeNative.Hash]::Sha256FileAsync($cancelFixture)
+    Start-Sleep -Milliseconds 150
+    $checks++
+    if ($hashTask.IsCompleted) { throw "8 GB 稀疏文件 150 ms 就哈希完了，取消用例的前提不成立" }
+    [FbeNative.Hash]::Cancel($hashTask)
+    $hashSettled = $false
+    try { $hashSettled = $hashTask.Wait(5000) } catch [System.AggregateException] { $hashSettled = $true }
+    $checks++
+    if (-not $hashSettled) { throw "Cancel 之后 5 秒内后台哈希仍未落定" }
+    $checks++
+    if (-not $hashTask.IsCanceled) { throw "Cancel 之后任务不是 Canceled 终态：$($hashTask.Status)" }
+
+    Write-Host "[6/6] 编码失败收口：后台哈希应被取消，而不是等 5 秒后就地放弃……"
+    $failOutDir = Join-Path $WorkDirectory "fail-output"
+    $failLogDir = Join-Path $WorkDirectory "fail-logs"
+    $failSentinel = Join-Path $WorkDirectory "stub-failed.txt"
+    $failOut = Join-Path $WorkDirectory "fail-stdout.txt"
+    $failErr = Join-Path $WorkDirectory "fail-stderr.txt"
+    New-Item -ItemType Directory -Force -Path $failOutDir,$failLogDir | Out-Null
+    $env:FBE_STUB_SENTINEL = $failSentinel
+    $env:FBE_STUB_MODE = "fail"
+    $failChild = Start-Process -FilePath $pwsh -PassThru -RedirectStandardOutput $failOut -RedirectStandardError $failErr -ArgumentList @(
+        "-NoProfile", "-NonInteractive", "-File", ('"{0}"' -f $compress),
+        "-InputPath", ('"{0}"' -f $sourceDir),
+        "-OutputPath", ('"{0}"' -f $failOutDir),
+        "-LogDirectory", ('"{0}"' -f $failLogDir),
+        "-NoProgress", "-Preset", "ultrafast",
+        "-X265Pools", "2", "-X265FrameThreads", "1",
+        "-StallTimeoutSeconds", "0",
+        "-InterlaceProbeSeconds", "0",
+        "-Thumbnail", "none",
+        "-Encoder", "x265", "-MinGainPercent", "0", "-EstimateSampleSeconds", "0",
+        "-ExitWithCode"
+    )
+    $failDeadline = (Get-Date).AddSeconds(120)
+    while ((Get-Date) -lt $failDeadline -and -not $failChild.HasExited) { Start-Sleep -Milliseconds 200 }
+    if (-not $failChild.HasExited) {
+        & taskkill /PID $failChild.Id /T /F 2>&1 | Out-Null
+        throw "失败收口子进程 120 秒内没有退出"
+    }
+    $failExit = $failChild.ExitCode
+    $failLogText = (@(Get-ChildItem -LiteralPath $failLogDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n")
+    $checks++
+    if ($failExit -ne 1) { throw "编码失败的批次退出码应为 1，实际 $failExit（日志：$failLogText）" }
+    $checks++
+    if ($failLogText -notmatch 'source-hash-cancel-requested') { throw "编码失败收口时没有取消后台源哈希（缺 source-hash-cancel-requested）：$failLogText" }
+    $checks++
+    if ($failLogText -match 'source-hash-abandoned') { throw "后台源哈希没有被及时取消，走到了 source-hash-abandoned 兜底" }
+
     $testSucceeded = $true
-    Write-Host "编码前哈希后台化回归通过：ffmpeg 启动后引擎仍在读源文件算 SHA-256（占用证据：$observed）。"
+    Write-Host "编码前哈希后台化回归通过：ffmpeg 启动后引擎仍在读源文件算 SHA-256（占用证据：$observed）；取消与失败收口断言通过。"
 }
 finally {
     $env:PATH = $savedPath
     Remove-Item Env:FBE_STUB_SENTINEL -ErrorAction SilentlyContinue
+    Remove-Item Env:FBE_STUB_MODE -ErrorAction SilentlyContinue
     $leftover = @(Get-Process -Name ffmpeg -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $stubExe })
     if ($leftover.Count -gt 0) { $leftover | Stop-Process -Force -ErrorAction SilentlyContinue }
     if ($testSucceeded -and -not $KeepWorkDirectory) {

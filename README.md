@@ -24,7 +24,7 @@
 - `Test-Benchmark-Profile.ps1`：回归检查 Benchmark 的旋转显示尺寸、MaxHeight、短样片剩余时长、实际帧数/FPS、非 4:2:0 输入保护性拒绝，15 项断言
 - `Test-Stall-Watchdog.ps1`：构建编码期只输出一条进度后挂起的 ffmpeg 桩，回归检查主脚本看门狗的超时终止、`FAILED` 记录、`ffmpeg-stalled` 事件与进程清理，10 项断言
 - `Test-Stderr-Streaming.ps1`：构建写完一行 stderr 就挂起的 ffmpeg 桩，从外部强杀整棵 pwsh 进程树后回归检查 ffmpeg 日志里已经有那行 stderr（stderr 流式落盘，强杀或掉电不丢当前文件的诊断），4 项断言
-- `Test-Source-Hash-Background.ps1`：把样片稀疏扩展到 4 GB 并起一个"一启动就挂起"的 ffmpeg 桩，回归检查 ffmpeg 启动后引擎仍在读源文件算 SHA-256（编码前哈希与编码并行，GPU 不空转），4 项断言
+- `Test-Source-Hash-Background.ps1`：把样片稀疏扩展到 4 GB 并起一个"一启动就挂起"的 ffmpeg 桩，回归检查 ffmpeg 启动后引擎仍在读源文件算 SHA-256（编码前哈希与编码并行，GPU 不空转）；V3.29.146 追加取消与失败收口用例（同步重载结果仍等于 Get-FileHash、8 GB 稀疏文件 `Cancel` 后 5 秒内落定且终态为 Canceled、桩 exit 1 模拟编码失败时记 `source-hash-cancel-requested` 且不出现 `source-hash-abandoned`、退出码仍为 1），11 项断言
 - `Test-Watchdog-Cancel-Lock.ps1`：V3.29.131 性能评审复核回归（摆锤专用桩，不跑真编码）——(1) 每秒稳定输出进度的慢进度桩 + 温控探针计数：`-ThermalWatchdog` 采样不再被进度行饿死（定时时间片触发，探针被调 ≥5 次）、`-Quiet` 调用也武装看门狗、`Invoke-FfmpegWithProgress` 读循环结构断言（`Wait(250)` 且无 `Wait(1000)`）；(2) 完整解码校验/既有产物验证/预估采样挂起桩 + 队列取消：0.5 秒内收口、退出码 90、`result.json=cancelled`、CSV 为 ABORTED、不误记 `decode-verify-failed` / 不产出 `encode-time-estimate`、无 `.partial` 与产物残留；(3) 源文件读锁：编码中第三方写入被共享冲突挡住、成功后记 `source-lock-acquired` 与 `publish-source-rehash-skipped`、退出后源文件可写；源已被写占用时记 `source-lock-unavailable` 并按既有语义 `FAILED`、无产物残留；48 项断言（V3.29.132 复审新增 D1–D3：预取消不白起进程、采样单点成功后取消仍报失败、归因/兜底严格解码取消短路）
 - `Test-Verify-Timeout.ps1`：构建"只挂起全解码、其余转发真实 FFmpeg"的桩，回归检查解码验证超时终止、`FAILED` 记录、超时事件、输出未发布与进程清理，10 项断言
 - `Test-Probe-Timeout.ps1`：构建永不返回的 ffprobe 桩，回归检查探测超时终止、每个文件 `FAILED`/`probe-timeout`、批次继续处理其余文件、无输出残留，12 项断言
@@ -51,9 +51,9 @@
 - `docs/IMAGE-FORMAT-POLICY.md`：libvips 8.18.8 能力矩阵与保存契约实测记录（丢 alpha、APNG 不可见、`--vips-fatal` 退出码等）
 - `Test-Image-Environment.ps1`：图片子系统的环境门禁——实测 libvips 版本与保存契约（退出码 0/1），装/换 libvips 后先跑它
 - `Test-Fault-Injection.ps1`：故障注入回归（V3.25.15）——输出目录 ACL 拒写、UNC 断链、目标文件被独占锁定后加 `-Overwrite`：断言引擎快速失败、退出码非 0、旧文件字节不变、不留 `.partial` 与 `.fbe-bak-*`、批次不挂死；脚本头显式列出"未覆盖"项，避免看起来全测过了。
-- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛、线程预算/验证线程与既有产物超时、校验耗时统计链路、以及批次净值超过 2 GiB 不溢出），70 项、秒级完成、不调用 ffmpeg/libvips
+- `Test-Media-Contract.ps1`：两条流水线与 `Search-Logs.ps1` 的静态契约校验（状态白名单、日志命名、报告列、退出码、profile 白名单、并发参数与限流、policy 参数随作业下发、发布门槛、线程预算/验证线程与既有产物超时、校验耗时统计链路、批次净值超过 2 GiB 不溢出、跳过判定顺序（HEVC 跳过先于 field_order 读取与 idet 探测）），71 项、秒级完成、不调用 ffmpeg/libvips
 - `Test-Video-Source-Output.ps1`：源目录输出与编码前 ETA 端到端回归（原文件 SHA-256 不变、sidecar、二次扫描排除、CSV/JSONL 估时），198 项断言
-- `Test-Interlace-Policy.ps1`：隔行策略回归（tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED`、逐行源不加滤镜、unknown 场序按逐行处理），13 项断言
+- `Test-Interlace-Policy.ps1`：隔行策略回归（tt 样片 auto 下发出 `bwdif=…send_frame` 且输出 200 帧不变、`skip` 下 `SKIPPED_INTERLACED`、逐行源不加滤镜、unknown 场序按逐行处理、unknown 场序 HEVC（MPEG-TS）+ `-SkipExistingHEVC` 判 `SKIPPED_EXISTING_HEVC` 且不跑 idet 探测），16 项断言
 - `Test-Interlace-Detection.ps1`：unknown 场序的 `idet` 探测单测——判据边界（19% 逐行 / 21% 隔行、<20 帧证据不足、TFF/BFF 悬殊定 `tt`/`bb`、接近定 `tb`）、三点取样位置递增且不越界、1 秒片窗口夹到 0、退化输入返回空，另有合成隔行/逐行样片跑真实 `idet` 验证计数可解析、方向正确、读不到源安静返回 `$null`，24 项断言
 - `Test-Hdr-And-Hardware.ps1`：HDR10 直通与硬解参数——ffprobe 分数到 x265 整数（色度 1/50000、亮度 1/10000）的换算与 master-display/max-cll 拼装、`-hwaccel` 必须位于 `-i` 之前、AMF 零拷贝用 `-pix_fmt d3d11`、`vpp_amf` 路径不写 `-pix_fmt`，并用真实 x265 样片端到端验证输出 VUI 与 mastering/CLL SEI 逐值还原，并在 V3.29.112 追加 CSV/清单/事件三处只读标注（`HdrKind`/`HdrMasterDisplay`/`HdrMaxCll` 与 `hdr-detected`）的断言，35 项断言
 - `Test-Encoder-Fallback.ps1`：AMF→x265 回退分类单测（磁盘满/写权限/源文件损坏不回退，编码器初始化失败与未知原因回退，IO 与编码器特征同时出现时以 IO 为准），22 项断言，不需要 FFmpeg
@@ -151,7 +151,7 @@ AMF 默认 `balanced + CQP QP I/P=24/26`，这是速度/质量的初始配置，
 | BT.2020 + 明确 SDR transfer（例如 bt709） | 按源位深 x265 Main/Main10 | 同源位深 | 允许编码，保留 BT.2020 primaries / matrix / transfer VUI |
 | BT.2020 + transfer 缺失/未知 | — | — | `SKIPPED_AMBIGUOUS_BT2020`，保护性跳过 |
 | 隔行视频（field_order 为 tt/bb/tb/bt） | bwdif 软件滤镜 | 按场序去隔行后编码 | `-InterlacePolicy auto` 默认启用；`skip` 可恢复保护性跳过 |
-| field_order 为 unknown/缺失 | 自动 `idet` 探测（默认开） | 判为隔行则 bwdif 去隔行，判为逐行则直通 | `-InterlaceProbeSeconds 2` 控制每窗时长；`0` 关闭探测并退回"按逐行 + 告警" |
+| field_order 为 unknown/缺失 | 自动 `idet` 探测（默认开） | 判为隔行则 bwdif 去隔行，判为逐行则直通 | `-InterlaceProbeSeconds 2` 控制每窗时长；`0` 关闭探测并退回"按逐行 + 告警"；`-SkipExistingHEVC` 命中（已是 HEVC 且无需缩放）时直接跳过、不再探测（V3.29.146） |
 | 扩展名像视频但 ffprobe 判定不是媒体（代码文件 `.ts`、截断下载的 `.mpe` 等） | — | — | `SKIPPED_NOT_MEDIA`，跳过但不计入失败，退出码不受影响 |
 
 > V3.29.112 起，HDR 源（含被跳过的 HLG / DV / 只有侧数据）会在 CSV 的 `HdrKind`/`HdrMasterDisplay`/`HdrMaxCll` 三列、清单的 `hdrKind`/`hdrMasterDisplay`/`hdrMaxCll` 三字段、以及 `hdr-detected` 事件里留下只读标注。这三个值只用于报表与排查，不参与 `encoderParamHash`，不影响复用判定，也不改画面；SDR 源的 `HdrKind` 记 `sdr`、后两列为空。
@@ -824,7 +824,7 @@ HEVC 产物在**没装 HEVC 解码扩展**的 Windows 上没有缩略图：外�
 
 默认不启用 `-SkipExistingHEVC`，因为高码率 HEVC 有时仍有体积优化空间；但对低码率 HEVC 建议先试压，不要盲目二次编码。`-SkipExistingHEVC` 与 `-Overwrite` 同时给出时，前者仍然生效：`-Overwrite` 只跳过续跑判定，不改变"已是 HEVC 且无需缩放就跳过"这条规则；要强制重压请去掉 `-SkipExistingHEVC`。
 
-V3.9 起该开关只在**确实无事可做**时生效：源已是 HEVC 且不需要缩放/SAR 归一才标记 `SKIPPED_EXISTING_HEVC`（原因 `SOURCE_ALREADY_HEVC_NO_SCALE`）。带 `-MaxHeight`/`-MaxShortEdge` 跑 4K HEVC 库时，需要下采样的文件会正常重压；此前跳过判定排在缩放计算之前，整个 4K HEVC 库会被原样跳过、一帧不缩。
+V3.9 起该开关只在**确实无事可做**时生效：源已是 HEVC 且不需要缩放/SAR 归一才标记 `SKIPPED_EXISTING_HEVC`（原因 `SOURCE_ALREADY_HEVC_NO_SCALE`）。带 `-MaxHeight`/`-MaxShortEdge` 跑 4K HEVC 库时，需要下采样的文件会正常重压；此前跳过判定排在缩放计算之前，整个 4K HEVC 库会被原样跳过、一帧不缩。V3.29.146 起该判定也排在 `field_order`/`idet` 探测之前：未声明场序的 HEVC 源直接判 `SKIPPED_EXISTING_HEVC`，不再白跑最多 3 次 idet 解码；代价是 `InterlacePolicy=skip` 下的隔行 HEVC 源状态也变为 `SKIPPED_EXISTING_HEVC`（此前是 `SKIPPED_INTERLACED`，同为跳过）。
 
 ### 重新压制已有目标
 
@@ -971,7 +971,7 @@ D:\Encoded\Movies\
 ### 失败恢复
 
 - 先写 `.partial.mp4`，结构检查及完整解码检查通过才发布正式文件。
-- 发布前会对源文件做一次“压制期间是否被改写”复核：大小与修改时间必查；`-ResumeFingerprint hash`（默认）时，正常路径在编码开始前用 `FileShare.Read` 打开并一直持有源文件只读句柄到发布结束——ffmpeg 照常能读，其它程序在压制期间写、删、改名这个源文件会收到共享冲突，发布前复核因此可直接采信后台哈希、不再重读一遍源文件（V3.29.131，事件 `source-lock-acquired` / `publish-source-rehash-skipped`）。拿不到句柄时（已有程序以写权限打开该文件）记 WARN `source-lock-unavailable`，发布前仍按原逻辑全新读一遍重算 SHA-256；这类被写入占用的源文件在后台哈希阶段同样会共享冲突并按既有语义 `FAILED`。`metadata` 口径无这一读；大目录批次的耗时预算可少算这一遍重读。该读锁已在本地 NTFS 与本机 SMB 环回共享（`\\127.0.0.1\C$`）用同一回归验证通过，见 `docs/ENV-VERIFICATION-MATRIX.md` §3.2。
+- 发布前会对源文件做一次“压制期间是否被改写”复核：大小与修改时间必查；`-ResumeFingerprint hash`（默认）时，正常路径在编码开始前用 `FileShare.Read` 打开并一直持有源文件只读句柄到发布结束——ffmpeg 照常能读，其它程序在压制期间写、删、改名这个源文件会收到共享冲突，发布前复核因此可直接采信后台哈希、不再重读一遍源文件（V3.29.131，事件 `source-lock-acquired` / `publish-source-rehash-skipped`）。拿不到句柄时（已有程序以写权限打开该文件）记 WARN `source-lock-unavailable`，发布前仍按原逻辑全新读一遍重算 SHA-256；这类被写入占用的源文件在后台哈希阶段同样会共享冲突并按既有语义 `FAILED`。`metadata` 口径无这一读；大目录批次的耗时预算可少算这一遍重读。该读锁已在本地 NTFS 与本机 SMB 环回共享（`\\127.0.0.1\C$`）用同一回归验证通过，见 `docs/ENV-VERIFICATION-MATRIX.md` §3.2。文件提前收口（编码失败、低收益跳过、队列取消）时这份后台哈希会被取消（V3.29.146，事件 `source-hash-cancel-requested`），不再继续把整个大文件读完、和下一个文件的编码抢磁盘 IO；取消只在下一轮 4 MB 分块检查生效，5 秒等不到仍记 WARN `source-hash-abandoned` 兜底。
 - 中断后，已经完成的输出会保留；重新运行时只有“输出可读且来源清单与源文件文件名/大小/最后修改时间、压制参数和输出字节数一致”的文件才会自动跳过。来源清单为旁置 `*.ffmpeg-batch.json` 文件（指定 `-ManifestDirectory` 时集中存到该目录、按产物绝对路径哈希命名，队列在源文件旁模式下自动这么做）；这是元数据指纹，不是源文件内容哈希。清单里的 FFmpeg 版本和绝对路径只记录不比对，升级 FFmpeg 或移动输入目录不会让已验证输出失效；但重命名源文件会被判为 stale。
 - 旧版输出没有来源清单时会记为 `SKIPPED_UNTRACKED_EXISTING`，参数或源文件发生变化时记为 `SKIPPED_STALE_EXISTING`；损坏/结构不匹配记为 `SKIPPED_INVALID_EXISTING`。这些状态会让批次返回非零，避免把旧输出误认为本次任务成功。确认需要重压时：`SKIPPED_STALE_EXISTING` / `SKIPPED_INVALID_EXISTING` 用 `-Overwrite`；`SKIPPED_UNTRACKED_EXISTING` 在源文件旁模式下**给 `-Overwrite` 也不覆盖**（那个同名文件可能是真正的 `X.hevc.mp4` 源），只删掉这一个产物再跑，同批其它文件不受影响。恢复粒度是文件级：未完成的当前文件会从头重压，不支持从某一帧继续编码。
 - 同一输出目标使用机器级（`Global\`）命名 Mutex 防止多个 PowerShell 实例同时写相同临时文件，任务计划程序与交互会话都能互斥；被另一实例占用的文件会记为 `SKIPPED_LOCKED`。没有 `SeCreateGlobalPrivilege` 的受限账号会退回登录会话级 `Local\` 并记录警告，此时跨会话仍不互斥，建议不要同时运行多个任务。
