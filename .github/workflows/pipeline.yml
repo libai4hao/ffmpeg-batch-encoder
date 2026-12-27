@@ -35,4 +35,7 @@ jobs:
         with:
           name: pipeline-logs
           path: .pipeline-logs
+          # .pipeline-logs 以点开头属于隐藏目录；upload-artifact 默认排除隐藏文件，
+          # 不开这一项每次都会报 “No files were found with the provided path: .pipeline-logs” 且不产 artifact。
+          include-hidden-files: true
           if-no-files-found: warn

@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 40
+# TEST-COUNT: 41
 <#
 .SYNOPSIS
     V3.29.134 编码/校验重叠流水线回归：异步 runspace 校验、日志/事件回放、待校验槽位收口与静态接线。
@@ -111,6 +111,17 @@ try {
 
     $jobARetry = New-VideoJob -File ([IO.FileInfo]::new($sourceFile)) -Index 1 -Total 2 -CRF 23 -AmfQpI 28 -AmfQpP 30
     Assert-That ([int]$jobARetry['CRF'] -eq 23 -and [int]$jobARetry['AmfQpI'] -eq 28 -and [int]$jobARetry['AmfQpP'] -eq 30) "文件 A 自身重试时任务对象取 A 的局部实际值（23/28/30）"
+
+    # V3.29.147 复核跟进：sample 口径的延迟收口依赖任务对象把锁内抽样指纹与锁句柄带到下一文件作用域，
+    # 这里钉住 New-VideoJob 原样保留两字段（字段表/调用点完整性另由 D2 的 AST 校验覆盖）。
+    $probeLock = [IO.File]::Open($sourceFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $probeSampleSha = "A" * 64
+        $jobSample = New-VideoJob -File ([IO.FileInfo]::new($sourceFile)) -Index 1 -Total 2 -sourceSampleSha256 $probeSampleSha -sourceSampleLockCanSkipRehash $true -sourceReadLock $probeLock
+        Assert-That ([string]$jobSample['sourceSampleSha256'] -eq $probeSampleSha -and [bool]$jobSample['sourceSampleLockCanSkipRehash'] -and [object]::ReferenceEquals($jobSample['sourceReadLock'], $probeLock)) "New-VideoJob 显式任务对象保留 sample 指纹、锁内跳过标记与源读锁句柄"
+    } finally {
+        $probeLock.Dispose()
+    }
 
     function Complete-QpTailProbe {
         param([hashtable]$Job)

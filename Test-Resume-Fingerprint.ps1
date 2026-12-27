@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 37
+# TEST-COUNT: 38
 # 续跑源指纹回归：验证"同大小、同 mtime、内容不同"的源不会被复用。
 # 视频侧 3.14.0 之前只比 size+mtime，会把它误判成 SKIPPED_EXISTS；本测试先在真机上把这条路径
 # 钉死，再验证 -ResumeFingerprint metadata 是显式选择的弱口径（复用），以及旧清单（没有
@@ -131,6 +131,14 @@ try {
     $sFullInManifest = [string]$sManifest.PSObject.Properties["sourceSha256"].Value
     Add-Result "视频" "sample 清单记录 sourceSampleSha256" "64 位十六进制" ("len=" + $sSampleInManifest.Length) ($sSampleInManifest -match '^[0-9A-Fa-f]{64}$')
     Add-Result "视频" "sample 清单不写全量 sourceSha256" "空" ("len=" + $sFullInManifest.Length) ([string]::IsNullOrEmpty($sFullInManifest))
+    # V3.29.147 复核跟进：sample 首轮走真实视频引擎，确认持锁路径真的生效——source-lock-acquired 带
+    # fingerprintMode=sample，发布前按锁内抽样值跳过二次抽样（publish-source-rehash-skipped），且没有退回无锁告警。
+    $evV = Get-EventText (Join-Path $vsOut '_logs')
+    $vLockLine = @($evV -split "`n" | Where-Object { $_ -match '"event"\s*:\s*"source-lock-acquired"' }) -join "`n"
+    $vSkipLine = @($evV -split "`n" | Where-Object { $_ -match '"event"\s*:\s*"publish-source-rehash-skipped"' }) -join "`n"
+    $vLockModeOk = $vLockLine -match '"fingerprintMode"\s*:\s*"sample"'
+    $vLockOk = $vLockModeOk -and $vSkipLine.Length -gt 0 -and -not (Test-HasEvent $evV "source-lock-unavailable")
+    Add-Result "视频" "sample 首轮持源读锁并跳过发布前抽样复核" "source-lock-acquired(fingerprintMode=sample) + publish-source-rehash-skipped，无 unavailable" ("lock=" + [int]($vLockLine.Length -gt 0) + " modeSample=" + [int]$vLockModeOk + " skip=" + [int]($vSkipLine.Length -gt 0) + " unavailable=" + [int](Test-HasEvent $evV "source-lock-unavailable")) $vLockOk
 
     & $videoScript -InputPath $vsIn -OutputPath $vsOut -LogDirectory (Join-Path $vsOut '_logs') -Preset veryfast -CRF 34 -NoProgress -ResumeFingerprint sample -Encoder x265 -MinGainPercent 0 -EstimateSampleSeconds 0 | Out-Null
     $sRow2 = Get-Row $vsOut "clip.mp4"

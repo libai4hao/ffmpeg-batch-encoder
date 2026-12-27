@@ -2016,13 +2016,13 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 
 ### 四、验证与文档
 
-- `Test-Resume-Fingerprint.ps1`：16→37 项（视频 9 项：sample 首轮/报告列/清单 `sourceSampleSha256`/不写全量/续跑复用/篡改 stale/切回 hash 判 `MANIFEST_HAS_NO_SOURCE_SHA256`/hash 清单未改动复用/篡改 stale；图片 10 项：sample 首轮/清单字段/读锁两事件/续跑复用/篡改理由指名抽样指纹/切回 hash stale/hash 清单兼容 2 项/只读占用不挡锁/读锁阻断写入；原 16 项保留；另 2 项图片 metadata 清单兼容：清单记全量 sha256 64 位且 `sampleSha256` 空、`sample`/`hash` 口径下退回全量复核均 `SKIPPED_EXISTS`），本机 37/37 PASS。
+- `Test-Resume-Fingerprint.ps1`：16→38 项（视频 9 项：sample 首轮/报告列/清单 `sourceSampleSha256`/不写全量/续跑复用/篡改 stale/切回 hash 判 `MANIFEST_HAS_NO_SOURCE_SHA256`/hash 清单未改动复用/篡改 stale；图片 10 项：sample 首轮/清单字段/读锁两事件/续跑复用/篡改理由指名抽样指纹/切回 hash stale/hash 清单兼容 2 项/只读占用不挡锁/读锁阻断写入；原 16 项保留；另 2 项图片 metadata 清单兼容：清单记全量 sha256 64 位且 `sampleSha256` 空、`sample`/`hash` 口径下退回全量复核均 `SKIPPED_EXISTS`；1 项视频 sample 首轮锁事件：`source-lock-acquired` 带 `fingerprintMode=sample`、`publish-source-rehash-skipped` 出现、无 `source-lock-unavailable`），本机 38/38 PASS。
 - `Test-Audio-Encode.ps1`：26→34 项（Run S 五项、Run T 三项，Run J 改为读锁挡改写语义），本机 34/34 PASS。
 - `Test-Common-Module-Split.ps1` 公共库函数基线 25→26（`Get-SampledFileSha256`）、`Test-Video-Module-Split.ps1` 90→91（`Get-SampledSourceFingerprint`）；`Test-Image-Module-Split.ps1` 14、`Test-Audio-Module-Split.ps1` 14 不变；`Test-Media-Contract.ps1` 71、`Test-Docs-Consistency.ps1` 151。文档：`README.md`、`docs\CODE-MAP.md`、`CHANGELOG.md`、`VERSION.txt`、`docs\REVIEW-HISTORY.md` 同步；默认值未改。
 ### 五、复核修正（2026-12-27，V3.29.147 相关提交 review）
 
-- **P3-1 文档与实现不一致（图片 `metadata` 清单）**：`README.md` 等把 `metadata` 产物一概描述为“两种哈希都没有、切 `sample` 判 stale”，但图片引擎的 `metadata` 口径（V3.29.34 起）处理前仍算全量 `source.sha256` 并写进清单（用于 mtime 变化时区分 touch 与改写），实测 `metadata` 产出的图片清单在 `-ResumeFingerprint sample` 与 `hash` 续跑均判 `SKIPPED_EXISTS`。已修正文档与 `ImageManifest.ps1` 注释，并在 `Test-Resume-Fingerprint.ps1` 补 2 项断言（35→37）钉住该兼容；视频/音频的 `metadata` 清单确无任何内容指纹，行为与原文一致。
+- **P3-1 文档与实现不一致（图片 `metadata` 清单）**：`README.md` 等把 `metadata` 产物一概描述为“两种哈希都没有、切 `sample` 判 stale”，但图片引擎的 `metadata` 口径（V3.29.34 起）处理前仍算全量 `source.sha256` 并写进清单（用于 mtime 变化时区分 touch 与改写），实测 `metadata` 产出的图片清单在 `-ResumeFingerprint sample` 与 `hash` 续跑均判 `SKIPPED_EXISTS`。已修正文档与 `ImageManifest.ps1` 注释，并在 `Test-Resume-Fingerprint.ps1` 补 3 项断言（35→38：图片 metadata 兼容 2 项 + 视频 sample 首轮锁事件 1 项）钉住该兼容；视频/音频的 `metadata` 清单确无任何内容指纹，行为与原文一致。
 - **P3-2 事件字段名**：`Invoke-One` sample 分支 `source-lock-acquired` 事件的 `cachedHash` 字段语义是“抽样指纹缓存是否命中”，改为 `cachedSample`（该字段无文档/测试契约）。
 - **P3-3 文档措辞**：`Get-SampledFileSha256` 的“小文件窗口重叠时只算一次”不准确——实现按起始偏移去重（0/中/尾相同起点只读一次），1–3 MiB 文件不同起点窗口区间重叠时重叠字节按各自偏移重复计入，结果确定、总读量仍封顶 3 MiB；修正 `README.md`、`CommonHash.ps1` 注释与 `CHANGELOG.md`。
 - **P3-4 过期口径**：`VERSION.txt` 的 V3.29.147 行把 selftest 写成 296/319（实为 299/322，本轮未改队列 C#），已改为 299/322。
-- **验证**：`Test-Resume-Fingerprint.ps1` 37/37、`Test-Docs-Consistency.ps1` 151/151、`Test-Media-Contract.ps1` 71/71、`Test-Video-Module-Split.ps1` 16/16、`Test-Common-Module-Split.ps1` 15/15 均通过；复核报告归档于 `D:\Project\doc\vibe-coding-review\ffmpeg-batch-encoder\2026-12-27-ffmpeg-batch-encoder-V3.29.147-相关提交review.md`。
+- **验证**：`Test-Resume-Fingerprint.ps1` 38/38、`Test-Overlap-Verify.ps1` 41 项、`Test-Docs-Consistency.ps1` 151/151、`Test-Media-Contract.ps1` 71/71、`Test-Video-Module-Split.ps1` 16/16、`Test-Common-Module-Split.ps1` 15/15 均通过；复核报告归档于 `D:\Project\doc\vibe-coding-review\ffmpeg-batch-encoder\2026-12-27-ffmpeg-batch-encoder-V3.29.147-相关提交review.md`。
