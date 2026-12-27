@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -188,10 +188,10 @@ public static partial class SelfTest
     }
 
     /// <summary>核心自检项数（不含真实引擎）。与 queue/README、CODE-MAP 的标记对账。</summary>
-    public const int CoreCheckCount = 299;
+    public const int CoreCheckCount = 300;
 
     /// <summary>含真实引擎端到端的项数。</summary>
-    public const int EngineCheckCount = 322;
+    public const int EngineCheckCount = 323;
 
     private static void Add(string area, string name, bool pass, string detail) =>
         Results.Add(new Check { Area = area, Name = name, Pass = pass, Detail = detail });

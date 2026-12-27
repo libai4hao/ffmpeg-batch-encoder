@@ -1,4 +1,4 @@
-﻿# 审查记录（合并版）
+# 审查记录（合并版）
 
 本文合并自原仓库根目录的 `CODE-REVIEW.md`、`REVIEW-V3.8.6.md`、`CONSISTENCY-AUDIT.md`，并补入 V3.9.0、V3.10.0 与 V3.10.1 三轮，按时间线排列。三份原文件已删除，需要逐字对照旧版时用 git 历史（例如 `git log --all -- CODE-REVIEW.md`）。正文里出现的「CODE-REVIEW」「CONSISTENCY-AUDIT」等旧名，指的就是本文对应章节。
 
@@ -2026,3 +2026,23 @@ V3.29.42 改正了"零覆盖 5 条"，但"仍开放"里还留着 E-122/E-126/E-1
 - **P3-3 文档措辞**：`Get-SampledFileSha256` 的“小文件窗口重叠时只算一次”不准确——实现按起始偏移去重（0/中/尾相同起点只读一次），1–3 MiB 文件不同起点窗口区间重叠时重叠字节按各自偏移重复计入，结果确定、总读量仍封顶 3 MiB；修正 `README.md`、`CommonHash.ps1` 注释与 `CHANGELOG.md`。
 - **P3-4 过期口径**：`VERSION.txt` 的 V3.29.147 行把 selftest 写成 296/319（实为 299/322，本轮未改队列 C#），已改为 299/322。
 - **验证**：`Test-Resume-Fingerprint.ps1` 38/38、`Test-Overlap-Verify.ps1` 41 项、`Test-Docs-Consistency.ps1` 151/151、`Test-Media-Contract.ps1` 71/71、`Test-Video-Module-Split.ps1` 16/16、`Test-Common-Module-Split.ps1` 15/15 均通过；复核报告归档于 `D:\Project\doc\vibe-coding-review\ffmpeg-batch-encoder\2026-12-27-ffmpeg-batch-encoder-V3.29.147-相关提交review.md`。
+
+## V3.29.148（2026-12-28）代码 review 落地四处：音频发布覆盖 / 跨卷发布原子性 / 队列多根折叠 / runner 凭据权限
+
+**背景**：对 V3.29.147 相关提交做全仓代码审计（runner 安装 + ffmpeg-batch-encoder 仓库），确认 4 处可修项后落地，保持 CLI/清单/CSV 契约不变。
+
+### 一、修复项
+
+- **音频发布覆盖策略（`Compress-Audio.ps1` / `lib\audio\AudioOutput.ps1`）**：原 `Publish-AudioFile -Overwrite:$true` 恒定覆盖，绕过“存在即跳过 / 无 sidecar 不覆盖 / `-ReplaceUntracked`”保护；改为按计划计算 `$allowReplace` 传入，并发竞态下发布瞬间目标已存在（无 sidecar 且未 `-ReplaceUntracked`）记 `SKIPPED_UNTRACKED_EXISTING` 并计入需人工处理（exit 1），其余失败按 `FAILED`。
+- **跨卷发布原子性（`lib\common\CommonAtomicFile.ps1`）**：`Publish-FileAtomically` 跨卷回退由“先删目标再移动”改为备份舞步（目标→`.fbe-bak-<8hex>`→移入→成功删备份/失败恢复），避免中断后目标与新文件双失。
+- **队列多根折叠（`queue/src/Fbe.Queue.Core/MediaKinds.cs`）**：`keep==0` 分支 `break`→`continue`，同名文件位于多个源根时不再丢同级。
+- **runner 凭据权限（`actions-runner/protect-runner-credentials.ps1`，仓库外脚本）**：`.credentials` / `.credentials_rsaparams` ACL 去继承、仅留 owner/SYSTEM/Administrators。
+
+### 二、验证
+
+- `dotnet build` 0 警 0 错；`selftest` 核心 300/0/0（新增多源根同名折叠用例）；`Test-Docs-Consistency.ps1` 151/0；`Test-Publish-Atomically.ps1` 23/0（新增 3 项）；受影响 10 个回归脚本（Publish-RealVolume / Audio-Encode / Audio-Module-Split / Audio-Routing / Audio-Subtitles-Rotation / Common-Module-Split / Media-Contract / Manifest-Chain / Upload-Fit / Resume-Fingerprint）全部 PASS。
+- runner 凭据脚本 `-WhatIf` 干跑通过；实测 `.credentials` 的 `Authenticated Users` 为 Modify、`Users` 为 ReadAndExecute（确认问题存在）。
+
+### 三、未处理（留待后续）
+
+- 其余审计发现（workflow 权限最小化与 actions 固定 SHA、QUEUE 日志轮转与 queue_lock 进程识别、README 208 KB 拆分、`run_hidden.vbs` 绕过 restart-on-error 监督恢复等）本轮不处理。

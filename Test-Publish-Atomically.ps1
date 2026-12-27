@@ -1,5 +1,5 @@
 ﻿#Requires -Version 7.0
-# TEST-COUNT: 20
+# TEST-COUNT: 23
 # 单元回归：lib\Fbe.Common.ps1 的 Publish-FileAtomically（V3.29.19 起视频与音频共用这一份）
 # 与清单事务三件套 Backup-ManifestBeforePublish / Restore-ManifestBackup / Complete-ManifestPublish（V3.29.121）。
 # 背景：音频引擎以前只有裸 [IO.File]::Replace，exFAT/FAT32 移动硬盘与部分 SMB 共享不支持 ReplaceFile，
@@ -354,6 +354,26 @@ try {
         ((Read-Text $staleDest) -eq 'NEW-19' -and -not (Test-Path -LiteralPath $staleFile) -and
          (Test-Path -LiteralPath $otherStage) -and $events.Contains('publish-stale-stage-removed')) `
         "stale存在=$(Test-Path -LiteralPath $staleFile) other存在=$(Test-Path -LiteralPath $otherStage) 事件=$($events -join ',')"
+    # 20. 通用原子写（清单 / sidecar 走 Write-TextFileAtomically）：新建与覆盖都保留内容
+    $atomPath = Join-Path $root 'atom.txt'
+    Write-TextFileAtomically -Path $atomPath -Text 'v1'
+    $okNew = (Test-Path -LiteralPath $atomPath) -and ((Read-Text $atomPath) -eq 'v1')
+    Write-TextFileAtomically -Path $atomPath -Text 'v2-中文'
+    $okOver = (Read-Text $atomPath) -eq 'v2-中文'
+    Check '原子写：Write-TextFileAtomically 新建与覆盖都正确（回退分支不蒸发目标）' ($okNew -and $okOver) "new=$okNew over=$okOver"
+
+    # 21. 音频发布接线：Publish-AudioFile 接收 -Overwrite，不再硬编码 -Overwrite:$true
+    $audioOutText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'lib\audio\AudioOutput.ps1'))
+    Check '音频发布：Publish-AudioFile 接收 -Overwrite，不再硬编码 -Overwrite:$true' `
+        ($audioOutText.Contains('[switch]$Overwrite') -and $audioOutText.Contains('-Overwrite:$Overwrite') -and -not $audioOutText.Contains('-Overwrite:$true')) `
+        "含switch=$($audioOutText.Contains('[switch]$Overwrite'))"
+
+    # 22. 音频发布接线：按续跑门禁传 -Overwrite:$allowReplace，竞态记 SKIPPED_UNTRACKED_EXISTING
+    #（注释里保留"旧实现固定 -Overwrite:$true"的说明，故这里不否证 $true，只正证门禁传参与竞态分支）
+    $audioMainText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Compress-Audio.ps1'))
+    Check '音频发布：按门禁传 -Overwrite:$allowReplace，竞态记 SKIPPED_UNTRACKED_EXISTING' `
+        ($audioMainText.Contains('-Overwrite:$allowReplace') -and $audioMainText.Contains('SKIPPED_UNTRACKED_EXISTING')) `
+        "allowReplace=$($audioMainText.Contains('-Overwrite:$allowReplace'))"
 }
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

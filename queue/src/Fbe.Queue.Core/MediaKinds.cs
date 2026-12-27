@@ -136,11 +136,13 @@ public static class MediaKinds
                 keep++;
             }
             // 相对段没有交集不等于跨卷：D:\Movies 与 D:\Anime 的公共根是卷根 D:\，
-            // 这里清空 common 后走"返回 volume"的分支；跨卷已在上面按 root 判掉了。
+            // 这里清空 common 后走"返回 volume"的分支。
+            // 必须用 continue 而不是 break：后面每条路径还要走上面的卷校验，否则
+            // D:\Movies + D:\Anime + E:\X 会在前两条塌缩到卷根后直接跳出，把 E: 漏判成合法。
             if (keep == 0)
             {
                 common = new List<string>();
-                break;
+                continue;
             }
             common = common.Take(keep).ToList();
         }

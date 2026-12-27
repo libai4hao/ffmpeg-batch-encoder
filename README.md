@@ -1,4 +1,4 @@
-﻿# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.128
+# FFmpeg Multi-Resolution Batch Encoding Kit — V3.29.128
 
 要求 PowerShell 7（`pwsh` 7.0+）；Windows PowerShell 5.1 不受支持。实测 5.1 在 `$ErrorActionPreference='Stop'` 下会把原生程序的 stderr 重定向变成终止性异常且日志为空，导致 ffprobe、解码校验和基准脚本中断，因此脚本已加 `#Requires -Version 7.0` 快速失败。所有 PowerShell 脚本使用 UTF-8 BOM。面向 Windows 10/11，重点覆盖 Intel Core i5-13400F + AMD Radeon RX 6650 XT。默认 `Encoder=auto`：SDR 8-bit 4:2:0 优先 AMD AMF HEVC 硬件编码，AMF 初始化/编码失败回退 x265；SDR 10-bit 4:2:0 走 x265 Main10；HDR10（PQ+BT.2020+10bit 4:2:0）走 x265 Main10 直通并重写 mastering/CLL SEI，HLG、Dolby Vision 与未确认色彩路径仍保护性跳过。默认至少缩减 5% 才发布，源文件绝不被覆盖；外部输出目录仍是默认，另可显式 `-OutputMode source` 将 `*.hevc.mp4` 写到源文件旁。正式编码前默认抽取短样本试编码，打印本文件 ETA、预估输出体积和批次完成时间，随后根据真实进度动态修正。
 扫描扩展名包括 MP4/MKV/MOV/M4V/AVI/WMV/WEBM/TS/M2TS/M2T/MTS/MPEGTS/FLV/MPG/MPEG/MPE/M1V/M2V/3GP/3G2/VOB/OGV/MXF/ASF/F4V；扩展名识别不代表所有封装/编码都能无损映射到 MP4，实际仍按像素格式、色彩、交错和流映射策略执行保护性跳过或转换。`.ts`、`.mts`、`.mpe` 同时是源码/文本扩展名，`-Recursive` 扫到代码目录时会以 `FAILED` 收尾；加 `-ExcludeAmbiguousExtensions` 可在扫描阶段排除这三个（默认不排除，避免静默丢掉 AVCHD 录像；显式把单个文件传给 `-InputPath` 时不受影响）。
@@ -80,7 +80,7 @@
 - `Benchmark-Image-Profile.ps1`：图片侧基准——按 `Profile × TargetFormat × Quality × MaxLongEdge` 矩阵逐格跑真实流水线，量压缩率、耗时、vips 峰值内存、FFmpeg PSNR/SSIM，输出 CSV + JSON + Markdown（Phase 4 交付，用法见 §9）
 - `Test-Image-Benchmark.ps1`：基准脚本自身的冒烟回归——报告行数/列名/压缩率自洽、`-NoQualityMetric` 降级、`run-*` 清理，14 项断言
 - `Test-ConvertTo-UtcTicks.ps1`：用 AST 抽取 `Compress-Image.ps1` 的 `ConvertTo-UtcTicks` 做单测（null/ISO 串/DateTime/整数 ticks/空白串），6 项断言、秒级完成、不需要 FFmpeg 或 vips
-- `Test-Publish-Atomically.ps1`：`lib\Fbe.Common.ps1` 的 `Publish-FileAtomically` 单测（V3.29.19 起视频与音频共用）——目标不存在直接移动、未授权覆盖拒绝且两份文件不动、NTFS 原子替换、Replace 不可用时备份回退、移动失败回滚旧文件、备份前提失败时旧文件原地不动、源缺失拒绝发布；V3.29.48 起再补跨卷覆盖与跨卷新建两条（先复制到目标卷的 `.fbe-stage-*` 再改名，断言内容正确、源已清、无 stage/备份残留），目标卷由 `[IO.DriveInfo]` 自动探测、单卷机器打印 SKIP；V3.29.121 再补清单事务三件套（`Backup-ManifestBeforePublish` / `Restore-ManifestBackup` / `Complete-ManifestPublish`）：成功发布清备份、失败且旧产物回滚到位时两份旧清单都放回、目标被换成别的文件时不恢复、目标缺失时备份保留、无旧清单时事务为空、重复/缺失路径去重跳过，以及两个引擎"发布前备份、失败恢复、成功清理、不再发布前直接删"的接线断言；V3.29.139 再补按目标哈希命名 stage、发布前清理同目标遗留 `.fbe-stage-*`（不碰其它目标）并写 `publish-stale-stage-removed` 事件，20 项断言、不需要 FFmpeg
+- `Test-Publish-Atomically.ps1`：`lib\Fbe.Common.ps1` 的 `Publish-FileAtomically` 单测（V3.29.19 起视频与音频共用）——目标不存在直接移动、未授权覆盖拒绝且两份文件不动、NTFS 原子替换、Replace 不可用时备份回退、移动失败回滚旧文件、备份前提失败时旧文件原地不动、源缺失拒绝发布；V3.29.48 起再补跨卷覆盖与跨卷新建两条（先复制到目标卷的 `.fbe-stage-*` 再改名，断言内容正确、源已清、无 stage/备份残留），目标卷由 `[IO.DriveInfo]` 自动探测、单卷机器打印 SKIP；V3.29.121 再补清单事务三件套（`Backup-ManifestBeforePublish` / `Restore-ManifestBackup` / `Complete-ManifestPublish`）：成功发布清备份、失败且旧产物回滚到位时两份旧清单都放回、目标被换成别的文件时不恢复、目标缺失时备份保留、无旧清单时事务为空、重复/缺失路径去重跳过，以及两个引擎"发布前备份、失败恢复、成功清理、不再发布前直接删"的接线断言；V3.29.139 再补按目标哈希命名 stage、发布前清理同目标遗留 `.fbe-stage-*`（不碰其它目标）并写 `publish-stale-stage-removed` 事件，23 项断言、不需要 FFmpeg
 - `Test-Publish-RealVolume.ps1`：真实卷发布回归（V3.29.123）——直接在两块真实卷上跑 `Publish-FileAtomically` 与清单事务（不开启强制回退）：另一块 NTFS 卷验证真实跨卷的新文件发布、覆盖自动回退与清单事务；FAT32/exFAT 卷验证同卷新文件、同卷覆盖、强制回退、真实跨卷 → FAT 回退与清单事务。可传 `-CrossVolumeRoot` / `-FatRoot` 指定卷；找不到对应卷（或非 Windows）时该节打印 SKIP 并跳过，不伪装通过；10 项断言
 - `Test-Stub-TargetFramework.ps1`：测试桩目标框架选择回归（V3.29.123）——目标框架只跟项目声明的 `TargetFramework`（`net10.0`），不看已装运行时最高主版本（.NET 11 运行时 + SDK 10 不再生成 `net11.0` 桩）；覆盖 SDK 10 正常、只有 SDK 11 不自动抬高、SDK 9 明确失败、缺项目文件回退 `global.json`、带 OS 后缀 TFM 拒绝，以及六个桩脚本都改用公共函数的静态接线；10 项断言
 - `Test-Video-Module-Split.ps1`：视频引擎职责模块拆分边界回归（V3.29.124，16 项）——入口零函数定义且顶层点源 `lib\video`；11 个模块文件清单、UTF-8 BOM、语法、顶层只有函数定义且无 `param()`；91 个函数职责归属不丢不重；真实点源后全部可从 `lib\video` 解析
@@ -299,7 +299,7 @@ V3.8.4 起 AMF 只传 `-qp_i`/`-qp_p`，不再传 `-qp_b`（hevc_amf 没有这�
 cd ffmpeg-batch-encoder
 .\Invoke-Pipeline.ps1                      # 环境 → 构建 → 自检 → 文档契约 → 全量测试 → 发布到仓库同级 fbe-queue-dist\
 .\Invoke-Pipeline.ps1 -SkipPublish         # CI 形状：不在 runner 上装东西、不出压缩包
-.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 322 项校验
+.\Invoke-Pipeline.ps1 -Stages Build,SelfTest -WithEngines   # 只跑前两段，自检按含引擎的 323 项校验
 .\Invoke-Pipeline.ps1 -TestFilter 'Test-Image-*.ps1' -SkipPublish   # 只跑图片侧测试
 ```
 

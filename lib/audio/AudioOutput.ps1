@@ -82,8 +82,8 @@ function Get-AudioFileSha256 {
 }
 
 function Publish-AudioFile {
-    param([string]$Partial, [string]$Dest)
-    Publish-FileAtomically -Source $Partial -Destination $Dest -Overwrite:$true -OnEvent {
+    param([string]$Partial, [string]$Dest, [switch]$Overwrite)
+    Publish-FileAtomically -Source $Partial -Destination $Dest -Overwrite:$Overwrite -OnEvent {
         param([string]$Name, [string]$Level, [string]$Message, [hashtable]$Data)
         $extra = @{ level = $Level.ToLowerInvariant(); message = $Message }
         foreach ($key in $Data.Keys) { $extra[$key] = $Data[$key] }
@@ -165,4 +165,3 @@ function Test-SidecarMatches {
     if ($recorded -ne (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash) { return $false }
     return ([long]$sc.output.length -eq $DestBytes)
 }
-

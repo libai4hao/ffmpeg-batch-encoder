@@ -417,14 +417,23 @@ foreach ($file in $candidates) {
                             }
                             else {
                                 Write-QueueProgress -Stage 'publish' -Percent (($idx - 0.25) / $total * 100) -Extra @{ sourceBytes = $file.Length; outputBytes = $enc.Bytes; source = $file.FullName; index = $idx; total = $total }
+                                # V3.29.x：是否允许覆盖已存在目标，与续跑门禁同一口径（对齐图片/视频引擎）。
+                                # 旧实现固定 -Overwrite:$true，门禁形同虚设——编码期间别的实例/程序在目标位
+                                # 放了同名文件也会被无声替换。这里按门禁结果传，不覆盖时交给下面按竞态处理。
+                                $allowReplace = $Overwrite -and -not ($OutputMode -eq 'source' -and -not (Test-Path -LiteralPath $existingSidecar) -and -not $ReplaceUntracked)
                                 $publishError = ''
                                 try {
-                                    Publish-AudioFile -Partial $target.Partial -Dest $target.Dest
+                                    Publish-AudioFile -Partial $target.Partial -Dest $target.Dest -Overwrite:$allowReplace
                                 } catch {
                                     # 替换失败且回滚失败会抛到这里：本文件记 FAILED，带上备份路径的原始信息，整批继续。
                                     $publishError = $_.Exception.Message
                                 }
-                                if ($publishError) {
+                                if ($publishError -match '目标文件已存在') {
+                                    # 发布瞬间目标已存在（另一实例/程序刚创建）且未授权覆盖：按未托管既有产物处理，不算失败。
+                                    Remove-Item -LiteralPath $target.Partial -Force -ErrorAction SilentlyContinue
+                                    $plan = @{ Status = 'SKIPPED_UNTRACKED_EXISTING'; Plan = ''; Reason = "发布瞬间目标已存在（另一个实例或程序刚创建），未覆盖；确认后用 -ReplaceUntracked 或 -Overwrite 处理：$publishError" }
+                                    $needsAttention++
+                                } elseif ($publishError) {
                                     Remove-Item -LiteralPath $target.Partial -Force -ErrorAction SilentlyContinue
                                     $plan = @{ Status = 'FAILED'; Plan = ''; Reason = "发布失败：$publishError" }
                                     $failed++

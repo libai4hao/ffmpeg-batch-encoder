@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -901,6 +901,11 @@ public static partial class SelfTest
 
         var crossDrive = MediaKinds.CommonAncestor(new[] { @"D:\a.mkv", @"E:\b.mkv" });
         Add("公共根", "跨盘返回空", crossDrive.Length == 0, $"返回「{crossDrive}」");
+
+        // 前两条同卷但在卷根分叉（common 塌缩为空）后，第三条跨盘仍必须判为跨根——旧实现用 break
+        // 跳出循环，会漏掉对第三条的卷校验，错返 D:\。
+        var collapseThenCrossDrive = MediaKinds.CommonAncestor(new[] { @"D:\Movies\x.mkv", @"D:\Anime\y.mkv", @"E:\z.mkv" });
+        Add("公共根", "同卷先塌缩到盘根后，再遇跨盘仍返回空", collapseThenCrossDrive.Length == 0, $"返回「{collapseThenCrossDrive}」");
 
         Add("卷根", "VolumeKey 归一化盘符与 UNC（去尾分隔符、统一反斜杠）",
             MediaKinds.VolumeKey(@"D:\a\b.mkv") == "D:"
